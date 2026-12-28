@@ -495,7 +495,7 @@ pub fn compute_policy_privacy_summary(
             let active_rule = active_table.and_then(|(_, cols)| cols.get(col.name.as_str()));
             let current_action = active_rule.map(|(action, _, _, _)| *action);
             let policy_comment = active_rule.and_then(|(_, _, comment, _)| comment.clone());
-            let current_params = active_rule.and_then(|(_, _, _, params)| *params);
+            let active_transform_params = active_rule.and_then(|(_, _, _, params)| *params);
             let fk_inheritance = if fk_inheritance_map.is_empty() {
                 None
             } else {
@@ -581,7 +581,11 @@ pub fn compute_policy_privacy_summary(
             let is_forbidden_in_lower_env =
                 matches!(input.environment, PolicyEnvironment::LowerEnv)
                     && effective_action.is_some_and(|action| {
-                        is_lower_env_action_forbidden_with_params(label, action, current_params)
+                        is_lower_env_action_forbidden_with_params(
+                            label,
+                            action,
+                            active_transform_params,
+                        )
                     });
             let is_at_risk = emits_source_rows
                 && (matches!(effective_action, None | Some(ColumnAction::Keep))

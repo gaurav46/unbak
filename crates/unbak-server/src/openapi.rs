@@ -1950,10 +1950,11 @@ fn build_paths() -> Value {
                 op(
                     "listRunLogs",
                     "runs",
-                    "List paginated, filtered, redacted structured execution logs for a run (catalog:read)",
+                    "List paginated, filtered structured execution logs for a run (catalog:read; runs:diagnostic_logs + audited when mode=diagnostic)",
                     true,
                     json!([
                         id_param.clone(),
+                        { "name": "mode", "in": "query", "required": false, "schema": ref_schema("RunLogMode") },
                         { "name": "partition_id", "in": "query", "required": false, "schema": { "type": "string" } },
                         { "name": "attempt", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1 } },
                         { "name": "level", "in": "query", "required": false, "schema": ref_schema("RunLogLevel") },
@@ -1965,7 +1966,7 @@ fn build_paths() -> Value {
                     "200",
                     ref_schema("RunLogsResponse")
                 ),
-                "Invalid log level filter"
+                "Invalid log mode or log level filter"
             )
         }),
     );
@@ -1982,6 +1983,14 @@ fn build_paths() -> Value {
                     },
                     "X-Run-Logs-Truncated": {
                         "description": "`true` if the per-run ring buffer or 1 MiB download cap truncated older or trailing entries",
+                        "schema": { "type": "string", "enum": ["true", "false"] }
+                    },
+                    "X-Run-Logs-Mode": {
+                        "description": "Effective log stream tier (`redacted` or `diagnostic`)",
+                        "schema": { "type": "string", "enum": ["redacted", "diagnostic"] }
+                    },
+                    "X-Run-Logs-Diagnostic-Expired": {
+                        "description": "`true` if the 24-hour diagnostic retention window expired and diagnostic logs were purged",
                         "schema": { "type": "string", "enum": ["true", "false"] }
                     }
                 },
@@ -2005,7 +2014,7 @@ fn build_paths() -> Value {
             "get": {
                 "operationId": "downloadRunLogs",
                 "tags": ["runs"],
-                "summary": "Download unioned, redacted execution logs across all partition attempts for a run up to 1 MiB (catalog:read)",
+                "summary": "Download unioned execution logs across all partition attempts for a run up to 1 MiB (catalog:read; runs:diagnostic_logs + audited when mode=diagnostic)",
                 "security": [{ "bearerAuth": [] }],
                 "parameters": [
                     id_param.clone(),
@@ -2014,6 +2023,12 @@ fn build_paths() -> Value {
                         "in": "query",
                         "required": false,
                         "schema": { "type": "string", "enum": ["text", "jsonl"] }
+                    },
+                    {
+                        "name": "mode",
+                        "in": "query",
+                        "required": false,
+                        "schema": ref_schema("RunLogMode")
                     }
                 ],
                 "responses": download_run_logs_responses
@@ -2703,6 +2718,14 @@ fn insert_pipeline_execution_limit_properties(props: &mut serde_json::Map<String
                 "partition_timeout_secs",
                 json!({ "type": ["integer", "null"], "minimum": 30, "maximum": 86400 }),
             ),
+            (
+                "memory_limit_bytes",
+                json!({
+                    "type": ["integer", "null"],
+                    "minimum": 1_048_576_u64,
+                    "maximum": u32::MAX
+                }),
+            ),
         ],
     );
 }
@@ -2833,6 +2856,7 @@ fn build_schemas() -> Value {
                 "pipelines:manage",
                 "pipelines:dry_run",
                 "runs:execute",
+                "runs:diagnostic_logs",
                 "keys:read",
                 "keys:manage",
                 "audit:read",
@@ -4241,7 +4265,7 @@ fn build_schemas() -> Value {
     );
     add(
         "ColumnAction",
-        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "character_scramble", "regex_mask", "find_and_replace", "noise", "constant", "categorical", "custom_categorical", "sequential_integer", "random_number", "template", "algebraic", "cross_table_sum", "continuous"] }),
+        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "html_mask", "csv_mask", "character_scramble", "regex_mask", "find_and_replace", "noise", "constant", "categorical", "custom_categorical", "sequential_integer", "random_number", "template", "algebraic", "cross_table_sum", "continuous", "event_timestamps"] }),
     );
     add(
         "NoiseMode",
@@ -4263,6 +4287,33 @@ fn build_schemas() -> Value {
             "additionalProperties": false,
             "properties": {
                 "path": { "type": "string", "minLength": 1 },
+                "action": ref_schema("ColumnAction"),
+                "key_name": { "type": ["string", "null"] },
+                "transform_params": { "oneOf": [ref_schema("TransformParams"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "CsvIndexRuleParam",
+        json!({
+            "type": "object",
+            "required": ["index", "action"],
+            "additionalProperties": false,
+            "properties": {
+                "index": { "type": "integer", "minimum": 0, "maximum": 1023 },
+                "action": ref_schema("ColumnAction"),
+                "key_name": { "type": ["string", "null"] },
+                "transform_params": { "oneOf": [ref_schema("TransformParams"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "CsvDefaultRuleParam",
+        json!({
+            "type": "object",
+            "required": ["action"],
+            "additionalProperties": false,
+            "properties": {
                 "action": ref_schema("ColumnAction"),
                 "key_name": { "type": ["string", "null"] },
                 "transform_params": { "oneOf": [ref_schema("TransformParams"), { "type": "null" }] }
@@ -4564,16 +4615,71 @@ fn build_schemas() -> Value {
             json!({ "oneOf": [ref_schema("EmptyGroupFallback"), { "type": "null" }] }),
         );
         props.insert(
+            "delimiter".to_owned(),
+            json!({ "type": ["string", "null"], "minLength": 1, "maxLength": 1 }),
+        );
+        props.insert(
+            "quote_char".to_owned(),
+            json!({ "type": ["string", "null"], "maxLength": 1 }),
+        );
+        props.insert(
+            "preserve_quotes".to_owned(),
+            json!({ "type": ["boolean", "null"] }),
+        );
+        props.insert(
+            "index_rules".to_owned(),
+            json!({
+                "oneOf": [
+                    {
+                        "type": "array",
+                        "maxItems": 64,
+                        "items": ref_schema("CsvIndexRuleParam")
+                    },
+                    { "type": "null" }
+                ]
+            }),
+        );
+        props.insert(
+            "default_rule".to_owned(),
+            json!({ "oneOf": [ref_schema("CsvDefaultRuleParam"), { "type": "null" }] }),
+        );
+    }
+    if let Some(props) = transform_params_schema
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+    {
+        props.insert(
+            "sequence_group".to_owned(),
+            json!({ "type": ["string", "null"], "minLength": 1, "maxLength": 64 }),
+        );
+        props.insert(
+            "sequence_order".to_owned(),
+            json!({ "type": ["integer", "null"], "minimum": 1, "maximum": 65535 }),
+        );
+    }
+    if let Some(props) = transform_params_schema
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+    {
+        props.insert(
             "differential_privacy".to_owned(),
             json!({ "type": ["boolean", "null"] }),
         );
         props.insert(
+            "dp_epsilon".to_owned(),
+            json!({ "type": ["number", "null"], "minimum": 0.1, "maximum": 10.0 }),
+        );
+        props.insert(
+            "dp_min_category_count".to_owned(),
+            json!({ "type": ["integer", "null"], "minimum": 2, "maximum": 10000 }),
+        );
+        props.insert(
             "epsilon".to_owned(),
-            json!({ "type": ["number", "null"], "exclusiveMinimum": 0 }),
+            json!({ "type": ["number", "null"], "minimum": 0.1, "maximum": 10.0 }),
         );
         props.insert(
             "min_partition_size".to_owned(),
-            json!({ "type": ["integer", "null"], "minimum": 1 }),
+            json!({ "type": ["integer", "null"], "minimum": 2, "maximum": 10000 }),
         );
     }
     add("TransformParams", transform_params_schema);
@@ -4921,13 +5027,22 @@ fn build_schemas() -> Value {
         json!({ "type": "string", "enum": ["upsert", "append_only"] }),
     );
     add(
+        "IncrementalReplicationMethod",
+        json!({ "type": "string", "enum": ["watermark", "wal_cdc"] }),
+    );
+    add(
+        "WalDeleteMode",
+        json!({ "type": "string", "enum": ["tombstone", "hard_delete"] }),
+    );
+    add(
         "PolicyIncrementalConfig",
         json!({
             "type": "object",
-            "required": ["watermark_column"],
             "properties": {
+                "replication_method": ref_schema("IncrementalReplicationMethod"),
                 "watermark_column": { "type": "string" },
                 "write_strategy": ref_schema("IncrementalWriteStrategy"),
+                "delete_mode": ref_schema("WalDeleteMode"),
                 "lookback_seconds": { "type": ["integer", "null"], "minimum": 0 }
             }
         }),
@@ -5367,11 +5482,29 @@ fn build_schemas() -> Value {
                 "mean": { "type": ["number", "null"] },
                 "std_dev": { "type": ["number", "null"], "minimum": 0 },
                 "differential_privacy": { "type": "boolean" },
-                "epsilon": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+                "epsilon": { "type": ["number", "null"], "minimum": 0.1, "maximum": 10.0 },
                 "correlations": {
                     "type": "array",
                     "items": ref_schema("ContinuousCorrelationSummary")
                 }
+            }
+        }),
+    );
+    add(
+        "CategoricalDpPreviewSummary",
+        json!({
+            "type": "object",
+            "required": [
+                "surviving_categories",
+                "min_category_count",
+                "effective_threshold",
+                "unsuitable"
+            ],
+            "properties": {
+                "surviving_categories": { "type": "integer", "minimum": 0 },
+                "min_category_count": { "type": "integer", "minimum": 2, "maximum": 10000 },
+                "effective_threshold": { "type": "integer", "minimum": 1 },
+                "unsuitable": { "type": "boolean" }
             }
         }),
     );
@@ -5401,7 +5534,8 @@ fn build_schemas() -> Value {
                 "dropped": { "type": "boolean" },
                 "warnings": { "type": "array", "items": { "type": "string" } },
                 "partition_summary": { "anyOf": [ref_schema("CategoricalPartitionPreviewSummary"), { "type": "null" }] },
-                "continuous_summary": { "anyOf": [ref_schema("ContinuousDistributionPreviewSummary"), { "type": "null" }] }
+                "continuous_summary": { "anyOf": [ref_schema("ContinuousDistributionPreviewSummary"), { "type": "null" }] },
+                "dp_summary": { "anyOf": [ref_schema("CategoricalDpPreviewSummary"), { "type": "null" }] }
             }
         }),
     );
@@ -5479,7 +5613,12 @@ fn build_schemas() -> Value {
                 "last_delta_rows": { "type": "integer", "minimum": 0 },
                 "updated_at": { "type": "string", "format": "date-time" },
                 "reset_at": { "type": ["string", "null"], "format": "date-time" },
-                "reset_by": { "type": ["string", "null"] }
+                "reset_by": { "type": ["string", "null"] },
+                "replication_method": { "anyOf": [ref_schema("IncrementalReplicationMethod"), { "type": "null" }] },
+                "committed_lsn": { "type": ["string", "null"] },
+                "slot_lag_bytes": { "type": ["integer", "null"], "minimum": 0 },
+                "replication_slot": { "type": ["string", "null"] },
+                "publication_name": { "type": ["string", "null"] }
             }
         }),
     );
@@ -6885,55 +7024,75 @@ fn build_schemas() -> Value {
                 "started_at": { "type": ["string", "null"], "format": "date-time" },
                 "finished_at": { "type": ["string", "null"], "format": "date-time" },
                 "wave_index": { "type": ["integer", "null"], "minimum": 0 },
-                "attempt_history": { "type": "array", "items": ref_schema("PartitionAttemptInterval") }
+                "attempt_history": { "type": "array", "items": ref_schema("PartitionAttemptInterval") },
+                "memory_limit_bytes": {
+                    "type": ["integer", "null"],
+                    "minimum": 1_048_576_u64,
+                    "maximum": u32::MAX
+                }
             }
         }),
     );
-    add(
-        "Run",
-        json!({
-            "type": "object",
-            "required": ["id", "policy_version_id", "status", "read_mode", "key_versions", "rows_in", "rows_out", "bytes_written", "triggered_by", "started_at", "partitions_total", "partitions_completed", "data_committed", "post_job_results", "destination_targets", "partitions"],
-            "properties": {
-                "id": { "type": "string", "format": "uuid" },
-                "pipeline_id": { "type": ["string", "null"], "format": "uuid" },
-                "pipeline_name": { "type": ["string", "null"] },
-                "connection_id": { "type": ["string", "null"], "format": "uuid" },
-                "sink_id": { "type": ["string", "null"], "format": "uuid" },
-                "policy_id": { "type": ["string", "null"], "format": "uuid" },
-                "snapshot_id": { "type": ["string", "null"], "format": "uuid" },
-                "policy_version_id": { "type": "string", "format": "uuid" },
-                "status": ref_schema("RunStatus"),
-                "read_mode": ref_schema("PlannedReadMode"),
-                "stage_id": { "type": ["string", "null"] },
-                "commit_id": { "type": ["string", "null"] },
-                "key_versions": { "type": "object", "additionalProperties": { "type": "integer" } },
-                "rows_in": { "type": "integer", "minimum": 0 },
-                "rows_out": { "type": "integer", "minimum": 0 },
-                "bytes_written": { "type": "integer", "minimum": 0 },
-                "triggered_by": { "type": "string", "format": "uuid" },
-                "started_at": { "type": "string", "format": "date-time" },
-                "finished_at": { "type": ["string", "null"], "format": "date-time" },
-                "commit_started_at": { "type": ["string", "null"], "format": "date-time" },
-                "commit_finished_at": { "type": ["string", "null"], "format": "date-time" },
-                "post_job_started_at": { "type": ["string", "null"], "format": "date-time" },
-                "wave_order": { "type": "array", "items": { "type": "array", "items": { "type": "string" } } },
-                "partitions_total": { "type": "integer", "minimum": 0 },
-                "partitions_completed": { "type": "integer", "minimum": 0 },
-                "data_committed": { "type": "boolean" },
-                "post_job_results": { "type": "array", "items": ref_schema("PostJobScriptExecution") },
-                "destination_namespace_mode": { "anyOf": [ref_schema("DestinationNamespaceMode"), { "type": "null" }] },
-                "destination_namespace_format": { "type": ["string", "null"] },
-                "destination_table_prefix": { "type": ["string", "null"] },
-                "destination_targets": { "type": "array", "items": ref_schema("RunDestinationTarget") },
-                "selected_tables": { "type": ["array", "null"], "items": { "type": "string" } },
-                "policy_tables_total": { "type": ["integer", "null"], "minimum": 0 },
-                "clear_only": { "type": "boolean" },
-                "failure_reason": { "type": ["string", "null"] },
-                "partitions": { "type": "array", "items": ref_schema("RunPartition") }
-            }
-        }),
-    );
+    let mut run_schema = json!({
+        "type": "object",
+        "required": ["id", "policy_version_id", "status", "read_mode", "key_versions", "rows_in", "rows_out", "bytes_written", "triggered_by", "started_at", "partitions_total", "partitions_completed", "data_committed", "post_job_results", "destination_targets", "partitions"],
+        "properties": {
+            "id": { "type": "string", "format": "uuid" },
+            "pipeline_id": { "type": ["string", "null"], "format": "uuid" },
+            "pipeline_name": { "type": ["string", "null"] },
+            "connection_id": { "type": ["string", "null"], "format": "uuid" },
+            "sink_id": { "type": ["string", "null"], "format": "uuid" },
+            "policy_id": { "type": ["string", "null"], "format": "uuid" },
+            "snapshot_id": { "type": ["string", "null"], "format": "uuid" },
+            "policy_version_id": { "type": "string", "format": "uuid" },
+            "status": ref_schema("RunStatus"),
+            "read_mode": ref_schema("PlannedReadMode"),
+            "stage_id": { "type": ["string", "null"] },
+            "commit_id": { "type": ["string", "null"] },
+            "key_versions": { "type": "object", "additionalProperties": { "type": "integer" } },
+            "rows_in": { "type": "integer", "minimum": 0 },
+            "rows_out": { "type": "integer", "minimum": 0 },
+            "bytes_written": { "type": "integer", "minimum": 0 },
+            "triggered_by": { "type": "string", "format": "uuid" },
+            "started_at": { "type": "string", "format": "date-time" },
+            "finished_at": { "type": ["string", "null"], "format": "date-time" },
+            "commit_started_at": { "type": ["string", "null"], "format": "date-time" },
+            "commit_finished_at": { "type": ["string", "null"], "format": "date-time" },
+            "post_job_started_at": { "type": ["string", "null"], "format": "date-time" },
+            "wave_order": { "type": "array", "items": { "type": "array", "items": { "type": "string" } } },
+            "partitions_total": { "type": "integer", "minimum": 0 },
+            "partitions_completed": { "type": "integer", "minimum": 0 },
+            "data_committed": { "type": "boolean" },
+            "post_job_results": { "type": "array", "items": ref_schema("PostJobScriptExecution") },
+            "destination_namespace_mode": { "anyOf": [ref_schema("DestinationNamespaceMode"), { "type": "null" }] },
+            "destination_namespace_format": { "type": ["string", "null"] },
+            "destination_table_prefix": { "type": ["string", "null"] },
+            "destination_targets": { "type": "array", "items": ref_schema("RunDestinationTarget") },
+            "selected_tables": { "type": ["array", "null"], "items": { "type": "string" } },
+            "policy_tables_total": { "type": ["integer", "null"], "minimum": 0 },
+            "clear_only": { "type": "boolean" },
+            "failure_reason": { "type": ["string", "null"] },
+            "partitions": { "type": "array", "items": ref_schema("RunPartition") }
+        }
+    });
+    if let Some(props) = run_schema
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+    {
+        props.insert(
+            "diagnostic_logging".to_owned(),
+            json!({ "type": "boolean" }),
+        );
+        props.insert(
+            "diagnostic_expires_at".to_owned(),
+            json!({ "type": ["string", "null"], "format": "date-time" }),
+        );
+        props.insert(
+            "diagnostic_reason".to_owned(),
+            json!({ "type": ["string", "null"] }),
+        );
+    }
+    add("Run", run_schema);
     add(
         "StartRunRequest",
         json!({
@@ -6941,7 +7100,9 @@ fn build_schemas() -> Value {
             "properties": {
                 "snapshot_id": { "type": ["string", "null"], "format": "uuid" },
                 "partition_count": { "type": ["integer", "null"], "minimum": 1, "maximum": 1024 },
-                "selected_tables": { "type": ["array", "null"], "items": { "type": "string" }, "minItems": 1 }
+                "selected_tables": { "type": ["array", "null"], "items": { "type": "string" }, "minItems": 1 },
+                "diagnostic_logging": { "type": "boolean", "description": "Opt-in diagnostic logging for this run (defaults to false; requires runs:diagnostic_logs)." },
+                "diagnostic_reason": { "type": ["string", "null"], "maxLength": 500 }
             }
         }),
     );
@@ -7158,6 +7319,13 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "RunLogMode",
+        json!({
+            "type": "string",
+            "enum": ["redacted", "diagnostic"]
+        }),
+    );
+    add(
         "RunLogEntry",
         json!({
             "type": "object",
@@ -7215,9 +7383,13 @@ fn build_schemas() -> Value {
         "RunLogsResponse",
         json!({
             "type": "object",
-            "required": ["run_id", "entries", "total_retained", "total_matching", "truncated", "dropped_count", "available_partitions", "available_attempts"],
+            "required": ["run_id", "mode", "diagnostic_enabled", "diagnostic_expired", "entries", "total_retained", "total_matching", "truncated", "dropped_count", "available_partitions", "available_attempts"],
             "properties": {
                 "run_id": { "type": "string", "format": "uuid" },
+                "mode": ref_schema("RunLogMode"),
+                "diagnostic_enabled": { "type": "boolean" },
+                "diagnostic_expired": { "type": "boolean" },
+                "diagnostic_expires_at": { "type": ["string", "null"], "format": "date-time" },
                 "entries": { "type": "array", "items": ref_schema("RunLogEntry") },
                 "total_retained": { "type": "integer", "format": "uint32", "minimum": 0 },
                 "total_matching": { "type": "integer", "format": "uint32", "minimum": 0 },

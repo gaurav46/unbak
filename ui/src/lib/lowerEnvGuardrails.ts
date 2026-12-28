@@ -8,23 +8,87 @@ import type {
 import { POLICY_COLUMN_ACTIONS } from './policyJson';
 import { isLowerEnvLeafActionBlocked, MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST } from './transformParams';
 
-const MIN_CONTINUOUS_EPSILON = 0.1;
-const MAX_LOWER_ENV_CONTINUOUS_EPSILON = 2.0;
-const DEFAULT_CONTINUOUS_EPSILON = 1.0;
-const MAX_CONTINUOUS_PARTITION_SIZE = 10_000;
-const MIN_LOWER_ENV_CONTINUOUS_PARTITION_SIZE = 25;
-const DEFAULT_CONTINUOUS_MIN_PARTITION_SIZE = 25;
+export const DEFAULT_CATEGORICAL_DP_EPSILON = 1.0;
+export const MIN_CATEGORICAL_DP_EPSILON = 0.1;
+export const MAX_CATEGORICAL_DP_EPSILON = 10.0;
+export const MAX_LOWER_ENV_CATEGORICAL_DP_EPSILON = 2.0;
+
+export const DEFAULT_CATEGORICAL_DP_MIN_CATEGORY_COUNT = 15;
+export const MIN_CATEGORICAL_DP_MIN_CATEGORY_COUNT = 2;
+export const MAX_CATEGORICAL_DP_MIN_CATEGORY_COUNT = 10000;
+export const MIN_LOWER_ENV_CATEGORICAL_DP_MIN_CATEGORY_COUNT = 15;
+
+const DEFAULT_CONTINUOUS_DP_EPSILON = 1.0;
+const MIN_CONTINUOUS_DP_EPSILON = 0.1;
+const MAX_LOWER_ENV_CONTINUOUS_DP_EPSILON = 2.0;
+
+const DEFAULT_CONTINUOUS_DP_MIN_PARTITION_SIZE = 25;
+const MAX_CONTINUOUS_DP_MIN_PARTITION_SIZE = 10_000;
+const MIN_LOWER_ENV_CONTINUOUS_DP_MIN_PARTITION_SIZE = 25;
 
 /**
- * Actions that are unconditionally forbidden for `label` in `lower-env` regardless of
- * `transform_params`, mirroring `is_lower_env_action_forbidden` and
- * `forbidden_actions_for_column` in `crates/unbak-server/src/store.rs`.
- *
- * Note: `continuous` is conditionally allowed on `phi.direct` and `free_text_possible_phi`
- * when Differential Privacy is enabled with valid `lower-env` bounds, so it is only
- * unconditionally forbidden on `secret`.
+ * Returns `true` when `params` enables Differential Privacy on `categorical` with bounds
+ * satisfying `lower-env` guardrails (`dp_min_category_count >= 15` and `dp_epsilon <= 2.0`),
+ * mirroring `is_categorical_dp_lower_env_safe` in `crates/unbak-policy/src/model.rs`.
  */
-function isLowerEnvActionUnconditionallyForbidden(
+export function isCategoricalDpLowerEnvSafe(params?: TransformParams | null): boolean {
+  if (params?.differential_privacy !== true) return false;
+  const epsilon = params.dp_epsilon ?? DEFAULT_CATEGORICAL_DP_EPSILON;
+  const minCount = params.dp_min_category_count ?? DEFAULT_CATEGORICAL_DP_MIN_CATEGORY_COUNT;
+  return (
+    Number.isFinite(epsilon) &&
+    epsilon >= MIN_CATEGORICAL_DP_EPSILON &&
+    epsilon <= MAX_LOWER_ENV_CATEGORICAL_DP_EPSILON &&
+    Number.isInteger(minCount) &&
+    minCount >= MIN_LOWER_ENV_CATEGORICAL_DP_MIN_CATEGORY_COUNT &&
+    minCount <= MAX_CATEGORICAL_DP_MIN_CATEGORY_COUNT
+  );
+}
+
+/**
+ * Returns `true` when `params` enables Differential Privacy on `continuous` with bounds
+ * satisfying `lower-env` guardrails (`epsilon <= 2.0`, `min_partition_size >= 25`, and explicit
+ * finite `min < max` clip bounds with finite `(max - min)^2`), mirroring
+ * `validate_continuous_dp_params` and `is_lower_env_continuous_dp_allowed` in
+ * `crates/unbak-policy/src/model.rs`.
+ */
+export function isContinuousDpLowerEnvSafe(params?: TransformParams | null): boolean {
+  if (params?.differential_privacy !== true) return false;
+  const epsilon = params.epsilon ?? DEFAULT_CONTINUOUS_DP_EPSILON;
+  const minPart = params.min_partition_size ?? DEFAULT_CONTINUOUS_DP_MIN_PARTITION_SIZE;
+  const min = params.min;
+  const max = params.max;
+  if (
+    typeof min !== 'number' ||
+    typeof max !== 'number' ||
+    !Number.isFinite(min) ||
+    !Number.isFinite(max) ||
+    min >= max ||
+    !Number.isFinite((max - min) * (max - min))
+  ) {
+    return false;
+  }
+  return (
+    Number.isFinite(epsilon) &&
+    epsilon >= MIN_CONTINUOUS_DP_EPSILON &&
+    epsilon <= MAX_LOWER_ENV_CONTINUOUS_DP_EPSILON &&
+    Number.isInteger(minPart) &&
+    minPart >= MIN_LOWER_ENV_CONTINUOUS_DP_MIN_PARTITION_SIZE &&
+    minPart <= MAX_CONTINUOUS_DP_MIN_PARTITION_SIZE
+  );
+}
+
+/**
+ * Authoritative unconditional lower-env forbidden actions per classification label, mirroring
+ * `is_lower_env_action_forbidden` and `forbidden_actions_for_column` in
+ * `crates/unbak-server/src/store.rs` and `enforce_lower_env_rule` in
+ * `crates/unbak-policy/src/compiler.rs`.
+ *
+ * Parameter-gated actions (`redact` with `keep_last <= 4`, `categorical` with DP enabled,
+ * and `continuous` with DP enabled + explicit `min`/`max`) on `phi.direct` /
+ * `free_text_possible_phi` are checked by {@link isLowerEnvActionForbiddenWithParams}.
+ */
+export function isLowerEnvActionForbidden(
   environment: PolicyEnvironment,
   label: ClassificationLabel | null | undefined,
   action: ColumnAction,
@@ -36,8 +100,8 @@ function isLowerEnvActionUnconditionallyForbidden(
       action === 'generalize' ||
       action === 'cast' ||
       action === 'noise' ||
-      action === 'categorical' ||
-      action === 'find_and_replace'
+      action === 'find_and_replace' ||
+      action === 'event_timestamps'
     );
   }
   if (label === 'secret') {
@@ -49,51 +113,30 @@ function isLowerEnvActionUnconditionallyForbidden(
       action === 'noise' ||
       action === 'categorical' ||
       action === 'continuous' ||
-      action === 'find_and_replace'
+      action === 'find_and_replace' ||
+      action === 'event_timestamps'
     );
   }
   return false;
 }
 
 /**
- * Authoritative lower-env forbidden check for `(label, action, transformParams)`, mirroring
- * `is_lower_env_action_forbidden_with_params` in `crates/unbak-server/src/store.rs` and
- * `enforce_lower_env_rule` in `crates/unbak-policy/src/compiler.rs`.
+ * Parameter-aware lower-env guardrail check mirroring
+ * `is_lower_env_action_forbidden_with_params` in `crates/unbak-server/src/store.rs`.
  */
-export function isLowerEnvActionForbidden(
+export function isLowerEnvActionForbiddenWithParams(
   environment: PolicyEnvironment,
   label: ClassificationLabel | null | undefined,
   action: ColumnAction,
   transformParams?: TransformParams | null,
 ): boolean {
-  if (isLowerEnvActionUnconditionallyForbidden(environment, label, action)) {
-    return true;
+  if (isLowerEnvActionForbidden(environment, label, action)) return true;
+  if (environment !== 'lower-env' || !label) return false;
+  if (action === 'categorical' && (label === 'phi.direct' || label === 'free_text_possible_phi')) {
+    return !isCategoricalDpLowerEnvSafe(transformParams);
   }
-  if (
-    environment === 'lower-env' &&
-    action === 'continuous' &&
-    (label === 'phi.direct' || label === 'free_text_possible_phi')
-  ) {
-    if (transformParams?.differential_privacy !== true) {
-      return true;
-    }
-    const eps = transformParams.epsilon ?? DEFAULT_CONTINUOUS_EPSILON;
-    const minPart = transformParams.min_partition_size ?? DEFAULT_CONTINUOUS_MIN_PARTITION_SIZE;
-    if (
-      !Number.isFinite(eps) ||
-      eps < MIN_CONTINUOUS_EPSILON ||
-      eps > MAX_LOWER_ENV_CONTINUOUS_EPSILON
-    ) {
-      return true;
-    }
-    if (
-      !Number.isInteger(minPart) ||
-      minPart < MIN_LOWER_ENV_CONTINUOUS_PARTITION_SIZE ||
-      minPart > MAX_CONTINUOUS_PARTITION_SIZE
-    ) {
-      return true;
-    }
-    return false;
+  if (action === 'continuous' && (label === 'phi.direct' || label === 'free_text_possible_phi')) {
+    return !isContinuousDpLowerEnvSafe(transformParams);
   }
   return false;
 }
@@ -104,17 +147,17 @@ const LOWER_ENV_FORBIDDEN_BY_LABEL: Readonly<Record<ClassificationLabel, readonl
   {
     'phi.direct': Object.freeze(
       POLICY_COLUMN_ACTIONS.filter((action) =>
-        isLowerEnvActionUnconditionallyForbidden('lower-env', 'phi.direct', action),
+        isLowerEnvActionForbidden('lower-env', 'phi.direct', action),
       ),
     ),
     free_text_possible_phi: Object.freeze(
       POLICY_COLUMN_ACTIONS.filter((action) =>
-        isLowerEnvActionUnconditionallyForbidden('lower-env', 'free_text_possible_phi', action),
+        isLowerEnvActionForbidden('lower-env', 'free_text_possible_phi', action),
       ),
     ),
     secret: Object.freeze(
       POLICY_COLUMN_ACTIONS.filter((action) =>
-        isLowerEnvActionUnconditionallyForbidden('lower-env', 'secret', action),
+        isLowerEnvActionForbidden('lower-env', 'secret', action),
       ),
     ),
     'phi.quasi': EMPTY_FORBIDDEN_ACTIONS,
@@ -185,15 +228,20 @@ export function getLowerEnvForbiddenActionReason(
   action: ColumnAction,
   label: ClassificationLabel | null | undefined,
 ): string {
-  if (action === 'categorical') {
+  if (action === 'event_timestamps') {
     return label === 'secret'
       ? 'Blocked in lower-env: resampling can leak real secrets'
       : 'Blocked in lower-env: resampling can leak real PHI';
   }
+  if (action === 'categorical') {
+    return label === 'secret'
+      ? 'Blocked in lower-env: resampling can leak real secrets'
+      : 'Blocked in lower-env: categorical on PHI requires Differential Privacy (min category count ≥ 15, ε ≤ 2.0)';
+  }
   if (action === 'continuous') {
     return label === 'secret'
       ? 'Blocked in lower-env: continuous synthesis is not allowed for secret'
-      : 'Blocked in lower-env: enable Differential privacy (epsilon <= 2.0, min_partition_size >= 25) for continuous on direct PHI';
+      : 'Blocked in lower-env: enable Differential privacy (epsilon <= 2.0, min_partition_size >= 25, explicit min/max) for continuous on direct PHI';
   }
   const labelText = label ?? 'sensitive';
   return `Blocked in lower-env: \`${action}\` is not allowed for ${labelText}`;
@@ -209,7 +257,7 @@ function getPresetLowerEnvBlockReasonForLabel(
   preset: Pick<TransformPresetRecord, 'action' | 'transform_params'>,
 ): string | null {
   if (
-    isLowerEnvActionForbidden(environment, label, preset.action, preset.transform_params ?? null)
+    isLowerEnvActionForbiddenWithParams(environment, label, preset.action, preset.transform_params)
   ) {
     return getLowerEnvForbiddenActionReason(preset.action, label);
   }
@@ -226,7 +274,11 @@ function getPresetLowerEnvBlockReasonForLabel(
     return `Blocked in lower-env: \`redact\` with \`keep_last > ${MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST}\` is not allowed for ${label}`;
   }
 
-  if (preset.action === 'json_mask' || preset.action === 'xml_mask') {
+  if (
+    preset.action === 'json_mask' ||
+    preset.action === 'xml_mask' ||
+    preset.action === 'html_mask'
+  ) {
     const fallback = params.on_parse_error ?? 'null';
     if (isSensitiveLowerEnvLabel(label) && fallback === 'keep') {
       return `Blocked in lower-env: \`on_parse_error: keep\` is not allowed for ${label}`;
@@ -246,6 +298,45 @@ function getPresetLowerEnvBlockReasonForLabel(
       ) {
         return `Blocked in lower-env: path rule \`redact\` with \`keep_last > ${MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST}\` is not allowed for ${label}`;
       }
+    }
+  }
+
+  if (preset.action === 'csv_mask') {
+    const fallback = params.on_parse_error ?? 'null';
+    if (isSensitiveLowerEnvLabel(label) && fallback === 'keep') {
+      return `Blocked in lower-env: \`on_parse_error: keep\` is not allowed for ${label}`;
+    }
+    if (label === 'secret' && fallback === 'redact') {
+      return 'Blocked in lower-env: `on_parse_error: redact` is not allowed for secret';
+    }
+    for (const sub of params.index_rules ?? []) {
+      if (isLowerEnvLeafActionBlocked(sub.action, { environment, classification: label })) {
+        return `Blocked in lower-env: CSV field rule action \`${sub.action}\` is not allowed for ${label}`;
+      }
+      if (
+        sub.action === 'redact' &&
+        (label === 'phi.direct' || label === 'free_text_possible_phi') &&
+        typeof sub.transform_params?.keep_last === 'number' &&
+        sub.transform_params.keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST
+      ) {
+        return `Blocked in lower-env: CSV field rule \`redact\` with \`keep_last > ${MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST}\` is not allowed for ${label}`;
+      }
+    }
+    const defRule = params.default_rule;
+    if (defRule) {
+      if (isLowerEnvLeafActionBlocked(defRule.action, { environment, classification: label })) {
+        return `Blocked in lower-env: CSV default rule action \`${defRule.action}\` is not allowed for ${label}`;
+      }
+      if (
+        defRule.action === 'redact' &&
+        (label === 'phi.direct' || label === 'free_text_possible_phi') &&
+        typeof defRule.transform_params?.keep_last === 'number' &&
+        defRule.transform_params.keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST
+      ) {
+        return `Blocked in lower-env: CSV default rule \`redact\` with \`keep_last > ${MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST}\` is not allowed for ${label}`;
+      }
+    } else if (isSensitiveLowerEnvLabel(label)) {
+      return `Blocked in lower-env: CSV default rule cannot be \`keep\` (unmasked) for ${label}`;
     }
   }
 

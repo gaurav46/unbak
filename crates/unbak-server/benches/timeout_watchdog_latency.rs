@@ -89,6 +89,7 @@ fn make_partition(
         started_at: (is_leased || is_completed).then_some(started_at),
         finished_at: is_completed.then(|| started_at + SignedDuration::from_secs(1)),
         attempt_history,
+        memory_limit_bytes: None,
     }
 }
 
@@ -158,6 +159,9 @@ fn make_active_run(
         clear_only: false,
         failure_reason: None,
         partitions,
+        diagnostic_logging: false,
+        diagnostic_expires_at: None,
+        diagnostic_reason: None,
     }
 }
 
@@ -202,6 +206,7 @@ async fn setup_seeded_store(
                 destination_namespace_format: None,
                 destination_table_prefix: None,
                 tag_ids: None,
+                memory_limit_bytes: None,
             },
         )
         .await

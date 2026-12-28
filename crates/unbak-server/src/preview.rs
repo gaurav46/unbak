@@ -16,29 +16,33 @@ use arrow_schema::{DataType, Field, Schema};
 use sha2::{Digest, Sha256};
 use unbak_core::{ColumnMeta, SecretBytes, Sensitive, TableId, TableMeta, Zeroizing};
 use unbak_deid::{
-    CategoricalProfiler, ContinuousProfiler, ContinuousProfilerConfig, DEFAULT_REFERENCE_DATE_DAYS,
-    DeidError, MICROS_PER_DAY, SemiStructuredFormat, cast_array, categorical_array,
-    categorical_array_partitioned, character_scramble_array, civil_from_days, constant_array,
-    continuous_arrays_partitioned, custom_categorical_array, date_shift_array, days_from_civil,
-    evaluate_template_row, fake_array_with_link_group, generalize_array,
+    CategoricalDpConfig, CategoricalDpStats, CategoricalProfiler, ContinuousProfiler,
+    ContinuousProfilerConfig, DEFAULT_REFERENCE_DATE_DAYS, DeidError, MICROS_PER_DAY,
+    SemiStructuredFormat, cast_array, categorical_array, categorical_array_partitioned,
+    character_scramble_array, civil_from_days, constant_array, continuous_arrays_partitioned,
+    custom_categorical_array, date_shift_array, days_from_civil, evaluate_template_row,
+    event_timestamps_sequence_arrays, fake_array_with_link_group, generalize_array, mask_csv_array,
     mask_semi_structured_array, noise_array, null_array, random_number_array, redact_array,
     regex_mask_array, sequential_integer_array, tokenize_array,
 };
 use unbak_keys::derive_hybrid_kek;
 use unbak_policy::{
-    ColumnPolicy, ColumnRule, DEFAULT_CONTINUOUS_EPSILON, DEFAULT_CONTINUOUS_MIN_PARTITION_SIZE,
-    DEFAULT_MAX_CATEGORICAL_DISTINCT, DEFAULT_MAX_CATEGORICAL_PARTITIONS, EntityBinding,
-    EntityType, EnvironmentTag, FakeKind, FiniteF64, GeneralizeMode, NoMatchFallback, NoiseMode,
-    ParseErrorFallback, ParsedConstant, PathMaskRule, PolicyCompiler, PolicySpec, PolicyState,
-    RegexMaskRule, RowPredicate, RowRule, TablePolicy, parse_constant_literal,
+    ColumnPolicy, ColumnRule, CsvIndexMaskRule, DEFAULT_CATEGORICAL_DP_EPSILON,
+    DEFAULT_CATEGORICAL_DP_MIN_CATEGORY_COUNT, DEFAULT_CONTINUOUS_EPSILON,
+    DEFAULT_CONTINUOUS_MIN_PARTITION_SIZE, DEFAULT_MAX_CATEGORICAL_DISTINCT,
+    DEFAULT_MAX_CATEGORICAL_PARTITIONS, EntityBinding, EntityType, EnvironmentTag, FakeKind,
+    FiniteF64, GeneralizeMode, NoMatchFallback, NoiseMode, ParseErrorFallback, ParsedConstant,
+    PathMaskRule, PolicyCompiler, PolicySpec, PolicyState, RegexMaskRule, RowPredicate, RowRule,
+    TablePolicy, parse_constant_literal,
 };
 use unbak_types::LogicalType;
 use uuid::Uuid;
 
 use crate::error::{Result, ServerError};
 use crate::models::{
-    CatalogColumnDto, CategoricalPartitionPreviewSummary, ClassificationLabel, ColumnAction,
-    ColumnPreviewResult, ContinuousCorrelationSummary, ContinuousDistributionPreviewSummary,
+    CatalogColumnDto, CategoricalDpPreviewSummary, CategoricalPartitionPreviewSummary,
+    ClassificationLabel, ColumnAction, ColumnPreviewResult, ContinuousCorrelationSummary,
+    ContinuousDistributionPreviewSummary, CsvDefaultRuleParam, CsvIndexRuleParam,
     MAX_PREVIEW_COLUMNS, MAX_PREVIEW_IDENTIFIER_BYTES, MAX_PREVIEW_REASON_BYTES,
     MAX_PREVIEW_ROW_FILTER_BYTES, MAX_PREVIEW_ROWS, MAX_PREVIEW_SAMPLES, PathRuleParam,
     PolicyColumnRule, PolicyEnvironment, PolicyPreviewRequest, PolicyPreviewResponse,
@@ -414,6 +418,8 @@ pub fn validate_preview_request(req: &PolicyPreviewRequest) -> Result<()> {
             col.action,
             ColumnAction::JsonMask
                 | ColumnAction::XmlMask
+                | ColumnAction::HtmlMask
+                | ColumnAction::CsvMask
                 | ColumnAction::RegexMask
                 | ColumnAction::Template
                 | ColumnAction::Algebraic
@@ -484,6 +490,8 @@ pub fn validate_preview_request(req: &PolicyPreviewRequest) -> Result<()> {
                 override_spec.action(),
                 ColumnAction::JsonMask
                     | ColumnAction::XmlMask
+                    | ColumnAction::HtmlMask
+                    | ColumnAction::CsvMask
                     | ColumnAction::RegexMask
                     | ColumnAction::Template
                     | ColumnAction::Algebraic
@@ -706,13 +714,23 @@ pub fn execute_policy_preview(
                 })
             })
     });
+    let has_event_sequence_target = target_columns.iter().any(|c| {
+        c.action == ColumnAction::EventTimestamps
+            && c.transform_params
+                .as_ref()
+                .and_then(|p| p.sequence_group.as_deref())
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+    });
 
     // Preserve legacy single-column behavior when `req.column` is set, no `row_filter` is active,
     // no `partition_by` sibling columns are required, no row-aligned `table_rows` are cached,
-    // per-column `column_samples` are available, and no target column uses `template`.
+    // per-column `column_samples` are available, and no target column uses `template` or a linked
+    // `event_timestamps` sequence group.
     if let Some(filter_col) = req.column.as_deref()
         && !target_has_partition_by
         && !has_template_target
+        && !has_event_sequence_target
         && row_filter_trimmed.is_none()
         && ctx.table_rows.as_ref().is_none_or(|t| t.rows().is_empty())
         && ctx.column_samples.contains_key(filter_col)
@@ -933,6 +951,17 @@ fn execute_row_aligned_preview(
     let (eval_columns, template_cycle_cols) =
         resolve_preview_eval_order(table_rule, target_columns);
     let target_col_set: BTreeSet<&str> = target_columns.iter().map(|c| c.column.as_str()).collect();
+    let mut precomputed_event_sequences = precompute_event_timestamp_sequences(
+        ctx,
+        table_rule,
+        table_ref,
+        &eval_columns,
+        matched_rows,
+        &filtered_rows,
+        &source_col_index,
+        &row_entity_keys,
+        req.row_rule_index,
+    )?;
     let mut evaluated_outputs: BTreeMap<String, Vec<Option<String>>> = BTreeMap::new();
     let mut results_by_col: BTreeMap<String, ColumnPreviewResult> = BTreeMap::new();
 
@@ -957,10 +986,66 @@ fn execute_row_aligned_preview(
 
         // Gather raw optional cell inputs for this column across all filtered rows.
         let col_idx_opt = source_col_index.get(col_rule.column.as_str()).copied();
+
+        if let Some(precomputed) = precomputed_event_sequences.remove(&col_rule.column) {
+            resolved.warnings.extend(precomputed.warnings);
+            let raw_opt_inputs = precomputed.raw_inputs;
+            let cell_outputs = precomputed.outputs;
+            let partition_summary = precomputed.partition_summary;
+
+            evaluated_outputs.insert(col_rule.column.clone(), cell_outputs.clone());
+
+            let mut col_samples = Vec::with_capacity(matched_rows);
+            for (r, preview_row) in preview_rows.iter_mut().enumerate().take(matched_rows) {
+                let input_opt = raw_opt_inputs.get(r).cloned().flatten();
+                let output_opt = cell_outputs.get(r).cloned().flatten();
+                preview_row.cells.insert(
+                    col_rule.column.clone(),
+                    PreviewRowCell {
+                        input: input_opt.clone(),
+                        output: output_opt.clone(),
+                        overridden: false,
+                        dropped: false,
+                    },
+                );
+                col_samples.push(PreviewSamplePair {
+                    input: input_opt.unwrap_or_else(|| "NULL".to_owned()),
+                    output: output_opt,
+                });
+            }
+
+            if target_col_set.contains(col_rule.column.as_str()) {
+                let col_sample_source = if ctx.table_rows.is_some() && col_idx_opt.is_some() {
+                    sample_source
+                } else {
+                    PreviewSampleSource::Synthetic
+                };
+                results_by_col.insert(
+                    col_rule.column.clone(),
+                    ColumnPreviewResult {
+                        column: col_rule.column.clone(),
+                        action: resolved.action,
+                        classification: resolved.effective_classification,
+                        logical_type: resolved.raw_logical_type.to_owned(),
+                        key_name: resolved.key_name,
+                        sample_source: col_sample_source,
+                        samples: col_samples,
+                        dropped: false,
+                        warnings: resolved.warnings,
+                        partition_summary,
+                        dp_summary: None,
+                        continuous_summary: None,
+                    },
+                );
+            }
+            continue;
+        }
         let fallback_synth: Vec<String> = if col_idx_opt.is_none() {
             match resolved.action {
                 ColumnAction::JsonMask => synthesize_json_preview_samples(),
                 ColumnAction::XmlMask => synthesize_xml_preview_samples(),
+                ColumnAction::HtmlMask => synthesize_html_preview_samples(),
+                ColumnAction::CsvMask => synthesize_csv_preview_samples(),
                 ColumnAction::RegexMask => synthesize_regex_preview_samples(),
                 _ => synthesize_preview_samples(
                     &col_rule.column,
@@ -1138,6 +1223,7 @@ fn execute_row_aligned_preview(
                         &one_input,
                         &one_ek,
                         &mut resolved.warnings,
+                        None,
                     )?;
                     if let Some(pair) = pairs.into_iter().next() {
                         cell_outputs[r] = pair.output;
@@ -1201,6 +1287,7 @@ fn execute_row_aligned_preview(
 
         let mut partition_summary: Option<CategoricalPartitionPreviewSummary> = None;
         let mut continuous_summary: Option<ContinuousDistributionPreviewSummary> = None;
+        let mut dp_summary: Option<CategoricalDpPreviewSummary> = None;
 
         if !base_inputs.is_empty() {
             let pairs = if let ColumnRule::Categorical {
@@ -1208,11 +1295,14 @@ fn execute_row_aligned_preview(
                 max_categories,
                 partition_by,
                 max_partitions,
+                differential_privacy,
+                dp_epsilon,
+                dp_min_category_count,
                 ..
             } = &resolved.rule
-                && !partition_by.is_empty()
+                && (!partition_by.is_empty() || *differential_privacy)
             {
-                let (pairs, summary) = apply_partitioned_categorical_preview(
+                let (pairs, p_summary, d_summary) = apply_categorical_preview(
                     ctx.policy_id,
                     table_ref,
                     &col_rule.column,
@@ -1221,6 +1311,38 @@ fn execute_row_aligned_preview(
                     *max_categories,
                     partition_by,
                     *max_partitions,
+                    *differential_privacy,
+                    *dp_epsilon,
+                    *dp_min_category_count,
+                    &base_inputs,
+                    &base_entity_keys,
+                    &base_row_positions,
+                    &filtered_rows,
+                    &source_col_index,
+                    &mut resolved.warnings,
+                )?;
+                partition_summary = p_summary;
+                dp_summary = d_summary;
+                pairs
+            } else if let ColumnRule::EventTimestamps {
+                key_ref,
+                partition_by,
+                max_partitions,
+                preserve_nulls,
+                ..
+            } = &resolved.rule
+                && !partition_by.is_empty()
+            {
+                let (pairs, summary) = apply_partitioned_event_timestamps_preview(
+                    ctx.policy_id,
+                    table_ref,
+                    &col_rule.column,
+                    &resolved.logical_type,
+                    &resolved.entity_type,
+                    key_ref.as_deref(),
+                    partition_by,
+                    *max_partitions,
+                    *preserve_nulls,
                     &base_inputs,
                     &base_entity_keys,
                     &base_row_positions,
@@ -1281,6 +1403,7 @@ fn execute_row_aligned_preview(
                     &base_inputs,
                     &base_entity_keys,
                     &mut resolved.warnings,
+                    None,
                 )?
             };
             for (pos, pair) in base_row_positions.into_iter().zip(pairs) {
@@ -1314,7 +1437,11 @@ fn execute_row_aligned_preview(
                 sample_source
             } else if !matches!(
                 resolved.action,
-                ColumnAction::JsonMask | ColumnAction::XmlMask | ColumnAction::RegexMask
+                ColumnAction::JsonMask
+                    | ColumnAction::XmlMask
+                    | ColumnAction::HtmlMask
+                    | ColumnAction::CsvMask
+                    | ColumnAction::RegexMask
             ) {
                 ctx.column_samples
                     .get(&col_rule.column)
@@ -1338,6 +1465,7 @@ fn execute_row_aligned_preview(
                     warnings: resolved.warnings,
                     partition_summary,
                     continuous_summary,
+                    dp_summary,
                 },
             );
         }
@@ -1362,16 +1490,326 @@ fn execute_row_aligned_preview(
     })
 }
 
+struct PrecomputedEventTimestampCol {
+    raw_inputs: Vec<Option<String>>,
+    outputs: Vec<Option<String>>,
+    partition_summary: Option<CategoricalPartitionPreviewSummary>,
+    warnings: Vec<String>,
+}
+
+fn synthesize_event_sequence_stage_samples(
+    stage_index: usize,
+    row_count: usize,
+    logical_type: &LogicalType,
+) -> Vec<Option<String>> {
+    // Realistic monotonically ordered synthetic timestamps for preview when cached rows lack
+    // the column (e.g., stage 0 = admit, stage 1 = triage, stage 2 = discharge).
+    let base_day = days_from_civil(2025, 2, 14);
+    let is_date = matches!(logical_type, LogicalType::Date32);
+    let stage_step_mins: i64 = match stage_index {
+        0 => 0,
+        1 => 25,
+        2 => 390,
+        n => i64::try_from(n).unwrap_or(3) * 180,
+    };
+    (0..row_count)
+        .map(|r| {
+            let row_i = i64::try_from(r).unwrap_or(0);
+            if is_date {
+                let day = base_day
+                    + i32::try_from(row_i * 3 + i64::try_from(stage_index).unwrap_or(0))
+                        .unwrap_or(0);
+                let (y, m, d) = civil_from_days(day);
+                Some(format!("{y:04}-{m:02}-{d:02}"))
+            } else {
+                let total_mins = 8 * 60 + 12 + row_i * 95 + stage_step_mins + (row_i % 3) * 17;
+                let extra_days = total_mins.div_euclid(24 * 60);
+                let mins_in_day = total_mins.rem_euclid(24 * 60);
+                let day = base_day + i32::try_from(extra_days).unwrap_or(0);
+                let (y, m, d) = civil_from_days(day);
+                let hh = mins_in_day / 60;
+                let mm = mins_in_day % 60;
+                Some(format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:00Z"))
+            }
+        })
+        .collect()
+}
+
+fn build_temporal_array_opt(
+    inputs: &[Option<String>],
+    logical_type: &LogicalType,
+) -> Option<ArrayRef> {
+    let want_timestamp = matches!(
+        logical_type,
+        LogicalType::TimestampMicrosecond | LogicalType::TimestampNanosecond
+    ) || inputs
+        .iter()
+        .flatten()
+        .any(|s| s.contains('T') || s.contains(' '));
+
+    if want_timestamp {
+        let mut micros = Vec::with_capacity(inputs.len());
+        for opt in inputs {
+            match opt {
+                Some(s) => micros.push(Some(parse_iso_timestamp_micros(s)?)),
+                None => micros.push(None),
+            }
+        }
+        Some(Arc::new(TimestampMicrosecondArray::from(micros)))
+    } else {
+        let mut days = Vec::with_capacity(inputs.len());
+        for opt in inputs {
+            match opt {
+                Some(s) => days.push(Some(parse_iso_date_days(s)?)),
+                None => days.push(None),
+            }
+        }
+        Some(Arc::new(Date32Array::from(days)))
+    }
+}
+
 #[expect(clippy::too_many_arguments)]
-fn apply_partitioned_categorical_preview(
+fn precompute_event_timestamp_sequences(
+    ctx: &PolicyPreviewContext,
+    table_rule: &PolicyTableRule,
+    table_ref: &str,
+    eval_columns: &[&PolicyColumnRule],
+    matched_rows: usize,
+    filtered_rows: &[&Vec<Option<String>>],
+    source_col_index: &BTreeMap<&str, usize>,
+    row_entity_keys: &[Option<Sensitive<String>>],
+    row_rule_index: Option<usize>,
+) -> Result<BTreeMap<String, PrecomputedEventTimestampCol>> {
+    let mut result = BTreeMap::new();
+    if matched_rows == 0 {
+        return Ok(result);
+    }
+
+    // Collect sequence groups present among evaluated columns, pulling in all sibling stages
+    // from `table_rule.columns` in the same sequence group so chronological ordering is preserved.
+    let mut active_groups: BTreeSet<String> = BTreeSet::new();
+    for col in eval_columns {
+        if col.action == ColumnAction::EventTimestamps
+            && let Some(group) = col
+                .transform_params
+                .as_ref()
+                .and_then(|p| p.sequence_group.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            active_groups.insert(group.to_owned());
+        }
+    }
+
+    for group_name in active_groups {
+        let mut stages: Vec<(u16, &PolicyColumnRule)> = table_rule
+            .columns
+            .iter()
+            .filter_map(|col| {
+                if col.action != ColumnAction::EventTimestamps {
+                    return None;
+                }
+                let params = col.transform_params.as_ref()?;
+                let g = params.sequence_group.as_deref()?.trim();
+                if g != group_name {
+                    return None;
+                }
+                let order = params.sequence_order.unwrap_or(1);
+                Some((order, col))
+            })
+            .collect();
+        stages.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.column.cmp(&b.1.column)));
+        if stages.is_empty() {
+            continue;
+        }
+
+        let first_col = stages[0].1;
+        let first_resolved =
+            resolve_preview_column(ctx, table_rule, table_ref, first_col, row_rule_index);
+        let (partition_by, max_partitions, key_ref, preserve_nulls) = match &first_resolved.rule {
+            ColumnRule::EventTimestamps {
+                partition_by,
+                max_partitions,
+                key_ref,
+                preserve_nulls,
+                ..
+            } => (
+                partition_by.clone(),
+                *max_partitions,
+                key_ref.clone(),
+                *preserve_nulls,
+            ),
+            _ => (Vec::new(), None, None, true),
+        };
+
+        let mut group_warnings: Vec<String> = Vec::new();
+        let mut raw_stage_inputs: Vec<Vec<Option<String>>> = Vec::with_capacity(stages.len());
+        let mut stage_arrays: Vec<ArrayRef> = Vec::with_capacity(stages.len());
+        let mut parse_failed = false;
+
+        for (stage_idx, (_, stage_col)) in stages.iter().enumerate() {
+            let resolved =
+                resolve_preview_column(ctx, table_rule, table_ref, stage_col, row_rule_index);
+            let col_inputs: Vec<Option<String>> =
+                if let Some(&ci) = source_col_index.get(stage_col.column.as_str()) {
+                    (0..matched_rows)
+                        .map(|r| filtered_rows[r].get(ci).cloned().flatten())
+                        .collect()
+                } else {
+                    synthesize_event_sequence_stage_samples(
+                        stage_idx,
+                        matched_rows,
+                        &resolved.logical_type,
+                    )
+                };
+            match build_temporal_array_opt(&col_inputs, &resolved.logical_type) {
+                Some(arr) => {
+                    stage_arrays.push(arr);
+                    raw_stage_inputs.push(col_inputs);
+                }
+                None => {
+                    group_warnings.push(format!(
+                        "event_timestamps sequence `{group_name}` column `{}` inputs could not be parsed as dates/timestamps",
+                        stage_col.column
+                    ));
+                    raw_stage_inputs.push(col_inputs);
+                    parse_failed = true;
+                }
+            }
+        }
+
+        if parse_failed {
+            for (idx, (_, stage_col)) in stages.iter().enumerate() {
+                result.insert(
+                    stage_col.column.clone(),
+                    PrecomputedEventTimestampCol {
+                        raw_inputs: raw_stage_inputs[idx].clone(),
+                        outputs: vec![None; matched_rows],
+                        partition_summary: None,
+                        warnings: group_warnings.clone(),
+                    },
+                );
+            }
+            continue;
+        }
+
+        let mut partition_arrays: Vec<ArrayRef> = Vec::with_capacity(partition_by.len());
+        for part_col in &partition_by {
+            let Some(&ci) = source_col_index.get(part_col.as_str()) else {
+                group_warnings.push(format!(
+                    "preview partition column `{part_col}` is not available in cached sample rows; using synthetic partition values"
+                ));
+                let synth: Vec<Option<String>> = (0..matched_rows)
+                    .map(|r| Some(format!("group_{}", r % 3)))
+                    .collect();
+                partition_arrays.push(Arc::new(StringArray::from(synth)));
+                continue;
+            };
+            let values: Vec<Option<String>> = (0..matched_rows)
+                .map(|r| filtered_rows[r].get(ci).cloned().flatten())
+                .collect();
+            partition_arrays.push(Arc::new(StringArray::from(values)));
+        }
+
+        let stage_refs: Vec<&dyn Array> = stage_arrays.iter().map(Arc::as_ref).collect();
+        let partition_refs: Vec<&dyn Array> = partition_arrays.iter().map(Arc::as_ref).collect();
+        let effective_max_partitions = max_partitions.unwrap_or(DEFAULT_MAX_CATEGORICAL_PARTITIONS);
+
+        let col_names: Vec<&str> = stages.iter().map(|(_, c)| c.column.as_str()).collect();
+        let preserve_flags: Vec<bool> = stages
+            .iter()
+            .map(|(_, c)| {
+                c.transform_params
+                    .as_ref()
+                    .and_then(|p| p.preserve_nulls)
+                    .unwrap_or(preserve_nulls)
+            })
+            .collect();
+        let key_scope = format!("sequence_group:{group_name}");
+        let key =
+            derive_optional_preview_key(ctx.policy_id, table_ref, &key_scope, key_ref.as_deref())?;
+        let stage_keys: Vec<Option<&SecretBytes>> = vec![key.as_ref(); stages.len()];
+
+        match event_timestamps_sequence_arrays(
+            &col_names,
+            &stage_refs,
+            &partition_refs,
+            Some(effective_max_partitions),
+            &preserve_flags,
+            &first_resolved.entity_type,
+            Some(row_entity_keys),
+            &stage_keys,
+        ) {
+            Ok((out_arrays, stats)) => {
+                let partition_summary = if partition_by.is_empty() {
+                    None
+                } else {
+                    if stats.observed_partitions.saturating_mul(10)
+                        >= effective_max_partitions.saturating_mul(8)
+                    {
+                        group_warnings.push(format!(
+                            "preview observed {} of {} max_partitions on sequence `{group_name}`; consider reducing partition columns or increasing max_partitions",
+                            stats.observed_partitions, effective_max_partitions
+                        ));
+                    }
+                    Some(CategoricalPartitionPreviewSummary {
+                        observed_partitions: stats.observed_partitions,
+                        max_partitions: effective_max_partitions,
+                        largest_group_size: usize::try_from(stats.largest_group_size)
+                            .unwrap_or(usize::MAX),
+                        smallest_group_size: usize::try_from(stats.smallest_group_size)
+                            .unwrap_or(usize::MAX),
+                    })
+                };
+                for (idx, (_, stage_col)) in stages.iter().enumerate() {
+                    let out_arr = out_arrays[idx].as_ref();
+                    let outputs: Vec<Option<String>> = (0..matched_rows)
+                        .map(|r| format_array_value(out_arr, r))
+                        .collect();
+                    result.insert(
+                        stage_col.column.clone(),
+                        PrecomputedEventTimestampCol {
+                            raw_inputs: raw_stage_inputs[idx].clone(),
+                            outputs,
+                            partition_summary,
+                            warnings: group_warnings.clone(),
+                        },
+                    );
+                }
+            }
+            Err(err) => {
+                group_warnings.push(format!(
+                    "preview event_timestamps failed for sequence `{group_name}`: {err}"
+                ));
+                for (idx, (_, stage_col)) in stages.iter().enumerate() {
+                    result.insert(
+                        stage_col.column.clone(),
+                        PrecomputedEventTimestampCol {
+                            raw_inputs: raw_stage_inputs[idx].clone(),
+                            outputs: vec![None; matched_rows],
+                            partition_summary: None,
+                            warnings: group_warnings.clone(),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(result)
+}
+
+#[expect(clippy::too_many_arguments)]
+fn apply_partitioned_event_timestamps_preview(
     policy_id: Uuid,
     table_ref: &str,
     column: &str,
+    logical_type: &LogicalType,
     entity_type: &EntityType,
     key_ref: Option<&str>,
-    max_categories: Option<usize>,
     partition_by: &[String],
     max_partitions: Option<usize>,
+    preserve_nulls: bool,
     inputs: &[String],
     entity_keys: &[Option<Sensitive<String>>],
     row_positions: &[usize],
@@ -1381,6 +1819,130 @@ fn apply_partitioned_categorical_preview(
 ) -> Result<(
     Vec<PreviewSamplePair>,
     Option<CategoricalPartitionPreviewSummary>,
+)> {
+    let key = derive_optional_preview_key(policy_id, table_ref, column, key_ref)?;
+    let Some(arr) = build_temporal_array(inputs, logical_type) else {
+        warnings.push(format!(
+            "event_timestamps expects date or timestamp values; `{column}` inputs could not be parsed as dates"
+        ));
+        return Ok((pair_inputs_with_null_outputs(inputs), None));
+    };
+
+    let mut partition_arrays: Vec<ArrayRef> = Vec::with_capacity(partition_by.len());
+    for part_col in partition_by {
+        let Some(&ci) = source_col_index.get(part_col.as_str()) else {
+            warnings.push(format!(
+                "preview partition column `{part_col}` is not available in cached sample rows; using synthetic partition values"
+            ));
+            let synth: Vec<Option<String>> = row_positions
+                .iter()
+                .map(|&r| Some(format!("group_{}", r % 3)))
+                .collect();
+            partition_arrays.push(Arc::new(StringArray::from(synth)));
+            continue;
+        };
+        let values: Vec<Option<String>> = row_positions
+            .iter()
+            .map(|&r| filtered_rows[r].get(ci).cloned().flatten())
+            .collect();
+        partition_arrays.push(Arc::new(StringArray::from(values)));
+    }
+
+    let partition_refs: Vec<&dyn Array> = partition_arrays.iter().map(Arc::as_ref).collect();
+    let effective_max_partitions = max_partitions.unwrap_or(DEFAULT_MAX_CATEGORICAL_PARTITIONS);
+
+    match event_timestamps_sequence_arrays(
+        &[column],
+        &[arr.as_ref()],
+        &partition_refs,
+        Some(effective_max_partitions),
+        &[preserve_nulls],
+        entity_type,
+        Some(entity_keys),
+        &[key.as_ref()],
+    ) {
+        Ok((mut outs, stats)) => {
+            let summary = CategoricalPartitionPreviewSummary {
+                observed_partitions: stats.observed_partitions,
+                max_partitions: effective_max_partitions,
+                largest_group_size: usize::try_from(stats.largest_group_size).unwrap_or(usize::MAX),
+                smallest_group_size: usize::try_from(stats.smallest_group_size)
+                    .unwrap_or(usize::MAX),
+            };
+            if stats.observed_partitions.saturating_mul(10)
+                >= effective_max_partitions.saturating_mul(8)
+            {
+                warnings.push(format!(
+                    "preview observed {} of {} max_partitions on column `{column}`; consider reducing partition columns or increasing max_partitions",
+                    stats.observed_partitions, effective_max_partitions
+                ));
+            }
+            let out = outs.pop().unwrap_or_else(|| Arc::clone(&arr));
+            Ok((pair_inputs_and_outputs(inputs, out.as_ref()), Some(summary)))
+        }
+        Err(err) => {
+            warnings.push(format!("preview event_timestamps failed: {err}"));
+            Ok((pair_inputs_with_null_outputs(inputs), None))
+        }
+    }
+}
+
+fn push_categorical_dp_warnings(
+    column: &str,
+    stats: CategoricalDpStats,
+    warnings: &mut Vec<String>,
+) {
+    if stats.surviving_categories == 0 {
+        warnings.push(format!(
+            "differential privacy suppressed all categories on column `{column}` (effective_threshold={}); output will be NULL — consider using `tokenize`, `fake`, or `custom_categorical` instead",
+            stats.effective_threshold
+        ));
+    } else if stats.surviving_categories == 1 {
+        warnings.push(format!(
+            "differential privacy left only 1 surviving category on column `{column}` (effective_threshold={}); resampled output collapses to a single value — consider using `tokenize`, `fake`, or `custom_categorical` instead",
+            stats.effective_threshold
+        ));
+    }
+}
+
+fn build_categorical_dp_summary(
+    column: &str,
+    stats: CategoricalDpStats,
+    min_category_count: usize,
+    warnings: &mut Vec<String>,
+) -> CategoricalDpPreviewSummary {
+    push_categorical_dp_warnings(column, stats, warnings);
+    CategoricalDpPreviewSummary {
+        surviving_categories: stats.surviving_categories,
+        min_category_count,
+        effective_threshold: stats.effective_threshold,
+        unsuitable: stats.surviving_categories <= 1,
+    }
+}
+
+#[expect(clippy::too_many_arguments, clippy::too_many_lines)]
+fn apply_categorical_preview(
+    policy_id: Uuid,
+    table_ref: &str,
+    column: &str,
+    entity_type: &EntityType,
+    key_ref: Option<&str>,
+    max_categories: Option<usize>,
+    partition_by: &[String],
+    max_partitions: Option<usize>,
+    differential_privacy: bool,
+    dp_epsilon: Option<FiniteF64>,
+    dp_min_category_count: Option<usize>,
+    inputs: &[String],
+    entity_keys: &[Option<Sensitive<String>>],
+    row_positions: &[usize],
+    filtered_rows: &[&Vec<Option<String>>],
+    source_col_index: &BTreeMap<&str, usize>,
+    warnings: &mut Vec<String>,
+) -> Result<(
+    Vec<PreviewSamplePair>,
+    Option<CategoricalPartitionPreviewSummary>,
+    Option<CategoricalDpPreviewSummary>,
 )> {
     let key = match key_ref {
         Some(kr) => Some(derive_ephemeral_preview_key(
@@ -1426,23 +1988,57 @@ fn apply_partitioned_categorical_preview(
                 output: None,
             })
             .collect();
-        return Ok((empty_pairs, None));
+        return Ok((empty_pairs, None, None));
     }
 
-    let profile = profiler.finish();
-    let stats = profile.partition_stats();
-    let summary = CategoricalPartitionPreviewSummary {
-        observed_partitions: stats.observed_partitions,
-        max_partitions: effective_max_partitions,
-        largest_group_size: usize::try_from(stats.largest_group_size).unwrap_or(usize::MAX),
-        smallest_group_size: usize::try_from(stats.smallest_group_size).unwrap_or(usize::MAX),
+    let effective_min_count =
+        dp_min_category_count.unwrap_or(DEFAULT_CATEGORICAL_DP_MIN_CATEGORY_COUNT);
+    let profile = if differential_privacy {
+        let dp_cfg = CategoricalDpConfig {
+            epsilon: dp_epsilon.map_or(DEFAULT_CATEGORICAL_DP_EPSILON, FiniteF64::get),
+            min_category_count: effective_min_count,
+        };
+        match profiler.finish_with_dp(column, dp_cfg, Some(entity_type), key.as_ref()) {
+            Ok(p) => p,
+            Err(err) => {
+                warnings.push(format!("preview categorical DP profiling failed: {err}"));
+                let empty_pairs = inputs
+                    .iter()
+                    .map(|input| PreviewSamplePair {
+                        input: input.clone(),
+                        output: None,
+                    })
+                    .collect();
+                return Ok((empty_pairs, None, None));
+            }
+        }
+    } else {
+        profiler.finish()
     };
-    if stats.observed_partitions.saturating_mul(10) >= effective_max_partitions.saturating_mul(8) {
-        warnings.push(format!(
-            "preview observed {} of {} max_partitions on column `{column}`; consider reducing partition columns or increasing max_partitions",
-            stats.observed_partitions, effective_max_partitions
-        ));
-    }
+
+    let partition_summary = if partition_by.is_empty() || differential_privacy {
+        None
+    } else {
+        let stats = profile.partition_stats();
+        if stats.observed_partitions.saturating_mul(10)
+            >= effective_max_partitions.saturating_mul(8)
+        {
+            warnings.push(format!(
+                "preview observed {} of {} max_partitions on column `{column}`; consider reducing partition columns or increasing max_partitions",
+                stats.observed_partitions, effective_max_partitions
+            ));
+        }
+        Some(CategoricalPartitionPreviewSummary {
+            observed_partitions: stats.observed_partitions,
+            max_partitions: effective_max_partitions,
+            largest_group_size: usize::try_from(stats.largest_group_size).unwrap_or(usize::MAX),
+            smallest_group_size: usize::try_from(stats.smallest_group_size).unwrap_or(usize::MAX),
+        })
+    };
+
+    let dp_summary = profile.dp_stats().map(|dp_stats| {
+        build_categorical_dp_summary(column, dp_stats, effective_min_count, warnings)
+    });
 
     match categorical_array_partitioned(
         column,
@@ -1453,7 +2049,11 @@ fn apply_partitioned_categorical_preview(
         Some(entity_keys),
         key.as_ref(),
     ) {
-        Ok(out) => Ok((pair_inputs_and_outputs(inputs, out.as_ref()), Some(summary))),
+        Ok(out) => Ok((
+            pair_inputs_and_outputs(inputs, out.as_ref()),
+            partition_summary,
+            dp_summary,
+        )),
         Err(err) => {
             warnings.push(format!("preview categorical failed: {err}"));
             let empty_pairs = inputs
@@ -1463,7 +2063,7 @@ fn apply_partitioned_categorical_preview(
                     output: None,
                 })
                 .collect();
-            Ok((empty_pairs, Some(summary)))
+            Ok((empty_pairs, partition_summary, dp_summary))
         }
     }
 }
@@ -1495,9 +2095,17 @@ fn apply_continuous_preview(
     Vec<PreviewSamplePair>,
     Option<ContinuousDistributionPreviewSummary>,
 )> {
+    let group_label = link_group
+        .map(str::trim)
+        .filter(|g| !g.is_empty())
+        .unwrap_or(column);
+
     let key = match key_ref {
         Some(kr) => Some(derive_ephemeral_preview_key(
-            policy_id, table_ref, column, kr,
+            policy_id,
+            table_ref,
+            group_label,
+            kr,
         )?),
         None => None,
     };
@@ -1657,10 +2265,6 @@ fn apply_continuous_preview(
         correlations,
     };
 
-    let group_label = link_group
-        .map(str::trim)
-        .filter(|g| !g.is_empty())
-        .unwrap_or(column);
     match continuous_arrays_partitioned(
         group_label,
         &array_refs,
@@ -1987,6 +2591,8 @@ fn resolve_source_table_rows<'a>(
         let vals = match col_rule.map(|c| c.action) {
             Some(ColumnAction::JsonMask) => synthesize_json_preview_samples(),
             Some(ColumnAction::XmlMask) => synthesize_xml_preview_samples(),
+            Some(ColumnAction::HtmlMask) => synthesize_html_preview_samples(),
+            Some(ColumnAction::CsvMask) => synthesize_csv_preview_samples(),
             Some(ColumnAction::RegexMask) => synthesize_regex_preview_samples(),
             _ => {
                 if let Some(cached_col) = ctx.column_samples.get(name) {
@@ -2332,6 +2938,8 @@ fn preview_single_column(
             match resolved.action {
                 ColumnAction::JsonMask => synthesize_json_preview_samples(),
                 ColumnAction::XmlMask => synthesize_xml_preview_samples(),
+                ColumnAction::HtmlMask => synthesize_html_preview_samples(),
+                ColumnAction::CsvMask => synthesize_csv_preview_samples(),
                 ColumnAction::RegexMask => synthesize_regex_preview_samples(),
                 _ => synthesize_preview_samples(
                     &col_rule.column,
@@ -2342,6 +2950,7 @@ fn preview_single_column(
         ),
     };
 
+    let mut dp_summary: Option<CategoricalDpPreviewSummary> = None;
     let samples = if resolved.action == ColumnAction::Drop {
         raw_inputs
             .into_iter()
@@ -2361,6 +2970,7 @@ fn preview_single_column(
             resolved.key_name.as_deref(),
             &raw_inputs,
             &mut resolved.warnings,
+            Some(&mut dp_summary),
         )?
     };
 
@@ -2376,6 +2986,7 @@ fn preview_single_column(
         warnings: resolved.warnings,
         partition_summary: None,
         continuous_summary: None,
+        dp_summary,
     })
 }
 
@@ -2391,7 +3002,8 @@ fn effective_key_name_for_parts(
         | ColumnAction::Categorical
         | ColumnAction::CustomCategorical
         | ColumnAction::RandomNumber
-        | ColumnAction::Continuous => params.and_then(|p| p.consistent).unwrap_or(false),
+        | ColumnAction::Continuous
+        | ColumnAction::EventTimestamps => params.and_then(|p| p.consistent).unwrap_or(false),
         _ => false,
     };
     if keyed {
@@ -2643,6 +3255,9 @@ fn to_policy_scalar_rule(
                 max_categories: params.and_then(|p| p.max_categories),
                 partition_by,
                 max_partitions: params.and_then(|p| p.max_partitions),
+                differential_privacy: params.and_then(|p| p.differential_privacy).unwrap_or(false),
+                dp_epsilon: params.and_then(|p| p.dp_epsilon),
+                dp_min_category_count: params.and_then(|p| p.dp_min_category_count),
             }
         }
         ColumnAction::CustomCategorical => {
@@ -2746,9 +3361,37 @@ fn to_policy_scalar_rule(
                 preserve_nulls: params.and_then(|p| p.preserve_nulls).unwrap_or(true),
             }
         }
-        ColumnAction::JsonMask | ColumnAction::XmlMask | ColumnAction::RegexMask => {
-            ColumnRule::Null
+        ColumnAction::EventTimestamps => {
+            let consistent = params.and_then(|p| p.consistent).unwrap_or(false);
+            let partition_by = params
+                .and_then(|p| p.partition_by.as_ref())
+                .map(|cols| {
+                    cols.iter()
+                        .map(|c| c.trim().to_owned())
+                        .filter(|c| !c.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            ColumnRule::EventTimestamps {
+                sequence_group: params
+                    .and_then(|p| p.sequence_group.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                sequence_order: params.and_then(|p| p.sequence_order),
+                partition_by,
+                max_partitions: params.and_then(|p| p.max_partitions),
+                consistent,
+                key_ref: consistent.then_some(key_ref),
+                consistent_with: if consistent { consistent_with } else { None },
+                preserve_nulls: params.and_then(|p| p.preserve_nulls).unwrap_or(true),
+            }
         }
+        ColumnAction::JsonMask
+        | ColumnAction::XmlMask
+        | ColumnAction::HtmlMask
+        | ColumnAction::CsvMask
+        | ColumnAction::RegexMask => ColumnRule::Null,
     }
 }
 
@@ -2802,6 +3445,46 @@ fn to_policy_path_rule(sub: &PathRuleParam, entity_type: &EntityType) -> PathMas
     }
 }
 
+fn to_policy_csv_index_rule(sub: &CsvIndexRuleParam, entity_type: &EntityType) -> CsvIndexMaskRule {
+    let key_ref = sub
+        .key_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_PREVIEW_KEY_NAME)
+        .to_owned();
+    let rule = to_policy_scalar_rule(
+        sub.action,
+        sub.transform_params.as_deref(),
+        &format!("csv_field_{}", sub.index),
+        &LogicalType::Utf8,
+        entity_type,
+        key_ref,
+    );
+    CsvIndexMaskRule {
+        index: sub.index,
+        rule: Box::new(rule),
+    }
+}
+
+fn to_policy_csv_default_rule(sub: &CsvDefaultRuleParam, entity_type: &EntityType) -> ColumnRule {
+    let key_ref = sub
+        .key_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_PREVIEW_KEY_NAME)
+        .to_owned();
+    to_policy_scalar_rule(
+        sub.action,
+        sub.transform_params.as_deref(),
+        "csv_default",
+        &LogicalType::Utf8,
+        entity_type,
+        key_ref,
+    )
+}
+
 fn to_policy_rule_from_parts(
     action: ColumnAction,
     params: Option<&TransformParams>,
@@ -2842,6 +3525,51 @@ fn to_policy_rule_from_parts(
                 .and_then(|p| p.on_parse_error)
                 .unwrap_or(ParseErrorFallback::Null),
         },
+        ColumnAction::HtmlMask => ColumnRule::HtmlMask {
+            path_rules: params
+                .and_then(|p| p.path_rules.as_ref())
+                .map(|rules| {
+                    rules
+                        .iter()
+                        .map(|sub| to_policy_path_rule(sub, entity_type))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            on_parse_error: params
+                .and_then(|p| p.on_parse_error)
+                .unwrap_or(ParseErrorFallback::Null),
+        },
+        ColumnAction::CsvMask => {
+            let delimiter = params
+                .and_then(|p| p.delimiter.as_deref())
+                .and_then(|s| s.chars().next())
+                .unwrap_or(',');
+            let quote_char = match params.and_then(|p| p.quote_char.as_deref()) {
+                None => Some('"'),
+                Some("") => None,
+                Some(s) => s.chars().next(),
+            };
+            ColumnRule::CsvMask {
+                delimiter,
+                quote_char,
+                preserve_quotes: params.and_then(|p| p.preserve_quotes).unwrap_or(true),
+                index_rules: params
+                    .and_then(|p| p.index_rules.as_ref())
+                    .map(|rules| {
+                        rules
+                            .iter()
+                            .map(|sub| to_policy_csv_index_rule(sub, entity_type))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                default_rule: params
+                    .and_then(|p| p.default_rule.as_deref())
+                    .map(|sub| Box::new(to_policy_csv_default_rule(sub, entity_type))),
+                on_parse_error: params
+                    .and_then(|p| p.on_parse_error)
+                    .unwrap_or(ParseErrorFallback::Null),
+            }
+        }
         ColumnAction::RegexMask => ColumnRule::RegexMask {
             regex_rules: params
                 .and_then(|p| p.regex_rules.as_ref())
@@ -3281,6 +4009,7 @@ fn apply_preview_transform(
     effective_key_name: Option<&str>,
     inputs: &[String],
     warnings: &mut Vec<String>,
+    dp_summary_out: Option<&mut Option<CategoricalDpPreviewSummary>>,
 ) -> Result<Vec<PreviewSamplePair>> {
     let entity_keys = preview_entity_keys(inputs);
     apply_preview_transform_with_entity_keys(
@@ -3294,6 +4023,7 @@ fn apply_preview_transform(
         inputs,
         &entity_keys,
         warnings,
+        dp_summary_out,
     )
 }
 
@@ -3309,6 +4039,7 @@ fn apply_preview_transform_with_entity_keys(
     inputs: &[String],
     entity_keys: &[Option<Sensitive<String>>],
     warnings: &mut Vec<String>,
+    dp_summary_out: Option<&mut Option<CategoricalDpPreviewSummary>>,
 ) -> Result<Vec<PreviewSamplePair>> {
     if inputs.is_empty() {
         return Ok(Vec::new());
@@ -3454,11 +4185,15 @@ fn apply_preview_transform_with_entity_keys(
         | ColumnRule::XmlMask {
             path_rules,
             on_parse_error,
+        }
+        | ColumnRule::HtmlMask {
+            path_rules,
+            on_parse_error,
         } => {
-            let format = if matches!(rule, ColumnRule::JsonMask { .. }) {
-                SemiStructuredFormat::Json
-            } else {
-                SemiStructuredFormat::Xml
+            let format = match rule {
+                ColumnRule::JsonMask { .. } => SemiStructuredFormat::Json,
+                ColumnRule::HtmlMask { .. } => SemiStructuredFormat::Html,
+                _ => SemiStructuredFormat::Xml,
             };
             let keys = derive_sub_rule_preview_keys(
                 policy_id,
@@ -3492,6 +4227,56 @@ fn apply_preview_transform_with_entity_keys(
                 }
                 Err(err) => {
                     warnings.push(format!("preview {}_mask failed: {err}", format.as_str()));
+                    Ok(pair_inputs_with_null_outputs(inputs))
+                }
+            }
+        }
+        ColumnRule::CsvMask {
+            delimiter,
+            quote_char,
+            preserve_quotes,
+            index_rules,
+            default_rule,
+            on_parse_error,
+        } => {
+            let keys = derive_sub_rule_preview_keys(
+                policy_id,
+                table_ref,
+                column,
+                index_rules
+                    .iter()
+                    .map(|sub| sub.rule.as_ref())
+                    .chain(default_rule.as_deref()),
+            )?;
+            let arr: ArrayRef = Arc::new(StringArray::from(inputs.to_vec()));
+            match mask_csv_array(
+                column,
+                arr.as_ref(),
+                *delimiter,
+                *quote_char,
+                *preserve_quotes,
+                index_rules,
+                default_rule.as_deref(),
+                *on_parse_error,
+                entity_type,
+                Some(entity_keys),
+                &keys,
+                DEFAULT_REFERENCE_DATE_DAYS,
+                None,
+            ) {
+                Ok(out) => Ok(pair_inputs_and_outputs(inputs, out.as_ref())),
+                Err(DeidError::ParseError {
+                    format: fmt_name,
+                    row_index,
+                    ..
+                }) => {
+                    warnings.push(format!(
+                        "{fmt_name} parse error at sample row {row_index} triggered `on_parse_error: fail_run`"
+                    ));
+                    Ok(pair_inputs_with_null_outputs(inputs))
+                }
+                Err(err) => {
+                    warnings.push(format!("preview csv_mask failed: {err}"));
                     Ok(pair_inputs_with_null_outputs(inputs))
                 }
             }
@@ -3629,6 +4414,9 @@ fn apply_preview_transform_with_entity_keys(
             consistent: _,
             key_ref,
             max_categories,
+            differential_privacy,
+            dp_epsilon,
+            dp_min_category_count,
             ..
         } => {
             let key =
@@ -3641,7 +4429,34 @@ fn apply_preview_transform_with_entity_keys(
                 warnings.push(format!("preview categorical profiling failed: {err}"));
                 return Ok(pair_inputs_with_null_outputs(inputs));
             }
-            let profile = profiler.finish();
+            let profile = if *differential_privacy {
+                let min_count =
+                    dp_min_category_count.unwrap_or(DEFAULT_CATEGORICAL_DP_MIN_CATEGORY_COUNT);
+                let dp_cfg = CategoricalDpConfig {
+                    epsilon: dp_epsilon.map_or(DEFAULT_CATEGORICAL_DP_EPSILON, FiniteF64::get),
+                    min_category_count: min_count,
+                };
+                match profiler.finish_with_dp(column, dp_cfg, Some(entity_type), key.as_ref()) {
+                    Ok(p) => {
+                        if let Some(dp_stats) = p.dp_stats() {
+                            if let Some(slot) = dp_summary_out {
+                                *slot = Some(build_categorical_dp_summary(
+                                    column, dp_stats, min_count, warnings,
+                                ));
+                            } else {
+                                push_categorical_dp_warnings(column, dp_stats, warnings);
+                            }
+                        }
+                        p
+                    }
+                    Err(err) => {
+                        warnings.push(format!("preview categorical DP profiling failed: {err}"));
+                        return Ok(pair_inputs_with_null_outputs(inputs));
+                    }
+                }
+            } else {
+                profiler.finish()
+            };
             match categorical_array(
                 column,
                 arr.as_ref(),
@@ -3811,6 +4626,41 @@ fn apply_preview_transform_with_entity_keys(
                     output: None,
                 })
                 .collect())
+        }
+        ColumnRule::EventTimestamps {
+            key_ref,
+            preserve_nulls,
+            ..
+        } => {
+            let key =
+                derive_optional_preview_key(policy_id, table_ref, column, key_ref.as_deref())?;
+            match build_temporal_array(inputs, logical_type) {
+                Some(arr) => match event_timestamps_sequence_arrays(
+                    &[column],
+                    &[arr.as_ref()],
+                    &[],
+                    None,
+                    &[*preserve_nulls],
+                    entity_type,
+                    Some(entity_keys),
+                    &[key.as_ref()],
+                ) {
+                    Ok((mut outs, _)) => {
+                        let out = outs.pop().unwrap_or_else(|| Arc::clone(&arr));
+                        Ok(pair_inputs_and_outputs(inputs, out.as_ref()))
+                    }
+                    Err(err) => {
+                        warnings.push(format!("preview event_timestamps failed: {err}"));
+                        Ok(pair_inputs_with_null_outputs(inputs))
+                    }
+                },
+                None => {
+                    warnings.push(format!(
+                        "event_timestamps expects date or timestamp values; `{column}` inputs could not be parsed as dates"
+                    ));
+                    Ok(pair_inputs_with_null_outputs(inputs))
+                }
+            }
         }
     }
 }
@@ -4348,6 +5198,22 @@ fn synthesize_xml_preview_samples() -> Vec<String> {
         "<record><patient><name>Jane Doe</name><ssn>123-45-6789</ssn><dob>1984-06-15</dob></patient><encounter_id>ENC-4012</encounter_id></record>".to_owned(),
         "<record><patient><name>John Smith</name><ssn>987-65-4321</ssn><dob>1971-11-03</dob></patient><encounter_id>ENC-4013</encounter_id></record>".to_owned(),
         "<record><patient><name>Maria Garcia</name><ssn>555-23-8901</ssn><dob>1992-02-28</dob></patient><encounter_id>ENC-4014</encounter_id></record>".to_owned(),
+    ]
+}
+
+fn synthesize_html_preview_samples() -> Vec<String> {
+    vec![
+        r#"<div class="card"><span data-mrn="84920194">Jane Doe</span><br><p>SSN: <b class="ssn">123-45-6789</b></p></div>"#.to_owned(),
+        r#"<div class="card"><span data-mrn="73819042">John Smith</span><br><p>SSN: <b class="ssn">987-65-4321</b></p></div>"#.to_owned(),
+        r#"<div class="card"><span data-mrn="61204958">Maria Garcia</span><br><p>SSN: <b class="ssn">555-23-8901</b></p></div>"#.to_owned(),
+    ]
+}
+
+fn synthesize_csv_preview_samples() -> Vec<String> {
+    vec![
+        r#"INV-4012,"Jane Doe",123-45-6789,2026-03-19,145.00"#.to_owned(),
+        r#"INV-4013,"John Smith",987-65-4321,2026-03-20,89.50"#.to_owned(),
+        r#"INV-4014,"Maria Garcia",555-23-8901,2026-03-21,210.25"#.to_owned(),
     ]
 }
 
@@ -5203,6 +6069,141 @@ mod tests {
             }
         }
         assert!(distinct_emergency > 0);
+    }
+
+    #[test]
+    fn preview_executes_csv_mask_and_html_mask_on_synthetic_samples() {
+        let ctx = sample_context(PolicyEnvironment::LowerEnv);
+
+        let csv_req = PolicyPreviewRequest {
+            snapshot_id: ctx.snapshot_id,
+            table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
+                schema_name: "dbo".to_owned(),
+                table_name: "Patients".to_owned(),
+                entity_type: Some("patient".to_owned()),
+                entity_key_column: Some("patient_id".to_owned()),
+                columns: vec![PolicyColumnRule {
+                    column: "billing_csv".to_owned(),
+                    classification: Some(ClassificationLabel::PhiDirect),
+                    action: ColumnAction::CsvMask,
+                    entity_type: None,
+                    key_name: None,
+                    comment: None,
+                    fk_override: false,
+                    preset_id: None,
+                    transform_params: Some(TransformParams {
+                        delimiter: Some(",".to_owned()),
+                        quote_char: Some("\"".to_owned()),
+                        preserve_quotes: Some(true),
+                        index_rules: Some(vec![
+                            CsvIndexRuleParam {
+                                index: 1,
+                                action: ColumnAction::Fake,
+                                key_name: Some("patient-key".to_owned()),
+                                transform_params: Some(Box::new(TransformParams {
+                                    kind: Some(FakeKind::FullName),
+                                    ..Default::default()
+                                })),
+                            },
+                            CsvIndexRuleParam {
+                                index: 2,
+                                action: ColumnAction::Redact,
+                                key_name: None,
+                                transform_params: Some(Box::new(TransformParams {
+                                    mask_char: Some("*".to_owned()),
+                                    keep_last: Some(4),
+                                    ..Default::default()
+                                })),
+                            },
+                        ]),
+                        default_rule: None,
+                        on_parse_error: Some(ParseErrorFallback::Null),
+                        ..Default::default()
+                    }),
+                }],
+                rows: Vec::new(),
+            },
+            column: None,
+            row_rule_index: None,
+            row_filter: None,
+            use_unmasked: false,
+            reason: None,
+        };
+
+        let csv_resp = execute_policy_preview(&csv_req, &ctx).expect("csv_mask preview succeeds");
+        assert_eq!(csv_resp.columns.len(), 1);
+        let csv_samples = &csv_resp.columns[0].samples;
+        assert_eq!(csv_samples.len(), 3);
+        let first_csv = csv_samples[0].output.as_deref().expect("csv output");
+        assert!(first_csv.starts_with("INV-4012,\""));
+        assert!(!first_csv.contains("Jane Doe"));
+        assert!(first_csv.contains("***-**-6789"));
+
+        let html_req = PolicyPreviewRequest {
+            snapshot_id: ctx.snapshot_id,
+            table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
+                schema_name: "dbo".to_owned(),
+                table_name: "Patients".to_owned(),
+                entity_type: Some("patient".to_owned()),
+                entity_key_column: Some("patient_id".to_owned()),
+                columns: vec![PolicyColumnRule {
+                    column: "portal_html".to_owned(),
+                    classification: Some(ClassificationLabel::PhiDirect),
+                    action: ColumnAction::HtmlMask,
+                    entity_type: None,
+                    key_name: None,
+                    comment: None,
+                    fk_override: false,
+                    preset_id: None,
+                    transform_params: Some(TransformParams {
+                        path_rules: Some(vec![
+                            PathRuleParam {
+                                path: "//span/@data-mrn".to_owned(),
+                                action: ColumnAction::Tokenize,
+                                key_name: Some("patient-key".to_owned()),
+                                transform_params: Some(Box::new(TransformParams {
+                                    format_preserving: Some(true),
+                                    ..Default::default()
+                                })),
+                            },
+                            PathRuleParam {
+                                path: "//b".to_owned(),
+                                action: ColumnAction::Redact,
+                                key_name: None,
+                                transform_params: Some(Box::new(TransformParams {
+                                    mask_char: Some("*".to_owned()),
+                                    keep_last: Some(4),
+                                    ..Default::default()
+                                })),
+                            },
+                        ]),
+                        on_parse_error: Some(ParseErrorFallback::Null),
+                        ..Default::default()
+                    }),
+                }],
+                rows: Vec::new(),
+            },
+            column: None,
+            row_rule_index: None,
+            row_filter: None,
+            use_unmasked: false,
+            reason: None,
+        };
+
+        let html_resp =
+            execute_policy_preview(&html_req, &ctx).expect("html_mask preview succeeds");
+        assert_eq!(html_resp.columns.len(), 1);
+        let first_html = html_resp.columns[0].samples[0]
+            .output
+            .as_deref()
+            .expect("html output");
+        assert!(first_html.contains("<br>"));
+        assert!(!first_html.contains("84920194"));
+        assert!(first_html.contains("***-**-6789"));
     }
 
     #[test]
@@ -7767,6 +8768,9 @@ mod tests {
                 max_categories: None,
                 partition_by: Vec::new(),
                 max_partitions: None,
+                differential_privacy: false,
+                dp_epsilon: None,
+                dp_min_category_count: None,
             },
         ];
 
@@ -8374,5 +9378,347 @@ mod tests {
                 "out of bounds: {val}"
             );
         }
+    }
+
+    #[test]
+    fn event_timestamps_sequence_preview_preserves_order_and_emits_partition_summary() {
+        let mut ctx = sample_context(PolicyEnvironment::LowerEnv);
+        let shared = Arc::new(StoredTableSampleRows {
+            columns: vec![
+                "department".to_owned(),
+                "admitted_at".to_owned(),
+                "triage_at".to_owned(),
+                "discharged_at".to_owned(),
+            ],
+            rows: Sensitive::new(Zeroizing::new(vec![
+                vec![
+                    Some("ED".to_owned()),
+                    Some("2025-02-14T08:00:00Z".to_owned()),
+                    Some("2025-02-14T08:15:00Z".to_owned()),
+                    Some("2025-02-14T11:30:00Z".to_owned()),
+                ],
+                vec![
+                    Some("ED".to_owned()),
+                    Some("2025-02-14T09:00:00Z".to_owned()),
+                    Some("2025-02-14T09:20:00Z".to_owned()),
+                    Some("2025-02-14T13:00:00Z".to_owned()),
+                ],
+                vec![
+                    Some("ICU".to_owned()),
+                    Some("2025-02-15T06:00:00Z".to_owned()),
+                    Some("2025-02-15T07:00:00Z".to_owned()),
+                    Some("2025-02-16T14:00:00Z".to_owned()),
+                ],
+                vec![
+                    Some("ICU".to_owned()),
+                    Some("2025-02-15T10:00:00Z".to_owned()),
+                    None,
+                    Some("2025-02-17T12:00:00Z".to_owned()),
+                ],
+            ])),
+        });
+        ctx.table_rows = Some(TableCachedRows::from_shared(
+            PreviewSampleSource::CatalogUnmasked,
+            shared,
+        ));
+        let ts_col = |name: &str, ordinal: u32| {
+            (
+                name.to_owned(),
+                CatalogColumnDto {
+                    id: Uuid::new_v4(),
+                    name: name.to_owned(),
+                    ordinal,
+                    native_type: "datetime2".to_owned(),
+                    logical_type: "timestamp_microsecond".to_owned(),
+                    nullable: true,
+                    is_primary_key: false,
+                    unsupported_reason: None,
+                    classification_label: Some("phi.quasi".to_owned()),
+                    description: None,
+                },
+            )
+        };
+        ctx.catalog_columns = BTreeMap::from([
+            (
+                "department".to_owned(),
+                CatalogColumnDto {
+                    id: Uuid::new_v4(),
+                    name: "department".to_owned(),
+                    ordinal: 0,
+                    native_type: "varchar(32)".to_owned(),
+                    logical_type: "utf8".to_owned(),
+                    nullable: false,
+                    is_primary_key: false,
+                    unsupported_reason: None,
+                    classification_label: Some("public".to_owned()),
+                    description: None,
+                },
+            ),
+            ts_col("admitted_at", 1),
+            ts_col("triage_at", 2),
+            ts_col("discharged_at", 3),
+        ]);
+
+        let make_stage = |col: &str, order: u16| PolicyColumnRule {
+            column: col.to_owned(),
+            classification: Some(ClassificationLabel::PhiQuasi),
+            action: ColumnAction::EventTimestamps,
+            entity_type: None,
+            key_name: Some("enc_key".to_owned()),
+            transform_params: Some(TransformParams {
+                sequence_group: Some("encounter_flow".to_owned()),
+                sequence_order: Some(order),
+                partition_by: Some(vec!["department".to_owned()]),
+                max_partitions: Some(16),
+                consistent: Some(true),
+                preserve_nulls: Some(true),
+                ..Default::default()
+            }),
+            preset_id: None,
+            comment: None,
+            fk_override: false,
+        };
+
+        let req = PolicyPreviewRequest {
+            snapshot_id: None,
+            table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
+                schema_name: "dbo".to_owned(),
+                table_name: "Encounters".to_owned(),
+                entity_type: Some("patient".to_owned()),
+                entity_key_column: None,
+                columns: vec![
+                    PolicyColumnRule {
+                        column: "department".to_owned(),
+                        classification: Some(ClassificationLabel::Public),
+                        action: ColumnAction::Keep,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                        comment: None,
+                        fk_override: false,
+                    },
+                    make_stage("admitted_at", 1),
+                    make_stage("triage_at", 2),
+                    make_stage("discharged_at", 3),
+                ],
+                rows: Vec::new(),
+            },
+            column: None,
+            row_rule_index: None,
+            row_filter: None,
+            use_unmasked: true,
+            reason: Some("event timestamps sequence preview verification".to_owned()),
+        };
+
+        let resp = execute_policy_preview(&req, &ctx).expect("sequence preview succeeds");
+        let admit_col = resp
+            .columns
+            .iter()
+            .find(|c| c.column == "admitted_at")
+            .expect("admitted_at");
+        let summary = admit_col
+            .partition_summary
+            .expect("partition_summary populated");
+        assert_eq!(summary.observed_partitions, 2);
+        assert_eq!(summary.max_partitions, 16);
+
+        for row in &resp.rows {
+            let a = row.cells["admitted_at"].output.as_deref();
+            let t = row.cells["triage_at"].output.as_deref();
+            let d = row.cells["discharged_at"].output.as_deref();
+            if let (Some(av), Some(tv)) = (a, t) {
+                assert!(
+                    av <= tv,
+                    "row {}: admitted {av} > triage {tv}",
+                    row.row_index
+                );
+            }
+            if let (Some(tv), Some(dv)) = (t, d) {
+                assert!(
+                    tv <= dv,
+                    "row {}: triage {tv} > discharged {dv}",
+                    row.row_index
+                );
+            }
+            if let (Some(av), Some(dv)) = (a, d) {
+                assert!(
+                    av <= dv,
+                    "row {}: admitted {av} > discharged {dv}",
+                    row.row_index
+                );
+            }
+        }
+        // Row 3 has null triage_at and preserve_nulls: true -> remains null.
+        assert!(resp.rows[3].cells["triage_at"].output.is_none());
+    }
+
+    #[test]
+    fn categorical_dp_preview_reports_suppression_summary_and_suitability_warning() {
+        let mut rows: Vec<Vec<Option<String>>> = Vec::new();
+        // 40 rows of COMMON_DX (reliably survives noisy threshold=15), plus 3 rare categories (1 row each) -> 1 surviving category (unsuitable).
+        for _ in 0..40 {
+            rows.push(vec![Some("COMMON_DX".to_owned())]);
+        }
+        rows.push(vec![Some("RARE_DX_1".to_owned())]);
+        rows.push(vec![Some("RARE_DX_2".to_owned())]);
+        rows.push(vec![Some("RARE_DX_3".to_owned())]);
+
+        let mut ctx = sample_context(PolicyEnvironment::LowerEnv);
+        let shared = Arc::new(StoredTableSampleRows {
+            columns: vec!["diagnosis_category".to_owned()],
+            rows: Sensitive::new(Zeroizing::new(rows)),
+        });
+        ctx.table_rows = Some(TableCachedRows::from_shared(
+            PreviewSampleSource::CatalogUnmasked,
+            shared,
+        ));
+        ctx.catalog_columns = BTreeMap::from([(
+            "diagnosis_category".to_owned(),
+            CatalogColumnDto {
+                id: Uuid::new_v4(),
+                name: "diagnosis_category".to_owned(),
+                ordinal: 0,
+                native_type: "varchar(64)".to_owned(),
+                logical_type: "utf8".to_owned(),
+                nullable: true,
+                is_primary_key: false,
+                unsupported_reason: None,
+                classification_label: Some("phi.direct".to_owned()),
+                description: None,
+            },
+        )]);
+
+        let req = PolicyPreviewRequest {
+            snapshot_id: None,
+            table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                entity_type: Some("patient".to_owned()),
+                entity_key_column: None,
+                columns: vec![PolicyColumnRule {
+                    column: "diagnosis_category".to_owned(),
+                    classification: Some(ClassificationLabel::PhiDirect),
+                    action: ColumnAction::Categorical,
+                    entity_type: None,
+                    key_name: None,
+                    transform_params: Some(TransformParams {
+                        differential_privacy: Some(true),
+                        dp_epsilon: Some(FiniteF64::new(1.0).expect("finite")),
+                        dp_min_category_count: Some(15),
+                        ..Default::default()
+                    }),
+                    preset_id: None,
+                    comment: None,
+                    fk_override: false,
+                }],
+                rows: Vec::new(),
+            },
+            column: None,
+            row_rule_index: None,
+            row_filter: None,
+            use_unmasked: true,
+            reason: Some("dp preview verification".to_owned()),
+        };
+
+        let resp = execute_policy_preview(&req, &ctx).expect("preview succeeds");
+        let col = resp
+            .columns
+            .iter()
+            .find(|c| c.column == "diagnosis_category")
+            .expect("diagnosis_category result");
+
+        let dp = col.dp_summary.expect("dp_summary must be populated");
+        assert_eq!(dp.surviving_categories, 1);
+        assert_eq!(dp.min_category_count, 15);
+        assert_eq!(dp.effective_threshold, 15);
+        assert!(dp.unsuitable);
+        assert!(
+            col.warnings
+                .iter()
+                .any(|w| w.contains("only 1 surviving category") && w.contains("tokenize")),
+            "expected DP suitability warning without exact pre-noise counts, got {:?}",
+            col.warnings
+        );
+        // Warnings must never leak exact pre-noise observed/suppressed counts.
+        assert!(
+            !col.warnings.iter().any(|w| w.contains("3 of 4")),
+            "warning leaked exact pre-noise category counts: {:?}",
+            col.warnings
+        );
+        // No lower-env forbidden warning since DP satisfies lower-env guardrails.
+        assert!(
+            !col.warnings.iter().any(|w| w.contains("lower-env")),
+            "unexpected lower-env warning: {:?}",
+            col.warnings
+        );
+        // Rare categories never appear in output.
+        for sample in &col.samples {
+            if let Some(out) = sample.output.as_deref() {
+                assert_eq!(out, "COMMON_DX");
+            }
+        }
+    }
+
+    #[test]
+    fn preview_categorical_dp_populates_dp_summary_on_synthetic_fallback() {
+        let ctx = sample_context(PolicyEnvironment::LowerEnv);
+        let req = PolicyPreviewRequest {
+            snapshot_id: None,
+            table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                entity_type: Some("patient".to_owned()),
+                entity_key_column: None,
+                columns: vec![PolicyColumnRule {
+                    column: "diagnosis_category".to_owned(),
+                    classification: Some(ClassificationLabel::PhiDirect),
+                    action: ColumnAction::Categorical,
+                    entity_type: None,
+                    key_name: None,
+                    transform_params: Some(TransformParams {
+                        differential_privacy: Some(true),
+                        dp_epsilon: Some(FiniteF64::new(1.0).expect("finite")),
+                        dp_min_category_count: Some(15),
+                        ..Default::default()
+                    }),
+                    preset_id: None,
+                    comment: None,
+                    fk_override: false,
+                }],
+                rows: Vec::new(),
+            },
+            column: Some("diagnosis_category".to_owned()),
+            row_rule_index: None,
+            row_filter: None,
+            use_unmasked: false,
+            reason: None,
+        };
+
+        let resp = execute_policy_preview(&req, &ctx).expect("synthetic preview succeeds");
+        let col = resp
+            .columns
+            .iter()
+            .find(|c| c.column == "diagnosis_category")
+            .expect("diagnosis_category result");
+        let dp = col
+            .dp_summary
+            .expect("dp_summary must be wired in synthetic/single-column preview");
+        assert_eq!(dp.surviving_categories, 0);
+        assert_eq!(dp.effective_threshold, 15);
+        assert!(dp.unsuitable);
+        assert!(
+            col.warnings
+                .iter()
+                .any(|w| w.contains("suppressed all categories") && w.contains("tokenize")),
+            "expected all-suppressed warning, got {:?}",
+            col.warnings
+        );
     }
 }

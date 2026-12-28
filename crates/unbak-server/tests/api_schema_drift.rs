@@ -1704,7 +1704,7 @@ async fn preview_schema_changes_for_draft_authoritative_rules_and_apply_parity()
             ColumnAction::Cast,
             ColumnAction::FindAndReplace,
             ColumnAction::Noise,
-            ColumnAction::Categorical,
+            ColumnAction::EventTimestamps,
         ]
     );
     assert!(ssn_row.editable);
@@ -1724,7 +1724,7 @@ async fn preview_schema_changes_for_draft_authoritative_rules_and_apply_parity()
             ColumnAction::Cast,
             ColumnAction::FindAndReplace,
             ColumnAction::Noise,
-            ColumnAction::Categorical,
+            ColumnAction::EventTimestamps,
         ]
     );
 
@@ -1743,6 +1743,7 @@ async fn preview_schema_changes_for_draft_authoritative_rules_and_apply_parity()
             ColumnAction::Noise,
             ColumnAction::Categorical,
             ColumnAction::Continuous,
+            ColumnAction::EventTimestamps,
         ]
     );
 

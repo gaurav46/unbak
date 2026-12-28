@@ -57,7 +57,7 @@ import {
   getLowerEnvForbiddenActionReason,
   getLowerEnvForbiddenActions,
   getLowerEnvRecommendedSafeAction,
-  isLowerEnvActionForbidden,
+  isLowerEnvActionForbiddenWithParams,
 } from '../lib/lowerEnvGuardrails';
 import {
   MAX_POLICY_COLUMN_COMMENT_LEN,
@@ -148,7 +148,7 @@ export function computePolicyColumnRowHeight(
     fkStatus === 'inherited' && fkInheritance ? fkInheritance.inherited_action : col.action;
   const isForbidden =
     hasLowerEnvGuardrail &&
-    isLowerEnvActionForbidden(
+    isLowerEnvActionForbiddenWithParams(
       environment,
       col.classification,
       effectiveAction,
@@ -895,7 +895,7 @@ export function PolicyColumnGrid({
                 const isCurrentActionForbidden = Boolean(
                   col &&
                   effectiveActionForGuardrail &&
-                  isLowerEnvActionForbidden(
+                  isLowerEnvActionForbiddenWithParams(
                     environment,
                     col.classification,
                     effectiveActionForGuardrail,
@@ -1275,6 +1275,16 @@ export function PolicyColumnGrid({
                                 quickFixButtonClassName="px-2 py-1 text-[11px]"
                               />
                             </div>
+                            {col.action === 'categorical' &&
+                              col.transform_params?.differential_privacy === true && (
+                                <span
+                                  data-testid={`categorical-dp-badge-${tKey}-${name}`}
+                                  title={`Differential privacy enabled (ε=${col.transform_params.dp_epsilon ?? 1.0}, min count=${col.transform_params.dp_min_category_count ?? 15})`}
+                                  className="inline-flex shrink-0 items-center rounded-full border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-emerald-800"
+                                >
+                                  DP
+                                </span>
+                              )}
                             {rowEditable && isFkOverridden && onRevertFkInheritance && (
                               <button
                                 ref={fkFocusHandoff.register(fkRevertTargetKey(rowKey))}

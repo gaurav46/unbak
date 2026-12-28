@@ -422,6 +422,20 @@ pub const fn validate_regex_group_leaf_action(
                 nested_action: "xml_mask",
             })
         }
+        SemiStructuredLeafAction::HtmlMask => {
+            Err(RegexMaskValidationError::NestedCompositeForbidden {
+                rule_index,
+                group_index,
+                nested_action: "html_mask",
+            })
+        }
+        SemiStructuredLeafAction::CsvMask => {
+            Err(RegexMaskValidationError::NestedCompositeForbidden {
+                rule_index,
+                group_index,
+                nested_action: "csv_mask",
+            })
+        }
         SemiStructuredLeafAction::RegexMask => {
             Err(RegexMaskValidationError::NestedCompositeForbidden {
                 rule_index,
@@ -462,6 +476,13 @@ pub const fn validate_regex_group_leaf_action(
                 rule_index,
                 group_index,
                 nested_action: "cross_table_sum",
+            })
+        }
+        SemiStructuredLeafAction::EventTimestamps => {
+            Err(RegexMaskValidationError::NestedCompositeForbidden {
+                rule_index,
+                group_index,
+                nested_action: "event_timestamps",
             })
         }
         _ => Ok(()),

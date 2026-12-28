@@ -1614,7 +1614,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List paginated, filtered, redacted structured execution logs for a run (catalog:read) */
+        /** List paginated, filtered structured execution logs for a run (catalog:read; runs:diagnostic_logs + audited when mode=diagnostic) */
         get: operations["listRunLogs"];
         put?: never;
         post?: never;
@@ -1631,7 +1631,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Download unioned, redacted execution logs across all partition attempts for a run up to 1 MiB (catalog:read) */
+        /** Download unioned execution logs across all partition attempts for a run up to 1 MiB (catalog:read; runs:diagnostic_logs + audited when mode=diagnostic) */
         get: operations["downloadRunLogs"];
         put?: never;
         post?: never;
@@ -2677,6 +2677,12 @@ export interface components {
             schema_name: string;
             table_name: string;
         };
+        CategoricalDpPreviewSummary: {
+            effective_threshold: number;
+            min_category_count: number;
+            surviving_categories: number;
+            unsuitable: boolean;
+        };
         CategoricalPartitionPreviewSummary: {
             largest_group_size: number;
             max_partitions: number;
@@ -2804,7 +2810,7 @@ export interface components {
             target_mode?: components["schemas"]["TargetMode"] | null;
         };
         /** @enum {string} */
-        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask" | "character_scramble" | "regex_mask" | "find_and_replace" | "noise" | "constant" | "categorical" | "custom_categorical" | "sequential_integer" | "random_number" | "template" | "algebraic" | "cross_table_sum" | "continuous";
+        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask" | "html_mask" | "csv_mask" | "character_scramble" | "regex_mask" | "find_and_replace" | "noise" | "constant" | "categorical" | "custom_categorical" | "sequential_integer" | "random_number" | "template" | "algebraic" | "cross_table_sum" | "continuous" | "event_timestamps";
         ColumnFkInheritanceDto: {
             conflict_reason?: string | null;
             constraint_name: string;
@@ -2823,6 +2829,7 @@ export interface components {
             classification: components["schemas"]["ClassificationLabel"] | null;
             column: string;
             continuous_summary?: components["schemas"]["ContinuousDistributionPreviewSummary"] | null;
+            dp_summary?: components["schemas"]["CategoricalDpPreviewSummary"] | null;
             dropped: boolean;
             key_name: string | null;
             logical_type: string;
@@ -3042,6 +3049,7 @@ export interface components {
             destination_table_prefix?: string | null;
             drift_policy?: components["schemas"]["DriftPolicy"];
             max_concurrent_partitions?: number | null;
+            memory_limit_bytes?: number | null;
             name: string;
             partition_timeout_secs?: number | null;
             /** Format: uuid */
@@ -3136,6 +3144,17 @@ export interface components {
             pqc_encrypted_password?: components["schemas"]["PqcEncryptedEnvelope"] | null;
             roles: string[];
             username: string;
+        };
+        CsvDefaultRuleParam: {
+            action: components["schemas"]["ColumnAction"];
+            key_name?: string | null;
+            transform_params?: components["schemas"]["TransformParams"] | null;
+        };
+        CsvIndexRuleParam: {
+            action: components["schemas"]["ColumnAction"];
+            index: number;
+            key_name?: string | null;
+            transform_params?: components["schemas"]["TransformParams"] | null;
         };
         CustomCategoryValue: {
             value: string;
@@ -3383,6 +3402,8 @@ export interface components {
             skipped_count: number;
         };
         /** @enum {string} */
+        IncrementalReplicationMethod: "watermark" | "wal_cdc";
+        /** @enum {string} */
         IncrementalWriteStrategy: "upsert" | "append_only";
         /** @enum {string} */
         InvitationDeliveryStatus: "email_sent" | "manual_link" | "email_failed";
@@ -3595,7 +3616,7 @@ export interface components {
             transform_params?: components["schemas"]["TransformParams"] | null;
         };
         /** @enum {string} */
-        Permission: "catalog:read" | "connections:manage" | "docs:write" | "classifications:review" | "classifications:rules_manage" | "samples:view_masked" | "samples:unmask" | "policies:author" | "policies:approve" | "pipelines:manage" | "pipelines:dry_run" | "runs:execute" | "keys:read" | "keys:manage" | "audit:read" | "users:manage" | "roles:manage" | "notifications:manage";
+        Permission: "catalog:read" | "connections:manage" | "docs:write" | "classifications:review" | "classifications:rules_manage" | "samples:view_masked" | "samples:unmask" | "policies:author" | "policies:approve" | "pipelines:manage" | "pipelines:dry_run" | "runs:execute" | "runs:diagnostic_logs" | "keys:read" | "keys:manage" | "audit:read" | "users:manage" | "roles:manage" | "notifications:manage";
         /** @enum {string} */
         PermissionEffect: "grant" | "deny";
         PermissionInfo: {
@@ -3638,6 +3659,7 @@ export interface components {
             /** Format: date-time */
             last_scheduled_at?: string | null;
             max_concurrent_partitions?: number | null;
+            memory_limit_bytes?: number | null;
             name: string;
             /** Format: date-time */
             next_run_at?: string | null;
@@ -3686,6 +3708,7 @@ export interface components {
             failure_warning_count?: number | null;
             failure_warning_window_hours?: number;
             max_concurrent_partitions?: number | null;
+            memory_limit_bytes?: number | null;
             name: string;
             partition_timeout_secs?: number | null;
             /** Format: uuid */
@@ -3936,8 +3959,10 @@ export interface components {
             version: components["schemas"]["PolicyVersionSummary"];
         };
         PolicyIncrementalConfig: {
+            delete_mode?: components["schemas"]["WalDeleteMode"];
             lookback_seconds?: number | null;
-            watermark_column: string;
+            replication_method?: components["schemas"]["IncrementalReplicationMethod"];
+            watermark_column?: string;
             write_strategy?: components["schemas"]["IncrementalWriteStrategy"];
         };
         PolicyPreviewRequest: {
@@ -4518,6 +4543,10 @@ export interface components {
             destination_namespace_mode?: components["schemas"]["DestinationNamespaceMode"] | null;
             destination_table_prefix?: string | null;
             destination_targets: components["schemas"]["RunDestinationTarget"][];
+            /** Format: date-time */
+            diagnostic_expires_at?: string | null;
+            diagnostic_logging?: boolean;
+            diagnostic_reason?: string | null;
             failure_reason?: string | null;
             /** Format: date-time */
             finished_at?: string | null;
@@ -4586,12 +4615,19 @@ export interface components {
         };
         /** @enum {string} */
         RunLogLevel: "info" | "warn" | "error";
+        /** @enum {string} */
+        RunLogMode: "redacted" | "diagnostic";
         RunLogsResponse: {
             available_attempts: number[];
             available_partitions: string[];
+            diagnostic_enabled: boolean;
+            diagnostic_expired: boolean;
+            /** Format: date-time */
+            diagnostic_expires_at?: string | null;
             /** Format: uint64 */
             dropped_count: number;
             entries: components["schemas"]["RunLogEntry"][];
+            mode: components["schemas"]["RunLogMode"];
             /** Format: uint64 */
             next_cursor?: number | null;
             /** Format: uuid */
@@ -4618,6 +4654,7 @@ export interface components {
             lease_expires_at?: string | null;
             lease_owner?: string | null;
             max_attempts: number;
+            memory_limit_bytes?: number | null;
             /** Format: date-time */
             next_attempt_at?: string | null;
             partition_id: string;
@@ -4785,6 +4822,9 @@ export interface components {
             commit_id: string;
         };
         StartRunRequest: {
+            /** @description Opt-in diagnostic logging for this run (defaults to false; requires runs:diagnostic_logs). */
+            diagnostic_logging?: boolean;
+            diagnostic_reason?: string | null;
             partition_count?: number | null;
             selected_tables?: string[] | null;
             /** Format: uuid */
@@ -4851,15 +4891,20 @@ export interface components {
             table_schema: string;
         };
         TableWatermark: {
+            committed_lsn?: string | null;
             last_delta_rows: number;
             /** Format: uuid */
             last_run_id?: string | null;
             /** Format: uuid */
             pipeline_id: string;
+            publication_name?: string | null;
+            replication_method?: components["schemas"]["IncrementalReplicationMethod"] | null;
+            replication_slot?: string | null;
             /** Format: date-time */
             reset_at?: string | null;
             reset_by?: string | null;
             schema_name: string;
+            slot_lag_bytes?: number | null;
             table_name: string;
             /** Format: date-time */
             updated_at: string;
@@ -4956,13 +5001,18 @@ export interface components {
             child_table?: string | null;
             consistent?: boolean | null;
             consistent_with?: string | null;
+            default_rule?: components["schemas"]["CsvDefaultRuleParam"] | null;
+            delimiter?: string | null;
             differential_privacy?: boolean | null;
+            dp_epsilon?: number | null;
+            dp_min_category_count?: number | null;
             epsilon?: number | null;
             expression?: string | null;
             find?: string | null;
             foreign_key_name?: string | null;
             format_preserving?: boolean | null;
             generalize_over_89?: boolean | null;
+            index_rules?: components["schemas"]["CsvIndexRuleParam"][] | null;
             keep_last?: number | null;
             kind?: components["schemas"]["FakeKind"] | null;
             link_group?: string | null;
@@ -4985,10 +5035,14 @@ export interface components {
             path_rules?: components["schemas"]["PathRuleParam"][] | null;
             preserve_case?: boolean | null;
             preserve_nulls?: boolean | null;
+            preserve_quotes?: boolean | null;
+            quote_char?: string | null;
             regex_rules?: components["schemas"]["RegexRuleParam"][] | null;
             replace?: string | null;
             replace_all?: boolean | null;
             scale?: number | null;
+            sequence_group?: string | null;
+            sequence_order?: number | null;
             /** Format: int64 */
             start?: number | null;
             /** Format: int64 */
@@ -5098,6 +5152,7 @@ export interface components {
             destination_table_prefix?: string | null;
             drift_policy?: components["schemas"]["DriftPolicy"];
             max_concurrent_partitions?: number | null;
+            memory_limit_bytes?: number | null;
             name?: string;
             partition_timeout_secs?: number | null;
             /** Format: uuid */
@@ -5125,6 +5180,7 @@ export interface components {
             failure_warning_count?: number | null;
             failure_warning_window_hours?: number;
             max_concurrent_partitions?: number | null;
+            memory_limit_bytes?: number | null;
             partition_timeout_secs?: number | null;
             retry_backoff_multiplier?: number;
             retry_initial_delay_secs?: number;
@@ -5282,6 +5338,8 @@ export interface components {
             username: string;
             valid: boolean;
         };
+        /** @enum {string} */
+        WalDeleteMode: "tombstone" | "hard_delete";
         WebhookCustomHeader: {
             name: string;
             /** Format: uuid */
@@ -14315,6 +14373,7 @@ export interface operations {
     listRunLogs: {
         parameters: {
             query?: {
+                mode?: components["schemas"]["RunLogMode"];
                 partition_id?: string;
                 attempt?: number;
                 level?: components["schemas"]["RunLogLevel"];
@@ -14340,7 +14399,7 @@ export interface operations {
                     "application/json": components["schemas"]["RunLogsResponse"];
                 };
             };
-            /** @description Invalid log level filter */
+            /** @description Invalid log mode or log level filter */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -14407,6 +14466,7 @@ export interface operations {
         parameters: {
             query?: {
                 format?: "text" | "jsonl";
+                mode?: components["schemas"]["RunLogMode"];
             };
             header?: never;
             path: {
@@ -14422,6 +14482,10 @@ export interface operations {
                 headers: {
                     /** @description Attachment filename (`unbak-run-<short_id>.log` or `.jsonl`) */
                     "Content-Disposition"?: string;
+                    /** @description `true` if the 24-hour diagnostic retention window expired and diagnostic logs were purged */
+                    "X-Run-Logs-Diagnostic-Expired"?: "true" | "false";
+                    /** @description Effective log stream tier (`redacted` or `diagnostic`) */
+                    "X-Run-Logs-Mode"?: "redacted" | "diagnostic";
                     /** @description `true` if the per-run ring buffer or 1 MiB download cap truncated older or trailing entries */
                     "X-Run-Logs-Truncated"?: "true" | "false";
                     [name: string]: unknown;

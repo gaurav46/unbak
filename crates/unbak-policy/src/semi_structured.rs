@@ -7,34 +7,45 @@
 use std::fmt;
 
 use crate::compiler::MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST;
-use crate::model::{ClassificationLabel, ColumnRule, ParseErrorFallback, PathMaskRule};
+use crate::model::{
+    ClassificationLabel, ColumnRule, CsvIndexMaskRule, MAX_CSV_FIELD_INDEX, MAX_CSV_INDEX_RULES,
+    ParseErrorFallback, PathMaskRule,
+};
 use crate::path::{JsonPath, MAX_PATH_RULES, XPath};
 
-/// Semi-structured document format targeted by `json_mask` or `xml_mask`.
+/// Semi-structured document format targeted by `json_mask`, `xml_mask`, `html_mask`, or `csv_mask`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SemiStructuredFormat {
     /// JSON payloads masked with `JSONPath` expressions (`json_mask`).
     Json,
     /// XML payloads masked with `XPath` expressions (`xml_mask`).
     Xml,
+    /// HTML5 fragments/documents masked with `XPath` expressions (`html_mask`).
+    Html,
+    /// Delimited-text (RFC 4180 CSV) cells masked by zero-based field index (`csv_mask`).
+    Csv,
 }
 
 impl SemiStructuredFormat {
-    /// Canonical `snake_case` rule/action label (`"json_mask"` or `"xml_mask"`).
+    /// Canonical `snake_case` rule/action label (`"json_mask"`, `"xml_mask"`, `"html_mask"`, or
+    /// `"csv_mask"`).
     #[must_use]
     pub const fn rule_label(self) -> &'static str {
         match self {
             Self::Json => "json_mask",
             Self::Xml => "xml_mask",
+            Self::Html => "html_mask",
+            Self::Csv => "csv_mask",
         }
     }
 
-    /// Human-readable path expression syntax name (`"JSONPath"` or `"XPath"`).
+    /// Human-readable path expression syntax name.
     #[must_use]
     pub const fn path_kind(self) -> &'static str {
         match self {
             Self::Json => "JSONPath",
-            Self::Xml => "XPath",
+            Self::Xml | Self::Html => "XPath",
+            Self::Csv => "CSV field index",
         }
     }
 }
@@ -73,6 +84,10 @@ pub enum SemiStructuredLeafAction {
     JsonMask,
     /// Nested `xml_mask` (always forbidden inside a semi-structured mask).
     XmlMask,
+    /// Nested `html_mask` (always forbidden inside a semi-structured mask).
+    HtmlMask,
+    /// Nested `csv_mask` (always forbidden inside a semi-structured mask).
+    CsvMask,
     /// Nested `regex_mask` (always forbidden inside a semi-structured mask).
     RegexMask,
     /// Substring or regex find-and-replace (`find_and_replace`).
@@ -93,6 +108,8 @@ pub enum SemiStructuredLeafAction {
     Algebraic,
     /// Cross-table `cross_table_sum` rollup (forbidden as a semi-structured leaf action).
     CrossTableSum,
+    /// Two-pass `event_timestamps` synthesizer (forbidden inside a semi-structured mask).
+    EventTimestamps,
 }
 
 impl SemiStructuredLeafAction {
@@ -114,6 +131,8 @@ impl SemiStructuredLeafAction {
             Self::Constant => "constant",
             Self::JsonMask => "json_mask",
             Self::XmlMask => "xml_mask",
+            Self::HtmlMask => "html_mask",
+            Self::CsvMask => "csv_mask",
             Self::RegexMask => "regex_mask",
             Self::FindAndReplace => "find_and_replace",
             Self::Categorical => "categorical",
@@ -124,16 +143,19 @@ impl SemiStructuredLeafAction {
             Self::Template => "template",
             Self::Algebraic => "algebraic",
             Self::CrossTableSum => "cross_table_sum",
+            Self::EventTimestamps => "event_timestamps",
         }
     }
 
-    /// Returns the nested [`SemiStructuredFormat`] if this action is a nested `json_mask` or
-    /// `xml_mask` rule.
+    /// Returns the nested [`SemiStructuredFormat`] if this action is a nested `json_mask`,
+    /// `xml_mask`, `html_mask`, or `csv_mask` rule.
     #[must_use]
     pub const fn nested_format(self) -> Option<SemiStructuredFormat> {
         match self {
             Self::JsonMask => Some(SemiStructuredFormat::Json),
             Self::XmlMask => Some(SemiStructuredFormat::Xml),
+            Self::HtmlMask => Some(SemiStructuredFormat::Html),
+            Self::CsvMask => Some(SemiStructuredFormat::Csv),
             _ => None,
         }
     }
@@ -158,6 +180,8 @@ impl From<&ColumnRule> for SemiStructuredLeafAction {
             ColumnRule::Constant { .. } => Self::Constant,
             ColumnRule::JsonMask { .. } => Self::JsonMask,
             ColumnRule::XmlMask { .. } => Self::XmlMask,
+            ColumnRule::HtmlMask { .. } => Self::HtmlMask,
+            ColumnRule::CsvMask { .. } => Self::CsvMask,
             ColumnRule::RegexMask { .. } => Self::RegexMask,
             ColumnRule::FindAndReplace { .. } => Self::FindAndReplace,
             ColumnRule::Categorical { .. } => Self::Categorical,
@@ -168,6 +192,7 @@ impl From<&ColumnRule> for SemiStructuredLeafAction {
             ColumnRule::Template { .. } => Self::Template,
             ColumnRule::Algebraic { .. } => Self::Algebraic,
             ColumnRule::CrossTableSum { .. } => Self::CrossTableSum,
+            ColumnRule::EventTimestamps { .. } => Self::EventTimestamps,
         }
     }
 }
@@ -235,6 +260,13 @@ pub enum SemiStructuredValidationError {
         /// Zero-based index into `path_rules`.
         index: usize,
     },
+    /// A path sub-rule attempted to use two-pass `event_timestamps` inside a semi-structured mask.
+    NestedEventTimestampsForbidden {
+        /// Outer semi-structured format (`Json` or `Xml`).
+        outer_format: SemiStructuredFormat,
+        /// Zero-based index into `path_rules`.
+        index: usize,
+    },
     /// `lower-env` forbids the configured `on_parse_error` fallback for `label`.
     LowerEnvParseErrorFallbackForbidden {
         /// Sensitive classification label.
@@ -246,14 +278,49 @@ pub enum SemiStructuredValidationError {
     LowerEnvSubRuleForbidden {
         /// Sensitive classification label.
         label: ClassificationLabel,
-        /// Zero-based index into `path_rules`.
+        /// Zero-based index into `path_rules` or `index_rules`.
         index: usize,
         /// Disallowed leaf sub-rule action.
         action: SemiStructuredLeafAction,
     },
+    /// `lower-env` forbids the `csv_mask` `default_rule` leaf action for `label`.
+    LowerEnvDefaultRuleForbidden {
+        /// Sensitive classification label.
+        label: ClassificationLabel,
+        /// Disallowed default leaf action.
+        action: SemiStructuredLeafAction,
+    },
+    /// `csv_mask` delimiter is invalid (e.g., `\r`, `\n`, or ASCII control character other than `\t`).
+    InvalidCsvDelimiter,
+    /// `csv_mask` quote character is invalid (e.g., `\r`, `\n`, or ASCII control character).
+    InvalidCsvQuoteChar,
+    /// `csv_mask` delimiter and quote character must be distinct.
+    CsvDelimiterEqualsQuote,
+    /// `csv_mask` requires at least one entry in `index_rules` or a `default_rule`.
+    EmptyCsvRules,
+    /// `csv_mask` `index_rules` length exceeds [`MAX_CSV_INDEX_RULES`].
+    TooManyCsvIndexRules {
+        /// Actual number of index rules supplied.
+        count: usize,
+        /// Maximum permitted number of index rules ([`MAX_CSV_INDEX_RULES`]).
+        max: usize,
+    },
+    /// A `csv_mask` index rule targets a field index >= [`MAX_CSV_FIELD_INDEX`].
+    CsvFieldIndexOutOfBounds {
+        /// Zero-based position in `index_rules`.
+        rule_pos: usize,
+        /// Out-of-bounds target field index.
+        field_index: usize,
+        /// Exclusive upper bound ([`MAX_CSV_FIELD_INDEX`]).
+        max: usize,
+    },
 }
 
 impl fmt::Display for SemiStructuredValidationError {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exhaustive Display formatting across semi-structured validation error variants"
+    )]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EmptyPathRules { format } => {
@@ -333,6 +400,16 @@ impl fmt::Display for SemiStructuredValidationError {
                     outer_format.rule_label()
                 )
             }
+            Self::NestedEventTimestampsForbidden {
+                outer_format,
+                index,
+            } => {
+                write!(
+                    f,
+                    "cannot use `event_timestamps` inside `{}` at path_rules[{index}]",
+                    outer_format.rule_label()
+                )
+            }
             Self::LowerEnvParseErrorFallbackForbidden { label, fallback } => {
                 write!(
                     f,
@@ -351,6 +428,54 @@ impl fmt::Display for SemiStructuredValidationError {
                     "lower-env policy forbids `{}` sub-rule at path_rules[{index}] on `{}`",
                     action.as_str(),
                     label.as_str()
+                )
+            }
+            Self::LowerEnvDefaultRuleForbidden { label, action } => {
+                write!(
+                    f,
+                    "lower-env policy forbids `{}` in `default_rule` on `{}`",
+                    action.as_str(),
+                    label.as_str()
+                )
+            }
+            Self::InvalidCsvDelimiter => {
+                write!(
+                    f,
+                    "`csv_mask` delimiter must be a single non-control character (or tab `\\t`)"
+                )
+            }
+            Self::InvalidCsvQuoteChar => {
+                write!(
+                    f,
+                    "`csv_mask` quote_char must be a single non-control character"
+                )
+            }
+            Self::CsvDelimiterEqualsQuote => {
+                write!(
+                    f,
+                    "`csv_mask` delimiter and quote_char must be different characters"
+                )
+            }
+            Self::EmptyCsvRules => {
+                write!(
+                    f,
+                    "`csv_mask` requires at least one entry in `index_rules` or a `default_rule`"
+                )
+            }
+            Self::TooManyCsvIndexRules { count, max } => {
+                write!(
+                    f,
+                    "`csv_mask` exceeds maximum of {max} index rules (got {count})"
+                )
+            }
+            Self::CsvFieldIndexOutOfBounds {
+                rule_pos,
+                field_index,
+                max,
+            } => {
+                write!(
+                    f,
+                    "`csv_mask` field index {field_index} at index_rules[{rule_pos}] must be < {max}"
                 )
             }
         }
@@ -403,15 +528,35 @@ pub fn validate_semi_structured_path_entry(
                 reason,
             })?;
         }
-        SemiStructuredFormat::Xml => {
+        SemiStructuredFormat::Xml | SemiStructuredFormat::Html => {
             XPath::parse(path).map_err(|reason| SemiStructuredValidationError::InvalidPath {
                 format,
                 index,
                 reason,
             })?;
         }
+        SemiStructuredFormat::Csv => {
+            return Err(SemiStructuredValidationError::InvalidPath {
+                format,
+                index,
+                reason: "`csv_mask` uses zero-based `index_rules`, not path expressions".to_owned(),
+            });
+        }
     }
 
+    validate_semi_structured_leaf_nesting(format, index, action)
+}
+
+/// Reject nested composite masks, `categorical`, and `template` leaf actions inside any
+/// semi-structured rule (`json_mask`, `xml_mask`, `html_mask`, or `csv_mask`).
+///
+/// # Errors
+/// Returns [`SemiStructuredValidationError`] when `action` is a forbidden nested action.
+pub const fn validate_semi_structured_leaf_nesting(
+    format: SemiStructuredFormat,
+    index: usize,
+    action: SemiStructuredLeafAction,
+) -> std::result::Result<(), SemiStructuredValidationError> {
     if let Some(nested_format) = action.nested_format() {
         return Err(SemiStructuredValidationError::NestedMaskForbidden {
             outer_format: format,
@@ -448,8 +593,90 @@ pub fn validate_semi_structured_path_entry(
             index,
         });
     }
+    if matches!(action, SemiStructuredLeafAction::EventTimestamps) {
+        return Err(
+            SemiStructuredValidationError::NestedEventTimestampsForbidden {
+                outer_format: format,
+                index,
+            },
+        );
+    }
 
     Ok(())
+}
+
+/// Validate `csv_mask` delimiter and optional quote character configuration.
+///
+/// # Errors
+/// Returns [`SemiStructuredValidationError::InvalidCsvDelimiter`],
+/// [`SemiStructuredValidationError::InvalidCsvQuoteChar`], or
+/// [`SemiStructuredValidationError::CsvDelimiterEqualsQuote`].
+pub const fn validate_csv_mask_config(
+    delimiter: char,
+    quote_char: Option<char>,
+) -> std::result::Result<(), SemiStructuredValidationError> {
+    if delimiter != '\t' && (delimiter.is_control() || matches!(delimiter, '\r' | '\n')) {
+        return Err(SemiStructuredValidationError::InvalidCsvDelimiter);
+    }
+    if let Some(q) = quote_char {
+        if q.is_control() || matches!(q, '\r' | '\n') {
+            return Err(SemiStructuredValidationError::InvalidCsvQuoteChar);
+        }
+        if q == delimiter {
+            return Err(SemiStructuredValidationError::CsvDelimiterEqualsQuote);
+        }
+    }
+    Ok(())
+}
+
+/// Validate `csv_mask` rule count bounds (`index_rules` + optional `default_rule`).
+///
+/// # Errors
+/// Returns [`SemiStructuredValidationError::EmptyCsvRules`] when `count == 0 && !has_default_rule`,
+/// or [`SemiStructuredValidationError::TooManyCsvIndexRules`] when `count > MAX_CSV_INDEX_RULES`.
+pub const fn validate_csv_index_rules_bounds(
+    count: usize,
+    has_default_rule: bool,
+) -> std::result::Result<(), SemiStructuredValidationError> {
+    if count == 0 && !has_default_rule {
+        return Err(SemiStructuredValidationError::EmptyCsvRules);
+    }
+    if count > MAX_CSV_INDEX_RULES {
+        return Err(SemiStructuredValidationError::TooManyCsvIndexRules {
+            count,
+            max: MAX_CSV_INDEX_RULES,
+        });
+    }
+    Ok(())
+}
+
+/// Validate a single `csv_mask` index rule entry's field index bound and non-nesting.
+///
+/// # Errors
+/// Returns [`SemiStructuredValidationError::CsvFieldIndexOutOfBounds`] or a nesting error.
+pub const fn validate_csv_index_entry(
+    rule_pos: usize,
+    field_index: usize,
+    action: SemiStructuredLeafAction,
+) -> std::result::Result<(), SemiStructuredValidationError> {
+    if field_index >= MAX_CSV_FIELD_INDEX {
+        return Err(SemiStructuredValidationError::CsvFieldIndexOutOfBounds {
+            rule_pos,
+            field_index,
+            max: MAX_CSV_FIELD_INDEX,
+        });
+    }
+    validate_semi_structured_leaf_nesting(SemiStructuredFormat::Csv, rule_pos, action)
+}
+
+/// Validate `csv_mask`'s optional `default_rule` leaf action against nested composite rules.
+///
+/// # Errors
+/// Returns a nesting [`SemiStructuredValidationError`] when `action` is forbidden.
+pub const fn validate_csv_default_rule_action(
+    action: SemiStructuredLeafAction,
+) -> std::result::Result<(), SemiStructuredValidationError> {
+    validate_semi_structured_leaf_nesting(SemiStructuredFormat::Csv, 0, action)
 }
 
 /// Validate bounds, `JSONPath`/`XPath` syntax, and non-nesting for all entries of a `json_mask`
@@ -595,6 +822,46 @@ pub fn validate_lower_env_semi_structured_rule(
             index,
             SemiStructuredLeafAction::from(path_rule.rule.as_ref()),
         )?;
+    }
+    Ok(())
+}
+
+/// Validate `on_parse_error`, every [`CsvIndexMaskRule`], and optional `default_rule` in a
+/// `csv_mask` rule against `lower-env` sensitivity guardrails.
+///
+/// Omitting `default_rule` (`None`) leaves unmapped CSV fields unmasked (equivalent to `keep`), so
+/// sensitive labels that forbid `keep` (`phi.direct`, `free_text_possible_phi`, `secret`) require
+/// an explicit `lower-env`-safe `default_rule` (ADR 0006 deny-by-default).
+///
+/// # Errors
+/// Returns [`SemiStructuredValidationError::LowerEnvParseErrorFallbackForbidden`],
+/// [`SemiStructuredValidationError::LowerEnvSubRuleForbidden`], or
+/// [`SemiStructuredValidationError::LowerEnvDefaultRuleForbidden`] on the first violation.
+pub fn validate_lower_env_csv_mask_rule(
+    label: ClassificationLabel,
+    index_rules: &[CsvIndexMaskRule],
+    default_rule: Option<&ColumnRule>,
+    on_parse_error: ParseErrorFallback,
+) -> std::result::Result<(), SemiStructuredValidationError> {
+    validate_lower_env_parse_error_fallback(label, on_parse_error)?;
+    for (pos, index_rule) in index_rules.iter().enumerate() {
+        validate_lower_env_semi_structured_sub_rule(
+            label,
+            pos,
+            SemiStructuredLeafAction::from(index_rule.rule.as_ref()),
+        )?;
+    }
+    let default_action = default_rule.map_or(
+        SemiStructuredLeafAction::Keep,
+        SemiStructuredLeafAction::from,
+    );
+    if is_lower_env_leaf_action_forbidden(label, default_action) {
+        return Err(
+            SemiStructuredValidationError::LowerEnvDefaultRuleForbidden {
+                label,
+                action: default_action,
+            },
+        );
     }
     Ok(())
 }
@@ -959,6 +1226,178 @@ mod tests {
                 ParseErrorFallback::FailRun,
             ),
             Ok(())
+        );
+    }
+
+    #[test]
+    fn csv_mask_config_and_index_rules_validation() {
+        assert_eq!(validate_csv_mask_config(',', Some('"')), Ok(()));
+        assert_eq!(validate_csv_mask_config('\t', None), Ok(()));
+        assert_eq!(
+            validate_csv_mask_config('\n', Some('"')),
+            Err(SemiStructuredValidationError::InvalidCsvDelimiter)
+        );
+        assert_eq!(
+            validate_csv_mask_config(',', Some(',')),
+            Err(SemiStructuredValidationError::CsvDelimiterEqualsQuote)
+        );
+        assert_eq!(
+            validate_csv_mask_config(',', Some('\r')),
+            Err(SemiStructuredValidationError::InvalidCsvQuoteChar)
+        );
+        assert_eq!(
+            validate_csv_index_rules_bounds(0, false),
+            Err(SemiStructuredValidationError::EmptyCsvRules)
+        );
+        assert_eq!(validate_csv_index_rules_bounds(0, true), Ok(()));
+        assert_eq!(
+            validate_csv_index_rules_bounds(MAX_CSV_INDEX_RULES + 1, false),
+            Err(SemiStructuredValidationError::TooManyCsvIndexRules {
+                count: MAX_CSV_INDEX_RULES + 1,
+                max: MAX_CSV_INDEX_RULES,
+            })
+        );
+        assert_eq!(
+            validate_csv_index_entry(0, MAX_CSV_FIELD_INDEX, SemiStructuredLeafAction::Null),
+            Err(SemiStructuredValidationError::CsvFieldIndexOutOfBounds {
+                rule_pos: 0,
+                field_index: MAX_CSV_FIELD_INDEX,
+                max: MAX_CSV_FIELD_INDEX,
+            })
+        );
+        assert_eq!(
+            validate_csv_index_entry(0, 1, SemiStructuredLeafAction::CsvMask),
+            Err(SemiStructuredValidationError::NestedMaskForbidden {
+                outer_format: SemiStructuredFormat::Csv,
+                nested_format: SemiStructuredFormat::Csv,
+                index: 0,
+            })
+        );
+        assert_eq!(
+            validate_csv_default_rule_action(SemiStructuredLeafAction::HtmlMask),
+            Err(SemiStructuredValidationError::NestedMaskForbidden {
+                outer_format: SemiStructuredFormat::Csv,
+                nested_format: SemiStructuredFormat::Html,
+                index: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn csv_mask_lower_env_guardrails() {
+        let safe_rules = vec![CsvIndexMaskRule {
+            index: 1,
+            rule: Box::new(ColumnRule::Tokenize {
+                key_ref: "k1".to_owned(),
+                format_preserving: true,
+            }),
+        }];
+        // default_rule = None (implicit keep unmapped) is rejected on phi.direct,
+        // free_text_possible_phi, and secret in lower-env.
+        for label in [
+            ClassificationLabel::PhiDirect,
+            ClassificationLabel::FreeTextPossiblePhi,
+            ClassificationLabel::Secret,
+        ] {
+            assert_eq!(
+                validate_lower_env_csv_mask_rule(
+                    label,
+                    &safe_rules,
+                    None,
+                    ParseErrorFallback::Null,
+                ),
+                Err(
+                    SemiStructuredValidationError::LowerEnvDefaultRuleForbidden {
+                        label,
+                        action: SemiStructuredLeafAction::Keep,
+                    }
+                )
+            );
+            // Explicit non-keep default_rule (e.g. Null) is allowed.
+            assert_eq!(
+                validate_lower_env_csv_mask_rule(
+                    label,
+                    &safe_rules,
+                    Some(&ColumnRule::Null),
+                    ParseErrorFallback::Null,
+                ),
+                Ok(())
+            );
+        }
+        // Non-sensitive labels still allow default_rule = None.
+        assert_eq!(
+            validate_lower_env_csv_mask_rule(
+                ClassificationLabel::Pii,
+                &safe_rules,
+                None,
+                ParseErrorFallback::Null,
+            ),
+            Ok(())
+        );
+        // Explicit forbidden default_rule on Direct PHI is rejected.
+        assert_eq!(
+            validate_lower_env_csv_mask_rule(
+                ClassificationLabel::PhiDirect,
+                &safe_rules,
+                Some(&ColumnRule::Keep),
+                ParseErrorFallback::Null,
+            ),
+            Err(
+                SemiStructuredValidationError::LowerEnvDefaultRuleForbidden {
+                    label: ClassificationLabel::PhiDirect,
+                    action: SemiStructuredLeafAction::Keep,
+                }
+            )
+        );
+        // Secret rejects Redact parse_error fallback.
+        assert_eq!(
+            validate_lower_env_csv_mask_rule(
+                ClassificationLabel::Secret,
+                &safe_rules,
+                Some(&ColumnRule::Null),
+                ParseErrorFallback::Redact,
+            ),
+            Err(
+                SemiStructuredValidationError::LowerEnvParseErrorFallbackForbidden {
+                    label: ClassificationLabel::Secret,
+                    fallback: ParseErrorFallback::Redact,
+                }
+            )
+        );
+    }
+
+    #[test]
+    fn html_mask_xpath_validation_and_nesting() {
+        assert_eq!(
+            validate_semi_structured_path_entry(
+                SemiStructuredFormat::Html,
+                0,
+                "//span/@data-mrn",
+                SemiStructuredLeafAction::Tokenize,
+            ),
+            Ok(())
+        );
+        assert!(matches!(
+            validate_semi_structured_path_entry(
+                SemiStructuredFormat::Html,
+                0,
+                "$.patient.mrn",
+                SemiStructuredLeafAction::Null,
+            ),
+            Err(SemiStructuredValidationError::InvalidPath { .. })
+        ));
+        assert_eq!(
+            validate_semi_structured_path_entry(
+                SemiStructuredFormat::Html,
+                0,
+                "//div",
+                SemiStructuredLeafAction::HtmlMask,
+            ),
+            Err(SemiStructuredValidationError::NestedMaskForbidden {
+                outer_format: SemiStructuredFormat::Html,
+                nested_format: SemiStructuredFormat::Html,
+                index: 0,
+            })
         );
     }
 }

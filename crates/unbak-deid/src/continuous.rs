@@ -6,10 +6,14 @@
 //! - **Pass 1 ([`ContinuousProfiler`])**: accumulates online Welford means, variances, and
 //!   pairwise co-moments per partition tuple (encoded via `PartitionKeyColumn`) using strictly
 //!   `O(d^2)` memory per partition for `d` linked columns without ever buffering raw rows.
-//! - **Finalization ([`ContinuousProfile`])**: optionally applies Differential Privacy clipping,
-//!   calibrated Laplace noise on sufficient statistics, and small-partition suppression
-//!   (`total_rows < min_partition_size`), then regularizes non-positive-definite covariance
-//!   matrices with minimal diagonal jitter and computes the lower-triangular Cholesky factor `L`.
+//! - **Finalization ([`ContinuousProfile`])**: optionally applies approximate `(ε, δ)`-Differential
+//!   Privacy clipping, calibrated Laplace noise on sufficient statistics, and small-partition
+//!   suppression (`noisy_rows < min_partition_size`), then regularizes non-positive-definite
+//!   covariance matrices with minimal diagonal jitter and computes the lower-triangular Cholesky
+//!   factor `L`. Mean/variance/covariance noise scales are calibrated against conservative
+//!   high-probability lower bounds on the Laplace-noised non-null counts using a `δ = 1e-6`
+//!   one-sided tail margin (`DP_COUNT_TAIL_DELTA`), yielding approximate `(ε, δ)`-DP rather than
+//!   pure `ε`-DP.
 //! - **Pass 2 (`sample_continuous_group_partitioned`)**: samples correlated Gaussian vectors
 //!   `x = mu + L * z` using Box-Muller standard normal draws backed by either
 //!   `FramedHmacPrefix` (when `consistent == true`) or `CsprngStream` (when `consistent == false`),

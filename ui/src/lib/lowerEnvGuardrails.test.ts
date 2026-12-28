@@ -7,7 +7,9 @@ import {
   getLowerEnvRecommendedSafeAction,
   getPresetLowerEnvBlockReason,
   getUnionLowerEnvForbiddenActions,
+  isCategoricalDpLowerEnvSafe,
   isLowerEnvActionForbidden,
+  isLowerEnvActionForbiddenWithParams,
 } from './lowerEnvGuardrails';
 import { POLICY_COLUMN_ACTIONS } from './policyJson';
 
@@ -28,6 +30,8 @@ const EXHAUSTIVE_COLUMN_ACTIONS: Record<ColumnAction, true> = {
   cast: true,
   json_mask: true,
   xml_mask: true,
+  html_mask: true,
+  csv_mask: true,
   character_scramble: true,
   regex_mask: true,
   find_and_replace: true,
@@ -41,6 +45,7 @@ const EXHAUSTIVE_COLUMN_ACTIONS: Record<ColumnAction, true> = {
   algebraic: true,
   cross_table_sum: true,
   continuous: true,
+  event_timestamps: true,
 };
 
 describe('lowerEnvGuardrails', () => {
@@ -50,14 +55,14 @@ describe('lowerEnvGuardrails', () => {
     expect(new Set(POLICY_COLUMN_ACTIONS).size).toBe(allSchemaActions.length);
   });
 
-  it('forbids keep, generalize, cast, find_and_replace, noise, and categorical unconditionally for phi.direct and free_text_possible_phi in lower-env', () => {
+  it('forbids keep, generalize, cast, find_and_replace, noise, and event_timestamps unconditionally for phi.direct and free_text_possible_phi in lower-env, and gates categorical and continuous by DP params', () => {
     expect(getLowerEnvForbiddenActions('lower-env', 'phi.direct')).toEqual([
       'keep',
       'generalize',
       'cast',
       'find_and_replace',
       'noise',
-      'categorical',
+      'event_timestamps',
     ]);
     expect(getLowerEnvForbiddenActions('lower-env', 'free_text_possible_phi')).toEqual([
       'keep',
@@ -65,11 +70,47 @@ describe('lowerEnvGuardrails', () => {
       'cast',
       'find_and_replace',
       'noise',
-      'categorical',
+      'event_timestamps',
     ]);
+
+    for (const label of ['phi.direct', 'free_text_possible_phi'] as const) {
+      expect(isLowerEnvActionForbiddenWithParams('lower-env', label, 'categorical', null)).toBe(
+        true,
+      );
+      expect(
+        isLowerEnvActionForbiddenWithParams('lower-env', label, 'categorical', {
+          differential_privacy: true,
+          dp_epsilon: 2.5,
+          dp_min_category_count: 15,
+        }),
+      ).toBe(true);
+      expect(
+        isLowerEnvActionForbiddenWithParams('lower-env', label, 'categorical', {
+          differential_privacy: true,
+          dp_epsilon: 1.0,
+          dp_min_category_count: 10,
+        }),
+      ).toBe(true);
+      expect(
+        isLowerEnvActionForbiddenWithParams('lower-env', label, 'categorical', {
+          differential_privacy: true,
+          dp_epsilon: 1.0,
+          dp_min_category_count: 15,
+        }),
+      ).toBe(false);
+    }
+
+    expect(isCategoricalDpLowerEnvSafe({ differential_privacy: true })).toBe(true);
+    expect(
+      isLowerEnvActionForbiddenWithParams('lower-env', 'secret', 'categorical', {
+        differential_privacy: true,
+        dp_epsilon: 1.0,
+        dp_min_category_count: 15,
+      }),
+    ).toBe(true);
   });
 
-  it('forbids keep, redact, generalize, cast, find_and_replace, noise, categorical, and continuous for secret in lower-env', () => {
+  it('forbids keep, redact, generalize, cast, find_and_replace, noise, categorical, continuous, and event_timestamps for secret in lower-env', () => {
     expect(getLowerEnvForbiddenActions('lower-env', 'secret')).toEqual([
       'keep',
       'redact',
@@ -79,6 +120,7 @@ describe('lowerEnvGuardrails', () => {
       'noise',
       'categorical',
       'continuous',
+      'event_timestamps',
     ]);
   });
 
@@ -108,19 +150,9 @@ describe('lowerEnvGuardrails', () => {
       expect(getLowerEnvForbiddenActions('prod-analytics', label)).toEqual([]);
       for (const action of POLICY_COLUMN_ACTIONS) {
         expect(isLowerEnvActionForbidden('prod-analytics', label, action)).toBe(false);
-        // `continuous` is conditionally allowed on `phi.direct` / `free_text_possible_phi` when DP is enabled,
-        // so it is omitted from the unconditional `getLowerEnvForbiddenActions` list (matching server `forbidden_actions`),
-        // while `isLowerEnvActionForbidden(..., 'continuous')` without DP params still returns `true`.
-        const isConditionallyAllowedContinuous =
-          action === 'continuous' && (label === 'phi.direct' || label === 'free_text_possible_phi');
-        if (isConditionallyAllowedContinuous) {
-          expect(getLowerEnvForbiddenActions('lower-env', label).includes(action)).toBe(false);
-          expect(isLowerEnvActionForbidden('lower-env', label, action)).toBe(true);
-        } else {
-          expect(getLowerEnvForbiddenActions('lower-env', label).includes(action)).toBe(
-            isLowerEnvActionForbidden('lower-env', label, action),
-          );
-        }
+        expect(getLowerEnvForbiddenActions('lower-env', label).includes(action)).toBe(
+          isLowerEnvActionForbidden('lower-env', label, action),
+        );
       }
     }
   });
@@ -132,7 +164,7 @@ describe('lowerEnvGuardrails', () => {
       'cast',
       'find_and_replace',
       'noise',
-      'categorical',
+      'event_timestamps',
     ]);
     expect(getUnionLowerEnvForbiddenActions('lower-env', ['phi.direct', 'secret'])).toEqual([
       'keep',
@@ -143,6 +175,7 @@ describe('lowerEnvGuardrails', () => {
       'noise',
       'categorical',
       'continuous',
+      'event_timestamps',
     ]);
     expect(getUnionLowerEnvForbiddenActions('prod-analytics', ['phi.direct', 'secret'])).toEqual(
       [],
@@ -166,47 +199,67 @@ describe('lowerEnvGuardrails', () => {
       'Blocked in lower-env: keep, categorical',
     );
     expect(getLowerEnvForbiddenActionReason('categorical', 'free_text_possible_phi')).toBe(
-      'Blocked in lower-env: resampling can leak real PHI',
+      'Blocked in lower-env: categorical on PHI requires Differential Privacy (min category count ≥ 15, ε ≤ 2.0)',
     );
     expect(getLowerEnvForbiddenActionReason('categorical', 'secret')).toBe(
       'Blocked in lower-env: resampling can leak real secrets',
     );
     expect(getLowerEnvForbiddenActionReason('continuous', 'phi.direct')).toBe(
-      'Blocked in lower-env: enable Differential privacy (epsilon <= 2.0, min_partition_size >= 25) for continuous on direct PHI',
+      'Blocked in lower-env: enable Differential privacy (epsilon <= 2.0, min_partition_size >= 25, explicit min/max) for continuous on direct PHI',
     );
     expect(getLowerEnvForbiddenActionReason('continuous', 'secret')).toBe(
       'Blocked in lower-env: continuous synthesis is not allowed for secret',
     );
+    expect(getLowerEnvForbiddenActionReason('event_timestamps', 'phi.direct')).toBe(
+      'Blocked in lower-env: resampling can leak real PHI',
+    );
+    expect(getLowerEnvForbiddenActionReason('event_timestamps', 'secret')).toBe(
+      'Blocked in lower-env: resampling can leak real secrets',
+    );
   });
 
-  it('blocks non-DP or weak-DP continuous on PHI and unconditionally blocks secret in lower-env', () => {
+  it('blocks non-DP, weak-DP, or unbounded-DP continuous on PHI and unconditionally blocks secret in lower-env', () => {
     for (const label of ['phi.direct', 'free_text_possible_phi'] as const) {
       // Omitting transformParams (undefined) or passing null/false must be forbidden.
-      expect(isLowerEnvActionForbidden('lower-env', label, 'continuous')).toBe(true);
-      expect(isLowerEnvActionForbidden('lower-env', label, 'continuous', null)).toBe(true);
+      expect(isLowerEnvActionForbiddenWithParams('lower-env', label, 'continuous')).toBe(true);
+      expect(isLowerEnvActionForbiddenWithParams('lower-env', label, 'continuous', null)).toBe(
+        true,
+      );
       expect(
-        isLowerEnvActionForbidden('lower-env', label, 'continuous', {
+        isLowerEnvActionForbiddenWithParams('lower-env', label, 'continuous', {
           differential_privacy: false,
+        }),
+      ).toBe(true);
+      // Missing min/max clip bounds must be forbidden.
+      expect(
+        isLowerEnvActionForbiddenWithParams('lower-env', label, 'continuous', {
+          differential_privacy: true,
+          epsilon: 1.0,
+          min_partition_size: 25,
         }),
       ).toBe(true);
       // Weak DP parameters (epsilon > 2.0 or min_partition_size < 25) must be forbidden.
       expect(
-        isLowerEnvActionForbidden('lower-env', label, 'continuous', {
+        isLowerEnvActionForbiddenWithParams('lower-env', label, 'continuous', {
           differential_privacy: true,
           epsilon: 5.0,
           min_partition_size: 25,
+          min: 0,
+          max: 100,
         }),
       ).toBe(true);
       expect(
-        isLowerEnvActionForbidden('lower-env', label, 'continuous', {
+        isLowerEnvActionForbiddenWithParams('lower-env', label, 'continuous', {
           differential_privacy: true,
           epsilon: 1.0,
           min_partition_size: 10,
+          min: 0,
+          max: 100,
         }),
       ).toBe(true);
-      // Valid lower-env DP parameters are allowed.
+      // Valid lower-env DP parameters with explicit finite min < max are allowed.
       expect(
-        isLowerEnvActionForbidden('lower-env', label, 'continuous', {
+        isLowerEnvActionForbiddenWithParams('lower-env', label, 'continuous', {
           differential_privacy: true,
           epsilon: 1.0,
           min_partition_size: 25,
@@ -218,17 +271,21 @@ describe('lowerEnvGuardrails', () => {
     // Secret is unconditionally forbidden in lower-env even with DP enabled.
     expect(isLowerEnvActionForbidden('lower-env', 'secret', 'continuous')).toBe(true);
     expect(
-      isLowerEnvActionForbidden('lower-env', 'secret', 'continuous', {
+      isLowerEnvActionForbiddenWithParams('lower-env', 'secret', 'continuous', {
         differential_privacy: true,
         epsilon: 1.0,
         min_partition_size: 25,
+        min: 0,
+        max: 100,
       }),
     ).toBe(true);
 
-    expect(isLowerEnvActionForbidden('lower-env', 'confidential', 'continuous', null)).toBe(false);
-    expect(isLowerEnvActionForbidden('prod-analytics', 'phi.direct', 'continuous', null)).toBe(
-      false,
-    );
+    expect(
+      isLowerEnvActionForbiddenWithParams('lower-env', 'confidential', 'continuous', null),
+    ).toBe(false);
+    expect(
+      isLowerEnvActionForbiddenWithParams('prod-analytics', 'phi.direct', 'continuous', null),
+    ).toBe(false);
   });
 
   it('blocks presets with forbidden top-level actions, fallbacks, keep_last, or nested leaf actions in lower-env', () => {

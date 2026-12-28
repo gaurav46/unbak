@@ -800,6 +800,8 @@ const fn rule_kind_label(rule: &ColumnRule) -> &'static str {
         ColumnRule::Cast(_) => "cast",
         ColumnRule::JsonMask { .. } => "json_mask",
         ColumnRule::XmlMask { .. } => "xml_mask",
+        ColumnRule::HtmlMask { .. } => "html_mask",
+        ColumnRule::CsvMask { .. } => "csv_mask",
         ColumnRule::RegexMask { .. } => "regex_mask",
         ColumnRule::FindAndReplace { .. } => "find_and_replace",
         ColumnRule::Noise { .. } => "noise",
@@ -812,6 +814,7 @@ const fn rule_kind_label(rule: &ColumnRule) -> &'static str {
         ColumnRule::Template { .. } => "template",
         ColumnRule::Algebraic { .. } => "algebraic",
         ColumnRule::CrossTableSum { .. } => "cross_table_sum",
+        ColumnRule::EventTimestamps { .. } => "event_timestamps",
     }
 }
 
