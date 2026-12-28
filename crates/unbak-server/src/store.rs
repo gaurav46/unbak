@@ -1139,6 +1139,9 @@ pub const MAX_USAGE_EXPORT_BYTES: usize = 16 * 1024 * 1024;
 /// Default lookback window (in days) when `from` is omitted from usage report queries.
 pub const DEFAULT_USAGE_RANGE_DAYS: i64 = 30;
 
+/// Maximum permitted date-range span (in days) for a single usage summary or CSV export query.
+pub const MAX_USAGE_RANGE_DAYS: i64 = 366;
+
 /// Maximum character length of a personal API token name.
 pub const MAX_API_TOKEN_NAME_LEN: usize = 80;
 
@@ -2355,6 +2358,12 @@ impl UsageQueryParams {
             return Err(ServerError::Validation(
                 "`from` must be less than or equal to `to`".to_owned(),
             ));
+        }
+        let max_span = SignedDuration::from_hours(MAX_USAGE_RANGE_DAYS * 24);
+        if to.duration_since(from) > max_span {
+            return Err(ServerError::Validation(format!(
+                "usage report date range cannot exceed {MAX_USAGE_RANGE_DAYS} days"
+            )));
         }
         Ok(NormalizedUsageQueryParams {
             from,

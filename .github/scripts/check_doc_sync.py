@@ -46,10 +46,20 @@ NUMBER_WORDS: dict[str, int] = {
     "ten": 10,
     "eleven": 11,
     "twelve": 12,
+    "thirteen": 13,
+    "fourteen": 14,
+    "fifteen": 15,
+    "sixteen": 16,
+    "seventeen": 17,
+    "eighteen": 18,
+    "nineteen": 19,
+    "twenty": 20,
 }
 
+NUMBER_WORD_ALTERNATION = "|".join(NUMBER_WORDS)
+
 SCREEN_COUNT_RE = re.compile(
-    r"(?<![/\w-])(?:\*{0,2})(?:all\s+)?(?:\*{0,2})(?P<count>\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)(?:\*{0,2})\s+(?:authenticated\s+)?screens\b",
+    rf"(?<![/\w-])(?:\*{{0,2}})(?:all\s+)?(?:\*{{0,2}})(?P<count>\d+|{NUMBER_WORD_ALTERNATION})(?:\*{{0,2}})\s+(?:authenticated\s+)?screens\b",
     re.IGNORECASE,
 )
 WORKSPACE_LAZY_SCREEN_RE = re.compile(
@@ -168,7 +178,7 @@ EVENT_COUNT_RE = re.compile(
     re.IGNORECASE,
 )
 PQC_ENDPOINT_COUNT_RE = re.compile(
-    r"(?:\*{0,2})(?P<count>\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)(?:\*{0,2})"
+    rf"(?:\*{{0,2}})(?P<count>\d+|{NUMBER_WORD_ALTERNATION})(?:\*{{0,2}})"
     r"\s+(?:PQC-challenged\s+)?endpoints?\b",
     re.IGNORECASE,
 )

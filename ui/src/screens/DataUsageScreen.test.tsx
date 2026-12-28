@@ -189,4 +189,25 @@ describe('DataUsageScreen', () => {
 
     expect(await screen.findByRole('heading', { name: 'Data Usage', level: 2 })).toBeVisible();
   });
+
+  it('MSW CSV export emits the exact 11-column server contract header', async () => {
+    const user = userEvent.setup();
+    const downloadSpy = vi.spyOn(exportLib, 'triggerBlobDownload').mockImplementation(() => {});
+
+    renderAppAs('casey.admin', 'usage');
+    await screen.findByTestId('usage-metric-total-runs');
+
+    await user.click(screen.getByTestId('usage-download-csv-btn'));
+
+    await waitFor(() => {
+      expect(downloadSpy).toHaveBeenCalledTimes(1);
+    });
+    const content = downloadSpy.mock.calls[0]?.[0];
+    expect(content).toBeDefined();
+    const csvText = await new Response(content).text();
+    const headerLine = csvText.split(/\r?\n/)[0];
+    expect(headerLine).toBe(
+      'run_id,pipeline_name,read_mode,table_schema,table_name,status,started_at,finished_at,rows_in,rows_out,bytes_written',
+    );
+  });
 });

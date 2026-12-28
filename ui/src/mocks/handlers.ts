@@ -4752,7 +4752,6 @@ export const handlers: HttpHandler[] = [
       for (const run of matchingRuns) {
         const pipeline = run.pipeline_id ? pipelinesById.get(run.pipeline_id) : undefined;
         const pipelineName = pipeline?.name ?? run.pipeline_name ?? 'Deleted pipeline';
-        const pipelineDeleted = pipeline ? 'false' : 'true';
         const perTable = new Map<
           string,
           {
@@ -4784,15 +4783,13 @@ export const handlers: HttpHandler[] = [
         if (perTable.size === 0) {
           exportRows.push([
             run.id,
+            pipelineName,
+            'streaming',
+            '',
+            '',
+            run.status,
             run.started_at,
             run.finished_at ?? '',
-            run.status,
-            pipeline?.id ?? '',
-            pipelineName,
-            pipelineDeleted,
-            '',
-            '',
-            '',
             run.rows_in,
             run.rows_out,
             run.bytes_written,
@@ -4801,15 +4798,13 @@ export const handlers: HttpHandler[] = [
           for (const t of perTable.values()) {
             exportRows.push([
               run.id,
-              run.started_at,
-              run.finished_at ?? '',
-              run.status,
-              pipeline?.id ?? '',
               pipelineName,
-              pipelineDeleted,
+              t.mode,
               t.schema,
               t.table,
-              t.mode,
+              run.status,
+              run.started_at,
+              run.finished_at ?? '',
               t.rowsIn,
               t.rowsOut,
               t.bytes,
@@ -4845,15 +4840,13 @@ export const handlers: HttpHandler[] = [
       const csvBody = toCsv(
         [
           'run_id',
-          'started_at',
-          'finished_at',
-          'status',
-          'pipeline_id',
           'pipeline_name',
-          'pipeline_deleted',
+          'read_mode',
           'table_schema',
           'table_name',
-          'read_mode',
+          'status',
+          'started_at',
+          'finished_at',
           'rows_in',
           'rows_out',
           'bytes_written',

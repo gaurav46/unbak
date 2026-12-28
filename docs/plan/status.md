@@ -110,7 +110,7 @@ Because `unbak` is a public open-source repository (ADR 0009), real backups are 
 
 ### Deliverables ([ADR 0012](../adr/0012-rbac-permissions-and-pqc.md))
 
-> **Historical snapshot (2026-12-07):** This table records the original milestone deliverable when the console had 7 screens and a 3-tab `Users & Access` view. For the current 13 authenticated screens (including dedicated `Transform Presets`, `Keys & Secrets`, `Alerts & Webhooks`, `Audit Log`, `System Status`, and `Account` screens), 18 permissions, and test counts, see **Final Verified Workspace Snapshot** below and [ui/README.md](../../ui/README.md).
+> **Historical snapshot (2026-12-07):** This table records the original milestone deliverable when the console had 7 screens and a 3-tab `Users & Access` view. For the current 14 authenticated screens (including dedicated `Transform Presets`, `Keys & Secrets`, `Alerts & Webhooks`, `Audit Log`, `Data Usage`, `System Status`, and `Account` screens), 18 permissions, and test counts, see **Final Verified Workspace Snapshot** below and [ui/README.md](../../ui/README.md).
 
 | Scope | Files / Crates | Highlights |
 |---|---|---|
@@ -124,7 +124,7 @@ Because `unbak` is a public open-source repository (ADR 0009), real backups are 
 
 ### Deliverables ([ADR 0013](../adr/0013-realtime-websockets-sharedworker.md))
 
-> **Historical snapshot (2026-12-08):** This table records the original milestone deliverable (7 screens, 31 event kinds, and client-side `SESSION_RUNS_KEY`). The console now has 13 authenticated screens (including standalone `Alerts & Webhooks`, `Audit Log`, and `System Status`), 57 `RealtimeEventKind` variants, and uses `resolveRealtimeInvalidations` with `GET /api/runs`; see **Final Verified Workspace Snapshot** below and [ui/README.md](../../ui/README.md).
+> **Historical snapshot (2026-12-08):** This table records the original milestone deliverable (7 screens, 31 event kinds, and client-side `SESSION_RUNS_KEY`). The console now has 14 authenticated screens (including standalone `Alerts & Webhooks`, `Audit Log`, `Data Usage`, and `System Status`), 57 `RealtimeEventKind` variants, and uses `resolveRealtimeInvalidations` with `GET /api/runs`; see **Final Verified Workspace Snapshot** below and [ui/README.md](../../ui/README.md).
 
 | Scope | Files / Crates | Highlights |
 |---|---|---|

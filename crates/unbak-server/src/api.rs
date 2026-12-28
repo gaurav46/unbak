@@ -8844,6 +8844,21 @@ mod draft_probe_mtls_binding_tests {
             .expect("resp");
         assert_eq!(bad_range.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
+        // Date range exceeding MAX_USAGE_RANGE_DAYS returns 422
+        let wide_range = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/usage/summary?from=2024-01-01T00:00:00Z&to=2026-12-28T00:00:00Z")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(wide_range.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
         // User without catalog:read receives 403 from both endpoints
         for uri in ["/api/usage/summary", "/api/usage/export"] {
             let forbidden = app
