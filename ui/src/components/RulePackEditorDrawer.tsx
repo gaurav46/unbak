@@ -1508,10 +1508,11 @@ function RulePackEditorDrawerContent({
                             <ActionButton
                               type="button"
                               onClick={() => void handleQuickCreateSave(rule.key)}
-                              disabled={creatingPreset}
+                              pending={creatingPreset}
+                              pendingLabel="Creating…"
                               size="sm"
                             >
-                              {creatingPreset ? 'Saving…' : 'Save & Bind'}
+                              Save &amp; Bind
                             </ActionButton>
                           </div>
                         </div>
