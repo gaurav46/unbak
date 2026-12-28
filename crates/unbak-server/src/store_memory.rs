@@ -117,10 +117,10 @@ use crate::models::{
     RevokeApiTokenResponse, RevokeSessionResponse, RevokeSessionsResponse, Role, RoleRecord,
     RotatePqcKeysRequest, RotateSecretRequest, RowColumnOverride, RulePack, Run,
     RunDestinationTarget, RunListResponse, RunLogEntry, RunLogLevel, RunLogMode, RunLogsResponse,
-    RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
-    SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary, SecretRef, SecretUsageRef,
-    SeedSampleDatasetResponse, SetTableWatermarkRequest, SinkPolicyTablesEntry, SinkRecord,
-    SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TableMode,
+    RunPartition, RunStatus, RuntimeEnvironmentSettingOverride, ScheduledTickOutcome, SchemaChange,
+    SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary, SecretRef,
+    SecretUsageRef, SeedSampleDatasetResponse, SetTableWatermarkRequest, SinkPolicyTablesEntry,
+    SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TableMode,
     TableSyncStatus, TableUsageRollup, TableWatermark, TableWatermarkListResponse, TargetMode,
     TimeoutWatchdogOutcome, TransformParams, TransformPresetExportBundle,
     TransformPresetOccurrence, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest,
@@ -4054,6 +4054,7 @@ struct StoreInner {
     compliance_reports: BTreeMap<Uuid, ComplianceReport>,
     notification_channels: BTreeMap<Uuid, NotificationChannel>,
     smtp_settings: WorkspaceSmtpSettings,
+    runtime_setting_overrides: BTreeMap<String, RuntimeEnvironmentSettingOverride>,
 }
 
 #[derive(Debug, Default)]
@@ -4528,6 +4529,7 @@ impl StoreInner {
             compliance_reports: BTreeMap::new(),
             notification_channels: BTreeMap::new(),
             smtp_settings: WorkspaceSmtpSettings::default(),
+            runtime_setting_overrides: BTreeMap::new(),
         }
     }
 
@@ -31702,6 +31704,76 @@ impl MetadataStore for InMemoryStore {
                 ..Default::default()
             };
             Ok((cleared, audit_event))
+        })
+        .await
+    }
+
+    async fn list_runtime_setting_overrides(
+        &self,
+    ) -> Result<BTreeMap<String, RuntimeEnvironmentSettingOverride>> {
+        let guard = self.read()?;
+        Ok(guard.runtime_setting_overrides.clone())
+    }
+
+    async fn upsert_runtime_setting_override(
+        &self,
+        actor: &AuthUser,
+        key: &str,
+        value: serde_json::Value,
+    ) -> Result<RuntimeEnvironmentSettingOverride> {
+        let key_owned = key.to_owned();
+        self.audited_write(|guard| {
+            let previous_override = guard
+                .runtime_setting_overrides
+                .get(&key_owned)
+                .map(|entry| entry.value.clone());
+            let record = RuntimeEnvironmentSettingOverride {
+                key: key_owned.clone(),
+                value: value.clone(),
+                updated_at: Timestamp::now(),
+                updated_by: Some(actor.id()),
+            };
+            guard
+                .runtime_setting_overrides
+                .insert(key_owned.clone(), record.clone());
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "system.settings.override".to_owned(),
+                resource_kind: "runtime_setting".to_owned(),
+                resource_id: key_owned,
+                metadata: json!({
+                    "key": record.key,
+                    "value": record.value,
+                    "previous_override": previous_override,
+                }),
+                ..Default::default()
+            };
+            Ok((record, audit_event))
+        })
+        .await
+    }
+
+    async fn delete_runtime_setting_override(&self, actor: &AuthUser, key: &str) -> Result<bool> {
+        let key_owned = key.to_owned();
+        self.audited_write(|guard| {
+            let removed = guard.runtime_setting_overrides.remove(&key_owned);
+            let had_override = removed.is_some();
+            let previous_override = removed.map(|entry| entry.value);
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "system.settings.reset".to_owned(),
+                resource_kind: "runtime_setting".to_owned(),
+                resource_id: key_owned,
+                metadata: json!({
+                    "key": key,
+                    "had_override": had_override,
+                    "previous_override": previous_override,
+                }),
+                ..Default::default()
+            };
+            Ok((had_override, audit_event))
         })
         .await
     }
