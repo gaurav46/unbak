@@ -27,6 +27,21 @@ const NO_LABEL_ARIA_LABEL_RULE = {
     'Do not set aria-label on TextInput, Select, TextArea, or Checkbox inside <label>; let the visible <label> text compute the accessible name and use FormField/aria-describedby for extra context (WCAG 2.2 SC 2.5.3).',
 };
 
+const NO_STATIC_PENDING_ARIA_LABEL_RULES = [
+  {
+    selector:
+      'JSXOpeningElement[name.name="ActionButton"]:has(JSXAttribute[name.name="pendingLabel"]):not(:has(JSXAttribute[name.name="pendingAriaLabel"])) > JSXAttribute[name.name="aria-label"]:matches([value.type="Literal"], [value.expression.type="Identifier"], [value.expression.type="Literal"], [value.expression.type="TemplateLiteral"], [value.expression.type="MemberExpression"])',
+    message:
+      'Pass `pendingAriaLabel` on ActionButton whenever both `pendingLabel` and a static `aria-label` are set so the accessible name stays in sync with the visible pending label (WCAG 2.2 SC 2.5.3).',
+  },
+  {
+    selector:
+      'JSXOpeningElement[name.name="InlineConfirmAction"]:has(JSXAttribute[name.name="confirmPendingLabel"]):not(:has(JSXAttribute[name.name="confirmPendingAriaLabel"])) > JSXAttribute[name.name="confirmAriaLabel"]:matches([value.type="Literal"], [value.expression.type="Identifier"], [value.expression.type="Literal"], [value.expression.type="TemplateLiteral"], [value.expression.type="MemberExpression"])',
+    message:
+      'Pass `confirmPendingAriaLabel` on InlineConfirmAction whenever both `confirmPendingLabel` and a static `confirmAriaLabel` are set so the accessible name stays in sync with the visible pending label (WCAG 2.2 SC 2.5.3).',
+  },
+];
+
 const CLASS_NAME_ATTR_SELECTOR =
   'JSXAttribute[name.name=/^(?:className|[a-z][A-Za-z0-9]*ClassName)$/]';
 
@@ -354,6 +369,7 @@ export default defineConfig(
         ...NO_BUTTON_PRIMITIVE_STYLE_OVERRIDE_RULES,
         ...NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES,
         ...NO_RAW_PRIMARY_BUTTON_RULES,
+        ...NO_STATIC_PENDING_ARIA_LABEL_RULES,
         NO_LABEL_ARIA_LABEL_RULE,
         NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
         NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
@@ -373,6 +389,7 @@ export default defineConfig(
         ...NO_LEGACY_TAILWIND_V3_UTILITY_RULES,
         ...NO_BUTTON_PRIMITIVE_STYLE_OVERRIDE_RULES,
         ...NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES,
+        ...NO_STATIC_PENDING_ARIA_LABEL_RULES,
         NO_LABEL_ARIA_LABEL_RULE,
         NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
         NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
@@ -392,6 +409,7 @@ export default defineConfig(
         ...NO_BUTTON_PRIMITIVE_STYLE_OVERRIDE_RULES,
         ...NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES,
         ...NO_RAW_PRIMARY_BUTTON_RULES,
+        ...NO_STATIC_PENDING_ARIA_LABEL_RULES,
         NO_LABEL_ARIA_LABEL_RULE,
         NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
         NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
@@ -412,6 +430,7 @@ export default defineConfig(
         ...NO_BUTTON_PRIMITIVE_STYLE_OVERRIDE_RULES,
         ...NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES,
         ...NO_RAW_PRIMARY_BUTTON_RULES,
+        ...NO_STATIC_PENDING_ARIA_LABEL_RULES,
         NO_LABEL_ARIA_LABEL_RULE,
         NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
         NO_LEGACY_LAST_ELEMENT_INDEXING_RULE,

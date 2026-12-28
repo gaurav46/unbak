@@ -1853,6 +1853,7 @@ const ConnectionScanActionButton = memo(function ConnectionScanActionButton({
       }}
       onClick={onTrigger}
       aria-label={`Scan for snapshots on ${connectionName}`}
+      pendingAriaLabel={`Scanning… for snapshots on ${connectionName}`}
       className="whitespace-nowrap shrink-0"
     >
       Scan for Snapshots
@@ -2234,6 +2235,7 @@ function ConnectionSnapshots({
               pendingLabel="Loading all snapshots…"
               onClick={() => void handleShowAllSnapshots()}
               aria-label={`Show all snapshots for ${connection.name}`}
+              pendingAriaLabel={`Loading all snapshots… for ${connection.name}`}
               size="sm"
               className="whitespace-nowrap shrink-0"
             >

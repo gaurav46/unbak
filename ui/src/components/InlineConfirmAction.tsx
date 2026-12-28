@@ -30,6 +30,8 @@ export interface InlineConfirmActionProps {
   confirmAriaLabel?: string;
   /** Optional label shown on the confirm button while pending/submitting. */
   confirmPendingLabel?: string;
+  /** Optional accessible label forwarded to `aria-label` on the confirm button while pending/submitting. */
+  confirmPendingAriaLabel?: string;
   /** Label of the cancel button. Defaults to "Cancel". */
   cancelLabel?: string;
   /** Accessible group label for the inline confirmation controls. */
@@ -73,6 +75,7 @@ export function InlineConfirmAction({
   confirmLabel = 'Confirm delete',
   confirmAriaLabel,
   confirmPendingLabel,
+  confirmPendingAriaLabel,
   cancelLabel = 'Cancel',
   confirmGroupLabel,
   confirmSummary,
@@ -252,12 +255,15 @@ export function InlineConfirmAction({
   }
 
   const isBusy = pending || isSubmitting;
+  const resolvedConfirmAriaLabel =
+    isBusy && confirmPendingLabel && !confirmPendingAriaLabel ? undefined : confirmAriaLabel;
   const actionButtons = (
     <>
       <SoftDisabledButton
         type="button"
         pending={isBusy}
-        aria-label={confirmAriaLabel}
+        aria-label={resolvedConfirmAriaLabel}
+        pendingAriaLabel={confirmPendingAriaLabel}
         onClick={handleConfirmClick}
         className={confirmClassName}
       >

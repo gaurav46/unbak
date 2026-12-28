@@ -1341,7 +1341,7 @@ describe('ConnectionsSnapshotsScreen', () => {
     const cancelBtn = await screen.findByRole('button', { name: /cancel scan/i });
     const heading = screen.getByRole('heading', { level: 3, name: 'heading-fallback-source' });
     const scanTrigger = screen.getByRole('button', {
-      name: /scan for snapshots on heading-fallback-source/i,
+      name: /scanning… for snapshots on heading-fallback-source/i,
     });
 
     act(() => {
@@ -4619,7 +4619,7 @@ describe('ConnectionsSnapshotsScreen', () => {
 
     // Initially hydrated with leased job -> Scan for Snapshots shows Scanning… with focus-preserving aria-disabled.
     const scanBtn = await screen.findByRole('button', {
-      name: /scan for snapshots on polling-error-source/i,
+      name: /scanning… for snapshots on polling-error-source/i,
     });
     expect(scanBtn).not.toBeDisabled();
     expect(scanBtn).toHaveAttribute('aria-disabled', 'true');
@@ -8006,7 +8006,9 @@ describe('ConnectionsSnapshotsScreen', () => {
       ).toBeInTheDocument();
       expect(screen.getByText('just now')).toBeInTheDocument();
       expect(
-        screen.getByRole('button', { name: /scan for snapshots on clock-isolation-source/i }),
+        screen.getByRole('button', {
+          name: /scanning… for snapshots on clock-isolation-source/i,
+        }),
       ).toHaveTextContent('Scanning…');
 
       // Baseline: initial render formatted all 3 snapshot timestamps and rendered 3 Inspect Catalog buttons.
@@ -8089,7 +8091,9 @@ describe('ConnectionsSnapshotsScreen', () => {
 
       await screen.findByText(/scanning source via/i);
       expect(
-        screen.getByRole('button', { name: /scan for snapshots on clock-isolation-source/i }),
+        screen.getByRole('button', {
+          name: /scanning… for snapshots on clock-isolation-source/i,
+        }),
       ).toHaveTextContent('Scanning…');
 
       toLocaleStringSpy.mockClear();
