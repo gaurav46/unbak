@@ -30,11 +30,14 @@ and `civil_from_unix_days`).
   digest over data-only fields (`source_kind`, `Selection`, `PartitionSpec`), never wall-clock time
   or run/worker identifiers.
 - **Value-free partition checkpoints (`checkpoint.rs`):** `PartitionCheckpoint` records only
-  structural `CheckpointCursor` positions (`KeyRangeOffset` or `PgCtid`), row/byte counters, and
-  bounded staged artifact references (`MAX_CHECKPOINT_ARTIFACTS`, `MAX_CHECKPOINT_ARTIFACT_ID_LEN`,
-  `MAX_CHECKPOINT_TOTAL_ARTIFACT_BYTES`). `CheckpointTracker` coordinates cursor advancement
-  strictly after durable sink flushes so interrupted or reclaimed partitions resume without
-  persisting raw row values or PII.
+  structural `CheckpointCursor` positions (`KeyRangeOffset`, `PgCtid`, or `PgWalLsn { lsn: u64 }`),
+  row/byte counters, and bounded staged artifact references (`MAX_CHECKPOINT_ARTIFACTS`,
+  `MAX_CHECKPOINT_ARTIFACT_ID_LEN`, `MAX_CHECKPOINT_TOTAL_ARTIFACT_BYTES`).
+  `PartitionCheckpoint::validate` rejects `PgWalLsn { lsn: 0 }` and `PgCtid { offset: 0, .. }`.
+  `format_pg_lsn` and `parse_pg_lsn` (re-exported at the crate root) format and parse 64-bit
+  PostgreSQL WAL LSNs in canonical `X/Y` hexadecimal notation. `CheckpointTracker` coordinates
+  cursor advancement strictly after durable sink flushes so interrupted or reclaimed partitions
+  resume without persisting raw row values or PII.
 - **Sink write modes & destination naming (`sink.rs`):** `WriteMode::Incremental` uses
   lake-compatible schemas (`ReplacingMergeTree(_version)` in ClickHouse, appended Parquet snapshots
   in Iceberg) to append delta batches without overwriting prior committed rows.
