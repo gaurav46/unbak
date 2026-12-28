@@ -65,6 +65,7 @@ fn build_failed_run(
             finished_at: Some(now),
             wave_index: None,
             attempt_history: Vec::new(),
+            memory_limit_bytes: None,
         });
     }
     let finished_at = (status == RunStatus::Failed).then_some(now);

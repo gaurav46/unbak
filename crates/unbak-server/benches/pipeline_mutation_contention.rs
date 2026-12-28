@@ -351,6 +351,7 @@ async fn run_benchmark() {
                         max_concurrent_partitions: None,
                         run_timeout_secs: None,
                         partition_timeout_secs: None,
+                        memory_limit_bytes: None,
                         destination_namespace_mode: None,
                         destination_namespace_format: None,
                         destination_table_prefix: Some("p_".to_owned()),
@@ -427,6 +428,7 @@ async fn run_benchmark() {
                         max_concurrent_partitions: None,
                         run_timeout_secs: None,
                         partition_timeout_secs: None,
+                        memory_limit_bytes: None,
                         destination_namespace_mode: None,
                         destination_namespace_format: None,
                         destination_table_prefix: None,
@@ -497,6 +499,7 @@ async fn run_benchmark() {
                             max_concurrent_partitions: None,
                             run_timeout_secs: None,
                             partition_timeout_secs: None,
+                            memory_limit_bytes: None,
                         },
                     )
                     .await

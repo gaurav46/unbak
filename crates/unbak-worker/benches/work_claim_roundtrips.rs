@@ -172,6 +172,7 @@ async fn setup_run(store: &InMemoryStore, partitions: u32) -> (Uuid, String) {
                 max_concurrent_partitions: None,
                 run_timeout_secs: None,
                 partition_timeout_secs: None,
+                memory_limit_bytes: None,
                 destination_namespace_mode: None,
                 destination_namespace_format: None,
                 destination_table_prefix: None,

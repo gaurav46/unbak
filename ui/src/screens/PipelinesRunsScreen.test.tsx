@@ -14246,6 +14246,117 @@ describe('PipelinesRunsScreen', () => {
     });
   });
 
+  it('validates, saves, and clears Memory budget (MiB) in InlineScheduleEditor', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+    await user.click(
+      screen.getByRole('button', { name: /add schedule for clinical-lowerenv-to-clickhouse/i }),
+    );
+    const form = screen.getByRole('form', {
+      name: /edit schedule for clinical-lowerenv-to-clickhouse/i,
+    });
+    const memoryInput = within(form).getByLabelText(/memory budget \(mib\)/i);
+    expect(memoryInput).toHaveValue(null);
+    expect(within(form).getByText(/blank uses worker default \(64 mib\)/i)).toBeInTheDocument();
+
+    // Below minimum (0 MiB) disables save and shows validation error.
+    await user.type(memoryInput, '0');
+    expect(
+      within(form).getByText(/memory budget must be an integer between 1 and 4095 mib/i),
+    ).toBeInTheDocument();
+    expect(within(form).getByRole('button', { name: /save schedule/i })).toBeDisabled();
+
+    // Above maximum (4096 MiB > u32::MAX) disables save and shows validation error.
+    await user.clear(memoryInput);
+    await user.type(memoryInput, '4096');
+    expect(
+      within(form).getByText(/memory budget must be an integer between 1 and 4095 mib/i),
+    ).toBeInTheDocument();
+    expect(within(form).getByRole('button', { name: /save schedule/i })).toBeDisabled();
+
+    // Valid value (256 MiB) updates live preview and saves bytes (268435456) + badge.
+    await user.clear(memoryInput);
+    await user.type(memoryInput, '256');
+    expect(
+      within(form).getByText('Up to 4 workers · 256 MiB memory · 60m run / 10m partition'),
+    ).toBeInTheDocument();
+    await user.click(within(form).getByRole('button', { name: /save schedule/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Cap: 4 · Mem: 256 MiB · Timeout: 60m')).toBeInTheDocument();
+    });
+
+    // Clearing Memory budget back to blank restores worker default and removes Mem from badge.
+    await user.click(
+      screen.getByRole('button', { name: /edit schedule for clinical-lowerenv-to-clickhouse/i }),
+    );
+    const form2 = screen.getByRole('form', {
+      name: /edit schedule for clinical-lowerenv-to-clickhouse/i,
+    });
+    const memoryInput2 = within(form2).getByLabelText(/memory budget \(mib\)/i);
+    expect(memoryInput2).toHaveValue(256);
+    await user.clear(memoryInput2);
+    expect(
+      within(form2).getByText('Up to 4 workers · 60m run / 10m partition'),
+    ).toBeInTheDocument();
+    await user.click(within(form2).getByRole('button', { name: /save schedule/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Cap: 4 · Timeout: 60m')).toBeInTheDocument();
+    });
+  });
+
+  it('preserves non-MiB-aligned memory_limit_bytes when saving unrelated fields in InlineScheduleEditor', async () => {
+    const user = userEvent.setup();
+    const exactNonAlignedBytes = 1_500_000;
+    const savedBodies: Array<Record<string, unknown>> = [];
+    const seededPipelines = createInitialMockState().pipelines.map((p) =>
+      p.id === PIPELINE_CLINICAL ? { ...p, memory_limit_bytes: exactNonAlignedBytes } : p,
+    );
+    const clinicalPipe = seededPipelines.find((p) => p.id === PIPELINE_CLINICAL)!;
+
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json(seededPipelines)),
+      http.patch(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}/schedule`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        savedBodies.push(body);
+        return HttpResponse.json({
+          ...clinicalPipe,
+          memory_limit_bytes: body.memory_limit_bytes ?? null,
+          max_concurrent_partitions: body.max_concurrent_partitions ?? null,
+          run_timeout_secs: body.run_timeout_secs ?? null,
+          partition_timeout_secs: body.partition_timeout_secs ?? null,
+          schedule_cron: body.schedule_cron ?? null,
+          schedule_timezone: body.schedule_timezone ?? null,
+          schedule_enabled: Boolean(body.schedule_enabled),
+          schedules: body.schedules ?? [],
+        });
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+    await user.click(
+      screen.getByRole('button', { name: /add schedule for clinical-lowerenv-to-clickhouse/i }),
+    );
+    const form = screen.getByRole('form', {
+      name: /edit schedule for clinical-lowerenv-to-clickhouse/i,
+    });
+    const memoryInput = within(form).getByLabelText(/memory budget \(mib\)/i);
+    expect(memoryInput).toHaveValue(1);
+
+    // Edit an unrelated field (Max concurrent partitions) and save without touching Memory budget.
+    const maxConcurrentInput = within(form).getByLabelText(/max concurrent partitions/i);
+    await user.clear(maxConcurrentInput);
+    await user.type(maxConcurrentInput, '6');
+    await user.click(within(form).getByRole('button', { name: /save schedule/i }));
+
+    await waitFor(() => {
+      expect(savedBodies).toHaveLength(1);
+    });
+    expect(savedBodies[0]?.memory_limit_bytes).toBe(exactNonAlignedBytes);
+  });
+
   it('displays explicit timeout failure_reason on failed run rows and in RunDetail', async () => {
     const user = userEvent.setup();
     const timedOutRunId = '00000000-0000-4000-8099-000000009999';

@@ -3026,6 +3026,7 @@ export interface components {
             destination_table_prefix?: string | null;
             drift_policy?: components["schemas"]["DriftPolicy"];
             max_concurrent_partitions?: number | null;
+            memory_limit_bytes?: number | null;
             name: string;
             partition_timeout_secs?: number | null;
             /** Format: uuid */
@@ -3622,6 +3623,7 @@ export interface components {
             /** Format: date-time */
             last_scheduled_at?: string | null;
             max_concurrent_partitions?: number | null;
+            memory_limit_bytes?: number | null;
             name: string;
             /** Format: date-time */
             next_run_at?: string | null;
@@ -3670,6 +3672,7 @@ export interface components {
             failure_warning_count?: number | null;
             failure_warning_window_hours?: number;
             max_concurrent_partitions?: number | null;
+            memory_limit_bytes?: number | null;
             name: string;
             partition_timeout_secs?: number | null;
             /** Format: uuid */
@@ -4602,6 +4605,7 @@ export interface components {
             lease_expires_at?: string | null;
             lease_owner?: string | null;
             max_attempts: number;
+            memory_limit_bytes?: number | null;
             /** Format: date-time */
             next_attempt_at?: string | null;
             partition_id: string;
@@ -5079,6 +5083,7 @@ export interface components {
             destination_table_prefix?: string | null;
             drift_policy?: components["schemas"]["DriftPolicy"];
             max_concurrent_partitions?: number | null;
+            memory_limit_bytes?: number | null;
             name?: string;
             partition_timeout_secs?: number | null;
             /** Format: uuid */
@@ -5106,6 +5111,7 @@ export interface components {
             failure_warning_count?: number | null;
             failure_warning_window_hours?: number;
             max_concurrent_partitions?: number | null;
+            memory_limit_bytes?: number | null;
             partition_timeout_secs?: number | null;
             retry_backoff_multiplier?: number;
             retry_initial_delay_secs?: number;

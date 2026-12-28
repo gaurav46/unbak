@@ -2703,6 +2703,14 @@ fn insert_pipeline_execution_limit_properties(props: &mut serde_json::Map<String
                 "partition_timeout_secs",
                 json!({ "type": ["integer", "null"], "minimum": 30, "maximum": 86400 }),
             ),
+            (
+                "memory_limit_bytes",
+                json!({
+                    "type": ["integer", "null"],
+                    "minimum": 1_048_576_u64,
+                    "maximum": u32::MAX
+                }),
+            ),
         ],
     );
 }
@@ -6835,7 +6843,12 @@ fn build_schemas() -> Value {
                 "started_at": { "type": ["string", "null"], "format": "date-time" },
                 "finished_at": { "type": ["string", "null"], "format": "date-time" },
                 "wave_index": { "type": ["integer", "null"], "minimum": 0 },
-                "attempt_history": { "type": "array", "items": ref_schema("PartitionAttemptInterval") }
+                "attempt_history": { "type": "array", "items": ref_schema("PartitionAttemptInterval") },
+                "memory_limit_bytes": {
+                    "type": ["integer", "null"],
+                    "minimum": 1_048_576_u64,
+                    "maximum": u32::MAX
+                }
             }
         }),
     );

@@ -4244,6 +4244,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    memory_limit_bytes: None,
                 },
             )
             .await
@@ -4276,6 +4277,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    memory_limit_bytes: None,
                 },
             )
             .await
@@ -4603,6 +4605,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    memory_limit_bytes: None,
                 },
             )
             .await
