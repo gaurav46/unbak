@@ -2979,3 +2979,14 @@ export function useNotificationDeliveries(
       }),
   });
 }
+
+export function useOidcAdminConfig(enabled = true) {
+  return useQuery({
+    queryKey: ['auth', 'oidc', 'config'],
+    enabled,
+    queryFn: ({ signal }) =>
+      apiCall('get', '/auth/oidc/config', {
+        signal,
+      }),
+  });
+}

@@ -297,18 +297,23 @@ function AuthenticatedWorkspaceContent({
   }, [pendingNav]);
 
   const publicRouteKind = publicRoute?.kind ?? null;
-  const publicRouteToken = publicRoute?.token ?? null;
+  const publicRouteKey =
+    publicRoute === null
+      ? null
+      : publicRoute.kind === 'oidc-callback'
+        ? `${publicRoute.code ?? ''}:${publicRoute.error ?? ''}`
+        : publicRoute.token;
   useEffect(() => {
     return () => {
       if (publicRouteKind !== null) {
         ActiveSessionConflictDialog.resetIfFailed();
       }
     };
-  }, [publicRouteKind, publicRouteToken, user.id]);
+  }, [publicRouteKind, publicRouteKey, user.id]);
 
   // Reflect resolved default or redirected route in the browser URL on mount and ensure indexed history state.
   useEffect(() => {
-    if (parsePublicAuthRoute(window.location.pathname) !== null) {
+    if (parsePublicAuthRoute(window.location.pathname, window.location.search) !== null) {
       historyIndexRef.current = readHistoryIndex(window.history.state);
       return;
     }
@@ -1124,7 +1129,7 @@ function AuthenticatedWorkspaceContent({
 
       {publicRoute !== null && pendingNav === null && (
         <DialogErrorBoundary
-          key={`active-session-conflict:${publicRoute.kind}:${publicRoute.token}`}
+          key={`active-session-conflict:${publicRoute.kind}:${publicRouteKey ?? ''}`}
           title="Unable to load session confirmation dialog"
           chunkDescription="This dialog could not be loaded after a brief network interruption. Your current session is still active."
           description="Something went wrong while opening this dialog. Your current session is still active."

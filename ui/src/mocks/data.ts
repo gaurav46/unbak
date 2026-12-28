@@ -21,6 +21,7 @@ import type {
   LineageEdge,
   NotificationChannel,
   NotificationDelivery,
+  OidcAdminConfigResponse,
   Permission,
   PermissionInfo,
   PermissionOverride,
@@ -1239,6 +1240,8 @@ export interface MockState {
   notificationChannels: NotificationChannel[];
   notificationDeliveries: NotificationDelivery[];
   smtpSettings: WorkspaceSmtpSettings;
+  oidcConfig: OidcAdminConfigResponse;
+  oidcExchangeCodes: Map<string, string>;
   auditCount: number;
 }
 
@@ -3326,6 +3329,20 @@ export function createInitialMockState(): MockState {
     notificationChannels,
     notificationDeliveries,
     smtpSettings,
+    oidcConfig: {
+      enabled: false,
+      provider_label: null,
+      issuer_url: null,
+      client_id: null,
+      redirect_url: null,
+      scopes: [],
+      groups_claim: null,
+      role_mapping: {},
+      cookie_secure: true,
+      session_ttl_hours: 12,
+      require_sso_auth: false,
+    },
+    oidcExchangeCodes: new Map(),
     auditCount: 0,
   };
 }
