@@ -542,7 +542,7 @@ describe('PipelineSyncStatusPanel', () => {
     const disabledBtn = screen.getByTestId('clear-table-btn-dbo.Patients');
     expect(disabledBtn).not.toBeDisabled();
     expect(disabledBtn).toHaveAttribute('aria-disabled', 'true');
-    expect(disabledBtn).toHaveAttribute('title', 'Requires Operator or Admin role');
+    expect(disabledBtn).not.toHaveAttribute('title');
     expect(disabledBtn).toHaveAccessibleDescription('Requires Operator or Admin role');
   });
 

@@ -2599,13 +2599,13 @@ describe('ConnectorFormFields Azure account contract and S3 Iceberg region', () 
     for (const btn of newSecretButtons) {
       expect(btn).not.toBeDisabled();
       expect(btn).toHaveAttribute('aria-disabled', 'true');
-      expect(btn).toHaveAttribute('title', 'Ask an Admin to create a new secret');
+      expect(btn).not.toHaveAttribute('title');
       expect(btn).toHaveAccessibleDescription('Ask an Admin to create a new secret');
     }
     const newMtlsButton = screen.getByRole('button', { name: '+ New mTLS Secret' });
     expect(newMtlsButton).not.toBeDisabled();
     expect(newMtlsButton).toHaveAttribute('aria-disabled', 'true');
-    expect(newMtlsButton).toHaveAttribute('title', 'Ask an Admin to create a new mTLS secret');
+    expect(newMtlsButton).not.toHaveAttribute('title');
     expect(newMtlsButton).toHaveAccessibleDescription('Ask an Admin to create a new mTLS secret');
 
     // Changing SSH Tunnel Secret unlocks bastion fields while target fields remain locked by primary/mTLS secrets.

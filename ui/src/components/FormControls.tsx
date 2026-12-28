@@ -550,7 +550,7 @@ export interface SoftDisableProps {
    * Pass `false` to opt into native `disabled` while pending.
    */
   preserveFocusWhenPending?: boolean;
-  /** Plain-language explanation surfaced via `title` and `aria-describedby` when disabled. */
+  /** Plain-language explanation surfaced via `aria-describedby` (and a custom tooltip on buttons) when disabled. */
   disabledReason?: string;
 }
 
@@ -697,13 +697,13 @@ export function SoftDisabledButton({
       dismissTooltip();
     };
 
-    document.addEventListener('keydown', handleDocumentKeyDown);
+    document.addEventListener('keydown', handleDocumentKeyDown, true);
     document.addEventListener('pointerdown', handlePointerDown);
     window.addEventListener('scroll', updateTooltipPosition, { passive: true, capture: true });
     window.addEventListener('resize', updateTooltipPosition, { passive: true });
 
     return () => {
-      document.removeEventListener('keydown', handleDocumentKeyDown);
+      document.removeEventListener('keydown', handleDocumentKeyDown, true);
       document.removeEventListener('pointerdown', handlePointerDown);
       window.removeEventListener('scroll', updateTooltipPosition, true);
       window.removeEventListener('resize', updateTooltipPosition);
@@ -805,7 +805,7 @@ export function SoftDisabledButton({
         onBlur={onBlur || showReason ? handleBlur : undefined}
         onMouseEnter={onMouseEnter || showReason ? handleMouseEnter : undefined}
         onMouseLeave={onMouseLeave || showReason ? handleMouseLeave : undefined}
-        title={showReason ? (title ?? trimmedReason) : title}
+        title={title}
         aria-describedby={describedBy}
         className={cx(SOFT_DISABLE_CLASSES, className)}
       />

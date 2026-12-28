@@ -608,9 +608,9 @@ describe('Privacy Hub Summary & Recommended Rules Drawer', () => {
       expect(csvBtn).toHaveAttribute('aria-disabled', 'true');
       expect(jsonBtn).toHaveAttribute('aria-disabled', 'true');
       expect(reviewBtn).toHaveAttribute('aria-disabled', 'true');
-      expect(csvBtn).toHaveAttribute('title', 'Waiting for coverage to finish updating');
-      expect(jsonBtn).toHaveAttribute('title', 'Waiting for coverage to finish updating');
-      expect(reviewBtn).toHaveAttribute('title', 'Waiting for coverage to finish updating');
+      expect(csvBtn).toHaveAccessibleDescription('Waiting for coverage to finish updating');
+      expect(jsonBtn).toHaveAccessibleDescription('Waiting for coverage to finish updating');
+      expect(reviewBtn).toHaveAccessibleDescription('Waiting for coverage to finish updating');
       // Previous coverage remains visible (keepPreviousData) instead of collapsing to a blank skeleton.
       expect(within(strip).getByTestId('privacy-hub-at-risk-metric')).toHaveTextContent(
         '2 At-Risk (50%)',

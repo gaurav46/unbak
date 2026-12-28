@@ -836,11 +836,8 @@ describe('Schema drift ledger UI', () => {
 
     expect(ackBtn).toHaveAttribute('aria-disabled', 'true');
     expect(resolveBtn).toHaveAttribute('aria-disabled', 'true');
-    expect(ackBtn).toHaveAttribute('title', expect.stringMatching(/pipeline drift gates to load/i));
-    expect(resolveBtn).toHaveAttribute(
-      'title',
-      expect.stringMatching(/pipeline drift gates to load/i),
-    );
+    expect(ackBtn).toHaveAccessibleDescription(/pipeline drift gates to load/i);
+    expect(resolveBtn).toHaveAccessibleDescription(/pipeline drift gates to load/i);
     expect(screen.getByTestId('bulk-breaking-gate-loading')).toHaveTextContent(
       /checking pipeline drift gates for 1 selected breaking change/i,
     );
@@ -1393,7 +1390,7 @@ describe('Schema drift ledger UI', () => {
     // Row Apply to Draft stays visible and disabled with a loading tooltip while policies load.
     const rowApplyBtn = within(legacyRow!).getByRole('button', { name: /^apply to draft$/i });
     expect(rowApplyBtn).toHaveAttribute('aria-disabled', 'true');
-    expect(rowApplyBtn).toHaveAttribute('title', 'Loading active policies…');
+    expect(rowApplyBtn).toHaveAccessibleDescription('Loading active policies…');
 
     // Bulk Apply to Draft Policy states that policies are loading (not the no-policy tooltip).
     await user.click(screen.getByLabelText(/select dbo\.patients legacy_mrn/i));
@@ -1401,7 +1398,7 @@ describe('Schema drift ledger UI', () => {
       name: /^apply to draft policy \(1\)$/i,
     });
     expect(bulkApplyBtn).toHaveAttribute('aria-disabled', 'true');
-    expect(bulkApplyBtn).toHaveAttribute('title', 'Loading active policies…');
+    expect(bulkApplyBtn).toHaveAccessibleDescription('Loading active policies…');
 
     // Once policies resolve, both row and bulk Apply buttons become enabled.
     deferred.finish?.();
@@ -1443,8 +1440,7 @@ describe('Schema drift ledger UI', () => {
     // Row Apply button remains visible and disabled with an error tooltip.
     const rowApplyBtn = within(legacyRow!).getByRole('button', { name: /^apply to draft$/i });
     expect(rowApplyBtn).toHaveAttribute('aria-disabled', 'true');
-    expect(rowApplyBtn).toHaveAttribute(
-      'title',
+    expect(rowApplyBtn).toHaveAccessibleDescription(
       'Active policies could not be loaded. Retry above to apply changes to a draft.',
     );
 
@@ -1454,9 +1450,8 @@ describe('Schema drift ledger UI', () => {
       name: /^apply to draft policy \(1\)$/i,
     });
     expect(bulkApplyBtn).toHaveAttribute('aria-disabled', 'true');
-    expect(bulkApplyBtn).not.toHaveAttribute('title', expect.stringMatching(/no active policy/i));
-    expect(bulkApplyBtn).toHaveAttribute(
-      'title',
+    expect(bulkApplyBtn).not.toHaveAccessibleDescription(/no active policy/i);
+    expect(bulkApplyBtn).toHaveAccessibleDescription(
       'Active policies could not be loaded. Retry above to apply changes to a draft.',
     );
 

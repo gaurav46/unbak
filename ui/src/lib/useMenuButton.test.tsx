@@ -382,4 +382,33 @@ describe('useMenuButton', () => {
     expect(onAction).toHaveBeenCalledWith('first');
     expect(screen.queryByRole('menu', { name: 'Test actions' })).not.toBeInTheDocument();
   });
+
+  it('prevents modified and repeated Enter/Space activation on aria-disabled="true" menu items', async () => {
+    const user = userEvent.setup();
+    const onAction = vi.fn();
+    render(<MenuButtonHarness onAction={onAction} />);
+
+    const trigger = screen.getByRole('button', { name: 'Actions' });
+    await user.click(trigger);
+
+    await user.keyboard('{ArrowDown}');
+    const ariaDisabled = screen.getByRole('menuitem', { name: 'Aria disabled' });
+    expect(ariaDisabled).toHaveFocus();
+
+    for (const init of [
+      { key: 'Enter', repeat: true },
+      { key: 'Enter', ctrlKey: true },
+      { key: 'Enter', metaKey: true },
+      { key: 'Enter', altKey: true },
+      { key: ' ', repeat: true },
+      { key: ' ', metaKey: true },
+    ]) {
+      const ev = new KeyboardEvent('keydown', { ...init, bubbles: true, cancelable: true });
+      fireEvent(ariaDisabled, ev);
+      expect(ev.defaultPrevented).toBe(true);
+    }
+
+    expect(onAction).not.toHaveBeenCalled();
+    expect(screen.getByRole('menu', { name: 'Test actions' })).toBeInTheDocument();
+  });
 });

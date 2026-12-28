@@ -166,7 +166,7 @@ describe('Pipeline tags and multi-tag filtering', () => {
     const addTagBtn = screen.getByTestId(`pipeline-add-tag-${PIPELINE_CLINICAL}`);
     expect(addTagBtn).not.toBeDisabled();
     expect(addTagBtn).toHaveAttribute('aria-disabled', 'true');
-    expect(addTagBtn).toHaveAttribute('title', expect.stringMatching(/operator or admin/i));
+    expect(addTagBtn).not.toHaveAttribute('title');
     expect(addTagBtn).toHaveAccessibleDescription(/operator or admin/i);
 
     // Filter popover still works for read-only users, while Manage tags is soft-disabled
@@ -175,7 +175,7 @@ describe('Pipeline tags and multi-tag filtering', () => {
     const manageBtn = within(popover).getByRole('button', { name: /manage tags/i });
     expect(manageBtn).not.toBeDisabled();
     expect(manageBtn).toHaveAttribute('aria-disabled', 'true');
-    expect(manageBtn).toHaveAttribute('title', expect.stringMatching(/operator or admin/i));
+    expect(manageBtn).toHaveAccessibleDescription(/operator or admin/i);
 
     await user.click(within(popover).getByLabelText(/claims/i));
     await waitFor(() => {
@@ -305,12 +305,12 @@ describe('Pipeline tags and multi-tag filtering', () => {
     expect(within(tagGroup).getByRole('checkbox', { name: /tag-1/i })).toBeInTheDocument();
     expect(within(tagGroup).getByRole('checkbox', { name: /tag-2/i })).toBeInTheDocument();
 
-    // Disabled Manage tags button exposes its reason via aria-disabled, title, and aria-describedby (WCAG 2.2 SC 4.1.2 / ARIA1)
+    // Disabled Manage tags button exposes its reason via aria-disabled and aria-describedby (WCAG 2.2 SC 4.1.2 / ARIA1)
     const disabledReason = 'Managing workspace tags requires the Operator or Admin role.';
     const manageBtn = within(popover).getByRole('button', { name: /manage tags/i });
     expect(manageBtn).not.toBeDisabled();
     expect(manageBtn).toHaveAttribute('aria-disabled', 'true');
-    expect(manageBtn).toHaveAttribute('title', disabledReason);
+    expect(manageBtn).not.toHaveAttribute('title');
     expect(manageBtn).toHaveAttribute('aria-describedby');
     expect(manageBtn).toHaveAccessibleDescription(disabledReason);
 

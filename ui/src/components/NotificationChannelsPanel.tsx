@@ -2676,10 +2676,7 @@ export function NotificationChannelsPanel({
                 </SoftDisabledButton>
               </div>
               {isWebhookEndpointLocked && (
-                <p
-                  id="notif-channel-target-type-locked-reason"
-                  className="text-[11px] text-slate-500"
-                >
+                <p className="text-[11px] text-slate-500">
                   Target type requires <code className="font-mono">keys:manage</code> (Admin role)
                   while a signing or header secret is bound.
                 </p>

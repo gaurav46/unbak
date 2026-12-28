@@ -97,10 +97,7 @@ describe('PolicyEditorScreen', () => {
 
       const newPolicyBtn = screen.getByRole('button', { name: /new policy/i });
       expect(newPolicyBtn).toHaveAttribute('aria-disabled', 'true');
-      expect(newPolicyBtn).toHaveAttribute(
-        'title',
-        'Creating policies requires the Data Steward or Admin role.',
-      );
+      expect(newPolicyBtn).not.toHaveAttribute('title');
       expect(newPolicyBtn).toHaveAccessibleDescription(
         'Creating policies requires the Data Steward or Admin role.',
       );
@@ -1279,10 +1276,7 @@ describe('PolicyEditorScreen', () => {
 
     const newPolicyBtn = within(sidebar).getByRole('button', { name: /new policy/i });
     expect(newPolicyBtn).toHaveAttribute('aria-disabled', 'true');
-    expect(newPolicyBtn).toHaveAttribute(
-      'title',
-      'Creating policies requires the Data Steward or Admin role.',
-    );
+    expect(newPolicyBtn).not.toHaveAttribute('title');
     expect(newPolicyBtn).toHaveAccessibleDescription(
       'Creating policies requires the Data Steward or Admin role.',
     );

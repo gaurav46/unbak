@@ -266,7 +266,7 @@ describe('FormControls', () => {
     expect(disabledBtn).not.toBeDisabled();
     expect(disabledBtn).toHaveAttribute('aria-disabled', 'true');
     expect(disabledBtn).toHaveAttribute('aria-busy', 'true');
-    expect(disabledBtn).toHaveAttribute('title', 'Requires valid date range.');
+    expect(disabledBtn).not.toHaveAttribute('title');
     expect(disabledBtn).toHaveAccessibleDescription('Requires valid date range.');
     await user.click(disabledBtn);
     expect(onClick).not.toHaveBeenCalled();
@@ -417,10 +417,7 @@ describe('FormControls', () => {
     const startBtn = screen.getByRole('button', { name: 'Start Run' });
     expect(startBtn).not.toBeDisabled();
     expect(startBtn).toHaveAttribute('aria-disabled', 'true');
-    expect(startBtn).toHaveAttribute(
-      'title',
-      'Starting a run requires the Operator or Admin role.',
-    );
+    expect(startBtn).not.toHaveAttribute('title');
     expect(startBtn).toHaveAccessibleDescription(
       'Extra context Starting a run requires the Operator or Admin role.',
     );
@@ -459,8 +456,34 @@ describe('FormControls', () => {
     const rotateBtn = screen.getByRole('button', { name: 'Rotate' });
     expect(rotateBtn).not.toBeDisabled();
     expect(rotateBtn).toHaveAttribute('aria-disabled', 'true');
-    expect(rotateBtn).toHaveAttribute('title', 'Rotating keys requires the Admin role.');
+    expect(rotateBtn).not.toHaveAttribute('title');
     expect(rotateBtn).toHaveAccessibleDescription('Rotating keys requires the Admin role.');
+
+    // Pressing Escape while hovering a tooltip intercepts the key in capture phase before enclosing containers handle Escape.
+    const onContainerEscape = vi.fn();
+    rerender(
+      <div>
+        <button
+          type="button"
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') onContainerEscape();
+          }}
+        >
+          Sibling focus target
+        </button>
+        <OutlinedButton disabled disabledReason="Rotating keys requires the Admin role.">
+          Rotate
+        </OutlinedButton>
+      </div>,
+    );
+    const siblingBtn = screen.getByRole('button', { name: 'Sibling focus target' });
+    siblingBtn.focus();
+    const hoveredRotate = screen.getByRole('button', { name: 'Rotate' });
+    fireEvent.mouseEnter(hoveredRotate);
+    expect(screen.getByRole('tooltip')).toHaveTextContent('Rotating keys requires the Admin role.');
+    fireEvent.keyDown(siblingBtn, { key: 'Escape' });
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+    expect(onContainerEscape).not.toHaveBeenCalled();
 
     // When enabled (or pending without disabled), disabledReason is omitted.
     rerender(
@@ -582,7 +605,8 @@ describe('FormControls', () => {
     expect(nativeDisabledBothBtn).not.toBeDisabled();
     expect(nativeDisabledBothBtn).toHaveAttribute('aria-disabled', 'true');
     expect(nativeDisabledBothBtn).toHaveAttribute('aria-busy', 'true');
-    expect(nativeDisabledBothBtn).toHaveAttribute('title', 'Precondition not met.');
+    expect(nativeDisabledBothBtn).not.toHaveAttribute('title');
+    expect(nativeDisabledBothBtn).toHaveAccessibleDescription('Precondition not met.');
 
     // Caller-supplied aria-busy is preserved when pending is false/omitted.
     rerender(
@@ -689,10 +713,7 @@ describe('FormControls', () => {
     const disabledToggle = screen.getByRole('switch', { name: 'Enable custom rule pack' });
     expect(disabledToggle).not.toBeDisabled();
     expect(disabledToggle).toHaveAttribute('aria-disabled', 'true');
-    expect(disabledToggle).toHaveAttribute(
-      'title',
-      'Managing custom rule packs requires the Data Steward or Admin role.',
-    );
+    expect(disabledToggle).not.toHaveAttribute('title');
     expect(disabledToggle).toHaveAccessibleDescription(
       'Managing custom rule packs requires the Data Steward or Admin role.',
     );
@@ -801,7 +822,8 @@ describe('FormControls', () => {
     expect(nativeDisabledBothToggle).not.toBeDisabled();
     expect(nativeDisabledBothToggle).toHaveAttribute('aria-disabled', 'true');
     expect(nativeDisabledBothToggle).toHaveAttribute('aria-busy', 'true');
-    expect(nativeDisabledBothToggle).toHaveAttribute('title', 'Precondition not met.');
+    expect(nativeDisabledBothToggle).not.toHaveAttribute('title');
+    expect(nativeDisabledBothToggle).toHaveAccessibleDescription('Precondition not met.');
 
     // Caller-supplied aria-busy is preserved when pending is false/omitted.
     rerender(

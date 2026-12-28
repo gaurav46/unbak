@@ -173,6 +173,12 @@ export function useMenuButton(options: UseMenuButtonOptions = {}): UseMenuButton
         event.preventDefault();
         items.at(-1)?.focus();
       } else if (event.key === 'Enter' || event.key === ' ') {
+        const currentItem = currentIndex >= 0 ? items[currentIndex] : undefined;
+        if (currentItem?.getAttribute('aria-disabled') === 'true') {
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
         if (
           event.defaultPrevented ||
           event.repeat ||
@@ -180,12 +186,6 @@ export function useMenuButton(options: UseMenuButtonOptions = {}): UseMenuButton
           event.ctrlKey ||
           event.metaKey
         ) {
-          return;
-        }
-        const currentItem = currentIndex >= 0 ? items[currentIndex] : undefined;
-        if (currentItem?.getAttribute('aria-disabled') === 'true') {
-          event.preventDefault();
-          event.stopPropagation();
           return;
         }
         if (event.key === ' ' && currentItem && currentItem.tagName !== 'BUTTON') {

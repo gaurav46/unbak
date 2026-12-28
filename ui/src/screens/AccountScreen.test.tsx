@@ -1579,7 +1579,7 @@ describe('AccountScreen', () => {
     const signOutOthersBtn = screen.getByRole('button', { name: /sign out other devices/i });
     expect(signOutOthersBtn).not.toBeDisabled();
     expect(signOutOthersBtn).toHaveAttribute('aria-disabled', 'true');
-    expect(signOutOthersBtn).toHaveAttribute('title', 'No other active sessions to sign out');
+    expect(signOutOthersBtn).not.toHaveAttribute('title');
     expect(signOutOthersBtn).toHaveAccessibleDescription('No other active sessions to sign out');
   });
 

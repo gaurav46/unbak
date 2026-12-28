@@ -5346,20 +5346,14 @@ describe('ConnectionsSnapshotsScreen', () => {
         name: /test sample-clinical-bak/i,
       });
       expect(sourceRowTestBtn).toHaveAttribute('aria-disabled', 'true');
-      expect(sourceRowTestBtn).toHaveAttribute(
-        'title',
-        'Synthetic sample connectors use local fixtures and cannot run live probes.',
-      );
+      expect(sourceRowTestBtn).not.toHaveAttribute('title');
       expect(sourceRowTestBtn).toHaveAccessibleDescription(/synthetic sample connectors/i);
 
       const sinkRowTestBtn = within(sinksSection).getByRole('button', {
         name: /test sample-clickhouse-sandbox/i,
       });
       expect(sinkRowTestBtn).toHaveAttribute('aria-disabled', 'true');
-      expect(sinkRowTestBtn).toHaveAttribute(
-        'title',
-        'Synthetic sample connectors use local fixtures and cannot run live probes.',
-      );
+      expect(sinkRowTestBtn).not.toHaveAttribute('title');
       expect(sinkRowTestBtn).toHaveAccessibleDescription(/synthetic sample connectors/i);
 
       // Open both edit forms and confirm their Test buttons are also disabled with disabledReason.
@@ -5373,10 +5367,7 @@ describe('ConnectionsSnapshotsScreen', () => {
         name: /test connection/i,
       });
       expect(sourceEditTestBtn).toHaveAttribute('aria-disabled', 'true');
-      expect(sourceEditTestBtn).toHaveAttribute(
-        'title',
-        'Synthetic sample connectors use local fixtures and cannot run live probes.',
-      );
+      expect(sourceEditTestBtn).not.toHaveAttribute('title');
       expect(sourceEditTestBtn).toHaveAccessibleDescription(/synthetic sample connectors/i);
 
       await user.click(
@@ -5389,10 +5380,7 @@ describe('ConnectionsSnapshotsScreen', () => {
         name: /test sink/i,
       });
       expect(sinkEditTestBtn).toHaveAttribute('aria-disabled', 'true');
-      expect(sinkEditTestBtn).toHaveAttribute(
-        'title',
-        'Synthetic sample connectors use local fixtures and cannot run live probes.',
-      );
+      expect(sinkEditTestBtn).not.toHaveAttribute('title');
       expect(sinkEditTestBtn).toHaveAccessibleDescription(/synthetic sample connectors/i);
 
       expect(testRequests).toBe(0);
@@ -6807,7 +6795,7 @@ describe('ConnectionsSnapshotsScreen', () => {
         name: /remove sample data & dependents/i,
       });
       expect(confirmButton).toHaveAttribute('aria-disabled', 'true');
-      expect(confirmButton).toHaveAttribute('title', expect.stringMatching(/policies:author/i));
+      expect(confirmButton).not.toHaveAttribute('title');
       expect(confirmButton).toHaveAccessibleDescription(/policies:author/i);
       expect(deleteRequests).toEqual([null]);
     });
