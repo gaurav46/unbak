@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod aggregate;
 pub mod client;
 pub mod discovery;
 pub mod error;
@@ -21,6 +22,10 @@ pub mod ssh;
 pub mod subset;
 pub mod watermark;
 
+pub use aggregate::{
+    AGGREGATE_ENTRY_BYTES, AggregateAccum, AggregateAccumulatingTransform,
+    AggregateInjectTransform, AggregateStore, DEFAULT_AGGREGATE_MEMORY_BUDGET,
+};
 pub use client::{
     DiscoveryLeaseClient, HttpLeaseClient, LoginRetryPolicy, PartitionLeaseClient, ProbeLeaseClient,
 };

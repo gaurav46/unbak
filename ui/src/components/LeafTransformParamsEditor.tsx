@@ -1933,6 +1933,130 @@ export function LeafTransformParamsEditor({
     );
   }
 
+  if (action === 'find_and_replace') {
+    const findValue = params?.find ?? '';
+    const replaceValue = params?.replace ?? '';
+    const useRegex = params?.use_regex === true;
+    const findBytes = new TextEncoder().encode(findValue).length;
+
+    let findError: string | null = null;
+    if (useRegex && findValue.length > 0) {
+      if (findBytes > 1024) {
+        findError = 'Regular expression exceeds maximum of 1024 bytes.';
+      } else {
+        try {
+          new RegExp(findValue, 'g');
+        } catch {
+          findError = 'Invalid regular expression syntax.';
+        }
+      }
+    }
+
+    const findInput = (extraProps?: Partial<ComponentProps<typeof TextInput>>) => (
+      <TextInput
+        {...extraProps}
+        disabled={!editable}
+        value={findValue}
+        onChange={(e) =>
+          onChange({
+            ...params,
+            find: e.target.value,
+            replace: replaceValue,
+            use_regex: useRegex,
+          })
+        }
+        placeholder={useRegex ? 'e.g. prod\\.[a-z]+\\.example' : 'e.g. prod.example.test'}
+        className={`${inputClass} font-mono`}
+      />
+    );
+
+    const replaceInput = (extraProps?: Partial<ComponentProps<typeof TextInput>>) => (
+      <TextInput
+        {...extraProps}
+        disabled={!editable}
+        value={replaceValue}
+        onChange={(e) =>
+          onChange({
+            ...params,
+            find: findValue,
+            replace: e.target.value,
+            use_regex: useRegex,
+          })
+        }
+        placeholder="e.g. staging.example.test"
+        className={`${inputClass} font-mono`}
+      />
+    );
+
+    const findErrorId = `${editorIdPrefix}-find-error`;
+
+    return (
+      <div className={compact ? 'space-y-2' : 'space-y-3'}>
+        {compact ? (
+          <div>
+            <label className={labelClass}>
+              Find
+              {findInput({
+                invalid: Boolean(findError),
+                'aria-describedby': findError ? findErrorId : undefined,
+              })}
+            </label>
+            <FieldError id={findErrorId} error={findError} live="polite" />
+          </div>
+        ) : (
+          <FormField label="Find" error={findError} className="space-y-1">
+            {(controlProps) => findInput(controlProps)}
+          </FormField>
+        )}
+
+        {compact ? (
+          <label className={labelClass}>
+            Replace
+            {replaceInput()}
+          </label>
+        ) : (
+          <FormField
+            label="Replace"
+            hint="Leave blank to remove matched text."
+            className="space-y-1"
+          >
+            {(controlProps) => replaceInput(controlProps)}
+          </FormField>
+        )}
+
+        <div className="space-y-1">
+          <label
+            className={
+              compact
+                ? 'flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer'
+                : 'flex items-start gap-2 pt-0.5 cursor-pointer'
+            }
+          >
+            <Checkbox
+              disabled={!editable}
+              checked={useRegex}
+              onChange={(e) =>
+                onChange({
+                  ...params,
+                  find: findValue,
+                  replace: replaceValue,
+                  use_regex: e.target.checked,
+                })
+              }
+              className={compact ? undefined : 'mt-0.5'}
+            />
+            <span className="text-xs text-slate-700 leading-snug">Use regular expression</span>
+          </label>
+          {!compact && (
+            <p className="pl-6 text-[11px] text-slate-500 leading-snug">
+              Unmatched rows and NULL cells stay unchanged.
+            </p>
+          )}
+        </div>
+      </div>
+    );
+  }
+
   if (action === 'constant') {
     const valueInput = (extraProps?: Partial<ComponentProps<typeof TextInput>>) => (
       <TextInput

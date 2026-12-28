@@ -72,6 +72,10 @@ const ConnectionsSnapshotsScreen = lazyWithRetry(
     })),
   { id: 'connections' },
 );
+const DataUsageScreen = lazyWithRetry(
+  () => import('./screens/DataUsageScreen').then((m) => ({ default: m.DataUsageScreen })),
+  { id: 'usage' },
+);
 const KeysSecretsScreen = lazyWithRetry(
   () => import('./screens/KeysSecretsScreen').then((m) => ({ default: m.KeysSecretsScreen })),
   { id: 'keys' },
@@ -129,6 +133,7 @@ const SCREEN_LOADERS: Record<ScreenId, ResettableLazyHandle> = {
   presets: TransformPresetsScreen,
   security: SecurityAuditScreen,
   system: SystemStatusScreen,
+  usage: DataUsageScreen,
   users: UserManagementScreen,
 };
 
@@ -994,6 +999,20 @@ function AuthenticatedWorkspaceContent({
           )}
           {activeScreen === 'security' && (
             <SecurityAuditScreen onSelectScreen={handleSelectScreen} />
+          )}
+          {activeScreen === 'usage' && (
+            <DataUsageScreen
+              initialPipelineId={route.params.pipelineId}
+              initialConnectionId={route.params.connectionId}
+              initialSinkId={route.params.sinkId}
+              onPipelineFilterChange={(pipelineId) => {
+                updateScreenParams(
+                  'usage',
+                  { pipelineId: pipelineId ?? null },
+                  { transition: pipelineId ? 'filter' : 'clear', onlyIfActive: true },
+                );
+              }}
+            />
           )}
           {activeScreen === 'system' && <SystemStatusScreen onNavigate={navigate} />}
           {activeScreen === 'account' && (

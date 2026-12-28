@@ -30,6 +30,7 @@ const EXHAUSTIVE_COLUMN_ACTIONS: Record<ColumnAction, true> = {
   xml_mask: true,
   character_scramble: true,
   regex_mask: true,
+  find_and_replace: true,
   noise: true,
   constant: true,
   categorical: true,
@@ -37,6 +38,8 @@ const EXHAUSTIVE_COLUMN_ACTIONS: Record<ColumnAction, true> = {
   sequential_integer: true,
   random_number: true,
   template: true,
+  algebraic: true,
+  cross_table_sum: true,
   continuous: true,
 };
 
@@ -47,11 +50,12 @@ describe('lowerEnvGuardrails', () => {
     expect(new Set(POLICY_COLUMN_ACTIONS).size).toBe(allSchemaActions.length);
   });
 
-  it('forbids keep, generalize, cast, noise, categorical, and non-DP continuous for phi.direct and free_text_possible_phi in lower-env', () => {
+  it('forbids keep, generalize, cast, find_and_replace, noise, categorical, and non-DP continuous for phi.direct and free_text_possible_phi in lower-env', () => {
     expect(getLowerEnvForbiddenActions('lower-env', 'phi.direct')).toEqual([
       'keep',
       'generalize',
       'cast',
+      'find_and_replace',
       'noise',
       'categorical',
       'continuous',
@@ -60,18 +64,20 @@ describe('lowerEnvGuardrails', () => {
       'keep',
       'generalize',
       'cast',
+      'find_and_replace',
       'noise',
       'categorical',
       'continuous',
     ]);
   });
 
-  it('forbids keep, redact, generalize, cast, noise, categorical, and continuous for secret in lower-env', () => {
+  it('forbids keep, redact, generalize, cast, find_and_replace, noise, categorical, and continuous for secret in lower-env', () => {
     expect(getLowerEnvForbiddenActions('lower-env', 'secret')).toEqual([
       'keep',
       'redact',
       'generalize',
       'cast',
+      'find_and_replace',
       'noise',
       'categorical',
       'continuous',
@@ -116,6 +122,7 @@ describe('lowerEnvGuardrails', () => {
       'keep',
       'generalize',
       'cast',
+      'find_and_replace',
       'noise',
       'categorical',
       'continuous',
@@ -125,6 +132,7 @@ describe('lowerEnvGuardrails', () => {
       'redact',
       'generalize',
       'cast',
+      'find_and_replace',
       'noise',
       'categorical',
       'continuous',

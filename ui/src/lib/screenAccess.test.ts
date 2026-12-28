@@ -76,6 +76,7 @@ describe('screenAccess registry', () => {
       'pipelines',
       'catalog',
       'presets',
+      'usage',
       'keys',
       'users',
       'alerts',

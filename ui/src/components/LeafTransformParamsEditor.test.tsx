@@ -739,4 +739,89 @@ describe('LeafTransformParamsEditor', () => {
       expect(previewCard).toHaveTextContent('No raw source rows shown.');
     });
   });
+
+  describe('find_and_replace editor', () => {
+    it('edits Find, Replace, and Use regular expression controls in full mode', async () => {
+      const user = userEvent.setup();
+
+      function FindAndReplaceHarness() {
+        const [params, setParams] = useState<TransformParams | null>({
+          find: 'prod.example.test',
+          replace: 'staging.example.test',
+          use_regex: false,
+        });
+        return (
+          <div>
+            <LeafTransformParamsEditor
+              action="find_and_replace"
+              params={params}
+              editable
+              maxKeepLast={4}
+              draftSourceKey="far-test"
+              tableColumns={SAMPLE_COLUMNS}
+              currentColumnName="target_col"
+              onChange={setParams}
+            />
+            <output data-testid="far-params">{JSON.stringify(params)}</output>
+          </div>
+        );
+      }
+
+      render(<FindAndReplaceHarness />);
+
+      const findInput = screen.getByLabelText(/^find$/i);
+      const replaceInput = screen.getByLabelText(/^replace$/i);
+      const regexCheckbox = screen.getByLabelText(/use regular expression/i);
+
+      expect(findInput).toHaveValue('prod.example.test');
+      expect(replaceInput).toHaveValue('staging.example.test');
+      expect(regexCheckbox).not.toBeChecked();
+      expect(screen.getByText('Leave blank to remove matched text.')).toBeInTheDocument();
+      expect(screen.getByText('Unmatched rows and NULL cells stay unchanged.')).toBeInTheDocument();
+
+      await user.clear(replaceInput);
+      expect(JSON.parse(screen.getByTestId('far-params').textContent ?? '{}')).toEqual({
+        find: 'prod.example.test',
+        replace: '',
+        use_regex: false,
+      });
+
+      await user.click(regexCheckbox);
+      expect(regexCheckbox).toBeChecked();
+      expect(JSON.parse(screen.getByTestId('far-params').textContent ?? '{}')).toEqual({
+        find: 'prod.example.test',
+        replace: '',
+        use_regex: true,
+      });
+
+      await user.clear(findInput);
+      await user.type(findInput, 'v[[0-9]+');
+      expect(JSON.parse(screen.getByTestId('far-params').textContent ?? '{}')).toEqual({
+        find: 'v[0-9]+',
+        replace: '',
+        use_regex: true,
+      });
+    });
+
+    it('renders compact Find and Replace inputs and Use regular expression checkbox', async () => {
+      const user = userEvent.setup();
+      const { onChange } = renderEditor({
+        action: 'find_and_replace',
+        compact: true,
+        params: { find: 'foo', replace: 'bar', use_regex: false },
+      });
+
+      expect(screen.getByLabelText('Find')).toHaveValue('foo');
+      expect(screen.getByLabelText('Replace')).toHaveValue('bar');
+      const regexCheckbox = screen.getByLabelText('Use regular expression');
+      expect(regexCheckbox).not.toBeChecked();
+
+      await user.click(regexCheckbox);
+      expect(onChange).toHaveBeenLastCalledWith({
+        find: 'foo',
+        replace: 'bar',
+        use_regex: true,
+      });
+    });
+  });
 });

@@ -292,6 +292,69 @@ pub fn compile_and_inspect_regex_pattern(
     Ok((compiled, top_level))
 }
 
+/// Compile a `find_and_replace` regular expression pattern enforcing non-emptiness,
+/// [`MAX_REGEX_PATTERN_BYTES`], and [`MAX_REGEX_COMPILED_SIZE_BYTES`].
+///
+/// # Errors
+/// Returns a value-free error string if `pattern` is empty, exceeds [`MAX_REGEX_PATTERN_BYTES`],
+/// fails linear-time `regex` compilation, or exceeds [`MAX_REGEX_COMPILED_SIZE_BYTES`].
+pub fn compile_find_and_replace_regex(pattern: &str) -> std::result::Result<Regex, String> {
+    if pattern.is_empty() {
+        return Err("`find_and_replace` `find` must be non-empty".to_owned());
+    }
+    if pattern.len() > MAX_REGEX_PATTERN_BYTES {
+        return Err(format!(
+            "`find_and_replace` regex pattern exceeds maximum of {MAX_REGEX_PATTERN_BYTES} bytes"
+        ));
+    }
+    RegexBuilder::new(pattern)
+        .size_limit(MAX_REGEX_COMPILED_SIZE_BYTES)
+        .dfa_size_limit(MAX_REGEX_COMPILED_SIZE_BYTES)
+        .build()
+        .map_err(|err| format!("invalid `find_and_replace` regex pattern: {err}"))
+}
+
+/// Validate `find_and_replace` parameters (`find` must be non-empty; when `use_regex` is `true`,
+/// `find` must also satisfy [`MAX_REGEX_PATTERN_BYTES`] and compile within
+/// [`MAX_REGEX_COMPILED_SIZE_BYTES`]).
+///
+/// # Errors
+/// Returns a value-free error string on validation failure.
+/// Maximum UTF-8 byte length for a literal `find_and_replace` search string.
+pub const MAX_FIND_REPLACE_LITERAL_BYTES: usize = 4096;
+
+/// Maximum UTF-8 byte length for a `find_and_replace` replacement string.
+pub const MAX_FIND_REPLACE_REPLACEMENT_BYTES: usize = 4096;
+
+/// Validate `find_and_replace` parameters (`find` must be non-empty and bounded; `replace` must
+/// not exceed [`MAX_FIND_REPLACE_REPLACEMENT_BYTES`]; when `use_regex` is `true`, `find` must
+/// also satisfy [`MAX_REGEX_PATTERN_BYTES`] and compile within [`MAX_REGEX_COMPILED_SIZE_BYTES`]).
+///
+/// # Errors
+/// Returns a value-free error string on validation failure.
+pub fn validate_find_and_replace_params(
+    find: &str,
+    replace: &str,
+    use_regex: bool,
+) -> std::result::Result<(), String> {
+    if find.is_empty() {
+        return Err("`find_and_replace` `find` must be non-empty".to_owned());
+    }
+    if replace.len() > MAX_FIND_REPLACE_REPLACEMENT_BYTES {
+        return Err(format!(
+            "`find_and_replace` `replace` exceeds maximum of {MAX_FIND_REPLACE_REPLACEMENT_BYTES} bytes"
+        ));
+    }
+    if use_regex {
+        let _compiled = compile_find_and_replace_regex(find)?;
+    } else if find.len() > MAX_FIND_REPLACE_LITERAL_BYTES {
+        return Err(format!(
+            "`find_and_replace` literal `find` exceeds maximum of {MAX_FIND_REPLACE_LITERAL_BYTES} bytes"
+        ));
+    }
+    Ok(())
+}
+
 /// Iteratively walk a parsed `regex-syntax` [`Hir`] tree and return the 1-based capture-group
 /// indices of all top-level capturing groups (`HirKind::Capture` nodes not nested inside another
 /// `HirKind::Capture`).
@@ -385,6 +448,20 @@ pub const fn validate_regex_group_leaf_action(
                 rule_index,
                 group_index,
                 nested_action: "template",
+            })
+        }
+        SemiStructuredLeafAction::Algebraic => {
+            Err(RegexMaskValidationError::NestedCompositeForbidden {
+                rule_index,
+                group_index,
+                nested_action: "algebraic",
+            })
+        }
+        SemiStructuredLeafAction::CrossTableSum => {
+            Err(RegexMaskValidationError::NestedCompositeForbidden {
+                rule_index,
+                group_index,
+                nested_action: "cross_table_sum",
             })
         }
         _ => Ok(()),
@@ -899,6 +976,99 @@ mod tests {
             assert_eq!(
                 validate_lower_env_regex_mask_rule(label, &rules, NoMatchFallback::Null),
                 Ok(())
+            );
+        }
+    }
+
+    #[test]
+    fn find_and_replace_compiles_valid_rules_and_enforces_bounds_and_lower_env_guardrails() {
+        // Valid literal rule on confidential column in lower-env
+        let ok_literal = compile_single(
+            EnvironmentTag::LowerEnv,
+            ClassificationLabel::Confidential,
+            "order_reference",
+            ColumnRule::FindAndReplace {
+                find: "prod.example.test".to_owned(),
+                replace: "staging.example.test".to_owned(),
+                use_regex: false,
+            },
+        );
+        assert!(
+            ok_literal.is_ok(),
+            "literal find_and_replace should compile"
+        );
+
+        // Valid empty replace (deletion) and regex mode
+        let ok_regex = compile_single(
+            EnvironmentTag::LowerEnv,
+            ClassificationLabel::Public,
+            "order_reference",
+            ColumnRule::FindAndReplace {
+                find: r"order-\d+".to_owned(),
+                replace: String::new(),
+                use_regex: true,
+            },
+        );
+        assert!(ok_regex.is_ok(), "regex find_and_replace should compile");
+
+        // Empty find rejected
+        let empty_find = compile_single(
+            EnvironmentTag::ProdAnalytics,
+            ClassificationLabel::Public,
+            "order_reference",
+            ColumnRule::FindAndReplace {
+                find: String::new(),
+                replace: "x".to_owned(),
+                use_regex: false,
+            },
+        );
+        assert!(matches!(empty_find, Err(PolicyError::InvalidRule { .. })));
+
+        // Oversized regex pattern rejected
+        let oversized = compile_single(
+            EnvironmentTag::ProdAnalytics,
+            ClassificationLabel::Public,
+            "order_reference",
+            ColumnRule::FindAndReplace {
+                find: "a".repeat(MAX_REGEX_PATTERN_BYTES + 1),
+                replace: "b".to_owned(),
+                use_regex: true,
+            },
+        );
+        assert!(matches!(oversized, Err(PolicyError::InvalidRule { .. })));
+
+        // Non-UTF-8 column rejected
+        let non_utf8 = compile_single(
+            EnvironmentTag::ProdAnalytics,
+            ClassificationLabel::Public,
+            "total_amount",
+            ColumnRule::FindAndReplace {
+                find: "1".to_owned(),
+                replace: "2".to_owned(),
+                use_regex: false,
+            },
+        );
+        assert!(matches!(non_utf8, Err(PolicyError::InvalidRule { .. })));
+
+        // Lower-env blocks find_and_replace on phi.direct, free_text_possible_phi, and secret
+        for label in [
+            ClassificationLabel::PhiDirect,
+            ClassificationLabel::FreeTextPossiblePhi,
+            ClassificationLabel::Secret,
+        ] {
+            let blocked = compile_single(
+                EnvironmentTag::LowerEnv,
+                label,
+                "order_reference",
+                ColumnRule::FindAndReplace {
+                    find: "prod".to_owned(),
+                    replace: "stage".to_owned(),
+                    use_regex: false,
+                },
+            );
+            assert!(
+                matches!(blocked, Err(PolicyError::LowerEnvKeepForbidden { .. })),
+                "expected lower-env to forbid find_and_replace on {label:?}"
             );
         }
     }
