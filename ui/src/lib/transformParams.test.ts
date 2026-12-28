@@ -2162,6 +2162,25 @@ describe('policyJson and policyDiff with transform_params', () => {
       },
       on_parse_error: 'redact',
     });
+
+    const sanitizedTsvUnquoted = sanitizeTransformParamsForAction('csv_mask', {
+      delimiter: '\t',
+      quote_char: '',
+      preserve_quotes: true,
+      index_rules: [
+        { index: 0, action: 'redact', transform_params: { mask_char: '*', keep_last: 4 } },
+      ],
+      on_parse_error: 'null',
+    });
+    expect(sanitizedTsvUnquoted?.delimiter).toBe('\t');
+    expect(sanitizedTsvUnquoted?.quote_char).toBe('');
+    expect(
+      summarizeColumnParams({
+        column: 'billing_tsv',
+        action: 'csv_mask',
+        transform_params: sanitizedTsvUnquoted,
+      }),
+    ).toContain('delim TAB');
   });
 
   it('summarizes, sanitizes, formats, and validates event_timestamps rules', () => {

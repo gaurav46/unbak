@@ -1113,7 +1113,7 @@ describe('TransformPresetDrawer', () => {
     expect(addCall?.transform_params?.path_rules?.[1]?.path).toBe('//span/@data-mrn');
   });
 
-  it('renders csv_mask editor with delimiter, quote, preserve_quotes, index rules, default rule, and lower-env guardrails', async () => {
+  it('renders csv_mask editor with delimiter preset selector, quote selector, preserve_quotes, index rules, default rule, and lower-env guardrails', async () => {
     const user = userEvent.setup();
     const { onUpdateColumn } = renderDrawer({
       column: 'billing_csv',
@@ -1140,9 +1140,13 @@ describe('TransformPresetDrawer', () => {
     });
 
     expect(screen.getByTestId('csv-mask-rules')).toBeInTheDocument();
-    expect(screen.getByTestId('csv-delimiter-input')).toHaveValue(',');
-    expect(screen.getByTestId('csv-quote-input')).toHaveValue('"');
+    expect(screen.getByTestId('csv-delimiter-select')).toHaveValue(',');
+    expect(screen.queryByTestId('csv-delimiter-input')).not.toBeInTheDocument();
+    expect(screen.getByTestId('csv-quote-select')).toHaveValue('"');
+    expect(screen.queryByTestId('csv-quote-input')).not.toBeInTheDocument();
     expect(screen.getByTestId('csv-preserve-quotes-checkbox')).toBeChecked();
+    expect(screen.getByTestId('csv-preserve-quotes-checkbox')).not.toBeDisabled();
+    expect(screen.queryByTestId('csv-quote-disabled-note')).not.toBeInTheDocument();
     expect(screen.getByTestId('csv-index-rule-0')).toBeInTheDocument();
     expect(screen.getByTestId('csv-index-rule-1')).toBeInTheDocument();
 
@@ -1152,6 +1156,11 @@ describe('TransformPresetDrawer', () => {
       (opt) => opt.value === 'keep',
     );
     expect(keepOption?.disabled).toBe(true);
+
+    // Selecting Tab (TAB) persists delimiter "\t" with no validation error.
+    await user.selectOptions(screen.getByTestId('csv-delimiter-select'), '\t');
+    const tabCall = onUpdateColumn.mock.calls.at(-1)?.[0] as Partial<PolicyColumnRule> | undefined;
+    expect(tabCall?.transform_params?.delimiter).toBe('\t');
 
     // Add a new index rule (should pick next unused index = 2).
     await user.click(screen.getByTestId('add-csv-index-rule-button'));
@@ -1163,6 +1172,145 @@ describe('TransformPresetDrawer', () => {
     const defaultCall = onUpdateColumn.mock.calls.at(-1)?.[0] as
       Partial<PolicyColumnRule> | undefined;
     expect(defaultCall?.transform_params?.default_rule?.action).toBe('tokenize');
+  });
+
+  it('persists disabled quoting as empty string, stays disabled across re-render, and disables preserve_quotes with helper note', async () => {
+    const user = userEvent.setup();
+    renderHarness({
+      canPreview: false,
+      initialColumnRule: {
+        column: 'billing_csv',
+        action: 'csv_mask',
+        classification: 'phi.direct',
+        transform_params: {
+          delimiter: ',',
+          quote_char: '"',
+          preserve_quotes: true,
+          index_rules: [{ index: 0, action: 'fake', transform_params: { kind: 'full_name' } }],
+          default_rule: { action: 'null' },
+          on_parse_error: 'null',
+        },
+      },
+    });
+
+    await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
+
+    // Select Tab delimiter and Disabled quoting.
+    await user.selectOptions(screen.getByTestId('csv-delimiter-select'), '\t');
+    expect(screen.getByTestId('csv-delimiter-select')).toHaveValue('\t');
+    expect(screen.queryByText(/must be a single/i)).not.toBeInTheDocument();
+
+    await user.selectOptions(screen.getByTestId('csv-quote-select'), '');
+    expect(screen.getByTestId('csv-quote-select')).toHaveValue('');
+    expect(screen.getByTestId('csv-preserve-quotes-checkbox')).toBeDisabled();
+    expect(screen.getByTestId('csv-quote-disabled-note')).toHaveTextContent(
+      /Quoting is disabled; fields are parsed and emitted without quote wrappers\./i,
+    );
+
+    // Unrelated edit (adding a rule) keeps quoting disabled without snapping back to double quotes.
+    await user.click(screen.getByTestId('add-csv-index-rule-button'));
+    expect(screen.getByTestId('csv-quote-select')).toHaveValue('');
+    expect(screen.getByTestId('csv-preserve-quotes-checkbox')).toBeDisabled();
+  });
+
+  it('defaults omitted preserve_quotes to true and preserves true on unrelated edits', async () => {
+    const user = userEvent.setup();
+    const { onUpdateColumn } = renderDrawer({
+      column: 'billing_csv',
+      action: 'csv_mask',
+      classification: 'phi.direct',
+      transform_params: {
+        delimiter: ',',
+        index_rules: [
+          { index: 0, action: 'redact', transform_params: { mask_char: '*', keep_last: 4 } },
+        ],
+        default_rule: { action: 'null' },
+        on_parse_error: 'null',
+      },
+    });
+
+    expect(screen.getByTestId('csv-preserve-quotes-checkbox')).toBeChecked();
+
+    await user.click(screen.getByTestId('add-csv-index-rule-button'));
+    const addCall = onUpdateColumn.mock.calls.at(-1)?.[0] as Partial<PolicyColumnRule> | undefined;
+    expect(addCall?.transform_params?.preserve_quotes).toBe(true);
+    expect(addCall?.transform_params?.quote_char).toBe('"');
+  });
+
+  it('supports Custom delimiter and quote inline inputs, auto-selects Custom for non-preset values, and flags collisions', async () => {
+    const user = userEvent.setup();
+    renderHarness({
+      canPreview: false,
+      initialColumnRule: {
+        column: 'billing_csv',
+        action: 'csv_mask',
+        classification: 'phi.direct',
+        transform_params: {
+          delimiter: '^',
+          quote_char: '`',
+          preserve_quotes: true,
+          index_rules: [
+            { index: 0, action: 'redact', transform_params: { mask_char: '*', keep_last: 4 } },
+          ],
+          default_rule: { action: 'null' },
+          on_parse_error: 'null',
+        },
+      },
+    });
+
+    await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
+
+    // Auto-selects Custom for non-preset delimiter and quote characters.
+    expect(screen.getByTestId('csv-delimiter-select')).toHaveValue('__custom__');
+    expect(screen.getByTestId('csv-delimiter-input')).toHaveValue('^');
+    expect(screen.getByTestId('csv-quote-select')).toHaveValue('__custom__');
+    expect(screen.getByTestId('csv-quote-input')).toHaveValue('`');
+
+    // Colliding custom quote character with delimiter surfaces a validation error.
+    const quoteInput = screen.getByTestId('csv-quote-input');
+    await user.clear(quoteInput);
+    await user.type(quoteInput, '^');
+    expect(screen.getByText(/quote character must differ from delimiter/i)).toBeInTheDocument();
+
+    // Multi-character custom delimiter flags an error.
+    const delimInput = screen.getByTestId('csv-delimiter-input');
+    await user.type(delimInput, '!');
+    expect(
+      screen.getByText(/must be a single non-control character \(or tab\)/i),
+    ).toBeInTheDocument();
+
+    // Switching back to a preset hides the inline custom input and clears the error.
+    await user.selectOptions(screen.getByTestId('csv-delimiter-select'), '|');
+    expect(screen.queryByTestId('csv-delimiter-input')).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/must be a single non-control character \(or tab\)/i),
+    ).not.toBeInTheDocument();
+  });
+
+  it('preserves quotes by default in mock csv_mask previews when preserve_quotes is omitted', async () => {
+    const user = userEvent.setup();
+    renderHarness({
+      canPreview: true,
+      initialColumnRule: {
+        column: 'billing_csv',
+        action: 'csv_mask',
+        classification: 'phi.direct',
+        transform_params: {
+          delimiter: ',',
+          quote_char: '"',
+          index_rules: [{ index: 0, action: 'constant', transform_params: { value: 'REDACTED' } }],
+          default_rule: { action: 'null' },
+          on_parse_error: 'null',
+        },
+      },
+    });
+
+    await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
+
+    // Synthetic sample inputs have quoted field 0 (`"Doe, Jane"`, `"Smith, John"`, `"Garcia, Maria"`).
+    // With omitted preserve_quotes defaulting to true, the originally quoted field 0 stays quoted (`"REDACTED"`).
+    const maskedRows = await screen.findAllByText(/^"REDACTED",,,$/);
+    expect(maskedRows.length).toBeGreaterThanOrEqual(3);
   });
 
   it.each([
