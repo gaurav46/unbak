@@ -127,8 +127,6 @@ interface UsageFilterPatch {
   sinkId?: string | null;
 }
 
-const FILTER_ANNOUNCE_DEBOUNCE_MS = 300;
-
 type FilterAnnounceMode = 'debounced' | 'immediate';
 
 function dateRangeSummaryLabel(
@@ -253,13 +251,16 @@ function UsageBreakdownTable({
       className="max-h-[480px]"
       data-testid="usage-table-scroll-region"
     >
-      <table aria-rowcount={rowCount + 1} className="w-full border-collapse text-left">
+      <table
+        aria-rowcount={rowCount + 1}
+        className="w-full border-separate border-spacing-0 text-left"
+      >
         <thead className="sticky top-0 z-10">
-          <tr aria-rowindex={1} className="bg-slate-50 border-b border-slate-200">
+          <tr aria-rowindex={1}>
             <th
               scope="col"
               aria-sort={ariaSortFor('name')}
-              className="px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-600"
+              className="bg-slate-50 border-b border-slate-200 px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-600"
             >
               <button
                 type="button"
@@ -273,7 +274,7 @@ function UsageBreakdownTable({
             <th
               scope="col"
               aria-sort={ariaSortFor('read_mode')}
-              className="px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-600"
+              className="bg-slate-50 border-b border-slate-200 px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-600"
             >
               <button
                 type="button"
@@ -287,7 +288,7 @@ function UsageBreakdownTable({
             <th
               scope="col"
               aria-sort={ariaSortFor('runs')}
-              className="px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-600 text-right"
+              className="bg-slate-50 border-b border-slate-200 px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-600 text-right"
             >
               <button
                 type="button"
@@ -301,7 +302,7 @@ function UsageBreakdownTable({
             <th
               scope="col"
               aria-sort={ariaSortFor('rows_in')}
-              className="px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-600 text-right"
+              className="bg-slate-50 border-b border-slate-200 px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-600 text-right"
             >
               <button
                 type="button"
@@ -315,7 +316,7 @@ function UsageBreakdownTable({
             <th
               scope="col"
               aria-sort={ariaSortFor('rows_out')}
-              className="px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-600 text-right"
+              className="bg-slate-50 border-b border-slate-200 px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-600 text-right"
             >
               <button
                 type="button"
@@ -329,7 +330,7 @@ function UsageBreakdownTable({
             <th
               scope="col"
               aria-sort={ariaSortFor('bytes_written')}
-              className="px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-600 text-right"
+              className="bg-slate-50 border-b border-slate-200 px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-600 text-right"
             >
               <button
                 type="button"
@@ -344,7 +345,7 @@ function UsageBreakdownTable({
             <th
               scope="col"
               aria-sort={ariaSortFor('last_run')}
-              className="px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-600 text-right"
+              className="bg-slate-50 border-b border-slate-200 px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-600 text-right"
             >
               <button
                 type="button"
@@ -357,7 +358,7 @@ function UsageBreakdownTable({
             </th>
           </tr>
         </thead>
-        <tbody className="divide-y divide-slate-200" data-testid="usage-table-body">
+        <tbody data-testid="usage-table-body">
           {paddingTop > 0 && (
             <tr aria-hidden="true">
               <td colSpan={7} style={{ height: `${paddingTop}px`, padding: 0, border: 0 }} />
@@ -372,7 +373,11 @@ function UsageBreakdownTable({
                     key={row.pipeline_id ?? `deleted:${row.pipeline_name}`}
                     aria-rowindex={virtualRow.index + 2}
                     data-index={virtualRow.index}
-                    className="hover:bg-slate-50 transition-colors"
+                    className={
+                      virtualRow.index < rowCount - 1
+                        ? 'hover:bg-slate-50 transition-colors [&_td]:border-b [&_td]:border-slate-200'
+                        : 'hover:bg-slate-50 transition-colors'
+                    }
                   >
                     <td className="px-4 py-3 text-sm">
                       <span
@@ -421,7 +426,11 @@ function UsageBreakdownTable({
                     key={`${qualifiedName}:${row.read_mode}`}
                     aria-rowindex={virtualRow.index + 2}
                     data-index={virtualRow.index}
-                    className="hover:bg-slate-50 transition-colors"
+                    className={
+                      virtualRow.index < rowCount - 1
+                        ? 'hover:bg-slate-50 transition-colors [&_td]:border-b [&_td]:border-slate-200'
+                        : 'hover:bg-slate-50 transition-colors'
+                    }
                   >
                     <td className="px-4 py-3 text-sm font-medium font-mono text-slate-900">
                       {qualifiedName}
@@ -876,15 +885,7 @@ export function DataUsageScreen({
       );
     };
 
-    if (mode === 'immediate') {
-      emit();
-      return;
-    }
-
-    const timer = window.setTimeout(emit, FILTER_ANNOUNCE_DEBOUNCE_MS);
-    return () => {
-      window.clearTimeout(timer);
-    };
+    emit();
   }, [
     activePipelineId,
     activeRowsCount,
