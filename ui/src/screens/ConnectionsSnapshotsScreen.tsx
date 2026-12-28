@@ -1002,6 +1002,21 @@ export function ConnectionsSnapshotsScreen({
     }
   })();
 
+  const secretDialogConnectorKind = (() => {
+    switch (secretDialogTarget) {
+      case 'add-connection':
+        return connCrud.addForm.kind;
+      case 'edit-connection':
+        return connCrud.editForm.kind;
+      case 'add-sink':
+        return sinkCrud.addForm.kind;
+      case 'edit-sink':
+        return sinkCrud.editForm.kind;
+      default:
+        return undefined;
+    }
+  })();
+
   const defaultConnectionCredentialFormat = (() => {
     switch (secretDialogTarget) {
       case 'add-connection':
@@ -2008,6 +2023,7 @@ export function ConnectionsSnapshotsScreen({
               }
               defaultSshCredentialMode={defaultSshCredentialMode}
               defaultConnectionCredentialFormat={defaultConnectionCredentialFormat}
+              connectorKind={secretDialogConnectorKind}
               allowedPurposes={secretDialogAllowedPurposes}
               title={
                 isSshSecretDialog

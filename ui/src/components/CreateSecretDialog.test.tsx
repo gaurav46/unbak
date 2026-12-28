@@ -16,11 +16,13 @@ function CreateSecretHarness({
   defaultPurpose = 'tokenization',
   defaultSshCredentialMode,
   defaultConnectionCredentialFormat,
+  connectorKind,
   allowedPurposes,
 }: {
   defaultPurpose?: SecretPurposeValue;
   defaultSshCredentialMode?: SshCredentialMode;
   defaultConnectionCredentialFormat?: ConnectionCredentialFormat;
+  connectorKind?: string;
   allowedPurposes?: readonly SecretPurposeValue[];
 }) {
   const [open, setOpen] = useState(false);
@@ -42,6 +44,7 @@ function CreateSecretHarness({
         defaultPurpose={defaultPurpose}
         defaultSshCredentialMode={defaultSshCredentialMode}
         defaultConnectionCredentialFormat={defaultConnectionCredentialFormat}
+        connectorKind={connectorKind}
         allowedPurposes={allowedPurposes}
         title="Create Envelope-Encrypted Key or Secret"
         onClose={() => setOpen(false)}
@@ -1044,6 +1047,95 @@ describe('CreateSecretDialog active KEK discovery and secret preservation', () =
         username: 'claims_reader',
         password: 'synthetic-pg-password',
       });
+    });
+
+    it('tailors database username placeholder and hint by connectorKind and preserves omitted username serialization', async () => {
+      const user = userEvent.setup();
+      const sealSpy = vi.spyOn(secretEnvelope, 'sealSecretForUpload');
+
+      server.use(
+        http.post(`${API_BASE}/keys`, async ({ request }) => {
+          const body = (await request.json()) as Record<string, unknown>;
+          return HttpResponse.json(
+            {
+              id: 'sec-ch-1',
+              name: String(body.name),
+              purpose: String(body.purpose),
+              kek_id: 'kek-primary-2026',
+              algorithm: 'AES-256-GCM',
+              version: 1,
+              created_by: 'u-admin',
+              created_at: new Date().toISOString(),
+              rotated_at: null,
+            },
+            { status: 201 },
+          );
+        }),
+      );
+
+      // 1. ClickHouse connectorKind -> unbak_writer + ClickHouse default hint, omits username when blank
+      const { unmount } = render(
+        <CreateSecretHarness
+          defaultPurpose="connection_credential"
+          defaultConnectionCredentialFormat="database"
+          connectorKind="clickhouse"
+        />,
+      );
+      await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
+      let dialog = screen.getByRole('dialog');
+      let usernameInput = within(dialog).getByLabelText(/username \(optional\)/i);
+      expect(usernameInput).toHaveAttribute('placeholder', 'e.g. unbak_writer');
+      expect(usernameInput).toHaveValue('');
+      expect(
+        within(dialog).getByText('Leave blank to use the ClickHouse default user.'),
+      ).toBeInTheDocument();
+      expect(dialog.textContent).not.toMatch(/postgres|unbak_reader/i);
+
+      await user.click(within(dialog).getByLabelText(/secret name/i));
+      await user.paste('ch-sink-default-cred');
+      await user.click(within(dialog).getByLabelText(/password \(write-only\)/i));
+      await user.paste('synthetic-ch-password');
+      await user.click(within(dialog).getByRole('button', { name: /save secret/i }));
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      });
+      expect(sealSpy).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(sealSpy.mock.calls[0]![4])).toEqual({
+        password: 'synthetic-ch-password',
+      });
+      unmount();
+
+      // 2. PostgreSQL connectorKind -> unbak_ro + postgres default hint
+      const { unmount: unmountPg } = render(
+        <CreateSecretHarness
+          defaultPurpose="connection_credential"
+          defaultConnectionCredentialFormat="database"
+          connectorKind="postgres"
+        />,
+      );
+      await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
+      dialog = screen.getByRole('dialog');
+      usernameInput = within(dialog).getByLabelText(/username \(optional\)/i);
+      expect(usernameInput).toHaveAttribute('placeholder', 'e.g. unbak_ro');
+      expect(within(dialog).getByText('Leave blank to default to postgres.')).toBeInTheDocument();
+      unmountPg();
+
+      // 3. Omitted connectorKind (standalone) -> neutral guidance
+      render(
+        <CreateSecretHarness
+          defaultPurpose="connection_credential"
+          defaultConnectionCredentialFormat="database"
+        />,
+      );
+      await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
+      dialog = screen.getByRole('dialog');
+      usernameInput = within(dialog).getByLabelText(/username \(optional\)/i);
+      expect(usernameInput).toHaveAttribute('placeholder', 'e.g. unbak_writer or unbak_ro');
+      expect(
+        within(dialog).getByText(
+          'Leave blank to use the engine default (postgres for PostgreSQL, default for ClickHouse).',
+        ),
+      ).toBeInTheDocument();
     });
   });
 
