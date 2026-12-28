@@ -223,11 +223,15 @@ jobs:
       - run: npm run build
 
   ui-unit:
-    name: UI · unit tests
+    name: UI · unit tests (${{ matrix.shard }}/4)
     needs: detect
     if: needs.detect.outputs.ui == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     defaults:
       run:
         working-directory: ui
@@ -242,7 +246,7 @@ jobs:
           cache: npm
           cache-dependency-path: ui/package-lock.json
       - run: npm ci
-      - run: npm test
+      - run: npm test -- --shard=${{ matrix.shard }}/4 --maxWorkers=2
 
   ui-e2e:
     name: UI · Playwright E2E

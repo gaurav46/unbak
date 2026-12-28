@@ -79,6 +79,8 @@ cargo deny --manifest-path fuzz/Cargo.toml --all-features --locked --config deny
 
 ### UI (`ui-checks`, `ui-unit`, `ui-e2e`, and `ui` jobs)
 
+CI runs `ui-unit` as a 4-way `fail-fast: false` matrix (`npm test -- --shard=<1..4>/4 --maxWorkers=2`) across the `node` and `jsdom` Vitest projects; locally, `npm test` runs both projects together:
+
 ```bash
 cd ui
 npm ci
