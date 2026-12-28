@@ -121,6 +121,25 @@ describe('EmptyState', () => {
 
     rerender(
       <EmptyState
+        title="No target sinks yet"
+        action={{
+          label: 'Register Target Sink',
+          variant: 'outlined',
+          disabled: true,
+          disabledReason: 'Requires Operator or Admin role',
+          onClick: onOutlined,
+        }}
+      />,
+    );
+    const softDisabledBtn = screen.getByRole('button', { name: 'Register Target Sink' });
+    expect(softDisabledBtn).not.toBeDisabled();
+    expect(softDisabledBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(softDisabledBtn).toHaveAccessibleDescription('Requires Operator or Admin role');
+    await user.click(softDisabledBtn);
+    expect(onOutlined).not.toHaveBeenCalled();
+
+    rerender(
+      <EmptyState
         title="No snapshot selected"
         action={{
           label: 'Go to Connections & Snapshots',

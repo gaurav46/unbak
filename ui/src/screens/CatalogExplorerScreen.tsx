@@ -78,7 +78,9 @@ const CatalogRefreshSchemaButton = memo(function CatalogRefreshSchemaButton({
     if (!wasQueued && pendingTimedOut && refreshButtonFocusedRef.current) {
       refreshButtonFocusedRef.current = false;
       const active = document.activeElement;
-      const activeIsDisabledRefresh = active === ref.current && Boolean(ref.current?.disabled);
+      const activeIsDisabledRefresh =
+        active === ref.current &&
+        Boolean(ref.current?.disabled || ref.current?.getAttribute('aria-disabled') === 'true');
       if (active === null || active === document.body || activeIsDisabledRefresh) {
         restoreFocusOrFallback(statusStripRef);
       }
@@ -112,7 +114,10 @@ const CatalogRefreshSchemaButton = memo(function CatalogRefreshSchemaButton({
         refreshButtonFocusedRef.current = true;
       }}
       onBlur={(event) => {
-        if (!event.currentTarget.disabled) {
+        if (
+          !event.currentTarget.disabled &&
+          event.currentTarget.getAttribute('aria-disabled') !== 'true'
+        ) {
           refreshButtonFocusedRef.current = false;
         }
       }}
