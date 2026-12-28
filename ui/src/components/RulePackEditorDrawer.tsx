@@ -6,6 +6,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type RefObject,
   type SubmitEvent,
 } from 'react';
 import { QueryClientContext } from '@tanstack/react-query';
@@ -136,6 +137,7 @@ export interface RulePackEditorDrawerProps {
   onSubmit: (payload: RulePackFormSubmission) => void;
   canRescan?: boolean;
   onSubmitAndRescan?: (payload: RulePackFormSubmission) => void;
+  returnFocusRef?: RefObject<HTMLElement | null>;
 }
 
 let draftKeySeq = 1;
@@ -216,6 +218,7 @@ export function RulePackEditorDrawer({
   onSubmit,
   canRescan = false,
   onSubmitAndRescan,
+  returnFocusRef,
 }: RulePackEditorDrawerProps) {
   const queryClient = useContext(QueryClientContext);
   if (!open) return null;
@@ -235,6 +238,7 @@ export function RulePackEditorDrawer({
         onSubmit={onSubmit}
         canRescan={canRescan}
         onSubmitAndRescan={onSubmitAndRescan}
+        returnFocusRef={returnFocusRef}
       />
     );
   }
@@ -251,6 +255,7 @@ export function RulePackEditorDrawer({
       onSubmit={onSubmit}
       canRescan={canRescan}
       onSubmitAndRescan={onSubmitAndRescan}
+      returnFocusRef={returnFocusRef}
       presets={[]}
       presetsLoaded={false}
       presetsError={null}
@@ -327,6 +332,7 @@ function RulePackEditorDrawerContent({
   onSubmit,
   canRescan = false,
   onSubmitAndRescan,
+  returnFocusRef,
   presets,
   presetsLoaded,
   presetsError,
@@ -857,6 +863,7 @@ function RulePackEditorDrawerContent({
       onClose={handleRequestClose}
       labelledBy={titleId}
       initialFocusRef={nameInputRef}
+      returnFocusRef={returnFocusRef}
       preventClose={saving}
       widthClassName="max-w-[460px]"
       header={
