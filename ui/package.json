@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "lint": "eslint src/screens --max-warnings 0 && eslint src/components --max-warnings 0 && eslint --ignore-pattern 'src/screens/**' --ignore-pattern 'src/components/**' . --max-warnings 0",
+    "lint": "node scripts/lint-batched.mjs",
     "check:unused": "knip && knip --production",
     "format": "prettier --write \"src/**/*.{ts,tsx,css}\" \"e2e/**/*.ts\"",
     "format:check": "prettier --check \"src/**/*.{ts,tsx,css}\" \"e2e/**/*.ts\"",
