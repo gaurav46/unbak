@@ -170,12 +170,13 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     unexpired nonces can never be replayed). Rotating `ML-KEM-768` rotates the ephemeral challenge
     MAC key, clears consumed nonces, and resets the eviction watermark so all pre-rotation
     challenges are immediately invalidated.
-  - `POST /api/auth/login`, `POST /api/auth/change-password`,
+  - `POST /api/auth/login`, `POST /api/auth/signup`, `POST /api/auth/change-password`,
     `POST /api/invitations/{token}/accept`, `POST /api/auth/password-reset/{token}/confirm`,
     `POST /api/users`, `POST /api/users/{id}/reset-password`,
     `POST /api/keys` (`pqc_encrypted_secret`), and
     `PATCH /api/keys/{id}` (`pqc_encrypted_secret`) require `PqcEncryptedEnvelope.challenge` and
     bind it into AAD as `<op>:<principal>:<challenge>` (`auth.login:<username>:<challenge>`,
+    `auth.signup:<username>:<challenge>`,
     `auth.change-password.current:<user_id>:<challenge>`,
     `auth.change-password.new:<user_id>:<challenge>`,
     `auth.invite.accept:<invitation_id>:<challenge>`,

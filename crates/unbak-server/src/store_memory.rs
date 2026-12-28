@@ -161,8 +161,8 @@ use crate::store::{
     MAX_USAGE_EXPORT_LIMIT, MetadataStore, NewUser, NormalizedUsageQueryParams,
     NotificationRoutingSnapshot, NotificationRoutingSubscription, PasswordChangeRevocations,
     PipelineListParams, PipelineTimelineParams, RunListParams, RunLogDownloadResult,
-    RunLogListParams, SESSION_LAST_SEEN_THROTTLE_SECS, SchemaChangeListParams,
-    SchemaChangesSummaryParams, SecretTargetBinding, SessionClientMetadata,
+    RunLogListParams, SESSION_LAST_SEEN_THROTTLE_SECS, SIGNUP_REJECTED_MESSAGE,
+    SchemaChangeListParams, SchemaChangesSummaryParams, SecretTargetBinding, SessionClientMetadata,
     TransformPresetUsageParams, UsageQueryParams, WORKER_EVICTION_TTL_SECS,
     WORKER_ONLINE_THRESHOLD_SECS, WORKER_STALE_THRESHOLD_SECS,
     allowed_credential_secret_purposes_for_target, apply_preset_params_preserving_consistent_with,
@@ -170,10 +170,10 @@ use crate::store::{
     connector_supports_ssh_tunnel, email_domain, extract_secret_target_binding,
     extract_tls_client_secret_id, forbidden_actions_for_column, format_schema_drift_warning,
     has_full_admin_permissions, hash_policy_definition,
-    is_allowed_credential_secret_purpose_for_target, is_allowed_smtp_secret_purpose,
-    is_allowed_ssh_tunnel_secret_purpose, is_allowed_tls_client_secret_purpose,
-    is_allowed_webhook_secret_purpose, is_builtin_rule_pack_id, is_builtin_transform_preset_id,
-    is_builtin_transform_preset_name, is_high_risk_signup_role,
+    is_allowed_credential_secret_purpose_for_target, is_allowed_signup_role,
+    is_allowed_smtp_secret_purpose, is_allowed_ssh_tunnel_secret_purpose,
+    is_allowed_tls_client_secret_purpose, is_allowed_webhook_secret_purpose,
+    is_builtin_rule_pack_id, is_builtin_transform_preset_id, is_builtin_transform_preset_name,
     is_selectable_connector_secret_purpose, is_server_generated_secret_purpose,
     parse_ssh_tunnel_config, policy_definition_references_change, reject_credential_keys_in_config,
     render_duckdb_views_sql, sanitize_client_ip, sanitize_error_detail,
@@ -10657,9 +10657,9 @@ impl InMemoryStore {
                     "default signup role `{requested_role}` does not exist"
                 ))
             })?;
-        if is_high_risk_signup_role(&role_record.name, &role_record.permissions) {
+        if !is_allowed_signup_role(&role_record.name, &role_record.permissions) {
             return Err(ServerError::Validation(format!(
-                "high-risk role `{requested_role}` cannot be used as the default self-service signup role"
+                "role `{requested_role}` cannot be used as the default self-service signup role; unverified self-service signup is restricted to read-only viewer-level roles (`catalog:read` only)"
             )));
         }
         let settings = WorkspaceSignupSettings {
@@ -31038,10 +31038,10 @@ impl MetadataStore for InMemoryStore {
                         .iter()
                         .any(|p| p.is_high_risk() && !prev_perms.contains(p));
                     if role_name == guard.signup_settings.default_role
-                        && is_high_risk_signup_role(&role_name, &next_perms)
+                        && !is_allowed_signup_role(&role_name, &next_perms)
                     {
                         return Err(ServerError::Conflict(format!(
-                            "role `{role_name}` is configured as the default self-service signup role and cannot be granted high-risk permissions; select a different default signup role first"
+                            "role `{role_name}` is configured as the default self-service signup role and may only hold read-only `catalog:read` permissions; select a different default signup role first"
                         )));
                     }
 
@@ -31667,9 +31667,9 @@ impl MetadataStore for InMemoryStore {
                         "default signup role `{requested_role}` does not exist"
                     ))
                 })?;
-            if is_high_risk_signup_role(&role_record.name, &role_record.permissions) {
+            if !is_allowed_signup_role(&role_record.name, &role_record.permissions) {
                 return Err(ServerError::Validation(format!(
-                    "high-risk role `{requested_role}` cannot be assigned as the default self-service signup role"
+                    "role `{requested_role}` cannot be assigned as the default self-service signup role; unverified self-service signup is restricted to read-only viewer-level roles (`catalog:read` only)"
                 )));
             }
             let now = Timestamp::now();
@@ -31696,6 +31696,49 @@ impl MetadataStore for InMemoryStore {
             Ok((updated, audit_event))
         })
         .await
+    }
+
+    async fn preflight_signup(&self, username: &str, normalized_email: &str) -> Result<()> {
+        let trimmed_user = username.trim();
+        let domain = email_domain(normalized_email).ok_or_else(|| {
+            ServerError::Validation("email must include a valid domain".to_owned())
+        })?;
+        let guard = self.read()?;
+        if !guard.signup_settings.enabled {
+            return Err(ServerError::Forbidden(
+                "Self-service registration is currently disabled. Contact a workspace administrator for an invitation."
+                    .to_owned(),
+            ));
+        }
+        let default_role_name = guard.signup_settings.default_role.as_str();
+        let role_record = guard
+            .roles
+            .values()
+            .find(|r| r.name == default_role_name)
+            .ok_or_else(|| {
+                ServerError::Internal("configured default signup role no longer exists".to_owned())
+            })?;
+        if !is_allowed_signup_role(&role_record.name, &role_record.permissions) {
+            return Err(ServerError::Forbidden(
+                "Self-service registration is unavailable because the configured default role is not permitted."
+                    .to_owned(),
+            ));
+        }
+        let domain_allowed = guard
+            .signup_settings
+            .allowed_domains
+            .iter()
+            .any(|allowed| allowed == &domain);
+        let account_exists = guard.users.values().any(|u| {
+            u.username.eq_ignore_ascii_case(trimmed_user)
+                || u.email
+                    .as_deref()
+                    .is_some_and(|e| e.eq_ignore_ascii_case(normalized_email))
+        });
+        if !domain_allowed || account_exists {
+            return Err(ServerError::Forbidden(SIGNUP_REJECTED_MESSAGE.to_owned()));
+        }
+        Ok(())
     }
 
     async fn signup_user(
@@ -31734,17 +31777,6 @@ impl MetadataStore for InMemoryStore {
                             .to_owned(),
                     ));
                 }
-                if !guard
-                    .signup_settings
-                    .allowed_domains
-                    .iter()
-                    .any(|allowed| allowed == &domain)
-                {
-                    return Err(ServerError::Forbidden(
-                        "This email domain is not permitted for self-service registration. Contact a workspace administrator for access."
-                            .to_owned(),
-                    ));
-                }
                 let default_role_name = guard.signup_settings.default_role.clone();
                 let role_record = guard
                     .roles
@@ -31755,21 +31787,25 @@ impl MetadataStore for InMemoryStore {
                             "configured default signup role no longer exists".to_owned(),
                         )
                     })?;
-                if is_high_risk_signup_role(&role_record.name, &role_record.permissions) {
+                if !is_allowed_signup_role(&role_record.name, &role_record.permissions) {
                     return Err(ServerError::Forbidden(
                         "Self-service registration is unavailable because the configured default role is not permitted."
                             .to_owned(),
                     ));
                 }
-                if guard.users.values().any(|u| {
+                let domain_allowed = guard
+                    .signup_settings
+                    .allowed_domains
+                    .iter()
+                    .any(|allowed| allowed == &domain);
+                let account_exists = guard.users.values().any(|u| {
                     u.username.eq_ignore_ascii_case(&trimmed_user)
                         || u.email
                             .as_deref()
                             .is_some_and(|e| e.eq_ignore_ascii_case(&normalized_email))
-                }) {
-                    return Err(ServerError::Conflict(
-                        "An account with this username or email already exists.".to_owned(),
-                    ));
+                });
+                if !domain_allowed || account_exists {
+                    return Err(ServerError::Forbidden(SIGNUP_REJECTED_MESSAGE.to_owned()));
                 }
 
                 let user_id = Uuid::new_v4();

@@ -112,8 +112,8 @@ use crate::store::{
     MAX_RUN_LOG_BYTES_PER_RUN, MAX_USAGE_EXPORT_BYTES, MAX_USAGE_EXPORT_LIMIT, MetadataStore,
     PipelineListParams, PipelineTimelineParams, RunListParams, RunLogListParams,
     SchemaChangeListParams, SchemaChangesSummaryParams, SessionClientMetadata, UsageQueryParams,
-    email_domain, extract_secret_target_binding, extract_tls_client_secret_id,
-    parse_ssh_tunnel_config, validate_email_address, validate_password_strength, validate_username,
+    extract_secret_target_binding, extract_tls_client_secret_id, parse_ssh_tunnel_config,
+    validate_email_address, validate_password_strength, validate_username,
 };
 
 const SESSION_TTL_HOURS: i64 = 12;
@@ -152,6 +152,11 @@ pub const PQC_CHALLENGE_MAX_BODY_BYTES: usize = 1024;
 /// Default maximum simultaneous in-flight `POST /api/crypto/pqc-challenge` requests before load
 /// shedding with HTTP 429.
 pub const DEFAULT_PQC_CHALLENGE_CONCURRENCY_LIMIT: usize = 64;
+
+/// Default maximum simultaneous in-flight `POST /api/auth/signup` requests before load shedding
+/// with HTTP 429, isolated from `login_semaphore` so unauthenticated signup floods cannot starve
+/// existing user or worker logins.
+pub const DEFAULT_SIGNUP_CONCURRENCY_LIMIT: usize = 8;
 
 /// Default end-to-end request timeout applied to `POST /api/auth/login`.
 pub const DEFAULT_LOGIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -193,6 +198,10 @@ pub struct AppState {
     /// Maximum simultaneous in-flight `POST /api/auth/login` requests before load shedding.
     pub login_concurrency_limit: usize,
     login_semaphore: Arc<Semaphore>,
+    /// Maximum simultaneous in-flight `POST /api/auth/signup` requests before load shedding
+    /// (isolated from `login_semaphore`).
+    pub signup_concurrency_limit: usize,
+    signup_semaphore: Arc<Semaphore>,
     /// Maximum simultaneous in-flight `POST /api/crypto/pqc-challenge` requests before load
     /// shedding.
     pub pqc_challenge_concurrency_limit: usize,
@@ -240,6 +249,8 @@ impl AppState {
             events: EventHub::new().with_notification_filter(notification_filter),
             login_concurrency_limit,
             login_semaphore: Arc::new(Semaphore::new(login_concurrency_limit)),
+            signup_concurrency_limit: DEFAULT_SIGNUP_CONCURRENCY_LIMIT,
+            signup_semaphore: Arc::new(Semaphore::new(DEFAULT_SIGNUP_CONCURRENCY_LIMIT)),
             pqc_challenge_concurrency_limit: DEFAULT_PQC_CHALLENGE_CONCURRENCY_LIMIT,
             pqc_challenge_semaphore: Arc::new(Semaphore::new(
                 DEFAULT_PQC_CHALLENGE_CONCURRENCY_LIMIT,
@@ -331,6 +342,24 @@ impl AppState {
         self.login_concurrency_limit = cap;
         self.login_semaphore = Arc::new(Semaphore::new(cap));
         self
+    }
+
+    /// Override the maximum number of simultaneous in-flight `POST /api/auth/signup` requests
+    /// allowed before excess requests are shed with HTTP 429 (`too_many_requests`).
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn with_signup_concurrency_limit(mut self, limit: usize) -> Self {
+        let cap = limit.max(1);
+        self.signup_concurrency_limit = cap;
+        self.signup_semaphore = Arc::new(Semaphore::new(cap));
+        self
+    }
+
+    /// Access the self-service signup concurrency semaphore (for tests).
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn signup_semaphore(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.signup_semaphore)
     }
 
     /// Override the maximum number of simultaneous in-flight `GET /api/audit/export` requests
@@ -1749,19 +1778,11 @@ async fn signup(
     headers: HeaderMap,
     ApiJson(req): ApiJson<SignupRequest>,
 ) -> Result<(StatusCode, Json<LoginResponse>)> {
-    let _permit = state.login_semaphore.try_acquire().map_err(|_| {
+    let _permit = state.signup_semaphore.try_acquire().map_err(|_| {
         ServerError::TooManyRequests(
-            "authentication concurrency limit reached; retry shortly".to_owned(),
+            "self-service signup concurrency limit reached; retry shortly".to_owned(),
         )
     })?;
-
-    let settings = state.store.get_signup_settings().await?;
-    if !settings.enabled {
-        return Err(ServerError::Forbidden(
-            "Self-service registration is currently disabled. Contact a workspace administrator for an invitation."
-                .to_owned(),
-        ));
-    }
 
     let trimmed_user = req.username.trim().to_owned();
     validate_username(&trimmed_user)?;
@@ -1777,18 +1798,10 @@ async fn signup(
         )));
     }
     let normalized_email = validate_email_address(&req.email, "email")?;
-    let domain = email_domain(&normalized_email)
-        .ok_or_else(|| ServerError::Validation("email must include a valid domain".to_owned()))?;
-    if !settings
-        .allowed_domains
-        .iter()
-        .any(|allowed| allowed == &domain)
-    {
-        return Err(ServerError::Forbidden(
-            "This email domain is not permitted for self-service registration. Contact a workspace administrator for access."
-                .to_owned(),
-        ));
-    }
+    state
+        .store
+        .preflight_signup(&trimmed_user, &normalized_email)
+        .await?;
 
     let aad = format!("auth.signup:{trimmed_user}");
     let (password, pqc_transport) = resolve_credential_password(

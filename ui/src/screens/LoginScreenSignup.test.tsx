@@ -88,7 +88,7 @@ describe('LoginScreen self-service signup', () => {
     await user.click(within(signupForm).getByRole('button', { name: /create account & sign in/i }));
     await waitFor(() => {
       expect(within(signupForm).getByRole('alert')).toHaveTextContent(
-        /email domain is not permitted/i,
+        /self-service registration could not be completed/i,
       );
     });
     // Error must not leak the allowed domains list.

@@ -2350,27 +2350,30 @@ mod tests {
         );
         assert_eq!(env_settings.default_role, "viewer");
 
-        // 3. High-risk default role (admin) is rejected at startup.
-        let bad_role_args = ServerArgs::try_parse_from([
-            "unbak-server",
-            "--bind",
-            "127.0.0.1:0",
-            "--signup-enabled",
-            "--signup-allowed-domain",
-            "acme.com",
-            "--signup-default-role",
-            "admin",
-        ])
-        .expect("parse bad role args");
-        assert!(
-            build_app_components_with_store_init_and_env(
-                &bad_role_args,
-                CancellationToken::new(),
-                || Ok(InMemoryStore::new()),
-                StorageEnvPresence::default(),
-            )
-            .await
-            .is_err()
-        );
+        // 3. Non-viewer / privileged default roles (admin, data_steward) are rejected at startup.
+        for bad_role in ["admin", "data_steward"] {
+            let bad_role_args = ServerArgs::try_parse_from([
+                "unbak-server",
+                "--bind",
+                "127.0.0.1:0",
+                "--signup-enabled",
+                "--signup-allowed-domain",
+                "acme.com",
+                "--signup-default-role",
+                bad_role,
+            ])
+            .expect("parse bad role args");
+            assert!(
+                build_app_components_with_store_init_and_env(
+                    &bad_role_args,
+                    CancellationToken::new(),
+                    || Ok(InMemoryStore::new()),
+                    StorageEnvPresence::default(),
+                )
+                .await
+                .is_err(),
+                "role `{bad_role}` should be rejected at startup"
+            );
+        }
     }
 }

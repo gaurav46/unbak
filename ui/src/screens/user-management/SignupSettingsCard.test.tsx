@@ -17,12 +17,14 @@ describe('SignupSettingsCard in Users & Access', () => {
     });
     expect(toggle).toHaveAttribute('aria-checked', 'false');
 
-    // High-risk roles (admin, approver) must be excluded from the default role selector.
+    // Non-viewer / write / high-risk roles must be excluded from the default role selector.
     const roleSelect = within(policyForm).getByLabelText(/default role for new accounts/i);
     const optionValues = Array.from(roleSelect.querySelectorAll('option')).map((opt) => opt.value);
     expect(optionValues).toContain('viewer');
     expect(optionValues).not.toContain('admin');
     expect(optionValues).not.toContain('approver');
+    expect(optionValues).not.toContain('operator');
+    expect(optionValues).not.toContain('data_steward');
     expect(roleSelect).toHaveValue('viewer');
 
     // Enabling without any domains should show an inline validation error and block save.

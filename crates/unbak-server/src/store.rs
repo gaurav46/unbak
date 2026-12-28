@@ -4011,6 +4011,12 @@ pub trait MetadataStore: Send + Sync {
         req: UpdateWorkspaceSignupSettingsRequest,
     ) -> Result<WorkspaceSignupSettings>;
 
+    /// Pre-validate that self-service signup is enabled, the email domain is allowlisted,
+    /// the default role is eligible, and the username/email are not already registered,
+    /// returning a uniform `403 Forbidden` error on disallowed domains or duplicate accounts
+    /// without leaking the allowlist or existing profiles.
+    async fn preflight_signup(&self, username: &str, normalized_email: &str) -> Result<()>;
+
     /// Complete opt-in self-service registration for a new user whose email domain matches the
     /// workspace allowlist, binding the configured default least-privilege role, recording a
     /// signed audit event, and minting an `ML-DSA-65` session token.
@@ -4160,6 +4166,18 @@ pub fn email_domain(normalized_email: &str) -> Option<String> {
     Some(trimmed.to_ascii_lowercase())
 }
 
+/// Explicit permission allowlist for unverified self-service signup default roles.
+///
+/// Because self-service signup activates accounts immediately without an out-of-band email
+/// ownership verification round-trip, default signup roles are strictly restricted to read-only
+/// catalog browsing (`viewer`-level access).
+pub const SIGNUP_ALLOWED_PERMISSIONS: [Permission; 1] = [Permission::CatalogRead];
+
+/// Uniform error message returned for rejected self-service signup attempts (disallowed domain
+/// or existing username/email) so unauthenticated callers cannot probe the hidden domain
+/// allowlist or enumerate registered accounts.
+pub const SIGNUP_REJECTED_MESSAGE: &str = "Self-service registration could not be completed. Verify your work email and username, or contact a workspace administrator for access.";
+
 /// Returns `true` when `role_name` or its granted `permissions` are considered high-risk and
 /// therefore forbidden as the automatic default role for self-service signup.
 ///
@@ -4169,6 +4187,25 @@ pub fn is_high_risk_signup_role(role_name: &str, permissions: &[Permission]) -> 
     role_name == Role::Admin.as_str()
         || role_name == Role::Approver.as_str()
         || permissions.iter().any(|p| p.is_high_risk())
+}
+
+/// Returns `true` iff `role_name` and `permissions` are permitted as the automatic default role
+/// for unverified self-service signup.
+///
+/// Enforces a strict read-only allowlist ([`SIGNUP_ALLOWED_PERMISSIONS`], i.e. `catalog:read`
+/// only) and blocks privileged built-in roles (`admin`, `approver`, `operator`, `data_steward`).
+/// Built-in `viewer` and read-only custom roles with `permissions ⊆ SIGNUP_ALLOWED_PERMISSIONS`
+/// are permitted.
+pub fn is_allowed_signup_role(role_name: &str, permissions: &[Permission]) -> bool {
+    if is_high_risk_signup_role(role_name, permissions)
+        || role_name == Role::Operator.as_str()
+        || role_name == Role::DataSteward.as_str()
+    {
+        return false;
+    }
+    permissions
+        .iter()
+        .all(|p| SIGNUP_ALLOWED_PERMISSIONS.contains(p))
 }
 
 /// Validate a local login username (`^[A-Za-z0-9._-]{2,64}$`).

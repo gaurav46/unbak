@@ -1,5 +1,6 @@
 //! Integration tests for opt-in self-service signup with domain allowlist,
-//! admin policy management (`GET`/`PUT /api/settings/signup`), high-risk role guardrails,
+//! admin policy management (`GET`/`PUT /api/settings/signup`), strict read-only role allowlist,
+//! isolated signup concurrency limiting, anti-enumeration uniform rejection,
 //! ML-KEM-768 PQC-sealed registration, and audit logging.
 
 #![expect(clippy::expect_used)]
@@ -22,6 +23,11 @@ use unbak_server::{
     AppState, InMemoryStore, MetadataStore, NewUser, build_router, hash_password_async,
     secret_string,
 };
+use uuid::Uuid;
+
+fn ephemeral_test_password(tag: &str) -> String {
+    format!("{tag}-{}-Aa1!", Uuid::new_v4().simple())
+}
 
 async fn send_json(
     app: &Router,
@@ -141,6 +147,7 @@ async fn signup_is_disabled_by_default_and_rejects_registration() {
     let parsed: SignupStatusResponse = serde_json::from_value(body).expect("parse status");
     assert!(!parsed.enabled);
 
+    let signup_pass = ephemeral_test_password("signup-disabled");
     let (signup_status, signup_body) = send_json(
         &app,
         Method::POST,
@@ -150,7 +157,7 @@ async fn signup_is_disabled_by_default_and_rejects_registration() {
             "display_name": "Maya Lin",
             "email": "maya.lin@acme.com",
             "username": "maya.lin",
-            "password": "synthetic-signup-pass-1"
+            "password": signup_pass
         })),
     )
     .await;
@@ -158,19 +165,15 @@ async fn signup_is_disabled_by_default_and_rejects_registration() {
 }
 
 #[tokio::test]
-async fn signup_settings_require_users_manage_and_validate_domains_and_roles() {
+async fn signup_settings_require_users_manage_and_restrict_roles_to_read_only_allowlist() {
     let (store, app) = setup_router();
-    bootstrap_user(&store, "admin", "synthetic-admin-pass-1", vec![Role::Admin]).await;
-    bootstrap_user(
-        &store,
-        "viewer",
-        "synthetic-viewer-pass-1",
-        vec![Role::Viewer],
-    )
-    .await;
+    let admin_pass = ephemeral_test_password("admin");
+    let viewer_pass = ephemeral_test_password("viewer");
+    bootstrap_user(&store, "admin", &admin_pass, vec![Role::Admin]).await;
+    bootstrap_user(&store, "viewer", &viewer_pass, vec![Role::Viewer]).await;
 
-    let admin_login = login_user(&app, "admin", "synthetic-admin-pass-1").await;
-    let viewer_login = login_user(&app, "viewer", "synthetic-viewer-pass-1").await;
+    let admin_login = login_user(&app, "admin", &admin_pass).await;
+    let viewer_login = login_user(&app, "viewer", &viewer_pass).await;
 
     // Non-admin viewer cannot read or update signup settings.
     let (s, _) = send_json(
@@ -227,8 +230,8 @@ async fn signup_settings_require_users_manage_and_validate_domains_and_roles() {
     .await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "body: {body}");
 
-    // High-risk built-in roles (admin, approver) are rejected (422).
-    for forbidden_role in ["admin", "approver"] {
+    // All non-viewer built-in roles (admin, approver, operator, data_steward) are rejected (422).
+    for forbidden_role in ["admin", "approver", "operator", "data_steward"] {
         let (s, body) = send_json(
             &app,
             Method::PUT,
@@ -248,47 +251,57 @@ async fn signup_settings_require_users_manage_and_validate_domains_and_roles() {
         );
     }
 
-    // Create a custom role with a high-risk permission -> rejected as default signup role.
+    // Custom role with write or non-allowlisted permissions -> rejected as default signup role.
+    for (name, perms) in [
+        ("risky_custom", json!(["catalog:read", "keys:manage"])),
+        ("steward_writer", json!(["catalog:read", "docs:write"])),
+        ("audit_reader", json!(["catalog:read", "audit:read"])),
+    ] {
+        let (s, body) = send_json(
+            &app,
+            Method::POST,
+            "/api/roles",
+            Some(&admin_login.access_token),
+            Some(json!({
+                "name": name,
+                "display_name": name,
+                "description": "Not allowed for unverified signup",
+                "permissions": perms
+            })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "create role {name}: {body}");
+
+        let (s, body) = send_json(
+            &app,
+            Method::PUT,
+            "/api/settings/signup",
+            Some(&admin_login.access_token),
+            Some(json!({
+                "enabled": true,
+                "allowed_domains": ["acme.com"],
+                "default_role": name
+            })),
+        )
+        .await;
+        assert_eq!(
+            s,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "role {name} should be rejected: {body}"
+        );
+    }
+
+    // Create a read-only catalog_browser custom role (catalog:read only) -> accepted and protected.
     let (s, body) = send_json(
         &app,
         Method::POST,
         "/api/roles",
         Some(&admin_login.access_token),
         Some(json!({
-            "name": "risky_custom",
-            "display_name": "Risky Custom",
-            "description": "Contains high-risk permission",
-            "permissions": ["catalog:read", "keys:manage"]
-        })),
-    )
-    .await;
-    assert_eq!(s, StatusCode::CREATED, "create risky role: {body}");
-
-    let (s, body) = send_json(
-        &app,
-        Method::PUT,
-        "/api/settings/signup",
-        Some(&admin_login.access_token),
-        Some(json!({
-            "enabled": true,
-            "allowed_domains": ["acme.com"],
-            "default_role": "risky_custom"
-        })),
-    )
-    .await;
-    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "body: {body}");
-
-    // Create a safe custom role -> accepted as default signup role, and protected from escalation/deletion.
-    let (s, body) = send_json(
-        &app,
-        Method::POST,
-        "/api/roles",
-        Some(&admin_login.access_token),
-        Some(json!({
-            "name": "catalog_analyst",
-            "display_name": "Catalog Analyst",
-            "description": "Read-only catalog and audit access",
-            "permissions": ["catalog:read", "audit:read"]
+            "name": "catalog_browser",
+            "display_name": "Catalog Browser",
+            "description": "Read-only catalog access",
+            "permissions": ["catalog:read"]
         })),
     )
     .await;
@@ -303,7 +316,7 @@ async fn signup_settings_require_users_manage_and_validate_domains_and_roles() {
         Some(json!({
             "enabled": true,
             "allowed_domains": [" @ACME.COM ", "subsidiary.io", "acme.com"],
-            "default_role": "catalog_analyst"
+            "default_role": "catalog_browser"
         })),
     )
     .await;
@@ -311,21 +324,27 @@ async fn signup_settings_require_users_manage_and_validate_domains_and_roles() {
     let updated: WorkspaceSignupSettings = serde_json::from_value(body).expect("updated");
     assert!(updated.enabled);
     assert_eq!(updated.allowed_domains, vec!["acme.com", "subsidiary.io"]);
-    assert_eq!(updated.default_role, "catalog_analyst");
+    assert_eq!(updated.default_role, "catalog_browser");
     assert!(updated.updated_at.is_some());
 
-    // Attempting to add a high-risk permission to the active default signup role fails with 409.
-    let (s, body) = send_json(
-        &app,
-        Method::PATCH,
-        &format!("/api/roles/{}", safe_role.id),
-        Some(&admin_login.access_token),
-        Some(json!({
-            "permissions": ["catalog:read", "audit:read", "users:manage"]
-        })),
-    )
-    .await;
-    assert_eq!(s, StatusCode::CONFLICT, "escalating default role: {body}");
+    // Attempting to expand the active default signup role beyond catalog:read fails with 409.
+    for extra_perm in ["docs:write", "users:manage"] {
+        let (s, body) = send_json(
+            &app,
+            Method::PATCH,
+            &format!("/api/roles/{}", safe_role.id),
+            Some(&admin_login.access_token),
+            Some(json!({
+                "permissions": ["catalog:read", extra_perm]
+            })),
+        )
+        .await;
+        assert_eq!(
+            s,
+            StatusCode::CONFLICT,
+            "escalating default role with {extra_perm}: {body}"
+        );
+    }
 
     // Attempting to delete the active default signup role fails with 409.
     let (s, body) = send_json(
@@ -354,10 +373,11 @@ async fn signup_settings_require_users_manage_and_validate_domains_and_roles() {
 }
 
 #[tokio::test]
-async fn pqc_self_service_signup_enforces_domain_allowlist_and_uniqueness() {
+async fn pqc_self_service_signup_enforces_domain_allowlist_and_uniform_rejection() {
     let (store, app) = setup_router();
-    bootstrap_user(&store, "admin", "synthetic-admin-pass-1", vec![Role::Admin]).await;
-    let admin_login = login_user(&app, "admin", "synthetic-admin-pass-1").await;
+    let admin_pass = ephemeral_test_password("admin");
+    bootstrap_user(&store, "admin", &admin_pass, vec![Role::Admin]).await;
+    let admin_login = login_user(&app, "admin", &admin_pass).await;
 
     // Enable signup for acme.com with default role viewer.
     let (s, body) = send_json(
@@ -380,16 +400,13 @@ async fn pqc_self_service_signup_enforces_domain_allowlist_and_uniqueness() {
     assert_eq!(body, json!({ "enabled": true }));
 
     let pqc_keys = fetch_pqc_keys(&app).await;
+    let signup_pass_1 = ephemeral_test_password("signup-one");
+    let signup_pass_2 = ephemeral_test_password("signup-two");
 
     // Disallowed domain fails with 403 and does not leak acme.com.
-    let bad_domain_sealed = seal_password_pqc(
-        &app,
-        &pqc_keys,
-        "auth.signup:external.user",
-        "synthetic-signup-pass-1",
-    )
-    .await;
-    let (s, body) = send_json(
+    let bad_domain_sealed =
+        seal_password_pqc(&app, &pqc_keys, "auth.signup:external.user", &signup_pass_1).await;
+    let (bad_domain_status, bad_domain_body) = send_json(
         &app,
         Method::POST,
         "/api/auth/signup",
@@ -402,15 +419,19 @@ async fn pqc_self_service_signup_enforces_domain_allowlist_and_uniqueness() {
         })),
     )
     .await;
-    assert_eq!(s, StatusCode::FORBIDDEN, "disallowed domain: {body}");
-    let body_text = body.to_string();
+    assert_eq!(
+        bad_domain_status,
+        StatusCode::FORBIDDEN,
+        "disallowed domain: {bad_domain_body}"
+    );
+    let body_text = bad_domain_body.to_string();
     assert!(
         !body_text.contains("acme.com"),
         "error message must not leak internal allowlist entries: {body_text}"
     );
 
-    // Suffix-spoofing domain (evilacme.com) also rejected.
-    let (s, _) = send_json(
+    // Suffix-spoofing domain (evilacme.com) also rejected with the same uniform 403.
+    let (spoof_status, spoof_body) = send_json(
         &app,
         Method::POST,
         "/api/auth/signup",
@@ -419,20 +440,15 @@ async fn pqc_self_service_signup_enforces_domain_allowlist_and_uniqueness() {
             "display_name": "Spoof User",
             "email": "spoof@evilacme.com",
             "username": "spoof.user",
-            "password": "synthetic-signup-pass-1"
+            "password": signup_pass_1
         })),
     )
     .await;
-    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_eq!(spoof_status, StatusCode::FORBIDDEN);
+    assert_eq!(spoof_body, bad_domain_body);
 
     // Valid PQC-sealed signup with allowed domain succeeds (201) and signs the user in.
-    let sealed = seal_password_pqc(
-        &app,
-        &pqc_keys,
-        "auth.signup:maya.lin",
-        "synthetic-signup-pass-1",
-    )
-    .await;
+    let sealed = seal_password_pqc(&app, &pqc_keys, "auth.signup:maya.lin", &signup_pass_1).await;
     let (s, body) = send_json(
         &app,
         Method::POST,
@@ -466,15 +482,11 @@ async fn pqc_self_service_signup_enforces_domain_allowlist_and_uniqueness() {
     let me: UserProfile = serde_json::from_value(me_body).expect("parse me");
     assert_eq!(me.id, signup_resp.user.id);
 
-    // Duplicate username fails with 409 without exposing existing user profile details.
-    let dup_sealed = seal_password_pqc(
-        &app,
-        &pqc_keys,
-        "auth.signup:maya.lin",
-        "synthetic-signup-pass-2",
-    )
-    .await;
-    let (s, dup_body) = send_json(
+    // Duplicate username returns the EXACT SAME 403 error as a disallowed domain
+    // (preventing both allowlist probing and account enumeration).
+    let dup_sealed =
+        seal_password_pqc(&app, &pqc_keys, "auth.signup:maya.lin", &signup_pass_2).await;
+    let (dup_status, dup_body) = send_json(
         &app,
         Method::POST,
         "/api/auth/signup",
@@ -487,18 +499,18 @@ async fn pqc_self_service_signup_enforces_domain_allowlist_and_uniqueness() {
         })),
     )
     .await;
-    assert_eq!(s, StatusCode::CONFLICT, "duplicate username: {dup_body}");
+    assert_eq!(
+        dup_status,
+        StatusCode::FORBIDDEN,
+        "duplicate username: {dup_body}"
+    );
+    assert_eq!(dup_body, bad_domain_body);
     assert!(!dup_body.to_string().contains("Maya Lin"));
 
-    // Duplicate email (case-insensitive) fails with 409 without exposing existing username/display_name.
-    let dup_email_sealed = seal_password_pqc(
-        &app,
-        &pqc_keys,
-        "auth.signup:maya.lin2",
-        "synthetic-signup-pass-2",
-    )
-    .await;
-    let (s, dup_email_body) = send_json(
+    // Duplicate email (case-insensitive) also returns the EXACT SAME 403 error.
+    let dup_email_sealed =
+        seal_password_pqc(&app, &pqc_keys, "auth.signup:maya.lin2", &signup_pass_2).await;
+    let (dup_email_status, dup_email_body) = send_json(
         &app,
         Method::POST,
         "/api/auth/signup",
@@ -511,7 +523,12 @@ async fn pqc_self_service_signup_enforces_domain_allowlist_and_uniqueness() {
         })),
     )
     .await;
-    assert_eq!(s, StatusCode::CONFLICT, "duplicate email: {dup_email_body}");
+    assert_eq!(
+        dup_email_status,
+        StatusCode::FORBIDDEN,
+        "duplicate email: {dup_email_body}"
+    );
+    assert_eq!(dup_email_body, bad_domain_body);
     assert!(!dup_email_body.to_string().contains("Maya Lin"));
 
     // Audit log recorded the self-service signup event.
@@ -531,4 +548,43 @@ async fn pqc_self_service_signup_enforces_domain_allowlist_and_uniqueness() {
         audit.entries[0].resource_id,
         signup_resp.user.id.to_string()
     );
+}
+
+#[tokio::test]
+async fn signup_concurrency_is_isolated_from_login_semaphore() {
+    let store = Arc::new(InMemoryStore::new());
+    let admin_pass = ephemeral_test_password("admin-isolation");
+    bootstrap_user(&store, "admin", &admin_pass, vec![Role::Admin]).await;
+
+    let state = AppState::new(Arc::clone(&store) as Arc<dyn MetadataStore>)
+        .with_signup_concurrency_limit(1);
+    let signup_sem = state.signup_semaphore();
+    let app = build_router(state);
+
+    // Hold the sole signup concurrency permit to simulate saturated signup traffic.
+    let _held_permit = signup_sem.acquire_owned().await.expect("acquire permit");
+
+    let signup_pass = ephemeral_test_password("signup-429");
+    let (signup_status, signup_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/signup",
+        None,
+        Some(json!({
+            "display_name": "Queued User",
+            "email": "queued@acme.com",
+            "username": "queued.user",
+            "password": signup_pass
+        })),
+    )
+    .await;
+    assert_eq!(
+        signup_status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "saturated signup must shed with 429: {signup_body}"
+    );
+
+    // Existing login endpoint remains completely unaffected by signup saturation.
+    let admin_login = login_user(&app, "admin", &admin_pass).await;
+    assert_eq!(admin_login.user.username, "admin");
 }

@@ -10,12 +10,20 @@ import {
   Heading,
   OutlinedButton,
   Select,
+  Switch,
   TextInput,
 } from '../../components/FormControls';
 import { LoadingStatus } from '../../components/LiveStatusRegion';
 import { QueryErrorBanner } from '../../components/QueryErrorBanner';
 
 const DOMAIN_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/;
+const SIGNUP_ALLOWED_PERMISSIONS = new Set<string>(['catalog:read']);
+const DISALLOWED_BUILTIN_SIGNUP_ROLES = new Set<string>([
+  'admin',
+  'approver',
+  'operator',
+  'data_steward',
+]);
 
 function normalizeAndValidateDomain(raw: string): { domain?: string; error?: string } {
   const stripped = raw.trim().replace(/^@/, '').trim().toLowerCase();
@@ -47,10 +55,13 @@ function isEligibleDefaultSignupRole(
   role: RoleRecord,
   highRiskPermissionSet: ReadonlySet<string>,
 ): boolean {
-  if (role.name === 'admin' || role.name === 'approver') {
+  if (DISALLOWED_BUILTIN_SIGNUP_ROLES.has(role.name)) {
     return false;
   }
-  return !role.permissions.some((perm) => highRiskPermissionSet.has(perm));
+  if (role.permissions.some((perm) => highRiskPermissionSet.has(perm))) {
+    return false;
+  }
+  return role.permissions.every((perm) => SIGNUP_ALLOWED_PERMISSIONS.has(perm));
 }
 
 export interface SignupSettingsCardProps {
@@ -226,10 +237,8 @@ export function SignupSettingsCard({
             <span id={toggleLabelId} className="text-sm font-medium text-slate-900">
               Allow self-service signup
             </span>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={enabled}
+            <Switch
+              checked={enabled}
               aria-labelledby={toggleLabelId}
               onClick={() => {
                 updateDraft((prev) => ({ ...prev, enabled: !prev.enabled }));
@@ -237,17 +246,7 @@ export function SignupSettingsCard({
                 setSubmitError(null);
                 setSavedNotice(null);
               }}
-              className={`focus-ring-visible relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out ${
-                enabled ? 'bg-primary' : 'bg-slate-300'
-              }`}
-            >
-              <span
-                aria-hidden="true"
-                className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
-                  enabled ? 'translate-x-5' : 'translate-x-0'
-                }`}
-              />
-            </button>
+            />
           </div>
 
           {/* Allowed email domains */}
@@ -309,7 +308,7 @@ export function SignupSettingsCard({
           <FormField
             id="signup-default-role"
             label="Default role for new accounts"
-            hint="High-risk roles cannot be assigned automatically."
+            hint="Unverified self-service signup is restricted to read-only viewer-level roles (catalog:read only)."
           >
             {(controlProps) => (
               <Select

@@ -486,7 +486,7 @@ fn build_paths() -> Value {
         json!({
             "post": with_429_response(
                 op("signup", "auth", "Self-register a new account with an allowed corporate email domain and ML-KEM-768 encrypted password", false, json!([]), Some(req_body("SignupRequest")), "201", ref_schema("LoginResponse")),
-                "Authentication concurrency limit reached; retry shortly",
+                "Self-service signup concurrency limit reached; retry shortly",
             )
         }),
     );

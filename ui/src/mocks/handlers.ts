@@ -3870,10 +3870,30 @@ export const handlers: HttpHandler[] = [
         throw validation('email must be a valid email address');
       }
       const domain = email.slice(atIdx + 1).toLowerCase();
-      if (!state.signupSettings.allowed_domains.includes(domain)) {
+      const signupRejectedMsg =
+        'Self-service registration could not be completed. Verify your work email and username, or contact a workspace administrator for access.';
+      const roleRec = state.roles.find((r) => r.name === state.signupSettings.default_role);
+      if (!roleRec) {
+        throw forbidden('Self-service registration is unavailable.');
+      }
+      const allowedSignupPerms = new Set(['catalog:read']);
+      const disallowedBuiltinRoles = new Set(['admin', 'approver', 'operator', 'data_steward']);
+      if (
+        disallowedBuiltinRoles.has(roleRec.name) ||
+        !roleRec.permissions.every((p) => allowedSignupPerms.has(p))
+      ) {
         throw forbidden(
-          'This email domain is not permitted for self-service registration. Contact a workspace administrator for access.',
+          'Self-service registration is unavailable because the configured default role is not permitted.',
         );
+      }
+      const domainAllowed = state.signupSettings.allowed_domains.includes(domain);
+      const accountExists = state.users.some(
+        (u) =>
+          u.username.toLowerCase() === username.toLowerCase() ||
+          (u.email?.toLowerCase() ?? '') === email.toLowerCase(),
+      );
+      if (!domainAllowed || accountExists) {
+        throw forbidden(signupRejectedMsg);
       }
       const { password, transport } = await resolvePasswordInput(
         `auth.signup:${username}`,
@@ -3882,31 +3902,6 @@ export const handlers: HttpHandler[] = [
       );
       if (password.length < 8 || password.length > 256) {
         throw validation('password must be between 8 and 256 characters');
-      }
-      const roleRec = state.roles.find((r) => r.name === state.signupSettings.default_role);
-      if (!roleRec) {
-        throw forbidden('Self-service registration is unavailable.');
-      }
-      const highRiskPerms = new Set(
-        PERMISSION_CATALOG.filter((p) => p.high_risk).map((p) => p.permission),
-      );
-      if (
-        roleRec.name === 'admin' ||
-        roleRec.name === 'approver' ||
-        roleRec.permissions.some((p) => highRiskPerms.has(p))
-      ) {
-        throw forbidden(
-          'Self-service registration is unavailable because the configured default role is not permitted.',
-        );
-      }
-      if (
-        state.users.some(
-          (u) =>
-            u.username.toLowerCase() === username.toLowerCase() ||
-            (u.email?.toLowerCase() ?? '') === email.toLowerCase(),
-        )
-      ) {
-        throw conflict('An account with this username or email already exists.');
       }
 
       const nowIso = new Date().toISOString();
@@ -13688,16 +13683,14 @@ export const handlers: HttpHandler[] = [
     if (!roleRec) {
       throw validation(`default signup role \`${defaultRole}\` does not exist`);
     }
-    const highRiskPerms = new Set(
-      PERMISSION_CATALOG.filter((p) => p.high_risk).map((p) => p.permission),
-    );
+    const allowedSignupPerms = new Set(['catalog:read']);
+    const disallowedBuiltinRoles = new Set(['admin', 'approver', 'operator', 'data_steward']);
     if (
-      roleRec.name === 'admin' ||
-      roleRec.name === 'approver' ||
-      roleRec.permissions.some((p) => highRiskPerms.has(p))
+      disallowedBuiltinRoles.has(roleRec.name) ||
+      !roleRec.permissions.every((p) => allowedSignupPerms.has(p))
     ) {
       throw validation(
-        `high-risk role \`${defaultRole}\` cannot be assigned as the default self-service signup role`,
+        `role \`${defaultRole}\` cannot be assigned as the default self-service signup role; unverified self-service signup is restricted to read-only viewer-level roles (\`catalog:read\` only)`,
       );
     }
     state.signupSettings = {

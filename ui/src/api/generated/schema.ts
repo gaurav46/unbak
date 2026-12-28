@@ -6762,7 +6762,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
-            /** @description Authentication concurrency limit reached; retry shortly */
+            /** @description Self-service signup concurrency limit reached; retry shortly */
             429: {
                 headers: {
                     [name: string]: unknown;
