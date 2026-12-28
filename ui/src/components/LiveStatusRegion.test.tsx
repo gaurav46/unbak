@@ -424,6 +424,23 @@ describe('LiveStatusRegion', () => {
     await user.click(screen.getByRole('button', { name: /^dismiss$/i }));
     expect(screen.getByRole('button', { name: /close drawer/i })).toHaveFocus();
   });
+
+  it('forwards optional id to the persistent role="status" element for aria-describedby references', () => {
+    render(
+      <LiveStatusRegion
+        id="formula-warnings"
+        tone="warning"
+        variant="compact"
+        message="Expression evaluates to a constant."
+        testId="id-warning-status"
+      />,
+    );
+
+    const status = screen.getByTestId('id-warning-status');
+    expect(status).toHaveAttribute('id', 'formula-warnings');
+    expect(status).toHaveAttribute('role', 'status');
+    expect(status).toHaveTextContent('Expression evaluates to a constant.');
+  });
 });
 
 describe('LoadingStatus', () => {
