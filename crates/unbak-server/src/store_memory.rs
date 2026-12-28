@@ -116,12 +116,12 @@ use crate::models::{
     RetryFailedPartitionsRequest, ReviewClassificationRequest, ReviewDecision,
     RevokeApiTokenResponse, RevokeSessionResponse, RevokeSessionsResponse, Role, RoleRecord,
     RotatePqcKeysRequest, RotateSecretRequest, RowColumnOverride, RulePack, Run,
-    RunDestinationTarget, RunListResponse, RunLogEntry, RunLogsResponse, RunPartition, RunStatus,
-    ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
-    SchemaChangesSummary, SecretRef, SecretUsageRef, SeedSampleDatasetResponse,
-    SetTableWatermarkRequest, SinkPolicyTablesEntry, SinkRecord, SourceSnapshot,
-    StartPostJobRequest, StartRunRequest, SuggestionStatus, TableMode, TableSyncStatus,
-    TableUsageRollup, TableWatermark, TableWatermarkListResponse, TargetMode,
+    RunDestinationTarget, RunListResponse, RunLogEntry, RunLogLevel, RunLogMode, RunLogsResponse,
+    RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
+    SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary, SecretRef, SecretUsageRef,
+    SeedSampleDatasetResponse, SetTableWatermarkRequest, SinkPolicyTablesEntry, SinkRecord,
+    SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TableMode,
+    TableSyncStatus, TableUsageRollup, TableWatermark, TableWatermarkListResponse, TargetMode,
     TimeoutWatchdogOutcome, TransformParams, TransformPresetExportBundle,
     TransformPresetOccurrence, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest,
     UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
@@ -149,20 +149,21 @@ use crate::store::{
     DEFAULT_NOTIFICATION_DELIVERIES_LIMIT, DEFAULT_PIPELINE_HEALTH_SPARKLINE_RUNS,
     DEFAULT_PIPELINE_SYNC_SUMMARY_LIMIT, DEFAULT_PIPELINE_TIMELINE_LIMIT,
     DEFAULT_RUN_LOGS_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT, DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT,
-    MAX_ACTIVE_API_TOKENS_PER_USER, MAX_AUDIT_EXPORT_LIMIT, MAX_AUDIT_PAGE_LIMIT,
-    MAX_CLASSIFICATIONS_PAGE_LIMIT, MAX_CUSTOM_RULE_PACKS, MAX_CUSTOM_TRANSFORM_PRESETS,
-    MAX_NOTIFICATION_CHANNELS, MAX_NOTIFICATION_DELIVERIES, MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES,
-    MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES, MAX_PIPELINE_SYNC_SUMMARY_LIMIT,
-    MAX_PIPELINE_TIMELINE_LIMIT, MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER,
-    MAX_RUN_LOG_BATCH_BYTES, MAX_RUN_LOG_BATCH_ENTRIES, MAX_RUN_LOG_BYTES_PER_RUN,
-    MAX_RUN_LOGS_PAGE_LIMIT, MAX_RUN_LOGS_PER_RUN, MAX_RUNS_PAGE_LIMIT,
+    DIAGNOSTIC_RUN_LOG_TTL_HOURS, MAX_ACTIVE_API_TOKENS_PER_USER, MAX_AUDIT_EXPORT_LIMIT,
+    MAX_AUDIT_PAGE_LIMIT, MAX_CLASSIFICATIONS_PAGE_LIMIT, MAX_CUSTOM_RULE_PACKS,
+    MAX_CUSTOM_TRANSFORM_PRESETS, MAX_NOTIFICATION_CHANNELS, MAX_NOTIFICATION_DELIVERIES,
+    MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES, MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES,
+    MAX_PIPELINE_SYNC_SUMMARY_LIMIT, MAX_PIPELINE_TIMELINE_LIMIT,
+    MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER, MAX_RUN_LOG_BATCH_BYTES, MAX_RUN_LOG_BATCH_ENTRIES,
+    MAX_RUN_LOG_BYTES_PER_RUN, MAX_RUN_LOGS_PAGE_LIMIT, MAX_RUN_LOGS_PER_RUN, MAX_RUNS_PAGE_LIMIT,
     MAX_SCHEMA_CHANGES_PAGE_LIMIT, MAX_TRACKED_WORKERS, MAX_TRANSFORM_PRESET_NAME_LEN,
     MAX_USAGE_EXPORT_LIMIT, MetadataStore, NewUser, NormalizedUsageQueryParams,
     NotificationRoutingSnapshot, NotificationRoutingSubscription, PasswordChangeRevocations,
-    PipelineListParams, PipelineTimelineParams, RunListParams, RunLogListParams,
-    SESSION_LAST_SEEN_THROTTLE_SECS, SchemaChangeListParams, SchemaChangesSummaryParams,
-    SecretTargetBinding, SessionClientMetadata, TransformPresetUsageParams, UsageQueryParams,
-    WORKER_EVICTION_TTL_SECS, WORKER_ONLINE_THRESHOLD_SECS, WORKER_STALE_THRESHOLD_SECS,
+    PipelineListParams, PipelineTimelineParams, RunListParams, RunLogDownloadResult,
+    RunLogListParams, SESSION_LAST_SEEN_THROTTLE_SECS, SchemaChangeListParams,
+    SchemaChangesSummaryParams, SecretTargetBinding, SessionClientMetadata,
+    TransformPresetUsageParams, UsageQueryParams, WORKER_EVICTION_TTL_SECS,
+    WORKER_ONLINE_THRESHOLD_SECS, WORKER_STALE_THRESHOLD_SECS,
     allowed_credential_secret_purposes_for_target, apply_preset_params_preserving_consistent_with,
     builtin_classification_rule_packs, builtin_transform_presets, compute_schema_drift,
     connector_supports_ssh_tunnel, extract_secret_target_binding, extract_tls_client_secret_id,
@@ -3539,6 +3540,138 @@ fn run_log_entry_byte_size(entry: &RunLogEntry) -> usize {
         .saturating_add(64)
 }
 
+#[derive(Clone, Copy)]
+struct PartitionLogContext<'a> {
+    run_id: Uuid,
+    partition_id: &'a str,
+    attempt: u32,
+    worker_id: &'a str,
+}
+
+#[derive(Clone)]
+struct DiagnosticRunLogEntry {
+    entry_id: Uuid,
+    seq: u64,
+    timestamp: Timestamp,
+    run_id: Uuid,
+    partition_id: String,
+    attempt: u32,
+    worker_id: String,
+    level: RunLogLevel,
+    stage: String,
+    wrapped_message: Arc<Sensitive<WrappedSecret>>,
+    plaintext_len: usize,
+}
+
+const DIAGNOSTIC_RUN_LOG_PURPOSE: &str = "diagnostic_run_log";
+
+fn diagnostic_run_log_secret_id(
+    run_id: Uuid,
+    partition_id: &str,
+    attempt: u32,
+    entry_id: Uuid,
+) -> String {
+    format!("{run_id}:{partition_id}:{attempt}:{entry_id}")
+}
+
+async fn decrypt_diagnostic_log_entry(
+    cipher: &EnvelopeCipher,
+    raw: &DiagnosticRunLogEntry,
+) -> Result<String> {
+    let wrapped = raw.wrapped_message.expose_secret();
+    let expected_secret_id =
+        diagnostic_run_log_secret_id(raw.run_id, &raw.partition_id, raw.attempt, raw.entry_id);
+    if wrapped.purpose != DIAGNOSTIC_RUN_LOG_PURPOSE || wrapped.secret_id != expected_secret_id {
+        return Err(ServerError::Internal(
+            "diagnostic run log envelope AAD binding mismatch".to_owned(),
+        ));
+    }
+    let decrypted = cipher.unwrap_secret(wrapped).await.map_err(map_key_error)?;
+    Ok(String::from_utf8_lossy(decrypted.expose_secret()).into_owned())
+}
+
+impl DiagnosticRunLogEntry {
+    fn approx_byte_size(&self) -> usize {
+        self.partition_id
+            .len()
+            .saturating_add(self.worker_id.len())
+            .saturating_add(self.stage.len())
+            .saturating_add(self.plaintext_len)
+            .saturating_add(64)
+    }
+}
+
+struct DiagnosticRunLogBuffer {
+    next_seq: u64,
+    entries: VecDeque<DiagnosticRunLogEntry>,
+    approx_bytes: usize,
+    truncated: bool,
+    dropped_count: u64,
+    partition_counts: BTreeMap<String, usize>,
+    attempt_counts: BTreeMap<u32, usize>,
+}
+
+impl Default for DiagnosticRunLogBuffer {
+    fn default() -> Self {
+        Self {
+            next_seq: 1,
+            entries: VecDeque::new(),
+            approx_bytes: 0,
+            truncated: false,
+            dropped_count: 0,
+            partition_counts: BTreeMap::new(),
+            attempt_counts: BTreeMap::new(),
+        }
+    }
+}
+
+impl DiagnosticRunLogBuffer {
+    fn push_and_evict(&mut self, mut entry: DiagnosticRunLogEntry) {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        entry.seq = seq;
+        let entry_bytes = entry.approx_byte_size();
+        self.approx_bytes = self.approx_bytes.saturating_add(entry_bytes);
+
+        if let Some(count) = self.partition_counts.get_mut(&entry.partition_id) {
+            *count = count.saturating_add(1);
+        } else {
+            self.partition_counts.insert(entry.partition_id.clone(), 1);
+        }
+        let attempt_count = self.attempt_counts.entry(entry.attempt).or_insert(0);
+        *attempt_count = attempt_count.saturating_add(1);
+
+        self.entries.push_back(entry);
+
+        while self.entries.len() > MAX_RUN_LOGS_PER_RUN
+            || (self.approx_bytes > MAX_RUN_LOG_BYTES_PER_RUN && self.entries.len() > 1)
+        {
+            if let Some(evicted) = self.entries.pop_front() {
+                self.approx_bytes = self.approx_bytes.saturating_sub(evicted.approx_byte_size());
+                self.truncated = true;
+                self.dropped_count = self.dropped_count.saturating_add(1);
+
+                if let Some(count) = self.partition_counts.get_mut(&evicted.partition_id) {
+                    if *count <= 1 {
+                        self.partition_counts.remove(&evicted.partition_id);
+                    } else {
+                        *count -= 1;
+                    }
+                }
+                if let Some(count) = self.attempt_counts.get_mut(&evicted.attempt) {
+                    if *count <= 1 {
+                        self.attempt_counts.remove(&evicted.attempt);
+                    } else {
+                        *count -= 1;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+    }
+}
+
 /// Zero-allocation ASCII case-insensitive substring finder (Boyer-Moore-Horspool).
 ///
 /// Built once per query from the pre-lowercased UTF-8 query bytes
@@ -6480,6 +6613,9 @@ impl StoreInner {
             policy_tables_total: Some(policy_tables_total),
             clear_only: true,
             failure_reason: None,
+            diagnostic_logging: false,
+            diagnostic_expires_at: None,
+            diagnostic_reason: None,
             partitions: Vec::new(),
         };
         self.insert_run(run.clone());
@@ -6748,6 +6884,9 @@ impl StoreInner {
             policy_tables_total: Some(policy_tables_total),
             clear_only: false,
             failure_reason: None,
+            diagnostic_logging: false,
+            diagnostic_expires_at: None,
+            diagnostic_reason: None,
             partitions: Vec::new(),
         };
         self.insert_run(run.clone());
@@ -9933,6 +10072,7 @@ pub struct InMemoryStore {
     kek_provider: Arc<dyn KekProvider>,
     audit_log: Arc<RwLock<AuditLogState>>,
     run_logs: Arc<RwLock<BTreeMap<Uuid, RunLogBuffer>>>,
+    diagnostic_run_logs: Arc<RwLock<BTreeMap<Uuid, DiagnosticRunLogBuffer>>>,
     audit_tx: mpsc::Sender<AuditQueueItem>,
     audit_worker_rx: Arc<StdMutex<Option<mpsc::Receiver<AuditQueueItem>>>>,
     audit_verify_semaphore: Arc<Semaphore>,
@@ -10145,6 +10285,7 @@ impl InMemoryStore {
             kek_provider,
             audit_log: Arc::new(RwLock::new(AuditLogState::default())),
             run_logs: Arc::new(RwLock::new(BTreeMap::new())),
+            diagnostic_run_logs: Arc::new(RwLock::new(BTreeMap::new())),
             audit_tx,
             audit_worker_rx: Arc::new(StdMutex::new(Some(audit_rx))),
             audit_verify_semaphore: Arc::new(Semaphore::new(max_concurrent)),
@@ -11111,6 +11252,9 @@ impl InMemoryStore {
             policy_tables_total: None,
             clear_only: false,
             failure_reason: None,
+            diagnostic_logging: false,
+            diagnostic_expires_at: None,
+            diagnostic_reason: None,
             partitions: Vec::new(),
         });
 
@@ -11502,6 +11646,67 @@ impl InMemoryStore {
         self.run_logs
             .write()
             .map_err(|_| ServerError::Internal("run logs lock poisoned".to_owned()))
+    }
+
+    fn diagnostic_run_logs_read(
+        &self,
+    ) -> Result<RwLockReadGuard<'_, BTreeMap<Uuid, DiagnosticRunLogBuffer>>> {
+        self.diagnostic_run_logs
+            .read()
+            .map_err(|_| ServerError::Internal("diagnostic run logs lock poisoned".to_owned()))
+    }
+
+    fn diagnostic_run_logs_write(
+        &self,
+    ) -> Result<RwLockWriteGuard<'_, BTreeMap<Uuid, DiagnosticRunLogBuffer>>> {
+        self.diagnostic_run_logs
+            .write()
+            .map_err(|_| ServerError::Internal("diagnostic run logs lock poisoned".to_owned()))
+    }
+
+    /// Test helper: override `diagnostic_expires_at` on a run and its diagnostic buffer to
+    /// deterministically test 24-hour expiration and purge behavior.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_run_diagnostic_expires_at_for_test(
+        &self,
+        run_id: Uuid,
+        expires_at: Timestamp,
+    ) -> Result<()> {
+        let mut guard = self.write()?;
+        let run = guard.runs.get_mut(&run_id).ok_or(ServerError::NotFound {
+            resource: "run",
+            id: run_id.to_string(),
+        })?;
+        run.diagnostic_expires_at = Some(expires_at);
+        Ok(())
+    }
+
+    /// Test helper: verify whether encrypted diagnostic log entries are stored at rest for a run
+    /// and return the raw ciphertext bytes of the first entry (never plaintext).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn diagnostic_run_log_ciphertext_for_test(&self, run_id: Uuid) -> Result<Option<Vec<u8>>> {
+        let diag = self.diagnostic_run_logs_read()?;
+        Ok(diag.get(&run_id).and_then(|buf| {
+            buf.entries
+                .front()
+                .map(|entry| entry.wrapped_message.expose_secret().ciphertext.clone())
+        }))
+    }
+
+    /// Test helper: return the AAD `secret_id` strings bound to all retained encrypted diagnostic
+    /// log entries for a run.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn diagnostic_run_log_secret_ids_for_test(&self, run_id: Uuid) -> Result<Vec<String>> {
+        let diag = self.diagnostic_run_logs_read()?;
+        Ok(diag
+            .get(&run_id)
+            .map(|buf| {
+                buf.entries
+                    .iter()
+                    .map(|entry| entry.wrapped_message.expose_secret().secret_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default())
     }
 
     async fn reserve_audit_slot(&self) -> Result<ReservedAuditSlot<'_>> {
@@ -15507,50 +15712,115 @@ impl InMemoryStore {
         Ok(secrets)
     }
 
-    fn ingest_run_logs(
+    async fn ingest_run_logs(
         &self,
-        run_id: Uuid,
-        partition_id: &str,
-        attempt: u32,
-        worker_id: &str,
+        ctx: PartitionLogContext<'_>,
         entries: Vec<PushPartitionLogItem>,
         now: Timestamp,
+        diagnostic_expires_at: Option<Timestamp>,
     ) -> Result<PushPartitionLogsResponse> {
+        let PartitionLogContext {
+            run_id,
+            partition_id,
+            attempt,
+            worker_id,
+        } = ctx;
         let worker_id = crate::store::sanitize_run_log_stage(worker_id);
         let accepted = u32::try_from(entries.len()).unwrap_or(u32::MAX);
-        let mut prepared_entries = Vec::with_capacity(entries.len());
+        let mut prepared_redacted = Vec::with_capacity(entries.len());
+        let capture_diagnostic = diagnostic_expires_at.is_some_and(|exp| now < exp);
+        let mut prepared_diag_plain = if capture_diagnostic {
+            Vec::with_capacity(entries.len())
+        } else {
+            Vec::new()
+        };
+
         for item in entries {
-            prepared_entries.push(RunLogEntry {
+            let ts = item.timestamp.unwrap_or(now);
+            let stage = crate::store::sanitize_run_log_stage(&item.stage);
+            let redacted_msg = crate::store::sanitize_run_log_message(&item.message);
+            if capture_diagnostic {
+                let diag_msg = crate::store::sanitize_diagnostic_run_log_message(&item.message);
+                prepared_diag_plain.push((ts, item.level, stage.clone(), diag_msg));
+            }
+            prepared_redacted.push(RunLogEntry {
                 seq: 0,
-                timestamp: item.timestamp.unwrap_or(now),
+                timestamp: ts,
                 run_id,
                 partition_id: partition_id.to_owned(),
                 attempt,
                 worker_id: worker_id.clone(),
                 level: item.level,
-                stage: crate::store::sanitize_run_log_stage(&item.stage),
-                message: crate::store::sanitize_run_log_message(&item.message),
+                stage,
+                message: redacted_msg,
             });
         }
 
-        let mut run_logs = self.run_logs_write()?;
-        let buf = run_logs.entry(run_id).or_default();
+        // Envelope-encrypt diagnostic messages off-lock using unbak_keys::EnvelopeCipher,
+        // binding each entry's AAD to a unique per-run/per-entry identifier (ADR 0008).
+        let mut prepared_diagnostic = Vec::with_capacity(prepared_diag_plain.len());
+        if let Some(expires_at) = diagnostic_expires_at {
+            if now < expires_at && !prepared_diag_plain.is_empty() {
+                let cipher = EnvelopeCipher::new(Arc::clone(&self.kek_provider));
+                for (ts, level, stage, diag_msg) in prepared_diag_plain {
+                    let entry_id = Uuid::new_v4();
+                    let secret_id =
+                        diagnostic_run_log_secret_id(run_id, partition_id, attempt, entry_id);
+                    let plaintext_len = diag_msg.len();
+                    let wrapped = cipher
+                        .wrap_secret(secret_id, DIAGNOSTIC_RUN_LOG_PURPOSE, diag_msg.as_bytes())
+                        .await
+                        .map_err(map_key_error)?;
+                    prepared_diagnostic.push(DiagnosticRunLogEntry {
+                        entry_id,
+                        seq: 0,
+                        timestamp: ts,
+                        run_id,
+                        partition_id: partition_id.to_owned(),
+                        attempt,
+                        worker_id: worker_id.clone(),
+                        level,
+                        stage,
+                        wrapped_message: Arc::new(Sensitive::new(wrapped)),
+                        plaintext_len,
+                    });
+                }
+            } else if now >= expires_at {
+                self.diagnostic_run_logs_write()?.remove(&run_id);
+            }
+        }
 
-        for entry in prepared_entries {
-            buf.push_and_evict(entry);
+        let (truncated, total_retained) = {
+            let mut run_logs = self.run_logs_write()?;
+            let buf = run_logs.entry(run_id).or_default();
+            for entry in prepared_redacted {
+                buf.push_and_evict(entry);
+            }
+            (
+                buf.truncated,
+                u32::try_from(buf.entries.len()).unwrap_or(u32::MAX),
+            )
+        };
+
+        if diagnostic_expires_at.is_some() && !prepared_diagnostic.is_empty() {
+            let mut diag_logs = self.diagnostic_run_logs_write()?;
+            let buf = diag_logs.entry(run_id).or_default();
+            for entry in prepared_diagnostic {
+                buf.push_and_evict(entry);
+            }
         }
 
         Ok(PushPartitionLogsResponse {
             accepted,
-            truncated: buf.truncated,
-            total_retained: u32::try_from(buf.entries.len()).unwrap_or(u32::MAX),
+            truncated,
+            total_retained,
         })
     }
 
     /// Validate, sanitize, and ingest inline partition logs before a completion or failure
     /// transition. Fail-open: oversized or invalid log batches are dropped with a warning so they
     /// never block partition state transitions.
-    fn ingest_inline_partition_logs_fail_open(
+    async fn ingest_inline_partition_logs_fail_open(
         &self,
         partition_row_id: Uuid,
         worker_id: &str,
@@ -15591,19 +15861,40 @@ impl InMemoryStore {
                 if part.status == PartitionStatus::Leased
                     && part.lease_owner.as_deref() == Some(worker_id)
                 {
-                    Some((part.run_id, part.partition_id.clone(), part.attempts.max(1)))
+                    let diag_exp = guard
+                        .runs
+                        .get(&part.run_id)
+                        .filter(|r| r.diagnostic_logging)
+                        .and_then(|r| r.diagnostic_expires_at);
+                    Some((
+                        part.run_id,
+                        part.partition_id.clone(),
+                        part.attempts.max(1),
+                        diag_exp,
+                    ))
                 } else {
                     None
                 }
             })
         };
 
-        let Some((run_id, partition_id, attempt)) = lease_meta else {
+        let Some((run_id, partition_id, attempt, diagnostic_expires_at)) = lease_meta else {
             return;
         };
 
-        if let Err(err) =
-            self.ingest_run_logs(run_id, &partition_id, attempt, worker_id, entries, now)
+        if let Err(err) = self
+            .ingest_run_logs(
+                PartitionLogContext {
+                    run_id,
+                    partition_id: &partition_id,
+                    attempt,
+                    worker_id,
+                },
+                entries,
+                now,
+                diagnostic_expires_at,
+            )
+            .await
         {
             tracing::warn!(
                 partition_row_id = %partition_row_id,
@@ -17914,6 +18205,43 @@ impl MetadataStore for InMemoryStore {
         }
         let mut guard = self.write()?;
         Ok(guard.reap_expired_pending_discovery_jobs(now))
+    }
+
+    async fn purge_expired_diagnostic_run_logs(&self, now: Timestamp) -> Result<usize> {
+        let candidate_run_ids: Vec<Uuid> = {
+            let diag = self.diagnostic_run_logs_read()?;
+            if diag.is_empty() {
+                return Ok(0);
+            }
+            diag.keys().copied().collect()
+        };
+
+        let expired_run_ids: Vec<Uuid> = {
+            let guard = self.read()?;
+            candidate_run_ids
+                .into_iter()
+                .filter(|run_id| match guard.runs.get(run_id) {
+                    None => true,
+                    Some(run) => {
+                        !run.diagnostic_logging
+                            || run.diagnostic_expires_at.is_some_and(|exp| now >= exp)
+                    }
+                })
+                .collect()
+        };
+
+        if expired_run_ids.is_empty() {
+            return Ok(0);
+        }
+
+        let mut diag = self.diagnostic_run_logs_write()?;
+        let mut purged = 0_usize;
+        for run_id in expired_run_ids {
+            if diag.remove(&run_id).is_some() {
+                purged = purged.saturating_add(1);
+            }
+        }
+        Ok(purged)
     }
 
     async fn reap_timed_out_executions(
@@ -26026,6 +26354,28 @@ impl MetadataStore for InMemoryStore {
                     );
                     let partitions_total =
                         u32::try_from(planned.partitions.len()).unwrap_or(u32::MAX);
+                    let started_at = Timestamp::now();
+                    let diagnostic_logging = req.diagnostic_logging;
+                    let diagnostic_expires_at = if diagnostic_logging {
+                        Some(
+                            started_at
+                                .checked_add(jiff::SignedDuration::from_hours(
+                                    DIAGNOSTIC_RUN_LOG_TTL_HOURS,
+                                ))
+                                .map_err(|err| {
+                                    ServerError::Internal(format!(
+                                        "failed to compute diagnostic run log expiry timestamp: {err}"
+                                    ))
+                                })?,
+                        )
+                    } else {
+                        None
+                    };
+                    let diagnostic_reason = if diagnostic_logging {
+                        crate::store::sanitize_diagnostic_reason(req.diagnostic_reason.as_deref())
+                    } else {
+                        None
+                    };
                     let mut run = Run {
                         id: run_id,
                         pipeline_id: Some(pipeline_id),
@@ -26044,7 +26394,7 @@ impl MetadataStore for InMemoryStore {
                         rows_out: 0,
                         bytes_written: 0,
                         triggered_by: actor.id(),
-                        started_at: Timestamp::now(),
+                        started_at,
                         finished_at: None,
                         commit_started_at: None,
                         commit_finished_at: None,
@@ -26062,6 +26412,9 @@ impl MetadataStore for InMemoryStore {
                         policy_tables_total: Some(policy_tables_total),
                         clear_only: false,
                         failure_reason: None,
+                        diagnostic_logging,
+                        diagnostic_expires_at,
+                        diagnostic_reason: diagnostic_reason.clone(),
                         partitions: Vec::new(),
                     };
                     guard.insert_run(run.clone());
@@ -26077,6 +26430,9 @@ impl MetadataStore for InMemoryStore {
                         "destination_targets": destination_targets,
                         "selected_tables": validated_selected_tables,
                         "policy_tables_total": policy_tables_total,
+                        "diagnostic_logging": diagnostic_logging,
+                        "diagnostic_expires_at": diagnostic_expires_at,
+                        "diagnostic_reason": diagnostic_reason,
                     });
                     let audit_event = AuditEvent {
                         actor_id: Some(actor.id()),
@@ -27526,7 +27882,8 @@ impl MetadataStore for InMemoryStore {
             &req.worker_id,
             req.log_entries,
             now,
-        );
+        )
+        .await;
 
         let auto_disabled_audit_permit = self.reserve_audit_slot().await?;
         let mut auto_disabled_audit_rx = None;
@@ -27744,7 +28101,7 @@ impl MetadataStore for InMemoryStore {
             )));
         }
 
-        let (run_id, partition_id, attempt) = {
+        let (run_id, partition_id, attempt, diagnostic_expires_at) = {
             let guard = self.read()?;
             let part = guard
                 .partitions
@@ -27761,7 +28118,17 @@ impl MetadataStore for InMemoryStore {
                     "partition lease is not owned by this worker or has expired".to_owned(),
                 ));
             }
-            (part.run_id, part.partition_id.clone(), part.attempts.max(1))
+            let diag_exp = guard
+                .runs
+                .get(&part.run_id)
+                .filter(|r| r.diagnostic_logging)
+                .and_then(|r| r.diagnostic_expires_at);
+            (
+                part.run_id,
+                part.partition_id.clone(),
+                part.attempts.max(1),
+                diag_exp,
+            )
         };
 
         #[cfg(test)]
@@ -27775,14 +28142,19 @@ impl MetadataStore for InMemoryStore {
             release.wait();
         }
 
-        let resp = self.ingest_run_logs(
-            run_id,
-            &partition_id,
-            attempt,
-            &req.worker_id,
-            req.entries,
-            now,
-        )?;
+        let resp = self
+            .ingest_run_logs(
+                PartitionLogContext {
+                    run_id,
+                    partition_id: &partition_id,
+                    attempt,
+                    worker_id: &req.worker_id,
+                },
+                req.entries,
+                now,
+                diagnostic_expires_at,
+            )
+            .await?;
         Ok((run_id, resp))
     }
 
@@ -27791,15 +28163,17 @@ impl MetadataStore for InMemoryStore {
         run_id: Uuid,
         params: RunLogListParams,
     ) -> Result<RunLogsResponse> {
-        {
+        let now = Timestamp::now();
+        let (diagnostic_enabled, diagnostic_expires_at) = {
             let guard = self.read()?;
-            if !guard.runs.contains_key(&run_id) {
-                return Err(ServerError::NotFound {
-                    resource: "run",
-                    id: run_id.to_string(),
-                });
-            }
-        }
+            let run = guard.runs.get(&run_id).ok_or(ServerError::NotFound {
+                resource: "run",
+                id: run_id.to_string(),
+            })?;
+            (run.diagnostic_logging, run.diagnostic_expires_at)
+        };
+        let diagnostic_expired =
+            diagnostic_enabled && diagnostic_expires_at.is_some_and(|exp| now >= exp);
 
         let limit = params
             .limit
@@ -27817,10 +28191,185 @@ impl MetadataStore for InMemoryStore {
             .filter(|s| !s.is_empty())
             .map(str::to_ascii_lowercase);
 
+        if params.mode == RunLogMode::Diagnostic {
+            if !diagnostic_enabled || diagnostic_expired {
+                if diagnostic_expired {
+                    self.diagnostic_run_logs_write()?.remove(&run_id);
+                }
+                return Ok(RunLogsResponse {
+                    run_id,
+                    mode: RunLogMode::Diagnostic,
+                    diagnostic_enabled,
+                    diagnostic_expired,
+                    diagnostic_expires_at,
+                    entries: Vec::new(),
+                    total_retained: 0,
+                    total_matching: 0,
+                    truncated: false,
+                    dropped_count: 0,
+                    next_cursor: None,
+                    available_partitions: Vec::new(),
+                    available_attempts: Vec::new(),
+                });
+            }
+
+            let snapshot = {
+                let diag_logs = self.diagnostic_run_logs_read()?;
+                diag_logs.get(&run_id).map(|buf| {
+                    (
+                        buf.entries.iter().cloned().collect::<Vec<_>>(),
+                        buf.truncated,
+                        buf.dropped_count,
+                        buf.partition_counts.keys().cloned().collect::<Vec<_>>(),
+                        buf.attempt_counts.keys().copied().collect::<Vec<_>>(),
+                    )
+                })
+            };
+
+            let Some((
+                raw_entries,
+                truncated,
+                dropped_count,
+                available_partitions,
+                available_attempts,
+            )) = snapshot
+            else {
+                return Ok(RunLogsResponse {
+                    run_id,
+                    mode: RunLogMode::Diagnostic,
+                    diagnostic_enabled,
+                    diagnostic_expired: false,
+                    diagnostic_expires_at,
+                    entries: Vec::new(),
+                    total_retained: 0,
+                    total_matching: 0,
+                    truncated: false,
+                    dropped_count: 0,
+                    next_cursor: None,
+                    available_partitions: Vec::new(),
+                    available_attempts: Vec::new(),
+                });
+            };
+
+            let total_retained = u32::try_from(raw_entries.len()).unwrap_or(u32::MAX);
+            let cipher = EnvelopeCipher::new(Arc::clone(&self.kek_provider));
+            let search_finder = search_filter
+                .as_deref()
+                .map(|q| AsciiCaseInsensitiveFinder::new(q.as_bytes()));
+
+            let mut total_matching: u32 = 0;
+            let mut page = Vec::with_capacity(limit.min(raw_entries.len()));
+            let mut has_more = false;
+
+            for raw in raw_entries {
+                if let Some(pid) = partition_filter
+                    && raw.partition_id != pid
+                {
+                    continue;
+                }
+                if let Some(att) = params.attempt
+                    && raw.attempt != att
+                {
+                    continue;
+                }
+                if let Some(lvl) = params.level
+                    && raw.level != lvl
+                {
+                    continue;
+                }
+
+                if let Some(ref finder) = search_finder {
+                    let message = decrypt_diagnostic_log_entry(&cipher, &raw).await?;
+                    let matched = finder.is_match(&message)
+                        || finder.is_match(&raw.stage)
+                        || finder.is_match(&raw.partition_id)
+                        || finder.is_match(&raw.worker_id);
+                    if !matched {
+                        continue;
+                    }
+
+                    total_matching = total_matching.saturating_add(1);
+
+                    if let Some(cursor) = params.cursor
+                        && raw.seq <= cursor
+                    {
+                        continue;
+                    }
+
+                    if page.len() < limit {
+                        page.push(RunLogEntry {
+                            seq: raw.seq,
+                            timestamp: raw.timestamp,
+                            run_id: raw.run_id,
+                            partition_id: raw.partition_id,
+                            attempt: raw.attempt,
+                            worker_id: raw.worker_id,
+                            level: raw.level,
+                            stage: raw.stage,
+                            message,
+                        });
+                    } else {
+                        has_more = true;
+                    }
+                } else {
+                    total_matching = total_matching.saturating_add(1);
+
+                    if let Some(cursor) = params.cursor
+                        && raw.seq <= cursor
+                    {
+                        continue;
+                    }
+
+                    if page.len() < limit {
+                        let message = decrypt_diagnostic_log_entry(&cipher, &raw).await?;
+                        page.push(RunLogEntry {
+                            seq: raw.seq,
+                            timestamp: raw.timestamp,
+                            run_id: raw.run_id,
+                            partition_id: raw.partition_id,
+                            attempt: raw.attempt,
+                            worker_id: raw.worker_id,
+                            level: raw.level,
+                            stage: raw.stage,
+                            message,
+                        });
+                    } else {
+                        has_more = true;
+                    }
+                }
+            }
+
+            let next_cursor = if has_more {
+                page.last().map(|e| e.seq)
+            } else {
+                None
+            };
+
+            return Ok(RunLogsResponse {
+                run_id,
+                mode: RunLogMode::Diagnostic,
+                diagnostic_enabled,
+                diagnostic_expired: false,
+                diagnostic_expires_at,
+                entries: page,
+                total_retained,
+                total_matching,
+                truncated,
+                dropped_count,
+                next_cursor,
+                available_partitions,
+                available_attempts,
+            });
+        }
+
         let run_logs = self.run_logs_read()?;
         let Some(buf) = run_logs.get(&run_id) else {
             return Ok(RunLogsResponse {
                 run_id,
+                mode: RunLogMode::Redacted,
+                diagnostic_enabled,
+                diagnostic_expired,
+                diagnostic_expires_at,
                 entries: Vec::new(),
                 total_retained: 0,
                 total_matching: 0,
@@ -27920,6 +28469,10 @@ impl MetadataStore for InMemoryStore {
 
         Ok(RunLogsResponse {
             run_id,
+            mode: RunLogMode::Redacted,
+            diagnostic_enabled,
+            diagnostic_expired,
+            diagnostic_expires_at,
             entries: page,
             total_retained,
             total_matching,
@@ -27931,21 +28484,99 @@ impl MetadataStore for InMemoryStore {
         })
     }
 
-    async fn list_run_logs_for_download(&self, run_id: Uuid) -> Result<(Vec<RunLogEntry>, bool)> {
-        {
+    async fn list_run_logs_for_download(
+        &self,
+        run_id: Uuid,
+        mode: RunLogMode,
+    ) -> Result<RunLogDownloadResult> {
+        let now = Timestamp::now();
+        let (diagnostic_enabled, diagnostic_expires_at) = {
             let guard = self.read()?;
-            if !guard.runs.contains_key(&run_id) {
-                return Err(ServerError::NotFound {
-                    resource: "run",
-                    id: run_id.to_string(),
+            let run = guard.runs.get(&run_id).ok_or(ServerError::NotFound {
+                resource: "run",
+                id: run_id.to_string(),
+            })?;
+            (run.diagnostic_logging, run.diagnostic_expires_at)
+        };
+        let diagnostic_expired =
+            diagnostic_enabled && diagnostic_expires_at.is_some_and(|exp| now >= exp);
+
+        if mode == RunLogMode::Diagnostic {
+            if !diagnostic_enabled || diagnostic_expired {
+                if diagnostic_expired {
+                    self.diagnostic_run_logs_write()?.remove(&run_id);
+                }
+                return Ok(RunLogDownloadResult {
+                    entries: Vec::new(),
+                    truncated: false,
+                    diagnostic_enabled,
+                    diagnostic_expired,
+                    diagnostic_expires_at,
                 });
             }
+
+            let snapshot = {
+                let diag_logs = self.diagnostic_run_logs_read()?;
+                diag_logs.get(&run_id).map(|buf| {
+                    (
+                        buf.entries.iter().cloned().collect::<Vec<_>>(),
+                        buf.truncated,
+                    )
+                })
+            };
+            let Some((raw_entries, truncated)) = snapshot else {
+                return Ok(RunLogDownloadResult {
+                    entries: Vec::new(),
+                    truncated: false,
+                    diagnostic_enabled,
+                    diagnostic_expired: false,
+                    diagnostic_expires_at,
+                });
+            };
+
+            let cipher = EnvelopeCipher::new(Arc::clone(&self.kek_provider));
+            let mut entries = Vec::with_capacity(raw_entries.len());
+            for raw in raw_entries {
+                let message = decrypt_diagnostic_log_entry(&cipher, &raw).await?;
+                entries.push(RunLogEntry {
+                    seq: raw.seq,
+                    timestamp: raw.timestamp,
+                    run_id: raw.run_id,
+                    partition_id: raw.partition_id,
+                    attempt: raw.attempt,
+                    worker_id: raw.worker_id,
+                    level: raw.level,
+                    stage: raw.stage,
+                    message,
+                });
+            }
+
+            return Ok(RunLogDownloadResult {
+                entries,
+                truncated,
+                diagnostic_enabled,
+                diagnostic_expired: false,
+                diagnostic_expires_at,
+            });
         }
+
         let run_logs = self.run_logs_read()?;
         let Some(buf) = run_logs.get(&run_id) else {
-            return Ok((Vec::new(), false));
+            return Ok(RunLogDownloadResult {
+                entries: Vec::new(),
+                truncated: false,
+                diagnostic_enabled,
+                diagnostic_expired,
+                diagnostic_expires_at,
+            });
         };
-        Ok((buf.entries.iter().cloned().collect(), buf.truncated))
+        Ok(RunLogDownloadResult {
+            entries: buf.entries.iter().cloned().collect(),
+            truncated: buf.truncated,
+            diagnostic_enabled,
+            diagnostic_expired,
+            diagnostic_expires_at,
+        })
     }
 
     async fn append_audit(&self, event: AuditEvent) -> Result<AuditEntry> {
@@ -30760,15 +31391,18 @@ impl MetadataStore for InMemoryStore {
     }
 }
 
-/// Scoped approver permissions that an active full administrator holding both `users:manage`
+/// Scoped SoD-excluded permissions that an active full administrator holding both `users:manage`
 /// and `roles:manage` may delegate to (or manage on) *another* user account without holding
 /// those permissions themselves.
 ///
 /// Strict non-self-escalation and unconditional four-eyes enforcement still prevent an admin
 /// from ever granting these permissions to themselves or approving their own policy versions,
 /// and narrow `users:manage`-only roles (without `roles:manage`) receive no delegation.
-const DELEGABLE_APPROVER_PERMISSIONS: &[Permission] =
-    &[Permission::SamplesUnmask, Permission::PoliciesApprove];
+const DELEGABLE_APPROVER_PERMISSIONS: &[Permission] = &[
+    Permission::SamplesUnmask,
+    Permission::PoliciesApprove,
+    Permission::RunsDiagnosticLogs,
+];
 
 fn delegable_permissions_for(actor_perms: &[Permission]) -> Vec<Permission> {
     let mut set: BTreeSet<Permission> = actor_perms.iter().copied().collect();
@@ -31627,7 +32261,8 @@ impl InMemoryStore {
             &req.worker_id,
             req.log_entries,
             now,
-        );
+        )
+        .await;
 
         let mut guard = self.write()?;
         let (run_id, already_completed) = {
@@ -32163,6 +32798,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(1),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -34609,6 +35246,8 @@ mod tests {
                         snapshot_id: None,
                         partition_count: Some(1),
                         selected_tables: None,
+                        diagnostic_logging: false,
+                        diagnostic_reason: None,
                     },
                 )
                 .await
@@ -34690,6 +35329,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(1),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -35879,6 +36520,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(1),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -35929,6 +36572,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(1024),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -36094,6 +36739,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(2),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -36284,6 +36931,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(2),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -36296,6 +36945,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(2),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -36419,6 +37070,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(3),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -36621,6 +37274,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(3),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -36786,6 +37441,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(3),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -36895,6 +37552,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(4),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -37025,6 +37684,9 @@ mod tests {
                     policy_tables_total: None,
                     clear_only: false,
                     failure_reason: None,
+                    diagnostic_logging: false,
+                    diagnostic_expires_at: None,
+                    diagnostic_reason: None,
                 });
             }
             assert!(guard.partitions.len() >= 10_244);
@@ -37877,6 +38539,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(3),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -38010,6 +38674,9 @@ mod tests {
             policy_tables_total: None,
             clear_only: false,
             failure_reason: None,
+            diagnostic_logging: false,
+            diagnostic_expires_at: None,
+            diagnostic_reason: None,
         };
 
         store
@@ -38167,6 +38834,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(3),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -38264,6 +38933,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(2),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -38396,6 +39067,9 @@ mod tests {
                     policy_tables_total: None,
                     clear_only: false,
                     failure_reason: None,
+                    diagnostic_logging: false,
+                    diagnostic_expires_at: None,
+                    diagnostic_reason: None,
                 });
             }
             assert!(
@@ -38516,6 +39190,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(1_024),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -38605,6 +39281,9 @@ mod tests {
                     policy_tables_total: None,
                     clear_only: false,
                     failure_reason: None,
+                    diagnostic_logging: false,
+                    diagnostic_expires_at: None,
+                    diagnostic_reason: None,
                 });
                 expected_newest_first.push(hist_run_id);
             }
@@ -38706,6 +39385,9 @@ mod tests {
                     policy_tables_total: None,
                     clear_only: false,
                     failure_reason: None,
+                    diagnostic_logging: false,
+                    diagnostic_expires_at: None,
+                    diagnostic_reason: None,
                 });
                 expected_all_newest_first.push(run_id);
                 if pipe_id == pipeline.id {
@@ -38859,6 +39541,9 @@ mod tests {
                     policy_tables_total: None,
                     clear_only: false,
                     failure_reason: None,
+                    diagnostic_logging: false,
+                    diagnostic_expires_at: None,
+                    diagnostic_reason: None,
                 });
             }
         }
@@ -39978,6 +40663,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(1),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -40009,6 +40696,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(1),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -41507,6 +42196,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(3),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -41740,6 +42431,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(2),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -41966,6 +42659,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(2),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -42241,6 +42936,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(4),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -43190,6 +43887,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(2),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -43380,6 +44079,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(3),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -43392,6 +44093,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(1),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -43629,6 +44332,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(2),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -44914,6 +45619,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(1),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -47068,6 +47775,8 @@ mod tests {
                     snapshot_id: Some(valid_snapshot.id),
                     partition_count: Some(2),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -47085,6 +47794,8 @@ mod tests {
                     snapshot_id: Some(unknown_id),
                     partition_count: Some(2),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -47103,6 +47814,8 @@ mod tests {
                     snapshot_id: Some(other_snapshot.id),
                     partition_count: Some(2),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -49281,6 +49994,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(2),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -49416,12 +50131,12 @@ mod tests {
         assert_eq!(listed.entries[0].seq, 1);
         assert!(!listed.entries[0].message.contains("secret"));
 
-        let (downloaded, truncated) = store
-            .list_run_logs_for_download(run.id)
+        let download_result = store
+            .list_run_logs_for_download(run.id, RunLogMode::Redacted)
             .await
             .expect("list_run_logs_for_download");
-        assert_eq!(downloaded.len(), 1);
-        assert!(!truncated);
+        assert_eq!(download_result.entries.len(), 1);
+        assert!(!download_result.truncated);
     }
 
     async fn setup_run_logs_test_run(
@@ -49460,6 +50175,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(partition_count),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -51319,6 +52036,9 @@ mod tests {
             policy_tables_total: None,
             clear_only: false,
             failure_reason: None,
+            diagnostic_logging: false,
+            diagnostic_expires_at: None,
+            diagnostic_reason: None,
         };
 
         // Insert active Planned run on (pipe_a, pv_a, t1).
@@ -51390,6 +52110,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(1),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -51486,6 +52208,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(1),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -51516,6 +52240,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(1),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -51581,6 +52307,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(1),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -51826,6 +52554,9 @@ mod tests {
             policy_tables_total: None,
             clear_only: false,
             failure_reason: None,
+            diagnostic_logging: false,
+            diagnostic_expires_at: None,
+            diagnostic_reason: None,
         };
 
         // Seed terminal runs with even smaller UUIDs to confirm they are ignored.
@@ -52050,6 +52781,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(2),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -52452,6 +53185,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(1),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -52937,6 +53672,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(1),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -53117,6 +53854,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(1),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -54759,6 +55498,9 @@ mod tests {
                     key_versions: BTreeMap::new(),
                     read_mode: PlannedReadMode::Streaming,
                     failure_reason: None,
+                    diagnostic_logging: false,
+                    diagnostic_expires_at: None,
+                    diagnostic_reason: None,
                 })
                 .expect("seed commit run");
             let t0 = Instant::now();
@@ -54846,6 +55588,9 @@ mod tests {
                     key_versions: BTreeMap::new(),
                     read_mode: PlannedReadMode::Streaming,
                     failure_reason: None,
+                    diagnostic_logging: false,
+                    diagnostic_expires_at: None,
+                    diagnostic_reason: None,
                 })
                 .expect("seed retry run");
             let t0 = Instant::now();
@@ -55563,6 +56308,9 @@ mod tests {
             key_versions: BTreeMap::new(),
             read_mode: PlannedReadMode::Streaming,
             failure_reason: None,
+            diagnostic_logging: false,
+            diagnostic_expires_at: None,
+            diagnostic_reason: None,
         };
 
         // 1. commit_run succeeds via indexed lookup without cloning PolicyVersion.
@@ -55826,6 +56574,9 @@ mod tests {
             clear_only: false,
             partitions: Vec::new(),
             failure_reason: None,
+            diagnostic_logging: false,
+            diagnostic_expires_at: None,
+            diagnostic_reason: None,
         };
 
         // Non-eligible run is not indexed.
@@ -56119,6 +56870,9 @@ mod tests {
                 clear_only: false,
                 partitions: Vec::new(),
                 failure_reason: None,
+                diagnostic_logging: false,
+                diagnostic_expires_at: None,
+                diagnostic_reason: None,
             });
             guard.partitions.insert(
                 part_id,
@@ -56279,6 +57033,8 @@ mod tests {
                     snapshot_id: Some(snap_a.id),
                     partition_count: Some(1),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -56383,6 +57139,8 @@ mod tests {
                     snapshot_id: Some(snap_a.id),
                     partition_count: Some(1),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -56813,6 +57571,8 @@ mod tests {
                         snapshot_id: None,
                         partition_count: Some(2),
                         selected_tables: None,
+                        diagnostic_logging: false,
+                        diagnostic_reason: None,
                     },
                 )
                 .await
@@ -57481,6 +58241,8 @@ mod tests {
                         snapshot_id: None,
                         partition_count: Some(2),
                         selected_tables: None,
+                        diagnostic_logging: false,
+                        diagnostic_reason: None,
                     },
                 )
                 .await
@@ -57889,6 +58651,9 @@ mod tests {
                 clear_only: false,
                 partitions: Vec::new(),
                 failure_reason: None,
+                diagnostic_logging: false,
+                diagnostic_expires_at: None,
+                diagnostic_reason: None,
             });
             guard.partitions.insert(
                 target_part_id,
@@ -57970,6 +58735,9 @@ mod tests {
                     clear_only: false,
                     partitions: Vec::new(),
                     failure_reason: None,
+                    diagnostic_logging: false,
+                    diagnostic_expires_at: None,
+                    diagnostic_reason: None,
                 });
             }
         }
@@ -58570,6 +59338,9 @@ mod tests {
             policy_tables_total: None,
             clear_only: false,
             failure_reason: None,
+            diagnostic_logging: false,
+            diagnostic_expires_at: None,
+            diagnostic_reason: None,
         }
     }
 
@@ -60046,6 +60817,9 @@ mod tests {
             policy_tables_total: None,
             clear_only: false,
             failure_reason: None,
+            diagnostic_logging: false,
+            diagnostic_expires_at: None,
+            diagnostic_reason: None,
         };
 
         {
@@ -60481,6 +61255,9 @@ mod tests {
                     policy_tables_total: None,
                     clear_only: false,
                     failure_reason: None,
+                    diagnostic_logging: false,
+                    diagnostic_expires_at: None,
+                    diagnostic_reason: None,
                 });
             }
         }
@@ -60657,6 +61434,9 @@ mod tests {
                     policy_tables_total: None,
                     clear_only: false,
                     failure_reason: None,
+                    diagnostic_logging: false,
+                    diagnostic_expires_at: None,
+                    diagnostic_reason: None,
                 });
             }
 
@@ -61914,6 +62694,8 @@ mod tests {
                     snapshot_id: Some(snap.id),
                     partition_count: Some(1),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -62693,6 +63475,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(1),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -63120,6 +63904,9 @@ mod tests {
             policy_tables_total: None,
             clear_only: false,
             failure_reason: None,
+            diagnostic_logging: false,
+            diagnostic_expires_at: None,
+            diagnostic_reason: None,
         };
 
         let make_part = |run_id: Uuid,
@@ -63669,6 +64456,9 @@ mod tests {
                     policy_tables_total: None,
                     clear_only: false,
                     failure_reason: None,
+                    diagnostic_logging: false,
+                    diagnostic_expires_at: None,
+                    diagnostic_reason: None,
                 });
             }
         }
@@ -65330,6 +66120,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(1),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -67144,6 +67936,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(1),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -67543,6 +68337,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(1),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -68277,6 +69073,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(2),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -69196,6 +69994,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(1),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -70331,6 +71131,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(2),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await

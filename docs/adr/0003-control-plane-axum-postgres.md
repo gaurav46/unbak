@@ -17,8 +17,8 @@ each in its own schema.
 
 ## Implementation status
 `unbak-server` uses Axum (`axum`), but `crates/unbak-server/Cargo.toml` does **not** depend on
-`sqlx`, `utoipa`, or a PostgreSQL driver yet. All 29 reversible PostgreSQL migration pairs
-(`0001`–`0029`, from `0001_initial_schema` through `0029_pipeline_memory_limit`) are maintained as
+`sqlx`, `utoipa`, or a PostgreSQL driver yet. All 30 reversible PostgreSQL migration pairs
+(`0001`–`0030`, from `0001_initial_schema` through `0030_diagnostic_run_logs`) are maintained as
 raw SQL files in `migrations/`.
 At runtime, `unbak-server` currently runs on `InMemoryStore` (wired in
 `crates/unbak-server/src/main.rs` and implemented in `crates/unbak-server/src/store_memory.rs`),

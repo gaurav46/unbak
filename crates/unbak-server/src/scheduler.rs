@@ -179,6 +179,14 @@ pub async fn run_scheduler_tick(
     let timeout_outcomes = store.reap_timed_out_executions(now).await?;
     publish_timeout_watchdog_outcomes(events, &timeout_outcomes);
 
+    let purged_diagnostic_runs = store.purge_expired_diagnostic_run_logs(now).await?;
+    if purged_diagnostic_runs > 0 {
+        tracing::info!(
+            purged_runs = purged_diagnostic_runs,
+            "purged expired diagnostic run log buffers"
+        );
+    }
+
     let outcomes = store.evaluate_scheduled_pipelines(now).await?;
     publish_scheduled_tick_outcomes(events, &outcomes);
     Ok(outcomes)
@@ -590,6 +598,9 @@ mod tests {
             policy_tables_total: None,
             clear_only: false,
             failure_reason: None,
+            diagnostic_logging: false,
+            diagnostic_expires_at: None,
+            diagnostic_reason: None,
             partitions: Vec::new(),
         }
     }

@@ -1950,10 +1950,11 @@ fn build_paths() -> Value {
                 op(
                     "listRunLogs",
                     "runs",
-                    "List paginated, filtered, redacted structured execution logs for a run (catalog:read)",
+                    "List paginated, filtered structured execution logs for a run (catalog:read; runs:diagnostic_logs + audited when mode=diagnostic)",
                     true,
                     json!([
                         id_param.clone(),
+                        { "name": "mode", "in": "query", "required": false, "schema": ref_schema("RunLogMode") },
                         { "name": "partition_id", "in": "query", "required": false, "schema": { "type": "string" } },
                         { "name": "attempt", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1 } },
                         { "name": "level", "in": "query", "required": false, "schema": ref_schema("RunLogLevel") },
@@ -1965,7 +1966,7 @@ fn build_paths() -> Value {
                     "200",
                     ref_schema("RunLogsResponse")
                 ),
-                "Invalid log level filter"
+                "Invalid log mode or log level filter"
             )
         }),
     );
@@ -1982,6 +1983,14 @@ fn build_paths() -> Value {
                     },
                     "X-Run-Logs-Truncated": {
                         "description": "`true` if the per-run ring buffer or 1 MiB download cap truncated older or trailing entries",
+                        "schema": { "type": "string", "enum": ["true", "false"] }
+                    },
+                    "X-Run-Logs-Mode": {
+                        "description": "Effective log stream tier (`redacted` or `diagnostic`)",
+                        "schema": { "type": "string", "enum": ["redacted", "diagnostic"] }
+                    },
+                    "X-Run-Logs-Diagnostic-Expired": {
+                        "description": "`true` if the 24-hour diagnostic retention window expired and diagnostic logs were purged",
                         "schema": { "type": "string", "enum": ["true", "false"] }
                     }
                 },
@@ -2005,7 +2014,7 @@ fn build_paths() -> Value {
             "get": {
                 "operationId": "downloadRunLogs",
                 "tags": ["runs"],
-                "summary": "Download unioned, redacted execution logs across all partition attempts for a run up to 1 MiB (catalog:read)",
+                "summary": "Download unioned execution logs across all partition attempts for a run up to 1 MiB (catalog:read; runs:diagnostic_logs + audited when mode=diagnostic)",
                 "security": [{ "bearerAuth": [] }],
                 "parameters": [
                     id_param.clone(),
@@ -2014,6 +2023,12 @@ fn build_paths() -> Value {
                         "in": "query",
                         "required": false,
                         "schema": { "type": "string", "enum": ["text", "jsonl"] }
+                    },
+                    {
+                        "name": "mode",
+                        "in": "query",
+                        "required": false,
+                        "schema": ref_schema("RunLogMode")
                     }
                 ],
                 "responses": download_run_logs_responses
@@ -2841,6 +2856,7 @@ fn build_schemas() -> Value {
                 "pipelines:manage",
                 "pipelines:dry_run",
                 "runs:execute",
+                "runs:diagnostic_logs",
                 "keys:read",
                 "keys:manage",
                 "audit:read",
@@ -6866,51 +6882,66 @@ fn build_schemas() -> Value {
             }
         }),
     );
-    add(
-        "Run",
-        json!({
-            "type": "object",
-            "required": ["id", "policy_version_id", "status", "read_mode", "key_versions", "rows_in", "rows_out", "bytes_written", "triggered_by", "started_at", "partitions_total", "partitions_completed", "data_committed", "post_job_results", "destination_targets", "partitions"],
-            "properties": {
-                "id": { "type": "string", "format": "uuid" },
-                "pipeline_id": { "type": ["string", "null"], "format": "uuid" },
-                "pipeline_name": { "type": ["string", "null"] },
-                "connection_id": { "type": ["string", "null"], "format": "uuid" },
-                "sink_id": { "type": ["string", "null"], "format": "uuid" },
-                "policy_id": { "type": ["string", "null"], "format": "uuid" },
-                "snapshot_id": { "type": ["string", "null"], "format": "uuid" },
-                "policy_version_id": { "type": "string", "format": "uuid" },
-                "status": ref_schema("RunStatus"),
-                "read_mode": ref_schema("PlannedReadMode"),
-                "stage_id": { "type": ["string", "null"] },
-                "commit_id": { "type": ["string", "null"] },
-                "key_versions": { "type": "object", "additionalProperties": { "type": "integer" } },
-                "rows_in": { "type": "integer", "minimum": 0 },
-                "rows_out": { "type": "integer", "minimum": 0 },
-                "bytes_written": { "type": "integer", "minimum": 0 },
-                "triggered_by": { "type": "string", "format": "uuid" },
-                "started_at": { "type": "string", "format": "date-time" },
-                "finished_at": { "type": ["string", "null"], "format": "date-time" },
-                "commit_started_at": { "type": ["string", "null"], "format": "date-time" },
-                "commit_finished_at": { "type": ["string", "null"], "format": "date-time" },
-                "post_job_started_at": { "type": ["string", "null"], "format": "date-time" },
-                "wave_order": { "type": "array", "items": { "type": "array", "items": { "type": "string" } } },
-                "partitions_total": { "type": "integer", "minimum": 0 },
-                "partitions_completed": { "type": "integer", "minimum": 0 },
-                "data_committed": { "type": "boolean" },
-                "post_job_results": { "type": "array", "items": ref_schema("PostJobScriptExecution") },
-                "destination_namespace_mode": { "anyOf": [ref_schema("DestinationNamespaceMode"), { "type": "null" }] },
-                "destination_namespace_format": { "type": ["string", "null"] },
-                "destination_table_prefix": { "type": ["string", "null"] },
-                "destination_targets": { "type": "array", "items": ref_schema("RunDestinationTarget") },
-                "selected_tables": { "type": ["array", "null"], "items": { "type": "string" } },
-                "policy_tables_total": { "type": ["integer", "null"], "minimum": 0 },
-                "clear_only": { "type": "boolean" },
-                "failure_reason": { "type": ["string", "null"] },
-                "partitions": { "type": "array", "items": ref_schema("RunPartition") }
-            }
-        }),
-    );
+    let mut run_schema = json!({
+        "type": "object",
+        "required": ["id", "policy_version_id", "status", "read_mode", "key_versions", "rows_in", "rows_out", "bytes_written", "triggered_by", "started_at", "partitions_total", "partitions_completed", "data_committed", "post_job_results", "destination_targets", "partitions"],
+        "properties": {
+            "id": { "type": "string", "format": "uuid" },
+            "pipeline_id": { "type": ["string", "null"], "format": "uuid" },
+            "pipeline_name": { "type": ["string", "null"] },
+            "connection_id": { "type": ["string", "null"], "format": "uuid" },
+            "sink_id": { "type": ["string", "null"], "format": "uuid" },
+            "policy_id": { "type": ["string", "null"], "format": "uuid" },
+            "snapshot_id": { "type": ["string", "null"], "format": "uuid" },
+            "policy_version_id": { "type": "string", "format": "uuid" },
+            "status": ref_schema("RunStatus"),
+            "read_mode": ref_schema("PlannedReadMode"),
+            "stage_id": { "type": ["string", "null"] },
+            "commit_id": { "type": ["string", "null"] },
+            "key_versions": { "type": "object", "additionalProperties": { "type": "integer" } },
+            "rows_in": { "type": "integer", "minimum": 0 },
+            "rows_out": { "type": "integer", "minimum": 0 },
+            "bytes_written": { "type": "integer", "minimum": 0 },
+            "triggered_by": { "type": "string", "format": "uuid" },
+            "started_at": { "type": "string", "format": "date-time" },
+            "finished_at": { "type": ["string", "null"], "format": "date-time" },
+            "commit_started_at": { "type": ["string", "null"], "format": "date-time" },
+            "commit_finished_at": { "type": ["string", "null"], "format": "date-time" },
+            "post_job_started_at": { "type": ["string", "null"], "format": "date-time" },
+            "wave_order": { "type": "array", "items": { "type": "array", "items": { "type": "string" } } },
+            "partitions_total": { "type": "integer", "minimum": 0 },
+            "partitions_completed": { "type": "integer", "minimum": 0 },
+            "data_committed": { "type": "boolean" },
+            "post_job_results": { "type": "array", "items": ref_schema("PostJobScriptExecution") },
+            "destination_namespace_mode": { "anyOf": [ref_schema("DestinationNamespaceMode"), { "type": "null" }] },
+            "destination_namespace_format": { "type": ["string", "null"] },
+            "destination_table_prefix": { "type": ["string", "null"] },
+            "destination_targets": { "type": "array", "items": ref_schema("RunDestinationTarget") },
+            "selected_tables": { "type": ["array", "null"], "items": { "type": "string" } },
+            "policy_tables_total": { "type": ["integer", "null"], "minimum": 0 },
+            "clear_only": { "type": "boolean" },
+            "failure_reason": { "type": ["string", "null"] },
+            "partitions": { "type": "array", "items": ref_schema("RunPartition") }
+        }
+    });
+    if let Some(props) = run_schema
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+    {
+        props.insert(
+            "diagnostic_logging".to_owned(),
+            json!({ "type": "boolean" }),
+        );
+        props.insert(
+            "diagnostic_expires_at".to_owned(),
+            json!({ "type": ["string", "null"], "format": "date-time" }),
+        );
+        props.insert(
+            "diagnostic_reason".to_owned(),
+            json!({ "type": ["string", "null"] }),
+        );
+    }
+    add("Run", run_schema);
     add(
         "StartRunRequest",
         json!({
@@ -6918,7 +6949,9 @@ fn build_schemas() -> Value {
             "properties": {
                 "snapshot_id": { "type": ["string", "null"], "format": "uuid" },
                 "partition_count": { "type": ["integer", "null"], "minimum": 1, "maximum": 1024 },
-                "selected_tables": { "type": ["array", "null"], "items": { "type": "string" }, "minItems": 1 }
+                "selected_tables": { "type": ["array", "null"], "items": { "type": "string" }, "minItems": 1 },
+                "diagnostic_logging": { "type": "boolean", "description": "Opt-in diagnostic logging for this run (defaults to false; requires runs:diagnostic_logs)." },
+                "diagnostic_reason": { "type": ["string", "null"], "maxLength": 500 }
             }
         }),
     );
@@ -7135,6 +7168,13 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "RunLogMode",
+        json!({
+            "type": "string",
+            "enum": ["redacted", "diagnostic"]
+        }),
+    );
+    add(
         "RunLogEntry",
         json!({
             "type": "object",
@@ -7192,9 +7232,13 @@ fn build_schemas() -> Value {
         "RunLogsResponse",
         json!({
             "type": "object",
-            "required": ["run_id", "entries", "total_retained", "total_matching", "truncated", "dropped_count", "available_partitions", "available_attempts"],
+            "required": ["run_id", "mode", "diagnostic_enabled", "diagnostic_expired", "entries", "total_retained", "total_matching", "truncated", "dropped_count", "available_partitions", "available_attempts"],
             "properties": {
                 "run_id": { "type": "string", "format": "uuid" },
+                "mode": ref_schema("RunLogMode"),
+                "diagnostic_enabled": { "type": "boolean" },
+                "diagnostic_expired": { "type": "boolean" },
+                "diagnostic_expires_at": { "type": ["string", "null"], "format": "date-time" },
                 "entries": { "type": "array", "items": ref_schema("RunLogEntry") },
                 "total_retained": { "type": "integer", "format": "uint32", "minimum": 0 },
                 "total_matching": { "type": "integer", "format": "uint32", "minimum": 0 },

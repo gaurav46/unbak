@@ -4677,6 +4677,7 @@
           "pipelines:manage",
           "pipelines:dry_run",
           "runs:execute",
+          "runs:diagnostic_logs",
           "keys:read",
           "keys:manage",
           "audit:read",
@@ -8657,6 +8658,22 @@
             },
             "type": "array"
           },
+          "diagnostic_expires_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "diagnostic_logging": {
+            "type": "boolean"
+          },
+          "diagnostic_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "failure_reason": {
             "type": [
               "string",
@@ -8932,6 +8949,13 @@
         ],
         "type": "string"
       },
+      "RunLogMode": {
+        "enum": [
+          "redacted",
+          "diagnostic"
+        ],
+        "type": "string"
+      },
       "RunLogsResponse": {
         "properties": {
           "available_attempts": {
@@ -8948,6 +8972,19 @@
             },
             "type": "array"
           },
+          "diagnostic_enabled": {
+            "type": "boolean"
+          },
+          "diagnostic_expired": {
+            "type": "boolean"
+          },
+          "diagnostic_expires_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "dropped_count": {
             "format": "uint64",
             "minimum": 0,
@@ -8958,6 +8995,9 @@
               "$ref": "#/components/schemas/RunLogEntry"
             },
             "type": "array"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/RunLogMode"
           },
           "next_cursor": {
             "format": "uint64",
@@ -8987,6 +9027,9 @@
         },
         "required": [
           "run_id",
+          "mode",
+          "diagnostic_enabled",
+          "diagnostic_expired",
           "entries",
           "total_retained",
           "total_matching",
@@ -9754,6 +9797,17 @@
       },
       "StartRunRequest": {
         "properties": {
+          "diagnostic_logging": {
+            "description": "Opt-in diagnostic logging for this run (defaults to false; requires runs:diagnostic_logs).",
+            "type": "boolean"
+          },
+          "diagnostic_reason": {
+            "maxLength": 500,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "partition_count": {
             "maximum": 1024,
             "minimum": 1,
@@ -23457,6 +23511,14 @@
           },
           {
             "in": "query",
+            "name": "mode",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/RunLogMode"
+            }
+          },
+          {
+            "in": "query",
             "name": "partition_id",
             "required": false,
             "schema": {
@@ -23527,7 +23589,7 @@
                 }
               }
             },
-            "description": "Invalid log level filter"
+            "description": "Invalid log mode or log level filter"
           },
           "401": {
             "content": {
@@ -23588,7 +23650,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "List paginated, filtered, redacted structured execution logs for a run (catalog:read)",
+        "summary": "List paginated, filtered structured execution logs for a run (catalog:read; runs:diagnostic_logs + audited when mode=diagnostic)",
         "tags": [
           "runs"
         ]
@@ -23618,6 +23680,14 @@
               ],
               "type": "string"
             }
+          },
+          {
+            "in": "query",
+            "name": "mode",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/RunLogMode"
+            }
           }
         ],
         "responses": {
@@ -23639,6 +23709,26 @@
               "Content-Disposition": {
                 "description": "Attachment filename (`unbak-run-<short_id>.log` or `.jsonl`)",
                 "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Run-Logs-Diagnostic-Expired": {
+                "description": "`true` if the 24-hour diagnostic retention window expired and diagnostic logs were purged",
+                "schema": {
+                  "enum": [
+                    "true",
+                    "false"
+                  ],
+                  "type": "string"
+                }
+              },
+              "X-Run-Logs-Mode": {
+                "description": "Effective log stream tier (`redacted` or `diagnostic`)",
+                "schema": {
+                  "enum": [
+                    "redacted",
+                    "diagnostic"
+                  ],
                   "type": "string"
                 }
               },
@@ -23723,7 +23813,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Download unioned, redacted execution logs across all partition attempts for a run up to 1 MiB (catalog:read)",
+        "summary": "Download unioned execution logs across all partition attempts for a run up to 1 MiB (catalog:read; runs:diagnostic_logs + audited when mode=diagnostic)",
         "tags": [
           "runs"
         ]
