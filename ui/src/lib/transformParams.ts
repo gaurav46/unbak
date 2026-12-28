@@ -77,6 +77,7 @@ export const LEAF_COLUMN_ACTIONS: readonly ColumnAction[] = [
   'custom_categorical',
   'sequential_integer',
   'random_number',
+  'random_timestamp',
 ];
 
 /**
@@ -128,6 +129,8 @@ export function formatColumnActionLabel(action: ColumnAction): string {
       return 'Sequential integer';
     case 'random_number':
       return 'Random number';
+    case 'random_timestamp':
+      return 'Random Timestamp';
     case 'template':
       return 'Template';
     case 'algebraic':
@@ -943,6 +946,7 @@ export function actionSupportsKeyName(
     action === 'categorical' ||
     action === 'custom_categorical' ||
     action === 'random_number' ||
+    action === 'random_timestamp' ||
     action === 'continuous' ||
     action === 'event_timestamps'
   ) {
@@ -1409,6 +1413,36 @@ export function sanitizeTransformParamsForAction(
         clean.preserve_nulls = params.preserve_nulls;
       }
       break;
+    case 'random_timestamp':
+      if (params.start_timestamp !== undefined && params.start_timestamp !== null) {
+        const trimmed = params.start_timestamp.trim();
+        if (trimmed.length > 0) {
+          clean.start_timestamp = trimmed;
+        }
+      }
+      if (params.end_timestamp !== undefined && params.end_timestamp !== null) {
+        const trimmed = params.end_timestamp.trim();
+        if (trimmed.length > 0) {
+          clean.end_timestamp = trimmed;
+        }
+      }
+      if (params.consistent !== undefined && params.consistent !== null) {
+        clean.consistent = params.consistent;
+      }
+      if (
+        params.consistent === true &&
+        params.consistent_with !== undefined &&
+        params.consistent_with !== null
+      ) {
+        const trimmedRef = params.consistent_with.trim();
+        if (trimmedRef.length > 0) {
+          clean.consistent_with = trimmedRef;
+        }
+      }
+      if (params.preserve_nulls !== undefined && params.preserve_nulls !== null) {
+        clean.preserve_nulls = params.preserve_nulls;
+      }
+      break;
     case 'keep':
     case 'drop':
     case 'null':
@@ -1434,6 +1468,7 @@ export function actionSupportsConsistentWith(
     case 'categorical':
     case 'custom_categorical':
     case 'random_number':
+    case 'random_timestamp':
     case 'continuous':
     case 'event_timestamps':
       return params?.consistent === true;
@@ -1666,6 +1701,17 @@ export function seedTransformParamsForAction(
     return {
       min: sanitized?.min ?? 0,
       max: sanitized?.max ?? 100,
+      preserve_nulls: sanitized?.preserve_nulls ?? true,
+      ...(sanitized?.consistent !== undefined && sanitized.consistent !== null
+        ? { consistent: sanitized.consistent }
+        : {}),
+      ...(sanitized?.consistent_with ? { consistent_with: sanitized.consistent_with } : {}),
+    };
+  }
+  if (action === 'random_timestamp' && (!sanitized?.start_timestamp || !sanitized?.end_timestamp)) {
+    return {
+      start_timestamp: sanitized?.start_timestamp ?? '2024-01-01T00:00:00Z',
+      end_timestamp: sanitized?.end_timestamp ?? '2026-01-01T00:00:00Z',
       preserve_nulls: sanitized?.preserve_nulls ?? true,
       ...(sanitized?.consistent !== undefined && sanitized.consistent !== null
         ? { consistent: sanitized.consistent }
@@ -1995,6 +2041,22 @@ export function summarizeColumnParams(
       }
       return parts.join(' · ');
     }
+    case 'random_timestamp': {
+      const start = params?.start_timestamp ?? '2024-01-01T00:00:00Z';
+      const end = params?.end_timestamp ?? '2026-01-01T00:00:00Z';
+      const rangePart = params?.consistent ? `${start} .. ${end}, keyed` : `${start} .. ${end}`;
+      const parts: string[] = [rangePart];
+      if (params?.consistent && col.key_name) {
+        parts.push(col.key_name);
+      }
+      if (params?.consistent && consistentWith) {
+        parts.push(`keyed by ${consistentWith}`);
+      }
+      if (params?.preserve_nulls === false) {
+        parts.push('overwrite nulls');
+      }
+      return parts.join(' · ');
+    }
     case 'template': {
       const tpl = params?.template ?? '';
       const snippet = tpl.length > 36 ? `${tpl.slice(0, 35)}…` : tpl || 'Template';
@@ -2308,4 +2370,128 @@ export function formatRowOverrideSummary(override: RowColumnOverride): string {
     return override.action;
   }
   return `${override.action} (${details.join(', ')})`;
+}
+
+export interface ParsedTemporalLiteral {
+  kind: 'date' | 'time' | 'timestamp';
+  /** Epoch days for `date`, nanoseconds since midnight for `time`, or UTC epoch nanoseconds for `timestamp`. */
+  value: bigint;
+}
+
+const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const ISO_TIME_RE = /^(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?$/;
+const ISO_TIMESTAMP_RE =
+  /^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(?:([Zz])|([+-])(\d{2}):(\d{2}))?$/;
+
+function parseGregorianDateDays(year: number, month: number, day: number): bigint | null {
+  if (month < 1 || month > 12 || day < 1 || day > 31) {
+    return null;
+  }
+  const utcMs = Date.UTC(year, month - 1, day);
+  const check = new Date(utcMs);
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return BigInt(Math.floor(utcMs / 86_400_000));
+}
+
+function parseTimeOfDayNanos(
+  hour: number,
+  minute: number,
+  second: number,
+  frac: string | undefined,
+): bigint | null {
+  if (hour > 23 || minute > 59 || second > 59) {
+    return null;
+  }
+  const nanosFrac = frac ? BigInt(frac.padEnd(9, '0')) : 0n;
+  return (
+    (BigInt(hour) * 3600n + BigInt(minute) * 60n + BigInt(second)) * 1_000_000_000n + nanosFrac
+  );
+}
+
+/**
+ * Parse an ISO 8601 date (`YYYY-MM-DD`), time (`HH:MM:SS[.fff]`), or timestamp
+ * (`YYYY-MM-DDTHH:MM:SS[.fff][Z|±HH:MM]`) literal for client-side `random_timestamp` validation.
+ */
+export function parseTemporalLiteral(raw: string): ParsedTemporalLiteral | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  const dateMatch = ISO_DATE_RE.exec(trimmed);
+  if (dateMatch) {
+    const days = parseGregorianDateDays(
+      Number(dateMatch[1]),
+      Number(dateMatch[2]),
+      Number(dateMatch[3]),
+    );
+    return days === null ? null : { kind: 'date', value: days };
+  }
+
+  const timeMatch = ISO_TIME_RE.exec(trimmed);
+  if (timeMatch) {
+    const nanos = parseTimeOfDayNanos(
+      Number(timeMatch[1]),
+      Number(timeMatch[2]),
+      Number(timeMatch[3]),
+      timeMatch[4],
+    );
+    return nanos === null ? null : { kind: 'time', value: nanos };
+  }
+
+  const tsMatch = ISO_TIMESTAMP_RE.exec(trimmed);
+  if (tsMatch) {
+    const days = parseGregorianDateDays(Number(tsMatch[1]), Number(tsMatch[2]), Number(tsMatch[3]));
+    const todNanos = parseTimeOfDayNanos(
+      Number(tsMatch[4]),
+      Number(tsMatch[5]),
+      Number(tsMatch[6]),
+      tsMatch[7],
+    );
+    if (days === null || todNanos === null) {
+      return null;
+    }
+    let offsetNanos = 0n;
+    if (tsMatch[9] && tsMatch[10] && tsMatch[11]) {
+      const offHours = Number(tsMatch[10]);
+      const offMins = Number(tsMatch[11]);
+      if (offHours > 23 || offMins > 59) {
+        return null;
+      }
+      const sign = tsMatch[9] === '+' ? 1n : -1n;
+      offsetNanos = sign * (BigInt(offHours) * 3600n + BigInt(offMins) * 60n) * 1_000_000_000n;
+    }
+    return {
+      kind: 'timestamp',
+      value: days * 86_400_000_000_000n + todNanos - offsetNanos,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Validate `random_timestamp` `[start_timestamp, end_timestamp)` bounds.
+ * Returns a human-readable error message or `null` when valid.
+ */
+export function validateRandomTimestampBounds(startRaw: string, endRaw: string): string | null {
+  const start = parseTemporalLiteral(startRaw);
+  if (!start) {
+    return 'Start (inclusive) must be a valid ISO 8601 date, time, or timestamp.';
+  }
+  const end = parseTemporalLiteral(endRaw);
+  if (!end) {
+    return 'End (exclusive) must be a valid ISO 8601 date, time, or timestamp.';
+  }
+  if (start.kind !== end.kind) {
+    return 'Start (inclusive) and End (exclusive) must use the same temporal format (both dates, both times, or both timestamps).';
+  }
+  if (start.value >= end.value) {
+    return 'Start (inclusive) must be strictly earlier than End (exclusive).';
+  }
+  return null;
 }

@@ -4394,6 +4394,7 @@ pub(crate) fn validate_policy_definition_with_lookup(
                     | ColumnAction::Categorical
                     | ColumnAction::CustomCategorical
                     | ColumnAction::RandomNumber
+                    | ColumnAction::RandomTimestamp
                     | ColumnAction::Continuous
                     | ColumnAction::EventTimestamps
             ) && let Some(key) = col.key_name.as_deref()
@@ -4600,6 +4601,11 @@ pub(crate) fn validate_policy_definition_with_lookup(
                     "column `{table_key}.{}` action `random_number` requires `transform_params.min` and `transform_params.max` with min < max",
                     col.column
                 )));
+            } else if col.action == ColumnAction::RandomTimestamp {
+                return Err(ServerError::Validation(format!(
+                    "column `{table_key}.{}` action `random_timestamp` requires `transform_params.start_timestamp` and `transform_params.end_timestamp` with start_timestamp < end_timestamp",
+                    col.column
+                )));
             } else if col.action == ColumnAction::Template {
                 return Err(ServerError::Validation(format!(
                     "column `{table_key}.{}` action `template` requires `transform_params.template`",
@@ -4717,6 +4723,10 @@ pub(crate) fn validate_policy_definition_with_lookup(
                 } else if override_action == ColumnAction::RandomNumber {
                     return Err(ServerError::Validation(format!(
                         "row rule override `{table_key}.{col_name}` action `random_number` requires `transform_params.min` and `transform_params.max` with min < max"
+                    )));
+                } else if override_action == ColumnAction::RandomTimestamp {
+                    return Err(ServerError::Validation(format!(
+                        "row rule override `{table_key}.{col_name}` action `random_timestamp` requires `transform_params.start_timestamp` and `transform_params.end_timestamp` with start_timestamp < end_timestamp"
                     )));
                 } else if override_action == ColumnAction::Template {
                     return Err(ServerError::Validation(format!(
@@ -5167,6 +5177,7 @@ pub fn validate_transform_params(
         CustomCategorical,
         SequentialInteger,
         RandomNumber,
+        RandomTimestamp,
         Template,
         Algebraic,
         CrossTableSum,
@@ -5195,6 +5206,7 @@ pub fn validate_transform_params(
         ColumnAction::CustomCategorical => Some(ParamGroup::CustomCategorical),
         ColumnAction::SequentialInteger => Some(ParamGroup::SequentialInteger),
         ColumnAction::RandomNumber => Some(ParamGroup::RandomNumber),
+        ColumnAction::RandomTimestamp => Some(ParamGroup::RandomTimestamp),
         ColumnAction::Template => Some(ParamGroup::Template),
         ColumnAction::Algebraic => Some(ParamGroup::Algebraic),
         ColumnAction::CrossTableSum => Some(ParamGroup::CrossTableSum),
@@ -5213,7 +5225,7 @@ pub fn validate_transform_params(
         (false, true) => Some("link_group"),
         (false, false) => None,
     };
-    let set_groups: [(ParamGroup, Option<&'static str>); 21] = [
+    let set_groups: [(ParamGroup, Option<&'static str>); 22] = [
         (
             ParamGroup::Redact,
             (params.mask_char.is_some() || params.keep_last.is_some())
@@ -5335,6 +5347,11 @@ pub fn validate_transform_params(
             (params.sequence_group.is_some() || params.sequence_order.is_some())
                 .then_some("sequence_group/sequence_order"),
         ),
+        (
+            ParamGroup::RandomTimestamp,
+            (params.start_timestamp.is_some() || params.end_timestamp.is_some())
+                .then_some("start_timestamp/end_timestamp"),
+        ),
     ];
 
     let wrong_field = match allowed_group {
@@ -5374,6 +5391,7 @@ pub fn validate_transform_params(
                             | ParamGroup::Categorical
                             | ParamGroup::CustomCategorical
                             | ParamGroup::RandomNumber
+                            | ParamGroup::RandomTimestamp
                             | ParamGroup::Continuous
                             | ParamGroup::EventTimestamps
                     ))
@@ -5388,6 +5406,7 @@ pub fn validate_transform_params(
                             | ParamGroup::Categorical
                             | ParamGroup::CustomCategorical
                             | ParamGroup::RandomNumber
+                            | ParamGroup::RandomTimestamp
                             | ParamGroup::DateShift
                             | ParamGroup::Fake
                             | ParamGroup::Continuous
@@ -5403,6 +5422,7 @@ pub fn validate_transform_params(
                             | ParamGroup::Constant
                             | ParamGroup::SequentialInteger
                             | ParamGroup::RandomNumber
+                            | ParamGroup::RandomTimestamp
                             | ParamGroup::Template
                             | ParamGroup::Continuous
                             | ParamGroup::Algebraic
@@ -5440,6 +5460,22 @@ pub fn validate_transform_params(
                 "{target_desc} `random_number` requires `min` ({}) to be strictly less than `max` ({})",
                 min.get(),
                 max.get()
+            )));
+        }
+    }
+
+    if action == ColumnAction::RandomTimestamp {
+        let (Some(start_ts), Some(end_ts)) = (
+            params.start_timestamp.as_deref(),
+            params.end_timestamp.as_deref(),
+        ) else {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `random_timestamp` requires both `start_timestamp` and `end_timestamp` bounds"
+            )));
+        };
+        if let Err(reason) = unbak_policy::parse_temporal_bounds_any(start_ts, end_ts) {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `random_timestamp` {reason}"
             )));
         }
     }
@@ -5525,6 +5561,7 @@ pub fn validate_transform_params(
                 | ColumnAction::Categorical
                 | ColumnAction::CustomCategorical
                 | ColumnAction::RandomNumber
+                | ColumnAction::RandomTimestamp
                 | ColumnAction::Continuous
                 | ColumnAction::EventTimestamps
         ) && params.consistent != Some(true)
@@ -5767,6 +5804,10 @@ pub fn validate_transform_params(
                 return Err(ServerError::Validation(format!(
                     "{sub_desc} `random_number` requires `transform_params.min` and `transform_params.max` with min < max"
                 )));
+            } else if sub.action == ColumnAction::RandomTimestamp {
+                return Err(ServerError::Validation(format!(
+                    "{sub_desc} `random_timestamp` requires `transform_params.start_timestamp` and `transform_params.end_timestamp` with start_timestamp < end_timestamp"
+                )));
             } else if sub.action == ColumnAction::FindAndReplace {
                 return Err(ServerError::Validation(format!(
                     "{sub_desc} `find_and_replace` requires non-empty `transform_params.find`"
@@ -5852,6 +5893,10 @@ pub fn validate_transform_params(
                 } else if group.action == ColumnAction::RandomNumber {
                     return Err(ServerError::Validation(format!(
                         "{sub_desc} `random_number` requires `transform_params.min` and `transform_params.max` with min < max"
+                    )));
+                } else if group.action == ColumnAction::RandomTimestamp {
+                    return Err(ServerError::Validation(format!(
+                        "{sub_desc} `random_timestamp` requires `transform_params.start_timestamp` and `transform_params.end_timestamp` with start_timestamp < end_timestamp"
                     )));
                 } else if group.action == ColumnAction::FindAndReplace {
                     return Err(ServerError::Validation(format!(
@@ -5982,6 +6027,10 @@ fn validate_csv_mask_params(
             return Err(ServerError::Validation(format!(
                 "{sub_desc} `random_number` requires `transform_params.min` and `transform_params.max` with min < max"
             )));
+        } else if sub.action == ColumnAction::RandomTimestamp {
+            return Err(ServerError::Validation(format!(
+                "{sub_desc} `random_timestamp` requires `transform_params.start_timestamp` and `transform_params.end_timestamp` with start_timestamp < end_timestamp"
+            )));
         }
     }
 
@@ -6039,6 +6088,10 @@ fn validate_csv_mask_params(
         } else if def.action == ColumnAction::RandomNumber {
             return Err(ServerError::Validation(format!(
                 "{def_desc} `random_number` requires `transform_params.min` and `transform_params.max` with min < max"
+            )));
+        } else if def.action == ColumnAction::RandomTimestamp {
+            return Err(ServerError::Validation(format!(
+                "{def_desc} `random_timestamp` requires `transform_params.start_timestamp` and `transform_params.end_timestamp` with start_timestamp < end_timestamp"
             )));
         }
     } else if environment == Some(PolicyEnvironment::LowerEnv)
@@ -6104,6 +6157,7 @@ const fn semi_structured_leaf_action(
         ColumnAction::CustomCategorical => SemiStructuredLeafAction::CustomCategorical,
         ColumnAction::SequentialInteger => SemiStructuredLeafAction::SequentialInteger,
         ColumnAction::RandomNumber => SemiStructuredLeafAction::RandomNumber,
+        ColumnAction::RandomTimestamp => SemiStructuredLeafAction::RandomTimestamp,
         ColumnAction::Template | ColumnAction::Algebraic | ColumnAction::CrossTableSum => {
             SemiStructuredLeafAction::Template
         }
@@ -8526,7 +8580,7 @@ pub fn is_builtin_transform_preset_name(name: &str) -> bool {
         .any(|reserved| trimmed.eq_ignore_ascii_case(reserved))
 }
 
-const KEY_NAME_SUPPORTED_ACTIONS_DESC: &str = "`tokenize`, `fake`, `date_shift`, and `character_scramble`, `noise`, `categorical`, `custom_categorical`, or `random_number` with `consistent: true`";
+const KEY_NAME_SUPPORTED_ACTIONS_DESC: &str = "`tokenize`, `fake`, `date_shift`, and `character_scramble`, `noise`, `categorical`, `custom_categorical`, `random_number`, or `random_timestamp` with `consistent: true`";
 
 fn unsupported_key_name_error(target_desc: &str, action: ColumnAction) -> ServerError {
     ServerError::Validation(format!(
@@ -8552,6 +8606,7 @@ pub const fn action_supports_key_name_with_params(
         | ColumnAction::Categorical
         | ColumnAction::CustomCategorical
         | ColumnAction::RandomNumber
+        | ColumnAction::RandomTimestamp
         | ColumnAction::Continuous
         | ColumnAction::EventTimestamps => match params {
             Some(p) => matches!(p.consistent, Some(true)),
@@ -8750,6 +8805,7 @@ pub fn action_supports_consistent_with(
         | ColumnAction::Categorical
         | ColumnAction::CustomCategorical
         | ColumnAction::RandomNumber
+        | ColumnAction::RandomTimestamp
         | ColumnAction::Continuous
         | ColumnAction::EventTimestamps => params.is_some_and(|p| p.consistent == Some(true)),
         _ => false,
@@ -8982,6 +9038,10 @@ pub fn validate_custom_transform_preset(
     } else if action == ColumnAction::RandomNumber {
         return Err(ServerError::Validation(
             "transform preset action `random_number` requires `transform_params.min` and `transform_params.max` with min < max".to_owned(),
+        ));
+    } else if action == ColumnAction::RandomTimestamp {
+        return Err(ServerError::Validation(
+            "transform preset action `random_timestamp` requires `transform_params.start_timestamp` and `transform_params.end_timestamp` with start_timestamp < end_timestamp".to_owned(),
         ));
     } else if action == ColumnAction::Template {
         return Err(ServerError::Validation(
@@ -11921,6 +11981,8 @@ mod tests {
             default_rule: None,
             sequence_group: None,
             sequence_order: None,
+            start_timestamp: None,
+            end_timestamp: None,
         };
 
         // For JsonMask, peel off each preceding disallowed group in exact precedence order.

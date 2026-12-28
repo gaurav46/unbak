@@ -1189,6 +1189,34 @@ pub enum ColumnRule {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         consistent_with: Option<String>,
     },
+    /// Data-free bounded uniform random timestamp generator emitting values in
+    /// `[start_timestamp, end_timestamp)` that auto-adapts to the column's temporal Arrow type
+    /// (`Date32`, `Time64Nanosecond`, `TimestampMicrosecond`, and `TimestampNanosecond`).
+    ///
+    /// Permitted on `phi.direct`, `free_text_possible_phi`, and `secret` columns in `lower-env`.
+    RandomTimestamp {
+        /// Inclusive lower bound formatted as an ISO 8601 date, time, or timestamp literal
+        /// matching the column's temporal type (must be strictly less than `end_timestamp`).
+        start_timestamp: String,
+        /// Exclusive upper bound formatted as an ISO 8601 date, time, or timestamp literal
+        /// matching the column's temporal type (must be strictly greater than `start_timestamp`).
+        end_timestamp: String,
+        /// Derive deterministic values via HMAC-SHA256 using `key_ref` when `true` (default: `false`).
+        #[serde(default)]
+        consistent: bool,
+        /// Logical key identifier resolved via [`unbak_core::KeyProvider`]; required when
+        /// `consistent` is `true`, omitted when `consistent` is `false`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_ref: Option<String>,
+        /// Preserve existing `NULL` values when `true` (default: `true`); generate bounded values
+        /// for `NULL` rows when `false`.
+        #[serde(default = "default_true")]
+        preserve_nulls: bool,
+        /// Optional reference column in the same table used to seed deterministic output when
+        /// `consistent` is `true`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        consistent_with: Option<String>,
+    },
     /// Two-pass partitioned multivariate Gaussian distribution fitting and synthesis for numeric
     /// columns (`Int8`, `Int16`, `Int32`, `Int64`, `UInt8`, `Float32`, `Float64`, and `Decimal128`),
     /// with optional cross-column `link_group` covariance preservation and Differential Privacy.

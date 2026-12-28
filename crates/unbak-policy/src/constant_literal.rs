@@ -48,6 +48,184 @@ pub enum ParsedConstant {
     TimestampNanosecond(i64),
 }
 
+/// Parsed, validated `[start, end)` bounds for [`crate::ColumnRule::RandomTimestamp`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TemporalBounds {
+    /// Calendar date bounds as signed days since Unix epoch (`start < end`).
+    Date32 {
+        /// Inclusive lower bound.
+        start: i32,
+        /// Exclusive upper bound.
+        end: i32,
+    },
+    /// Time-of-day bounds as nanoseconds since midnight (`start < end`).
+    Time64Nanosecond {
+        /// Inclusive lower bound.
+        start: i64,
+        /// Exclusive upper bound.
+        end: i64,
+    },
+    /// Timestamp bounds as microseconds since Unix epoch (`start < end`).
+    TimestampMicrosecond {
+        /// Inclusive lower bound.
+        start: i64,
+        /// Exclusive upper bound.
+        end: i64,
+    },
+    /// Timestamp bounds as nanoseconds since Unix epoch (`start < end`).
+    TimestampNanosecond {
+        /// Inclusive lower bound.
+        start: i64,
+        /// Exclusive upper bound.
+        end: i64,
+    },
+}
+
+/// Parse and validate `[start, end)` bounds for a specific temporal [`LogicalType`] using
+/// [`parse_constant_literal`].
+///
+/// # Errors
+/// Returns an actionable, cell-value-free description when `logical_type` is not a supported
+/// temporal type, either literal fails to parse, or `start >= end`.
+pub fn parse_temporal_bounds_for_type(
+    logical_type: &LogicalType,
+    start_raw: &str,
+    end_raw: &str,
+) -> std::result::Result<TemporalBounds, String> {
+    let start_parsed = parse_constant_literal(logical_type, start_raw)
+        .map_err(|err| format!("invalid `start_timestamp`: {err}"))?;
+    let end_parsed = parse_constant_literal(logical_type, end_raw)
+        .map_err(|err| format!("invalid `end_timestamp`: {err}"))?;
+    match (start_parsed, end_parsed) {
+        (ParsedConstant::Date32(start), ParsedConstant::Date32(end)) => {
+            if start >= end {
+                return Err(
+                    "`start_timestamp` must be strictly less than `end_timestamp`".to_owned(),
+                );
+            }
+            Ok(TemporalBounds::Date32 { start, end })
+        }
+        (ParsedConstant::Time64Nanosecond(start), ParsedConstant::Time64Nanosecond(end)) => {
+            if start >= end {
+                return Err(
+                    "`start_timestamp` must be strictly less than `end_timestamp`".to_owned(),
+                );
+            }
+            Ok(TemporalBounds::Time64Nanosecond { start, end })
+        }
+        (
+            ParsedConstant::TimestampMicrosecond(start),
+            ParsedConstant::TimestampMicrosecond(end),
+        ) => {
+            if start >= end {
+                return Err(
+                    "`start_timestamp` must be strictly less than `end_timestamp`".to_owned(),
+                );
+            }
+            Ok(TemporalBounds::TimestampMicrosecond { start, end })
+        }
+        (ParsedConstant::TimestampNanosecond(start), ParsedConstant::TimestampNanosecond(end)) => {
+            if start >= end {
+                return Err(
+                    "`start_timestamp` must be strictly less than `end_timestamp`".to_owned(),
+                );
+            }
+            Ok(TemporalBounds::TimestampNanosecond { start, end })
+        }
+        _ => Err(format!(
+            "expected a temporal column (Date32, Time64Nanosecond, TimestampMicrosecond, or TimestampNanosecond), got `{logical_type}`"
+        )),
+    }
+}
+
+/// Parse and validate `[start, end)` bounds when the column's concrete temporal [`LogicalType`]
+/// is not statically known (e.g., semi-structured JSON/XML leaf rules or catalog-free API validation).
+///
+/// Tries `Date32`, `Time64Nanosecond`, `TimestampMicrosecond`, and `TimestampNanosecond` in order
+/// and requires both literals to parse as the same temporal kind with `start < end`.
+///
+/// # Errors
+/// Returns an actionable, cell-value-free description when neither literal parses as a matching
+/// ISO 8601 date, time, or timestamp pair or when `start >= end`.
+pub fn parse_temporal_bounds_any(
+    start_raw: &str,
+    end_raw: &str,
+) -> std::result::Result<TemporalBounds, String> {
+    let start_trimmed = start_raw.trim();
+    let end_trimmed = end_raw.trim();
+    if start_trimmed.is_empty() || end_trimmed.is_empty() {
+        return Err("both `start_timestamp` and `end_timestamp` must be non-empty".to_owned());
+    }
+    for ty in [
+        LogicalType::Date32,
+        LogicalType::Time64Nanosecond,
+        LogicalType::TimestampMicrosecond,
+        LogicalType::TimestampNanosecond,
+    ] {
+        if let (Ok(s), Ok(e)) = (
+            parse_constant_literal(&ty, start_trimmed),
+            parse_constant_literal(&ty, end_trimmed),
+        ) {
+            return match (s, e) {
+                (ParsedConstant::Date32(start), ParsedConstant::Date32(end)) => {
+                    if start >= end {
+                        Err(
+                            "`start_timestamp` must be strictly less than `end_timestamp`"
+                                .to_owned(),
+                        )
+                    } else {
+                        Ok(TemporalBounds::Date32 { start, end })
+                    }
+                }
+                (
+                    ParsedConstant::Time64Nanosecond(start),
+                    ParsedConstant::Time64Nanosecond(end),
+                ) => {
+                    if start >= end {
+                        Err(
+                            "`start_timestamp` must be strictly less than `end_timestamp`"
+                                .to_owned(),
+                        )
+                    } else {
+                        Ok(TemporalBounds::Time64Nanosecond { start, end })
+                    }
+                }
+                (
+                    ParsedConstant::TimestampMicrosecond(start),
+                    ParsedConstant::TimestampMicrosecond(end),
+                ) => {
+                    if start >= end {
+                        Err(
+                            "`start_timestamp` must be strictly less than `end_timestamp`"
+                                .to_owned(),
+                        )
+                    } else {
+                        Ok(TemporalBounds::TimestampMicrosecond { start, end })
+                    }
+                }
+                (
+                    ParsedConstant::TimestampNanosecond(start),
+                    ParsedConstant::TimestampNanosecond(end),
+                ) => {
+                    if start >= end {
+                        Err(
+                            "`start_timestamp` must be strictly less than `end_timestamp`"
+                                .to_owned(),
+                        )
+                    } else {
+                        Ok(TemporalBounds::TimestampNanosecond { start, end })
+                    }
+                }
+                _ => unreachable!(),
+            };
+        }
+    }
+    Err(
+        "expected matching ISO 8601 date (`YYYY-MM-DD`), time (`HH:MM:SS[.fraction]`), or timestamp (`YYYY-MM-DDTHH:MM:SS[.fraction][Z]`) literals"
+            .to_owned(),
+    )
+}
+
 /// Parse and validate a constant literal string against `logical_type`.
 ///
 /// # Errors

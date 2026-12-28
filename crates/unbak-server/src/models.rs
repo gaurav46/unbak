@@ -2683,6 +2683,8 @@ pub enum ColumnAction {
     SequentialInteger,
     /// Data-free bounded uniform random number generator (`min`, `max`, optional keyed consistency).
     RandomNumber,
+    /// Data-free bounded uniform random timestamp generator (`start_timestamp`, `end_timestamp`, optional keyed consistency).
+    RandomTimestamp,
     /// DAG-ordered Liquid-subset text template generator referencing already-transformed sibling columns.
     Template,
     /// Checked Arrow-native arithmetic formula referencing already-transformed numeric sibling columns.
@@ -2697,7 +2699,7 @@ pub enum ColumnAction {
 
 impl ColumnAction {
     /// Exhaustive, canonical ordering of all [`ColumnAction`] variants.
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 28] = [
         Self::Keep,
         Self::Drop,
         Self::Null,
@@ -2720,6 +2722,7 @@ impl ColumnAction {
         Self::CustomCategorical,
         Self::SequentialInteger,
         Self::RandomNumber,
+        Self::RandomTimestamp,
         Self::Template,
         Self::Algebraic,
         Self::CrossTableSum,
@@ -2752,6 +2755,7 @@ impl ColumnAction {
             Self::CustomCategorical => "custom_categorical",
             Self::SequentialInteger => "sequential_integer",
             Self::RandomNumber => "random_number",
+            Self::RandomTimestamp => "random_timestamp",
             Self::Template => "template",
             Self::Algebraic => "algebraic",
             Self::CrossTableSum => "cross_table_sum",
@@ -3109,6 +3113,12 @@ pub struct TransformParams {
     /// 1-based chronological stage position within `sequence_group` for `event_timestamps`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sequence_order: Option<u16>,
+    /// Inclusive lower bound ISO 8601 date, time, or timestamp literal for `random_timestamp`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_timestamp: Option<String>,
+    /// Exclusive upper bound ISO 8601 date, time, or timestamp literal for `random_timestamp`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_timestamp: Option<String>,
 }
 
 impl TransformParams {
@@ -3171,6 +3181,8 @@ impl TransformParams {
             && self.default_rule.is_none()
             && self.sequence_group.is_none()
             && self.sequence_order.is_none()
+            && self.start_timestamp.is_none()
+            && self.end_timestamp.is_none()
     }
 }
 
@@ -8814,11 +8826,12 @@ mod tests {
                 ColumnAction::CustomCategorical => 19,
                 ColumnAction::SequentialInteger => 20,
                 ColumnAction::RandomNumber => 21,
-                ColumnAction::Template => 22,
-                ColumnAction::Algebraic => 23,
-                ColumnAction::CrossTableSum => 24,
-                ColumnAction::Continuous => 25,
-                ColumnAction::EventTimestamps => 26,
+                ColumnAction::RandomTimestamp => 22,
+                ColumnAction::Template => 23,
+                ColumnAction::Algebraic => 24,
+                ColumnAction::CrossTableSum => 25,
+                ColumnAction::Continuous => 26,
+                ColumnAction::EventTimestamps => 27,
             }
         }
 

@@ -2810,7 +2810,7 @@ export interface components {
             target_mode?: components["schemas"]["TargetMode"] | null;
         };
         /** @enum {string} */
-        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask" | "html_mask" | "csv_mask" | "character_scramble" | "regex_mask" | "find_and_replace" | "noise" | "constant" | "categorical" | "custom_categorical" | "sequential_integer" | "random_number" | "template" | "algebraic" | "cross_table_sum" | "continuous" | "event_timestamps";
+        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask" | "html_mask" | "csv_mask" | "character_scramble" | "regex_mask" | "find_and_replace" | "noise" | "constant" | "categorical" | "custom_categorical" | "sequential_integer" | "random_number" | "random_timestamp" | "template" | "algebraic" | "cross_table_sum" | "continuous" | "event_timestamps";
         ColumnFkInheritanceDto: {
             conflict_reason?: string | null;
             constraint_name: string;
@@ -5006,6 +5006,7 @@ export interface components {
             differential_privacy?: boolean | null;
             dp_epsilon?: number | null;
             dp_min_category_count?: number | null;
+            end_timestamp?: string | null;
             epsilon?: number | null;
             expression?: string | null;
             find?: string | null;
@@ -5045,6 +5046,7 @@ export interface components {
             sequence_order?: number | null;
             /** Format: int64 */
             start?: number | null;
+            start_timestamp?: string | null;
             /** Format: int64 */
             step?: number | null;
             target_type?: components["schemas"]["LogicalTypeParam"] | null;

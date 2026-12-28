@@ -1663,6 +1663,121 @@ describe('policyJson and policyDiff with transform_params', () => {
     ).toBeNull();
   });
 
+  it('supports random_timestamp labels, seeding, sanitization, summary, and validation', () => {
+    expect(LEAF_COLUMN_ACTIONS).toContain('random_timestamp');
+    expect(formatColumnActionLabel('random_timestamp')).toBe('Random Timestamp');
+
+    expect(actionSupportsKeyName('random_timestamp')).toBe(false);
+    expect(actionSupportsKeyName('random_timestamp', { consistent: true })).toBe(true);
+
+    expect(seedTransformParamsForAction('random_timestamp', null)).toEqual({
+      start_timestamp: '2024-01-01T00:00:00Z',
+      end_timestamp: '2026-01-01T00:00:00Z',
+      preserve_nulls: true,
+    });
+
+    expect(
+      sanitizeTransformParamsForAction('random_timestamp', {
+        start_timestamp: ' 2024-01-01T00:00:00Z ',
+        end_timestamp: ' 2026-01-01T00:00:00Z ',
+        consistent: true,
+        consistent_with: '  patient_mrn  ',
+        preserve_nulls: true,
+        min: 0,
+      }),
+    ).toEqual({
+      start_timestamp: '2024-01-01T00:00:00Z',
+      end_timestamp: '2026-01-01T00:00:00Z',
+      consistent: true,
+      consistent_with: 'patient_mrn',
+      preserve_nulls: true,
+    });
+
+    expect(
+      summarizeColumnParams({
+        column: 'admitted_at',
+        action: 'random_timestamp',
+        key_name: 'prod-phi-hmac-v2',
+        transform_params: {
+          start_timestamp: '2024-01-01T00:00:00Z',
+          end_timestamp: '2026-01-01T00:00:00Z',
+          consistent: true,
+          consistent_with: 'patient_mrn',
+          preserve_nulls: true,
+        },
+      }),
+    ).toBe(
+      '2024-01-01T00:00:00Z .. 2026-01-01T00:00:00Z, keyed · prod-phi-hmac-v2 · keyed by patient_mrn',
+    );
+
+    expect(
+      validateTransformParams(
+        'random_timestamp',
+        'lower-env',
+        'phi.direct',
+        {
+          start_timestamp: '2026-01-01T00:00:00Z',
+          end_timestamp: '2024-01-01T00:00:00Z',
+        },
+        'admitted_at',
+      ),
+    ).toMatch(/strictly earlier/i);
+
+    expect(
+      validateTransformParams(
+        'random_timestamp',
+        'lower-env',
+        'phi.direct',
+        {
+          start_timestamp: '2024-01-01',
+          end_timestamp: '2026-01-01T00:00:00Z',
+        },
+        'admitted_at',
+      ),
+    ).toMatch(/same temporal format/i);
+
+    expect(
+      validateTransformParams(
+        'random_timestamp',
+        'lower-env',
+        'secret',
+        {
+          start_timestamp: '2024-01-01T00:00:00Z',
+          end_timestamp: '2026-01-01T00:00:00Z',
+          consistent: true,
+          preserve_nulls: true,
+        },
+        'admitted_at',
+      ),
+    ).toBeNull();
+
+    expect(
+      validateTransformParams(
+        'random_timestamp',
+        'lower-env',
+        'phi.direct',
+        {
+          start_timestamp: '2024-01-01',
+          end_timestamp: '2026-01-01',
+        },
+        'birth_date',
+      ),
+    ).toBeNull();
+
+    expect(
+      validateTransformParams(
+        'random_timestamp',
+        'lower-env',
+        'phi.direct',
+        {
+          start_timestamp: '08:00:00',
+          end_timestamp: '17:30:00',
+        },
+        'shift_start',
+      ),
+    ).toBeNull();
+  });
+
   it('sanitizes, strips for presets, and preserves active column partition_by for categorical', () => {
     expect(
       sanitizeTransformParamsForAction('categorical', {

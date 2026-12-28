@@ -27,6 +27,7 @@ import {
   formatFakeKind,
   SIMPLE_CAST_TYPES,
   validateFindAndReplaceParams,
+  validateRandomTimestampBounds,
   validateSequenceGroupName,
 } from '../lib/transformParams';
 import {
@@ -325,6 +326,7 @@ interface ConsistentWithSelectorProps {
     | 'continuous'
     | 'custom_categorical'
     | 'random_number'
+    | 'random_timestamp'
     | 'date_shift'
     | 'fake'
     | 'event_timestamps';
@@ -360,13 +362,15 @@ function ConsistentWithSelector({
         ? 'deterministic continuous samples'
         : action === 'random_number'
           ? 'deterministic random numbers'
-          : action === 'date_shift'
-            ? 'deterministic date shift'
-            : action === 'fake'
-              ? 'deterministic fake values'
-              : action === 'event_timestamps'
-                ? 'deterministic event timestamps'
-                : 'deterministic output';
+          : action === 'random_timestamp'
+            ? 'deterministic random timestamps'
+            : action === 'date_shift'
+              ? 'deterministic date shift'
+              : action === 'fake'
+                ? 'deterministic fake values'
+                : action === 'event_timestamps'
+                  ? 'deterministic event timestamps'
+                  : 'deterministic output';
 
   return (
     <div
@@ -620,6 +624,8 @@ interface FlushLeafTransformDraftsInput {
   seqStepDraft: NumericDraft | null;
   randMinDraft: NumericDraft | null;
   randMaxDraft: NumericDraft | null;
+  randTsStartDraft: NumericDraft | null;
+  randTsEndDraft: NumericDraft | null;
   sequenceGroupDraft: NumericDraft | null;
   sequenceOrderDraft: NumericDraft | null;
 }
@@ -665,6 +671,8 @@ function computeFlushedLeafTransformParams({
   seqStepDraft,
   randMinDraft,
   randMaxDraft,
+  randTsStartDraft,
+  randTsEndDraft,
   sequenceGroupDraft,
   sequenceOrderDraft,
 }: FlushLeafTransformDraftsInput): TransformParams | null {
@@ -838,6 +846,21 @@ function computeFlushedLeafTransformParams({
       const parsed = parseFiniteNumberDraft(randMaxDraft.value);
       if (parsed !== null && parsed !== params?.max) {
         nextParams = { ...nextParams, max: parsed };
+      }
+    }
+  }
+
+  if (action === 'random_timestamp') {
+    if (randTsStartDraft && randTsStartDraft.source === fullDraftSourceKey) {
+      const trimmed = randTsStartDraft.value.trim();
+      if (trimmed.length > 0 && trimmed !== params?.start_timestamp) {
+        nextParams = { ...nextParams, start_timestamp: trimmed };
+      }
+    }
+    if (randTsEndDraft && randTsEndDraft.source === fullDraftSourceKey) {
+      const trimmed = randTsEndDraft.value.trim();
+      if (trimmed.length > 0 && trimmed !== params?.end_timestamp) {
+        nextParams = { ...nextParams, end_timestamp: trimmed };
       }
     }
   }
@@ -1026,6 +1049,8 @@ export function LeafTransformParamsEditor({
   const [seqStepDraft, setSeqStepDraft] = useState<NumericDraft | null>(null);
   const [randMinDraft, setRandMinDraft] = useState<NumericDraft | null>(null);
   const [randMaxDraft, setRandMaxDraft] = useState<NumericDraft | null>(null);
+  const [randTsStartDraft, setRandTsStartDraft] = useState<NumericDraft | null>(null);
+  const [randTsEndDraft, setRandTsEndDraft] = useState<NumericDraft | null>(null);
   const [sequenceGroupDraft, setSequenceGroupDraft] = useState<NumericDraft | null>(null);
   const [sequenceOrderDraft, setSequenceOrderDraft] = useState<NumericDraft | null>(null);
   const editorIdPrefix = useId();
@@ -1033,6 +1058,7 @@ export function LeafTransformParamsEditor({
   const noiseBoundsErrorId = useId();
   const seqErrorId = useId();
   const randBoundsErrorId = useId();
+  const randTsBoundsErrorId = useId();
   const noiseModeRadioRefs = useRef<Map<NoiseMode, HTMLButtonElement>>(new Map());
   const firstCategoryValueInputRef = useRef<HTMLInputElement | null>(null);
   const addCategoryValueBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -1204,6 +1230,14 @@ export function LeafTransformParamsEditor({
       : params?.max !== undefined && params?.max !== null
         ? String(params.max)
         : '';
+  const displayedRandTsStart =
+    randTsStartDraft && randTsStartDraft.source === fullDraftSourceKey
+      ? randTsStartDraft.value
+      : (params?.start_timestamp ?? '');
+  const displayedRandTsEnd =
+    randTsEndDraft && randTsEndDraft.source === fullDraftSourceKey
+      ? randTsEndDraft.value
+      : (params?.end_timestamp ?? '');
   const displayedSequenceGroup =
     sequenceGroupDraft && sequenceGroupDraft.source === fullDraftSourceKey
       ? sequenceGroupDraft.value
@@ -1250,6 +1284,8 @@ export function LeafTransformParamsEditor({
         seqStepDraft,
         randMinDraft,
         randMaxDraft,
+        randTsStartDraft,
+        randTsEndDraft,
         sequenceGroupDraft,
         sequenceOrderDraft,
       });
@@ -1276,6 +1312,8 @@ export function LeafTransformParamsEditor({
       setSeqStepDraft(null);
       setRandMinDraft(null);
       setRandMaxDraft(null);
+      setRandTsStartDraft(null);
+      setRandTsEndDraft(null);
       setSequenceGroupDraft(null);
       setSequenceOrderDraft(null);
 
@@ -1310,6 +1348,8 @@ export function LeafTransformParamsEditor({
     seqStepDraft,
     randMinDraft,
     randMaxDraft,
+    randTsStartDraft,
+    randTsEndDraft,
     maxPartitionsDraft,
     continuousEpsilonDraft,
     continuousMinPartitionSizeDraft,
@@ -4010,6 +4050,123 @@ export function LeafTransformParamsEditor({
         )}
         <ConsistentControlSection
           action="random_number"
+          params={params}
+          compact={compact}
+          compactLabel="Consistent (keyed)"
+          fullLabel="Consistent output (keyed)"
+          tableColumns={tableColumns}
+          currentColumnName={currentColumnName}
+          editable={editable}
+          onChange={onChange}
+        />
+        <PreserveNullsCheckbox
+          params={params}
+          compact={compact}
+          editable={editable}
+          onChange={onChange}
+        />
+      </div>
+    );
+  }
+
+  if (action === 'random_timestamp') {
+    const boundsError = validateRandomTimestampBounds(displayedRandTsStart, displayedRandTsEnd);
+    const tsInputClass = compact
+      ? 'mt-1 w-full rounded-md bg-white px-1.5 py-1 text-[11px] font-mono'
+      : 'mt-1 w-full rounded-md px-2 py-1.5 text-[11px] font-mono';
+
+    return (
+      <div className={compact ? 'space-y-2' : 'space-y-3'}>
+        {!compact && (
+          <div className="flex items-start gap-2 rounded-lg border border-emerald-200/80 bg-emerald-50/60 px-3 py-2 text-xs text-emerald-900">
+            <span aria-hidden="true" className="mt-0.5 text-emerald-600">
+              ✓
+            </span>
+            <span>Data-free generator permitted on sensitive lower-env columns.</span>
+          </div>
+        )}
+        <div className="space-y-1">
+          <div className="grid grid-cols-2 gap-2">
+            <label className={labelClass}>
+              Start (inclusive)
+              <TextInput
+                disabled={!editable}
+                invalid={Boolean(boundsError)}
+                aria-describedby={boundsError ? randTsBoundsErrorId : undefined}
+                type="text"
+                placeholder="2024-01-01T00:00:00Z"
+                value={displayedRandTsStart}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setRandTsStartDraft({ source: fullDraftSourceKey, value: raw });
+                  const trimmed = raw.trim();
+                  if (trimmed.length > 0 && trimmed !== params?.start_timestamp) {
+                    onChange({
+                      ...params,
+                      start_timestamp: trimmed,
+                    });
+                  }
+                }}
+                onBlur={() => {
+                  const trimmed = displayedRandTsStart.trim();
+                  if (trimmed.length > 0) {
+                    setRandTsStartDraft(null);
+                    if (trimmed !== params?.start_timestamp) {
+                      onChange({
+                        ...params,
+                        start_timestamp: trimmed,
+                      });
+                    }
+                  }
+                }}
+                className={tsInputClass}
+              />
+            </label>
+            <label className={labelClass}>
+              End (exclusive)
+              <TextInput
+                disabled={!editable}
+                invalid={Boolean(boundsError)}
+                aria-describedby={boundsError ? randTsBoundsErrorId : undefined}
+                type="text"
+                placeholder="2026-01-01T00:00:00Z"
+                value={displayedRandTsEnd}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setRandTsEndDraft({ source: fullDraftSourceKey, value: raw });
+                  const trimmed = raw.trim();
+                  if (trimmed.length > 0 && trimmed !== params?.end_timestamp) {
+                    onChange({
+                      ...params,
+                      end_timestamp: trimmed,
+                    });
+                  }
+                }}
+                onBlur={() => {
+                  const trimmed = displayedRandTsEnd.trim();
+                  if (trimmed.length > 0) {
+                    setRandTsEndDraft(null);
+                    if (trimmed !== params?.end_timestamp) {
+                      onChange({
+                        ...params,
+                        end_timestamp: trimmed,
+                      });
+                    }
+                  }
+                }}
+                className={tsInputClass}
+              />
+            </label>
+          </div>
+          <FieldError id={randTsBoundsErrorId} error={boundsError} live="polite" />
+        </div>
+        {!compact && (
+          <p className="text-[11px] text-slate-500 leading-snug">
+            Auto-adapts to Date, Time, or Timestamp column precision.
+          </p>
+        )}
+        <ConsistentControlSection
+          action="random_timestamp"
           params={params}
           compact={compact}
           compactLabel="Consistent (keyed)"
