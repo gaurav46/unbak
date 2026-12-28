@@ -27307,7 +27307,7 @@ impl MetadataStore for InMemoryStore {
                         && inner
                             .partition_counts_by_run
                             .get(&run_id)
-                            .is_some_and(|counts| counts.leased > 0)
+                            .is_none_or(|c| c.leased > 0)
                         && let Some(entries) = inner.partitions_by_run.get(&run_id)
                     {
                         for (_, part_row_id) in entries {
@@ -73002,6 +73002,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(4),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -73098,6 +73100,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(4),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -73231,6 +73235,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(4),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -73345,6 +73351,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(2),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -73418,6 +73426,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(2),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
