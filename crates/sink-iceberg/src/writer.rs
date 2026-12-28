@@ -10,13 +10,14 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use arrow_array::{Array, Float32Array, Float64Array, RecordBatch};
 use arrow_schema::{DataType, Schema, SchemaRef};
-use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
 use tokio::sync::{mpsc, oneshot};
 use unbak_core::{BudgetPermit, Ctx, Error, PartitionId, Result};
+use unbak_types::LOGICAL_TYPE_METADATA_KEY;
 
 use crate::metadata::{ColumnMetric, DataFileEntry, create_unique_tmp_path};
 use crate::type_mapper::{IcebergSchema, IcebergTypeMapper, sanitize_run_id_segment};
@@ -1338,7 +1339,17 @@ fn schema_guarantees_annotated_compatibility(annotated: &Schema, input: &Schema)
             .iter()
             .zip(input.fields().iter())
             .all(|(exp, act)| {
-                exp.data_type() == act.data_type() && (exp.is_nullable() || !act.is_nullable())
+                exp.name() == act.name()
+                    && exp.data_type() == act.data_type()
+                    && (exp.is_nullable() || !act.is_nullable())
+                    && exp.metadata().get(LOGICAL_TYPE_METADATA_KEY)
+                        == act.metadata().get(LOGICAL_TYPE_METADATA_KEY)
+                    && act
+                        .metadata()
+                        .get(PARQUET_FIELD_ID_META_KEY)
+                        .is_none_or(|act_id| {
+                            exp.metadata().get(PARQUET_FIELD_ID_META_KEY) == Some(act_id)
+                        })
             })
 }
 
@@ -2901,5 +2912,131 @@ mod tests {
         assert!(!writer.has_active_file());
         assert_eq!(budget.stats().in_use, 0);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schema_compatibility_requires_matching_names_and_field_id_metadata() {
+        let (dir, schema_a, iceberg_schema, pid, _budget, opts) =
+            float_cache_test_fixture("name-meta");
+        let mut writer = PartitionParquetWriter::new(
+            &dir,
+            "writer-cache-name-meta",
+            &pid,
+            schema_a.as_ref(),
+            &iceberg_schema,
+            opts,
+        )
+        .expect("writer");
+        let metric = || {
+            LogicalType::Float64
+                .to_arrow_field("metric", true)
+                .expect("metric")
+        };
+
+        assert!(schema_guarantees_annotated_compatibility(
+            &writer.annotated_schema,
+            &schema_a
+        ));
+        assert!(schema_guarantees_annotated_compatibility(
+            &writer.annotated_schema,
+            &writer.annotated_schema
+        ));
+
+        // Mismatched field name must not be cached.
+        let renamed = Arc::new(Schema::new(vec![
+            LogicalType::Int64
+                .to_arrow_field("other_id", false)
+                .expect("other_id"),
+            metric(),
+        ]));
+        assert!(!schema_guarantees_annotated_compatibility(
+            &writer.annotated_schema,
+            &renamed
+        ));
+        let renamed_batch = RecordBatch::try_new(
+            renamed,
+            vec![
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(Float64Array::from(vec![Some(1.0)])),
+            ],
+        )
+        .expect("renamed_batch");
+        let _ = writer
+            .prepare_annotated_batch(renamed_batch)
+            .expect("slow path still re-wraps renamed batch");
+        assert!(writer.last_validated_input_schema.is_none());
+
+        // Unexpected logical type metadata or conflicting PARQUET:field_id must not be cached.
+        for (key, val) in [
+            (LOGICAL_TYPE_METADATA_KEY, "uuid"),
+            (PARQUET_FIELD_ID_META_KEY, "999"),
+        ] {
+            let mut meta = schema_a.field(0).metadata().clone();
+            meta.insert(key.to_owned(), val.to_owned());
+            let bad = Schema::new(vec![
+                arrow_schema::Field::new("id", DataType::Int64, false).with_metadata(meta),
+                metric(),
+            ]);
+            assert!(!schema_guarantees_annotated_compatibility(
+                &writer.annotated_schema,
+                &bad
+            ));
+        }
+
+        // Valid matching schema is cached.
+        let valid_batch = RecordBatch::try_new(
+            Arc::clone(&schema_a),
+            vec![
+                Arc::new(Int64Array::from(vec![2])),
+                Arc::new(Float64Array::from(vec![Some(2.0)])),
+            ],
+        )
+        .expect("valid_batch");
+        let _ = writer
+            .prepare_annotated_batch(valid_batch)
+            .expect("valid batch");
+        assert!(
+            writer
+                .last_validated_input_schema
+                .as_ref()
+                .is_some_and(|cached| Arc::ptr_eq(cached, &schema_a))
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schema_compatibility_requires_matching_logical_type_metadata() {
+        let uuid_schema = Arc::new(Schema::new(vec![
+            LogicalType::Uuid.to_arrow_field("id", false).expect("uuid"),
+        ]));
+        let uuid_iceberg = IcebergTypeMapper
+            .build_iceberg_schema(
+                &TargetSchema {
+                    table: TableId::new("dbo", "writer_cache_uuid"),
+                    arrow_schema: Arc::clone(&uuid_schema),
+                    primary_key: vec!["id".to_owned()],
+                    destination_naming: None,
+                },
+                WriteMode::Raw,
+            )
+            .expect("uuid iceberg schema");
+        let uuid_annotated = IcebergTypeMapper::annotate_arrow_schema_with_field_ids(
+            uuid_schema.as_ref(),
+            &uuid_iceberg,
+        )
+        .expect("uuid annotated");
+        let plain_fixed16 = Schema::new(vec![arrow_schema::Field::new(
+            "id",
+            DataType::FixedSizeBinary(16),
+            false,
+        )]);
+        assert!(schema_guarantees_annotated_compatibility(
+            &uuid_annotated,
+            &uuid_schema
+        ));
+        assert!(!schema_guarantees_annotated_compatibility(
+            &uuid_annotated,
+            &plain_fixed16
+        ));
     }
 }
