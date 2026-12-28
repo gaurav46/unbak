@@ -2,8 +2,9 @@ import { useState } from 'react';
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
-import type { TransformParams } from '../api/types';
+import type { SecretRef, TransformParams } from '../api/types';
 import {
+  KeyReferenceField,
   LeafTransformParamsEditor,
   type LeafTransformParamsEditorProps,
   type TableColumnOption,
@@ -722,6 +723,125 @@ describe('LeafTransformParamsEditor', () => {
         replace: 'bar',
         use_regex: true,
       });
+    });
+  });
+
+  describe('KeyReferenceField aria-describedby and hint support', () => {
+    const sampleKeys: readonly SecretRef[] = [
+      {
+        id: 'key-1',
+        name: 'patient-token-key',
+        purpose: 'tokenization',
+        algorithm: 'hmac-sha256',
+        kek_id: 'kek-1',
+        version: 1,
+        created_at: '2026-01-01T00:00:00Z',
+        used_by: [],
+      },
+    ];
+
+    it('links hint and caller aria-describedby across QueryBackedSelect, fallback TextInput with error banner, and standalone TextInput', () => {
+      const { rerender } = render(
+        <div>
+          <p id="caller-note">Caller note</p>
+          <KeyReferenceField
+            id="preset-key"
+            label="Logical key name (optional)"
+            emptyOptionLabel="No default key"
+            placeholder="e.g. patient-token-key"
+            value=""
+            tokenizationKeys={sampleKeys}
+            canReadKeys={true}
+            editable={true}
+            hint="Preserved when Consistent mode is enabled"
+            aria-describedby="caller-note"
+            onChange={vi.fn()}
+          />
+        </div>,
+      );
+
+      const select = screen.getByLabelText('Logical key name (optional)');
+      expect(select.tagName).toBe('SELECT');
+      expect(select).toHaveAttribute('aria-describedby', 'caller-note preset-key-hint');
+      expect(document.getElementById('preset-key-hint')).toHaveTextContent(
+        'Preserved when Consistent mode is enabled',
+      );
+      expect(select).toHaveAccessibleDescription(
+        'Caller note Preserved when Consistent mode is enabled',
+      );
+
+      // Query error -> renders fallback TextInput whose aria-describedby merges caller note, hint, and error banner ID.
+      rerender(
+        <div>
+          <p id="caller-note">Caller note</p>
+          <KeyReferenceField
+            id="preset-key"
+            label="Logical key name (optional)"
+            emptyOptionLabel="No default key"
+            placeholder="e.g. patient-token-key"
+            value="patient-token-key"
+            tokenizationKeys={[]}
+            canReadKeys={true}
+            keysQueryStatus={{ isLoading: false, error: new Error('Key service unavailable') }}
+            editable={true}
+            hint="Preserved when Consistent mode is enabled"
+            aria-describedby="caller-note"
+            onChange={vi.fn()}
+          />
+        </div>,
+      );
+
+      const fallbackInput = screen.getByLabelText('Logical key name (optional)');
+      expect(fallbackInput.tagName).toBe('INPUT');
+      const alert = screen.getByRole('alert');
+      expect(alert).toHaveAttribute('id', 'preset-key-error');
+      expect(fallbackInput).toHaveAttribute(
+        'aria-describedby',
+        'caller-note preset-key-hint preset-key-error',
+      );
+
+      // Standalone TextInput (canReadKeys=false, no keys).
+      rerender(
+        <div>
+          <p id="caller-note">Caller note</p>
+          <KeyReferenceField
+            id="preset-key"
+            label="Logical key name (optional)"
+            emptyOptionLabel="No default key"
+            placeholder="e.g. patient-token-key"
+            value=""
+            tokenizationKeys={[]}
+            canReadKeys={false}
+            editable={true}
+            hint="Preserved when Consistent mode is enabled"
+            aria-describedby="caller-note"
+            onChange={vi.fn()}
+          />
+        </div>,
+      );
+
+      const standaloneInput = screen.getByLabelText('Logical key name (optional)');
+      expect(standaloneInput.tagName).toBe('INPUT');
+      expect(standaloneInput).toHaveAttribute('aria-describedby', 'caller-note preset-key-hint');
+
+      // When hint and caller aria-describedby are omitted, no dangling aria-describedby is attached.
+      rerender(
+        <KeyReferenceField
+          id="preset-key"
+          label="Logical key name (optional)"
+          emptyOptionLabel="No default key"
+          placeholder="e.g. patient-token-key"
+          value=""
+          tokenizationKeys={sampleKeys}
+          canReadKeys={true}
+          editable={true}
+          onChange={vi.fn()}
+        />,
+      );
+
+      const plainSelect = screen.getByLabelText('Logical key name (optional)');
+      expect(plainSelect).not.toHaveAttribute('aria-describedby');
+      expect(document.getElementById('preset-key-hint')).toBeNull();
     });
   });
 });

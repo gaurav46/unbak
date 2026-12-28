@@ -22,6 +22,7 @@ import {
   TextInput,
   focusFieldById,
   focusFirstCheckbox,
+  mergeDescribedBy,
 } from './FormControls';
 
 describe('FormControls', () => {
@@ -969,6 +970,66 @@ describe('FormControls', () => {
     expect(alert).toHaveAttribute('id', 'backup-uri-error');
     expect(alert).toHaveTextContent('Backup URI must use a supported scheme.');
     expect(alert.querySelector('svg')).toHaveAttribute('aria-hidden', 'true');
+  });
+
+  it('merges and deduplicates aria-describedby tokens with mergeDescribedBy', () => {
+    expect(mergeDescribedBy()).toBeUndefined();
+    expect(mergeDescribedBy(undefined, null, false, '', '   ')).toBeUndefined();
+    expect(mergeDescribedBy('a', 'b c', 'a  c  d', false, undefined)).toBe('a b c d');
+  });
+
+  it('supports inline/row layouts, hintTestId, multi-part hintTrailing, and omits aria-describedby when hint is absent', () => {
+    const { rerender } = render(
+      <FormField
+        id="triage-note"
+        layout="inline"
+        srOnlyLabel
+        label="Bulk triage note"
+        hint="No PHI · max 1,024 bytes"
+        hintTestId="triage-hint"
+      >
+        {(fieldProps) => <TextInput {...fieldProps} />}
+      </FormField>,
+    );
+
+    const inlineInput = screen.getByLabelText('Bulk triage note');
+    expect(inlineInput).toHaveAttribute('aria-describedby', 'triage-note-hint');
+    const inlineHint = screen.getByTestId('triage-hint');
+    expect(inlineHint.tagName).toBe('SPAN');
+    expect(inlineHint).toHaveAttribute('id', 'triage-note-hint');
+    expect(inlineInput).toHaveAccessibleDescription('No PHI · max 1,024 bytes');
+
+    rerender(
+      <FormField id="comment-field" hint="Shown in exports" hintTrailing="0/500">
+        {(fieldProps) => <TextArea {...fieldProps} aria-label="Column comment" />}
+      </FormField>,
+    );
+
+    const area = screen.getByLabelText('Column comment');
+    expect(area).toHaveAttribute(
+      'aria-describedby',
+      'comment-field-hint comment-field-hint-trailing',
+    );
+    const primaryHint = document.getElementById('comment-field-hint');
+    const trailingHint = document.getElementById('comment-field-hint-trailing');
+    expect(primaryHint).toHaveTextContent('Shown in exports');
+    expect(trailingHint).toHaveTextContent('0/500');
+    expect(trailingHint).not.toHaveAttribute('aria-live');
+    expect(area).toHaveAccessibleDescription('Shown in exports 0/500');
+
+    rerender(
+      <FormField id="action-row" layout="row" label="Transform action" hint={undefined}>
+        {(fieldProps) => (
+          <Select {...fieldProps}>
+            <option value="keep">Keep</option>
+          </Select>
+        )}
+      </FormField>,
+    );
+
+    const select = screen.getByLabelText('Transform action');
+    expect(select).not.toHaveAttribute('aria-describedby');
+    expect(document.getElementById('action-row-hint')).toBeNull();
   });
 
   it('renders FieldError in alert mode (conditional) and polite mode (stably mounted)', () => {

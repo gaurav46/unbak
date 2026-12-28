@@ -26,7 +26,14 @@ import {
   SIMPLE_CAST_TYPES,
 } from '../lib/transformParams';
 import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
-import { Checkbox, FieldError, FormField, Select, TextInput } from './FormControls';
+import {
+  Checkbox,
+  FieldError,
+  FormField,
+  Select,
+  TextInput,
+  mergeDescribedBy,
+} from './FormControls';
 import { QueryBackedSelect, type PickerQueryStatus } from './PickerQueryState';
 
 type TemporalGeneralizeModeKey =
@@ -130,6 +137,11 @@ export interface KeyReferenceFieldProps {
   editable: boolean;
   compact?: boolean;
   showUnregisteredBadge?: boolean;
+  /** Optional helper text rendered below the control and linked via `aria-describedby`. */
+  hint?: ReactNode;
+  hintClassName?: string;
+  /** Additional external element ID(s) to merge into `aria-describedby`. */
+  'aria-describedby'?: string;
   onChange: (nextKey: string | null) => void;
 }
 
@@ -145,6 +157,9 @@ export function KeyReferenceField({
   editable,
   compact = false,
   showUnregisteredBadge = false,
+  hint,
+  hintClassName,
+  'aria-describedby': ariaDescribedBy,
   onChange,
 }: KeyReferenceFieldProps) {
   const generatedId = useId();
@@ -153,6 +168,12 @@ export function KeyReferenceField({
   const useSelect = canReadKeys || tokenizationKeys.length > 0;
   const isUnregistered =
     useSelect && trimmedValue.length > 0 && !tokenizationKeys.some((k) => k.name === trimmedValue);
+  const hasHint = hint !== undefined && hint !== null && hint !== false && hint !== '';
+  const hintId = `${controlId}-hint`;
+  const hasKeysQueryError = Boolean(!keysQueryStatus?.isLoading && keysQueryStatus?.error);
+  const errorBannerId = hasKeysQueryError ? `${controlId}-error` : undefined;
+  const describedBy = mergeDescribedBy(ariaDescribedBy, hasHint && hintId);
+  const fallbackDescribedBy = mergeDescribedBy(describedBy, errorBannerId);
 
   return (
     <div className={compact ? 'space-y-1' : 'space-y-1.5'}>
@@ -176,6 +197,8 @@ export function KeyReferenceField({
       {useSelect ? (
         <QueryBackedSelect
           id={controlId}
+          aria-describedby={describedBy}
+          errorId={errorBannerId}
           isLoading={keysQueryStatus?.isLoading}
           error={keysQueryStatus?.error}
           isFetching={keysQueryStatus?.isFetching}
@@ -185,6 +208,7 @@ export function KeyReferenceField({
           fallbackContent={
             <TextInput
               id={controlId}
+              aria-describedby={fallbackDescribedBy}
               disabled={!editable}
               value={value ?? ''}
               onChange={(e) => onChange(e.target.value || null)}
@@ -216,6 +240,7 @@ export function KeyReferenceField({
       ) : (
         <TextInput
           id={controlId}
+          aria-describedby={describedBy}
           disabled={!editable}
           value={value ?? ''}
           onChange={(e) => onChange(e.target.value || null)}
@@ -226,6 +251,11 @@ export function KeyReferenceField({
               : 'w-full rounded-md px-2.5 py-1.5 font-mono text-xs'
           }
         />
+      )}
+      {hasHint && (
+        <p id={hintId} className={`text-[11px] text-slate-500 ${hintClassName ?? ''}`.trim()}>
+          {hint}
+        </p>
       )}
     </div>
   );

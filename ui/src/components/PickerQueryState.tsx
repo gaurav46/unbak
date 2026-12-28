@@ -1,6 +1,6 @@
 import { useCallback, useId, useMemo, useRef, type ReactNode, type RefObject } from 'react';
 import { LoaderCircle } from 'lucide-react';
-import { Select, type SelectProps } from './FormControls';
+import { Select, mergeDescribedBy, type SelectProps } from './FormControls';
 import { LoadingStatus } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
 
@@ -169,6 +169,8 @@ export interface QueryBackedSelectProps extends SelectProps, PickerQueryStatus {
   errorTitle?: string;
   /** Fallback detail message when `error` has no readable message. */
   errorFallback?: string;
+  /** Optional DOM `id` applied to the compact `QueryErrorBanner` for `aria-describedby` wiring. */
+  errorId?: string;
   /** Empty-state view rendered only when `!isLoading && !error && isEmpty`. */
   emptyContent?: ReactNode;
   /** Optional fallback control rendered above the compact error banner when the lookup fails. */
@@ -201,6 +203,7 @@ export function QueryBackedSelect({
   loadingLabel,
   errorTitle,
   errorFallback,
+  errorId,
   emptyContent,
   fallbackContent,
   stateClassName,
@@ -245,6 +248,8 @@ export function QueryBackedSelect({
 
   const isErrorWithFallback = !isLoading && Boolean(error) && fallbackContent !== undefined;
   const isEmptyWithContent = !isLoading && !error && Boolean(isEmpty) && emptyContent !== undefined;
+  const errorBannerId =
+    !isLoading && Boolean(error) ? (errorId ?? `${generatedId}-error`) : undefined;
 
   if (isErrorWithFallback || isEmptyWithContent) {
     return (
@@ -257,6 +262,7 @@ export function QueryBackedSelect({
         loadingLabel={resolvedLoadingLabel}
         errorTitle={errorTitle}
         errorFallback={errorFallback}
+        errorId={errorBannerId}
         emptyContent={emptyContent}
         fallbackContent={fallbackContent}
         className={stateClassName}
@@ -271,10 +277,9 @@ export function QueryBackedSelect({
   }
 
   const isDisabledError = !isLoading && Boolean(error);
-  const errorBannerId = isDisabledError ? `${generatedId}-error` : undefined;
   const effectiveDescribedBy = isDisabledError
-    ? [ariaDescribedBy, errorBannerId].filter(Boolean).join(' ') || undefined
-    : ariaDescribedBy;
+    ? mergeDescribedBy(ariaDescribedBy, errorBannerId)
+    : mergeDescribedBy(ariaDescribedBy);
   const isPlaceholder = Boolean(isLoading) || isDisabledError;
   const selectClassName =
     className && /\bw-full\b/.test(className) ? className : `w-full ${className ?? ''}`.trim();

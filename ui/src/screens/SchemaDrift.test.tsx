@@ -67,11 +67,15 @@ describe('Schema drift ledger UI', () => {
     const pronounsRow = (await screen.findByText('preferred_pronouns')).closest('tr');
     expect(pronounsRow).not.toBeNull();
     await user.click(within(pronounsRow!).getByRole('button', { name: /^acknowledge$/i }));
-    expect(within(pronounsRow!).getByText(/do not include phi/i)).toBeInTheDocument();
-    await user.type(
-      within(pronounsRow!).getByLabelText(/acknowledgement note for preferred_pronouns/i),
-      'Verified non-PHI display field',
+    const inlineHint = within(pronounsRow!).getByText(/do not include phi/i);
+    expect(inlineHint).toBeInTheDocument();
+    const inlineNoteInput = within(pronounsRow!).getByLabelText(
+      /acknowledgement note for preferred_pronouns/i,
     );
+    expect(inlineHint.id).toBeTruthy();
+    expect(inlineNoteInput).toHaveAttribute('aria-describedby', inlineHint.id);
+    expect(inlineNoteInput).toHaveAccessibleDescription('Do not include PHI. Max 1,024 bytes.');
+    await user.type(inlineNoteInput, 'Verified non-PHI display field');
     await user.click(within(pronounsRow!).getByRole('button', { name: /^confirm$/i }));
 
     await waitFor(() => {
@@ -477,7 +481,13 @@ describe('Schema drift ledger UI', () => {
     // Selecting only the already-acknowledged row disables Acknowledge (0).
     await user.click(screen.getByLabelText(/select dbo\.encounters telehealth_url/i));
     const bulkBar = screen.getByTestId('bulk-triage-bar');
-    expect(bulkBar).toHaveTextContent('Blank keeps existing notes');
+    const bulkHint = within(bulkBar).getByText(/blank keeps existing notes/i);
+    const bulkInput = within(bulkBar).getByLabelText(/bulk triage note/i);
+    expect(bulkHint.id).toBeTruthy();
+    expect(bulkInput).toHaveAttribute('aria-describedby', bulkHint.id);
+    expect(bulkInput).toHaveAccessibleDescription(
+      'Blank keeps existing notes · No PHI · max 1,024 bytes',
+    );
     expect(within(bulkBar).getByRole('button', { name: /^acknowledge \(0\)$/i })).toBeDisabled();
     expect(within(bulkBar).getByRole('button', { name: /^mark resolved \(1\)$/i })).toBeEnabled();
 

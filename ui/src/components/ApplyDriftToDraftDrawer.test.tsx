@@ -372,29 +372,32 @@ describe('ApplyDriftToDraftDrawer (server-authoritative preview rules)', () => {
     // Direct PHI & Possible PHI (Free Text): disable Keep, Generalize, Cast.
     expect(ssnSelect).toHaveValue('tokenize');
     expect(disabledOptionValues(ssnSelect)).toEqual(['generalize', 'cast', 'keep']);
-    expect(within(dialog).getByTestId('apply-drift-blocked-note-ssn')).toHaveTextContent(
-      'Blocked in lower-env: Keep, Generalize, Cast',
-    );
+    const ssnNote = within(dialog).getByTestId('apply-drift-blocked-note-ssn');
+    expect(ssnNote).toHaveTextContent('Blocked in lower-env: Keep, Generalize, Cast');
+    expect(ssnNote.id).toBeTruthy();
+    expect(ssnSelect).toHaveAttribute('aria-describedby', ssnNote.id);
+    expect(ssnSelect).toHaveAccessibleDescription('Blocked in lower-env: Keep, Generalize, Cast');
 
     expect(notesSelect).toHaveValue('drop');
     expect(disabledOptionValues(notesSelect)).toEqual(['generalize', 'cast', 'keep']);
-    expect(within(dialog).getByTestId('apply-drift-blocked-note-clinical_notes')).toHaveTextContent(
-      'Blocked in lower-env: Keep, Generalize, Cast',
-    );
+    const notesNote = within(dialog).getByTestId('apply-drift-blocked-note-clinical_notes');
+    expect(notesNote).toHaveTextContent('Blocked in lower-env: Keep, Generalize, Cast');
+    expect(notesSelect).toHaveAttribute('aria-describedby', notesNote.id);
 
     // Secret: disable Keep, Redact, Generalize, Cast.
     expect(secretSelect).toHaveValue('drop');
     expect(disabledOptionValues(secretSelect)).toEqual(['redact', 'generalize', 'cast', 'keep']);
-    expect(within(dialog).getByTestId('apply-drift-blocked-note-signing_secret')).toHaveTextContent(
-      'Blocked in lower-env: Keep, Redact, Generalize, Cast',
-    );
+    const secretNote = within(dialog).getByTestId('apply-drift-blocked-note-signing_secret');
+    expect(secretNote).toHaveTextContent('Blocked in lower-env: Keep, Redact, Generalize, Cast');
+    expect(secretSelect).toHaveAttribute('aria-describedby', secretNote.id);
 
     // PII: Keep (pass-through) stays enabled; username & hostname default to Tokenize; first_name defaults to Fake.
     expect(usernameSelect).toHaveValue('tokenize');
     expect(disabledOptionValues(usernameSelect)).toEqual([]);
-    expect(within(dialog).getByTestId('apply-drift-blocked-note-username')).toHaveTextContent(
-      'All transforms allowed in lower-env',
-    );
+    const usernameNote = within(dialog).getByTestId('apply-drift-blocked-note-username');
+    expect(usernameNote).toHaveTextContent('All transforms allowed in lower-env');
+    expect(usernameSelect).toHaveAttribute('aria-describedby', usernameNote.id);
+    expect(usernameSelect).toHaveAccessibleDescription('All transforms allowed in lower-env');
     expect(hostnameSelect).toHaveValue('tokenize');
     expect(disabledOptionValues(hostnameSelect)).toEqual([]);
     expect(firstNameSelect).toHaveValue('fake');
@@ -604,6 +607,8 @@ describe('ApplyDriftToDraftDrawer (server-authoritative preview rules)', () => {
         'Default transform for dbo.tbl_0000.col_0_0',
       );
       expect(firstSelect.value).toBe('keep');
+      expect(firstSelect).not.toHaveAttribute('aria-describedby');
+      expect(within(previewRegion).queryByTestId('apply-drift-blocked-note-col_0_0')).toBeNull();
       fireEvent.change(firstSelect, { target: { value: 'redact' } });
       expect(firstSelect.value).toBe('redact');
       expect(labelSpy).toHaveBeenCalledTimes(1);

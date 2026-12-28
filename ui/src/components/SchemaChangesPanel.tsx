@@ -56,7 +56,15 @@ import { ApplyDriftToDraftDrawer } from './ApplyDriftToDraftDrawer';
 import { AsyncSection } from './AsyncSection';
 import { DetailPopover } from './DetailPopover';
 import { EmptyState } from './EmptyState';
-import { ActionButton, Checkbox, OutlinedButton, Select, TextInput, Heading } from './FormControls';
+import {
+  ActionButton,
+  Checkbox,
+  FormField,
+  OutlinedButton,
+  Select,
+  TextInput,
+  Heading,
+} from './FormControls';
 import { InlineDisclosure } from './InlineDisclosure';
 import { LiveStatusRegion, LoadingStatus, restoreFocusOrFallback } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
@@ -1411,20 +1419,26 @@ function BulkTriageBar({
               <span className="ml-1.5 text-slate-600">({selectionBreakdownParts.join(' · ')})</span>
             )}
           </div>
-          <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
-            <TextInput
-              type="text"
-              aria-label="Bulk triage note"
-              value={bulkNote}
-              disabled={isBulkPending}
-              onChange={(e) => setBulkNote(e.target.value)}
-              placeholder="Optional triage note for selected changes…"
-              className="w-full sm:w-64 rounded-md px-3 py-1.5 text-xs"
-            />
-            <span className="text-[11px] text-slate-600 whitespace-nowrap">
-              Blank keeps existing notes · No PHI · max 1,024 bytes
-            </span>
-          </div>
+          <FormField
+            layout="inline"
+            srOnlyLabel
+            label="Bulk triage note"
+            hint="Blank keeps existing notes · No PHI · max 1,024 bytes"
+            hintClassName="whitespace-nowrap"
+            className="flex flex-wrap items-center gap-2 min-w-0 flex-1"
+          >
+            {(controlProps) => (
+              <TextInput
+                {...controlProps}
+                type="text"
+                value={bulkNote}
+                disabled={isBulkPending}
+                onChange={(e) => setBulkNote(e.target.value)}
+                placeholder="Optional triage note for selected changes…"
+                className="w-full sm:w-64 rounded-md px-3 py-1.5 text-xs"
+              />
+            )}
+          </FormField>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -1613,27 +1627,36 @@ function InlineTriageForm({
       <span className="text-[11px] font-semibold text-slate-700">
         {targetStatus === 'acknowledged' ? 'Acknowledge change' : 'Mark change resolved'}
       </span>
-      <TextInput
-        ref={triageNoteInputRef}
-        type="text"
-        aria-label={
+      <FormField
+        layout="inline"
+        srOnlyLabel
+        label={
           targetStatus === 'acknowledged'
             ? `Acknowledgement note for ${targetLabel}`
             : `Resolution note for ${targetLabel}`
         }
-        value={triageNote}
-        onChange={(e) => setTriageNote(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key === 'Escape' && !isPending) {
-            e.preventDefault();
-            e.stopPropagation();
-            onCancel();
-          }
-        }}
-        placeholder="Optional triage note…"
-        className="w-full rounded-md px-2 py-1 text-xs"
-      />
-      <span className="text-[11px] text-slate-600">Do not include PHI. Max 1,024 bytes.</span>
+        hint="Do not include PHI. Max 1,024 bytes."
+        className="w-full flex flex-col items-end gap-1.5"
+      >
+        {(controlProps) => (
+          <TextInput
+            {...controlProps}
+            ref={triageNoteInputRef}
+            type="text"
+            value={triageNote}
+            onChange={(e) => setTriageNote(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape' && !isPending) {
+                e.preventDefault();
+                e.stopPropagation();
+                onCancel();
+              }
+            }}
+            placeholder="Optional triage note…"
+            className="w-full rounded-md px-2 py-1 text-xs"
+          />
+        )}
+      </FormField>
       <div className="flex items-center gap-1.5">
         <ActionButton
           tone="outlined-primary"

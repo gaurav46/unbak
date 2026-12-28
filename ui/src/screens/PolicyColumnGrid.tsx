@@ -33,7 +33,14 @@ import type {
   TransformPresetRecord,
 } from '../api/types';
 import { ActionGuardrailField } from '../components/ActionGuardrailField';
-import { ActionButton, Checkbox, Select, TextArea, TextInput } from '../components/FormControls';
+import {
+  ActionButton,
+  Checkbox,
+  FormField,
+  Select,
+  TextArea,
+  TextInput,
+} from '../components/FormControls';
 import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
 import type { PickerQueryStatus } from '../components/PickerQueryState';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
@@ -535,22 +542,25 @@ function ColumnCommentPopover({
 
       {target.editable ? (
         <>
-          <TextArea
-            ref={textareaRef}
-            aria-label={`Comment for ${targetLabel}`}
-            rows={3}
-            maxLength={MAX_POLICY_COLUMN_COMMENT_LEN}
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            placeholder="Document why this column is allowed or masked…"
-            className="w-full resize-none rounded-lg px-2.5 py-2 text-xs leading-relaxed"
-          />
-          <div className="mt-1.5 mb-2.5 flex items-center justify-between gap-2 text-[11px] text-slate-600">
-            <span>Shown in version diff and privacy report exports</span>
-            <span className="shrink-0 tabular-nums">
-              {Array.from(draft).length}/{MAX_POLICY_COLUMN_COMMENT_LEN}
-            </span>
-          </div>
+          <FormField
+            hint="Shown in version diff and privacy report exports"
+            hintTrailing={`${Array.from(draft).length}/${MAX_POLICY_COLUMN_COMMENT_LEN}`}
+            hintContainerClassName="mb-2.5"
+          >
+            {(controlProps) => (
+              <TextArea
+                {...controlProps}
+                ref={textareaRef}
+                aria-label={`Comment for ${targetLabel}`}
+                rows={3}
+                maxLength={MAX_POLICY_COLUMN_COMMENT_LEN}
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+                placeholder="Document why this column is allowed or masked…"
+                className="w-full resize-none rounded-lg px-2.5 py-2 text-xs leading-relaxed"
+              />
+            )}
+          </FormField>
           <div className="flex items-center justify-end gap-2">
             <button
               type="button"
