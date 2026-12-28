@@ -14,8 +14,9 @@ pub use unbak_classify::{ColumnRule, ColumnTypeClass, RulePack};
 pub use unbak_core::DestinationNamespaceMode;
 pub use unbak_keys::PqcEncryptedEnvelope;
 pub use unbak_policy::{
-    CustomCategoryValue, FakeKind, FiniteF64, GeneralizeMode, IncrementalWriteStrategy,
-    NoMatchFallback, NoiseMode, NullReferenceBehavior, ParseErrorFallback,
+    CustomCategoryValue, FakeKind, FiniteF64, GeneralizeMode, IncrementalReplicationMethod,
+    IncrementalWriteStrategy, NoMatchFallback, NoiseMode, NullReferenceBehavior,
+    ParseErrorFallback, WalDeleteMode,
 };
 use unbak_types::LogicalType;
 
@@ -3450,14 +3451,22 @@ impl TableMode {
     }
 }
 
-/// Incremental watermark synchronization configuration on a [`PolicyTableRule`].
+/// Incremental synchronization configuration on a [`PolicyTableRule`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PolicyIncrementalConfig {
-    /// Monotonic source column tracked as the incremental watermark.
+    /// Incremental capture method (`watermark` column or PostgreSQL `wal_cdc`).
+    #[serde(default)]
+    pub replication_method: IncrementalReplicationMethod,
+    /// Monotonic source column tracked as the incremental watermark (required for `watermark`,
+    /// optional/empty for `wal_cdc`).
+    #[serde(default)]
     pub watermark_column: String,
     /// Destination write strategy (`upsert` by primary key or `append_only`).
     #[serde(default)]
     pub write_strategy: IncrementalWriteStrategy,
+    /// Delete propagation mode when `replication_method == wal_cdc` (`tombstone` or `hard_delete`).
+    #[serde(default)]
+    pub delete_mode: WalDeleteMode,
     /// Optional overlap lookback window in seconds subtracted from timestamp/date watermarks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lookback_seconds: Option<u64>,
@@ -4523,6 +4532,21 @@ pub struct TableWatermark {
     /// Actor subject that reset this watermark, if applicable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_by: Option<String>,
+    /// Incremental replication method associated with this checkpoint (`watermark` or `wal_cdc`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replication_method: Option<IncrementalReplicationMethod>,
+    /// Last committed PostgreSQL WAL LSN in canonical `X/Y` format (value-free, ADR 0006/0008).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committed_lsn: Option<String>,
+    /// Observed PostgreSQL logical replication slot lag in bytes at the last run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_lag_bytes: Option<u64>,
+    /// PostgreSQL logical replication slot name associated with this checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replication_slot: Option<String>,
+    /// PostgreSQL logical replication publication name associated with this checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication_name: Option<String>,
 }
 
 /// Response envelope for `GET /api/pipelines/{id}/watermarks`.

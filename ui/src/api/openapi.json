@@ -3719,6 +3719,13 @@
         ],
         "type": "object"
       },
+      "IncrementalReplicationMethod": {
+        "enum": [
+          "watermark",
+          "wal_cdc"
+        ],
+        "type": "string"
+      },
       "IncrementalWriteStrategy": {
         "enum": [
           "upsert",
@@ -6008,12 +6015,18 @@
       },
       "PolicyIncrementalConfig": {
         "properties": {
+          "delete_mode": {
+            "$ref": "#/components/schemas/WalDeleteMode"
+          },
           "lookback_seconds": {
             "minimum": 0,
             "type": [
               "integer",
               "null"
             ]
+          },
+          "replication_method": {
+            "$ref": "#/components/schemas/IncrementalReplicationMethod"
           },
           "watermark_column": {
             "type": "string"
@@ -6022,9 +6035,6 @@
             "$ref": "#/components/schemas/IncrementalWriteStrategy"
           }
         },
-        "required": [
-          "watermark_column"
-        ],
         "type": "object"
       },
       "PolicyPreviewRequest": {
@@ -9833,6 +9843,12 @@
       },
       "TableWatermark": {
         "properties": {
+          "committed_lsn": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "last_delta_rows": {
             "minimum": 0,
             "type": "integer"
@@ -9847,6 +9863,28 @@
           "pipeline_id": {
             "format": "uuid",
             "type": "string"
+          },
+          "publication_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "replication_method": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/IncrementalReplicationMethod"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "replication_slot": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "reset_at": {
             "format": "date-time",
@@ -9863,6 +9901,13 @@
           },
           "schema_name": {
             "type": "string"
+          },
+          "slot_lag_bytes": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "table_name": {
             "type": "string"
@@ -11654,6 +11699,13 @@
           "expires_at"
         ],
         "type": "object"
+      },
+      "WalDeleteMode": {
+        "enum": [
+          "tombstone",
+          "hard_delete"
+        ],
+        "type": "string"
       },
       "WebhookCustomHeader": {
         "additionalProperties": false,

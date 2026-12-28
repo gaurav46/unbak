@@ -1165,7 +1165,24 @@ function validateTableRule(
         error: `Invalid incremental config for table ${key}: expected an object or null.`,
       };
     }
-    if (!isNonEmptyString(raw.incremental.watermark_column)) {
+    const replicationMethod =
+      raw.incremental.replication_method === undefined
+        ? 'watermark'
+        : raw.incremental.replication_method === 'watermark' ||
+            raw.incremental.replication_method === 'wal_cdc'
+          ? raw.incremental.replication_method
+          : null;
+    if (replicationMethod === null) {
+      return {
+        ok: false,
+        error: `Invalid incremental.replication_method for table ${key}: expected "watermark" or "wal_cdc".`,
+      };
+    }
+    const rawWatermarkCol =
+      typeof raw.incremental.watermark_column === 'string'
+        ? raw.incremental.watermark_column.trim()
+        : '';
+    if (replicationMethod === 'watermark' && !rawWatermarkCol) {
       return {
         ok: false,
         error: `Invalid incremental.watermark_column for table ${key}: must be a non-empty string.`,
@@ -1182,6 +1199,19 @@ function validateTableRule(
       return {
         ok: false,
         error: `Invalid incremental.write_strategy for table ${key}: expected "upsert" or "append_only".`,
+      };
+    }
+    const deleteMode =
+      raw.incremental.delete_mode === undefined
+        ? 'tombstone'
+        : raw.incremental.delete_mode === 'tombstone' ||
+            raw.incremental.delete_mode === 'hard_delete'
+          ? raw.incremental.delete_mode
+          : null;
+    if (deleteMode === null) {
+      return {
+        ok: false,
+        error: `Invalid incremental.delete_mode for table ${key}: expected "tombstone" or "hard_delete".`,
       };
     }
     let lookbackSeconds: number | null | undefined;
@@ -1202,8 +1232,10 @@ function validateTableRule(
       lookbackSeconds = raw.incremental.lookback_seconds;
     }
     incremental = {
-      watermark_column: raw.incremental.watermark_column.trim(),
+      ...(replicationMethod !== 'watermark' ? { replication_method: replicationMethod } : {}),
+      watermark_column: rawWatermarkCol,
       write_strategy: writeStrategy,
+      ...(deleteMode !== 'tombstone' ? { delete_mode: deleteMode } : {}),
       ...(lookbackSeconds !== undefined ? { lookback_seconds: lookbackSeconds } : {}),
     };
   }

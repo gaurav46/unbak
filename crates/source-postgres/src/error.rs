@@ -135,6 +135,29 @@ pub enum PgSourceError {
         /// Safe, value-free explanation.
         detail: String,
     },
+
+    /// Malformed `pgoutput` logical replication wire message.
+    #[error("malformed pgoutput WAL message at byte offset {offset}: {reason}")]
+    MalformedWalMessage {
+        /// Byte offset within the `pgoutput` message payload.
+        offset: usize,
+        /// Safe, value-free explanation.
+        reason: String,
+    },
+
+    /// PostgreSQL logical replication preflight check failed (`wal_level`, privilege, or publication).
+    #[error("PostgreSQL WAL CDC preflight failed: {reason}")]
+    WalPreflightFailed {
+        /// Actionable, value-free diagnostic message.
+        reason: String,
+    },
+
+    /// Backend does not implement WAL logical replication methods.
+    #[error("PostgreSQL backend does not support WAL logical replication ({operation})")]
+    WalNotSupported {
+        /// Static operation name.
+        operation: &'static str,
+    },
 }
 
 impl From<PgSourceError> for CoreError {

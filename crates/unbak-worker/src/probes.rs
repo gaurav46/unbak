@@ -1408,7 +1408,7 @@ async fn execute_stage_two(
     match (lease.job.target_kind, spec.connector_kind.as_str()) {
         (ProbeJobTargetKind::Connection, "postgres") => {
             if let StageOneSession::Postgres(stream) = stage1_session {
-                probe_postgres_read_access(stream).await
+                probe_postgres_read_access(stream, &spec.config).await
             } else {
                 skipped_stage("Read Access")
             }
@@ -2133,7 +2133,10 @@ async fn probe_postgres_auth(
     }
 }
 
-async fn probe_postgres_read_access(mut stream: PgStream) -> ProbeStepResult {
+async fn probe_postgres_read_access(
+    mut stream: PgStream,
+    config: &serde_json::Value,
+) -> ProbeStepResult {
     let started = Instant::now();
     if let Err(err) = pg_run_simple_query(&mut stream, "SELECT 1").await {
         let _ = pg_send_message(&mut stream, b'X', &[]).await;
@@ -2161,13 +2164,195 @@ async fn probe_postgres_read_access(mut stream: PgStream) -> ProbeStepResult {
             ));
     }
 
+    let wal_checked = if let Some(failure) =
+        probe_postgres_wal_prerequisites(&mut stream, config, started).await
+    {
+        let _ = pg_send_message(&mut stream, b'X', &[]).await;
+        return failure;
+    } else {
+        extract_pg_wal_publication(config).is_some()
+    };
+
     let _ = pg_send_message(&mut stream, b'X', &[]).await;
+    let message = if wal_checked {
+        "Verified `SELECT 1`, schema visibility, and logical replication (`wal_level = logical`, `REPLICATION` privilege, publication)"
+            .to_owned()
+    } else {
+        "Verified `SELECT 1` and schema visibility on PostgreSQL".to_owned()
+    };
     ProbeStepResult {
         name: "Read Access".to_owned(),
         status: ProbeStepStatus::Pass,
-        message: "Verified `SELECT 1` and schema visibility on PostgreSQL".to_owned(),
+        message,
         hint: None,
         latency_ms: Some(elapsed_ms(started)),
+    }
+}
+
+fn extract_pg_wal_publication(config: &serde_json::Value) -> Option<&str> {
+    let obj = config.as_object()?;
+    let slot = obj
+        .get("replication_slot")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let pub_name = obj
+        .get("publication_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let _ = slot;
+    Some(pub_name)
+}
+
+async fn probe_postgres_wal_prerequisites(
+    stream: &mut PgStream,
+    config: &serde_json::Value,
+    started: Instant,
+) -> Option<ProbeStepResult> {
+    let pub_name = extract_pg_wal_publication(config)?;
+
+    // Ensure publication_name is a safe PostgreSQL identifier before interpolating into SQL.
+    let mut pub_bytes = pub_name.bytes();
+    let valid_pub = pub_name.len() <= 63
+        && pub_bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && pub_bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if !valid_pub {
+        return Some(fatal_step(
+            "Read Access",
+            started,
+            "Invalid PostgreSQL `publication_name` identifier".to_owned(),
+            Some("Use a valid PostgreSQL identifier (`[A-Za-z_][A-Za-z0-9_]{0,62}`).".to_owned()),
+        ));
+    }
+
+    match pg_run_simple_query_scalar(stream, "SHOW wal_level").await {
+        Ok(Some(level)) if level.trim().eq_ignore_ascii_case("logical") => {}
+        Ok(Some(level)) => {
+            return Some(fatal_step(
+                "Read Access",
+                started,
+                format!("PostgreSQL `wal_level` is `{level}` (required: `logical`)"),
+                Some(
+                    "Set `wal_level = logical` in postgresql.conf and restart PostgreSQL before enabling WAL CDC."
+                        .to_owned(),
+                ),
+            ));
+        }
+        Ok(None) => {
+            return Some(fatal_step(
+                "Read Access",
+                started,
+                "`SHOW wal_level` returned no rows".to_owned(),
+                Some("Verify the PostgreSQL server exposes `wal_level = logical`.".to_owned()),
+            ));
+        }
+        Err(err) => {
+            return Some(fatal_step(
+                "Read Access",
+                started,
+                format!("`SHOW wal_level` check failed: {err}"),
+                Some("Verify the PostgreSQL role can query server parameters.".to_owned()),
+            ));
+        }
+    }
+
+    match pg_run_simple_query_scalar(
+        stream,
+        "SELECT CASE WHEN rolreplication OR rolsuper THEN 't' ELSE 'f' END FROM pg_roles WHERE rolname = current_user",
+    )
+    .await
+    {
+        Ok(Some(flag)) if flag.trim().eq_ignore_ascii_case("t") => {}
+        Ok(_) => {
+            return Some(fatal_step(
+                "Read Access",
+                started,
+                "PostgreSQL role lacks `REPLICATION` privilege".to_owned(),
+                Some(
+                    "Grant logical replication privilege with `ALTER ROLE <user> WITH REPLICATION`."
+                        .to_owned(),
+                ),
+            ));
+        }
+        Err(err) => {
+            return Some(fatal_step(
+                "Read Access",
+                started,
+                format!("`REPLICATION` privilege check failed: {err}"),
+                Some(
+                    "Verify the PostgreSQL role can read `pg_roles` and has `REPLICATION` privilege."
+                        .to_owned(),
+                ),
+            ));
+        }
+    }
+
+    let pub_sql = format!("SELECT 1 FROM pg_publication WHERE pubname = '{pub_name}'");
+    match pg_run_simple_query_scalar(stream, &pub_sql).await {
+        Ok(Some(val)) if val.trim() == "1" => None,
+        Ok(_) => Some(fatal_step(
+            "Read Access",
+            started,
+            format!("PostgreSQL publication `{pub_name}` was not found"),
+            Some(format!(
+                "Create the publication with `CREATE PUBLICATION {pub_name} FOR TABLE ...` on the source database."
+            )),
+        )),
+        Err(err) => Some(fatal_step(
+            "Read Access",
+            started,
+            format!("Publication `{pub_name}` lookup failed: {err}"),
+            Some("Verify the PostgreSQL role can query `pg_publication`.".to_owned()),
+        )),
+    }
+}
+
+async fn pg_run_simple_query_scalar(
+    stream: &mut PgStream,
+    sql: &str,
+) -> std::result::Result<Option<String>, String> {
+    let mut payload = Vec::with_capacity(sql.len() + 1);
+    payload.extend_from_slice(sql.as_bytes());
+    payload.push(0);
+    pg_send_message(stream, b'Q', &payload).await?;
+    let mut query_error: Option<String> = None;
+    let mut first_cell: Option<String> = None;
+    let mut query_msgs = 0usize;
+    loop {
+        query_msgs += 1;
+        if query_msgs > MAX_PG_MESSAGES {
+            return Err("PostgreSQL query exceeded maximum protocol message limit".to_owned());
+        }
+        let (tag, body) = pg_read_message(stream).await?;
+        match tag {
+            b'D' if first_cell.is_none() => {
+                // DataRow: i16 column_count, then (i32 len, bytes[len]) per column.
+                if body.len() >= 6 {
+                    let ncols = i16::from_be_bytes([body[0], body[1]]);
+                    let cell_len = i32::from_be_bytes([body[2], body[3], body[4], body[5]]);
+                    if ncols >= 1 && cell_len >= 0 {
+                        let end = 6usize.saturating_add(usize::try_from(cell_len).unwrap_or(0));
+                        if end <= body.len() {
+                            first_cell = Some(String::from_utf8_lossy(&body[6..end]).into_owned());
+                        }
+                    }
+                }
+            }
+            b'E' => {
+                let (_, msg) = pg_parse_error_response(&body);
+                query_error = Some(msg);
+            }
+            b'Z' => {
+                if let Some(err) = query_error {
+                    return Err(err);
+                }
+                return Ok(first_cell);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -5396,5 +5581,127 @@ mod tests {
                 .iter()
                 .any(|q| q.starts_with("DROP TABLE IF EXISTS "))
         );
+    }
+
+    async fn spawn_mock_pg_wal_probe_server(
+        wal_level: &'static str,
+        has_replication: bool,
+        has_publication: bool,
+    ) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let write_msg = |tag: u8, payload: &[u8]| -> Vec<u8> {
+                let mut frame = Vec::with_capacity(5 + payload.len());
+                frame.push(tag);
+                let len = i32::try_from(4 + payload.len()).unwrap_or(4);
+                frame.extend_from_slice(&len.to_be_bytes());
+                frame.extend_from_slice(payload);
+                frame
+            };
+            let write_data_row = |cell: &str| -> Vec<u8> {
+                let mut body = Vec::new();
+                body.extend_from_slice(&1i16.to_be_bytes());
+                body.extend_from_slice(&(i32::try_from(cell.len()).unwrap_or(0)).to_be_bytes());
+                body.extend_from_slice(cell.as_bytes());
+                write_msg(b'D', &body)
+            };
+
+            loop {
+                let mut hdr = [0u8; 5];
+                if tokio::io::AsyncReadExt::read_exact(&mut socket, &mut hdr)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                let tag = hdr[0];
+                let len = i32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
+                let body_len = usize::try_from(len.saturating_sub(4)).unwrap_or(0);
+                let mut body = vec![0u8; body_len];
+                if body_len > 0
+                    && tokio::io::AsyncReadExt::read_exact(&mut socket, &mut body)
+                        .await
+                        .is_err()
+                {
+                    break;
+                }
+                if tag == b'X' {
+                    break;
+                }
+                if tag == b'Q' {
+                    let sql = String::from_utf8_lossy(&body)
+                        .trim_end_matches('\0')
+                        .to_owned();
+                    let mut resp = Vec::new();
+                    if sql == "SHOW wal_level" {
+                        resp.extend_from_slice(&write_data_row(wal_level));
+                    } else if sql.contains("pg_roles") {
+                        resp.extend_from_slice(&write_data_row(if has_replication {
+                            "t"
+                        } else {
+                            "f"
+                        }));
+                    } else if (sql.contains("pg_publication") && has_publication)
+                        || sql == "SELECT 1"
+                        || sql.contains("information_schema")
+                    {
+                        resp.extend_from_slice(&write_data_row("1"));
+                    }
+                    resp.extend_from_slice(&write_msg(b'Z', b"I"));
+                    let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, &resp).await;
+                }
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn postgres_wal_preflight_probe_verifies_wal_level_privilege_and_publication() {
+        let cfg = serde_json::json!({
+            "host": "127.0.0.1",
+            "database": "app",
+            "replication_slot": "unbak_orders_slot",
+            "publication_name": "unbak_pub",
+        });
+
+        // 1. All prerequisites satisfied -> Pass
+        let ok_addr = spawn_mock_pg_wal_probe_server("logical", true, true).await;
+        let ok_stream = PgStream::Plain(Box::new(
+            TcpStream::connect(ok_addr).await.expect("connect"),
+        ));
+        let ok_res = probe_postgres_read_access(ok_stream, &cfg).await;
+        assert_eq!(ok_res.status, ProbeStepStatus::Pass);
+        assert!(ok_res.message.contains("wal_level = logical"));
+
+        // 2. wal_level = replica -> Fatal
+        let bad_wal = spawn_mock_pg_wal_probe_server("replica", true, true).await;
+        let bad_wal_stream = PgStream::Plain(Box::new(
+            TcpStream::connect(bad_wal).await.expect("connect"),
+        ));
+        let bad_wal_res = probe_postgres_read_access(bad_wal_stream, &cfg).await;
+        assert_eq!(bad_wal_res.status, ProbeStepStatus::Fatal);
+        assert!(bad_wal_res.message.contains("wal_level"));
+
+        // 3. Missing REPLICATION privilege -> Fatal
+        let bad_priv = spawn_mock_pg_wal_probe_server("logical", false, true).await;
+        let bad_priv_stream = PgStream::Plain(Box::new(
+            TcpStream::connect(bad_priv).await.expect("connect"),
+        ));
+        let bad_priv_res = probe_postgres_read_access(bad_priv_stream, &cfg).await;
+        assert_eq!(bad_priv_res.status, ProbeStepStatus::Fatal);
+        assert!(bad_priv_res.message.contains("REPLICATION"));
+
+        // 4. Missing publication -> Fatal
+        let bad_pub = spawn_mock_pg_wal_probe_server("logical", true, false).await;
+        let bad_pub_stream = PgStream::Plain(Box::new(
+            TcpStream::connect(bad_pub).await.expect("connect"),
+        ));
+        let bad_pub_res = probe_postgres_read_access(bad_pub_stream, &cfg).await;
+        assert_eq!(bad_pub_res.status, ProbeStepStatus::Fatal);
+        assert!(bad_pub_res.message.contains("unbak_pub"));
     }
 }

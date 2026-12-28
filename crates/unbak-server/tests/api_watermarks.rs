@@ -241,9 +241,11 @@ async fn incremental_policy_validation_and_pipeline_watermark_api_lifecycle() {
     // 3. Reject Incremental table as FK subsetting target.
     let mut sub_inc_def = missing_inc_def.clone();
     sub_inc_def.tables[0].incremental = Some(PolicyIncrementalConfig {
+        replication_method: Default::default(),
         watermark_column: "updated_at".to_owned(),
         write_strategy: IncrementalWriteStrategy::Upsert,
         lookback_seconds: Some(300),
+        delete_mode: Default::default(),
     });
     sub_inc_def.subsetting = Some(PolicySubsettingConfig {
         targets: vec![PolicySubsetTarget {

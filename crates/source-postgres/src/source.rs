@@ -65,6 +65,11 @@ use crate::query::build_copy_query;
 use crate::query::{
     CopyQuery, CtidFilter, KeyRangeFilter, ParsedPredicate, build_copy_query_with_ctid,
 };
+use crate::wal_cdc::{
+    InitialSnapshotMode, PgWalByteStream, PgWalMessage, WalCdcBatchDecoder, WalCdcConfig,
+    WalPreflightReport, WalRunSummary, WalSlotInfo, WalStreamRequest, attach_cdc_metadata_columns,
+    build_wal_cdc_arrow_schema,
+};
 
 /// Default target number of deterministic key-range partitions per table.
 pub const DEFAULT_TARGET_PARTITIONS: usize = 4;
@@ -190,6 +195,55 @@ pub trait PostgresBackend: Send + Sync {
         ctx: &Ctx,
         request: CopyRequest,
     ) -> PgResult<PgCopyByteStream>;
+
+    /// Verify PostgreSQL logical replication prerequisites (`wal_level = logical`, `REPLICATION`
+    /// role privilege, and publication existence).
+    async fn wal_preflight(
+        &self,
+        _ctx: &Ctx,
+        _slot: &str,
+        _publication: &str,
+    ) -> PgResult<WalPreflightReport> {
+        Err(PgSourceError::WalNotSupported {
+            operation: "wal_preflight",
+        })
+    }
+
+    /// Ensure the logical replication slot exists (creating it if needed) and return its
+    /// consistent snapshot LSN, confirmed flush LSN, and current WAL head LSN.
+    async fn ensure_replication_slot(
+        &self,
+        _ctx: &Ctx,
+        _slot: &str,
+        _publication: &str,
+    ) -> PgResult<WalSlotInfo> {
+        Err(PgSourceError::WalNotSupported {
+            operation: "ensure_replication_slot",
+        })
+    }
+
+    /// Stream bounded `pgoutput` logical replication messages in `(start_lsn, target_lsn]`.
+    async fn stream_wal_changes(
+        &self,
+        _ctx: &Ctx,
+        _request: WalStreamRequest,
+    ) -> PgResult<PgWalByteStream> {
+        Err(PgSourceError::WalNotSupported {
+            operation: "stream_wal_changes",
+        })
+    }
+
+    /// Advance the PostgreSQL replication slot's confirmed flush LSN after durable sink commit.
+    async fn advance_replication_slot(
+        &self,
+        _ctx: &Ctx,
+        _slot: &str,
+        _confirmed_lsn: u64,
+    ) -> PgResult<()> {
+        Err(PgSourceError::WalNotSupported {
+            operation: "advance_replication_slot",
+        })
+    }
 }
 
 /// Immutable cached [`Catalog`] snapshot paired with an `O(log T)` [`TableId`] lookup index,
@@ -629,6 +683,344 @@ impl PostgresSource {
             cursor_mode,
             Arc::clone(projected_schema),
         ))
+    }
+
+    /// Run a PostgreSQL logical replication preflight check (`wal_level = logical`, `REPLICATION`
+    /// role privilege, and publication validity).
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if preflight queries fail or any prerequisite is missing.
+    pub async fn wal_preflight(
+        &self,
+        ctx: &Ctx,
+        slot: &str,
+        publication: &str,
+    ) -> CoreResult<WalPreflightReport> {
+        if ctx.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        let report = self
+            .backend
+            .wal_preflight(ctx, slot, publication)
+            .await
+            .map_err(CoreError::from)?;
+        report.validate(publication).map_err(CoreError::from)?;
+        Ok(report)
+    }
+
+    /// Perform a bounded WAL CDC (`pgoutput`) sync for `table` up to the run start WAL LSN.
+    ///
+    /// When `resume_lsn` is `None` (or `cdc.initial_snapshot_mode == InitialSnapshotMode::Always`)
+    /// and `cdc.initial_snapshot_mode != InitialSnapshotMode::Never`, performs a consistent
+    /// initial binary `COPY` snapshot at the slot creation LSN (`consistent_point_lsn`), then
+    /// streams subsequent `pgoutput` WAL changes (`INSERT`, `UPDATE`, `DELETE`) up to
+    /// `slot_info.current_wal_lsn`.
+    ///
+    /// Emitted Arrow [`RecordBatch`]es include `_version` (`Int64`, LSN-derived) and
+    /// `_is_deleted` (`Boolean`) columns. When a [`CheckpointTracker`] is attached to `ctx`,
+    /// records `CheckpointCursor::PgWalLsn` per emitted batch. Does NOT advance the PostgreSQL
+    /// replication slot — callers must call [`Self::confirm_wal_lsn`] strictly after durable sink
+    /// commit.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if preflight, slot creation, snapshot COPY, or WAL streaming fails.
+    pub async fn read_wal_cdc(
+        &self,
+        ctx: &Ctx,
+        table: &TableId,
+        projection: &Projection,
+        cdc: &WalCdcConfig,
+        resume_lsn: Option<u64>,
+    ) -> CoreResult<(SendableBatchStream, WalRunSummary)> {
+        if ctx.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        let catalog = self.cached_catalog(ctx).await?;
+        let table_meta = catalog.table(table).ok_or_else(|| {
+            CoreError::from(PgSourceError::UnknownTable {
+                table: table.to_string(),
+            })
+        })?;
+        let resolved_projection = projection.clone().resolve(table_meta)?;
+        let projected_schema = Arc::new(table_meta.projected_arrow_schema(&resolved_projection)?);
+        let cdc_schema = build_wal_cdc_arrow_schema(&projected_schema, &table_meta.primary_key);
+
+        let slot_info = self
+            .backend
+            .ensure_replication_slot(ctx, &cdc.replication_slot, &cdc.publication_name)
+            .await
+            .map_err(CoreError::from)?;
+
+        let slot_lag_bytes = slot_info.slot_lag_bytes();
+        let slot_lag_warning_emitted = slot_lag_bytes > cdc.slot_lag_warning_bytes;
+        if slot_lag_warning_emitted {
+            tracing::warn!(
+                slot = %cdc.replication_slot,
+                publication = %cdc.publication_name,
+                slot_lag_bytes,
+                threshold_bytes = cdc.slot_lag_warning_bytes,
+                "PostgreSQL replication slot lag exceeds configured warning threshold"
+            );
+        }
+
+        let perform_snapshot = match cdc.initial_snapshot_mode {
+            InitialSnapshotMode::Initial => resume_lsn.is_none(),
+            InitialSnapshotMode::Never => false,
+            InitialSnapshotMode::Always => true,
+        };
+
+        let snapshot_lsn = slot_info.consistent_point_lsn.max(1);
+        let wal_start_lsn = if perform_snapshot {
+            snapshot_lsn
+        } else {
+            resume_lsn.unwrap_or(slot_info.confirmed_flush_lsn)
+        };
+        let target_lsn = slot_info.current_wal_lsn.max(wal_start_lsn);
+
+        let snapshot_stream = if perform_snapshot {
+            let selection = Selection::new(table.clone(), resolved_projection.clone());
+            Some(self.stream_copy(ctx, &selection, None, None).await?)
+        } else {
+            None
+        };
+
+        let wal_stream = self
+            .backend
+            .stream_wal_changes(
+                ctx,
+                WalStreamRequest {
+                    replication_slot: cdc.replication_slot.clone(),
+                    publication_name: cdc.publication_name.clone(),
+                    start_lsn: wal_start_lsn,
+                    target_lsn,
+                    table: table.clone(),
+                },
+            )
+            .await
+            .map_err(CoreError::from)?;
+
+        let summary = WalRunSummary {
+            replication_slot: cdc.replication_slot.clone(),
+            publication_name: cdc.publication_name.clone(),
+            performed_initial_snapshot: perform_snapshot,
+            target_lsn,
+            slot_lag_bytes,
+            slot_lag_warning_emitted,
+        };
+
+        let decoder = WalCdcBatchDecoder::new(
+            table.clone(),
+            &projected_schema,
+            &table_meta.primary_key,
+            self.config.target_batch_bytes,
+            Arc::clone(ctx.budget()),
+        );
+        let stream_out = spawn_wal_cdc_stream(
+            WalCdcStreamConfig {
+                snapshot_stream,
+                cdc_schema,
+                snapshot_lsn,
+                wal_stream,
+                target_lsn,
+                decoder,
+                tracker: ctx.checkpoint_tracker().cloned(),
+            },
+            self.config.channel_capacity.max(1),
+            ctx.cancel().clone(),
+        );
+        Ok((stream_out, summary))
+    }
+
+    /// Advance the PostgreSQL replication slot's confirmed flush LSN.
+    ///
+    /// Must only be invoked AFTER the destination sink has durably committed all batches up to
+    /// `confirmed_lsn`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] if slot advancement fails or the context is cancelled.
+    pub async fn confirm_wal_lsn(
+        &self,
+        ctx: &Ctx,
+        slot: &str,
+        confirmed_lsn: u64,
+    ) -> CoreResult<()> {
+        if ctx.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        self.backend
+            .advance_replication_slot(ctx, slot, confirmed_lsn)
+            .await
+            .map_err(CoreError::from)
+    }
+}
+
+struct WalCdcStreamConfig {
+    snapshot_stream: Option<SendableBatchStream>,
+    cdc_schema: Arc<Schema>,
+    snapshot_lsn: u64,
+    wal_stream: PgWalByteStream,
+    target_lsn: u64,
+    decoder: WalCdcBatchDecoder,
+    tracker: Option<Arc<CheckpointTracker>>,
+}
+
+fn spawn_wal_cdc_stream(
+    cfg: WalCdcStreamConfig,
+    channel_capacity: usize,
+    cancel: CancellationToken,
+) -> SendableBatchStream {
+    let (tx, rx) = mpsc::channel::<CoreResult<RecordBatch>>(channel_capacity);
+    let task_cancel = cancel.child_token();
+    let cancel_for_task = task_cancel.clone();
+    let task_guard = AbortOnDrop::with_cancel(
+        tokio::spawn(
+            WalCdcStreamTask {
+                snapshot_stream: cfg.snapshot_stream,
+                cdc_schema: cfg.cdc_schema,
+                snapshot_lsn: cfg.snapshot_lsn,
+                wal_stream: cfg.wal_stream,
+                target_lsn: cfg.target_lsn,
+                decoder: cfg.decoder,
+                tracker: cfg.tracker,
+                tx,
+                cancel: cancel_for_task,
+            }
+            .run(),
+        ),
+        task_cancel,
+    );
+
+    let stream_out = stream::unfold(
+        (rx, Some(task_guard), cancel),
+        |(mut rx, mut guard, cancel)| async move {
+            match recv_cancellable(&mut rx, &cancel).await {
+                RecvOutcome::Item(item) => Some((item, (rx, guard, cancel))),
+                RecvOutcome::Closed => {
+                    drop(guard.take());
+                    None
+                }
+                RecvOutcome::Cancelled => {
+                    drop(guard.take());
+                    Some((Err(CoreError::Cancelled), (rx, guard, cancel)))
+                }
+            }
+        },
+    );
+    Box::pin(stream_out)
+}
+
+struct WalCdcStreamTask {
+    snapshot_stream: Option<SendableBatchStream>,
+    cdc_schema: Arc<Schema>,
+    snapshot_lsn: u64,
+    wal_stream: PgWalByteStream,
+    target_lsn: u64,
+    decoder: WalCdcBatchDecoder,
+    tracker: Option<Arc<CheckpointTracker>>,
+    tx: mpsc::Sender<CoreResult<RecordBatch>>,
+    cancel: CancellationToken,
+}
+
+impl WalCdcStreamTask {
+    async fn run(mut self) {
+        if !self.stream_snapshot().await {
+            return;
+        }
+        self.stream_wal_changes().await;
+    }
+
+    async fn stream_snapshot(&mut self) -> bool {
+        let Some(ref mut snap) = self.snapshot_stream else {
+            return true;
+        };
+        while let Some(item) = snap.next().await {
+            if self.cancel.is_cancelled() {
+                return false;
+            }
+            let batch = match item {
+                Ok(batch) => batch,
+                Err(err) => {
+                    let _ = send_cancellable(&self.tx, &self.cancel, Err(err)).await;
+                    return false;
+                }
+            };
+            let cdc_batch = match attach_cdc_metadata_columns(
+                &batch,
+                &self.cdc_schema,
+                self.snapshot_lsn,
+                false,
+            ) {
+                Ok(cdc_batch) => cdc_batch,
+                Err(err) => {
+                    let _ =
+                        send_cancellable(&self.tx, &self.cancel, Err(CoreError::from(err))).await;
+                    return false;
+                }
+            };
+            if let Some(ref t) = self.tracker {
+                t.record_source_batch_cursor(CheckpointCursor::PgWalLsn {
+                    lsn: self.snapshot_lsn,
+                });
+            }
+            if send_cancellable(&self.tx, &self.cancel, Ok(cdc_batch)).await != SendOutcome::Sent {
+                return false;
+            }
+        }
+        true
+    }
+
+    async fn stream_wal_changes(mut self) {
+        while let Some(item) = self.wal_stream.next().await {
+            if self.cancel.is_cancelled() {
+                return;
+            }
+            let msg = match item {
+                Ok(m) => m,
+                Err(err) => {
+                    let _ =
+                        send_cancellable(&self.tx, &self.cancel, Err(CoreError::from(err))).await;
+                    return;
+                }
+            };
+            if msg.lsn > self.target_lsn {
+                break;
+            }
+            match self.decoder.push_message(&msg, &self.cancel).await {
+                Ok(Some((batch, max_lsn))) => {
+                    if let Some(ref t) = self.tracker {
+                        t.record_source_batch_cursor(CheckpointCursor::PgWalLsn {
+                            lsn: max_lsn.max(1),
+                        });
+                    }
+                    if send_cancellable(&self.tx, &self.cancel, Ok(batch)).await
+                        != SendOutcome::Sent
+                    {
+                        return;
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    let _ =
+                        send_cancellable(&self.tx, &self.cancel, Err(CoreError::from(err))).await;
+                    return;
+                }
+            }
+        }
+
+        match self.decoder.finish() {
+            Ok(Some((batch, max_lsn))) => {
+                if let Some(ref t) = self.tracker {
+                    t.record_source_batch_cursor(CheckpointCursor::PgWalLsn {
+                        lsn: max_lsn.max(1),
+                    });
+                }
+                let _ = send_cancellable(&self.tx, &self.cancel, Ok(batch)).await;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                let _ = send_cancellable(&self.tx, &self.cancel, Err(CoreError::from(err))).await;
+            }
+        }
     }
 }
 
@@ -1531,8 +1923,32 @@ struct InMemoryPgTable {
 ///
 /// Simulates a live PostgreSQL server's `COPY (SELECT <projected> FROM <table> WHERE <range> AND
 /// <predicate>) TO STDOUT (FORMAT binary)` execution: on every
-/// [`PostgresBackend::copy_to_stdout_stream`] call, it filters, projects, and emits bounded chunks
-/// of genuine `PGCOPY` binary wire bytes containing only the projected columns and matching rows.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Clone)]
+struct InMemoryWalState {
+    wal_level: String,
+    has_replication_privilege: bool,
+    publications: BTreeSet<String>,
+    slots: BTreeMap<String, WalSlotInfo>,
+    wal_log: Vec<PgWalMessage>,
+    current_wal_lsn: u64,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Default for InMemoryWalState {
+    fn default() -> Self {
+        Self {
+            wal_level: "logical".to_owned(),
+            has_replication_privilege: true,
+            publications: BTreeSet::new(),
+            slots: BTreeMap::new(),
+            wal_log: Vec::new(),
+            current_wal_lsn: 0x1000,
+        }
+    }
+}
+
+/// Deterministic offline [`PostgresBackend`] for unit and integration tests.
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Debug)]
 pub struct InMemoryPostgresBackend {
@@ -1542,6 +1958,7 @@ pub struct InMemoryPostgresBackend {
     tables: BTreeMap<TableId, InMemoryPgTable>,
     executed_queries: Mutex<Vec<String>>,
     invalidated_ctid_tables: Mutex<BTreeSet<TableId>>,
+    wal_state: Mutex<InMemoryWalState>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1563,7 +1980,52 @@ impl InMemoryPostgresBackend {
             tables: BTreeMap::new(),
             executed_queries: Mutex::new(Vec::new()),
             invalidated_ctid_tables: Mutex::new(BTreeSet::new()),
+            wal_state: Mutex::new(InMemoryWalState::default()),
         }
+    }
+
+    /// Configure the simulated PostgreSQL `wal_level` setting (default `"logical"`).
+    #[must_use]
+    pub fn with_wal_level(self, wal_level: impl Into<String>) -> Self {
+        if let Ok(mut guard) = self.wal_state.lock() {
+            guard.wal_level = wal_level.into();
+        }
+        self
+    }
+
+    /// Configure whether the simulated PostgreSQL role has `REPLICATION` privilege.
+    #[must_use]
+    pub fn with_replication_privilege(self, allowed: bool) -> Self {
+        if let Ok(mut guard) = self.wal_state.lock() {
+            guard.has_replication_privilege = allowed;
+        }
+        self
+    }
+
+    /// Register a logical replication publication on this in-memory backend.
+    pub fn add_publication(&self, publication: impl Into<String>) {
+        if let Ok(mut guard) = self.wal_state.lock() {
+            guard.publications.insert(publication.into());
+        }
+    }
+
+    /// Append a `pgoutput` WAL message to the in-memory WAL log and advance `current_wal_lsn`.
+    pub fn append_wal_message(&self, lsn: u64, payload: Vec<u8>) {
+        if let Ok(mut guard) = self.wal_state.lock() {
+            guard.wal_log.push(PgWalMessage { lsn, payload });
+            if lsn > guard.current_wal_lsn {
+                guard.current_wal_lsn = lsn;
+            }
+        }
+    }
+
+    /// Return the current `confirmed_flush_lsn` recorded on `slot`, if it exists.
+    #[must_use]
+    pub fn slot_confirmed_flush_lsn(&self, slot: &str) -> Option<u64> {
+        self.wal_state
+            .lock()
+            .ok()
+            .and_then(|guard| guard.slots.get(slot).map(|s| s.confirmed_flush_lsn))
     }
 
     /// Simulate PostgreSQL `ctid` invalidation (for example after `VACUUM FULL` or table rewrite)
@@ -1824,6 +2286,123 @@ impl PostgresBackend for InMemoryPostgresBackend {
             }
         });
         Ok(Box::pin(s))
+    }
+
+    async fn wal_preflight(
+        &self,
+        ctx: &Ctx,
+        slot: &str,
+        publication: &str,
+    ) -> PgResult<WalPreflightReport> {
+        if ctx.is_cancelled() {
+            return Err(PgSourceError::Core(CoreError::Cancelled));
+        }
+        let guard = self
+            .wal_state
+            .lock()
+            .map_err(|_| PgSourceError::BackendTransient {
+                context: "wal_preflight",
+                detail: "in-memory WAL state lock poisoned".to_owned(),
+            })?;
+        Ok(WalPreflightReport {
+            wal_level: guard.wal_level.clone(),
+            has_replication_privilege: guard.has_replication_privilege,
+            publication_exists: guard.publications.contains(publication),
+            slot_exists: guard.slots.contains_key(slot),
+        })
+    }
+
+    async fn ensure_replication_slot(
+        &self,
+        ctx: &Ctx,
+        slot: &str,
+        publication: &str,
+    ) -> PgResult<WalSlotInfo> {
+        if ctx.is_cancelled() {
+            return Err(PgSourceError::Core(CoreError::Cancelled));
+        }
+        let mut guard = self
+            .wal_state
+            .lock()
+            .map_err(|_| PgSourceError::BackendTransient {
+                context: "ensure_replication_slot",
+                detail: "in-memory WAL state lock poisoned".to_owned(),
+            })?;
+        let report = WalPreflightReport {
+            wal_level: guard.wal_level.clone(),
+            has_replication_privilege: guard.has_replication_privilege,
+            publication_exists: guard.publications.contains(publication),
+            slot_exists: guard.slots.contains_key(slot),
+        };
+        report.validate(publication)?;
+        let current_wal_lsn = guard.current_wal_lsn;
+        let entry = guard
+            .slots
+            .entry(slot.to_owned())
+            .or_insert_with(|| WalSlotInfo {
+                slot_name: slot.to_owned(),
+                confirmed_flush_lsn: 0,
+                current_wal_lsn,
+                consistent_point_lsn: 0x1000,
+                snapshot_name: Some("00000003-00000001-1".to_owned()),
+            });
+        entry.current_wal_lsn = current_wal_lsn;
+        Ok(entry.clone())
+    }
+
+    async fn stream_wal_changes(
+        &self,
+        ctx: &Ctx,
+        request: WalStreamRequest,
+    ) -> PgResult<PgWalByteStream> {
+        if ctx.is_cancelled() {
+            return Err(PgSourceError::Core(CoreError::Cancelled));
+        }
+        let messages: Vec<PgWalMessage> = {
+            let guard = self
+                .wal_state
+                .lock()
+                .map_err(|_| PgSourceError::BackendTransient {
+                    context: "stream_wal_changes",
+                    detail: "in-memory WAL state lock poisoned".to_owned(),
+                })?;
+            // Include Relation ('R') descriptors regardless of start_lsn so resumed streams can
+            // decode subsequent DML messages, plus DML messages in (start_lsn, target_lsn].
+            guard
+                .wal_log
+                .iter()
+                .filter(|msg| {
+                    let is_relation = msg.payload.first().copied() == Some(b'R');
+                    is_relation || (msg.lsn > request.start_lsn && msg.lsn <= request.target_lsn)
+                })
+                .cloned()
+                .collect()
+        };
+        Ok(Box::pin(stream::iter(messages.into_iter().map(Ok))))
+    }
+
+    async fn advance_replication_slot(
+        &self,
+        ctx: &Ctx,
+        slot: &str,
+        confirmed_lsn: u64,
+    ) -> PgResult<()> {
+        if ctx.is_cancelled() {
+            return Err(PgSourceError::Core(CoreError::Cancelled));
+        }
+        let mut guard = self
+            .wal_state
+            .lock()
+            .map_err(|_| PgSourceError::BackendTransient {
+                context: "advance_replication_slot",
+                detail: "in-memory WAL state lock poisoned".to_owned(),
+            })?;
+        if let Some(info) = guard.slots.get_mut(slot)
+            && confirmed_lsn > info.confirmed_flush_lsn
+        {
+            info.confirmed_flush_lsn = confirmed_lsn;
+        }
+        Ok(())
     }
 }
 

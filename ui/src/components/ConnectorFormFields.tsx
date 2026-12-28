@@ -152,6 +152,9 @@ export interface ConnectionFormState extends SshTunnelFormFields {
   sslMode: string;
   caCertificate: string;
   tlsClientSecretId: string;
+  replicationSlot: string;
+  publicationName: string;
+  initialSnapshotMode: string;
   secretId: string;
   advancedJson: string;
   aliasConflicts?: Partial<Record<ConnectionAliasFieldKey, UrlAliasConflict>>;
@@ -199,6 +202,9 @@ const KNOWN_CONN_KEYS_BY_KIND: Readonly<Record<string, ReadonlySet<string>>> = {
     'sslmode',
     'ca_certificate',
     'tls_client_secret_id',
+    'replication_slot',
+    'publication_name',
+    'initial_snapshot_mode',
     ...SSH_TUNNEL_CONFIG_KEYS,
   ]),
 };
@@ -332,6 +338,9 @@ export function emptyConnectionForm(kind: string = SOURCE_KINDS[0].value): Conne
     sslMode: PG_SSL_MODES[0],
     caCertificate: '',
     tlsClientSecretId: '',
+    replicationSlot: '',
+    publicationName: '',
+    initialSnapshotMode: 'initial',
     secretId: '',
     ...emptySshTunnelFields(),
     advancedJson: '',
@@ -369,6 +378,9 @@ export function connectionToForm(conn: Connection): ConnectionFormState {
     sslMode: isPostgres ? asString(cfg.sslmode) || PG_SSL_MODES[0] : PG_SSL_MODES[0],
     caCertificate: isPostgres ? asString(cfg.ca_certificate) : '',
     tlsClientSecretId: isPostgres ? asString(cfg.tls_client_secret_id) : '',
+    replicationSlot: isPostgres ? asString(cfg.replication_slot) : '',
+    publicationName: isPostgres ? asString(cfg.publication_name) : '',
+    initialSnapshotMode: isPostgres ? asString(cfg.initial_snapshot_mode) || 'initial' : 'initial',
     secretId: conn.secret_id ?? '',
     ...(isPostgres
       ? hydrateSshTunnelFields(cfg, conn.ssh_tunnel_secret_id)
@@ -512,6 +524,9 @@ export type ConnectionFieldKey =
   | 'database'
   | 'caCertificate'
   | 'tlsClientSecretId'
+  | 'replicationSlot'
+  | 'publicationName'
+  | 'initialSnapshotMode'
   | 'advancedJson'
   | 'secretId'
   | SshTunnelFieldKey;
@@ -588,6 +603,9 @@ export const CONNECTION_FIELD_ID_SUFFIX: Record<ConnectionFieldKey, string> = {
   database: 'database',
   caCertificate: 'ca-certificate',
   tlsClientSecretId: 'tls-client-secret',
+  replicationSlot: 'replication-slot',
+  publicationName: 'publication-name',
+  initialSnapshotMode: 'initial-snapshot-mode',
   advancedJson: 'advanced-json',
   secretId: 'secret',
   ...SSH_TUNNEL_FIELD_ID_SUFFIX,
@@ -652,6 +670,9 @@ export function validateAndBuildConnectionPayload(
     const sslMode = form.sslMode || PG_SSL_MODES[0];
     const caPem = form.caCertificate.trim();
     const tlsClientSecretId = form.tlsClientSecretId.trim();
+    const replicationSlot = form.replicationSlot.trim();
+    const publicationName = form.publicationName.trim();
+    const initialSnapshotMode = (form.initialSnapshotMode || 'initial').trim();
     if (!host) {
       recordError('host', 'Host is required for PostgreSQL sources.');
     }
@@ -660,6 +681,42 @@ export function validateAndBuildConnectionPayload(
     }
     if (!database) {
       recordError('database', 'Database is required for PostgreSQL sources.');
+    }
+    if (replicationSlot && !/^[a-z0-9_]{1,63}$/.test(replicationSlot)) {
+      recordError(
+        'replicationSlot',
+        'Replication slot must be 1–63 lowercase alphanumeric or underscore characters ([a-z0-9_]).',
+      );
+    }
+    if (publicationName && !/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(publicationName)) {
+      recordError(
+        'publicationName',
+        'Publication name must be a valid PostgreSQL identifier (1–63 characters of [A-Za-z0-9_], starting with a letter or underscore).',
+      );
+    }
+    if (Boolean(replicationSlot) !== Boolean(publicationName)) {
+      if (!replicationSlot) {
+        recordError(
+          'replicationSlot',
+          'Replication slot is required when a publication name is configured for WAL CDC.',
+        );
+      } else {
+        recordError(
+          'publicationName',
+          'Publication name is required when a replication slot is configured for WAL CDC.',
+        );
+      }
+    }
+    if (
+      initialSnapshotMode &&
+      initialSnapshotMode !== 'initial' &&
+      initialSnapshotMode !== 'never' &&
+      initialSnapshotMode !== 'always'
+    ) {
+      recordError(
+        'initialSnapshotMode',
+        'Initial snapshot mode must be initial, never, or always.',
+      );
     }
     if (isPgTlsEnabledSslMode(sslMode)) {
       if (isPgVerifySslMode(sslMode) && !caPem) {
@@ -702,7 +759,10 @@ export function validateAndBuildConnectionPayload(
       !fieldErrors.port &&
       !fieldErrors.database &&
       !fieldErrors.caCertificate &&
-      !fieldErrors.tlsClientSecretId
+      !fieldErrors.tlsClientSecretId &&
+      !fieldErrors.replicationSlot &&
+      !fieldErrors.publicationName &&
+      !fieldErrors.initialSnapshotMode
     ) {
       config.host = host;
       config.port = portNum;
@@ -714,6 +774,13 @@ export function validateAndBuildConnectionPayload(
         }
         if (tlsClientSecretId) {
           config.tls_client_secret_id = tlsClientSecretId;
+        }
+      }
+      if (replicationSlot && publicationName) {
+        config.replication_slot = replicationSlot;
+        config.publication_name = publicationName;
+        if (initialSnapshotMode) {
+          config.initial_snapshot_mode = initialSnapshotMode;
         }
       }
     }
@@ -2405,6 +2472,80 @@ export function ConnectionStructuredFields({
               </div>
             )
           )}
+          <div className="sm:col-span-2 rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <p className="text-xs font-semibold text-slate-800">
+                  Logical Replication (WAL CDC)
+                </p>
+                <p className="text-[11px] text-slate-500">
+                  Optional <code className="font-mono">pgoutput</code> slot and publication for
+                  change data capture. Verified live during Test Connection (
+                  <code className="font-mono">wal_level = logical</code>,{' '}
+                  <code className="font-mono">REPLICATION</code> privilege, publication).
+                </p>
+              </div>
+              {value.replicationSlot.trim() && value.publicationName.trim() && (
+                <span className="inline-flex items-center rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-800">
+                  WAL CDC configured
+                </span>
+              )}
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <FormField
+                id={`${idPrefix}-replication-slot`}
+                label="Replication slot"
+                error={fieldErrors.replicationSlot}
+                hint="Lowercase [a-z0-9_], max 63 chars."
+              >
+                {(controlProps) => (
+                  <TextInput
+                    {...controlProps}
+                    type="text"
+                    value={value.replicationSlot}
+                    onChange={(e) => onChange({ ...value, replicationSlot: e.target.value })}
+                    placeholder="unbak_orders_slot"
+                    className="mt-1 w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
+                  />
+                )}
+              </FormField>
+              <FormField
+                id={`${idPrefix}-publication-name`}
+                label="Publication name"
+                error={fieldErrors.publicationName}
+                hint="Existing CREATE PUBLICATION name."
+              >
+                {(controlProps) => (
+                  <TextInput
+                    {...controlProps}
+                    type="text"
+                    value={value.publicationName}
+                    onChange={(e) => onChange({ ...value, publicationName: e.target.value })}
+                    placeholder="unbak_pub"
+                    className="mt-1 w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
+                  />
+                )}
+              </FormField>
+              <FormField
+                id={`${idPrefix}-initial-snapshot-mode`}
+                label="Initial snapshot mode"
+                error={fieldErrors.initialSnapshotMode}
+              >
+                {(controlProps) => (
+                  <Select
+                    {...controlProps}
+                    value={value.initialSnapshotMode || 'initial'}
+                    onChange={(e) => onChange({ ...value, initialSnapshotMode: e.target.value })}
+                    className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
+                  >
+                    <option value="initial">Initial (consistent COPY once)</option>
+                    <option value="never">Never (WAL stream only)</option>
+                    <option value="always">Always (re-snapshot every run)</option>
+                  </Select>
+                )}
+              </FormField>
+            </div>
+          </div>
           <p className="sm:col-span-2 text-[11px] text-slate-500">
             Note: unbak-worker currently discovers local .bak files only. PostgreSQL sources can be
             registered and tested, but live PostgreSQL snapshot discovery is not yet enabled on

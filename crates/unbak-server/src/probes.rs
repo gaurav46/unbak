@@ -26,7 +26,7 @@ use crate::store::{
     is_allowed_ssh_tunnel_secret_purpose, is_allowed_tls_client_secret_purpose, parse_azure_uri,
     parse_ssh_tunnel_config, reject_credential_keys_in_config, resolve_azure_account_name,
     validate_connection_config as validate_store_connection_config, validate_object_store_url,
-    validate_pem_ca_certificate,
+    validate_pem_ca_certificate, validate_postgres_logical_replication_config,
 };
 
 /// Network policy governing control-plane pre-flight hostname checks and probe targets (SSRF and
@@ -755,6 +755,22 @@ fn validate_connection_config(
                         message: err.to_string(),
                         hint: Some(
                             "Select an existing `tls_client_cert` secret or enter its valid UUID."
+                                .to_owned(),
+                        ),
+                        latency_ms: Some(0),
+                    },
+                    None,
+                    None,
+                );
+            }
+            if let Err(err) = validate_postgres_logical_replication_config(obj) {
+                return (
+                    ProbeStepResult {
+                        name: "Configuration valid".to_owned(),
+                        status: ProbeStepStatus::Fatal,
+                        message: err.to_string(),
+                        hint: Some(
+                            "Provide both a lowercase replication slot (`[a-z0-9_]`) and a valid publication name to enable WAL CDC."
                                 .to_owned(),
                         ),
                         latency_ms: Some(0),
