@@ -667,7 +667,6 @@ export function TestResultBox({
               <ActionButton
                 tone="outlined"
                 onClick={onRetry}
-                disabled={isActiveWorkerProbe}
                 pending={retrying || isActiveWorkerProbe}
                 pendingLabel={retryPendingLabel}
                 size="sm"
