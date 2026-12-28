@@ -77,6 +77,8 @@ async fn run_benchmark() {
                 snapshot_id: None,
                 partition_count: Some(u32::try_from(total_partitions).expect("u32")),
                 selected_tables: None,
+                diagnostic_logging: false,
+                diagnostic_reason: None,
             },
         )
         .await

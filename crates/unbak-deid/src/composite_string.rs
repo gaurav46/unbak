@@ -11,7 +11,7 @@ use std::sync::Arc;
 use arrow_array::builder::GenericStringBuilder;
 use arrow_array::{Array, ArrayRef, GenericStringArray, OffsetSizeTrait};
 use arrow_schema::DataType;
-use unbak_core::Sensitive;
+use unbak_core::{ByteBudget, Sensitive};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::character_scramble::ScrambleScratch;
@@ -71,6 +71,7 @@ pub(crate) struct CompositeStringExecCtx<'a, 'b> {
     pub(crate) date_offsets: Option<&'b mut BTreeMap<DateOffsetCacheKey<'a>, DateOffsetCache>>,
     pub(crate) linked_fake_seeds:
         Option<&'b mut BTreeMap<LinkedFakeSeedCacheKey<'a>, LinkedFakeSeedCache>>,
+    pub(crate) byte_budget: Option<&'b ByteBudget>,
     #[cfg(test)]
     pub(crate) date_shift_stats: Option<&'b mut DateShiftLookupStats>,
     #[cfg(test)]
@@ -108,6 +109,35 @@ where
     C: FnOnce() -> Result<P>,
     E: for<'a> FnOnce(&'a P, CompositeStringExecCtx<'a, '_>) -> Result<ArrayRef>,
 {
+    run_standalone_composite_string_with_budget(
+        column,
+        array,
+        entity_keys,
+        date_ref,
+        entity_links,
+        None,
+        compile,
+        execute,
+    )
+}
+
+/// Same as [`run_standalone_composite_string`], additionally charging per-row parse allocations
+/// against `byte_budget` when `Some`.
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn run_standalone_composite_string_with_budget<P, C, E>(
+    column: &str,
+    array: &dyn Array,
+    entity_keys: Option<&[Option<Sensitive<String>>]>,
+    date_ref: i32,
+    entity_links: Option<&EntityLinkMap>,
+    byte_budget: Option<&ByteBudget>,
+    compile: C,
+    execute: E,
+) -> Result<ArrayRef>
+where
+    C: FnOnce() -> Result<P>,
+    E: for<'a> FnOnce(&'a P, CompositeStringExecCtx<'a, '_>) -> Result<ArrayRef>,
+{
     let n = array.len();
     let key_col = entity_keys.map(EntityKeyColumn::from_slice);
     if let Some(ref ek) = key_col {
@@ -135,6 +165,7 @@ where
         entity_links,
         date_offsets: date_offsets_opt,
         linked_fake_seeds: linked_fake_seeds_opt,
+        byte_budget,
         #[cfg(test)]
         date_shift_stats: None,
         #[cfg(test)]

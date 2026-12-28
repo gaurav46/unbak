@@ -1135,6 +1135,7 @@ mod tests {
                     entity_links: None,
                     date_offsets: None,
                     linked_fake_seeds: None,
+                    byte_budget: None,
                     date_shift_stats: None,
                     fake_seed_stats: None,
                 },
