@@ -16,6 +16,7 @@ import {
   Check,
   ChevronRight,
   CircleCheck,
+  CircleExclamationPoint,
   Clock,
   Copy,
   Database,
@@ -125,6 +126,7 @@ import {
 } from './FormControls';
 import { LiveStatusRegion, LoadingStatus } from './LiveStatusRegion';
 import { PermissionNotice } from './PermissionNotice';
+import { QueryErrorBanner } from './QueryErrorBanner';
 import { ScrollableRegion } from './ScrollableRegion';
 import { ClassificationBadge } from './StatusBadge';
 import { TestResultBox } from './TestResultBox';
@@ -416,6 +418,14 @@ export function GuidedPipelineSetupWizard({
     (j) => j.status === 'pending' || j.status === 'leased',
   );
   const triggerDiscovery = useTriggerDiscovery(selectedConnection?.id ?? '');
+  const [discoveryErrorState, setDiscoveryErrorState] = useState<{
+    connectionId: string;
+    message: string;
+  } | null>(null);
+  const discoveryError =
+    discoveryErrorState && discoveryErrorState.connectionId === selectedConnection?.id
+      ? discoveryErrorState.message
+      : null;
 
   const effectiveSnapshot = useMemo(() => {
     if (wizardState.snapshotId) {
@@ -485,6 +495,44 @@ export function GuidedPipelineSetupWizard({
       hasMoreClassifications ||
       classificationsFailed);
   const reviewClassifications = useReviewClassifications(effectiveSnapshot?.id ?? null);
+  const [classificationReviewErrorState, setClassificationReviewErrorState] = useState<{
+    snapshotId: string | null;
+    message: string;
+  } | null>(null);
+  const classificationReviewError = useMemo(() => {
+    if (reviewClassifications.isPending) {
+      return null;
+    }
+    const activeSnapshotId = effectiveSnapshot?.id ?? null;
+    if (
+      classificationReviewErrorState &&
+      classificationReviewErrorState.snapshotId === activeSnapshotId
+    ) {
+      return classificationReviewErrorState.message;
+    }
+    if (reviewClassifications.error) {
+      return `Failed to save classification review: ${errorMessage(
+        reviewClassifications.error,
+        'Unable to save classification review.',
+      )}`;
+    }
+    const failures = reviewClassifications.data?.failures;
+    if (failures && failures.length > 0) {
+      const first = failures[0]!;
+      const suffix = failures.length > 1 ? ` (+${failures.length - 1} more)` : '';
+      return `Failed to review ${first.suggestionId}: ${errorMessage(
+        first.error,
+        'Unable to save classification review.',
+      )}${suffix}`;
+    }
+    return null;
+  }, [
+    classificationReviewErrorState,
+    effectiveSnapshot?.id,
+    reviewClassifications.isPending,
+    reviewClassifications.error,
+    reviewClassifications.data?.failures,
+  ]);
 
   const [policyModeOverride, setPolicyModeOverride] = useState<'existing' | 'create' | null>(null);
   const policyMode: 'existing' | 'create' =
@@ -1512,7 +1560,23 @@ export function GuidedPipelineSetupWizard({
               </form>
             )}
 
-            {connections.length === 0 ? (
+            {connectionsQuery.isError ? (
+              <QueryErrorBanner
+                title="Unable to load source connections"
+                error={connectionsQuery.error}
+                onRetry={() => void connectionsQuery.refetch()}
+                isRetrying={connectionsQuery.isFetching}
+                testId="wizard-connections-error"
+              />
+            ) : connectionsQuery.isLoading ? (
+              <LoadingStatus className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-700">
+                <LoaderCircle
+                  className="h-3.5 w-3.5 animate-spin text-indigo-600"
+                  aria-hidden="true"
+                />
+                <span>Loading source connections…</span>
+              </LoadingStatus>
+            ) : connections.length === 0 ? (
               <div className="rounded-lg border border-dashed border-slate-300 p-5 text-center text-xs text-slate-600 space-y-2">
                 <Database className="h-5 w-5 mx-auto text-slate-400" aria-hidden="true" />
                 <p className="font-medium text-slate-800">No source connections registered yet.</p>
@@ -1588,13 +1652,41 @@ export function GuidedPipelineSetupWizard({
                           ? 'A snapshot discovery scan is already running for this source.'
                           : undefined
                       }
-                      onClick={() => triggerDiscovery.mutate()}
+                      onClick={() => {
+                        const targetConnectionId = selectedConnection.id;
+                        setDiscoveryErrorState(null);
+                        triggerDiscovery.mutate(undefined, {
+                          onError: (err) => {
+                            setDiscoveryErrorState({
+                              connectionId: targetConnectionId,
+                              message: `Snapshot discovery failed: ${errorMessage(
+                                err,
+                                'Unable to queue discovery scan.',
+                              )}`,
+                            });
+                          },
+                        });
+                      }}
                       icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
                     >
                       {activeDiscoveryJob ? 'Discovery in progress…' : 'Discover Snapshots'}
                     </ActionButton>
                   )}
                 </div>
+
+                {discoveryError && (
+                  <div
+                    role="alert"
+                    data-testid="wizard-discovery-error"
+                    className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs text-rose-900"
+                  >
+                    <CircleExclamationPoint
+                      className="mt-0.5 h-4 w-4 shrink-0 text-rose-600"
+                      aria-hidden="true"
+                    />
+                    <p className="font-medium wrap-break-word">{discoveryError}</p>
+                  </div>
+                )}
 
                 {snapshots.length === 0 ? (
                   <p className="text-[11px] text-slate-600">
@@ -1723,7 +1815,23 @@ export function GuidedPipelineSetupWizard({
               </form>
             )}
 
-            {sinks.length === 0 ? (
+            {sinksQuery.isError ? (
+              <QueryErrorBanner
+                title="Unable to load target sinks"
+                error={sinksQuery.error}
+                onRetry={() => void sinksQuery.refetch()}
+                isRetrying={sinksQuery.isFetching}
+                testId="wizard-sinks-error"
+              />
+            ) : sinksQuery.isLoading ? (
+              <LoadingStatus className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-700">
+                <LoaderCircle
+                  className="h-3.5 w-3.5 animate-spin text-indigo-600"
+                  aria-hidden="true"
+                />
+                <span>Loading target sinks…</span>
+              </LoadingStatus>
+            ) : sinks.length === 0 ? (
               <div className="rounded-lg border border-dashed border-slate-300 p-5 text-center text-xs text-slate-600 space-y-2">
                 <p className="font-medium text-slate-800">No target sinks registered yet.</p>
                 {canManageConnections && !showNewSinkForm && (
@@ -2033,6 +2141,21 @@ export function GuidedPipelineSetupWizard({
                             </span>
                           )}
                         </div>
+                        {classificationReviewError && (
+                          <div
+                            role="alert"
+                            data-testid="wizard-classification-review-error"
+                            className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-900"
+                          >
+                            <CircleExclamationPoint
+                              className="mt-0.5 h-4 w-4 shrink-0 text-rose-600"
+                              aria-hidden="true"
+                            />
+                            <p className="font-medium wrap-break-word">
+                              {classificationReviewError}
+                            </p>
+                          </div>
+                        )}
                         <ScrollableRegion
                           axis="y"
                           ariaLabelledBy={pendingClassificationsHeadingId}
@@ -2057,16 +2180,48 @@ export function GuidedPipelineSetupWizard({
                                       size="sm"
                                       pending={reviewClassifications.isPending}
                                       onClick={() => {
+                                        const itemLabel = `${item.column_name} (${item.table_ref})`;
+                                        const targetSnapshotId = effectiveSnapshot?.id ?? null;
+                                        setClassificationReviewErrorState(null);
                                         armClassificationRemovalFocus(itemIndex);
-                                        reviewClassifications.mutate([
+                                        reviewClassifications.mutate(
+                                          [
+                                            {
+                                              suggestionId: item.id,
+                                              body: {
+                                                decision: 'accept',
+                                                label: item.suggested_label,
+                                              },
+                                            },
+                                          ],
                                           {
-                                            suggestionId: item.id,
-                                            body: {
-                                              decision: 'accept',
-                                              label: item.suggested_label,
+                                            onSuccess: (result) => {
+                                              if (result.failures.length > 0) {
+                                                const first = result.failures[0]!;
+                                                const suffix =
+                                                  result.failures.length > 1
+                                                    ? ` (+${result.failures.length - 1} more)`
+                                                    : '';
+                                                setClassificationReviewErrorState({
+                                                  snapshotId: targetSnapshotId,
+                                                  message: `Failed to review ${itemLabel}: ${errorMessage(
+                                                    first.error,
+                                                    'Unable to save classification review.',
+                                                  )}${suffix}`,
+                                                });
+                                              }
+                                            },
+                                            onError: (err) => {
+                                              setClassificationReviewErrorState({
+                                                snapshotId: targetSnapshotId,
+                                                message: `Failed to review ${itemLabel}: ${errorMessage(
+                                                  err,
+                                                  'Unable to save classification review.',
+                                                )}`,
+                                              });
                                             },
                                           },
-                                        ]);
+                                        );
                                       }}
                                     >
                                       Accept
@@ -2075,13 +2230,45 @@ export function GuidedPipelineSetupWizard({
                                       size="sm"
                                       pending={reviewClassifications.isPending}
                                       onClick={() => {
+                                        const itemLabel = `${item.column_name} (${item.table_ref})`;
+                                        const targetSnapshotId = effectiveSnapshot?.id ?? null;
+                                        setClassificationReviewErrorState(null);
                                         armClassificationRemovalFocus(itemIndex);
-                                        reviewClassifications.mutate([
+                                        reviewClassifications.mutate(
+                                          [
+                                            {
+                                              suggestionId: item.id,
+                                              body: { decision: 'reject' },
+                                            },
+                                          ],
                                           {
-                                            suggestionId: item.id,
-                                            body: { decision: 'reject' },
+                                            onSuccess: (result) => {
+                                              if (result.failures.length > 0) {
+                                                const first = result.failures[0]!;
+                                                const suffix =
+                                                  result.failures.length > 1
+                                                    ? ` (+${result.failures.length - 1} more)`
+                                                    : '';
+                                                setClassificationReviewErrorState({
+                                                  snapshotId: targetSnapshotId,
+                                                  message: `Failed to review ${itemLabel}: ${errorMessage(
+                                                    first.error,
+                                                    'Unable to save classification review.',
+                                                  )}${suffix}`,
+                                                });
+                                              }
+                                            },
+                                            onError: (err) => {
+                                              setClassificationReviewErrorState({
+                                                snapshotId: targetSnapshotId,
+                                                message: `Failed to review ${itemLabel}: ${errorMessage(
+                                                  err,
+                                                  'Unable to save classification review.',
+                                                )}`,
+                                              });
+                                            },
                                           },
-                                        ]);
+                                        );
                                       }}
                                     >
                                       Reject
@@ -2163,7 +2350,24 @@ export function GuidedPipelineSetupWizard({
                           fallbackToMainContent={false}
                           className="text-[11px] text-amber-800"
                         />
-                        {catalogTables.length === 0 ? (
+                        {catalogQuery.isError ? (
+                          <QueryErrorBanner
+                            compact
+                            title="Unable to load discovered tables"
+                            error={catalogQuery.error}
+                            onRetry={() => void catalogQuery.refetch()}
+                            isRetrying={catalogQuery.isFetching}
+                            testId="wizard-catalog-error"
+                          />
+                        ) : catalogQuery.isLoading ? (
+                          <LoadingStatus className="flex items-center gap-2 text-xs text-slate-600">
+                            <LoaderCircle
+                              className="h-3.5 w-3.5 animate-spin text-indigo-600"
+                              aria-hidden="true"
+                            />
+                            <span>Loading discovered tables…</span>
+                          </LoadingStatus>
+                        ) : catalogTables.length === 0 ? (
                           <p className="text-[11px] text-slate-600">
                             No discovered tables loaded for this snapshot yet. Creating a draft now
                             saves an empty deny-by-default policy skeleton that you can refine
@@ -2236,7 +2440,17 @@ export function GuidedPipelineSetupWizard({
         {/* STEP 4: Approval Handoff (matches approved Stitch design mockup) */}
         {wizardState.activeStep === 4 && (
           <div className="space-y-4" data-testid="wizard-step-4">
-            {allVersionsQuery.isLoading && !selectedVersionSummary && !isSelectedVersionApproved ? (
+            {allVersionsQuery.isError && allVersions.length === 0 ? (
+              <QueryErrorBanner
+                title="Unable to load policy approval status"
+                error={allVersionsQuery.error}
+                onRetry={() => void allVersionsQuery.refetch()}
+                isRetrying={allVersionsQuery.isFetching}
+                testId="wizard-policy-versions-error"
+              />
+            ) : allVersionsQuery.isLoading &&
+              !selectedVersionSummary &&
+              !isSelectedVersionApproved ? (
               <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-6 text-xs text-slate-600 flex items-center gap-2">
                 <RefreshCw className="h-4 w-4 animate-spin text-indigo-700" aria-hidden="true" />
                 <span>Loading policy approval status…</span>
