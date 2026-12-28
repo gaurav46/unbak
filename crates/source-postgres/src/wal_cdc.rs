@@ -8,14 +8,17 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::pin::Pin;
+use std::str::FromStr;
 use std::sync::Arc;
 
 use arrow_array::builder::{
-    BinaryBuilder, BooleanBuilder, Date32Builder, Float32Builder, Float64Builder, Int8Builder,
-    Int16Builder, Int32Builder, Int64Builder, LargeBinaryBuilder, LargeStringBuilder,
-    StringBuilder, TimestampMicrosecondBuilder, UInt8Builder,
+    BooleanBuilder, GenericBinaryBuilder, GenericStringBuilder, PrimitiveBuilder,
 };
-use arrow_array::{ArrayRef, BooleanArray, Int64Array, RecordBatch};
+use arrow_array::types::{
+    ArrowPrimitiveType, Date32Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
+    Int64Type, TimestampMicrosecondType, UInt8Type,
+};
+use arrow_array::{ArrayRef, BooleanArray, Int64Array, OffsetSizeTrait, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use futures::Stream;
 use tokio_util::sync::CancellationToken;
@@ -1074,20 +1077,92 @@ fn build_arrow_column(
 ) -> PgResult<ArrayRef> {
     match field.data_type() {
         DataType::Boolean => build_bool_col(table, col_name, col_idx, rows),
-        DataType::Int8 => build_int8_col(table, col_name, col_idx, rows),
-        DataType::Int16 => build_int16_col(table, col_name, col_idx, rows),
-        DataType::Int32 => build_int32_col(table, col_name, col_idx, rows),
-        DataType::Int64 => build_int64_col(table, col_name, col_idx, rows),
-        DataType::UInt8 => build_uint8_col(table, col_name, col_idx, rows),
-        DataType::Float32 => build_f32_col(table, col_name, col_idx, rows),
-        DataType::Float64 => build_f64_col(table, col_name, col_idx, rows),
-        DataType::Utf8 => build_utf8_col(table, col_name, col_idx, rows),
-        DataType::LargeUtf8 => build_large_utf8_col(table, col_name, col_idx, rows),
-        DataType::Binary => build_binary_col(table, col_name, col_idx, rows),
-        DataType::LargeBinary => build_large_binary_col(table, col_name, col_idx, rows),
-        DataType::Date32 => build_date32_col(table, col_name, col_idx, rows),
+        DataType::Int8 => build_primitive_col::<Int8Type, 1>(
+            table,
+            col_name,
+            col_idx,
+            rows,
+            i8::from_be_bytes,
+            "invalid int8 value in pgoutput",
+            "expected 1-byte binary int8",
+        ),
+        DataType::Int16 => build_primitive_col::<Int16Type, 2>(
+            table,
+            col_name,
+            col_idx,
+            rows,
+            i16::from_be_bytes,
+            "invalid int16 value in pgoutput",
+            "expected 2-byte binary int16",
+        ),
+        DataType::Int32 => build_primitive_col::<Int32Type, 4>(
+            table,
+            col_name,
+            col_idx,
+            rows,
+            i32::from_be_bytes,
+            "invalid int32 value in pgoutput",
+            "expected 4-byte binary int32",
+        ),
+        DataType::Int64 => build_primitive_col::<Int64Type, 8>(
+            table,
+            col_name,
+            col_idx,
+            rows,
+            i64::from_be_bytes,
+            "invalid int64 value in pgoutput",
+            "expected 8-byte binary int64",
+        ),
+        DataType::UInt8 => build_primitive_col::<UInt8Type, 1>(
+            table,
+            col_name,
+            col_idx,
+            rows,
+            u8::from_be_bytes,
+            "invalid uint8 value in pgoutput",
+            "expected 1-byte binary uint8",
+        ),
+        DataType::Float32 => build_primitive_col::<Float32Type, 4>(
+            table,
+            col_name,
+            col_idx,
+            rows,
+            f32::from_be_bytes,
+            "invalid float32 value in pgoutput",
+            "expected 4-byte binary float32",
+        ),
+        DataType::Float64 => build_primitive_col::<Float64Type, 8>(
+            table,
+            col_name,
+            col_idx,
+            rows,
+            f64::from_be_bytes,
+            "invalid float64 value in pgoutput",
+            "expected 8-byte binary float64",
+        ),
+        DataType::Utf8 => build_utf8_col::<i32>(table, col_name, col_idx, rows),
+        DataType::LargeUtf8 => build_utf8_col::<i64>(table, col_name, col_idx, rows),
+        DataType::Binary => build_binary_col::<i32>(table, col_name, col_idx, rows),
+        DataType::LargeBinary => build_binary_col::<i64>(table, col_name, col_idx, rows),
+        DataType::Date32 => build_primitive_col::<Date32Type, 4>(
+            table,
+            col_name,
+            col_idx,
+            rows,
+            i32::from_be_bytes,
+            "invalid date32 days value in pgoutput",
+            "expected 4-byte binary date32",
+        ),
         DataType::Timestamp(TimeUnit::Microsecond, _) => {
-            build_ts_micros_col(table, col_name, col_idx, rows)
+            build_primitive_col::<TimestampMicrosecondType, 8>(
+                table,
+                col_name,
+                col_idx,
+                rows,
+                i64::from_be_bytes,
+                "invalid timestamp microseconds value in pgoutput",
+                "expected 8-byte binary timestamp",
+            )
         }
         other => Err(PgSourceError::UnsupportedArrowType {
             column: col_name.to_owned(),
@@ -1141,54 +1216,19 @@ fn build_bool_col(
     Ok(Arc::new(b.finish()))
 }
 
-fn build_int8_col(
+fn build_primitive_col<T: ArrowPrimitiveType, const N: usize>(
     table: &str,
     col_name: &str,
     col_idx: usize,
     rows: &[DecodedWalRow],
-) -> PgResult<ArrayRef> {
-    let mut b = Int8Builder::with_capacity(rows.len());
-    for (row_idx, row) in rows.iter().enumerate() {
-        match &row.values[col_idx] {
-            PgTupleColumn::Null => b.append_null(),
-            PgTupleColumn::UnchangedToast => return Err(unchanged_toast_err(table, col_name)),
-            PgTupleColumn::Text(bytes) => {
-                let s = parse_text_str(bytes, col_name, row_idx)?;
-                let v = s.parse::<i8>().map_err(|_| PgSourceError::MalformedField {
-                    row_index: row_idx,
-                    col_index: col_idx,
-                    column: col_name.to_owned(),
-                    offset: 0,
-                    reason: "invalid int8 value in pgoutput".to_owned(),
-                })?;
-                b.append_value(v);
-            }
-            PgTupleColumn::Binary(bytes) => {
-                let [byte]: [u8; 1] =
-                    bytes
-                        .as_slice()
-                        .try_into()
-                        .map_err(|_| PgSourceError::MalformedField {
-                            row_index: row_idx,
-                            col_index: col_idx,
-                            column: col_name.to_owned(),
-                            offset: 0,
-                            reason: "expected 1-byte binary int8".to_owned(),
-                        })?;
-                b.append_value(i8::from_be_bytes([byte]));
-            }
-        }
-    }
-    Ok(Arc::new(b.finish()))
-}
-
-fn build_int16_col(
-    table: &str,
-    col_name: &str,
-    col_idx: usize,
-    rows: &[DecodedWalRow],
-) -> PgResult<ArrayRef> {
-    let mut b = Int16Builder::with_capacity(rows.len());
+    from_be_bytes: fn([u8; N]) -> T::Native,
+    invalid_text_reason: &str,
+    invalid_binary_reason: &str,
+) -> PgResult<ArrayRef>
+where
+    T::Native: FromStr,
+{
+    let mut b = PrimitiveBuilder::<T>::with_capacity(rows.len());
     for (row_idx, row) in rows.iter().enumerate() {
         match &row.values[col_idx] {
             PgTupleColumn::Null => b.append_null(),
@@ -1196,18 +1236,18 @@ fn build_int16_col(
             PgTupleColumn::Text(bytes) => {
                 let s = parse_text_str(bytes, col_name, row_idx)?;
                 let v = s
-                    .parse::<i16>()
+                    .parse::<T::Native>()
                     .map_err(|_| PgSourceError::MalformedField {
                         row_index: row_idx,
                         col_index: col_idx,
                         column: col_name.to_owned(),
                         offset: 0,
-                        reason: "invalid int16 value in pgoutput".to_owned(),
+                        reason: invalid_text_reason.to_owned(),
                     })?;
                 b.append_value(v);
             }
             PgTupleColumn::Binary(bytes) => {
-                let arr: [u8; 2] =
+                let arr: [u8; N] =
                     bytes
                         .as_slice()
                         .try_into()
@@ -1216,235 +1256,22 @@ fn build_int16_col(
                             col_index: col_idx,
                             column: col_name.to_owned(),
                             offset: 0,
-                            reason: "expected 2-byte binary int16".to_owned(),
+                            reason: invalid_binary_reason.to_owned(),
                         })?;
-                b.append_value(i16::from_be_bytes(arr));
+                b.append_value(from_be_bytes(arr));
             }
         }
     }
     Ok(Arc::new(b.finish()))
 }
 
-fn build_int32_col(
+fn build_utf8_col<O: OffsetSizeTrait>(
     table: &str,
     col_name: &str,
     col_idx: usize,
     rows: &[DecodedWalRow],
 ) -> PgResult<ArrayRef> {
-    let mut b = Int32Builder::with_capacity(rows.len());
-    for (row_idx, row) in rows.iter().enumerate() {
-        match &row.values[col_idx] {
-            PgTupleColumn::Null => b.append_null(),
-            PgTupleColumn::UnchangedToast => return Err(unchanged_toast_err(table, col_name)),
-            PgTupleColumn::Text(bytes) => {
-                let s = parse_text_str(bytes, col_name, row_idx)?;
-                let v = s
-                    .parse::<i32>()
-                    .map_err(|_| PgSourceError::MalformedField {
-                        row_index: row_idx,
-                        col_index: col_idx,
-                        column: col_name.to_owned(),
-                        offset: 0,
-                        reason: "invalid int32 value in pgoutput".to_owned(),
-                    })?;
-                b.append_value(v);
-            }
-            PgTupleColumn::Binary(bytes) => {
-                let arr: [u8; 4] =
-                    bytes
-                        .as_slice()
-                        .try_into()
-                        .map_err(|_| PgSourceError::MalformedField {
-                            row_index: row_idx,
-                            col_index: col_idx,
-                            column: col_name.to_owned(),
-                            offset: 0,
-                            reason: "expected 4-byte binary int32".to_owned(),
-                        })?;
-                b.append_value(i32::from_be_bytes(arr));
-            }
-        }
-    }
-    Ok(Arc::new(b.finish()))
-}
-
-fn build_int64_col(
-    table: &str,
-    col_name: &str,
-    col_idx: usize,
-    rows: &[DecodedWalRow],
-) -> PgResult<ArrayRef> {
-    let mut b = Int64Builder::with_capacity(rows.len());
-    for (row_idx, row) in rows.iter().enumerate() {
-        match &row.values[col_idx] {
-            PgTupleColumn::Null => b.append_null(),
-            PgTupleColumn::UnchangedToast => return Err(unchanged_toast_err(table, col_name)),
-            PgTupleColumn::Text(bytes) => {
-                let s = parse_text_str(bytes, col_name, row_idx)?;
-                let v = s
-                    .parse::<i64>()
-                    .map_err(|_| PgSourceError::MalformedField {
-                        row_index: row_idx,
-                        col_index: col_idx,
-                        column: col_name.to_owned(),
-                        offset: 0,
-                        reason: "invalid int64 value in pgoutput".to_owned(),
-                    })?;
-                b.append_value(v);
-            }
-            PgTupleColumn::Binary(bytes) => {
-                let arr: [u8; 8] =
-                    bytes
-                        .as_slice()
-                        .try_into()
-                        .map_err(|_| PgSourceError::MalformedField {
-                            row_index: row_idx,
-                            col_index: col_idx,
-                            column: col_name.to_owned(),
-                            offset: 0,
-                            reason: "expected 8-byte binary int64".to_owned(),
-                        })?;
-                b.append_value(i64::from_be_bytes(arr));
-            }
-        }
-    }
-    Ok(Arc::new(b.finish()))
-}
-
-fn build_uint8_col(
-    table: &str,
-    col_name: &str,
-    col_idx: usize,
-    rows: &[DecodedWalRow],
-) -> PgResult<ArrayRef> {
-    let mut b = UInt8Builder::with_capacity(rows.len());
-    for (row_idx, row) in rows.iter().enumerate() {
-        match &row.values[col_idx] {
-            PgTupleColumn::Null => b.append_null(),
-            PgTupleColumn::UnchangedToast => return Err(unchanged_toast_err(table, col_name)),
-            PgTupleColumn::Text(bytes) => {
-                let s = parse_text_str(bytes, col_name, row_idx)?;
-                let v = s.parse::<u8>().map_err(|_| PgSourceError::MalformedField {
-                    row_index: row_idx,
-                    col_index: col_idx,
-                    column: col_name.to_owned(),
-                    offset: 0,
-                    reason: "invalid uint8 value in pgoutput".to_owned(),
-                })?;
-                b.append_value(v);
-            }
-            PgTupleColumn::Binary(bytes) => {
-                let [byte]: [u8; 1] =
-                    bytes
-                        .as_slice()
-                        .try_into()
-                        .map_err(|_| PgSourceError::MalformedField {
-                            row_index: row_idx,
-                            col_index: col_idx,
-                            column: col_name.to_owned(),
-                            offset: 0,
-                            reason: "expected 1-byte binary uint8".to_owned(),
-                        })?;
-                b.append_value(byte);
-            }
-        }
-    }
-    Ok(Arc::new(b.finish()))
-}
-
-fn build_f32_col(
-    table: &str,
-    col_name: &str,
-    col_idx: usize,
-    rows: &[DecodedWalRow],
-) -> PgResult<ArrayRef> {
-    let mut b = Float32Builder::with_capacity(rows.len());
-    for (row_idx, row) in rows.iter().enumerate() {
-        match &row.values[col_idx] {
-            PgTupleColumn::Null => b.append_null(),
-            PgTupleColumn::UnchangedToast => return Err(unchanged_toast_err(table, col_name)),
-            PgTupleColumn::Text(bytes) => {
-                let s = parse_text_str(bytes, col_name, row_idx)?;
-                let v = s
-                    .parse::<f32>()
-                    .map_err(|_| PgSourceError::MalformedField {
-                        row_index: row_idx,
-                        col_index: col_idx,
-                        column: col_name.to_owned(),
-                        offset: 0,
-                        reason: "invalid float32 value in pgoutput".to_owned(),
-                    })?;
-                b.append_value(v);
-            }
-            PgTupleColumn::Binary(bytes) => {
-                let arr: [u8; 4] =
-                    bytes
-                        .as_slice()
-                        .try_into()
-                        .map_err(|_| PgSourceError::MalformedField {
-                            row_index: row_idx,
-                            col_index: col_idx,
-                            column: col_name.to_owned(),
-                            offset: 0,
-                            reason: "expected 4-byte binary float32".to_owned(),
-                        })?;
-                b.append_value(f32::from_be_bytes(arr));
-            }
-        }
-    }
-    Ok(Arc::new(b.finish()))
-}
-
-fn build_f64_col(
-    table: &str,
-    col_name: &str,
-    col_idx: usize,
-    rows: &[DecodedWalRow],
-) -> PgResult<ArrayRef> {
-    let mut b = Float64Builder::with_capacity(rows.len());
-    for (row_idx, row) in rows.iter().enumerate() {
-        match &row.values[col_idx] {
-            PgTupleColumn::Null => b.append_null(),
-            PgTupleColumn::UnchangedToast => return Err(unchanged_toast_err(table, col_name)),
-            PgTupleColumn::Text(bytes) => {
-                let s = parse_text_str(bytes, col_name, row_idx)?;
-                let v = s
-                    .parse::<f64>()
-                    .map_err(|_| PgSourceError::MalformedField {
-                        row_index: row_idx,
-                        col_index: col_idx,
-                        column: col_name.to_owned(),
-                        offset: 0,
-                        reason: "invalid float64 value in pgoutput".to_owned(),
-                    })?;
-                b.append_value(v);
-            }
-            PgTupleColumn::Binary(bytes) => {
-                let arr: [u8; 8] =
-                    bytes
-                        .as_slice()
-                        .try_into()
-                        .map_err(|_| PgSourceError::MalformedField {
-                            row_index: row_idx,
-                            col_index: col_idx,
-                            column: col_name.to_owned(),
-                            offset: 0,
-                            reason: "expected 8-byte binary float64".to_owned(),
-                        })?;
-                b.append_value(f64::from_be_bytes(arr));
-            }
-        }
-    }
-    Ok(Arc::new(b.finish()))
-}
-
-fn build_utf8_col(
-    table: &str,
-    col_name: &str,
-    col_idx: usize,
-    rows: &[DecodedWalRow],
-) -> PgResult<ArrayRef> {
-    let mut b = StringBuilder::new();
+    let mut b = GenericStringBuilder::<O>::new();
     for (row_idx, row) in rows.iter().enumerate() {
         match &row.values[col_idx] {
             PgTupleColumn::Null => b.append_null(),
@@ -1458,141 +1285,18 @@ fn build_utf8_col(
     Ok(Arc::new(b.finish()))
 }
 
-fn build_large_utf8_col(
+fn build_binary_col<O: OffsetSizeTrait>(
     table: &str,
     col_name: &str,
     col_idx: usize,
     rows: &[DecodedWalRow],
 ) -> PgResult<ArrayRef> {
-    let mut b = LargeStringBuilder::new();
-    for (row_idx, row) in rows.iter().enumerate() {
-        match &row.values[col_idx] {
-            PgTupleColumn::Null => b.append_null(),
-            PgTupleColumn::UnchangedToast => return Err(unchanged_toast_err(table, col_name)),
-            PgTupleColumn::Text(bytes) | PgTupleColumn::Binary(bytes) => {
-                let s = parse_text_str(bytes, col_name, row_idx)?;
-                b.append_value(s);
-            }
-        }
-    }
-    Ok(Arc::new(b.finish()))
-}
-
-fn build_binary_col(
-    table: &str,
-    col_name: &str,
-    col_idx: usize,
-    rows: &[DecodedWalRow],
-) -> PgResult<ArrayRef> {
-    let mut b = BinaryBuilder::new();
+    let mut b = GenericBinaryBuilder::<O>::new();
     for row in rows {
         match &row.values[col_idx] {
             PgTupleColumn::Null => b.append_null(),
             PgTupleColumn::UnchangedToast => return Err(unchanged_toast_err(table, col_name)),
             PgTupleColumn::Text(bytes) | PgTupleColumn::Binary(bytes) => b.append_value(bytes),
-        }
-    }
-    Ok(Arc::new(b.finish()))
-}
-
-fn build_large_binary_col(
-    table: &str,
-    col_name: &str,
-    col_idx: usize,
-    rows: &[DecodedWalRow],
-) -> PgResult<ArrayRef> {
-    let mut b = LargeBinaryBuilder::new();
-    for row in rows {
-        match &row.values[col_idx] {
-            PgTupleColumn::Null => b.append_null(),
-            PgTupleColumn::UnchangedToast => return Err(unchanged_toast_err(table, col_name)),
-            PgTupleColumn::Text(bytes) | PgTupleColumn::Binary(bytes) => b.append_value(bytes),
-        }
-    }
-    Ok(Arc::new(b.finish()))
-}
-
-fn build_date32_col(
-    table: &str,
-    col_name: &str,
-    col_idx: usize,
-    rows: &[DecodedWalRow],
-) -> PgResult<ArrayRef> {
-    let mut b = Date32Builder::with_capacity(rows.len());
-    for (row_idx, row) in rows.iter().enumerate() {
-        match &row.values[col_idx] {
-            PgTupleColumn::Null => b.append_null(),
-            PgTupleColumn::UnchangedToast => return Err(unchanged_toast_err(table, col_name)),
-            PgTupleColumn::Text(bytes) => {
-                let s = parse_text_str(bytes, col_name, row_idx)?;
-                let days = s
-                    .parse::<i32>()
-                    .map_err(|_| PgSourceError::MalformedField {
-                        row_index: row_idx,
-                        col_index: col_idx,
-                        column: col_name.to_owned(),
-                        offset: 0,
-                        reason: "invalid date32 days value in pgoutput".to_owned(),
-                    })?;
-                b.append_value(days);
-            }
-            PgTupleColumn::Binary(bytes) => {
-                let arr: [u8; 4] =
-                    bytes
-                        .as_slice()
-                        .try_into()
-                        .map_err(|_| PgSourceError::MalformedField {
-                            row_index: row_idx,
-                            col_index: col_idx,
-                            column: col_name.to_owned(),
-                            offset: 0,
-                            reason: "expected 4-byte binary date32".to_owned(),
-                        })?;
-                b.append_value(i32::from_be_bytes(arr));
-            }
-        }
-    }
-    Ok(Arc::new(b.finish()))
-}
-
-fn build_ts_micros_col(
-    table: &str,
-    col_name: &str,
-    col_idx: usize,
-    rows: &[DecodedWalRow],
-) -> PgResult<ArrayRef> {
-    let mut b = TimestampMicrosecondBuilder::with_capacity(rows.len());
-    for (row_idx, row) in rows.iter().enumerate() {
-        match &row.values[col_idx] {
-            PgTupleColumn::Null => b.append_null(),
-            PgTupleColumn::UnchangedToast => return Err(unchanged_toast_err(table, col_name)),
-            PgTupleColumn::Text(bytes) => {
-                let s = parse_text_str(bytes, col_name, row_idx)?;
-                let us = s
-                    .parse::<i64>()
-                    .map_err(|_| PgSourceError::MalformedField {
-                        row_index: row_idx,
-                        col_index: col_idx,
-                        column: col_name.to_owned(),
-                        offset: 0,
-                        reason: "invalid timestamp microseconds value in pgoutput".to_owned(),
-                    })?;
-                b.append_value(us);
-            }
-            PgTupleColumn::Binary(bytes) => {
-                let arr: [u8; 8] =
-                    bytes
-                        .as_slice()
-                        .try_into()
-                        .map_err(|_| PgSourceError::MalformedField {
-                            row_index: row_idx,
-                            col_index: col_idx,
-                            column: col_name.to_owned(),
-                            offset: 0,
-                            reason: "expected 8-byte binary timestamp".to_owned(),
-                        })?;
-                b.append_value(i64::from_be_bytes(arr));
-            }
         }
     }
     Ok(Arc::new(b.finish()))
@@ -2309,5 +2013,328 @@ mod tests {
         assert!(validate_pg_snapshot_name("").is_err());
         assert!(validate_pg_snapshot_name("00000003-00000001-1'; DROP TABLE x; --").is_err());
         assert!(validate_pg_snapshot_name(&"a".repeat(MAX_PG_SNAPSHOT_NAME_LEN + 1)).is_err());
+    }
+
+    fn row_at_col1(value: PgTupleColumn) -> DecodedWalRow {
+        DecodedWalRow {
+            values: vec![PgTupleColumn::Null, value],
+            lsn: 1,
+            is_deleted: false,
+        }
+    }
+
+    fn assert_malformed_field(
+        err: PgSourceError,
+        expected_row: usize,
+        expected_col: usize,
+        expected_column: &str,
+        expected_reason: &str,
+    ) {
+        match err {
+            PgSourceError::MalformedField {
+                row_index,
+                col_index,
+                column,
+                offset,
+                reason,
+            } => {
+                assert_eq!(row_index, expected_row);
+                assert_eq!(col_index, expected_col);
+                assert_eq!(column, expected_column);
+                assert_eq!(offset, 0);
+                assert_eq!(reason, expected_reason);
+            }
+            other => panic!("expected MalformedField, got {other:?}"),
+        }
+    }
+
+    fn assert_unchanged_toast(err: PgSourceError, expected_table: &str, expected_column: &str) {
+        match err {
+            PgSourceError::UnchangedToastColumn { table, column } => {
+                assert_eq!(table, expected_table);
+                assert_eq!(column, expected_column);
+            }
+            other => panic!("expected UnchangedToastColumn, got {other:?}"),
+        }
+    }
+
+    struct PrimitiveCase<'a, N> {
+        data_type: DataType,
+        expected_array_type: DataType,
+        col_name: &'a str,
+        text_val: &'a [u8],
+        expected_text: N,
+        bin_val: Vec<u8>,
+        expected_bin: N,
+        bad_bin: Vec<u8>,
+        expected_text_reason: &'a str,
+        expected_bin_reason: &'a str,
+    }
+
+    fn verify_primitive<T>(case: &PrimitiveCase<'_, T::Native>)
+    where
+        T: ArrowPrimitiveType,
+        T::Native: PartialEq + fmt::Debug,
+    {
+        use arrow_array::PrimitiveArray;
+
+        let field = Field::new(case.col_name, case.data_type.clone(), true);
+        let rows = vec![
+            row_at_col1(PgTupleColumn::Text(case.text_val.to_vec())),
+            row_at_col1(PgTupleColumn::Binary(case.bin_val.clone())),
+            row_at_col1(PgTupleColumn::Null),
+        ];
+        let arr = build_arrow_column("public.metrics", &field, case.col_name, 1, &rows)
+            .expect("valid primitive rows");
+        assert_eq!(arr.data_type(), &case.expected_array_type);
+        let typed = arr
+            .as_any()
+            .downcast_ref::<PrimitiveArray<T>>()
+            .expect("matching primitive array");
+        assert_eq!(typed.len(), 3);
+        assert_eq!(typed.value(0), case.expected_text);
+        assert_eq!(typed.value(1), case.expected_bin);
+        assert!(typed.is_null(2));
+
+        let toast_rows = vec![row_at_col1(PgTupleColumn::UnchangedToast)];
+        let err = build_arrow_column("public.metrics", &field, case.col_name, 1, &toast_rows)
+            .expect_err("UnchangedToast must fail");
+        assert_unchanged_toast(err, "public.metrics", case.col_name);
+
+        let invalid_text_rows = vec![
+            row_at_col1(PgTupleColumn::Null),
+            row_at_col1(PgTupleColumn::Text(b"not-a-number".to_vec())),
+        ];
+        let err = build_arrow_column(
+            "public.metrics",
+            &field,
+            case.col_name,
+            1,
+            &invalid_text_rows,
+        )
+        .expect_err("invalid text must fail");
+        assert_malformed_field(err, 1, 1, case.col_name, case.expected_text_reason);
+
+        let invalid_utf8_rows = vec![
+            row_at_col1(PgTupleColumn::Null),
+            row_at_col1(PgTupleColumn::Text(vec![0xff, 0xfe])),
+        ];
+        let err = build_arrow_column(
+            "public.metrics",
+            &field,
+            case.col_name,
+            1,
+            &invalid_utf8_rows,
+        )
+        .expect_err("invalid utf-8 text must fail");
+        assert_malformed_field(
+            err,
+            1,
+            0,
+            case.col_name,
+            "invalid UTF-8 in pgoutput text value",
+        );
+
+        let bad_bin_rows = vec![
+            row_at_col1(PgTupleColumn::Null),
+            row_at_col1(PgTupleColumn::Binary(case.bad_bin.clone())),
+        ];
+        let err = build_arrow_column("public.metrics", &field, case.col_name, 1, &bad_bin_rows)
+            .expect_err("wrong-length binary must fail");
+        assert_malformed_field(err, 1, 1, case.col_name, case.expected_bin_reason);
+    }
+
+    #[test]
+    fn build_arrow_column_consolidates_integer_primitive_types() {
+        verify_primitive::<Int8Type>(&PrimitiveCase {
+            data_type: DataType::Int8,
+            expected_array_type: DataType::Int8,
+            col_name: "c_i8",
+            text_val: b"-42",
+            expected_text: -42,
+            bin_val: 12_i8.to_be_bytes().to_vec(),
+            expected_bin: 12,
+            bad_bin: vec![1, 2],
+            expected_text_reason: "invalid int8 value in pgoutput",
+            expected_bin_reason: "expected 1-byte binary int8",
+        });
+        verify_primitive::<Int16Type>(&PrimitiveCase {
+            data_type: DataType::Int16,
+            expected_array_type: DataType::Int16,
+            col_name: "c_i16",
+            text_val: b"-1234",
+            expected_text: -1234,
+            bin_val: 5678_i16.to_be_bytes().to_vec(),
+            expected_bin: 5678,
+            bad_bin: vec![1],
+            expected_text_reason: "invalid int16 value in pgoutput",
+            expected_bin_reason: "expected 2-byte binary int16",
+        });
+        verify_primitive::<Int32Type>(&PrimitiveCase {
+            data_type: DataType::Int32,
+            expected_array_type: DataType::Int32,
+            col_name: "c_i32",
+            text_val: b"-100000",
+            expected_text: -100_000,
+            bin_val: 200_000_i32.to_be_bytes().to_vec(),
+            expected_bin: 200_000,
+            bad_bin: vec![1, 2, 3],
+            expected_text_reason: "invalid int32 value in pgoutput",
+            expected_bin_reason: "expected 4-byte binary int32",
+        });
+        verify_primitive::<Int64Type>(&PrimitiveCase {
+            data_type: DataType::Int64,
+            expected_array_type: DataType::Int64,
+            col_name: "c_i64",
+            text_val: b"-9000000000",
+            expected_text: -9_000_000_000,
+            bin_val: 9_000_000_001_i64.to_be_bytes().to_vec(),
+            expected_bin: 9_000_000_001,
+            bad_bin: vec![1, 2, 3, 4],
+            expected_text_reason: "invalid int64 value in pgoutput",
+            expected_bin_reason: "expected 8-byte binary int64",
+        });
+        verify_primitive::<UInt8Type>(&PrimitiveCase {
+            data_type: DataType::UInt8,
+            expected_array_type: DataType::UInt8,
+            col_name: "c_u8",
+            text_val: b"200",
+            expected_text: 200,
+            bin_val: vec![250],
+            expected_bin: 250,
+            bad_bin: vec![],
+            expected_text_reason: "invalid uint8 value in pgoutput",
+            expected_bin_reason: "expected 1-byte binary uint8",
+        });
+    }
+
+    #[test]
+    fn build_arrow_column_consolidates_float_and_temporal_primitive_types() {
+        verify_primitive::<Float32Type>(&PrimitiveCase {
+            data_type: DataType::Float32,
+            expected_array_type: DataType::Float32,
+            col_name: "c_f32",
+            text_val: b"3.5",
+            expected_text: 3.5_f32,
+            bin_val: (-1.25_f32).to_be_bytes().to_vec(),
+            expected_bin: -1.25_f32,
+            bad_bin: vec![1, 2],
+            expected_text_reason: "invalid float32 value in pgoutput",
+            expected_bin_reason: "expected 4-byte binary float32",
+        });
+        verify_primitive::<Float64Type>(&PrimitiveCase {
+            data_type: DataType::Float64,
+            expected_array_type: DataType::Float64,
+            col_name: "c_f64",
+            text_val: b"123.75",
+            expected_text: 123.75_f64,
+            bin_val: (-456.125_f64).to_be_bytes().to_vec(),
+            expected_bin: -456.125_f64,
+            bad_bin: vec![1, 2, 3],
+            expected_text_reason: "invalid float64 value in pgoutput",
+            expected_bin_reason: "expected 8-byte binary float64",
+        });
+        verify_primitive::<Date32Type>(&PrimitiveCase {
+            data_type: DataType::Date32,
+            expected_array_type: DataType::Date32,
+            col_name: "c_date",
+            text_val: b"19723",
+            expected_text: 19_723,
+            bin_val: (-10_i32).to_be_bytes().to_vec(),
+            expected_bin: -10,
+            bad_bin: vec![1, 2],
+            expected_text_reason: "invalid date32 days value in pgoutput",
+            expected_bin_reason: "expected 4-byte binary date32",
+        });
+        verify_primitive::<TimestampMicrosecondType>(&PrimitiveCase {
+            data_type: DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            expected_array_type: DataType::Timestamp(TimeUnit::Microsecond, None),
+            col_name: "c_ts",
+            text_val: b"1700000000000000",
+            expected_text: 1_700_000_000_000_000,
+            bin_val: 1_700_000_000_123_456_i64.to_be_bytes().to_vec(),
+            expected_bin: 1_700_000_000_123_456,
+            bad_bin: vec![1, 2, 3, 4],
+            expected_text_reason: "invalid timestamp microseconds value in pgoutput",
+            expected_bin_reason: "expected 8-byte binary timestamp",
+        });
+    }
+
+    fn verify_utf8<O: OffsetSizeTrait>(data_type: &DataType, col_name: &str) {
+        use arrow_array::GenericStringArray;
+
+        let field = Field::new(col_name, data_type.clone(), true);
+        let rows = vec![
+            row_at_col1(PgTupleColumn::Text(b"alpha".to_vec())),
+            row_at_col1(PgTupleColumn::Binary(b"beta".to_vec())),
+            row_at_col1(PgTupleColumn::Null),
+        ];
+        let arr =
+            build_arrow_column("public.docs", &field, col_name, 1, &rows).expect("valid utf8 rows");
+        assert_eq!(arr.data_type(), data_type);
+        let typed = arr
+            .as_any()
+            .downcast_ref::<GenericStringArray<O>>()
+            .expect("matching string array");
+        assert_eq!(typed.len(), 3);
+        assert_eq!(typed.value(0), "alpha");
+        assert_eq!(typed.value(1), "beta");
+        assert!(typed.is_null(2));
+
+        let toast_rows = vec![row_at_col1(PgTupleColumn::UnchangedToast)];
+        let err = build_arrow_column("public.docs", &field, col_name, 1, &toast_rows)
+            .expect_err("UnchangedToast must fail");
+        assert_unchanged_toast(err, "public.docs", col_name);
+
+        let bad_text_rows = vec![
+            row_at_col1(PgTupleColumn::Null),
+            row_at_col1(PgTupleColumn::Text(vec![0xff, 0xfe])),
+        ];
+        let err = build_arrow_column("public.docs", &field, col_name, 1, &bad_text_rows)
+            .expect_err("invalid utf-8 text must fail");
+        assert_malformed_field(err, 1, 0, col_name, "invalid UTF-8 in pgoutput text value");
+
+        let bad_bin_rows = vec![
+            row_at_col1(PgTupleColumn::Null),
+            row_at_col1(PgTupleColumn::Binary(vec![0x80, 0x81])),
+        ];
+        let err = build_arrow_column("public.docs", &field, col_name, 1, &bad_bin_rows)
+            .expect_err("invalid utf-8 binary must fail");
+        assert_malformed_field(err, 1, 0, col_name, "invalid UTF-8 in pgoutput text value");
+    }
+
+    fn verify_binary<O: OffsetSizeTrait>(data_type: &DataType, col_name: &str) {
+        use arrow_array::GenericBinaryArray;
+
+        let field = Field::new(col_name, data_type.clone(), true);
+        let rows = vec![
+            row_at_col1(PgTupleColumn::Text(b"raw-text".to_vec())),
+            row_at_col1(PgTupleColumn::Binary(vec![0x00, 0xff, 0xfe])),
+            row_at_col1(PgTupleColumn::Null),
+        ];
+        let arr = build_arrow_column("public.docs", &field, col_name, 1, &rows)
+            .expect("valid binary rows");
+        assert_eq!(arr.data_type(), data_type);
+        let typed = arr
+            .as_any()
+            .downcast_ref::<GenericBinaryArray<O>>()
+            .expect("matching binary array");
+        assert_eq!(typed.len(), 3);
+        assert_eq!(typed.value(0), b"raw-text");
+        assert_eq!(typed.value(1), &[0x00, 0xff, 0xfe]);
+        assert!(typed.is_null(2));
+
+        let toast_rows = vec![row_at_col1(PgTupleColumn::UnchangedToast)];
+        let err = build_arrow_column("public.docs", &field, col_name, 1, &toast_rows)
+            .expect_err("UnchangedToast must fail");
+        assert_unchanged_toast(err, "public.docs", col_name);
+    }
+
+    #[test]
+    fn build_arrow_column_consolidates_utf8_and_binary_standard_and_large_types() {
+        verify_utf8::<i32>(&DataType::Utf8, "c_utf8");
+        verify_utf8::<i64>(&DataType::LargeUtf8, "c_large_utf8");
+        verify_binary::<i32>(&DataType::Binary, "c_binary");
+        verify_binary::<i64>(&DataType::LargeBinary, "c_large_binary");
     }
 }
