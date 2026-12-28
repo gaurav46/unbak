@@ -203,6 +203,7 @@ async fn setup_large_masked_pipeline(
                 max_concurrent_partitions: None,
                 run_timeout_secs: None,
                 partition_timeout_secs: None,
+                memory_limit_bytes: None,
                 destination_namespace_mode: None,
                 destination_namespace_format: None,
                 destination_table_prefix: None,
@@ -273,6 +274,8 @@ async fn bench_start_run_and_heartbeat_contention() {
                 snapshot_id: None,
                 partition_count: Some(1),
                 selected_tables: None,
+                diagnostic_logging: false,
+                diagnostic_reason: None,
             },
         )
         .await
@@ -307,6 +310,8 @@ async fn bench_start_run_and_heartbeat_contention() {
                     snapshot_id: None,
                     partition_count: Some(1),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await

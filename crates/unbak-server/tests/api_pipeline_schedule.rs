@@ -2391,3 +2391,231 @@ async fn scheduler_partition_timeout_exhaustion_auto_disables_schedule_and_recor
         "auto-disabled pipeline must not fire on subsequent scheduler ticks"
     );
 }
+
+#[tokio::test]
+async fn pipeline_memory_limit_bytes_validation_and_lifecycle() {
+    let fx = setup_fixture().await;
+    let min_bytes: u64 = 1_048_576;
+    let max_bytes: u64 = u64::from(u32::MAX);
+
+    for invalid in [0_u64, min_bytes - 1, max_bytes + 1] {
+        let (st, body) = send_json(
+            &fx.app,
+            Method::POST,
+            "/api/pipelines",
+            Some(&fx.operator_tok),
+            Some(json!({
+                "name": format!("invalid-mem-{invalid}"),
+                "connection_id": fx.connection_id,
+                "sink_id": fx.sink_id,
+                "policy_id": fx.policy_id,
+                "policy_version": 1,
+                "target_mode": "lake",
+                "memory_limit_bytes": invalid
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid {invalid}: {body}"
+        );
+    }
+
+    let (st, created_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "mem-override-pipe",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": fx.policy_id,
+            "policy_version": 1,
+            "target_mode": "lake",
+            "memory_limit_bytes": 268_435_456_u64
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create: {created_body}");
+    let created: Pipeline = serde_json::from_value(created_body).expect("pipeline");
+    assert_eq!(created.memory_limit_bytes, Some(268_435_456));
+
+    let schedule_url = format!("/api/pipelines/{}/schedule", created.id);
+    // Omitting memory_limit_bytes preserves the existing value; out-of-range is rejected.
+    let (st, body) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &schedule_url,
+        Some(&fx.operator_tok),
+        Some(json!({ "max_concurrent_partitions": 2 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "preserve: {body}");
+    assert_eq!(
+        serde_json::from_value::<Pipeline>(body)
+            .expect("pipeline")
+            .memory_limit_bytes,
+        Some(268_435_456)
+    );
+
+    let (st, _) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &schedule_url,
+        Some(&fx.operator_tok),
+        Some(json!({ "memory_limit_bytes": max_bytes + 1 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Update to 512 MiB, verify export, and clear back to null.
+    let (st, body) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &schedule_url,
+        Some(&fx.operator_tok),
+        Some(json!({ "memory_limit_bytes": 536_870_912_u64 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "update: {body}");
+    assert_eq!(
+        serde_json::from_value::<Pipeline>(body)
+            .expect("pipeline")
+            .memory_limit_bytes,
+        Some(536_870_912)
+    );
+
+    let (st, export_body) = send_json(
+        &fx.app,
+        Method::GET,
+        &format!("/api/pipelines/{}/export", created.id),
+        Some(&fx.operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "export: {export_body}");
+    assert_eq!(
+        export_body["pipeline"]["memory_limit_bytes"],
+        json!(536_870_912_u64)
+    );
+
+    let (st, body) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &schedule_url,
+        Some(&fx.operator_tok),
+        Some(json!({ "memory_limit_bytes": null })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "clear: {body}");
+    assert_eq!(
+        serde_json::from_value::<Pipeline>(body)
+            .expect("pipeline")
+            .memory_limit_bytes,
+        None
+    );
+}
+
+#[tokio::test]
+async fn pipeline_memory_limit_bytes_propagated_on_partition_lease() {
+    let fx = setup_fixture().await;
+
+    let (st, body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "lease-mem-override-pipe",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": fx.policy_id,
+            "policy_version": 1,
+            "target_mode": "lake",
+            "memory_limit_bytes": 268_435_456_u64
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create override pipe: {body}");
+    let pipe_override: Pipeline = serde_json::from_value(body).expect("pipeline");
+
+    let (st, run_body) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/runs", pipe_override.id),
+        Some(&fx.operator_tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "start run: {run_body}");
+    let run_override: Run = serde_json::from_value(run_body).expect("run");
+
+    let (st, lease_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/worker/lease",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "worker_id": "worker-mem-1",
+            "run_id": run_override.id,
+            "lease_ttl_secs": 60
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "lease: {lease_body}");
+    assert_eq!(
+        lease_body["partition"]["memory_limit_bytes"],
+        json!(268_435_456_u64)
+    );
+
+    let (st, default_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "lease-mem-default-pipe",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": fx.policy_id,
+            "policy_version": 1,
+            "target_mode": "lake"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "create default pipe: {default_body}"
+    );
+    let pipe_default: Pipeline = serde_json::from_value(default_body).expect("pipeline");
+
+    let (st, run2_body) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/runs", pipe_default.id),
+        Some(&fx.operator_tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "start run2: {run2_body}");
+    let run_default: Run = serde_json::from_value(run2_body).expect("run");
+
+    let (st, work_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/worker/work/lease",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "worker_id": "worker-mem-2",
+            "run_id": run_default.id,
+            "lease_ttl_secs": 60
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "work lease: {work_body}");
+    assert_eq!(work_body["kind"], json!("partition"));
+    assert!(work_body["partition"].get("memory_limit_bytes").is_none());
+}

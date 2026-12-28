@@ -15,11 +15,12 @@ use unbak_core::SecretBytes;
 use unbak_policy::{
     MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST, MAX_REDACT_KEEP_LAST, RegexMaskValidationError,
     SemiStructuredFormat, SemiStructuredLeafAction, SemiStructuredValidationError,
-    compile_and_inspect_regex_pattern, validate_lower_env_no_match_fallback,
-    validate_lower_env_parse_error_fallback, validate_lower_env_regex_sub_rule,
-    validate_lower_env_semi_structured_sub_rule, validate_regex_group_leaf_action,
-    validate_regex_rules_bounds, validate_semi_structured_path_entry,
-    validate_semi_structured_path_rules_bounds,
+    compile_and_inspect_regex_pattern, validate_csv_default_rule_action, validate_csv_index_entry,
+    validate_csv_index_rules_bounds, validate_csv_mask_config,
+    validate_lower_env_no_match_fallback, validate_lower_env_parse_error_fallback,
+    validate_lower_env_regex_sub_rule, validate_lower_env_semi_structured_sub_rule,
+    validate_regex_group_leaf_action, validate_regex_rules_bounds,
+    validate_semi_structured_path_entry, validate_semi_structured_path_rules_bounds,
 };
 use uuid::Uuid;
 
@@ -66,8 +67,8 @@ use crate::models::{
     ReportProbeProgressRequest, ResetTableWatermarkResponse, ResolveSchemaChangeRequest,
     RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
     RevokeSessionResponse, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
-    RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse,
-    RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
+    RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogMode,
+    RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
     SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary, SecretRef,
     SeedSampleDatasetResponse, SetTableWatermarkRequest, SinkPolicyTablesEntry, SinkRecord,
     SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TableWatermark,
@@ -2266,9 +2267,17 @@ pub const DEFAULT_RUN_LOGS_PAGE_LIMIT: usize = 200;
 /// Maximum number of log entries returned by a single `GET /api/runs/{id}/logs` page request.
 pub const MAX_RUN_LOGS_PAGE_LIMIT: usize = 500;
 
+/// Retention window (in hours) for opt-in envelope-encrypted diagnostic run logs.
+pub const DIAGNOSTIC_RUN_LOG_TTL_HOURS: i64 = 24;
+
+/// Maximum Unicode scalar value length of an operator-supplied `diagnostic_reason`.
+pub const MAX_DIAGNOSTIC_REASON_CHARS: usize = 500;
+
 /// Filter and pagination parameters for [`MetadataStore::list_run_logs`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunLogListParams {
+    /// Log tier to query (`redacted` default or `diagnostic`).
+    pub mode: RunLogMode,
     /// Optional exact partition identifier filter.
     pub partition_id: Option<String>,
     /// Optional 1-based partition execution attempt filter.
@@ -2281,6 +2290,21 @@ pub struct RunLogListParams {
     pub cursor: Option<u64>,
     /// Maximum number of entries to return (clamped to `1..=MAX_RUN_LOGS_PAGE_LIMIT`).
     pub limit: Option<usize>,
+}
+
+/// Result returned by [`MetadataStore::list_run_logs_for_download`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunLogDownloadResult {
+    /// Retained log entries in ascending sequence order.
+    pub entries: Vec<RunLogEntry>,
+    /// Whether the per-run ring buffer truncated older entries.
+    pub truncated: bool,
+    /// Whether diagnostic logging was enabled on the run.
+    pub diagnostic_enabled: bool,
+    /// Whether diagnostic logs have expired and been purged.
+    pub diagnostic_expired: bool,
+    /// Diagnostic expiration timestamp when `diagnostic_enabled` is `true`.
+    pub diagnostic_expires_at: Option<Timestamp>,
 }
 
 /// Filter parameters for [`MetadataStore::list_pipelines_filtered`] and
@@ -2790,6 +2814,11 @@ pub trait MetadataStore: Send + Sync {
         &self,
         now: Timestamp,
     ) -> Result<Vec<TimeoutWatchdogOutcome>>;
+
+    /// Purge encrypted diagnostic run log buffers whose 24-hour TTL has elapsed at `now`
+    /// (or whose parent run no longer exists / does not have diagnostic logging enabled).
+    /// Returns the number of run buffers purged.
+    async fn purge_expired_diagnostic_run_logs(&self, now: Timestamp) -> Result<usize>;
 
     /// Passively record an authenticated worker poll or heartbeat at `now`, returning a
     /// [`WorkerFleetTransition`] only when the worker joined or recovered from `stale`/`offline`.
@@ -3509,9 +3538,11 @@ pub trait MetadataStore: Send + Sync {
     ) -> Result<RunLogsResponse>;
 
     /// Fetch all retained structured logs across all partition attempts for download (capped at 1 MiB).
-    ///
-    /// Returns `(entries, truncated)`.
-    async fn list_run_logs_for_download(&self, run_id: Uuid) -> Result<(Vec<RunLogEntry>, bool)>;
+    async fn list_run_logs_for_download(
+        &self,
+        run_id: Uuid,
+        mode: RunLogMode,
+    ) -> Result<RunLogDownloadResult>;
 
     /// Append a custom audit event directly into the hash-chained & ML-DSA-65 signed audit log.
     async fn append_audit(&self, event: AuditEvent) -> Result<AuditEntry>;
@@ -4075,12 +4106,16 @@ pub fn has_full_admin_permissions(permissions: &[Permission]) -> bool {
     permissions.contains(&Permission::UsersManage) && permissions.contains(&Permission::RolesManage)
 }
 
-/// Returns `true` when `action` is forbidden for `label` in `lower-env`.
+/// Returns `true` when `action` is unconditionally forbidden for `label` in `lower-env`.
 ///
 /// Mirrors `unbak_policy::PolicyCompiler`'s lower-env guardrails:
-/// - `phi.direct` and `free_text_possible_phi` forbid `keep`, `cast`, `generalize`,
-///   `categorical`, and `noise`.
-/// - `secret` forbids `keep`, `cast`, `redact`, `generalize`, `categorical`, and `noise`.
+/// - `phi.direct` and `free_text_possible_phi` unconditionally forbid `keep`, `cast`, `generalize`,
+///   `find_and_replace`, `event_timestamps`, and `noise` (while `categorical` requires
+///   `differential_privacy: true` with `dp_min_category_count >= 15` and `dp_epsilon <= 2.0`,
+///   checked via [`is_lower_env_action_forbidden_with_params`]).
+/// - `secret` unconditionally forbids `keep`, `cast`, `redact`, `generalize`, `find_and_replace`,
+///   `categorical`, `event_timestamps`,
+///   and `noise`.
 pub(crate) const fn is_lower_env_action_forbidden(
     label: ClassificationLabel,
     action: ColumnAction,
@@ -4091,7 +4126,7 @@ pub(crate) const fn is_lower_env_action_forbidden(
             ColumnAction::Keep
                 | ColumnAction::Cast
                 | ColumnAction::Generalize
-                | ColumnAction::Categorical
+                | ColumnAction::EventTimestamps
                 | ColumnAction::Noise
                 | ColumnAction::FindAndReplace
         ),
@@ -4102,6 +4137,7 @@ pub(crate) const fn is_lower_env_action_forbidden(
                 | ColumnAction::Redact
                 | ColumnAction::Generalize
                 | ColumnAction::Categorical
+                | ColumnAction::EventTimestamps
                 | ColumnAction::Noise
                 | ColumnAction::FindAndReplace
         ),
@@ -4110,6 +4146,32 @@ pub(crate) const fn is_lower_env_action_forbidden(
         | ClassificationLabel::Confidential
         | ClassificationLabel::Public => false,
     }
+}
+
+/// Returns `true` when `(action, params)` is forbidden for `label` in `lower-env`.
+///
+/// In addition to [`is_lower_env_action_forbidden`], enforces that `categorical` on
+/// `phi.direct` / `free_text_possible_phi` requires `differential_privacy: true` with
+/// `dp_min_category_count >= 15` and `dp_epsilon <= 2.0`.
+pub(crate) fn is_lower_env_action_forbidden_with_params(
+    label: ClassificationLabel,
+    action: ColumnAction,
+    params: Option<&TransformParams>,
+) -> bool {
+    if is_lower_env_action_forbidden(label, action) {
+        return true;
+    }
+    if matches!(
+        label,
+        ClassificationLabel::PhiDirect | ClassificationLabel::FreeTextPossiblePhi
+    ) && action == ColumnAction::Categorical
+    {
+        let dp = params.and_then(|p| p.differential_privacy).unwrap_or(false);
+        let eps = params.and_then(|p| p.dp_epsilon);
+        let min_count = params.and_then(|p| p.dp_min_category_count);
+        return !unbak_policy::is_categorical_dp_lower_env_safe(dp, eps, min_count);
+    }
+    false
 }
 
 /// Return the authoritative list of [`ColumnAction`] values forbidden for a column with `label`
@@ -4206,12 +4268,14 @@ pub(crate) fn validate_policy_definition_with_lookup(
         if table.mode == crate::models::TableMode::Incremental {
             let Some(inc) = table.incremental.as_ref() else {
                 return Err(ServerError::Validation(format!(
-                    "table `{table_key}` uses `incremental` mode and requires `incremental.watermark_column`"
+                    "table `{table_key}` uses `incremental` mode and requires `incremental` config"
                 )));
             };
-            if inc.watermark_column.trim().is_empty() {
+            if inc.replication_method == unbak_policy::IncrementalReplicationMethod::Watermark
+                && inc.watermark_column.trim().is_empty()
+            {
                 return Err(ServerError::Validation(format!(
-                    "table `{table_key}` `incremental.watermark_column` must be non-empty"
+                    "table `{table_key}` `incremental.watermark_column` must be non-empty when `replication_method` is `watermark`"
                 )));
             }
         } else if table.incremental.is_some() {
@@ -4267,7 +4331,11 @@ pub(crate) fn validate_policy_definition_with_lookup(
                         col.column
                     )));
                 };
-                if is_lower_env_action_forbidden(label, col.action) {
+                if is_lower_env_action_forbidden_with_params(
+                    label,
+                    col.action,
+                    col.transform_params.as_ref(),
+                ) {
                     return Err(ServerError::Validation(format!(
                         "lower-env policy forbids `{}` on {} column `{table_key}.{}`",
                         col.action.as_str(),
@@ -4287,6 +4355,7 @@ pub(crate) fn validate_policy_definition_with_lookup(
                     | ColumnAction::Categorical
                     | ColumnAction::CustomCategorical
                     | ColumnAction::RandomNumber
+                    | ColumnAction::EventTimestamps
             ) && let Some(key) = col.key_name.as_deref()
                 && !key.trim().is_empty()
                 && !action_supports_key_name_with_params(col.action, col.transform_params.as_ref())
@@ -4348,11 +4417,19 @@ pub(crate) fn validate_policy_definition_with_lookup(
                         link_groups.insert(group, (col.column.clone(), eff_key, eff_entity));
                     }
                 }
-            } else if matches!(col.action, ColumnAction::JsonMask | ColumnAction::XmlMask) {
+            } else if matches!(
+                col.action,
+                ColumnAction::JsonMask | ColumnAction::XmlMask | ColumnAction::HtmlMask
+            ) {
                 return Err(ServerError::Validation(format!(
                     "column `{table_key}.{}` action `{}` requires `transform_params.path_rules` with at least one path rule",
                     col.column,
                     col.action.as_str()
+                )));
+            } else if col.action == ColumnAction::CsvMask {
+                return Err(ServerError::Validation(format!(
+                    "column `{table_key}.{}` action `csv_mask` requires `transform_params` with at least one `index_rules` entry or a `default_rule`",
+                    col.column
                 )));
             } else if col.action == ColumnAction::RegexMask {
                 return Err(ServerError::Validation(format!(
@@ -4418,9 +4495,18 @@ pub(crate) fn validate_policy_definition_with_lookup(
                         "row rule override on `{table_key}.{col_name}` cannot use `cross_table_sum`; configure it on the column rule"
                     )));
                 }
+                if override_action == ColumnAction::EventTimestamps {
+                    return Err(ServerError::Validation(format!(
+                        "row rule override on `{table_key}.{col_name}` cannot use `event_timestamps`; configure `event_timestamps` on the base column rule"
+                    )));
+                }
                 if environment == PolicyEnvironment::LowerEnv
                     && let Some(label) = label_opt
-                    && is_lower_env_action_forbidden(label, override_action)
+                    && is_lower_env_action_forbidden_with_params(
+                        label,
+                        override_action,
+                        override_spec.transform_params(),
+                    )
                 {
                     return Err(ServerError::Validation(format!(
                         "lower-env row rule forbids `{}` override on {} column `{table_key}.{col_name}`",
@@ -4457,11 +4543,15 @@ pub(crate) fn validate_policy_definition_with_lookup(
                     )?;
                 } else if matches!(
                     override_action,
-                    ColumnAction::JsonMask | ColumnAction::XmlMask
+                    ColumnAction::JsonMask | ColumnAction::XmlMask | ColumnAction::HtmlMask
                 ) {
                     return Err(ServerError::Validation(format!(
                         "row rule override `{table_key}.{col_name}` action `{}` requires `transform_params.path_rules` with at least one path rule",
                         override_action.as_str()
+                    )));
+                } else if override_action == ColumnAction::CsvMask {
+                    return Err(ServerError::Validation(format!(
+                        "row rule override `{table_key}.{col_name}` action `csv_mask` requires `transform_params` with at least one `index_rules` entry or a `default_rule`"
                     )));
                 } else if override_action == ColumnAction::RegexMask {
                     return Err(ServerError::Validation(format!(
@@ -4492,6 +4582,7 @@ pub(crate) fn validate_policy_definition_with_lookup(
         }
 
         validate_table_template_dag(table, &table_key, &col_info, environment)?;
+        validate_table_event_timestamps(table, &table_key, &col_info, environment)?;
     }
 
     if let Some(ref sub) = definition.subsetting {
@@ -4659,9 +4750,14 @@ fn validate_table_template_dag(
                     "{desc} cannot reference dropped sibling column `{dep}`"
                 )));
             }
+            let dep_params = table
+                .columns
+                .iter()
+                .find(|c| c.column.trim() == dep)
+                .and_then(|c| c.transform_params.as_ref());
             if environment == PolicyEnvironment::LowerEnv
                 && let Some(label) = dep_label
-                && is_lower_env_action_forbidden(label, dep_action)
+                && is_lower_env_action_forbidden_with_params(label, dep_action, dep_params)
             {
                 return Err(ServerError::Validation(format!(
                     "{desc} cannot reference sibling column `{dep}` ({}) with unsafe lower-env action `{}`",
@@ -4822,6 +4918,79 @@ fn validate_table_template_dag(
     Ok(())
 }
 
+/// Validate `event_timestamps` sequence groups, unique `sequence_order` values, and `partition_by`
+/// sibling column rules (including `lower-env` sensitivity guardrails) for `table`.
+fn validate_table_event_timestamps(
+    table: &crate::models::PolicyTableRule,
+    table_key: &str,
+    col_info: &BTreeMap<&str, (Option<ClassificationLabel>, ColumnAction)>,
+    environment: PolicyEnvironment,
+) -> Result<()> {
+    let mut seq_orders: BTreeMap<String, BTreeMap<u16, &str>> = BTreeMap::new();
+    for col in &table.columns {
+        if col.action != ColumnAction::EventTimestamps {
+            continue;
+        }
+        let Some(params) = col.transform_params.as_ref() else {
+            continue;
+        };
+        if let (Some(raw_group), Some(order)) =
+            (params.sequence_group.as_deref(), params.sequence_order)
+        {
+            let group = unbak_policy::validate_sequence_group(raw_group).map_err(|reason| {
+                ServerError::Validation(format!("column `{table_key}.{}` {reason}", col.column))
+            })?;
+            let orders = seq_orders.entry(group.clone()).or_default();
+            if let Some(prev_col) = orders.insert(order, col.column.as_str()) {
+                return Err(ServerError::Validation(format!(
+                    "table `{table_key}` sequence_group `{group}` has duplicate sequence_order {order} on columns `{prev_col}` and `{}`",
+                    col.column
+                )));
+            }
+        }
+        if let Some(part_cols) = params.partition_by.as_ref() {
+            for raw_part in part_cols {
+                let part = raw_part.trim();
+                if part == col.column {
+                    return Err(ServerError::Validation(format!(
+                        "column `{table_key}.{}` `partition_by` cannot reference itself",
+                        col.column
+                    )));
+                }
+                let Some((part_label, part_action)) = col_info.get(part).copied() else {
+                    return Err(ServerError::Validation(format!(
+                        "column `{table_key}.{}` `partition_by` references unknown or unlisted sibling column `{part}`",
+                        col.column
+                    )));
+                };
+                if !matches!(part_action, ColumnAction::Keep | ColumnAction::Categorical) {
+                    return Err(ServerError::Validation(format!(
+                        "column `{table_key}.{}` `partition_by` sibling column `{part}` must use `keep` or `categorical` (got `{}`)",
+                        col.column,
+                        part_action.as_str()
+                    )));
+                }
+                if environment == PolicyEnvironment::LowerEnv
+                    && let Some(label) = part_label
+                    && matches!(
+                        label,
+                        ClassificationLabel::PhiDirect
+                            | ClassificationLabel::FreeTextPossiblePhi
+                            | ClassificationLabel::Secret
+                    )
+                {
+                    return Err(ServerError::Validation(format!(
+                        "lower-env policy forbids `event_timestamps` column `{table_key}.{}` from partitioning by {} column `{part}`",
+                        col.column,
+                        label.as_str()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Extract a deterministic elementary cycle path via DFS over nodes with remaining
 /// `in_degree > 0`, excluding downstream nodes that are merely blocked by the cycle.
 fn find_store_template_cycle<'a>(
@@ -4900,6 +5069,7 @@ pub fn validate_transform_params(
         Generalize,
         Cast,
         SemiStructured,
+        CsvMask,
         CharacterScramble,
         RegexMask,
         FindAndReplace,
@@ -4912,6 +5082,7 @@ pub fn validate_transform_params(
         Template,
         Algebraic,
         CrossTableSum,
+        EventTimestamps,
     }
 
     let allowed_group = match action {
@@ -4922,7 +5093,10 @@ pub fn validate_transform_params(
         ColumnAction::DateShift => Some(ParamGroup::DateShift),
         ColumnAction::Generalize => Some(ParamGroup::Generalize),
         ColumnAction::Cast => Some(ParamGroup::Cast),
-        ColumnAction::JsonMask | ColumnAction::XmlMask => Some(ParamGroup::SemiStructured),
+        ColumnAction::JsonMask | ColumnAction::XmlMask | ColumnAction::HtmlMask => {
+            Some(ParamGroup::SemiStructured)
+        }
+        ColumnAction::CsvMask => Some(ParamGroup::CsvMask),
         ColumnAction::CharacterScramble => Some(ParamGroup::CharacterScramble),
         ColumnAction::RegexMask => Some(ParamGroup::RegexMask),
         ColumnAction::FindAndReplace => Some(ParamGroup::FindAndReplace),
@@ -4935,6 +5109,7 @@ pub fn validate_transform_params(
         ColumnAction::Template => Some(ParamGroup::Template),
         ColumnAction::Algebraic => Some(ParamGroup::Algebraic),
         ColumnAction::CrossTableSum => Some(ParamGroup::CrossTableSum),
+        ColumnAction::EventTimestamps => Some(ParamGroup::EventTimestamps),
     };
 
     let fake_field = match (params.kind.is_some(), params.link_group.is_some()) {
@@ -4943,7 +5118,7 @@ pub fn validate_transform_params(
         (false, true) => Some("link_group"),
         (false, false) => None,
     };
-    let set_groups: [(ParamGroup, Option<&'static str>); 18] = [
+    let set_groups: [(ParamGroup, Option<&'static str>); 20] = [
         (
             ParamGroup::Redact,
             (params.mask_char.is_some() || params.keep_last.is_some())
@@ -4972,8 +5147,27 @@ pub fn validate_transform_params(
         ),
         (
             ParamGroup::SemiStructured,
-            (params.path_rules.is_some() || params.on_parse_error.is_some())
-                .then_some("path_rules/on_parse_error"),
+            if params.path_rules.is_some() {
+                Some(if allowed_group == Some(ParamGroup::CsvMask) {
+                    "path_rules"
+                } else {
+                    "path_rules/on_parse_error"
+                })
+            } else if params.on_parse_error.is_some() && allowed_group != Some(ParamGroup::CsvMask)
+            {
+                Some("path_rules/on_parse_error")
+            } else {
+                None
+            },
+        ),
+        (
+            ParamGroup::CsvMask,
+            (params.delimiter.is_some()
+                || params.quote_char.is_some()
+                || params.preserve_quotes.is_some()
+                || params.index_rules.is_some()
+                || params.default_rule.is_some())
+            .then_some("delimiter/quote_char/preserve_quotes/index_rules/default_rule"),
         ),
         (
             ParamGroup::CharacterScramble,
@@ -5002,9 +5196,10 @@ pub fn validate_transform_params(
         (
             ParamGroup::Categorical,
             (params.max_categories.is_some()
-                || params.partition_by.is_some()
-                || params.max_partitions.is_some())
-            .then_some("max_categories/partition_by/max_partitions"),
+                || params.differential_privacy.is_some()
+                || params.dp_epsilon.is_some()
+                || params.dp_min_category_count.is_some())
+            .then_some("max_categories/differential_privacy"),
         ),
         (
             ParamGroup::CustomCategorical,
@@ -5036,6 +5231,11 @@ pub fn validate_transform_params(
                 || params.on_empty_group.is_some())
             .then_some("child_table/child_column/key_columns/on_empty_group"),
         ),
+        (
+            ParamGroup::EventTimestamps,
+            (params.sequence_group.is_some() || params.sequence_order.is_some())
+                .then_some("sequence_group/sequence_order"),
+        ),
     ];
 
     let wrong_field = match allowed_group {
@@ -5049,6 +5249,14 @@ pub fn validate_transform_params(
                 .then_some("min/max")
             })
             .or_else(|| {
+                ((params.partition_by.is_some() || params.max_partitions.is_some())
+                    && !matches!(
+                        allowed,
+                        ParamGroup::Categorical | ParamGroup::EventTimestamps
+                    ))
+                .then_some("partition_by/max_partitions")
+            })
+            .or_else(|| {
                 (params.consistent.is_some()
                     && !matches!(
                         allowed,
@@ -5057,6 +5265,7 @@ pub fn validate_transform_params(
                             | ParamGroup::Categorical
                             | ParamGroup::CustomCategorical
                             | ParamGroup::RandomNumber
+                            | ParamGroup::EventTimestamps
                     ))
                 .then_some("consistent")
             })
@@ -5071,6 +5280,7 @@ pub fn validate_transform_params(
                             | ParamGroup::RandomNumber
                             | ParamGroup::DateShift
                             | ParamGroup::Fake
+                            | ParamGroup::EventTimestamps
                     ))
                 .then_some("consistent_with")
             })
@@ -5085,6 +5295,7 @@ pub fn validate_transform_params(
                             | ParamGroup::Template
                             | ParamGroup::Algebraic
                             | ParamGroup::CrossTableSum
+                            | ParamGroup::EventTimestamps
                     ))
                 .then_some("preserve_nulls")
             }),
@@ -5202,6 +5413,7 @@ pub fn validate_transform_params(
                 | ColumnAction::Categorical
                 | ColumnAction::CustomCategorical
                 | ColumnAction::RandomNumber
+                | ColumnAction::EventTimestamps
         ) && params.consistent != Some(true)
         {
             return Err(ServerError::Validation(format!(
@@ -5217,6 +5429,33 @@ pub fn validate_transform_params(
         return Err(ServerError::Validation(format!("{target_desc} {reason}")));
     }
 
+    match (params.sequence_group.as_deref(), params.sequence_order) {
+        (Some(raw_group), Some(order)) => {
+            if let Err(reason) = unbak_policy::validate_sequence_group(raw_group) {
+                return Err(ServerError::Validation(format!("{target_desc} {reason}")));
+            }
+            if order == 0 {
+                return Err(ServerError::Validation(format!(
+                    "{target_desc} `event_timestamps` requires `sequence_order` >= 1 (got 0)"
+                )));
+            }
+        }
+        (Some(raw_group), None) => {
+            if let Err(reason) = unbak_policy::validate_sequence_group(raw_group) {
+                return Err(ServerError::Validation(format!("{target_desc} {reason}")));
+            }
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `event_timestamps` sets `sequence_group` without `sequence_order` (>= 1)"
+            )));
+        }
+        (None, Some(_)) => {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `event_timestamps` sets `sequence_order` without `sequence_group`"
+            )));
+        }
+        (None, None) => {}
+    }
+
     if let Some(target_type) = params.target_type.as_ref()
         && let Err(reason) = target_type.to_logical_type()
     {
@@ -5230,6 +5469,14 @@ pub fn validate_transform_params(
     }
 
     if let Err(reason) = unbak_policy::validate_max_partitions(params.max_partitions) {
+        return Err(ServerError::Validation(format!("{target_desc} {reason}")));
+    }
+
+    if let Err(reason) = unbak_policy::validate_categorical_dp(
+        params.differential_privacy.unwrap_or(false),
+        params.dp_epsilon,
+        params.dp_min_category_count,
+    ) {
         return Err(ServerError::Validation(format!("{target_desc} {reason}")));
     }
 
@@ -5394,6 +5641,10 @@ pub fn validate_transform_params(
         }
     }
 
+    if action == ColumnAction::CsvMask {
+        validate_csv_mask_params(params, environment, effective_label, target_desc)?;
+    }
+
     if action == ColumnAction::RegexMask {
         let Some(regex_rules) = params.regex_rules.as_ref() else {
             return Err(ServerError::Validation(format!(
@@ -5495,10 +5746,194 @@ pub fn validate_transform_params(
     Ok(())
 }
 
+fn validate_csv_mask_params(
+    params: &TransformParams,
+    environment: Option<PolicyEnvironment>,
+    effective_label: Option<ClassificationLabel>,
+    target_desc: &str,
+) -> Result<()> {
+    let delimiter = match params.delimiter.as_deref() {
+        None => ',',
+        Some(raw) => {
+            let mut chars = raw.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) => c,
+                _ => {
+                    return Err(map_semi_structured_validation_error(
+                        SemiStructuredValidationError::InvalidCsvDelimiter,
+                        ColumnAction::CsvMask,
+                        target_desc,
+                    ));
+                }
+            }
+        }
+    };
+    let quote_char = match params.quote_char.as_deref() {
+        None => Some('"'),
+        Some("") => None,
+        Some(raw) => {
+            let mut chars = raw.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) => Some(c),
+                _ => {
+                    return Err(map_semi_structured_validation_error(
+                        SemiStructuredValidationError::InvalidCsvQuoteChar,
+                        ColumnAction::CsvMask,
+                        target_desc,
+                    ));
+                }
+            }
+        }
+    };
+    validate_csv_mask_config(delimiter, quote_char).map_err(|err| {
+        map_semi_structured_validation_error(err, ColumnAction::CsvMask, target_desc)
+    })?;
+
+    let index_rules = params.index_rules.as_deref().unwrap_or(&[]);
+    validate_csv_index_rules_bounds(index_rules.len(), params.default_rule.is_some()).map_err(
+        |err| map_semi_structured_validation_error(err, ColumnAction::CsvMask, target_desc),
+    )?;
+
+    let fallback = params.on_parse_error.unwrap_or_default();
+    if environment == Some(PolicyEnvironment::LowerEnv)
+        && let Some(label) = effective_label
+    {
+        validate_lower_env_parse_error_fallback(label, fallback).map_err(|err| {
+            map_semi_structured_validation_error(err, ColumnAction::CsvMask, target_desc)
+        })?;
+    }
+
+    for (pos, sub) in index_rules.iter().enumerate() {
+        let sub_desc = format!("{target_desc} index_rules[{pos}]");
+        let leaf = semi_structured_leaf_action(
+            sub.action,
+            sub.transform_params.as_deref().and_then(|p| p.keep_last),
+        );
+        validate_csv_index_entry(pos, sub.index, leaf).map_err(|err| {
+            map_semi_structured_validation_error(err, ColumnAction::CsvMask, target_desc)
+        })?;
+
+        if let Some(key) = sub.key_name.as_deref() {
+            if !action_supports_key_name_with_params(sub.action, sub.transform_params.as_deref()) {
+                return Err(unsupported_key_name_error(&sub_desc, sub.action));
+            }
+            if key.len() > MAX_TRANSFORM_PRESET_KEY_NAME_LEN {
+                return Err(ServerError::Validation(format!(
+                    "{sub_desc} `key_name` exceeds maximum of {MAX_TRANSFORM_PRESET_KEY_NAME_LEN} bytes"
+                )));
+            }
+        }
+
+        if environment == Some(PolicyEnvironment::LowerEnv)
+            && let Some(label) = effective_label
+        {
+            validate_lower_env_semi_structured_sub_rule(label, pos, leaf).map_err(|err| {
+                map_semi_structured_validation_error(err, ColumnAction::CsvMask, target_desc)
+            })?;
+        }
+
+        if let Some(sub_params) = sub.transform_params.as_deref() {
+            validate_transform_params(
+                sub.action,
+                sub_params,
+                environment,
+                effective_label,
+                &sub_desc,
+            )?;
+        } else if sub.action == ColumnAction::CustomCategorical {
+            return Err(ServerError::Validation(format!(
+                "{sub_desc} `custom_categorical` requires `transform_params.values` with at least one category value"
+            )));
+        } else if sub.action == ColumnAction::RandomNumber {
+            return Err(ServerError::Validation(format!(
+                "{sub_desc} `random_number` requires `transform_params.min` and `transform_params.max` with min < max"
+            )));
+        }
+    }
+
+    if let Some(def) = params.default_rule.as_deref() {
+        let def_desc = format!("{target_desc} default_rule");
+        let leaf = semi_structured_leaf_action(
+            def.action,
+            def.transform_params.as_deref().and_then(|p| p.keep_last),
+        );
+        validate_csv_default_rule_action(leaf).map_err(|err| {
+            map_semi_structured_validation_error(err, ColumnAction::CsvMask, target_desc)
+        })?;
+
+        if let Some(key) = def.key_name.as_deref() {
+            if !action_supports_key_name_with_params(def.action, def.transform_params.as_deref()) {
+                return Err(unsupported_key_name_error(&def_desc, def.action));
+            }
+            if key.len() > MAX_TRANSFORM_PRESET_KEY_NAME_LEN {
+                return Err(ServerError::Validation(format!(
+                    "{def_desc} `key_name` exceeds maximum of {MAX_TRANSFORM_PRESET_KEY_NAME_LEN} bytes"
+                )));
+            }
+        }
+
+        if environment == Some(PolicyEnvironment::LowerEnv)
+            && let Some(label) = effective_label
+            && let Err(SemiStructuredValidationError::LowerEnvSubRuleForbidden {
+                label,
+                action: leaf_action,
+                ..
+            }) = validate_lower_env_semi_structured_sub_rule(label, 0, leaf)
+        {
+            return Err(map_semi_structured_validation_error(
+                SemiStructuredValidationError::LowerEnvDefaultRuleForbidden {
+                    label,
+                    action: leaf_action,
+                },
+                ColumnAction::CsvMask,
+                target_desc,
+            ));
+        }
+
+        if let Some(def_params) = def.transform_params.as_deref() {
+            validate_transform_params(
+                def.action,
+                def_params,
+                environment,
+                effective_label,
+                &def_desc,
+            )?;
+        } else if def.action == ColumnAction::CustomCategorical {
+            return Err(ServerError::Validation(format!(
+                "{def_desc} `custom_categorical` requires `transform_params.values` with at least one category value"
+            )));
+        } else if def.action == ColumnAction::RandomNumber {
+            return Err(ServerError::Validation(format!(
+                "{def_desc} `random_number` requires `transform_params.min` and `transform_params.max` with min < max"
+            )));
+        }
+    } else if environment == Some(PolicyEnvironment::LowerEnv)
+        && let Some(label) = effective_label
+        && let Err(SemiStructuredValidationError::LowerEnvSubRuleForbidden {
+            label,
+            action: leaf_action,
+            ..
+        }) =
+            validate_lower_env_semi_structured_sub_rule(label, 0, SemiStructuredLeafAction::Keep)
+    {
+        return Err(map_semi_structured_validation_error(
+            SemiStructuredValidationError::LowerEnvDefaultRuleForbidden {
+                label,
+                action: leaf_action,
+            },
+            ColumnAction::CsvMask,
+            target_desc,
+        ));
+    }
+
+    Ok(())
+}
+
 const fn semi_structured_format(action: ColumnAction) -> Option<SemiStructuredFormat> {
     match action {
         ColumnAction::JsonMask => Some(SemiStructuredFormat::Json),
         ColumnAction::XmlMask => Some(SemiStructuredFormat::Xml),
+        ColumnAction::HtmlMask => Some(SemiStructuredFormat::Html),
         _ => None,
     }
 }
@@ -5524,6 +5959,8 @@ const fn semi_structured_leaf_action(
         ColumnAction::Cast => SemiStructuredLeafAction::Cast,
         ColumnAction::JsonMask => SemiStructuredLeafAction::JsonMask,
         ColumnAction::XmlMask => SemiStructuredLeafAction::XmlMask,
+        ColumnAction::HtmlMask => SemiStructuredLeafAction::HtmlMask,
+        ColumnAction::CsvMask => SemiStructuredLeafAction::CsvMask,
         ColumnAction::CharacterScramble => SemiStructuredLeafAction::CharacterScramble,
         ColumnAction::RegexMask => SemiStructuredLeafAction::RegexMask,
         ColumnAction::FindAndReplace => SemiStructuredLeafAction::FindAndReplace,
@@ -5536,6 +5973,7 @@ const fn semi_structured_leaf_action(
         ColumnAction::Template | ColumnAction::Algebraic | ColumnAction::CrossTableSum => {
             SemiStructuredLeafAction::Template
         }
+        ColumnAction::EventTimestamps => SemiStructuredLeafAction::EventTimestamps,
     }
 }
 
@@ -5633,6 +6071,56 @@ fn map_semi_structured_validation_error(
         } => {
             format!(
                 "{target_desc} path_rules[{index}] cannot use `template` inside `{}`",
+                outer_format.rule_label()
+            )
+        }
+        SemiStructuredValidationError::LowerEnvDefaultRuleForbidden {
+            label,
+            action: leaf_action,
+        } => {
+            format!(
+                "lower-env policy forbids `{}` default_rule in `{}` on {} {target_desc}",
+                leaf_action.as_str(),
+                action.as_str(),
+                label.as_str()
+            )
+        }
+        SemiStructuredValidationError::InvalidCsvDelimiter => {
+            format!(
+                "{target_desc} `csv_mask` delimiter must be a single non-control character (or tab `\\t`)"
+            )
+        }
+        SemiStructuredValidationError::InvalidCsvQuoteChar => {
+            format!(
+                "{target_desc} `csv_mask` quote_char must be empty or a single non-control character"
+            )
+        }
+        SemiStructuredValidationError::CsvDelimiterEqualsQuote => {
+            format!("{target_desc} `csv_mask` delimiter and quote_char must be distinct characters")
+        }
+        SemiStructuredValidationError::EmptyCsvRules => {
+            format!(
+                "{target_desc} `csv_mask` requires at least one entry in `index_rules` or a `default_rule`"
+            )
+        }
+        SemiStructuredValidationError::TooManyCsvIndexRules { count, max } => {
+            format!("{target_desc} `csv_mask` exceeds maximum of {max} index rules (got {count})")
+        }
+        SemiStructuredValidationError::CsvFieldIndexOutOfBounds {
+            rule_pos,
+            field_index,
+            max,
+        } => {
+            format!(
+                "{target_desc} index_rules[{rule_pos}] field index {field_index} must be < {max}"
+            )
+        }
+        SemiStructuredValidationError::NestedEventTimestampsForbidden {
+            outer_format,
+            index,
+        } => {
+            format!(
+                "{target_desc} path_rules[{index}] cannot use `event_timestamps` inside `{}`",
                 outer_format.rule_label()
             )
         }
@@ -6265,6 +6753,88 @@ pub fn validate_pem_ca_certificate(pem: &str) -> Result<()> {
 /// # Errors
 /// Returns [`ServerError::Validation`] if any connector field violates confinement, PEM, or syntax
 /// rules.
+/// Validate optional PostgreSQL logical replication (`pgoutput` WAL CDC) connection fields:
+/// `replication_slot`, `publication_name`, and `initial_snapshot_mode`.
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] when any logical replication field has an invalid format
+/// or only one of `replication_slot` / `publication_name` is supplied.
+pub fn validate_postgres_logical_replication_config(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<()> {
+    let parse_opt_str = |key: &str| -> Result<Option<&str>> {
+        match obj.get(key) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(serde_json::Value::String(s)) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(trimmed))
+                }
+            }
+            Some(_) => Err(ServerError::Validation(format!(
+                "postgres config `{key}` must be a string"
+            ))),
+        }
+    };
+
+    let slot = parse_opt_str("replication_slot")?;
+    let publication = parse_opt_str("publication_name")?;
+    let snapshot_mode = parse_opt_str("initial_snapshot_mode")?;
+
+    if let Some(s) = slot {
+        let valid = !s.is_empty()
+            && s.len() <= 63
+            && s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+        if !valid {
+            return Err(ServerError::Validation(
+                "postgres config `replication_slot` must be 1..=63 characters of [a-z0-9_]"
+                    .to_owned(),
+            ));
+        }
+    }
+
+    if let Some(p) = publication {
+        let mut bytes = p.bytes();
+        let first_ok = bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_');
+        let rest_ok = bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if p.len() > 63 || !first_ok || !rest_ok {
+            return Err(ServerError::Validation(
+                "postgres config `publication_name` must be a valid PostgreSQL identifier (1..=63 characters of [A-Za-z0-9_], starting with a letter or `_`)"
+                    .to_owned(),
+            ));
+        }
+    }
+
+    if slot.is_some() != publication.is_some() {
+        return Err(ServerError::Validation(
+            "postgres config `replication_slot` and `publication_name` must both be specified when enabling WAL CDC"
+                .to_owned(),
+        ));
+    }
+
+    if let Some(mode) = snapshot_mode
+        && !matches!(mode, "initial" | "never" | "always")
+    {
+        return Err(ServerError::Validation(format!(
+            "postgres config `initial_snapshot_mode` must be one of `initial`, `never`, or `always` (got `{mode}`)"
+        )));
+    }
+
+    Ok(())
+}
+
+/// Validate connector-specific configuration fields for safety and syntax (path confinement,
+/// PEM certificates, TLS client secret references, and optional PostgreSQL logical replication
+/// settings).
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if any connector field violates confinement, PEM, or syntax
+/// rules.
 pub fn validate_connection_config(
     kind: &str,
     config: &serde_json::Value,
@@ -6286,6 +6856,7 @@ pub fn validate_connection_config(
             validate_pem_ca_certificate(ca_str)?;
         }
         let _ = extract_tls_client_secret_id(config)?;
+        validate_postgres_logical_replication_config(obj)?;
         return Ok(());
     }
     if trimmed_kind != "mssql-bak" {
@@ -6450,9 +7021,23 @@ pub fn sanitize_error_detail(raw: &str) -> String {
     truncate_error_detail(&scrubbed_kv, MAX_ERROR_DETAIL_CHARS)
 }
 
-/// Sanitize a structured run log message by running the full credential/token/control-character
-/// redaction pipeline and capping the output at [`MAX_RUN_LOG_MESSAGE_CHARS`] Unicode scalar
-/// values.
+/// Sanitize a diagnostic run log message by scrubbing control characters, URI credentials,
+/// unbak tokens, auth schemes, and credential key-value pairs while keeping data values intact
+/// for authorized troubleshooting, capped at [`MAX_RUN_LOG_MESSAGE_CHARS`] Unicode scalar values.
+#[must_use]
+pub fn sanitize_diagnostic_run_log_message(raw: &str) -> String {
+    let normalized = strip_control_chars(raw);
+    let scrubbed_uris = scrub_uri_credentials(&normalized);
+    let scrubbed_unbak = scrub_unbak_tokens(&scrubbed_uris);
+    let scrubbed_auth = scrub_auth_schemes(&scrubbed_unbak);
+    let scrubbed_kv = scrub_credential_kv_pairs(&scrubbed_auth);
+    truncate_error_detail(&scrubbed_kv, MAX_RUN_LOG_MESSAGE_CHARS)
+}
+
+/// Sanitize a structured run log message for the default redacted stream by running the full
+/// credential/token/control-character redaction pipeline PLUS sensitive data value redaction
+/// (quoted SQL literals, emails, SSNs, card numbers, and phone numbers → `<redacted>`), capped
+/// at [`MAX_RUN_LOG_MESSAGE_CHARS`] Unicode scalar values.
 #[must_use]
 pub fn sanitize_run_log_message(raw: &str) -> String {
     let normalized = strip_control_chars(raw);
@@ -6460,7 +7045,380 @@ pub fn sanitize_run_log_message(raw: &str) -> String {
     let scrubbed_unbak = scrub_unbak_tokens(&scrubbed_uris);
     let scrubbed_auth = scrub_auth_schemes(&scrubbed_unbak);
     let scrubbed_kv = scrub_credential_kv_pairs(&scrubbed_auth);
-    truncate_error_detail(&scrubbed_kv, MAX_RUN_LOG_MESSAGE_CHARS)
+    let scrubbed_sql = scrub_quoted_sql_literals(&scrubbed_kv);
+    let scrubbed_emails = scrub_emails(&scrubbed_sql);
+    let scrubbed_ssns = scrub_ssns(&scrubbed_emails);
+    let scrubbed_cards = scrub_card_numbers(&scrubbed_ssns);
+    let scrubbed_phones = scrub_phone_numbers(&scrubbed_cards);
+    truncate_error_detail(&scrubbed_phones, MAX_RUN_LOG_MESSAGE_CHARS)
+}
+
+/// Sanitize an optional operator-supplied diagnostic reason by stripping control characters,
+/// scrubbing credentials/tokens, and capping length at [`MAX_DIAGNOSTIC_REASON_CHARS`].
+/// Returns `None` if empty after trimming.
+#[must_use]
+pub fn sanitize_diagnostic_reason(raw: Option<&str>) -> Option<String> {
+    let normalized = strip_control_chars(raw?);
+    if normalized.is_empty() {
+        return None;
+    }
+    let scrubbed_uris = scrub_uri_credentials(&normalized);
+    let scrubbed_unbak = scrub_unbak_tokens(&scrubbed_uris);
+    let scrubbed_auth = scrub_auth_schemes(&scrubbed_unbak);
+    let scrubbed_kv = scrub_credential_kv_pairs(&scrubbed_auth);
+    Some(truncate_error_detail(
+        &scrubbed_kv,
+        MAX_DIAGNOSTIC_REASON_CHARS,
+    ))
+}
+
+fn is_value_boundary_char(ch: Option<char>) -> bool {
+    ch.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+}
+
+fn scrub_quoted_sql_literals(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let is_unicode_prefix = (bytes[i] == b'N' || bytes[i] == b'n')
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'\''
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric());
+
+        let quote_pos = if is_unicode_prefix {
+            Some(i + 1)
+        } else if bytes[i] == b'\'' {
+            let prev_alnum = i > 0 && bytes[i - 1].is_ascii_alphanumeric();
+            let next_alnum = i + 1 < bytes.len() && bytes[i + 1].is_ascii_alphanumeric();
+            if prev_alnum && next_alnum {
+                None
+            } else {
+                Some(i)
+            }
+        } else {
+            None
+        };
+
+        if let Some(q) = quote_pos {
+            let mut j = q + 1;
+            let mut closed_end = None;
+            while j < bytes.len() {
+                if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == b'\'' {
+                    if j + 1 < bytes.len() && bytes[j + 1] == b'\'' {
+                        j += 2;
+                        continue;
+                    }
+                    closed_end = Some(j + 1);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = closed_end {
+                out.push_str(REDACTED_ERROR_PLACEHOLDER);
+                i = end;
+                continue;
+            }
+        }
+
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    out
+}
+
+fn is_email_local_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-')
+}
+
+fn is_email_domain_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')
+}
+
+fn scrub_emails(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+
+    while let Some(rel_at) = input[cursor..].find('@') {
+        let at_pos = cursor + rel_at;
+        let mut local_start = at_pos;
+        while local_start > cursor && is_email_local_byte(bytes[local_start - 1]) {
+            local_start -= 1;
+        }
+        let local = &input[local_start..at_pos];
+        let preceded_by_redacted_tag = local_start > 0 && bytes[local_start - 1] == b'>';
+        let valid_local = !local.is_empty()
+            && !preceded_by_redacted_tag
+            && local
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            && local
+                .as_bytes()
+                .last()
+                .is_some_and(u8::is_ascii_alphanumeric);
+
+        let mut domain_end = at_pos + 1;
+        while domain_end < bytes.len() && is_email_domain_byte(bytes[domain_end]) {
+            domain_end += 1;
+        }
+        while domain_end > at_pos + 1 && bytes[domain_end - 1] == b'.' {
+            domain_end -= 1;
+        }
+        let domain = &input[at_pos + 1..domain_end];
+        let valid_domain = !domain.is_empty()
+            && domain.contains('.')
+            && domain
+                .rsplit('.')
+                .next()
+                .is_some_and(|tld| tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic()));
+
+        if valid_local && valid_domain {
+            out.push_str(&input[cursor..local_start]);
+            out.push_str(REDACTED_ERROR_PLACEHOLDER);
+            cursor = domain_end;
+        } else {
+            out.push_str(&input[cursor..=at_pos]);
+            cursor = at_pos + 1;
+        }
+    }
+
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn scrub_ssns(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if i + 11 <= bytes.len()
+            && bytes[i].is_ascii_digit()
+            && bytes[i + 1].is_ascii_digit()
+            && bytes[i + 2].is_ascii_digit()
+            && bytes[i + 3] == b'-'
+            && bytes[i + 4].is_ascii_digit()
+            && bytes[i + 5].is_ascii_digit()
+            && bytes[i + 6] == b'-'
+            && bytes[i + 7].is_ascii_digit()
+            && bytes[i + 8].is_ascii_digit()
+            && bytes[i + 9].is_ascii_digit()
+            && bytes[i + 10].is_ascii_digit()
+        {
+            let prev = input[..i].chars().next_back();
+            let next = input[i + 11..].chars().next();
+            if is_value_boundary_char(prev)
+                && prev != Some('.')
+                && is_value_boundary_char(next)
+                && next != Some('.')
+            {
+                out.push_str(REDACTED_ERROR_PLACEHOLDER);
+                i += 11;
+                continue;
+            }
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    out
+}
+
+fn passes_luhn(digits: &[u8]) -> bool {
+    let mut sum = 0u32;
+    let mut double = false;
+    for &d in digits.iter().rev() {
+        let mut val = u32::from(d);
+        if double {
+            val *= 2;
+            if val > 9 {
+                val -= 9;
+            }
+        }
+        sum += val;
+        double = !double;
+    }
+    sum.is_multiple_of(10)
+}
+
+fn scrub_card_numbers(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let prev = input[..i].chars().next_back();
+        if bytes[i].is_ascii_digit() && is_value_boundary_char(prev) && prev != Some('.') {
+            let mut j = i;
+            let mut digits = Vec::with_capacity(20);
+            let mut groups = Vec::with_capacity(6);
+            let mut current_group = 0usize;
+            let mut last_was_sep = false;
+
+            while j < bytes.len() && digits.len() <= 20 {
+                if bytes[j].is_ascii_digit() {
+                    digits.push(bytes[j] - b'0');
+                    current_group += 1;
+                    last_was_sep = false;
+                    j += 1;
+                } else if (bytes[j] == b'-' || bytes[j] == b' ')
+                    && !last_was_sep
+                    && j + 1 < bytes.len()
+                    && bytes[j + 1].is_ascii_digit()
+                {
+                    groups.push(current_group);
+                    current_group = 0;
+                    last_was_sep = true;
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if current_group > 0 {
+                groups.push(current_group);
+            }
+
+            let next = input[j..].chars().next();
+            let valid_end = is_value_boundary_char(next) && next != Some('.');
+            let is_card_len = (13..=19).contains(&digits.len());
+            let is_four_by_four = groups.as_slice() == [4, 4, 4, 4];
+
+            if valid_end && is_card_len && (passes_luhn(&digits) || is_four_by_four) {
+                out.push_str(REDACTED_ERROR_PLACEHOLDER);
+                i = j;
+                continue;
+            }
+        }
+
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    out
+}
+
+fn match_phone_at(input: &str, start: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let prev = input[..start].chars().next_back();
+    if !is_value_boundary_char(prev) || prev == Some('.') {
+        return None;
+    }
+
+    let mut pos = start;
+    let mut has_country_code = false;
+    if bytes.get(pos) == Some(&b'+') {
+        pos += 1;
+        let cc_start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() && pos - cc_start < 3 {
+            pos += 1;
+        }
+        if pos == cc_start || pos >= bytes.len() || !matches!(bytes[pos], b'-' | b' ' | b'.') {
+            return None;
+        }
+        pos += 1;
+        has_country_code = true;
+    }
+
+    // Pattern A: (DDD)[ -.]?DDD[- .]DDDD
+    if bytes.get(pos) == Some(&b'(')
+        && pos + 5 <= bytes.len()
+        && bytes[pos + 1].is_ascii_digit()
+        && bytes[pos + 2].is_ascii_digit()
+        && bytes[pos + 3].is_ascii_digit()
+        && bytes[pos + 4] == b')'
+    {
+        let mut p = pos + 5;
+        if p < bytes.len() && matches!(bytes[p], b' ' | b'-' | b'.') {
+            p += 1;
+        }
+        if p + 8 <= bytes.len()
+            && bytes[p].is_ascii_digit()
+            && bytes[p + 1].is_ascii_digit()
+            && bytes[p + 2].is_ascii_digit()
+            && matches!(bytes[p + 3], b'-' | b'.' | b' ')
+            && bytes[p + 4].is_ascii_digit()
+            && bytes[p + 5].is_ascii_digit()
+            && bytes[p + 6].is_ascii_digit()
+            && bytes[p + 7].is_ascii_digit()
+        {
+            let end = p + 8;
+            let next = input[end..].chars().next();
+            if is_value_boundary_char(next) && next != Some('.') {
+                return Some(end);
+            }
+        }
+        return None;
+    }
+
+    // Pattern B: DDD[-.]DDD[-.]DDDD (or with leading +country code)
+    if pos + 12 <= bytes.len()
+        && bytes[pos].is_ascii_digit()
+        && bytes[pos + 1].is_ascii_digit()
+        && bytes[pos + 2].is_ascii_digit()
+        && matches!(bytes[pos + 3], b'-' | b'.' | b' ')
+        && bytes[pos + 4].is_ascii_digit()
+        && bytes[pos + 5].is_ascii_digit()
+        && bytes[pos + 6].is_ascii_digit()
+        && matches!(bytes[pos + 7], b'-' | b'.' | b' ')
+        && bytes[pos + 8].is_ascii_digit()
+        && bytes[pos + 9].is_ascii_digit()
+        && bytes[pos + 10].is_ascii_digit()
+        && bytes[pos + 11].is_ascii_digit()
+    {
+        let sep1 = bytes[pos + 3];
+        let sep2 = bytes[pos + 7];
+        // Require matching separators (and disallow bare spaces unless a country code was present)
+        if sep1 == sep2 && (sep1 != b' ' || has_country_code) {
+            let end = pos + 12;
+            let next = input[end..].chars().next();
+            if is_value_boundary_char(next) && next != Some('.') {
+                return Some(end);
+            }
+        }
+    }
+
+    None
+}
+
+fn scrub_phone_numbers(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < input.len() {
+        if let Some(end) = match_phone_at(input, i) {
+            out.push_str(REDACTED_ERROR_PLACEHOLDER);
+            i = end;
+            continue;
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    out
 }
 
 /// Sanitize a structured run log stage label by stripping control characters, defaulting empty
@@ -7449,7 +8407,8 @@ pub const fn action_supports_key_name_with_params(
         | ColumnAction::Noise
         | ColumnAction::Categorical
         | ColumnAction::CustomCategorical
-        | ColumnAction::RandomNumber => match params {
+        | ColumnAction::RandomNumber
+        | ColumnAction::EventTimestamps => match params {
             Some(p) => matches!(p.consistent, Some(true)),
             None => false,
         },
@@ -7603,6 +8562,23 @@ pub fn transform_params_has_consistent_with(params: &TransformParams) -> bool {
     }) {
         return true;
     }
+    if params.index_rules.as_ref().is_some_and(|rules| {
+        rules.iter().any(|rule| {
+            rule.transform_params
+                .as_deref()
+                .is_some_and(transform_params_has_consistent_with)
+        })
+    }) {
+        return true;
+    }
+    if params
+        .default_rule
+        .as_deref()
+        .and_then(|rule| rule.transform_params.as_deref())
+        .is_some_and(transform_params_has_consistent_with)
+    {
+        return true;
+    }
     params.regex_rules.as_ref().is_some_and(|rules| {
         rules.iter().any(|rule| {
             rule.groups.iter().any(|group| {
@@ -7628,7 +8604,8 @@ pub fn action_supports_consistent_with(
         | ColumnAction::Noise
         | ColumnAction::Categorical
         | ColumnAction::CustomCategorical
-        | ColumnAction::RandomNumber => params.is_some_and(|p| p.consistent == Some(true)),
+        | ColumnAction::RandomNumber
+        | ColumnAction::EventTimestamps => params.is_some_and(|p| p.consistent == Some(true)),
         _ => false,
     }
 }
@@ -7651,6 +8628,23 @@ pub fn transform_params_has_partition_by(params: &TransformParams) -> bool {
                 .is_some_and(transform_params_has_partition_by)
         })
     }) {
+        return true;
+    }
+    if params.index_rules.as_ref().is_some_and(|rules| {
+        rules.iter().any(|rule| {
+            rule.transform_params
+                .as_deref()
+                .is_some_and(transform_params_has_partition_by)
+        })
+    }) {
+        return true;
+    }
+    if params
+        .default_rule
+        .as_deref()
+        .and_then(|rule| rule.transform_params.as_deref())
+        .is_some_and(transform_params_has_partition_by)
+    {
         return true;
     }
     params.regex_rules.as_ref().is_some_and(|rules| {
@@ -7680,6 +8674,16 @@ pub fn strip_consistent_with_from_params(
             rule.transform_params =
                 strip_consistent_with_from_params(rule.transform_params.as_deref()).map(Box::new);
         }
+    }
+    if let Some(rules) = cleaned.index_rules.as_mut() {
+        for rule in rules {
+            rule.transform_params =
+                strip_consistent_with_from_params(rule.transform_params.as_deref()).map(Box::new);
+        }
+    }
+    if let Some(def) = cleaned.default_rule.as_mut() {
+        def.transform_params =
+            strip_consistent_with_from_params(def.transform_params.as_deref()).map(Box::new);
     }
     if let Some(rules) = cleaned.regex_rules.as_mut() {
         for rule in rules {
@@ -7714,8 +8718,10 @@ pub fn apply_preset_params_preserving_consistent_with(
         let target = next.get_or_insert_with(TransformParams::default);
         target.consistent_with = Some(binding.to_owned());
     }
-    if action == ColumnAction::Categorical
-        && let Some(existing_partitions) = existing_params.and_then(|p| p.partition_by.as_ref())
+    if matches!(
+        action,
+        ColumnAction::Categorical | ColumnAction::EventTimestamps
+    ) && let Some(existing_partitions) = existing_params.and_then(|p| p.partition_by.as_ref())
     {
         let cleaned_partitions: Vec<String> = existing_partitions
             .iter()
@@ -7802,11 +8808,18 @@ pub fn validate_custom_transform_preset(
             ));
         }
         validate_transform_params(action, params, None, None, "transform preset")?;
-    } else if matches!(action, ColumnAction::JsonMask | ColumnAction::XmlMask) {
+    } else if matches!(
+        action,
+        ColumnAction::JsonMask | ColumnAction::XmlMask | ColumnAction::HtmlMask
+    ) {
         return Err(ServerError::Validation(format!(
             "transform preset action `{}` requires `transform_params.path_rules` with at least one path rule",
             action.as_str()
         )));
+    } else if action == ColumnAction::CsvMask {
+        return Err(ServerError::Validation(
+            "transform preset action `csv_mask` requires `transform_params` with at least one `index_rules` entry or a `default_rule`".to_owned(),
+        ));
     } else if action == ColumnAction::RegexMask {
         return Err(ServerError::Validation(
             "transform preset action `regex_mask` requires `transform_params.regex_rules` with at least one regex rule".to_owned(),
@@ -10736,6 +11749,9 @@ mod tests {
             max_categories: None,
             partition_by: None,
             max_partitions: None,
+            differential_privacy: None,
+            dp_epsilon: None,
+            dp_min_category_count: None,
             consistent_with: None,
             start: None,
             step: None,
@@ -10750,6 +11766,13 @@ mod tests {
             parent_key_columns: None,
             foreign_key_name: None,
             on_empty_group: None,
+            delimiter: None,
+            quote_char: None,
+            preserve_quotes: None,
+            index_rules: None,
+            default_rule: None,
+            sequence_group: None,
+            sequence_order: None,
         };
 
         // For JsonMask, peel off each preceding disallowed group in exact precedence order.
@@ -11285,7 +12308,7 @@ mod tests {
                 ColumnAction::Cast,
                 ColumnAction::FindAndReplace,
                 ColumnAction::Noise,
-                ColumnAction::Categorical,
+                ColumnAction::EventTimestamps,
             ]
         );
         assert_eq!(
@@ -11299,7 +12322,7 @@ mod tests {
                 ColumnAction::Cast,
                 ColumnAction::FindAndReplace,
                 ColumnAction::Noise,
-                ColumnAction::Categorical,
+                ColumnAction::EventTimestamps,
             ]
         );
         assert_eq!(
@@ -11315,8 +12338,62 @@ mod tests {
                 ColumnAction::FindAndReplace,
                 ColumnAction::Noise,
                 ColumnAction::Categorical,
+                ColumnAction::EventTimestamps,
             ]
         );
+
+        // Parameter-aware lower-env guardrails for `categorical`:
+        // blocked without DP or with weak DP bounds; allowed with DP enabled,
+        // dp_min_category_count >= 15, and dp_epsilon <= 2.0 on phi.direct / free_text_possible_phi;
+        // always blocked on secret.
+        let safe_dp = TransformParams {
+            differential_privacy: Some(true),
+            dp_epsilon: Some(unbak_policy::FiniteF64::new(1.0).expect("finite")),
+            dp_min_category_count: Some(15),
+            ..Default::default()
+        };
+        let high_eps_dp = TransformParams {
+            differential_privacy: Some(true),
+            dp_epsilon: Some(unbak_policy::FiniteF64::new(2.5).expect("finite")),
+            dp_min_category_count: Some(15),
+            ..Default::default()
+        };
+        let low_count_dp = TransformParams {
+            differential_privacy: Some(true),
+            dp_epsilon: Some(unbak_policy::FiniteF64::new(1.0).expect("finite")),
+            dp_min_category_count: Some(10),
+            ..Default::default()
+        };
+        for label in [
+            ClassificationLabel::PhiDirect,
+            ClassificationLabel::FreeTextPossiblePhi,
+        ] {
+            assert!(is_lower_env_action_forbidden_with_params(
+                label,
+                ColumnAction::Categorical,
+                None
+            ));
+            assert!(is_lower_env_action_forbidden_with_params(
+                label,
+                ColumnAction::Categorical,
+                Some(&high_eps_dp)
+            ));
+            assert!(is_lower_env_action_forbidden_with_params(
+                label,
+                ColumnAction::Categorical,
+                Some(&low_count_dp)
+            ));
+            assert!(!is_lower_env_action_forbidden_with_params(
+                label,
+                ColumnAction::Categorical,
+                Some(&safe_dp)
+            ));
+        }
+        assert!(is_lower_env_action_forbidden_with_params(
+            ClassificationLabel::Secret,
+            ColumnAction::Categorical,
+            Some(&safe_dp)
+        ));
 
         for allowed_label in [
             None,
@@ -11944,5 +13021,62 @@ mod tests {
 
         let cycle = find_store_template_cycle(&deps_by_col, &in_degree);
         assert_eq!(cycle, vec!["a", "b", "a"]);
+    }
+
+    #[test]
+    fn sanitize_run_log_message_redacts_pii_and_sql_literals_while_preserving_diagnostics_structure()
+     {
+        let raw = "stage=transform partition=3 run=550e8400-e29b-41d4-a716-446655440000 ts=2026-12-28T03:00:00Z col=dbo.Patients.DateOfBirth err=invalid literal '1984-13-42' unicode=N'Jane Doe' email=jane.doe@example.org id=123-45-6789 phone=(415) 555-0192 card=4111-1111-1111-1111 auth=Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig uri=postgres://svc:hunter2@db.example:5432/prod";
+
+        let redacted = sanitize_run_log_message(raw);
+        let diagnostic = sanitize_diagnostic_run_log_message(raw);
+
+        // Structural metadata is preserved in both tiers.
+        for structural in [
+            "stage=transform",
+            "partition=3",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "2026-12-28T03:00:00Z",
+            "dbo.Patients.DateOfBirth",
+        ] {
+            assert!(redacted.contains(structural));
+            assert!(diagnostic.contains(structural));
+        }
+
+        // Default redacted tier replaces quoted SQL literals, email, SSN, phone, and card numbers.
+        assert!(!redacted.contains("1984-13-42"));
+        assert!(!redacted.contains("Jane Doe"));
+        assert!(!redacted.contains("jane.doe@example.org"));
+        assert!(!redacted.contains("123-45-6789"));
+        assert!(!redacted.contains("555-0192"));
+        assert!(!redacted.contains("4111-1111-1111-1111"));
+        assert!(redacted.contains("invalid literal <redacted>"));
+        assert!(redacted.contains("unicode=<redacted>"));
+
+        // Diagnostic tier retains data values for troubleshooting.
+        assert!(diagnostic.contains("'1984-13-42'"));
+        assert!(diagnostic.contains("jane.doe@example.org"));
+        assert!(diagnostic.contains("123-45-6789"));
+        assert!(diagnostic.contains("555-0192"));
+
+        // Credentials remain scrubbed in BOTH redacted and diagnostic tiers.
+        for scrubbed in ["eyJhbGciOiJIUzI1NiJ9", "hunter2"] {
+            assert!(!redacted.contains(scrubbed));
+            assert!(!diagnostic.contains(scrubbed));
+        }
+    }
+
+    #[test]
+    fn sanitize_diagnostic_reason_strips_controls_and_credentials() {
+        let cleaned = sanitize_diagnostic_reason(Some(
+            "  Investigate\n\tINC-4821 with Bearer eyJhbGciOiJIUzI1NiJ9.abc.def  ",
+        ))
+        .expect("non-empty reason");
+        assert!(cleaned.contains("Investigate"));
+        assert!(cleaned.contains("INC-4821"));
+        assert!(!cleaned.contains('\n'));
+        assert!(!cleaned.contains("eyJhbGciOiJIUzI1NiJ9"));
+        assert_eq!(sanitize_diagnostic_reason(Some("   \n\t  ")), None);
+        assert_eq!(sanitize_diagnostic_reason(None), None);
     }
 }

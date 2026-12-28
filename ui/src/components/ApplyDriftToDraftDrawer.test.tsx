@@ -510,14 +510,20 @@ describe('ApplyDriftToDraftDrawer (server-authoritative preview rules)', () => {
       'role',
       'status',
     );
-    expect(within(dialog).getByRole('button', { name: /^stage draft v4$/i })).toBeDisabled();
+    expect(within(dialog).getByRole('button', { name: /^stage draft v4$/i })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
 
     // Release first request to fail with 500.
     releaseFirstRequest!();
 
     const errorBanner = await within(dialog).findByTestId('apply-drift-preview-error');
     expect(errorBanner).toHaveTextContent(/preview backend temporarily unavailable/i);
-    expect(within(dialog).getByRole('button', { name: /^stage draft v4$/i })).toBeDisabled();
+    expect(within(dialog).getByRole('button', { name: /^stage draft v4$/i })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
 
     // Click Retry preview and verify recovery.
     await user.click(within(errorBanner).getByRole('button', { name: /retry preview/i }));

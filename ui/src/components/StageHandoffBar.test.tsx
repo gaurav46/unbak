@@ -53,6 +53,24 @@ describe('StageHandoffBar', () => {
       />,
     );
     expect(screen.getByRole('button', { name: /review classifications/i })).toBeDisabled();
+
+    rerender(
+      <StageHandoffBar
+        activeStage="catalog"
+        action={{
+          label: 'Review Classifications',
+          onClick,
+          disabled: true,
+          disabledReason: 'Discover a snapshot first.',
+        }}
+      />,
+    );
+    const softDisabledAction = screen.getByRole('button', { name: /review classifications/i });
+    expect(softDisabledAction).not.toBeDisabled();
+    expect(softDisabledAction).toHaveAttribute('aria-disabled', 'true');
+    expect(softDisabledAction).toHaveAccessibleDescription('Discover a snapshot first.');
+    await user.click(softDisabledAction);
+    expect(onClick).toHaveBeenCalledTimes(1);
   });
 
   it('renders zero checkmarks on an empty workspace even on downstream stages', () => {

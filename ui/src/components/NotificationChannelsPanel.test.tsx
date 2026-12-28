@@ -181,9 +181,18 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
     await user.click(await screen.findByRole('button', { name: /discard changes/i }));
 
     const editForm = screen.getByRole('region', { name: /edit alert channel/i });
-    expect(within(editForm).getByRole('button', { name: /slack webhook/i })).toBeDisabled();
-    expect(within(editForm).getByRole('button', { name: /generic https/i })).toBeDisabled();
-    expect(within(editForm).getByRole('button', { name: /^email$/i })).toBeDisabled();
+    expect(within(editForm).getByRole('button', { name: /slack webhook/i })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
+    expect(within(editForm).getByRole('button', { name: /generic https/i })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
+    expect(within(editForm).getByRole('button', { name: /^email$/i })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
     expect(within(editForm).getByText(/target type requires/i)).toHaveTextContent(
       /keys:manage.*admin role/i,
     );
@@ -255,9 +264,9 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
     const slackTypeBtn = within(signedEditForm).getByRole('button', { name: /slack webhook/i });
     const genericTypeBtn = within(signedEditForm).getByRole('button', { name: /generic https/i });
     const emailTypeBtn = within(signedEditForm).getByRole('button', { name: /^email$/i });
-    expect(slackTypeBtn).toBeDisabled();
-    expect(genericTypeBtn).toBeDisabled();
-    expect(emailTypeBtn).toBeDisabled();
+    expect(slackTypeBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(genericTypeBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(emailTypeBtn).toHaveAttribute('aria-disabled', 'true');
     expect(within(signedEditForm).getByText(/target type requires/i)).toHaveTextContent(
       /keys:manage.*admin role/i,
     );
@@ -1002,7 +1011,8 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
     expect(within(smtpRegion).queryByText(/^not configured$/i)).not.toBeInTheDocument();
 
     const configureBtn = within(smtpRegion).getByRole('button', { name: /configure smtp/i });
-    expect(configureBtn).toBeDisabled();
+    expect(configureBtn).not.toBeDisabled();
+    expect(configureBtn).toHaveAttribute('aria-disabled', 'true');
 
     shouldFail = false;
     await user.click(within(smtpRegion).getByRole('button', { name: /^retry$/i }));
@@ -1647,7 +1657,8 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
     releaseInitialLoad();
     const retryBtn = await within(smtpRegion).findByRole('button', { name: /^retry$/i });
     const configureBtn = within(smtpRegion).getByRole('button', { name: /configure smtp/i });
-    expect(configureBtn).toBeDisabled();
+    expect(configureBtn).not.toBeDisabled();
+    expect(configureBtn).toHaveAttribute('aria-disabled', 'true');
 
     shouldFail = false;
     await user.click(retryBtn);
@@ -2290,9 +2301,18 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
     );
 
     const editForm = screen.getByRole('region', { name: /edit alert channel/i });
-    expect(within(editForm).getByRole('button', { name: /slack webhook/i })).toBeDisabled();
-    expect(within(editForm).getByRole('button', { name: /generic https/i })).toBeDisabled();
-    expect(within(editForm).getByRole('button', { name: /^email$/i })).toBeDisabled();
+    expect(within(editForm).getByRole('button', { name: /slack webhook/i })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
+    expect(within(editForm).getByRole('button', { name: /generic https/i })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
+    expect(within(editForm).getByRole('button', { name: /^email$/i })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
     expect(within(editForm).getByText(/target type requires/i)).toHaveTextContent(
       /signing or header secret is bound/i,
     );
@@ -2308,7 +2328,7 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
     expect(within(editForm).getByLabelText(/custom header 1 secret id/i)).toBeDisabled();
     expect(
       within(editForm).getByRole('button', { name: /remove header authorization/i }),
-    ).toBeDisabled();
+    ).toHaveAttribute('aria-disabled', 'true');
     expect(
       within(editForm).getByText(/modifying secret-backed headers requires/i),
     ).toHaveTextContent(/keys:manage.*admin role/i);

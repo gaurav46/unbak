@@ -63,6 +63,7 @@ fn mk_run_partition(partition_id: &str) -> RunPartition {
         finished_at: None,
         wave_index: None,
         attempt_history: Vec::new(),
+        memory_limit_bytes: None,
     }
 }
 
@@ -1055,6 +1056,7 @@ async fn server_abort_run_revokes_lease_and_stops_active_worker_source_reads() {
                 max_concurrent_partitions: None,
                 run_timeout_secs: None,
                 partition_timeout_secs: None,
+                memory_limit_bytes: None,
             },
         )
         .await
@@ -1068,6 +1070,8 @@ async fn server_abort_run_revokes_lease_and_stops_active_worker_source_reads() {
                 snapshot_id: None,
                 partition_count: Some(1),
                 selected_tables: None,
+                diagnostic_logging: false,
+                diagnostic_reason: None,
             },
         )
         .await
