@@ -29,6 +29,7 @@ mod csprng;
 pub mod date_shift;
 pub mod entity;
 pub mod error;
+pub mod event_timestamps;
 pub mod fake;
 pub mod noise;
 mod path_automaton;
@@ -54,11 +55,16 @@ pub use date_shift::{
 };
 pub use entity::{
     DOMAIN_CATEGORICAL, DOMAIN_CHAR_SCRAMBLE, DOMAIN_CUSTOM_CATEGORICAL, DOMAIN_DATE_SHIFT,
-    DOMAIN_FAKE, DOMAIN_FAKE_LINKED, DOMAIN_FPE, DOMAIN_NOISE, DOMAIN_RANDOM_NUMBER,
-    DOMAIN_RANDOM_NUMBER_REF, DOMAIN_TOKENIZE, ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG,
-    EntityLinkMap, extract_entity_keys, hmac_sha256_framed,
+    DOMAIN_EVENT_TIMESTAMPS, DOMAIN_EVENT_TIMESTAMPS_REF, DOMAIN_FAKE, DOMAIN_FAKE_LINKED,
+    DOMAIN_FPE, DOMAIN_NOISE, DOMAIN_RANDOM_NUMBER, DOMAIN_RANDOM_NUMBER_REF, DOMAIN_TOKENIZE,
+    ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG, EntityLinkMap, extract_entity_keys,
+    hmac_sha256_framed,
 };
 pub use error::{DeidError, Result};
+pub use event_timestamps::{
+    BoundedHistogram, EventTimestampsPartitionStats, EventTimestampsProfile,
+    EventTimestampsProfiler, event_timestamps_sequence_arrays,
+};
 pub use fake::fake_array_with_link_group;
 #[cfg(any(test, feature = "test-support"))]
 pub use fake::{generate_fake, generate_fake_opt};

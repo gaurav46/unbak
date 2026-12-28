@@ -123,6 +123,15 @@ pub enum DeidError {
         max_partitions: usize,
     },
 
+    /// Event timestamps partitioned profiling exceeded the configured maximum distinct partition limit.
+    #[error("event timestamps partition limit ({max_partitions}) exceeded on column `{column}`")]
+    EventTimestampPartitionLimitExceeded {
+        /// Column or sequence group name.
+        column: String,
+        /// Configured maximum number of distinct partition tuples.
+        max_partitions: usize,
+    },
+
     /// Template rendering or intermediate filter expansion exceeded the per-row byte limit.
     #[error(
         "template output byte limit ({max_bytes}) exceeded on column `{column}` at row {row_index}"

@@ -688,6 +688,7 @@ const fn rule_kind_label(rule: &ColumnRule) -> &'static str {
         ColumnRule::SequentialInteger { .. } => "sequential_integer",
         ColumnRule::RandomNumber { .. } => "random_number",
         ColumnRule::Template { .. } => "template",
+        ColumnRule::EventTimestamps { .. } => "event_timestamps",
     }
 }
 

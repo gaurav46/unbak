@@ -2666,11 +2666,13 @@ pub enum ColumnAction {
     RandomNumber,
     /// DAG-ordered Liquid-subset text template generator referencing already-transformed sibling columns.
     Template,
+    /// Two-pass empirical temporal generator with optional linked sequences and sibling-column partitioning.
+    EventTimestamps,
 }
 
 impl ColumnAction {
     /// Exhaustive, canonical ordering of all [`ColumnAction`] variants.
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::Keep,
         Self::Drop,
         Self::Null,
@@ -2691,6 +2693,7 @@ impl ColumnAction {
         Self::SequentialInteger,
         Self::RandomNumber,
         Self::Template,
+        Self::EventTimestamps,
     ];
 
     /// Canonical snake_case wire representation.
@@ -2716,6 +2719,7 @@ impl ColumnAction {
             Self::SequentialInteger => "sequential_integer",
             Self::RandomNumber => "random_number",
             Self::Template => "template",
+            Self::EventTimestamps => "event_timestamps",
         }
     }
 }
@@ -2964,6 +2968,12 @@ pub struct TransformParams {
     /// Behavior when a referenced sibling column value is `NULL` for `template` (`empty` or `propagate_null`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_null_reference: Option<NullReferenceBehavior>,
+    /// Optional sequence group name linking multiple `event_timestamps` columns in chronological order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence_group: Option<String>,
+    /// 1-based chronological stage position within `sequence_group` for `event_timestamps`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence_order: Option<u16>,
 }
 
 impl TransformParams {
@@ -3001,6 +3011,8 @@ impl TransformParams {
             && self.max_partitions.is_none()
             && self.template.is_none()
             && self.on_null_reference.is_none()
+            && self.sequence_group.is_none()
+            && self.sequence_order.is_none()
     }
 }
 
@@ -8307,6 +8319,7 @@ mod tests {
                 ColumnAction::SequentialInteger => 17,
                 ColumnAction::RandomNumber => 18,
                 ColumnAction::Template => 19,
+                ColumnAction::EventTimestamps => 20,
             }
         }
 

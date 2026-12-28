@@ -40,6 +40,10 @@ use crate::date_shift::{
 };
 use crate::entity::{EntityKeyColumn, EntityLinkMap};
 use crate::error::{DeidError, Result};
+use crate::event_timestamps::{
+    CompiledEventTimestampsPrefixes, EventTimestampsProfile, EventTimestampsProfiler,
+    event_timestamps_array_with_profile,
+};
 #[cfg(test)]
 use crate::fake::FakeSeedLookupStats;
 use crate::fake::{
@@ -92,6 +96,7 @@ enum CompiledColumnRuleHmac {
     CustomCategorical(CompiledCategoricalPrefixes),
     CharacterScramble(CompiledCharacterScramblePrefixes),
     RandomNumber(CompiledRandomNumberPrefixes),
+    EventTimestamps(CompiledEventTimestampsPrefixes),
 }
 
 struct BoundSchemaCache {
@@ -160,6 +165,7 @@ struct BatchDeidContext<'a> {
     categorical_rng: CsprngStream,
     noise_rng: NoiseScratch,
     scramble_scratch: ScrambleScratch,
+    event_sequence_state: BTreeMap<String, Vec<Option<i128>>>,
     #[cfg(test)]
     stats: BatchDeidStats,
 }
@@ -176,6 +182,7 @@ impl<'a> BatchDeidContext<'a> {
             categorical_rng: CsprngStream::default(),
             noise_rng: NoiseScratch::default(),
             scramble_scratch: ScrambleScratch::default(),
+            event_sequence_state: BTreeMap::new(),
             #[cfg(test)]
             stats: BatchDeidStats::default(),
         }
@@ -184,6 +191,19 @@ impl<'a> BatchDeidContext<'a> {
 
 struct RegisteredCategoricalProfiler {
     profiler: CategoricalProfiler,
+    partition_by: Vec<String>,
+}
+
+struct RegisteredEventTimestampsProfiler {
+    profiler: EventTimestampsProfiler,
+    stage_columns: Vec<String>,
+    partition_by: Vec<String>,
+}
+
+struct EventTimestampColumnMeta {
+    profile_key: String,
+    stage_index: usize,
+    stage_columns: Vec<String>,
     partition_by: Vec<String>,
 }
 
@@ -224,6 +244,9 @@ pub struct DeidTransform {
     column_eval_order: Vec<usize>,
     categorical_profilers: BTreeMap<String, RegisteredCategoricalProfiler>,
     categorical_profiles: BTreeMap<String, CategoricalProfile>,
+    event_timestamp_profilers: BTreeMap<String, RegisteredEventTimestampsProfiler>,
+    event_timestamp_profiles: BTreeMap<String, EventTimestampsProfile>,
+    event_timestamp_col_meta: BTreeMap<String, EventTimestampColumnMeta>,
     entity_links: Option<EntityLinkMap>,
     date_ref: DateShiftRef,
 }
@@ -296,6 +319,8 @@ impl DeidTransform {
         )?;
 
         let column_eval_order = compute_column_eval_order(&plan, &output_col_indices);
+        let (event_timestamp_profilers, event_timestamp_col_meta) =
+            register_event_timestamp_profilers(&plan);
         let owned_output_col_indices: BTreeMap<String, usize> = output_col_indices
             .into_iter()
             .map(|(k, v)| (k.to_owned(), v))
@@ -329,6 +354,9 @@ impl DeidTransform {
             column_eval_order,
             categorical_profilers,
             categorical_profiles: BTreeMap::new(),
+            event_timestamp_profilers,
+            event_timestamp_profiles: BTreeMap::new(),
+            event_timestamp_col_meta,
             entity_links: None,
             date_ref: DateShiftRef::from_reference_date_days(DEFAULT_REFERENCE_DATE_DAYS),
         })
@@ -357,26 +385,36 @@ impl DeidTransform {
     }
 
     /// Returns `true` when at least one column or conditional rule in the compiled plan uses
-    /// two-pass [`ColumnRule::Categorical`] profiling.
+    /// two-pass [`ColumnRule::Categorical`] or [`ColumnRule::EventTimestamps`] profiling.
     #[must_use]
     pub fn needs_categorical_profiling(&self) -> bool {
-        !self.categorical_profilers.is_empty()
+        !self.categorical_profilers.is_empty() || !self.event_timestamp_profilers.is_empty()
     }
 
-    /// Pass 1 for [`ColumnRule::Categorical`]: observe an input Arrow [`RecordBatch`] (after
-    /// applying row exclusion predicates) to accumulate per-column category frequencies while
-    /// enforcing each column's `max_categories` limit.
+    /// Returns `true` when at least one column or conditional rule in the compiled plan requires
+    /// Pass 1 profiling via [`Self::profile_batch`].
+    #[must_use]
+    pub fn needs_two_pass_profiling(&self) -> bool {
+        self.needs_categorical_profiling()
+    }
+
+    /// Pass 1 for two-pass generators ([`ColumnRule::Categorical`] and
+    /// [`ColumnRule::EventTimestamps`]): observe an input Arrow [`RecordBatch`] (after applying
+    /// row exclusion predicates) to accumulate bounded per-column/per-sequence profiles while
+    /// enforcing `max_categories` and `max_partitions` limits.
     ///
     /// Call once per batch in a multi-batch stream, then call
-    /// [`Self::finalize_categorical_profiles`] before streaming batches through
-    /// [`Transform::apply`].
+    /// [`Self::finalize_categorical_profiles`] (or [`Self::finalize_profiles`]) before streaming
+    /// batches through [`Transform::apply`].
     ///
     /// # Errors
-    /// Returns [`DeidError::CategoricalCardinalityExceeded`] if any categorical column exceeds its
-    /// distinct value limit, or [`DeidError::MissingColumn`] / [`DeidError::UnsupportedType`] if
-    /// the batch schema does not match the compiled plan.
+    /// Returns [`DeidError::CategoricalCardinalityExceeded`],
+    /// [`DeidError::CategoricalPartitionLimitExceeded`], or
+    /// [`DeidError::EventTimestampPartitionLimitExceeded`] if cardinality/partition limits are
+    /// exceeded, or [`DeidError::MissingColumn`] / [`DeidError::UnsupportedType`] if the batch
+    /// schema does not match the compiled plan.
     pub fn profile_batch(&mut self, batch: &RecordBatch) -> Result<()> {
-        if self.categorical_profilers.is_empty() {
+        if self.categorical_profilers.is_empty() && self.event_timestamp_profilers.is_empty() {
             return Ok(());
         }
         let schema_index = index_schema_fields(batch.schema_ref().as_ref());
@@ -424,17 +462,59 @@ impl DeidTransform {
                 &partition_arrays,
             )?;
         }
+
+        for (profile_key, entry) in &mut self.event_timestamp_profilers {
+            let mut stage_arrays: Vec<&dyn Array> = Vec::with_capacity(entry.stage_columns.len());
+            for stage_col in &entry.stage_columns {
+                let stage_idx =
+                    filtered_index
+                        .get(stage_col.as_str())
+                        .copied()
+                        .ok_or_else(|| DeidError::MissingColumn {
+                            column: stage_col.clone(),
+                        })?;
+                stage_arrays.push(filtered.column(stage_idx).as_ref());
+            }
+            let mut partition_arrays: Vec<&dyn Array> =
+                Vec::with_capacity(entry.partition_by.len());
+            for part_col in &entry.partition_by {
+                let part_idx = filtered_index
+                    .get(part_col.as_str())
+                    .copied()
+                    .ok_or_else(|| DeidError::MissingColumn {
+                        column: part_col.clone(),
+                    })?;
+                partition_arrays.push(filtered.column(part_idx).as_ref());
+            }
+            let label = entry
+                .stage_columns
+                .first()
+                .map_or(profile_key.as_str(), String::as_str);
+            entry
+                .profiler
+                .observe_stage_arrays(label, &stage_arrays, &partition_arrays)?;
+        }
         Ok(())
     }
 
-    /// Finalize accumulated Pass 1 frequency profiles into immutable [`CategoricalProfile`]s for
-    /// Pass 2 deterministic resampling inside [`Transform::apply`].
+    /// Finalize accumulated Pass 1 frequency and temporal profiles into immutable profiles for
+    /// Pass 2 synthesis inside [`Transform::apply`].
     pub fn finalize_categorical_profiles(&mut self) {
         let profilers = std::mem::take(&mut self.categorical_profilers);
         for (col_name, entry) in profilers {
             self.categorical_profiles
                 .insert(col_name, entry.profiler.finish());
         }
+        let ts_profilers = std::mem::take(&mut self.event_timestamp_profilers);
+        for (profile_key, entry) in ts_profilers {
+            self.event_timestamp_profiles
+                .insert(profile_key, entry.profiler.finish());
+        }
+    }
+
+    /// Alias for [`Self::finalize_categorical_profiles`].
+    pub fn finalize_profiles(&mut self) {
+        self.finalize_categorical_profiles();
     }
 
     fn apply_inner(&self, batch: &RecordBatch) -> Result<RecordBatch> {
@@ -1600,6 +1680,116 @@ impl DeidTransform {
                     None,
                 )
             }
+            ColumnRule::EventTimestamps {
+                partition_by,
+                max_partitions,
+                consistent,
+                key_ref,
+                preserve_nulls,
+                ..
+            } => {
+                let key_ctx = self.resolve_optional_consistent_key_context(
+                    *consistent,
+                    key_ref.as_deref(),
+                    entity_type,
+                    entity_key_column,
+                    consistency_key_column,
+                    ctx.batch,
+                    &mut ctx.entity_keys,
+                )?;
+                let meta = self.event_timestamp_col_meta.get(&col_plan.name);
+                let effective_partition_by: &[String] =
+                    meta.map_or(partition_by.as_slice(), |m| m.partition_by.as_slice());
+                let stage_index = meta.map_or(0, |m| m.stage_index);
+
+                let mut partition_arrays: Vec<&dyn Array> =
+                    Vec::with_capacity(effective_partition_by.len());
+                for part_col in effective_partition_by {
+                    if let Some(evaluated) = ctx.evaluated_outputs.get(part_col.as_str()) {
+                        partition_arrays.push(evaluated.as_ref());
+                    } else if let Some(col_arr) = ctx.batch.column_by_name(part_col) {
+                        partition_arrays.push(col_arr.as_ref());
+                    } else {
+                        return Err(DeidError::MissingColumn {
+                            column: part_col.clone(),
+                        });
+                    }
+                }
+
+                let owned_profile;
+                let profile_key = meta.map(|m| m.profile_key.as_str());
+                let profile = if let Some(pk) = profile_key
+                    && let Some(p) = self.event_timestamp_profiles.get(pk)
+                {
+                    p
+                } else {
+                    let max_parts = max_partitions.unwrap_or(DEFAULT_MAX_CATEGORICAL_PARTITIONS);
+                    let mut src_part_arrays: Vec<&dyn Array> =
+                        Vec::with_capacity(effective_partition_by.len());
+                    for part_col in effective_partition_by {
+                        let col_arr = ctx.batch.column_by_name(part_col).ok_or_else(|| {
+                            DeidError::MissingColumn {
+                                column: part_col.clone(),
+                            }
+                        })?;
+                        src_part_arrays.push(col_arr.as_ref());
+                    }
+                    let stage_arrays: Vec<&dyn Array> = if let Some(m) = meta {
+                        let mut arrs = Vec::with_capacity(m.stage_columns.len());
+                        for sc in &m.stage_columns {
+                            let a = ctx
+                                .batch
+                                .column_by_name(sc)
+                                .ok_or_else(|| DeidError::MissingColumn { column: sc.clone() })?;
+                            arrs.push(a.as_ref());
+                        }
+                        arrs
+                    } else {
+                        vec![src_arr.as_ref()]
+                    };
+                    let mut profiler = EventTimestampsProfiler::new(stage_arrays.len(), max_parts);
+                    profiler.observe_stage_arrays(
+                        &col_plan.name,
+                        &stage_arrays,
+                        &src_part_arrays,
+                    )?;
+                    owned_profile = profiler.finish();
+                    &owned_profile
+                };
+
+                let precompiled = match compiled_column_hmac {
+                    Some(CompiledColumnRuleHmac::EventTimestamps(p)) => Some(p),
+                    _ => None,
+                };
+                #[cfg(test)]
+                if *consistent && precompiled.is_none() {
+                    ctx.stats.column_hmac_runtime_rebuilds += 1;
+                }
+
+                let seq_state = profile_key.map(|pk| {
+                    ctx.event_sequence_state
+                        .entry(pk.to_owned())
+                        .or_insert_with(|| vec![None; ctx.batch.num_rows()])
+                        .as_mut_slice()
+                });
+
+                event_timestamps_array_with_profile(
+                    &col_plan.name,
+                    src_arr.as_ref(),
+                    stage_index,
+                    profile,
+                    &partition_arrays,
+                    *preserve_nulls,
+                    key_ctx.entity_type,
+                    key_ctx.entity_keys,
+                    key_ctx.key,
+                    consistency_key_column.is_some(),
+                    precompiled,
+                    row_indices,
+                    seq_state,
+                    &mut ctx.categorical_rng,
+                )
+            }
         }
     }
 
@@ -1864,6 +2054,107 @@ fn register_categorical_profiler(
     }
 }
 
+fn register_event_timestamp_profilers(
+    plan: &CompiledTablePlan,
+) -> (
+    BTreeMap<String, RegisteredEventTimestampsProfiler>,
+    BTreeMap<String, EventTimestampColumnMeta>,
+) {
+    type GroupedStageEntry<'a> = (u16, &'a str, &'a [String], Option<usize>);
+    let mut grouped: BTreeMap<String, Vec<GroupedStageEntry<'_>>> = BTreeMap::new();
+    let mut standalone: Vec<(&str, &[String], Option<usize>)> = Vec::new();
+
+    for col in &plan.output_columns {
+        if let ColumnRule::EventTimestamps {
+            sequence_group,
+            sequence_order,
+            partition_by,
+            max_partitions,
+            ..
+        } = &col.rule
+        {
+            if let Some(group) = sequence_group.as_deref() {
+                grouped.entry(group.to_owned()).or_default().push((
+                    sequence_order.unwrap_or(1),
+                    col.name.as_str(),
+                    partition_by.as_slice(),
+                    *max_partitions,
+                ));
+            } else {
+                standalone.push((col.name.as_str(), partition_by.as_slice(), *max_partitions));
+            }
+        }
+    }
+
+    let mut profilers = BTreeMap::new();
+    let mut col_meta = BTreeMap::new();
+
+    for (group, mut members) in grouped {
+        members.sort_by_key(|(order, name, _, _)| (*order, *name));
+        let stage_columns: Vec<String> =
+            members.iter().map(|(_, n, _, _)| (*n).to_owned()).collect();
+        let mut partition_by: Vec<String> = Vec::new();
+        let mut effective_max_parts: Option<usize> = None;
+        for (_, _, parts, mp) in &members {
+            for p in *parts {
+                if !partition_by.contains(p) {
+                    partition_by.push(p.clone());
+                }
+            }
+            if let Some(limit) = *mp {
+                effective_max_parts = Some(effective_max_parts.map_or(limit, |cur| cur.min(limit)));
+            }
+        }
+        let max_parts = effective_max_parts.unwrap_or(DEFAULT_MAX_CATEGORICAL_PARTITIONS);
+        let profile_key = format!("group:{group}");
+        profilers.insert(
+            profile_key.clone(),
+            RegisteredEventTimestampsProfiler {
+                profiler: EventTimestampsProfiler::new(stage_columns.len(), max_parts),
+                stage_columns: stage_columns.clone(),
+                partition_by: partition_by.clone(),
+            },
+        );
+        for (stage_index, col_name) in stage_columns.iter().enumerate() {
+            col_meta.insert(
+                col_name.clone(),
+                EventTimestampColumnMeta {
+                    profile_key: profile_key.clone(),
+                    stage_index,
+                    stage_columns: stage_columns.clone(),
+                    partition_by: partition_by.clone(),
+                },
+            );
+        }
+    }
+
+    for (col_name, parts, max_partitions) in standalone {
+        let max_parts = max_partitions.unwrap_or(DEFAULT_MAX_CATEGORICAL_PARTITIONS);
+        let profile_key = format!("col:{col_name}");
+        let stage_columns = vec![col_name.to_owned()];
+        let partition_by = parts.to_vec();
+        profilers.insert(
+            profile_key.clone(),
+            RegisteredEventTimestampsProfiler {
+                profiler: EventTimestampsProfiler::new(1, max_parts),
+                stage_columns: stage_columns.clone(),
+                partition_by: partition_by.clone(),
+            },
+        );
+        col_meta.insert(
+            col_name.to_owned(),
+            EventTimestampColumnMeta {
+                profile_key,
+                stage_index: 0,
+                stage_columns,
+                partition_by,
+            },
+        );
+    }
+
+    (profilers, col_meta)
+}
+
 fn compute_column_eval_order(
     plan: &CompiledTablePlan,
     output_col_indices: &HashMap<&str, usize>,
@@ -1884,7 +2175,8 @@ fn compute_column_eval_order(
     let mut deps: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut has_any_dep = false;
     let mut add_deps_for = |idx: usize, rule: &ColumnRule| match rule {
-        ColumnRule::Categorical { partition_by, .. } => {
+        ColumnRule::Categorical { partition_by, .. }
+        | ColumnRule::EventTimestamps { partition_by, .. } => {
             for part_col in partition_by {
                 if let Some(&dep_idx) = output_col_indices.get(part_col.as_str())
                     && dep_idx != idx
@@ -1910,12 +2202,35 @@ fn compute_column_eval_order(
         }
         _ => {}
     };
+    let mut seq_groups: BTreeMap<&str, Vec<(u16, usize)>> = BTreeMap::new();
     for (idx, col_plan) in plan.output_columns.iter().enumerate() {
         add_deps_for(idx, &col_plan.rule);
+        if let ColumnRule::EventTimestamps {
+            sequence_group: Some(group),
+            sequence_order,
+            ..
+        } = &col_plan.rule
+        {
+            seq_groups
+                .entry(group.as_str())
+                .or_default()
+                .push((sequence_order.unwrap_or(1), idx));
+        }
     }
     for cond in &plan.conditional_rules {
         if let Some(&idx) = output_col_indices.get(cond.column.as_str()) {
             add_deps_for(idx, &cond.rule);
+        }
+    }
+    for mut stages in seq_groups.into_values() {
+        stages.sort_by_key(|&(order, idx)| (order, idx));
+        for pair in stages.windows(2) {
+            let prev_idx = pair[0].1;
+            let next_idx = pair[1].1;
+            if prev_idx != next_idx && !deps[next_idx].contains(&prev_idx) {
+                deps[next_idx].push(prev_idx);
+                has_any_dep = true;
+            }
         }
     }
     if !has_any_dep {
@@ -2022,6 +2337,16 @@ fn compile_column_rule_hmac(
             let key = keys.get(key_ref.as_deref().unwrap_or(""))?;
             Some(CompiledColumnRuleHmac::RandomNumber(
                 CompiledRandomNumberPrefixes::compile(column, entity_type, key, cross_column),
+            ))
+        }
+        ColumnRule::EventTimestamps {
+            consistent: true,
+            key_ref,
+            ..
+        } => {
+            let key = keys.get(key_ref.as_deref().unwrap_or(""))?;
+            Some(CompiledColumnRuleHmac::EventTimestamps(
+                CompiledEventTimestampsPrefixes::compile(column, entity_type, key, cross_column),
             ))
         }
         _ => None,

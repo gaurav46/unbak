@@ -1318,7 +1318,8 @@
           "custom_categorical",
           "sequential_integer",
           "random_number",
-          "template"
+          "template",
+          "event_timestamps"
         ],
         "type": "string"
       },
@@ -10417,6 +10418,22 @@
             "exclusiveMinimum": 0,
             "type": [
               "number",
+              "null"
+            ]
+          },
+          "sequence_group": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sequence_order": {
+            "maximum": 65535,
+            "minimum": 1,
+            "type": [
+              "integer",
               "null"
             ]
           },

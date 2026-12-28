@@ -30,6 +30,7 @@ import {
   PARSE_ERROR_FALLBACKS,
   SIMPLE_CAST_TYPES,
   validateLinkGroupName,
+  validateSequenceGroupName,
 } from './transformParams';
 
 export const POLICY_COLUMN_ACTIONS: readonly ColumnAction[] = [
@@ -53,10 +54,11 @@ export const POLICY_COLUMN_ACTIONS: readonly ColumnAction[] = [
   'sequential_integer',
   'random_number',
   'template',
+  'event_timestamps',
 ];
 
 export const POLICY_ROW_OVERRIDE_ACTIONS: readonly ColumnAction[] = POLICY_COLUMN_ACTIONS.filter(
-  (action) => action !== 'drop',
+  (action) => action !== 'drop' && action !== 'event_timestamps',
 );
 
 export const POLICY_CLASSIFICATION_LABELS: readonly ClassificationLabel[] = [
@@ -118,6 +120,8 @@ const ALLOWED_TRANSFORM_PARAM_KEYS: ReadonlySet<string> = new Set([
   'max_partitions',
   'template',
   'on_null_reference',
+  'sequence_group',
+  'sequence_order',
 ]);
 const ALLOWED_ROW_OVERRIDE_KEYS: ReadonlySet<string> = new Set([
   'action',
@@ -714,6 +718,36 @@ function validateTransformParams(
       };
     }
     params.on_null_reference = raw.on_null_reference;
+  }
+  if (raw.sequence_group !== undefined && raw.sequence_group !== null) {
+    if (typeof raw.sequence_group !== 'string') {
+      return {
+        ok: false,
+        error: `Invalid transform_params.sequence_group for ${context}: expected a string.`,
+      };
+    }
+    const seqErr = validateSequenceGroupName(raw.sequence_group);
+    if (seqErr) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.sequence_group for ${context}: ${seqErr}`,
+      };
+    }
+    params.sequence_group = raw.sequence_group.trim();
+  }
+  if (raw.sequence_order !== undefined && raw.sequence_order !== null) {
+    if (
+      typeof raw.sequence_order !== 'number' ||
+      !Number.isInteger(raw.sequence_order) ||
+      raw.sequence_order < 1 ||
+      raw.sequence_order > 65535
+    ) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.sequence_order for ${context}: expected an integer between 1 and 65535.`,
+      };
+    }
+    params.sequence_order = raw.sequence_order;
   }
   return { ok: true, value: Object.keys(params).length > 0 ? params : null };
 }

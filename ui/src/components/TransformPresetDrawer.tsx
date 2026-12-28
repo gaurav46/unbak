@@ -395,6 +395,8 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
         name: col.column,
         ...(existing?.dataType ? { dataType: existing.dataType } : {}),
         action: col.action,
+        sequence_group: col.transform_params?.sequence_group ?? null,
+        sequence_order: col.transform_params?.sequence_order ?? null,
       });
     }
     return Array.from(byName.values());
@@ -516,6 +518,13 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
 
   const activeLinkGroup =
     effectiveRule.action === 'fake' ? params?.link_group?.trim() || null : null;
+  const activeSequenceGroup =
+    effectiveRule.action === 'event_timestamps' &&
+    params?.sequence_group?.trim() &&
+    params?.sequence_order !== undefined &&
+    params?.sequence_order !== null
+      ? params.sequence_group.trim()
+      : null;
   const activeInvalidLinkGroup =
     effectiveRule.action === 'fake' &&
     invalidLinkGroupDraft &&
@@ -650,18 +659,40 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   }, [activeLinkGroup, effectiveRule.column, tableRule.columns]);
 
   const linkedPreviewColumns = useMemo(() => {
-    if (!activeLinkGroup || isOverrideMode) return undefined;
-    const groupCols = tableRule.columns.filter(
-      (col) =>
-        col.column === effectiveRule.column ||
-        (col.action === 'fake' && col.transform_params?.link_group?.trim() === activeLinkGroup),
-    );
-    const hasActive = groupCols.some((col) => col.column === effectiveRule.column);
-    const merged = hasActive
-      ? groupCols.map((col) => (col.column === effectiveRule.column ? effectiveRule : col))
-      : [...groupCols, effectiveRule];
-    return merged.length > 1 ? merged : undefined;
-  }, [activeLinkGroup, isOverrideMode, effectiveRule, tableRule.columns]);
+    if (isOverrideMode) return undefined;
+    if (activeLinkGroup) {
+      const groupCols = tableRule.columns.filter(
+        (col) =>
+          col.column === effectiveRule.column ||
+          (col.action === 'fake' && col.transform_params?.link_group?.trim() === activeLinkGroup),
+      );
+      const hasActive = groupCols.some((col) => col.column === effectiveRule.column);
+      const merged = hasActive
+        ? groupCols.map((col) => (col.column === effectiveRule.column ? effectiveRule : col))
+        : [...groupCols, effectiveRule];
+      return merged.length > 1 ? merged : undefined;
+    }
+    if (activeSequenceGroup) {
+      const groupCols = tableRule.columns.filter(
+        (col) =>
+          col.column === effectiveRule.column ||
+          (col.action === 'event_timestamps' &&
+            col.transform_params?.sequence_group?.trim() === activeSequenceGroup),
+      );
+      const hasActive = groupCols.some((col) => col.column === effectiveRule.column);
+      const merged = hasActive
+        ? groupCols.map((col) => (col.column === effectiveRule.column ? effectiveRule : col))
+        : [...groupCols, effectiveRule];
+      merged.sort(
+        (a, b) =>
+          (a.transform_params?.sequence_order ?? Number.MAX_SAFE_INTEGER) -
+            (b.transform_params?.sequence_order ?? Number.MAX_SAFE_INTEGER) ||
+          a.column.localeCompare(b.column),
+      );
+      return merged.length > 1 ? merged : undefined;
+    }
+    return undefined;
+  }, [activeLinkGroup, activeSequenceGroup, isOverrideMode, effectiveRule, tableRule.columns]);
 
   const effectivePreviewColumnRule: PolicyColumnRule = useMemo(() => {
     const base = isOverrideMode ? columnRule : effectiveRule;
@@ -1829,6 +1860,114 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                         </ScrollableRegion>
                       </div>
                     )}
+                    {activeSequenceGroup &&
+                      previewResponse &&
+                      previewResponse.columns.length > 1 &&
+                      (() => {
+                        const orderByCol = new Map<string, number>();
+                        for (const col of linkedPreviewColumns ?? []) {
+                          if (col.transform_params?.sequence_order != null) {
+                            orderByCol.set(col.column, col.transform_params.sequence_order);
+                          }
+                        }
+                        const orderedResults = [...previewResponse.columns].sort(
+                          (a, b) =>
+                            (orderByCol.get(a.column) ?? Number.MAX_SAFE_INTEGER) -
+                              (orderByCol.get(b.column) ?? Number.MAX_SAFE_INTEGER) ||
+                            a.column.localeCompare(b.column),
+                        );
+                        let orderVerified = true;
+                        let prevOut: string | null = null;
+                        for (const colRes of orderedResults) {
+                          const out = colRes.samples[0]?.output ?? null;
+                          if (out !== null) {
+                            if (prevOut !== null && out < prevOut) {
+                              orderVerified = false;
+                            }
+                            prevOut = out;
+                          }
+                        }
+                        return (
+                          <div
+                            data-testid="transform-preset-sequence-preview"
+                            className="mt-3 border-t border-slate-200 pt-2.5"
+                          >
+                            <div className="mb-1.5 flex items-center justify-between gap-2">
+                              <span className="text-[11px] font-semibold text-slate-700">
+                                Sequence preview ({activeSequenceGroup})
+                              </span>
+                              {orderVerified && (
+                                <span
+                                  data-testid="sequence-preview-order-verified"
+                                  className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700"
+                                >
+                                  Order verified
+                                </span>
+                              )}
+                            </div>
+                            <ScrollableRegion
+                              axis="x"
+                              ariaLabel={`Sequence preview (${activeSequenceGroup})`}
+                              className="rounded-md border border-slate-200 bg-slate-50/70"
+                            >
+                              <table
+                                aria-label={`Sequence preview (${activeSequenceGroup})`}
+                                className="w-full border-collapse text-left font-mono text-[11px]"
+                              >
+                                <thead>
+                                  <tr className="border-b border-slate-200 bg-slate-100/70 text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                                    <th scope="col" className="px-2 py-1.5">
+                                      Stage
+                                    </th>
+                                    <th scope="col" className="px-2 py-1.5">
+                                      Original
+                                    </th>
+                                    <th scope="col" className="px-2 py-1.5">
+                                      Synthesized
+                                    </th>
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y divide-slate-100">
+                                  {orderedResults.map((colRes) => {
+                                    const isCurrent = colRes.column === effectiveRule.column;
+                                    const sample = colRes.samples[0];
+                                    const stageNum = orderByCol.get(colRes.column);
+                                    return (
+                                      <tr
+                                        key={colRes.column}
+                                        className={isCurrent ? 'bg-indigo-50/70' : undefined}
+                                      >
+                                        <td
+                                          className={`whitespace-nowrap px-2 py-1.5 ${
+                                            isCurrent
+                                              ? 'font-semibold text-indigo-800'
+                                              : 'text-slate-700'
+                                          }`}
+                                        >
+                                          {stageNum !== undefined ? `${stageNum}. ` : ''}
+                                          {colRes.column}
+                                        </td>
+                                        <td className="whitespace-nowrap px-2 py-1.5 text-slate-500">
+                                          {sample?.input ?? '—'}
+                                        </td>
+                                        <td
+                                          className={`whitespace-nowrap px-2 py-1.5 ${
+                                            isCurrent
+                                              ? 'font-semibold text-indigo-800'
+                                              : 'font-medium text-slate-800'
+                                          }`}
+                                        >
+                                          {sample?.output ?? 'NULL'}
+                                        </td>
+                                      </tr>
+                                    );
+                                  })}
+                                </tbody>
+                              </table>
+                            </ScrollableRegion>
+                          </div>
+                        );
+                      })()}
                   </div>
                 )
               ) : (

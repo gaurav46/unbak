@@ -1740,4 +1740,76 @@ describe('policyJson and policyDiff with transform_params', () => {
     }
     expect(input).toEqual(snapshot);
   });
+
+  it('summarizes, sanitizes, formats, and validates event_timestamps rules', () => {
+    expect(formatColumnActionLabel('event_timestamps')).toBe('Event Timestamps');
+    expect(actionSupportsKeyName('event_timestamps', { consistent: true })).toBe(true);
+    expect(actionSupportsKeyName('event_timestamps', { consistent: false })).toBe(false);
+    expect(actionSupportsConsistentWith('event_timestamps', { consistent: true })).toBe(true);
+    expect(actionSupportsConsistentWith('event_timestamps', { consistent: false })).toBe(false);
+
+    expect(
+      summarizeColumnParams({
+        column: 'triage_at',
+        action: 'event_timestamps',
+        transform_params: {
+          sequence_group: 'encounter_flow',
+          sequence_order: 2,
+          partition_by: ['department'],
+          consistent: true,
+        },
+      }),
+    ).toBe('encounter_flow · Stage 2 · by department');
+
+    const diffParts = formatTransformParamsForDiff({
+      sequence_group: 'encounter_flow',
+      sequence_order: 2,
+      partition_by: ['department'],
+      max_partitions: 1000,
+      consistent: true,
+      preserve_nulls: false,
+    });
+    expect(diffParts).toContain('sequence_group=encounter_flow');
+    expect(diffParts).toContain('sequence_order=2');
+
+    const sanitized = sanitizeTransformParamsForAction('event_timestamps', {
+      sequence_group: 'encounter_flow',
+      sequence_order: 2,
+      partition_by: ['department', ''],
+      max_partitions: 500,
+      consistent: true,
+      consistent_with: 'patient_id',
+      preserve_nulls: true,
+      max_days: 90,
+    });
+    expect(sanitized).toEqual({
+      sequence_group: 'encounter_flow',
+      sequence_order: 2,
+      partition_by: ['department'],
+      max_partitions: 500,
+      consistent: true,
+      consistent_with: 'patient_id',
+      preserve_nulls: true,
+    });
+
+    // Mock validator accepts valid event_timestamps and rejects unpaired sequence_group
+    expect(
+      validateTransformParams(
+        'event_timestamps',
+        'lower-env',
+        'phi.quasi',
+        { sequence_group: 'encounter_flow', sequence_order: 2, partition_by: ['department'] },
+        'dbo.Encounters.triage_at',
+      ),
+    ).toBeNull();
+    expect(
+      validateTransformParams(
+        'event_timestamps',
+        'lower-env',
+        'phi.quasi',
+        { sequence_group: 'encounter_flow' },
+        'dbo.Encounters.triage_at',
+      ),
+    ).toMatch(/requires both `sequence_group` and `sequence_order`/);
+  });
 });

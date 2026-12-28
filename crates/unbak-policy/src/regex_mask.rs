@@ -380,6 +380,13 @@ pub const fn validate_regex_group_leaf_action(
                 nested_action: "template",
             })
         }
+        SemiStructuredLeafAction::EventTimestamps => {
+            Err(RegexMaskValidationError::NestedCompositeForbidden {
+                rule_index,
+                group_index,
+                nested_action: "event_timestamps",
+            })
+        }
         _ => Ok(()),
     }
 }

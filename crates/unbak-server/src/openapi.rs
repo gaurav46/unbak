@@ -4118,7 +4118,7 @@ fn build_schemas() -> Value {
     );
     add(
         "ColumnAction",
-        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "character_scramble", "regex_mask", "noise", "constant", "categorical", "custom_categorical", "sequential_integer", "random_number", "template"] }),
+        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "character_scramble", "regex_mask", "noise", "constant", "categorical", "custom_categorical", "sequential_integer", "random_number", "template", "event_timestamps"] }),
     );
     add(
         "NoiseMode",
@@ -4369,7 +4369,9 @@ fn build_schemas() -> Value {
                 },
                 "max_partitions": { "type": ["integer", "null"], "minimum": 1, "maximum": 10000 },
                 "template": { "type": ["string", "null"], "maxLength": 4096 },
-                "on_null_reference": { "oneOf": [ref_schema("NullReferenceBehavior"), { "type": "null" }] }
+                "on_null_reference": { "oneOf": [ref_schema("NullReferenceBehavior"), { "type": "null" }] },
+                "sequence_group": { "type": ["string", "null"], "minLength": 1, "maxLength": 64 },
+                "sequence_order": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535 }
             }
         }),
     );

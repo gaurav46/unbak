@@ -14,7 +14,7 @@ use crate::model::{
     IncrementalTableConfig, IncrementalWriteStrategy, NoMatchFallback, NullReferenceBehavior,
     ParseErrorFallback, PathMaskRule, PolicySpec, PolicyState, RegexMaskRule, RowRule, TableMode,
     TablePolicy, validate_custom_categories, validate_link_group, validate_max_categories,
-    validate_max_partitions,
+    validate_max_partitions, validate_sequence_group,
 };
 use crate::predicate::RowPredicate;
 use crate::regex_mask::{
@@ -666,6 +666,12 @@ impl PolicyCompiler {
         }
 
         validate_categorical_partition_cycles(&table_name, &output_columns, &conditional_rules)?;
+        validate_event_timestamp_sequences(
+            policy.environment,
+            &table_name,
+            &output_columns,
+            &conditional_rules,
+        )?;
 
         // Validate template sibling column references, enforce lower-env sibling guardrails,
         // and compute deterministic topological evaluation order across all output columns.
@@ -781,6 +787,24 @@ fn register_helpers_and_rewrite_rule(
             consistent_with: consistency_key_column.map(str::to_owned),
             partition_by: partition_by_columns,
             max_partitions: *max_partitions,
+        },
+        ColumnRule::EventTimestamps {
+            sequence_group,
+            sequence_order,
+            max_partitions,
+            consistent,
+            key_ref,
+            preserve_nulls,
+            ..
+        } => ColumnRule::EventTimestamps {
+            sequence_group: sequence_group.as_deref().map(|s| s.trim().to_owned()),
+            sequence_order: *sequence_order,
+            partition_by: partition_by_columns,
+            max_partitions: *max_partitions,
+            consistent: *consistent,
+            key_ref: key_ref.clone(),
+            consistent_with: consistency_key_column.map(str::to_owned),
+            preserve_nulls: *preserve_nulls,
         },
         other => other.clone(),
     }
@@ -908,6 +932,13 @@ fn map_semi_structured_error(
                 table: table_name.to_owned(),
                 column: col_name.to_owned(),
                 reason: format!("`template` is forbidden at path_rules[{index}]"),
+            }
+        }
+        SemiStructuredValidationError::NestedEventTimestampsForbidden { index, .. } => {
+            PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: col_name.to_owned(),
+                reason: format!("`event_timestamps` is forbidden at path_rules[{index}]"),
             }
         }
         SemiStructuredValidationError::LowerEnvParseErrorFallbackForbidden { label, .. }
@@ -1173,6 +1204,187 @@ fn validate_categorical_partition_by(
     Ok(normalized)
 }
 
+fn validate_event_timestamps_partition_by(
+    table_name: &str,
+    col_name: &str,
+    partition_by: &[String],
+    catalog_cols: &BTreeMap<&str, &ColumnMeta>,
+    table_col_rules: &BTreeMap<&str, &ColumnRule>,
+) -> Result<Vec<String>> {
+    if partition_by.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut seen = BTreeSet::new();
+    let mut normalized = Vec::with_capacity(partition_by.len());
+    for raw in partition_by {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: col_name.to_owned(),
+                reason: "`event_timestamps` `partition_by` entries must be non-empty column names"
+                    .to_owned(),
+            });
+        }
+        if !catalog_cols.contains_key(trimmed) {
+            return Err(PolicyError::UnknownColumn {
+                table: table_name.to_owned(),
+                column: trimmed.to_owned(),
+            });
+        }
+        if trimmed == col_name {
+            return Err(PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: col_name.to_owned(),
+                reason: format!(
+                    "`event_timestamps` `partition_by` cannot reference target column `{col_name}` itself"
+                ),
+            });
+        }
+        if !seen.insert(trimmed) {
+            return Err(PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: col_name.to_owned(),
+                reason: format!(
+                    "`event_timestamps` `partition_by` contains duplicate column `{trimmed}`"
+                ),
+            });
+        }
+        match table_col_rules.get(trimmed) {
+            Some(ColumnRule::Keep | ColumnRule::Categorical { .. }) => {}
+            Some(ColumnRule::Drop) | None => {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_name.to_owned(),
+                    reason: format!(
+                        "`event_timestamps` `partition_by` column `{trimmed}` cannot reference a dropped or omitted column; it must use `keep` or `categorical`"
+                    ),
+                });
+            }
+            Some(_) => {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_name.to_owned(),
+                    reason: format!(
+                        "`event_timestamps` `partition_by` column `{trimmed}` must use `keep` or `categorical`"
+                    ),
+                });
+            }
+        }
+        normalized.push(trimmed.to_owned());
+    }
+    Ok(normalized)
+}
+
+fn validate_event_timestamp_sequences(
+    environment: EnvironmentTag,
+    table_name: &str,
+    output_columns: &[CompiledColumnPlan],
+    conditional_rules: &[CompiledConditionalRule],
+) -> Result<()> {
+    let mut seq_groups: BTreeMap<&str, BTreeMap<u16, &str>> = BTreeMap::new();
+    let mut group_members: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let col_by_name: BTreeMap<&str, &CompiledColumnPlan> = output_columns
+        .iter()
+        .map(|c| (c.name.as_str(), c))
+        .collect();
+
+    for col in output_columns {
+        if let ColumnRule::EventTimestamps {
+            sequence_group,
+            sequence_order,
+            partition_by,
+            ..
+        } = &col.rule
+        {
+            if let Some(group) = sequence_group.as_deref() {
+                let order = sequence_order.ok_or_else(|| PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col.name.clone(),
+                    reason: "`event_timestamps` requires `sequence_order` (>= 1) when `sequence_group` is specified".to_owned(),
+                })?;
+                let orders = seq_groups.entry(group).or_default();
+                if let Some(&existing_col) = orders.get(&order) {
+                    return Err(PolicyError::InvalidRule {
+                        table: table_name.to_owned(),
+                        column: col.name.clone(),
+                        reason: format!(
+                            "`event_timestamps` duplicate `sequence_order` {order} in sequence group `{group}` (already assigned to column `{existing_col}`)"
+                        ),
+                    });
+                }
+                orders.insert(order, col.name.as_str());
+                group_members
+                    .entry(group)
+                    .or_default()
+                    .insert(col.name.as_str());
+            }
+
+            if environment == EnvironmentTag::LowerEnv {
+                for part_col in partition_by {
+                    if let Some(part_plan) = col_by_name.get(part_col.as_str())
+                        && matches!(
+                            part_plan.classification,
+                            ClassificationLabel::PhiDirect
+                                | ClassificationLabel::FreeTextPossiblePhi
+                                | ClassificationLabel::Secret
+                        )
+                    {
+                        return Err(PolicyError::InvalidRule {
+                            table: table_name.to_owned(),
+                            column: col.name.clone(),
+                            reason: format!(
+                                "`event_timestamps` `partition_by` column `{part_col}` is classified `{}` and is forbidden in `lower-env`",
+                                part_plan.classification.as_str()
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    for col in output_columns {
+        if let ColumnRule::EventTimestamps {
+            sequence_group: Some(group),
+            partition_by,
+            ..
+        } = &col.rule
+            && let Some(members) = group_members.get(group.as_str())
+        {
+            for part_col in partition_by {
+                if members.contains(part_col.as_str()) {
+                    return Err(PolicyError::InvalidRule {
+                        table: table_name.to_owned(),
+                        column: col.name.clone(),
+                        reason: format!(
+                            "`event_timestamps` `partition_by` cannot reference `{part_col}` from the same sequence group `{group}`"
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    for cond in conditional_rules {
+        if let ColumnRule::EventTimestamps {
+            sequence_group: Some(_),
+            ..
+        } = &cond.rule
+        {
+            return Err(PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: cond.column.clone(),
+                reason:
+                    "`event_timestamps` conditional row overrides cannot specify `sequence_group`"
+                        .to_owned(),
+            });
+        }
+    }
+
+    Ok(())
+}
+
 fn validate_categorical_partition_cycles(
     table_name: &str,
     output_columns: &[CompiledColumnPlan],
@@ -1180,23 +1392,31 @@ fn validate_categorical_partition_cycles(
 ) -> Result<()> {
     let mut edges: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for col in output_columns {
-        if let ColumnRule::Categorical { partition_by, .. } = &col.rule
-            && !partition_by.is_empty()
-        {
-            let entry = edges.entry(col.name.as_str()).or_default();
-            for dep in partition_by {
-                entry.insert(dep.as_str());
+        match &col.rule {
+            ColumnRule::Categorical { partition_by, .. }
+            | ColumnRule::EventTimestamps { partition_by, .. }
+                if !partition_by.is_empty() =>
+            {
+                let entry = edges.entry(col.name.as_str()).or_default();
+                for dep in partition_by {
+                    entry.insert(dep.as_str());
+                }
             }
+            _ => {}
         }
     }
     for cond in conditional_rules {
-        if let ColumnRule::Categorical { partition_by, .. } = &cond.rule
-            && !partition_by.is_empty()
-        {
-            let entry = edges.entry(cond.column.as_str()).or_default();
-            for dep in partition_by {
-                entry.insert(dep.as_str());
+        match &cond.rule {
+            ColumnRule::Categorical { partition_by, .. }
+            | ColumnRule::EventTimestamps { partition_by, .. }
+                if !partition_by.is_empty() =>
+            {
+                let entry = edges.entry(cond.column.as_str()).or_default();
+                for dep in partition_by {
+                    entry.insert(dep.as_str());
+                }
             }
+            _ => {}
         }
     }
     if edges.is_empty() {
@@ -1852,6 +2072,93 @@ fn validate_column_rule(
                 || matches!(on_null_reference, NullReferenceBehavior::PropagateNull);
             Ok(plain_rule(col_meta.logical_type.clone(), nullable))
         }
+        ColumnRule::EventTimestamps {
+            sequence_group,
+            sequence_order,
+            partition_by,
+            max_partitions,
+            consistent,
+            key_ref,
+            consistent_with,
+            preserve_nulls,
+        } => {
+            if !matches!(
+                col_meta.logical_type,
+                LogicalType::Date32
+                    | LogicalType::TimestampMicrosecond
+                    | LogicalType::TimestampNanosecond
+            ) {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_meta.name.clone(),
+                    reason: format!(
+                        "`event_timestamps` requires Date32/TimestampMicrosecond/TimestampNanosecond, got `{}`",
+                        col_meta.logical_type
+                    ),
+                });
+            }
+            match (sequence_group.as_deref(), *sequence_order) {
+                (Some(group), Some(order)) => {
+                    validate_sequence_group(group).map_err(|reason| PolicyError::InvalidRule {
+                        table: table_name.to_owned(),
+                        column: col_meta.name.clone(),
+                        reason: reason.to_owned(),
+                    })?;
+                    if order == 0 {
+                        return Err(PolicyError::InvalidRule {
+                            table: table_name.to_owned(),
+                            column: col_meta.name.clone(),
+                            reason: "`event_timestamps` `sequence_order` must be >= 1".to_owned(),
+                        });
+                    }
+                }
+                (Some(_), None) => {
+                    return Err(PolicyError::InvalidRule {
+                        table: table_name.to_owned(),
+                        column: col_meta.name.clone(),
+                        reason: "`event_timestamps` requires `sequence_order` (>= 1) when `sequence_group` is set".to_owned(),
+                    });
+                }
+                (None, Some(_)) => {
+                    return Err(PolicyError::InvalidRule {
+                        table: table_name.to_owned(),
+                        column: col_meta.name.clone(),
+                        reason: "`event_timestamps` cannot specify `sequence_order` without `sequence_group`".to_owned(),
+                    });
+                }
+                (None, None) => {}
+            }
+            validate_max_partitions(*max_partitions).map_err(|reason| {
+                PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_meta.name.clone(),
+                    reason,
+                }
+            })?;
+            let partition_by_columns = validate_event_timestamps_partition_by(
+                table_name,
+                &col_meta.name,
+                partition_by,
+                catalog_cols,
+                table_col_rules,
+            )?;
+            let mut validated = validate_optional_consistent_key(
+                table_name,
+                col_meta,
+                "event_timestamps",
+                *consistent,
+                key_ref.as_deref(),
+                consistent_with.as_deref(),
+                entity_override,
+                default_entity,
+                entity_keys,
+                catalog_cols,
+                required_key_refs,
+            )?;
+            validated.nullable = col_meta.nullable && *preserve_nulls;
+            validated.partition_by_columns = partition_by_columns;
+            Ok(validated)
+        }
     }
 }
 
@@ -2430,6 +2737,9 @@ fn validate_composite_leaf_rule(
         }
         ColumnRule::Categorical { .. } => {
             unreachable!("nested categorical rules are rejected by leaf validation")
+        }
+        ColumnRule::EventTimestamps { .. } => {
+            unreachable!("nested event_timestamps rules are rejected by leaf validation")
         }
         ColumnRule::CustomCategorical {
             values,
@@ -4798,6 +5108,217 @@ mod semi_structured_tests {
         assert!(matches!(
             PolicyCompiler::compile(&helper_only_wm, &meta, &missing_wm_cls),
             Err(PolicyError::UnclassifiedColumn { ref column, .. }) if column == "updated_at"
+        ));
+    }
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn event_timestamps_compiler_validation_and_guardrails() {
+        let table = TableId::new("dbo", "Encounters");
+        let col =
+            |ordinal: u32, name: &str, logical_type: LogicalType, nullable: bool| ColumnMeta {
+                name: name.to_owned(),
+                ordinal,
+                logical_type,
+                nullable,
+                native_type: unbak_types::NativeType::new("datetime2"),
+                is_primary_key: false,
+            };
+        let meta = TableMeta {
+            id: table.clone(),
+            columns: vec![
+                col(0, "department", LogicalType::Utf8, false),
+                col(1, "patient_ssn", LogicalType::Utf8, false),
+                col(2, "admitted_at", LogicalType::TimestampMicrosecond, true),
+                col(3, "triage_at", LogicalType::TimestampMicrosecond, true),
+                col(4, "discharged_at", LogicalType::Date32, true),
+                col(5, "notes", LogicalType::Utf8, true),
+            ],
+            primary_key: vec![],
+            foreign_keys: vec![],
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+        let classifications = BTreeMap::from([
+            ("department".to_owned(), ClassificationLabel::Public),
+            ("patient_ssn".to_owned(), ClassificationLabel::PhiDirect),
+            ("admitted_at".to_owned(), ClassificationLabel::PhiQuasi),
+            ("triage_at".to_owned(), ClassificationLabel::PhiQuasi),
+            ("discharged_at".to_owned(), ClassificationLabel::PhiDirect),
+            ("notes".to_owned(), ClassificationLabel::Public),
+        ]);
+
+        let build = |env: EnvironmentTag, columns: Vec<ColumnPolicy>| PolicySpec {
+            id: "encounters-policy".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: env,
+            tables: vec![TablePolicy {
+                table: table.clone(),
+                mode: TableMode::DeIdentify,
+                incremental: None,
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+                columns,
+                row_rules: vec![],
+            }],
+            subsetting: None,
+            virtual_foreign_keys: Vec::new(),
+        };
+
+        // 1. Valid 3-stage linked sequence with partition_by on public `keep` column in lower-env.
+        let valid = build(
+            EnvironmentTag::LowerEnv,
+            vec![
+                ColumnPolicy::new("department", ColumnRule::Keep),
+                ColumnPolicy::new(
+                    "admitted_at",
+                    ColumnRule::EventTimestamps {
+                        sequence_group: Some("encounter_flow".to_owned()),
+                        sequence_order: Some(1),
+                        partition_by: vec!["department".to_owned()],
+                        max_partitions: Some(64),
+                        consistent: true,
+                        key_ref: Some("enc_key".to_owned()),
+                        consistent_with: None,
+                        preserve_nulls: true,
+                    },
+                ),
+                ColumnPolicy::new(
+                    "triage_at",
+                    ColumnRule::EventTimestamps {
+                        sequence_group: Some("encounter_flow".to_owned()),
+                        sequence_order: Some(2),
+                        partition_by: vec!["department".to_owned()],
+                        max_partitions: Some(64),
+                        consistent: true,
+                        key_ref: Some("enc_key".to_owned()),
+                        consistent_with: None,
+                        preserve_nulls: true,
+                    },
+                ),
+                ColumnPolicy::new(
+                    "discharged_at",
+                    ColumnRule::EventTimestamps {
+                        sequence_group: Some("encounter_flow".to_owned()),
+                        sequence_order: Some(3),
+                        partition_by: vec!["department".to_owned()],
+                        max_partitions: Some(64),
+                        consistent: true,
+                        key_ref: Some("enc_key".to_owned()),
+                        consistent_with: None,
+                        preserve_nulls: true,
+                    },
+                ),
+            ],
+        );
+        PolicyCompiler::compile(&valid, &meta, &classifications)
+            .expect("valid 3-stage EventTimestamps policy must compile in lower-env");
+
+        // 2. Reject non-temporal column type.
+        let non_temporal = build(
+            EnvironmentTag::LowerEnv,
+            vec![ColumnPolicy::new(
+                "notes",
+                ColumnRule::EventTimestamps {
+                    sequence_group: None,
+                    sequence_order: None,
+                    partition_by: vec![],
+                    max_partitions: None,
+                    consistent: false,
+                    key_ref: None,
+                    consistent_with: None,
+                    preserve_nulls: true,
+                },
+            )],
+        );
+        assert!(matches!(
+            PolicyCompiler::compile(&non_temporal, &meta, &classifications),
+            Err(PolicyError::InvalidRule { .. })
+        ));
+
+        // 3. Reject duplicate sequence_order in same sequence_group.
+        let dup_order = build(
+            EnvironmentTag::LowerEnv,
+            vec![
+                ColumnPolicy::new(
+                    "admitted_at",
+                    ColumnRule::EventTimestamps {
+                        sequence_group: Some("flow".to_owned()),
+                        sequence_order: Some(1),
+                        partition_by: vec![],
+                        max_partitions: None,
+                        consistent: false,
+                        key_ref: None,
+                        consistent_with: None,
+                        preserve_nulls: true,
+                    },
+                ),
+                ColumnPolicy::new(
+                    "triage_at",
+                    ColumnRule::EventTimestamps {
+                        sequence_group: Some("flow".to_owned()),
+                        sequence_order: Some(1),
+                        partition_by: vec![],
+                        max_partitions: None,
+                        consistent: false,
+                        key_ref: None,
+                        consistent_with: None,
+                        preserve_nulls: true,
+                    },
+                ),
+            ],
+        );
+        assert!(matches!(
+            PolicyCompiler::compile(&dup_order, &meta, &classifications),
+            Err(PolicyError::InvalidRule { .. })
+        ));
+
+        // 4. Reject lower-env partition_by on phi.direct column.
+        let sensitive_partition = build(
+            EnvironmentTag::LowerEnv,
+            vec![
+                ColumnPolicy::new("patient_ssn", ColumnRule::Drop),
+                ColumnPolicy::new(
+                    "admitted_at",
+                    ColumnRule::EventTimestamps {
+                        sequence_group: None,
+                        sequence_order: None,
+                        partition_by: vec!["patient_ssn".to_owned()],
+                        max_partitions: None,
+                        consistent: false,
+                        key_ref: None,
+                        consistent_with: None,
+                        preserve_nulls: true,
+                    },
+                ),
+            ],
+        );
+        assert!(matches!(
+            PolicyCompiler::compile(&sensitive_partition, &meta, &classifications),
+            Err(PolicyError::InvalidRule { .. })
+        ));
+
+        // 5. Reject consistent: true without key_ref.
+        let missing_key = build(
+            EnvironmentTag::LowerEnv,
+            vec![ColumnPolicy::new(
+                "admitted_at",
+                ColumnRule::EventTimestamps {
+                    sequence_group: None,
+                    sequence_order: None,
+                    partition_by: vec![],
+                    max_partitions: None,
+                    consistent: true,
+                    key_ref: None,
+                    consistent_with: None,
+                    preserve_nulls: true,
+                },
+            )],
+        );
+        assert!(matches!(
+            PolicyCompiler::compile(&missing_key, &meta, &classifications),
+            Err(PolicyError::InvalidRule { .. })
         ));
     }
 }

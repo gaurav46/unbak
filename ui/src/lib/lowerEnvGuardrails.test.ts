@@ -37,6 +37,7 @@ const EXHAUSTIVE_COLUMN_ACTIONS: Record<ColumnAction, true> = {
   sequential_integer: true,
   random_number: true,
   template: true,
+  event_timestamps: true,
 };
 
 describe('lowerEnvGuardrails', () => {

@@ -19,9 +19,10 @@ use unbak_deid::{
     CategoricalProfiler, DEFAULT_REFERENCE_DATE_DAYS, DeidError, MICROS_PER_DAY,
     SemiStructuredFormat, cast_array, categorical_array, categorical_array_partitioned,
     character_scramble_array, civil_from_days, constant_array, custom_categorical_array,
-    date_shift_array, days_from_civil, evaluate_template_row, fake_array_with_link_group,
-    generalize_array, mask_semi_structured_array, noise_array, null_array, random_number_array,
-    redact_array, regex_mask_array, sequential_integer_array, tokenize_array,
+    date_shift_array, days_from_civil, evaluate_template_row, event_timestamps_sequence_arrays,
+    fake_array_with_link_group, generalize_array, mask_semi_structured_array, noise_array,
+    null_array, random_number_array, redact_array, regex_mask_array, sequential_integer_array,
+    tokenize_array,
 };
 use unbak_keys::derive_hybrid_kek;
 use unbak_policy::{
@@ -677,13 +678,23 @@ pub fn execute_policy_preview(
                     .is_some_and(|ov| ov.action() == ColumnAction::Template)
             })
     });
+    let has_event_sequence_target = target_columns.iter().any(|c| {
+        c.action == ColumnAction::EventTimestamps
+            && c.transform_params
+                .as_ref()
+                .and_then(|p| p.sequence_group.as_deref())
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+    });
 
     // Preserve legacy single-column behavior when `req.column` is set, no `row_filter` is active,
     // no `partition_by` sibling columns are required, no row-aligned `table_rows` are cached,
-    // per-column `column_samples` are available, and no target column uses `template`.
+    // per-column `column_samples` are available, and no target column uses `template` or a linked
+    // `event_timestamps` sequence group.
     if let Some(filter_col) = req.column.as_deref()
         && !target_has_partition_by
         && !has_template_target
+        && !has_event_sequence_target
         && row_filter_trimmed.is_none()
         && ctx.table_rows.as_ref().is_none_or(|t| t.rows().is_empty())
         && ctx.column_samples.contains_key(filter_col)
@@ -904,6 +915,17 @@ fn execute_row_aligned_preview(
     let (eval_columns, template_cycle_cols) =
         resolve_preview_eval_order(table_rule, target_columns);
     let target_col_set: BTreeSet<&str> = target_columns.iter().map(|c| c.column.as_str()).collect();
+    let mut precomputed_event_sequences = precompute_event_timestamp_sequences(
+        ctx,
+        table_rule,
+        table_ref,
+        &eval_columns,
+        matched_rows,
+        &filtered_rows,
+        &source_col_index,
+        &row_entity_keys,
+        req.row_rule_index,
+    )?;
     let mut evaluated_outputs: BTreeMap<String, Vec<Option<String>>> = BTreeMap::new();
     let mut results_by_col: BTreeMap<String, ColumnPreviewResult> = BTreeMap::new();
 
@@ -928,6 +950,58 @@ fn execute_row_aligned_preview(
 
         // Gather raw optional cell inputs for this column across all filtered rows.
         let col_idx_opt = source_col_index.get(col_rule.column.as_str()).copied();
+
+        if let Some(precomputed) = precomputed_event_sequences.remove(&col_rule.column) {
+            resolved.warnings.extend(precomputed.warnings);
+            let raw_opt_inputs = precomputed.raw_inputs;
+            let cell_outputs = precomputed.outputs;
+            let partition_summary = precomputed.partition_summary;
+
+            evaluated_outputs.insert(col_rule.column.clone(), cell_outputs.clone());
+
+            let mut col_samples = Vec::with_capacity(matched_rows);
+            for (r, preview_row) in preview_rows.iter_mut().enumerate().take(matched_rows) {
+                let input_opt = raw_opt_inputs.get(r).cloned().flatten();
+                let output_opt = cell_outputs.get(r).cloned().flatten();
+                preview_row.cells.insert(
+                    col_rule.column.clone(),
+                    PreviewRowCell {
+                        input: input_opt.clone(),
+                        output: output_opt.clone(),
+                        overridden: false,
+                        dropped: false,
+                    },
+                );
+                col_samples.push(PreviewSamplePair {
+                    input: input_opt.unwrap_or_else(|| "NULL".to_owned()),
+                    output: output_opt,
+                });
+            }
+
+            if target_col_set.contains(col_rule.column.as_str()) {
+                let col_sample_source = if ctx.table_rows.is_some() && col_idx_opt.is_some() {
+                    sample_source
+                } else {
+                    PreviewSampleSource::Synthetic
+                };
+                results_by_col.insert(
+                    col_rule.column.clone(),
+                    ColumnPreviewResult {
+                        column: col_rule.column.clone(),
+                        action: resolved.action,
+                        classification: resolved.effective_classification,
+                        logical_type: resolved.raw_logical_type.to_owned(),
+                        key_name: resolved.key_name,
+                        sample_source: col_sample_source,
+                        samples: col_samples,
+                        dropped: false,
+                        warnings: resolved.warnings,
+                        partition_summary,
+                    },
+                );
+            }
+            continue;
+        }
         let fallback_synth: Vec<String> = if col_idx_opt.is_none() {
             match resolved.action {
                 ColumnAction::JsonMask => synthesize_json_preview_samples(),
@@ -1118,6 +1192,34 @@ fn execute_row_aligned_preview(
                 )?;
                 partition_summary = summary;
                 pairs
+            } else if let ColumnRule::EventTimestamps {
+                key_ref,
+                partition_by,
+                max_partitions,
+                preserve_nulls,
+                ..
+            } = &resolved.rule
+                && !partition_by.is_empty()
+            {
+                let (pairs, summary) = apply_partitioned_event_timestamps_preview(
+                    ctx.policy_id,
+                    table_ref,
+                    &col_rule.column,
+                    &resolved.logical_type,
+                    &resolved.entity_type,
+                    key_ref.as_deref(),
+                    partition_by,
+                    *max_partitions,
+                    *preserve_nulls,
+                    &base_inputs,
+                    &base_entity_keys,
+                    &base_row_positions,
+                    &filtered_rows,
+                    &source_col_index,
+                    &mut resolved.warnings,
+                )?;
+                partition_summary = summary;
+                pairs
             } else {
                 apply_preview_transform_with_entity_keys(
                     ctx.policy_id,
@@ -1208,6 +1310,403 @@ fn execute_row_aligned_preview(
         columns: column_results,
         audit_entry_id: ctx.audit_entry_id,
     })
+}
+
+struct PrecomputedEventTimestampCol {
+    raw_inputs: Vec<Option<String>>,
+    outputs: Vec<Option<String>>,
+    partition_summary: Option<CategoricalPartitionPreviewSummary>,
+    warnings: Vec<String>,
+}
+
+fn synthesize_event_sequence_stage_samples(
+    stage_index: usize,
+    row_count: usize,
+    logical_type: &LogicalType,
+) -> Vec<Option<String>> {
+    // Realistic monotonically ordered synthetic timestamps for preview when cached rows lack
+    // the column (e.g., stage 0 = admit, stage 1 = triage, stage 2 = discharge).
+    let base_day = days_from_civil(2025, 2, 14);
+    let is_date = matches!(logical_type, LogicalType::Date32);
+    let stage_step_mins: i64 = match stage_index {
+        0 => 0,
+        1 => 25,
+        2 => 390,
+        n => i64::try_from(n).unwrap_or(3) * 180,
+    };
+    (0..row_count)
+        .map(|r| {
+            let row_i = i64::try_from(r).unwrap_or(0);
+            if is_date {
+                let day = base_day
+                    + i32::try_from(row_i * 3 + i64::try_from(stage_index).unwrap_or(0))
+                        .unwrap_or(0);
+                let (y, m, d) = civil_from_days(day);
+                Some(format!("{y:04}-{m:02}-{d:02}"))
+            } else {
+                let total_mins = 8 * 60 + 12 + row_i * 95 + stage_step_mins + (row_i % 3) * 17;
+                let extra_days = total_mins.div_euclid(24 * 60);
+                let mins_in_day = total_mins.rem_euclid(24 * 60);
+                let day = base_day + i32::try_from(extra_days).unwrap_or(0);
+                let (y, m, d) = civil_from_days(day);
+                let hh = mins_in_day / 60;
+                let mm = mins_in_day % 60;
+                Some(format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:00Z"))
+            }
+        })
+        .collect()
+}
+
+fn build_temporal_array_opt(
+    inputs: &[Option<String>],
+    logical_type: &LogicalType,
+) -> Option<ArrayRef> {
+    let want_timestamp = matches!(
+        logical_type,
+        LogicalType::TimestampMicrosecond | LogicalType::TimestampNanosecond
+    ) || inputs
+        .iter()
+        .flatten()
+        .any(|s| s.contains('T') || s.contains(' '));
+
+    if want_timestamp {
+        let mut micros = Vec::with_capacity(inputs.len());
+        for opt in inputs {
+            match opt {
+                Some(s) => micros.push(Some(parse_iso_timestamp_micros(s)?)),
+                None => micros.push(None),
+            }
+        }
+        Some(Arc::new(TimestampMicrosecondArray::from(micros)))
+    } else {
+        let mut days = Vec::with_capacity(inputs.len());
+        for opt in inputs {
+            match opt {
+                Some(s) => days.push(Some(parse_iso_date_days(s)?)),
+                None => days.push(None),
+            }
+        }
+        Some(Arc::new(Date32Array::from(days)))
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn precompute_event_timestamp_sequences(
+    ctx: &PolicyPreviewContext,
+    table_rule: &PolicyTableRule,
+    table_ref: &str,
+    eval_columns: &[&PolicyColumnRule],
+    matched_rows: usize,
+    filtered_rows: &[&Vec<Option<String>>],
+    source_col_index: &BTreeMap<&str, usize>,
+    row_entity_keys: &[Option<Sensitive<String>>],
+    row_rule_index: Option<usize>,
+) -> Result<BTreeMap<String, PrecomputedEventTimestampCol>> {
+    let mut result = BTreeMap::new();
+    if matched_rows == 0 {
+        return Ok(result);
+    }
+
+    // Collect sequence groups present among evaluated columns, pulling in all sibling stages
+    // from `table_rule.columns` in the same sequence group so chronological ordering is preserved.
+    let mut active_groups: BTreeSet<String> = BTreeSet::new();
+    for col in eval_columns {
+        if col.action == ColumnAction::EventTimestamps
+            && let Some(group) = col
+                .transform_params
+                .as_ref()
+                .and_then(|p| p.sequence_group.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            active_groups.insert(group.to_owned());
+        }
+    }
+
+    for group_name in active_groups {
+        let mut stages: Vec<(u16, &PolicyColumnRule)> = table_rule
+            .columns
+            .iter()
+            .filter_map(|col| {
+                if col.action != ColumnAction::EventTimestamps {
+                    return None;
+                }
+                let params = col.transform_params.as_ref()?;
+                let g = params.sequence_group.as_deref()?.trim();
+                if g != group_name {
+                    return None;
+                }
+                let order = params.sequence_order.unwrap_or(1);
+                Some((order, col))
+            })
+            .collect();
+        stages.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.column.cmp(&b.1.column)));
+        if stages.is_empty() {
+            continue;
+        }
+
+        let first_col = stages[0].1;
+        let first_resolved =
+            resolve_preview_column(ctx, table_rule, table_ref, first_col, row_rule_index);
+        let (partition_by, max_partitions, key_ref, preserve_nulls) = match &first_resolved.rule {
+            ColumnRule::EventTimestamps {
+                partition_by,
+                max_partitions,
+                key_ref,
+                preserve_nulls,
+                ..
+            } => (
+                partition_by.clone(),
+                *max_partitions,
+                key_ref.clone(),
+                *preserve_nulls,
+            ),
+            _ => (Vec::new(), None, None, true),
+        };
+
+        let mut group_warnings: Vec<String> = Vec::new();
+        let mut raw_stage_inputs: Vec<Vec<Option<String>>> = Vec::with_capacity(stages.len());
+        let mut stage_arrays: Vec<ArrayRef> = Vec::with_capacity(stages.len());
+        let mut parse_failed = false;
+
+        for (stage_idx, (_, stage_col)) in stages.iter().enumerate() {
+            let resolved =
+                resolve_preview_column(ctx, table_rule, table_ref, stage_col, row_rule_index);
+            let col_inputs: Vec<Option<String>> =
+                if let Some(&ci) = source_col_index.get(stage_col.column.as_str()) {
+                    (0..matched_rows)
+                        .map(|r| filtered_rows[r].get(ci).cloned().flatten())
+                        .collect()
+                } else {
+                    synthesize_event_sequence_stage_samples(
+                        stage_idx,
+                        matched_rows,
+                        &resolved.logical_type,
+                    )
+                };
+            match build_temporal_array_opt(&col_inputs, &resolved.logical_type) {
+                Some(arr) => {
+                    stage_arrays.push(arr);
+                    raw_stage_inputs.push(col_inputs);
+                }
+                None => {
+                    group_warnings.push(format!(
+                        "event_timestamps sequence `{group_name}` column `{}` inputs could not be parsed as dates/timestamps",
+                        stage_col.column
+                    ));
+                    raw_stage_inputs.push(col_inputs);
+                    parse_failed = true;
+                }
+            }
+        }
+
+        if parse_failed {
+            for (idx, (_, stage_col)) in stages.iter().enumerate() {
+                result.insert(
+                    stage_col.column.clone(),
+                    PrecomputedEventTimestampCol {
+                        raw_inputs: raw_stage_inputs[idx].clone(),
+                        outputs: vec![None; matched_rows],
+                        partition_summary: None,
+                        warnings: group_warnings.clone(),
+                    },
+                );
+            }
+            continue;
+        }
+
+        let mut partition_arrays: Vec<ArrayRef> = Vec::with_capacity(partition_by.len());
+        for part_col in &partition_by {
+            let Some(&ci) = source_col_index.get(part_col.as_str()) else {
+                group_warnings.push(format!(
+                    "preview partition column `{part_col}` is not available in cached sample rows; using synthetic partition values"
+                ));
+                let synth: Vec<Option<String>> = (0..matched_rows)
+                    .map(|r| Some(format!("group_{}", r % 3)))
+                    .collect();
+                partition_arrays.push(Arc::new(StringArray::from(synth)));
+                continue;
+            };
+            let values: Vec<Option<String>> = (0..matched_rows)
+                .map(|r| filtered_rows[r].get(ci).cloned().flatten())
+                .collect();
+            partition_arrays.push(Arc::new(StringArray::from(values)));
+        }
+
+        let stage_refs: Vec<&dyn Array> = stage_arrays.iter().map(Arc::as_ref).collect();
+        let partition_refs: Vec<&dyn Array> = partition_arrays.iter().map(Arc::as_ref).collect();
+        let effective_max_partitions = max_partitions.unwrap_or(DEFAULT_MAX_CATEGORICAL_PARTITIONS);
+
+        let col_names: Vec<&str> = stages.iter().map(|(_, c)| c.column.as_str()).collect();
+        let preserve_flags: Vec<bool> = stages
+            .iter()
+            .map(|(_, c)| {
+                c.transform_params
+                    .as_ref()
+                    .and_then(|p| p.preserve_nulls)
+                    .unwrap_or(preserve_nulls)
+            })
+            .collect();
+        let key_scope = format!("sequence_group:{group_name}");
+        let key =
+            derive_optional_preview_key(ctx.policy_id, table_ref, &key_scope, key_ref.as_deref())?;
+        let stage_keys: Vec<Option<&SecretBytes>> = vec![key.as_ref(); stages.len()];
+
+        match event_timestamps_sequence_arrays(
+            &col_names,
+            &stage_refs,
+            &partition_refs,
+            Some(effective_max_partitions),
+            &preserve_flags,
+            &first_resolved.entity_type,
+            Some(row_entity_keys),
+            &stage_keys,
+        ) {
+            Ok((out_arrays, stats)) => {
+                let partition_summary = if partition_by.is_empty() {
+                    None
+                } else {
+                    if stats.observed_partitions.saturating_mul(10)
+                        >= effective_max_partitions.saturating_mul(8)
+                    {
+                        group_warnings.push(format!(
+                            "preview observed {} of {} max_partitions on sequence `{group_name}`; consider reducing partition columns or increasing max_partitions",
+                            stats.observed_partitions, effective_max_partitions
+                        ));
+                    }
+                    Some(CategoricalPartitionPreviewSummary {
+                        observed_partitions: stats.observed_partitions,
+                        max_partitions: effective_max_partitions,
+                        largest_group_size: usize::try_from(stats.largest_group_size)
+                            .unwrap_or(usize::MAX),
+                        smallest_group_size: usize::try_from(stats.smallest_group_size)
+                            .unwrap_or(usize::MAX),
+                    })
+                };
+                for (idx, (_, stage_col)) in stages.iter().enumerate() {
+                    let out_arr = out_arrays[idx].as_ref();
+                    let outputs: Vec<Option<String>> = (0..matched_rows)
+                        .map(|r| format_array_value(out_arr, r))
+                        .collect();
+                    result.insert(
+                        stage_col.column.clone(),
+                        PrecomputedEventTimestampCol {
+                            raw_inputs: raw_stage_inputs[idx].clone(),
+                            outputs,
+                            partition_summary,
+                            warnings: group_warnings.clone(),
+                        },
+                    );
+                }
+            }
+            Err(err) => {
+                group_warnings.push(format!(
+                    "preview event_timestamps failed for sequence `{group_name}`: {err}"
+                ));
+                for (idx, (_, stage_col)) in stages.iter().enumerate() {
+                    result.insert(
+                        stage_col.column.clone(),
+                        PrecomputedEventTimestampCol {
+                            raw_inputs: raw_stage_inputs[idx].clone(),
+                            outputs: vec![None; matched_rows],
+                            partition_summary: None,
+                            warnings: group_warnings.clone(),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(result)
+}
+
+#[expect(clippy::too_many_arguments)]
+fn apply_partitioned_event_timestamps_preview(
+    policy_id: Uuid,
+    table_ref: &str,
+    column: &str,
+    logical_type: &LogicalType,
+    entity_type: &EntityType,
+    key_ref: Option<&str>,
+    partition_by: &[String],
+    max_partitions: Option<usize>,
+    preserve_nulls: bool,
+    inputs: &[String],
+    entity_keys: &[Option<Sensitive<String>>],
+    row_positions: &[usize],
+    filtered_rows: &[&Vec<Option<String>>],
+    source_col_index: &BTreeMap<&str, usize>,
+    warnings: &mut Vec<String>,
+) -> Result<(
+    Vec<PreviewSamplePair>,
+    Option<CategoricalPartitionPreviewSummary>,
+)> {
+    let key = derive_optional_preview_key(policy_id, table_ref, column, key_ref)?;
+    let Some(arr) = build_temporal_array(inputs, logical_type) else {
+        warnings.push(format!(
+            "event_timestamps expects date or timestamp values; `{column}` inputs could not be parsed as dates"
+        ));
+        return Ok((pair_inputs_with_null_outputs(inputs), None));
+    };
+
+    let mut partition_arrays: Vec<ArrayRef> = Vec::with_capacity(partition_by.len());
+    for part_col in partition_by {
+        let Some(&ci) = source_col_index.get(part_col.as_str()) else {
+            warnings.push(format!(
+                "preview partition column `{part_col}` is not available in cached sample rows; using synthetic partition values"
+            ));
+            let synth: Vec<Option<String>> = row_positions
+                .iter()
+                .map(|&r| Some(format!("group_{}", r % 3)))
+                .collect();
+            partition_arrays.push(Arc::new(StringArray::from(synth)));
+            continue;
+        };
+        let values: Vec<Option<String>> = row_positions
+            .iter()
+            .map(|&r| filtered_rows[r].get(ci).cloned().flatten())
+            .collect();
+        partition_arrays.push(Arc::new(StringArray::from(values)));
+    }
+
+    let partition_refs: Vec<&dyn Array> = partition_arrays.iter().map(Arc::as_ref).collect();
+    let effective_max_partitions = max_partitions.unwrap_or(DEFAULT_MAX_CATEGORICAL_PARTITIONS);
+
+    match event_timestamps_sequence_arrays(
+        &[column],
+        &[arr.as_ref()],
+        &partition_refs,
+        Some(effective_max_partitions),
+        &[preserve_nulls],
+        entity_type,
+        Some(entity_keys),
+        &[key.as_ref()],
+    ) {
+        Ok((mut outs, stats)) => {
+            let summary = CategoricalPartitionPreviewSummary {
+                observed_partitions: stats.observed_partitions,
+                max_partitions: effective_max_partitions,
+                largest_group_size: usize::try_from(stats.largest_group_size).unwrap_or(usize::MAX),
+                smallest_group_size: usize::try_from(stats.smallest_group_size)
+                    .unwrap_or(usize::MAX),
+            };
+            if stats.observed_partitions.saturating_mul(10)
+                >= effective_max_partitions.saturating_mul(8)
+            {
+                warnings.push(format!(
+                    "preview observed {} of {} max_partitions on column `{column}`; consider reducing partition columns or increasing max_partitions",
+                    stats.observed_partitions, effective_max_partitions
+                ));
+            }
+            let out = outs.pop().unwrap_or_else(|| Arc::clone(&arr));
+            Ok((pair_inputs_and_outputs(inputs, out.as_ref()), Some(summary)))
+        }
+        Err(err) => {
+            warnings.push(format!("preview event_timestamps failed: {err}"));
+            Ok((pair_inputs_with_null_outputs(inputs), None))
+        }
+    }
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -1994,7 +2493,8 @@ fn effective_key_name_for_parts(
         | ColumnAction::Noise
         | ColumnAction::Categorical
         | ColumnAction::CustomCategorical
-        | ColumnAction::RandomNumber => params.and_then(|p| p.consistent).unwrap_or(false),
+        | ColumnAction::RandomNumber
+        | ColumnAction::EventTimestamps => params.and_then(|p| p.consistent).unwrap_or(false),
         _ => false,
     };
     if keyed {
@@ -2280,6 +2780,32 @@ fn to_policy_scalar_rule(
             preserve_nulls: params.and_then(|p| p.preserve_nulls).unwrap_or(true),
             on_null_reference: params.and_then(|p| p.on_null_reference).unwrap_or_default(),
         },
+        ColumnAction::EventTimestamps => {
+            let consistent = params.and_then(|p| p.consistent).unwrap_or(false);
+            let partition_by = params
+                .and_then(|p| p.partition_by.as_ref())
+                .map(|cols| {
+                    cols.iter()
+                        .map(|c| c.trim().to_owned())
+                        .filter(|c| !c.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            ColumnRule::EventTimestamps {
+                sequence_group: params
+                    .and_then(|p| p.sequence_group.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                sequence_order: params.and_then(|p| p.sequence_order),
+                partition_by,
+                max_partitions: params.and_then(|p| p.max_partitions),
+                consistent,
+                key_ref: consistent.then_some(key_ref),
+                consistent_with: if consistent { consistent_with } else { None },
+                preserve_nulls: params.and_then(|p| p.preserve_nulls).unwrap_or(true),
+            }
+        }
         ColumnAction::JsonMask | ColumnAction::XmlMask | ColumnAction::RegexMask => {
             ColumnRule::Null
         }
@@ -3246,6 +3772,41 @@ fn apply_preview_transform_with_entity_keys(
                     output: None,
                 })
                 .collect())
+        }
+        ColumnRule::EventTimestamps {
+            key_ref,
+            preserve_nulls,
+            ..
+        } => {
+            let key =
+                derive_optional_preview_key(policy_id, table_ref, column, key_ref.as_deref())?;
+            match build_temporal_array(inputs, logical_type) {
+                Some(arr) => match event_timestamps_sequence_arrays(
+                    &[column],
+                    &[arr.as_ref()],
+                    &[],
+                    None,
+                    &[*preserve_nulls],
+                    entity_type,
+                    Some(entity_keys),
+                    &[key.as_ref()],
+                ) {
+                    Ok((mut outs, _)) => {
+                        let out = outs.pop().unwrap_or_else(|| Arc::clone(&arr));
+                        Ok(pair_inputs_and_outputs(inputs, out.as_ref()))
+                    }
+                    Err(err) => {
+                        warnings.push(format!("preview event_timestamps failed: {err}"));
+                        Ok(pair_inputs_with_null_outputs(inputs))
+                    }
+                },
+                None => {
+                    warnings.push(format!(
+                        "event_timestamps expects date or timestamp values; `{column}` inputs could not be parsed as dates"
+                    ));
+                    Ok(pair_inputs_with_null_outputs(inputs))
+                }
+            }
         }
     }
 }
@@ -7367,5 +7928,180 @@ mod tests {
             let out = sample.output.as_deref().expect("output");
             assert!(out == "C50" || out == "C51", "row {idx} got {out}");
         }
+    }
+
+    #[test]
+    fn event_timestamps_sequence_preview_preserves_order_and_emits_partition_summary() {
+        let mut ctx = sample_context(PolicyEnvironment::LowerEnv);
+        let shared = Arc::new(StoredTableSampleRows {
+            columns: vec![
+                "department".to_owned(),
+                "admitted_at".to_owned(),
+                "triage_at".to_owned(),
+                "discharged_at".to_owned(),
+            ],
+            rows: Sensitive::new(Zeroizing::new(vec![
+                vec![
+                    Some("ED".to_owned()),
+                    Some("2025-02-14T08:00:00Z".to_owned()),
+                    Some("2025-02-14T08:15:00Z".to_owned()),
+                    Some("2025-02-14T11:30:00Z".to_owned()),
+                ],
+                vec![
+                    Some("ED".to_owned()),
+                    Some("2025-02-14T09:00:00Z".to_owned()),
+                    Some("2025-02-14T09:20:00Z".to_owned()),
+                    Some("2025-02-14T13:00:00Z".to_owned()),
+                ],
+                vec![
+                    Some("ICU".to_owned()),
+                    Some("2025-02-15T06:00:00Z".to_owned()),
+                    Some("2025-02-15T07:00:00Z".to_owned()),
+                    Some("2025-02-16T14:00:00Z".to_owned()),
+                ],
+                vec![
+                    Some("ICU".to_owned()),
+                    Some("2025-02-15T10:00:00Z".to_owned()),
+                    None,
+                    Some("2025-02-17T12:00:00Z".to_owned()),
+                ],
+            ])),
+        });
+        ctx.table_rows = Some(TableCachedRows::from_shared(
+            PreviewSampleSource::CatalogUnmasked,
+            shared,
+        ));
+        let ts_col = |name: &str, ordinal: u32| {
+            (
+                name.to_owned(),
+                CatalogColumnDto {
+                    id: Uuid::new_v4(),
+                    name: name.to_owned(),
+                    ordinal,
+                    native_type: "datetime2".to_owned(),
+                    logical_type: "timestamp_microsecond".to_owned(),
+                    nullable: true,
+                    is_primary_key: false,
+                    unsupported_reason: None,
+                    classification_label: Some("phi.quasi".to_owned()),
+                    description: None,
+                },
+            )
+        };
+        ctx.catalog_columns = BTreeMap::from([
+            (
+                "department".to_owned(),
+                CatalogColumnDto {
+                    id: Uuid::new_v4(),
+                    name: "department".to_owned(),
+                    ordinal: 0,
+                    native_type: "varchar(32)".to_owned(),
+                    logical_type: "utf8".to_owned(),
+                    nullable: false,
+                    is_primary_key: false,
+                    unsupported_reason: None,
+                    classification_label: Some("public".to_owned()),
+                    description: None,
+                },
+            ),
+            ts_col("admitted_at", 1),
+            ts_col("triage_at", 2),
+            ts_col("discharged_at", 3),
+        ]);
+
+        let make_stage = |col: &str, order: u16| PolicyColumnRule {
+            column: col.to_owned(),
+            classification: Some(ClassificationLabel::PhiQuasi),
+            action: ColumnAction::EventTimestamps,
+            entity_type: None,
+            key_name: Some("enc_key".to_owned()),
+            transform_params: Some(TransformParams {
+                sequence_group: Some("encounter_flow".to_owned()),
+                sequence_order: Some(order),
+                partition_by: Some(vec!["department".to_owned()]),
+                max_partitions: Some(16),
+                consistent: Some(true),
+                preserve_nulls: Some(true),
+                ..Default::default()
+            }),
+            preset_id: None,
+            comment: None,
+            fk_override: false,
+        };
+
+        let req = PolicyPreviewRequest {
+            snapshot_id: None,
+            table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
+                schema_name: "dbo".to_owned(),
+                table_name: "Encounters".to_owned(),
+                entity_type: Some("patient".to_owned()),
+                entity_key_column: None,
+                columns: vec![
+                    PolicyColumnRule {
+                        column: "department".to_owned(),
+                        classification: Some(ClassificationLabel::Public),
+                        action: ColumnAction::Keep,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                        comment: None,
+                        fk_override: false,
+                    },
+                    make_stage("admitted_at", 1),
+                    make_stage("triage_at", 2),
+                    make_stage("discharged_at", 3),
+                ],
+                rows: Vec::new(),
+            },
+            column: None,
+            row_rule_index: None,
+            row_filter: None,
+            use_unmasked: true,
+            reason: Some("event timestamps sequence preview verification".to_owned()),
+        };
+
+        let resp = execute_policy_preview(&req, &ctx).expect("sequence preview succeeds");
+        let admit_col = resp
+            .columns
+            .iter()
+            .find(|c| c.column == "admitted_at")
+            .expect("admitted_at");
+        let summary = admit_col
+            .partition_summary
+            .expect("partition_summary populated");
+        assert_eq!(summary.observed_partitions, 2);
+        assert_eq!(summary.max_partitions, 16);
+
+        for row in &resp.rows {
+            let a = row.cells["admitted_at"].output.as_deref();
+            let t = row.cells["triage_at"].output.as_deref();
+            let d = row.cells["discharged_at"].output.as_deref();
+            if let (Some(av), Some(tv)) = (a, t) {
+                assert!(
+                    av <= tv,
+                    "row {}: admitted {av} > triage {tv}",
+                    row.row_index
+                );
+            }
+            if let (Some(tv), Some(dv)) = (t, d) {
+                assert!(
+                    tv <= dv,
+                    "row {}: triage {tv} > discharged {dv}",
+                    row.row_index
+                );
+            }
+            if let (Some(av), Some(dv)) = (a, d) {
+                assert!(
+                    av <= dv,
+                    "row {}: admitted {av} > discharged {dv}",
+                    row.row_index
+                );
+            }
+        }
+        // Row 3 has null triage_at and preserve_nulls: true -> remains null.
+        assert!(resp.rows[3].cells["triage_at"].output.is_none());
     }
 }

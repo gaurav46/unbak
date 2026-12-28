@@ -38,7 +38,7 @@ use crate::error::{DeidError, Result};
 const PARTITION_VALUE_NULL_TAG: u8 = 0;
 const PARTITION_VALUE_PRESENT_TAG: u8 = 1;
 
-enum PartitionKeyColumn<'a> {
+pub(crate) enum PartitionKeyColumn<'a> {
     Utf8(&'a GenericStringArray<i32>),
     LargeUtf8(&'a GenericStringArray<i64>),
     Formatted {
@@ -48,7 +48,7 @@ enum PartitionKeyColumn<'a> {
 }
 
 impl<'a> PartitionKeyColumn<'a> {
-    fn new(array: &'a dyn Array) -> Result<Self> {
+    pub(crate) fn new(array: &'a dyn Array) -> Result<Self> {
         match array.data_type() {
             DataType::Utf8 => {
                 if let Some(arr) = array.as_any().downcast_ref::<GenericStringArray<i32>>() {
@@ -113,7 +113,7 @@ fn append_framed_bytes(buf: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn encode_partition_key_into(
+pub(crate) fn encode_partition_key_into(
     cols: &[PartitionKeyColumn<'_>],
     row: usize,
     buf: &mut Vec<u8>,

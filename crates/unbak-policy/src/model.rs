@@ -172,6 +172,34 @@ pub fn validate_link_group(raw: &str) -> std::result::Result<String, &'static st
     Ok(trimmed.to_owned())
 }
 
+/// Default number of bounded histogram bins per partition and stage during
+/// [`ColumnRule::EventTimestamps`] Pass 1 profiling.
+pub const DEFAULT_EVENT_TIMESTAMP_BINS: usize = 64;
+
+/// Validate and normalize an [`ColumnRule::EventTimestamps`] `sequence_group` name.
+///
+/// # Errors
+/// Returns a static error reason if the trimmed name is empty, longer than
+/// [`MAX_LINK_GROUP_LEN`], or contains disallowed characters.
+pub fn validate_sequence_group(raw: &str) -> std::result::Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("`event_timestamps` sequence_group must be non-empty");
+    }
+    if trimmed.len() > MAX_LINK_GROUP_LEN {
+        return Err("`event_timestamps` sequence_group must be at most 64 characters");
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(
+            "`event_timestamps` sequence_group must contain only ASCII alphanumeric, underscore, or hyphen characters",
+        );
+    }
+    Ok(trimmed.to_owned())
+}
+
 /// Default maximum distinct category values tracked during [`ColumnRule::Categorical`] profiling.
 pub const DEFAULT_MAX_CATEGORICAL_DISTINCT: usize = 10_000;
 
@@ -812,6 +840,46 @@ pub enum ColumnRule {
         /// (`empty` or `propagate_null`, default: `empty`).
         #[serde(default)]
         on_null_reference: NullReferenceBehavior,
+    },
+    /// Two-pass empirical event timestamp synthesizer supporting multi-column ordered sequences
+    /// and sibling-column partitioning.
+    ///
+    /// Pass 1 profiles bounded empirical root-timestamp distributions and adjacent-stage duration
+    /// histograms per partition tuple (`O(partitions * bins)` memory). Pass 2 synthesizes ordered
+    /// timestamps (`stage[i] <= stage[i+1]`) while resampling inter-stage durations independently
+    /// from the profiled distribution rather than copying source `b - a` intervals.
+    EventTimestamps {
+        /// Optional sequence group name linking multiple temporal columns in the same table into
+        /// a chronologically ordered chain.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sequence_group: Option<String>,
+        /// 1-based stage order within `sequence_group` (required when `sequence_group` is set,
+        /// forbidden otherwise; must be unique within each `sequence_group`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sequence_order: Option<u16>,
+        /// Optional list of sibling column names (`keep` or `categorical`) used to partition
+        /// Pass 1 temporal distribution profiling.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        partition_by: Vec<String>,
+        /// Optional maximum number of distinct partition tuples tracked during Pass 1 profiling
+        /// (defaults to [`DEFAULT_MAX_CATEGORICAL_PARTITIONS`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_partitions: Option<usize>,
+        /// Produce deterministic per-entity output using `key_ref` when `true` (default: `false`).
+        #[serde(default)]
+        consistent: bool,
+        /// Logical key identifier resolved via [`unbak_core::KeyProvider`]; required when
+        /// `consistent` is `true`, omitted when `consistent` is `false`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_ref: Option<String>,
+        /// Optional reference column in the same table used to seed deterministic synthesis when
+        /// `consistent` is `true`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        consistent_with: Option<String>,
+        /// Preserve existing `NULL` values when `true` (default: `true`); synthesize timestamps
+        /// for `NULL` rows when `false`.
+        #[serde(default = "default_true")]
+        preserve_nulls: bool,
     },
 }
 

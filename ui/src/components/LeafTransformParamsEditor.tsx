@@ -24,6 +24,7 @@ import {
   FAKE_KINDS,
   formatFakeKind,
   SIMPLE_CAST_TYPES,
+  validateSequenceGroupName,
 } from '../lib/transformParams';
 import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import { Checkbox, FieldError, FormField, Select, TextInput } from './FormControls';
@@ -236,6 +237,10 @@ export interface TableColumnOption {
   dataType?: string;
   /** Configured policy action when present in table rules; omitted for hidden catalog columns. */
   action?: ColumnAction;
+  /** Configured sequence_group when `action === 'event_timestamps'`. */
+  sequence_group?: string | null;
+  /** Configured sequence_order when `action === 'event_timestamps'`. */
+  sequence_order?: number | null;
 }
 
 export interface LeafTransformParamsEditorProps {
@@ -270,7 +275,8 @@ interface ConsistentWithSelectorProps {
     | 'custom_categorical'
     | 'random_number'
     | 'date_shift'
-    | 'fake';
+    | 'fake'
+    | 'event_timestamps';
   value: string | null | undefined;
   tableColumns: readonly TableColumnOption[];
   currentColumnName?: string;
@@ -305,7 +311,9 @@ function ConsistentWithSelector({
           ? 'deterministic date shift'
           : action === 'fake'
             ? 'deterministic fake values'
-            : 'deterministic output';
+            : action === 'event_timestamps'
+              ? 'deterministic event timestamps'
+              : 'deterministic output';
 
   return (
     <div
@@ -558,6 +566,8 @@ export function LeafTransformParamsEditor({
   const [seqStepDraft, setSeqStepDraft] = useState<NumericDraft | null>(null);
   const [randMinDraft, setRandMinDraft] = useState<NumericDraft | null>(null);
   const [randMaxDraft, setRandMaxDraft] = useState<NumericDraft | null>(null);
+  const [sequenceGroupDraft, setSequenceGroupDraft] = useState<NumericDraft | null>(null);
+  const [sequenceOrderDraft, setSequenceOrderDraft] = useState<NumericDraft | null>(null);
   const editorIdPrefix = useId();
   const noiseModeLabelId = useId();
   const noiseBoundsErrorId = useId();
@@ -577,7 +587,8 @@ export function LeafTransformParamsEditor({
       fallbackRefs: [addCategoryValueBtnRef],
     });
   const selectedPartitionBy =
-    action === 'categorical' && Array.isArray(params?.partition_by)
+    (action === 'categorical' || action === 'event_timestamps') &&
+    Array.isArray(params?.partition_by)
       ? params.partition_by.map((col) => col.trim()).filter((col) => col.length > 0)
       : [];
   const { armRemovalFocus: armPartitionRemovalFocus, getItemRef: getPartitionRemoveBtnRef } =
@@ -696,6 +707,16 @@ export function LeafTransformParamsEditor({
       ? randMaxDraft.value
       : params?.max !== undefined && params?.max !== null
         ? String(params.max)
+        : '';
+  const displayedSequenceGroup =
+    sequenceGroupDraft && sequenceGroupDraft.source === fullDraftSourceKey
+      ? sequenceGroupDraft.value
+      : (params?.sequence_group ?? '');
+  const displayedSequenceOrder =
+    sequenceOrderDraft && sequenceOrderDraft.source === fullDraftSourceKey
+      ? sequenceOrderDraft.value
+      : params?.sequence_order !== undefined && params?.sequence_order !== null
+        ? String(params.sequence_order)
         : '';
 
   useEffect(() => {
@@ -878,7 +899,7 @@ export function LeafTransformParamsEditor({
       }
 
       if (
-        action === 'categorical' &&
+        (action === 'categorical' || action === 'event_timestamps') &&
         maxPartitionsDraft &&
         maxPartitionsDraft.source === fullDraftSourceKey
       ) {
@@ -891,6 +912,32 @@ export function LeafTransformParamsEditor({
           const parsed = parseIntegerDraft(trimmed);
           if (parsed !== null && parsed >= 1 && parsed <= 10000) {
             nextParams = { ...nextParams, max_partitions: parsed };
+          }
+        }
+      }
+
+      if (action === 'event_timestamps') {
+        if (sequenceGroupDraft && sequenceGroupDraft.source === fullDraftSourceKey) {
+          const trimmed = sequenceGroupDraft.value.trim();
+          if (!trimmed) {
+            const copy: TransformParams = { ...nextParams };
+            delete copy.sequence_group;
+            nextParams = Object.keys(copy).length > 0 ? copy : null;
+          } else if (validateSequenceGroupName(trimmed) === null) {
+            nextParams = { ...nextParams, sequence_group: trimmed };
+          }
+        }
+        if (sequenceOrderDraft && sequenceOrderDraft.source === fullDraftSourceKey) {
+          const trimmed = sequenceOrderDraft.value.trim();
+          if (!trimmed) {
+            const copy: TransformParams = { ...nextParams };
+            delete copy.sequence_order;
+            nextParams = Object.keys(copy).length > 0 ? copy : null;
+          } else {
+            const parsed = parseIntegerDraft(trimmed);
+            if (parsed !== null && parsed >= 1 && parsed <= 1000) {
+              nextParams = { ...nextParams, sequence_order: parsed };
+            }
           }
         }
       }
@@ -911,6 +958,8 @@ export function LeafTransformParamsEditor({
       setSeqStepDraft(null);
       setRandMinDraft(null);
       setRandMaxDraft(null);
+      setSequenceGroupDraft(null);
+      setSequenceOrderDraft(null);
 
       return nextParams;
     };
@@ -944,6 +993,8 @@ export function LeafTransformParamsEditor({
     randMinDraft,
     randMaxDraft,
     maxPartitionsDraft,
+    sequenceGroupDraft,
+    sequenceOrderDraft,
   ]);
 
   const inputClass = compact
@@ -2671,6 +2722,507 @@ export function LeafTransformParamsEditor({
           editable={editable}
           onChange={onChange}
         />
+      </div>
+    );
+  }
+
+  if (action === 'event_timestamps') {
+    const trimmedGroup = displayedSequenceGroup.trim();
+    const sequenceGroupError = trimmedGroup ? validateSequenceGroupName(trimmedGroup) : null;
+    const sequenceGroupErrorId = `${editorIdPrefix}-sequence-group-error`;
+    const sequenceGroupDatalistId = `${editorIdPrefix}-sequence-group-list`;
+
+    const trimmedOrder = displayedSequenceOrder.trim();
+    const parsedOrder = parseIntegerDraft(displayedSequenceOrder);
+    const sequenceOrderError =
+      trimmedOrder !== '' && (parsedOrder === null || parsedOrder < 1 || parsedOrder > 1000)
+        ? 'Stage order must be a whole number between 1 and 1000.'
+        : null;
+    const sequenceOrderErrorId = `${editorIdPrefix}-sequence-order-error`;
+
+    const hasGroup = trimmedGroup.length > 0;
+    const hasOrder = trimmedOrder.length > 0;
+    const pairingWarning =
+      hasGroup && !hasOrder
+        ? 'Enter a stage order (1, 2, 3…) to link this column into the sequence.'
+        : !hasGroup && hasOrder
+          ? 'Enter a sequence group name to link this stage with sibling columns.'
+          : null;
+
+    const existingSequenceGroups = Array.from(
+      new Set(
+        tableColumns
+          .filter((col) => col.action === 'event_timestamps' && col.sequence_group?.trim())
+          .map((col) => col.sequence_group!.trim()),
+      ),
+    ).sort();
+
+    // Build ordered chain for the active sequence group
+    const chainStages: { name: string; order: number; isCurrent: boolean }[] = [];
+    if (hasGroup && !sequenceGroupError) {
+      for (const col of tableColumns) {
+        if (col.name === currentColumnName) continue;
+        if (
+          col.action === 'event_timestamps' &&
+          col.sequence_group?.trim() === trimmedGroup &&
+          col.sequence_order !== undefined &&
+          col.sequence_order !== null
+        ) {
+          chainStages.push({
+            name: col.name,
+            order: col.sequence_order,
+            isCurrent: false,
+          });
+        }
+      }
+      if (currentColumnName && parsedOrder !== null && parsedOrder >= 1) {
+        chainStages.push({
+          name: currentColumnName,
+          order: parsedOrder,
+          isCurrent: true,
+        });
+      }
+      chainStages.sort((a, b) => a.order - b.order || a.name.localeCompare(b.name));
+    }
+
+    const duplicateOrderConflict =
+      parsedOrder !== null && chainStages.filter((s) => s.order === parsedOrder).length > 1;
+
+    const trimmedMaxPartitions = displayedMaxPartitions.trim();
+    const parsedMaxPartitions = parseIntegerDraft(displayedMaxPartitions);
+    const maxPartitionsError =
+      trimmedMaxPartitions !== '' &&
+      (parsedMaxPartitions === null || parsedMaxPartitions < 1 || parsedMaxPartitions > 10000)
+        ? 'Max partitions must be a whole number between 1 and 10000.'
+        : null;
+    const maxPartitionsErrorId = `${editorIdPrefix}-max-partitions-error`;
+    const partitionSelectId = `${editorIdPrefix}-partition-by-add`;
+
+    const selectedPartitionSet = new Set(selectedPartitionBy);
+    const eligiblePartitionColumns = tableColumns.filter(
+      (col) =>
+        col.name !== currentColumnName &&
+        !selectedPartitionSet.has(col.name) &&
+        (col.action === undefined || col.action === 'keep' || col.action === 'categorical'),
+    );
+
+    const handleAddPartitionColumn = (colName: string) => {
+      const trimmed = colName.trim();
+      if (!trimmed || selectedPartitionSet.has(trimmed)) return;
+      onChange({
+        ...params,
+        partition_by: [...selectedPartitionBy, trimmed],
+      });
+    };
+
+    const handleRemovePartitionColumn = (colName: string, index: number) => {
+      armPartitionRemovalFocus(index);
+      const remaining = selectedPartitionBy.filter((c) => c !== colName);
+      const next: TransformParams = { ...params };
+      if (remaining.length > 0) {
+        next.partition_by = remaining;
+      } else {
+        delete next.partition_by;
+      }
+      onChange(Object.keys(next).length > 0 ? next : null);
+    };
+
+    const showPartitionControls = tableColumns.length > 0 || selectedPartitionBy.length > 0;
+    const partitionRatio =
+      partitionSummary && partitionSummary.max_partitions > 0
+        ? partitionSummary.observed_partitions / partitionSummary.max_partitions
+        : 0;
+    const isNearPartitionCap = partitionSummary !== null && partitionRatio >= 0.8;
+    const partitionPercent = Math.min(100, Math.round(partitionRatio * 100));
+
+    return (
+      <div className={compact ? 'space-y-2' : 'space-y-3'}>
+        {/* Sequence linking card */}
+        <section
+          aria-label="Sequence linking"
+          data-testid="event-timestamps-sequence-section"
+          className="space-y-2.5 rounded-lg border border-slate-200 bg-slate-50/50 p-3"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-slate-800">Sequence linking</span>
+            <span className="rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">
+              Ordered Chain
+            </span>
+          </div>
+
+          <div className={compact ? 'space-y-2' : 'grid grid-cols-1 gap-2.5 sm:grid-cols-3'}>
+            <div className={compact ? undefined : 'sm:col-span-2'}>
+              <label className={labelClass}>
+                Sequence group
+                <TextInput
+                  disabled={!editable}
+                  invalid={Boolean(sequenceGroupError)}
+                  aria-describedby={sequenceGroupError ? sequenceGroupErrorId : undefined}
+                  list={existingSequenceGroups.length > 0 ? sequenceGroupDatalistId : undefined}
+                  maxLength={64}
+                  placeholder="e.g. encounter_flow"
+                  value={displayedSequenceGroup}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setSequenceGroupDraft({ source: fullDraftSourceKey, value: raw });
+                    const trimmed = raw.trim();
+                    if (!trimmed) {
+                      const next: TransformParams = { ...params };
+                      delete next.sequence_group;
+                      onChange(Object.keys(next).length > 0 ? next : null);
+                      return;
+                    }
+                    if (validateSequenceGroupName(trimmed) === null) {
+                      onChange({
+                        ...params,
+                        sequence_group: trimmed,
+                      });
+                    }
+                  }}
+                  onBlur={() => {
+                    const trimmed = displayedSequenceGroup.trim();
+                    if (!trimmed || validateSequenceGroupName(trimmed) === null) {
+                      setSequenceGroupDraft(null);
+                    }
+                  }}
+                  className={`${inputClass} font-mono`}
+                />
+              </label>
+              {existingSequenceGroups.length > 0 && (
+                <datalist id={sequenceGroupDatalistId}>
+                  {existingSequenceGroups.map((group) => (
+                    <option key={group} value={group} />
+                  ))}
+                </datalist>
+              )}
+              {sequenceGroupError && (
+                <p
+                  id={sequenceGroupErrorId}
+                  role="alert"
+                  className="mt-1 text-[11px] font-medium text-rose-700"
+                >
+                  {sequenceGroupError}
+                </p>
+              )}
+            </div>
+
+            <div>
+              <label className={labelClass}>
+                Stage order
+                <TextInput
+                  disabled={!editable}
+                  invalid={Boolean(sequenceOrderError || duplicateOrderConflict)}
+                  aria-describedby={sequenceOrderError ? sequenceOrderErrorId : undefined}
+                  type="number"
+                  min={1}
+                  max={1000}
+                  placeholder="1"
+                  value={displayedSequenceOrder}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setSequenceOrderDraft({ source: fullDraftSourceKey, value: raw });
+                    const trimmed = raw.trim();
+                    if (!trimmed) {
+                      const next: TransformParams = { ...params };
+                      delete next.sequence_order;
+                      onChange(Object.keys(next).length > 0 ? next : null);
+                      return;
+                    }
+                    const parsed = parseIntegerDraft(trimmed);
+                    if (parsed !== null && parsed >= 1 && parsed <= 1000) {
+                      onChange({
+                        ...params,
+                        sequence_order: parsed,
+                      });
+                    }
+                  }}
+                  onBlur={() => {
+                    const trimmed = displayedSequenceOrder.trim();
+                    if (!trimmed) {
+                      setSequenceOrderDraft(null);
+                      return;
+                    }
+                    const parsed = parseIntegerDraft(trimmed);
+                    if (parsed !== null && parsed >= 1 && parsed <= 1000) {
+                      setSequenceOrderDraft(null);
+                      if (parsed !== params?.sequence_order) {
+                        onChange({
+                          ...params,
+                          sequence_order: parsed,
+                        });
+                      }
+                    }
+                  }}
+                  className={`${inputClass} font-mono`}
+                />
+              </label>
+              {sequenceOrderError && (
+                <p
+                  id={sequenceOrderErrorId}
+                  role="alert"
+                  className="mt-1 text-[11px] font-medium text-rose-700"
+                >
+                  {sequenceOrderError}
+                </p>
+              )}
+            </div>
+          </div>
+
+          {pairingWarning && (
+            <p className="text-[11px] font-medium text-amber-800">{pairingWarning}</p>
+          )}
+
+          {duplicateOrderConflict && (
+            <p role="alert" className="text-[11px] font-medium text-rose-700">
+              Stage order {parsedOrder} is already used by another column in{' '}
+              <code className="font-mono">{trimmedGroup}</code>. Each stage must have a unique
+              order.
+            </p>
+          )}
+
+          {chainStages.length > 0 && (
+            <div
+              data-testid="event-timestamps-ordered-chain"
+              className="flex flex-wrap items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 py-2 text-[11px]"
+            >
+              {chainStages.map((stage, idx) => (
+                <span
+                  key={`${stage.order}-${stage.name}`}
+                  className="inline-flex items-center gap-1.5"
+                >
+                  {idx > 0 && (
+                    <span className="text-slate-400" aria-hidden="true">
+                      →
+                    </span>
+                  )}
+                  <span
+                    className={`rounded px-1.5 py-0.5 font-mono ${
+                      stage.isCurrent
+                        ? 'border border-indigo-200 bg-indigo-50 font-semibold text-indigo-800'
+                        : 'text-slate-600'
+                    }`}
+                  >
+                    {stage.order}. {stage.name}
+                  </span>
+                </span>
+              ))}
+            </div>
+          )}
+        </section>
+
+        {/* Partitioning card */}
+        {showPartitionControls && (
+          <section
+            aria-label="Partitioning"
+            data-testid="event-timestamps-partitioning-section"
+            className="space-y-2.5 rounded-lg border border-slate-200 bg-slate-50/50 p-3"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-800">
+                Partitioning (Pass 1 profiling)
+              </span>
+              <span className="text-[10px] font-medium text-slate-500">Optional</span>
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor={partitionSelectId} className={labelClass}>
+                Partition by
+              </label>
+
+              {selectedPartitionBy.length > 0 && (
+                <div
+                  className="flex flex-wrap items-center gap-1.5"
+                  role="list"
+                  aria-label="Selected partition columns"
+                >
+                  {selectedPartitionBy.map((colName, index) => (
+                    <span
+                      key={colName}
+                      role="listitem"
+                      className="inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-xs font-medium text-indigo-800"
+                    >
+                      <span className="font-mono text-[11px]">{colName}</span>
+                      {editable && (
+                        <button
+                          ref={getPartitionRemoveBtnRef(index)}
+                          type="button"
+                          onClick={() => handleRemovePartitionColumn(colName, index)}
+                          aria-label={`Remove partition column ${colName}`}
+                          className="ml-0.5 inline-flex h-4 w-4 items-center justify-center rounded text-indigo-600 hover:bg-indigo-100 hover:text-indigo-900 focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-indigo-500"
+                        >
+                          ×
+                        </button>
+                      )}
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              <Select
+                ref={partitionAddSelectRef}
+                id={partitionSelectId}
+                disabled={!editable || eligiblePartitionColumns.length === 0}
+                value=""
+                aria-label="Add partition column"
+                onChange={(e) => {
+                  if (e.target.value) {
+                    handleAddPartitionColumn(e.target.value);
+                  }
+                }}
+                className={selectClass}
+              >
+                <option value="">
+                  {eligiblePartitionColumns.length > 0
+                    ? '+ Add column…'
+                    : 'No additional eligible columns'}
+                </option>
+                {eligiblePartitionColumns.map((col) => (
+                  <option key={col.name} value={col.name}>
+                    {col.name}
+                    {col.action === undefined ? ' (hidden)' : ` (${col.action})`}
+                    {col.dataType ? ` · ${col.dataType}` : ''}
+                  </option>
+                ))}
+              </Select>
+            </div>
+
+            <div>
+              <label className={labelClass}>
+                Max partitions
+                <TextInput
+                  disabled={!editable}
+                  invalid={Boolean(maxPartitionsError)}
+                  aria-describedby={maxPartitionsError ? maxPartitionsErrorId : undefined}
+                  type="number"
+                  min={1}
+                  max={10000}
+                  placeholder="1000"
+                  value={displayedMaxPartitions}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setMaxPartitionsDraft({ source: fullDraftSourceKey, value: raw });
+                    const trimmed = raw.trim();
+                    if (!trimmed) {
+                      const next: TransformParams = { ...params };
+                      delete next.max_partitions;
+                      onChange(Object.keys(next).length > 0 ? next : null);
+                      return;
+                    }
+                    const parsed = parseIntegerDraft(trimmed);
+                    if (parsed !== null && parsed >= 1 && parsed <= 10000) {
+                      onChange({
+                        ...params,
+                        max_partitions: parsed,
+                      });
+                    }
+                  }}
+                  onBlur={() => {
+                    const trimmed = displayedMaxPartitions.trim();
+                    if (!trimmed) {
+                      setMaxPartitionsDraft(null);
+                      return;
+                    }
+                    const parsed = parseIntegerDraft(trimmed);
+                    if (parsed !== null && parsed >= 1 && parsed <= 10000) {
+                      setMaxPartitionsDraft(null);
+                      if (parsed !== params?.max_partitions) {
+                        onChange({
+                          ...params,
+                          max_partitions: parsed,
+                        });
+                      }
+                    }
+                  }}
+                  className={inputClass}
+                />
+              </label>
+              {maxPartitionsError && (
+                <p
+                  id={maxPartitionsErrorId}
+                  role="alert"
+                  className="mt-1 text-[11px] font-medium text-rose-700"
+                >
+                  {maxPartitionsError}
+                </p>
+              )}
+            </div>
+
+            {selectedPartitionBy.length > 0 && partitionSummary && (
+              <div
+                data-testid="partition-cardinality-preview"
+                className={`rounded-md border p-2.5 text-xs ${
+                  isNearPartitionCap
+                    ? 'border-amber-300 bg-amber-50/80 text-amber-950'
+                    : 'border-slate-200 bg-white text-slate-800'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-[11px] tracking-tight">
+                    Observed partitions
+                  </span>
+                  <span
+                    className={`rounded px-1.5 py-0.5 font-mono text-[11px] font-semibold tabular-nums ${
+                      isNearPartitionCap
+                        ? 'bg-amber-100 text-amber-900'
+                        : 'bg-slate-100 text-slate-700'
+                    }`}
+                  >
+                    {partitionSummary.observed_partitions.toLocaleString()} /{' '}
+                    {partitionSummary.max_partitions.toLocaleString()}
+                  </span>
+                </div>
+                <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
+                  <div
+                    className={`h-full rounded-full transition-all ${
+                      isNearPartitionCap ? 'bg-amber-500' : 'bg-indigo-500'
+                    }`}
+                    style={{ width: `${partitionPercent}%` }}
+                  />
+                </div>
+                {isNearPartitionCap && (
+                  <p className="mt-1.5 text-[11px] font-medium text-amber-900">
+                    Approaching max_partitions cap — consider reducing partition columns or raising
+                    the cap.
+                  </p>
+                )}
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* Determinism & nulls card */}
+        <section
+          aria-label="Determinism and nulls"
+          className="space-y-2 rounded-lg border border-slate-200 bg-slate-50/50 p-3"
+        >
+          <span className="block text-xs font-semibold text-slate-800">
+            Determinism &amp; nulls
+          </span>
+          <ConsistentControlSection
+            action="event_timestamps"
+            params={params}
+            compact={compact}
+            compactLabel="Consistent per entity"
+            fullLabel="Consistent per entity (keyed deterministic)"
+            tableColumns={tableColumns}
+            currentColumnName={currentColumnName}
+            editable={editable}
+            onChange={onChange}
+          />
+          <PreserveNullsCheckbox
+            params={params}
+            compact={compact}
+            editable={editable}
+            onChange={onChange}
+          />
+        </section>
+
+        {!compact && (
+          <p className="text-[11px] text-slate-500 leading-snug">
+            Pass 1 profiles bounded empirical timestamp &amp; inter-stage duration histograms; Pass
+            2 resamples monotonically ordered synthetic event timestamps without copying real rows.
+          </p>
+        )}
       </div>
     );
   }
