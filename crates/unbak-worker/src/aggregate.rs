@@ -11,7 +11,7 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use arrow_array::builder::{
     Decimal128Builder, Float32Builder, Float64Builder, Int8Builder, Int16Builder, Int32Builder,
@@ -210,30 +210,43 @@ struct MutableAggregateBucket {
     spill_files: Vec<PathBuf>,
 }
 
-type PendingSpill = (
-    PathBuf,
-    Vec<(KeyDigest, AggregateAccum)>,
-    Option<BudgetPermit>,
-);
+enum AggregateSpillAction {
+    Mutable {
+        path: PathBuf,
+        entries: Vec<(KeyDigest, AggregateAccum)>,
+        permit: Option<BudgetPermit>,
+    },
+    SealedInMemory {
+        bucket_id: AggregateId,
+        spill_path: PathBuf,
+        sealed_ref: Arc<SealedAggregate>,
+    },
+    Direct {
+        path: PathBuf,
+        entries: Vec<(KeyDigest, AggregateAccum)>,
+    },
+}
 
 enum SealedAggregate {
     InMemory {
         entries: Vec<(KeyDigest, AggregateAccum)>,
-        _permit: Option<BudgetPermit>,
     },
     Spilled {
         file: PositionalFile,
         count: u64,
         _path: PathBuf,
         fence_index: Option<Vec<KeyDigest>>,
-        _fence_permit: Option<BudgetPermit>,
         page_reads: AtomicU64,
     },
 }
 
 enum AggregateBucketState {
     Mutable(MutableAggregateBucket),
-    Sealed(Arc<SealedAggregate>),
+    Sealed {
+        sealed: Arc<SealedAggregate>,
+        permit: Option<BudgetPermit>,
+        spilling: bool,
+    },
 }
 
 impl Default for AggregateBucketState {
@@ -244,6 +257,7 @@ impl Default for AggregateBucketState {
 
 struct AggregateStoreInner {
     spill_count: u64,
+    active_spills: usize,
     buckets: BTreeMap<AggregateId, AggregateBucketState>,
 }
 
@@ -256,6 +270,7 @@ pub struct AggregateStore {
     budget: Arc<ByteBudget>,
     spill_seq: AtomicU64,
     inner: Mutex<AggregateStoreInner>,
+    spill_done: Condvar,
 }
 
 impl fmt::Debug for AggregateStore {
@@ -332,8 +347,10 @@ impl AggregateStore {
             spill_seq: AtomicU64::new(0),
             inner: Mutex::new(AggregateStoreInner {
                 spill_count: 0,
+                active_spills: 0,
                 buckets: BTreeMap::new(),
             }),
+            spill_done: Condvar::new(),
         })
     }
 
@@ -361,7 +378,7 @@ impl AggregateStore {
             return 0;
         };
         match guard.buckets.get(agg_id) {
-            Some(AggregateBucketState::Sealed(sealed)) => match sealed.as_ref() {
+            Some(AggregateBucketState::Sealed { sealed, .. }) => match sealed.as_ref() {
                 SealedAggregate::Spilled { page_reads, .. } => page_reads.load(Ordering::Relaxed),
                 SealedAggregate::InMemory { .. } => 0,
             },
@@ -440,8 +457,7 @@ impl AggregateStore {
         let mut cursor = 0usize;
 
         while cursor < pending.len() {
-            let mut to_spill: Option<PendingSpill> = None;
-            {
+            let spill_action: AggregateSpillAction = {
                 let mut guard = self
                     .inner
                     .lock()
@@ -449,7 +465,7 @@ impl AggregateStore {
 
                 if matches!(
                     guard.buckets.get(agg_id),
-                    Some(AggregateBucketState::Sealed(_))
+                    Some(AggregateBucketState::Sealed { .. })
                 ) {
                     return Err(Error::bug(format!(
                         "cannot accumulate into already-sealed aggregate `{}.{}`",
@@ -518,18 +534,40 @@ impl AggregateStore {
 
                 if let Some(victim_id) = victim_key {
                     let spill_path = self.next_spill_path("run");
-                    if let Some(AggregateBucketState::Mutable(victim)) =
+                    let Some(AggregateBucketState::Mutable(victim)) =
                         guard.buckets.get_mut(&victim_id)
-                    {
-                        let drained: Vec<(KeyDigest, AggregateAccum)> =
-                            std::mem::take(&mut victim.in_memory).into_iter().collect();
-                        let permit = victim.permit.take();
-                        victim.spill_files.push(spill_path.clone());
-                        guard.spill_count = guard.spill_count.saturating_add(1);
-                        to_spill = Some((spill_path, drained, permit));
+                    else {
+                        return Err(Error::bug("selected mutable spill bucket missing"));
+                    };
+                    let drained: Vec<(KeyDigest, AggregateAccum)> =
+                        std::mem::take(&mut victim.in_memory).into_iter().collect();
+                    let permit = victim.permit.take();
+                    victim.spill_files.push(spill_path.clone());
+                    guard.spill_count = guard.spill_count.saturating_add(1);
+                    guard.active_spills = guard.active_spills.saturating_add(1);
+                    AggregateSpillAction::Mutable {
+                        path: spill_path,
+                        entries: drained,
+                        permit,
                     }
+                } else if let Some((bucket_id, spill_path, sealed_ref)) =
+                    self.try_detach_sealed_in_memory_victim(&mut guard)
+                {
+                    // 4. No mutable victim: evict the largest sealed in-memory bucket.
+                    AggregateSpillAction::SealedInMemory {
+                        bucket_id,
+                        spill_path,
+                        sealed_ref,
+                    }
+                } else if guard.active_spills > 0 {
+                    // 5. Wait for an in-flight spill to release ByteBudget before direct spilling.
+                    let _guard = self
+                        .spill_done
+                        .wait(guard)
+                        .map_err(|_| Error::bug("aggregate store lock poisoned"))?;
+                    continue;
                 } else {
-                    // Nothing in-memory to spill; spill a chunk directly from `pending`.
+                    // 6. Final fallback: nothing reclaimable in memory; spill directly from `pending`.
                     let take = remaining.min(max_entries_by_cap);
                     let spill_path = self.next_spill_path("direct");
                     let chunk = pending[cursor..cursor + take].to_vec();
@@ -540,18 +578,180 @@ impl AggregateStore {
                     bucket.spill_files.push(spill_path.clone());
                     guard.spill_count = guard.spill_count.saturating_add(1);
                     cursor += take;
-                    to_spill = Some((spill_path, chunk, None));
+                    AggregateSpillAction::Direct {
+                        path: spill_path,
+                        entries: chunk,
+                    }
                 }
-            }
+            };
 
-            if let Some((path, entries, permit)) = to_spill {
-                write_sorted_spill_file(&path, &entries)?;
-                // Drop permit only after spill write completes, freeing ByteBudget headroom.
-                drop(permit);
+            match spill_action {
+                AggregateSpillAction::Mutable {
+                    path,
+                    entries,
+                    permit,
+                } => {
+                    self.complete_mutable_spill(&path, &entries, permit)?;
+                }
+                AggregateSpillAction::SealedInMemory {
+                    bucket_id,
+                    spill_path,
+                    sealed_ref,
+                } => {
+                    self.complete_sealed_spill(&bucket_id, spill_path, sealed_ref)?;
+                }
+                AggregateSpillAction::Direct { path, entries } => {
+                    write_sorted_spill_file(&path, &entries)?;
+                }
             }
         }
 
         Ok(())
+    }
+
+    fn try_detach_sealed_in_memory_victim(
+        &self,
+        inner: &mut AggregateStoreInner,
+    ) -> Option<(AggregateId, PathBuf, Arc<SealedAggregate>)> {
+        let victim_id = inner
+            .buckets
+            .iter()
+            .filter_map(|(id, state)| match state {
+                AggregateBucketState::Sealed {
+                    sealed,
+                    permit: Some(permit),
+                    spilling: false,
+                } if matches!(sealed.as_ref(), SealedAggregate::InMemory { .. }) => {
+                    Some((id, permit.bytes()))
+                }
+                _ => None,
+            })
+            .max_by_key(|(_, bytes)| *bytes)
+            .map(|(id, _)| id.clone())?;
+
+        let spill_path = self.next_spill_path("sealed");
+        let Some(AggregateBucketState::Sealed {
+            sealed, spilling, ..
+        }) = inner.buckets.get_mut(&victim_id)
+        else {
+            return None;
+        };
+        *spilling = true;
+        let sealed_ref = Arc::clone(sealed);
+        inner.active_spills = inner.active_spills.saturating_add(1);
+        Some((victim_id, spill_path, sealed_ref))
+    }
+
+    fn complete_mutable_spill(
+        &self,
+        path: &Path,
+        entries: &[(KeyDigest, AggregateAccum)],
+        permit: Option<BudgetPermit>,
+    ) -> unbak_core::Result<()> {
+        let write_result = write_sorted_spill_file(path, entries);
+        // Drop permit after spill write completes (or fails), freeing ByteBudget headroom.
+        drop(permit);
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| Error::bug("aggregate store lock poisoned"))?;
+        guard.active_spills = guard.active_spills.saturating_sub(1);
+        self.spill_done.notify_all();
+        write_result
+    }
+
+    fn complete_sealed_spill(
+        &self,
+        bucket_id: &AggregateId,
+        spill_path: PathBuf,
+        sealed_ref: Arc<SealedAggregate>,
+    ) -> unbak_core::Result<()> {
+        let spill_result: unbak_core::Result<(PositionalFile, u64, Vec<KeyDigest>)> =
+            match sealed_ref.as_ref() {
+                SealedAggregate::InMemory { entries } => {
+                    let count = u64::try_from(entries.len())
+                        .map_err(|_| Error::bug("sealed aggregate entry count overflow"))?;
+                    if let Err(err) = write_sorted_spill_file(&spill_path, entries) {
+                        let _ = fs::remove_file(&spill_path);
+                        Err(err)
+                    } else {
+                        match PositionalFile::open_read_only(&spill_path) {
+                            Ok(file) => {
+                                let fence_keys: Vec<KeyDigest> = entries
+                                    .iter()
+                                    .step_by(ENTRIES_PER_PAGE)
+                                    .map(|(digest, _)| *digest)
+                                    .collect();
+                                Ok((file, count, fence_keys))
+                            }
+                            Err(err) => {
+                                let _ = fs::remove_file(&spill_path);
+                                Err(Error::transient(
+                                    "aggregate_seal_open",
+                                    format!("failed to open evicted sealed aggregate file: {err}"),
+                                ))
+                            }
+                        }
+                    }
+                }
+                SealedAggregate::Spilled { .. } => {
+                    Err(Error::bug("expected in-memory sealed aggregate bucket"))
+                }
+            };
+
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| Error::bug("aggregate store lock poisoned"))?;
+
+        match spill_result {
+            Ok((file, count, fence_keys)) => {
+                let mut old_permit = None;
+                let mut old_sealed = None;
+                if let Some(AggregateBucketState::Sealed {
+                    sealed,
+                    permit,
+                    spilling,
+                }) = guard.buckets.get_mut(bucket_id)
+                {
+                    old_permit = permit.take();
+                    let (fence_index, fence_permit) = retain_fence_index_from_permit(
+                        &self.budget,
+                        fence_keys,
+                        &mut old_permit,
+                        AGGREGATE_ENTRY_BYTES,
+                    );
+                    let replacement = Arc::new(SealedAggregate::Spilled {
+                        file,
+                        count,
+                        _path: spill_path,
+                        fence_index,
+                        page_reads: AtomicU64::new(0),
+                    });
+                    old_sealed = Some(std::mem::replace(sealed, replacement));
+                    *permit = fence_permit;
+                    *spilling = false;
+                }
+                guard.spill_count = guard.spill_count.saturating_add(1);
+                drop(old_sealed);
+                drop(sealed_ref);
+                drop(old_permit);
+                guard.active_spills = guard.active_spills.saturating_sub(1);
+                self.spill_done.notify_all();
+                Ok(())
+            }
+            Err(err) => {
+                if let Some(AggregateBucketState::Sealed { spilling, .. }) =
+                    guard.buckets.get_mut(bucket_id)
+                {
+                    *spilling = false;
+                }
+                drop(sealed_ref);
+                guard.active_spills = guard.active_spills.saturating_sub(1);
+                self.spill_done.notify_all();
+                Err(err)
+            }
+        }
     }
 
     /// Seal `agg_id` after the child table wave finishes, combining any spilled runs via streaming
@@ -565,34 +765,38 @@ impl AggregateStore {
                 .inner
                 .lock()
                 .map_err(|_| Error::bug("aggregate store lock poisoned"))?;
-            match guard.buckets.remove(agg_id) {
+            match guard.buckets.get(agg_id) {
+                Some(AggregateBucketState::Sealed { .. }) => return Ok(()),
                 None => {
                     guard.buckets.insert(
                         agg_id.clone(),
-                        AggregateBucketState::Sealed(Arc::new(SealedAggregate::InMemory {
-                            entries: Vec::new(),
-                            _permit: None,
-                        })),
+                        AggregateBucketState::Sealed {
+                            sealed: Arc::new(SealedAggregate::InMemory {
+                                entries: Vec::new(),
+                            }),
+                            permit: None,
+                            spilling: false,
+                        },
                     );
                     return Ok(());
                 }
-                Some(AggregateBucketState::Sealed(s)) => {
-                    guard
-                        .buckets
-                        .insert(agg_id.clone(), AggregateBucketState::Sealed(s));
-                    return Ok(());
+                Some(AggregateBucketState::Mutable(_)) => {
+                    let Some(AggregateBucketState::Mutable(bucket)) = guard.buckets.remove(agg_id)
+                    else {
+                        return Err(Error::bug("mutable aggregate bucket missing during seal"));
+                    };
+                    bucket
                 }
-                Some(AggregateBucketState::Mutable(bucket)) => bucket,
             }
         };
 
-        let sealed = if extracted.spill_files.is_empty() {
+        let (sealed, sealed_permit) = if extracted.spill_files.is_empty() {
             let entries: Vec<(KeyDigest, AggregateAccum)> =
                 extracted.in_memory.into_iter().collect();
-            Arc::new(SealedAggregate::InMemory {
-                entries,
-                _permit: extracted.permit,
-            })
+            (
+                Arc::new(SealedAggregate::InMemory { entries }),
+                extracted.permit,
+            )
         } else {
             let mut run_files = extracted.spill_files;
             if !extracted.in_memory.is_empty() {
@@ -618,6 +822,58 @@ impl AggregateStore {
                     next_round.push(merged_path);
                 }
                 run_files = next_round;
+            }
+
+            // Reclaim sealed in-memory permits if available budget is too small to build a fence
+            // index for the newly sealed file.
+            let entry_bytes_u64 = u64::try_from(AGGREGATE_ENTRY_BYTES).unwrap_or(64);
+            let entries_per_page_u64 = u64::try_from(ENTRIES_PER_PAGE).unwrap_or(64);
+            let upper_bound_entries: u64 = run_files
+                .iter()
+                .map(|path| {
+                    fs::metadata(path)
+                        .map(|meta| meta.len() / entry_bytes_u64)
+                        .unwrap_or(0)
+                })
+                .fold(0_u64, u64::saturating_add);
+            let max_possible_fence_keys =
+                self.budget.capacity().saturating_sub(AGGREGATE_ENTRY_BYTES) / KEY_DIGEST_BYTES;
+            let needed_fence_keys =
+                usize::try_from(upper_bound_entries.div_ceil(entries_per_page_u64))
+                    .unwrap_or(max_possible_fence_keys)
+                    .min(max_possible_fence_keys);
+            if needed_fence_keys > 0 {
+                let needed_bytes = needed_fence_keys
+                    .saturating_mul(KEY_DIGEST_BYTES)
+                    .saturating_add(AGGREGATE_ENTRY_BYTES);
+                while self.budget.available() < needed_bytes {
+                    let victim = {
+                        let mut guard = self
+                            .inner
+                            .lock()
+                            .map_err(|_| Error::bug("aggregate store lock poisoned"))?;
+                        if self.budget.available() >= needed_bytes {
+                            break;
+                        }
+                        if let Some(victim) = self.try_detach_sealed_in_memory_victim(&mut guard) {
+                            Some(victim)
+                        } else if guard.active_spills > 0 {
+                            let _guard = self
+                                .spill_done
+                                .wait(guard)
+                                .map_err(|_| Error::bug("aggregate store lock poisoned"))?;
+                            continue;
+                        } else {
+                            None
+                        }
+                    };
+                    match victim {
+                        Some((victim_id, spill_path, sealed_ref)) => {
+                            self.complete_sealed_spill(&victim_id, spill_path, sealed_ref)?;
+                        }
+                        None => break,
+                    }
+                }
             }
 
             let final_path = self.next_spill_path("sealed");
@@ -650,23 +906,30 @@ impl AggregateStore {
                 }
                 None => (None, None),
             };
-            Arc::new(SealedAggregate::Spilled {
-                file,
-                count,
-                _path: final_path,
-                fence_index,
-                _fence_permit: fence_permit,
-                page_reads: AtomicU64::new(0),
-            })
+            (
+                Arc::new(SealedAggregate::Spilled {
+                    file,
+                    count,
+                    _path: final_path,
+                    fence_index,
+                    page_reads: AtomicU64::new(0),
+                }),
+                fence_permit,
+            )
         };
 
         let mut guard = self
             .inner
             .lock()
             .map_err(|_| Error::bug("aggregate store lock poisoned"))?;
-        guard
-            .buckets
-            .insert(agg_id.clone(), AggregateBucketState::Sealed(sealed));
+        guard.buckets.insert(
+            agg_id.clone(),
+            AggregateBucketState::Sealed {
+                sealed,
+                permit: sealed_permit,
+                spilling: false,
+            },
+        );
         Ok(())
     }
 
@@ -685,7 +948,7 @@ impl AggregateStore {
                 .lock()
                 .map_err(|_| Error::bug("aggregate store lock poisoned"))?;
             match guard.buckets.get(agg_id) {
-                Some(AggregateBucketState::Sealed(s)) => Arc::clone(s),
+                Some(AggregateBucketState::Sealed { sealed, .. }) => Arc::clone(sealed),
                 _ => {
                     return Err(Error::bug(format!(
                         "aggregate `{}.{}` queried before being sealed",
@@ -864,6 +1127,33 @@ fn read_next_record(
         Ok(()) => AggregateAccum::decode_record(&buf).map(Some),
         Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
         Err(err) => Err(err),
+    }
+}
+
+fn retain_fence_index_from_permit(
+    budget: &ByteBudget,
+    fence_keys: Vec<KeyDigest>,
+    held_permit: &mut Option<BudgetPermit>,
+    min_headroom: usize,
+) -> (Option<Vec<KeyDigest>>, Option<BudgetPermit>) {
+    let Some(index_bytes) = fence_keys.len().checked_mul(KEY_DIGEST_BYTES) else {
+        return (None, None);
+    };
+    let max_index_bytes = budget.capacity().saturating_sub(min_headroom);
+    let Some(permit) = held_permit.as_mut() else {
+        return (None, None);
+    };
+    let post_available = budget.available().saturating_add(permit.bytes());
+    if index_bytes == 0
+        || index_bytes > max_index_bytes
+        || index_bytes > permit.bytes()
+        || post_available < index_bytes.saturating_add(min_headroom)
+    {
+        return (None, None);
+    }
+    match permit.split(index_bytes) {
+        Ok(fence_permit) => (Some(fence_keys), Some(fence_permit)),
+        Err(_) => (None, None),
     }
 }
 
@@ -1955,13 +2245,13 @@ mod tests {
         agg_id: &AggregateId,
     ) -> (u64, Option<Vec<KeyDigest>>, bool, u64) {
         let guard = store.inner.lock().unwrap();
-        let Some(AggregateBucketState::Sealed(sealed)) = guard.buckets.get(agg_id) else {
+        let Some(AggregateBucketState::Sealed { sealed, permit, .. }) = guard.buckets.get(agg_id)
+        else {
             panic!("expected sealed bucket");
         };
         let SealedAggregate::Spilled {
             count,
             fence_index,
-            _fence_permit,
             page_reads,
             ..
         } = sealed.as_ref()
@@ -1971,7 +2261,7 @@ mod tests {
         (
             *count,
             fence_index.clone(),
-            _fence_permit.is_some(),
+            permit.is_some(),
             page_reads.load(Ordering::Relaxed),
         )
     }
@@ -2642,5 +2932,356 @@ mod tests {
                 .values(),
             &[30, 5]
         );
+    }
+
+    #[test]
+    fn two_wave_tight_budget_evicts_sealed_in_memory_and_avoids_direct_spill_amplification() {
+        // Budget fits 80 entries (5120 bytes) total across all waves.
+        let store = AggregateStore::in_temp_dir(80 * AGGREGATE_ENTRY_BYTES).unwrap();
+        let agg_wave1 = AggregateId {
+            child_table: TableId::new("dbo", "wave1_items"),
+            child_key_columns: vec!["parent_id".to_owned()],
+            child_column: "amount".to_owned(),
+        };
+        let agg_wave2 = AggregateId {
+            child_table: TableId::new("dbo", "wave2_items"),
+            child_key_columns: vec!["parent_id".to_owned()],
+            child_column: "amount".to_owned(),
+        };
+
+        // Wave 1 fills 100% of ByteBudget (80 entries across 2 pages) and seals in memory.
+        let mut wave1_expected: BTreeMap<KeyDigest, AggregateAccum> = BTreeMap::new();
+        for c in 1..=80_i128 {
+            let digest = store.hash_key(format!("w1-{c:04}").as_bytes());
+            wave1_expected.insert(
+                digest,
+                AggregateAccum::Exact {
+                    sum: c * 10,
+                    scale: 0,
+                    non_null_count: 1,
+                },
+            );
+        }
+        store
+            .insert_sorted_entries(
+                &agg_wave1,
+                wave1_expected.iter().map(|(&k, &v)| (k, v)).collect(),
+            )
+            .unwrap();
+        assert_eq!(store.spill_count(), 0);
+        store.seal_aggregate(&agg_wave1).unwrap();
+        assert_eq!(store.budget().available(), 0);
+
+        // Wave 2 sends 20 batches with the same 70 keys. Evicting wave 1 frees 79 entries of
+        // headroom (80 entries minus 2 fence keys = 5056 bytes), so all 20 batches merge in
+        // memory with only 1 spill total (wave 1's eviction) instead of 20 direct spill files.
+        let mut wave2_expected: BTreeMap<KeyDigest, AggregateAccum> = BTreeMap::new();
+        for round in 0..20_i128 {
+            let mut batch: BTreeMap<KeyDigest, AggregateAccum> = BTreeMap::new();
+            for c in 1..=70_i128 {
+                let digest = store.hash_key(format!("w2-{c:04}").as_bytes());
+                let accum = AggregateAccum::Exact {
+                    sum: c + round,
+                    scale: 0,
+                    non_null_count: 1,
+                };
+                batch.insert(digest, accum);
+                wave2_expected
+                    .entry(digest)
+                    .and_modify(|e| *e = e.checked_merge(accum, "test").unwrap())
+                    .or_insert(accum);
+            }
+            store
+                .insert_sorted_entries(&agg_wave2, batch.into_iter().collect())
+                .unwrap();
+        }
+        assert_eq!(
+            store.spill_count(),
+            1,
+            "wave 2 must merge repeated batches in memory after evicting wave 1"
+        );
+
+        // Add 80 more distinct keys to wave 2 (total 150 keys across 3 pages) so wave 2 also
+        // spills and seals to disk with a fence index.
+        let mut extra_batch: BTreeMap<KeyDigest, AggregateAccum> = BTreeMap::new();
+        for c in 71..=150_i128 {
+            let digest = store.hash_key(format!("w2-{c:04}").as_bytes());
+            let accum = AggregateAccum::Exact {
+                sum: c * 5,
+                scale: 0,
+                non_null_count: 1,
+            };
+            extra_batch.insert(digest, accum);
+            wave2_expected.insert(digest, accum);
+        }
+        store
+            .insert_sorted_entries(&agg_wave2, extra_batch.into_iter().collect())
+            .unwrap();
+        assert!(
+            store.spill_count() <= 3,
+            "expected bounded spill count without direct-spill amplification, got {}",
+            store.spill_count()
+        );
+        store.seal_aggregate(&agg_wave2).unwrap();
+
+        // Both buckets must be spilled with retained sparse fence indexes and permits.
+        let (w1_count, w1_fence, w1_permit, _) = inspect_spilled_bucket(&store, &agg_wave1);
+        assert_eq!(w1_count, 80);
+        assert_eq!(w1_fence.expect("wave 1 fence index").len(), 2);
+        assert!(w1_permit);
+
+        let (w2_count, w2_fence, w2_permit, _) = inspect_spilled_bucket(&store, &agg_wave2);
+        assert_eq!(w2_count, 150);
+        assert_eq!(w2_fence.expect("wave 2 fence index").len(), 3);
+        assert!(w2_permit);
+
+        // Verify exact sums and indexed page reads for both waves.
+        let w1_queries: Vec<Option<KeyDigest>> =
+            wave1_expected.keys().rev().copied().map(Some).collect();
+        let w1_expected_out: Vec<Option<AggregateAccum>> =
+            wave1_expected.values().rev().copied().map(Some).collect();
+        assert_eq!(
+            store.lookup_digests(&agg_wave1, &w1_queries).unwrap(),
+            w1_expected_out
+        );
+        assert_eq!(store.spilled_page_reads(&agg_wave1), 2);
+
+        let w2_queries: Vec<Option<KeyDigest>> =
+            wave2_expected.keys().rev().copied().map(Some).collect();
+        let w2_expected_out: Vec<Option<AggregateAccum>> =
+            wave2_expected.values().rev().copied().map(Some).collect();
+        assert_eq!(
+            store.lookup_digests(&agg_wave2, &w2_queries).unwrap(),
+            w2_expected_out
+        );
+        assert_eq!(store.spilled_page_reads(&agg_wave2), 3);
+    }
+
+    #[test]
+    fn seal_aggregate_reclaims_sealed_in_memory_permit_for_fence_index() {
+        // 16 entries (1024 bytes): wave 1 holds 15 entries (960 bytes), leaving 1 entry (64 bytes)
+        // of headroom so wave 2 spills its mutable bucket without evicting wave 1 during insert.
+        let store = AggregateStore::in_temp_dir(16 * AGGREGATE_ENTRY_BYTES).unwrap();
+        let agg_wave1 = AggregateId {
+            child_table: TableId::new("dbo", "wave1_small"),
+            child_key_columns: vec!["parent_id".to_owned()],
+            child_column: "amount".to_owned(),
+        };
+        let agg_wave2 = AggregateId {
+            child_table: TableId::new("dbo", "wave2_large"),
+            child_key_columns: vec!["parent_id".to_owned()],
+            child_column: "amount".to_owned(),
+        };
+
+        let mut wave1_expected: BTreeMap<KeyDigest, AggregateAccum> = BTreeMap::new();
+        for c in 1..=15_i128 {
+            let digest = store.hash_key(format!("s1-{c:04}").as_bytes());
+            wave1_expected.insert(
+                digest,
+                AggregateAccum::Exact {
+                    sum: c * 3,
+                    scale: 0,
+                    non_null_count: 1,
+                },
+            );
+        }
+        store
+            .insert_sorted_entries(
+                &agg_wave1,
+                wave1_expected.iter().map(|(&k, &v)| (k, v)).collect(),
+            )
+            .unwrap();
+        store.seal_aggregate(&agg_wave1).unwrap();
+        assert_eq!(store.budget().available(), AGGREGATE_ENTRY_BYTES);
+
+        // Wave 2 inserts 130 entries (3 pages -> needs 3*32 + 64 = 160 bytes for fence + headroom).
+        let mut wave2_expected: BTreeMap<KeyDigest, AggregateAccum> = BTreeMap::new();
+        for c in 1..=130_i128 {
+            let digest = store.hash_key(format!("s2-{c:04}").as_bytes());
+            wave2_expected.insert(
+                digest,
+                AggregateAccum::Exact {
+                    sum: c * 7,
+                    scale: 0,
+                    non_null_count: 1,
+                },
+            );
+        }
+        store
+            .insert_sorted_entries(
+                &agg_wave2,
+                wave2_expected.iter().map(|(&k, &v)| (k, v)).collect(),
+            )
+            .unwrap();
+
+        // seal_aggregate must evict wave 1 to reclaim enough headroom for wave 2's fence index.
+        store.seal_aggregate(&agg_wave2).unwrap();
+
+        let (w1_count, w1_fence, w1_permit, _) = inspect_spilled_bucket(&store, &agg_wave1);
+        assert_eq!(w1_count, 15);
+        assert_eq!(w1_fence.expect("wave 1 fence index").len(), 1);
+        assert!(w1_permit);
+
+        let (w2_count, w2_fence, w2_permit, _) = inspect_spilled_bucket(&store, &agg_wave2);
+        assert_eq!(w2_count, 130);
+        assert_eq!(w2_fence.expect("wave 2 fence index").len(), 3);
+        assert!(w2_permit);
+
+        let w2_queries: Vec<Option<KeyDigest>> = wave2_expected.keys().copied().map(Some).collect();
+        let w2_out: Vec<Option<AggregateAccum>> =
+            wave2_expected.values().copied().map(Some).collect();
+        assert_eq!(
+            store.lookup_digests(&agg_wave2, &w2_queries).unwrap(),
+            w2_out
+        );
+        assert_eq!(store.spilled_page_reads(&agg_wave2), 3);
+    }
+
+    #[test]
+    fn sealed_spill_write_failure_preserves_in_memory_bucket_and_clears_spilling_state() {
+        let store = AggregateStore::in_temp_dir(10 * AGGREGATE_ENTRY_BYTES).unwrap();
+        let agg_id = test_agg_id();
+
+        let mut expected: BTreeMap<KeyDigest, AggregateAccum> = BTreeMap::new();
+        for c in 1..=10_i128 {
+            let digest = store.hash_key(format!("err-{c:04}").as_bytes());
+            expected.insert(
+                digest,
+                AggregateAccum::Exact {
+                    sum: c * 11,
+                    scale: 0,
+                    non_null_count: 1,
+                },
+            );
+        }
+        store
+            .insert_sorted_entries(&agg_id, expected.iter().map(|(&k, &v)| (k, v)).collect())
+            .unwrap();
+        store.seal_aggregate(&agg_id).unwrap();
+
+        let (victim_id, _good_path, sealed_ref) = {
+            let mut guard = store.inner.lock().unwrap();
+            store
+                .try_detach_sealed_in_memory_victim(&mut guard)
+                .expect("expected sealed in-memory victim")
+        };
+        assert_eq!(victim_id, agg_id);
+
+        let invalid_path = store.spill_dir.join("missing_subdir").join("fail.agg");
+        let err = store.complete_sealed_spill(&victim_id, invalid_path, sealed_ref);
+        assert!(
+            err.is_err(),
+            "expected I/O error for missing parent directory"
+        );
+
+        // Verify spilling flag and active_spills reset, and InMemory data + permit stayed intact.
+        {
+            let guard = store.inner.lock().unwrap();
+            assert_eq!(guard.active_spills, 0);
+            let Some(AggregateBucketState::Sealed {
+                sealed,
+                permit,
+                spilling,
+            }) = guard.buckets.get(&agg_id)
+            else {
+                panic!("expected sealed bucket");
+            };
+            assert!(!spilling);
+            assert!(permit.is_some());
+            assert!(matches!(sealed.as_ref(), SealedAggregate::InMemory { .. }));
+        }
+
+        let queries: Vec<Option<KeyDigest>> = expected.keys().copied().map(Some).collect();
+        let expected_out: Vec<Option<AggregateAccum>> =
+            expected.values().copied().map(Some).collect();
+        assert_eq!(
+            store.lookup_digests(&agg_id, &queries).unwrap(),
+            expected_out
+        );
+    }
+
+    #[test]
+    fn concurrent_lookup_digests_during_sealed_eviction_returns_exact_sums() {
+        let store = Arc::new(AggregateStore::in_temp_dir(80 * AGGREGATE_ENTRY_BYTES).unwrap());
+        let agg_wave1 = AggregateId {
+            child_table: TableId::new("dbo", "conc_wave1"),
+            child_key_columns: vec!["parent_id".to_owned()],
+            child_column: "amount".to_owned(),
+        };
+        let agg_wave2 = AggregateId {
+            child_table: TableId::new("dbo", "conc_wave2"),
+            child_key_columns: vec!["parent_id".to_owned()],
+            child_column: "amount".to_owned(),
+        };
+
+        let mut wave1_expected: BTreeMap<KeyDigest, AggregateAccum> = BTreeMap::new();
+        for c in 1..=80_i128 {
+            let digest = store.hash_key(format!("cw1-{c:04}").as_bytes());
+            wave1_expected.insert(
+                digest,
+                AggregateAccum::Exact {
+                    sum: c * 17,
+                    scale: 0,
+                    non_null_count: 1,
+                },
+            );
+        }
+        store
+            .insert_sorted_entries(
+                &agg_wave1,
+                wave1_expected.iter().map(|(&k, &v)| (k, v)).collect(),
+            )
+            .unwrap();
+        store.seal_aggregate(&agg_wave1).unwrap();
+
+        let queries = Arc::new(wave1_expected.keys().copied().map(Some).collect::<Vec<_>>());
+        let expected_out = Arc::new(
+            wave1_expected
+                .values()
+                .copied()
+                .map(Some)
+                .collect::<Vec<_>>(),
+        );
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let store_clone = Arc::clone(&store);
+            let agg_clone = agg_wave1.clone();
+            let q_clone = Arc::clone(&queries);
+            let e_clone = Arc::clone(&expected_out);
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..25 {
+                    let actual = store_clone.lookup_digests(&agg_clone, &q_clone).unwrap();
+                    assert_eq!(actual, *e_clone);
+                }
+            }));
+        }
+
+        // Concurrently trigger wave 2 insertions that evict wave 1 from memory to disk.
+        let mut wave2_entries: BTreeMap<KeyDigest, AggregateAccum> = BTreeMap::new();
+        for c in 1..=60_i128 {
+            let digest = store.hash_key(format!("cw2-{c:04}").as_bytes());
+            wave2_entries.insert(
+                digest,
+                AggregateAccum::Exact {
+                    sum: c * 23,
+                    scale: 0,
+                    non_null_count: 1,
+                },
+            );
+        }
+        store
+            .insert_sorted_entries(&agg_wave2, wave2_entries.into_iter().collect())
+            .unwrap();
+        store.seal_aggregate(&agg_wave2).unwrap();
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let (w1_count, w1_fence, w1_permit, _) = inspect_spilled_bucket(&store, &agg_wave1);
+        assert_eq!(w1_count, 80);
+        assert_eq!(w1_fence.expect("wave 1 fence index").len(), 2);
+        assert!(w1_permit);
     }
 }
