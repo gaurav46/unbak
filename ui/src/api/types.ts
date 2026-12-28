@@ -135,6 +135,7 @@ export type PreviewRowCell = Schemas['PreviewRowCell'];
 export type PreviewRow = Schemas['PreviewRow'];
 export type CategoricalDpPreviewSummary = Schemas['CategoricalDpPreviewSummary'];
 export type CategoricalPartitionPreviewSummary = Schemas['CategoricalPartitionPreviewSummary'];
+export type ContinuousDistributionPreviewSummary = Schemas['ContinuousDistributionPreviewSummary'];
 export type ColumnPreviewResult = Schemas['ColumnPreviewResult'];
 export type PolicyPreviewResponse = Schemas['PolicyPreviewResponse'];
 export type PolicyPrivacySummaryRequest = Schemas['PolicyPrivacySummaryRequest'];

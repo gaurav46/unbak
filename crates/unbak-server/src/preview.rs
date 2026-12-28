@@ -16,9 +16,10 @@ use arrow_schema::{DataType, Field, Schema};
 use sha2::{Digest, Sha256};
 use unbak_core::{ColumnMeta, SecretBytes, Sensitive, TableId, TableMeta, Zeroizing};
 use unbak_deid::{
-    CategoricalDpConfig, CategoricalDpStats, CategoricalProfiler, DEFAULT_REFERENCE_DATE_DAYS,
-    DeidError, MICROS_PER_DAY, SemiStructuredFormat, cast_array, categorical_array,
-    categorical_array_partitioned, character_scramble_array, civil_from_days, constant_array,
+    CategoricalDpConfig, CategoricalDpStats, CategoricalProfiler, ContinuousProfiler,
+    ContinuousProfilerConfig, DEFAULT_REFERENCE_DATE_DAYS, DeidError, MICROS_PER_DAY,
+    SemiStructuredFormat, cast_array, categorical_array, categorical_array_partitioned,
+    character_scramble_array, civil_from_days, constant_array, continuous_arrays_partitioned,
     custom_categorical_array, date_shift_array, days_from_civil, evaluate_template_row,
     event_timestamps_sequence_arrays, fake_array_with_link_group, generalize_array, mask_csv_array,
     mask_semi_structured_array, noise_array, null_array, random_number_array, redact_array,
@@ -27,7 +28,8 @@ use unbak_deid::{
 use unbak_keys::derive_hybrid_kek;
 use unbak_policy::{
     ColumnPolicy, ColumnRule, CsvIndexMaskRule, DEFAULT_CATEGORICAL_DP_EPSILON,
-    DEFAULT_CATEGORICAL_DP_MIN_CATEGORY_COUNT, DEFAULT_MAX_CATEGORICAL_DISTINCT,
+    DEFAULT_CATEGORICAL_DP_MIN_CATEGORY_COUNT, DEFAULT_CONTINUOUS_EPSILON,
+    DEFAULT_CONTINUOUS_MIN_PARTITION_SIZE, DEFAULT_MAX_CATEGORICAL_DISTINCT,
     DEFAULT_MAX_CATEGORICAL_PARTITIONS, EntityBinding, EntityType, EnvironmentTag, FakeKind,
     FiniteF64, GeneralizeMode, NoMatchFallback, NoiseMode, ParseErrorFallback, ParsedConstant,
     PathMaskRule, PolicyCompiler, PolicySpec, PolicyState, RegexMaskRule, RowPredicate, RowRule,
@@ -39,7 +41,8 @@ use uuid::Uuid;
 use crate::error::{Result, ServerError};
 use crate::models::{
     CatalogColumnDto, CategoricalDpPreviewSummary, CategoricalPartitionPreviewSummary,
-    ClassificationLabel, ColumnAction, ColumnPreviewResult, CsvDefaultRuleParam, CsvIndexRuleParam,
+    ClassificationLabel, ColumnAction, ColumnPreviewResult, ContinuousCorrelationSummary,
+    ContinuousDistributionPreviewSummary, CsvDefaultRuleParam, CsvIndexRuleParam,
     MAX_PREVIEW_COLUMNS, MAX_PREVIEW_IDENTIFIER_BYTES, MAX_PREVIEW_REASON_BYTES,
     MAX_PREVIEW_ROW_FILTER_BYTES, MAX_PREVIEW_ROWS, MAX_PREVIEW_SAMPLES, PathRuleParam,
     PolicyColumnRule, PolicyEnvironment, PolicyPreviewRequest, PolicyPreviewResponse,
@@ -1031,6 +1034,7 @@ fn execute_row_aligned_preview(
                         warnings: resolved.warnings,
                         partition_summary,
                         dp_summary: None,
+                        continuous_summary: None,
                     },
                 );
             }
@@ -1282,6 +1286,7 @@ fn execute_row_aligned_preview(
         }
 
         let mut partition_summary: Option<CategoricalPartitionPreviewSummary> = None;
+        let mut continuous_summary: Option<ContinuousDistributionPreviewSummary> = None;
         let mut dp_summary: Option<CategoricalDpPreviewSummary> = None;
 
         if !base_inputs.is_empty() {
@@ -1346,6 +1351,45 @@ fn execute_row_aligned_preview(
                     &mut resolved.warnings,
                 )?;
                 partition_summary = summary;
+                pairs
+            } else if let ColumnRule::Continuous {
+                link_group,
+                partition_by,
+                max_partitions,
+                min,
+                max,
+                differential_privacy,
+                epsilon,
+                min_partition_size,
+                key_ref,
+                preserve_nulls,
+                ..
+            } = &resolved.rule
+            {
+                let (pairs, summary) = apply_continuous_preview(
+                    ctx.policy_id,
+                    table_ref,
+                    &col_rule.column,
+                    &resolved.logical_type,
+                    &resolved.entity_type,
+                    link_group.as_deref(),
+                    partition_by,
+                    *max_partitions,
+                    (*min, *max),
+                    *differential_privacy,
+                    *epsilon,
+                    *min_partition_size,
+                    key_ref.as_deref(),
+                    *preserve_nulls,
+                    table_rule,
+                    &base_inputs,
+                    &base_entity_keys,
+                    &base_row_positions,
+                    &filtered_rows,
+                    &source_col_index,
+                    &mut resolved.warnings,
+                )?;
+                continuous_summary = summary;
                 pairs
             } else {
                 apply_preview_transform_with_entity_keys(
@@ -1420,6 +1464,7 @@ fn execute_row_aligned_preview(
                     dropped: resolved.action == ColumnAction::Drop,
                     warnings: resolved.warnings,
                     partition_summary,
+                    continuous_summary,
                     dp_summary,
                 },
             );
@@ -2019,6 +2064,228 @@ fn apply_categorical_preview(
                 })
                 .collect();
             Ok((empty_pairs, partition_summary, dp_summary))
+        }
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn apply_continuous_preview(
+    policy_id: Uuid,
+    table_ref: &str,
+    column: &str,
+    logical_type: &LogicalType,
+    entity_type: &EntityType,
+    link_group: Option<&str>,
+    partition_by: &[String],
+    max_partitions: Option<usize>,
+    bounds: (Option<FiniteF64>, Option<FiniteF64>),
+    differential_privacy: bool,
+    epsilon: Option<FiniteF64>,
+    min_partition_size: Option<usize>,
+    key_ref: Option<&str>,
+    preserve_nulls: bool,
+    table_rule: &PolicyTableRule,
+    inputs: &[String],
+    entity_keys: &[Option<Sensitive<String>>],
+    row_positions: &[usize],
+    filtered_rows: &[&Vec<Option<String>>],
+    source_col_index: &BTreeMap<&str, usize>,
+    warnings: &mut Vec<String>,
+) -> Result<(
+    Vec<PreviewSamplePair>,
+    Option<ContinuousDistributionPreviewSummary>,
+)> {
+    let group_label = link_group
+        .map(str::trim)
+        .filter(|g| !g.is_empty())
+        .unwrap_or(column);
+
+    let key = match key_ref {
+        Some(kr) => Some(derive_ephemeral_preview_key(
+            policy_id,
+            table_ref,
+            group_label,
+            kr,
+        )?),
+        None => None,
+    };
+
+    let mut partition_arrays: Vec<ArrayRef> = Vec::with_capacity(partition_by.len());
+    for part_col in partition_by {
+        let Some(&ci) = source_col_index.get(part_col.as_str()) else {
+            warnings.push(format!(
+                "preview partition column `{part_col}` is not available in cached sample rows; using synthetic partition values"
+            ));
+            let synth: Vec<Option<String>> = row_positions
+                .iter()
+                .map(|&r| Some(format!("group_{}", r % 3)))
+                .collect();
+            partition_arrays.push(Arc::new(StringArray::from(synth)));
+            continue;
+        };
+        let values: Vec<Option<String>> = row_positions
+            .iter()
+            .map(|&r| filtered_rows[r].get(ci).cloned().flatten())
+            .collect();
+        partition_arrays.push(Arc::new(StringArray::from(values)));
+    }
+    let partition_refs: Vec<&dyn Array> = partition_arrays.iter().map(Arc::as_ref).collect();
+
+    // Collect this column plus any linked siblings in the same link_group for joint correlation.
+    let mut group_columns: Vec<String> = vec![column.to_owned()];
+    let mut group_bounds: Vec<(Option<f64>, Option<f64>)> =
+        vec![(bounds.0.map(FiniteF64::get), bounds.1.map(FiniteF64::get))];
+    let mut group_preserve_nulls: Vec<bool> = vec![preserve_nulls];
+    let mut group_arrays: Vec<ArrayRef> = vec![build_typed_array_best_effort(inputs, logical_type)];
+
+    if let Some(group_name) = link_group.map(str::trim).filter(|g| !g.is_empty()) {
+        for sibling in &table_rule.columns {
+            if sibling.column == column || sibling.action != ColumnAction::Continuous {
+                continue;
+            }
+            let sib_group = sibling
+                .transform_params
+                .as_ref()
+                .and_then(|p| p.link_group.as_deref())
+                .map(str::trim);
+            if sib_group != Some(group_name) {
+                continue;
+            }
+            if let Some(&ci) = source_col_index.get(sibling.column.as_str()) {
+                let sib_vals: Vec<Option<f64>> = row_positions
+                    .iter()
+                    .map(|&r| {
+                        filtered_rows[r]
+                            .get(ci)
+                            .and_then(|opt| opt.as_deref())
+                            .and_then(|s| s.trim().parse::<f64>().ok())
+                            .filter(|v| v.is_finite())
+                    })
+                    .collect();
+                group_columns.push(sibling.column.clone());
+                let sib_bounds = (
+                    sibling
+                        .transform_params
+                        .as_ref()
+                        .and_then(|p| p.min)
+                        .map(FiniteF64::get),
+                    sibling
+                        .transform_params
+                        .as_ref()
+                        .and_then(|p| p.max)
+                        .map(FiniteF64::get),
+                );
+                group_bounds.push(sib_bounds);
+                group_preserve_nulls.push(
+                    sibling
+                        .transform_params
+                        .as_ref()
+                        .and_then(|p| p.preserve_nulls)
+                        .unwrap_or(true),
+                );
+                group_arrays.push(Arc::new(Float64Array::from(sib_vals)));
+            }
+        }
+    }
+
+    let effective_max_partitions = max_partitions.unwrap_or(DEFAULT_MAX_CATEGORICAL_PARTITIONS);
+    let effective_epsilon = epsilon.map_or(DEFAULT_CONTINUOUS_EPSILON, FiniteF64::get);
+    let effective_min_partition =
+        min_partition_size.unwrap_or(DEFAULT_CONTINUOUS_MIN_PARTITION_SIZE);
+    let mut profiler = ContinuousProfiler::new(ContinuousProfilerConfig {
+        columns: group_columns,
+        bounds: group_bounds.clone(),
+        max_partitions: effective_max_partitions,
+        differential_privacy,
+        epsilon: effective_epsilon,
+        min_partition_size: effective_min_partition,
+    });
+    let array_refs: Vec<&dyn Array> = group_arrays.iter().map(Arc::as_ref).collect();
+    if let Err(err) = profiler.observe_arrays_with_partitions(&array_refs, &partition_refs) {
+        warnings.push(format!("preview continuous profiling failed: {err}"));
+        return Ok((pair_inputs_with_null_outputs(inputs), None));
+    }
+    let profile = match profiler.finish() {
+        Ok(p) => p,
+        Err(err) => {
+            warnings.push(format!(
+                "preview continuous profile finalization failed: {err}"
+            ));
+            return Ok((pair_inputs_with_null_outputs(inputs), None));
+        }
+    };
+    let stats = profile.stats();
+    let col_idx = profile
+        .columns()
+        .iter()
+        .position(|c| c == column)
+        .unwrap_or(0);
+    let (mean, std_dev, correlations) = if differential_privacy {
+        let correlations: Vec<ContinuousCorrelationSummary> = stats
+            .correlations
+            .iter()
+            .filter_map(|c| {
+                FiniteF64::new(c.correlation).map(|corr| ContinuousCorrelationSummary {
+                    column_a: c.column_a.clone(),
+                    column_b: c.column_b.clone(),
+                    correlation: corr,
+                })
+            })
+            .collect();
+        (
+            stats
+                .fitted_means
+                .get(col_idx)
+                .copied()
+                .flatten()
+                .and_then(FiniteF64::new),
+            stats
+                .fitted_std_devs
+                .get(col_idx)
+                .copied()
+                .flatten()
+                .and_then(FiniteF64::new),
+            correlations,
+        )
+    } else {
+        (None, None, Vec::new())
+    };
+    let summary = ContinuousDistributionPreviewSummary {
+        observed_partitions: stats.observed_partitions,
+        max_partitions: effective_max_partitions,
+        suppressed_partitions: stats.suppressed_partitions,
+        mean,
+        std_dev,
+        differential_privacy,
+        epsilon: differential_privacy.then(|| {
+            epsilon.unwrap_or_else(|| {
+                FiniteF64::new(DEFAULT_CONTINUOUS_EPSILON).unwrap_or_else(|| unreachable!())
+            })
+        }),
+        correlations,
+    };
+
+    match continuous_arrays_partitioned(
+        group_label,
+        &array_refs,
+        &profile,
+        &partition_refs,
+        &group_bounds,
+        &group_preserve_nulls,
+        entity_type,
+        Some(entity_keys),
+        key.as_ref(),
+    ) {
+        Ok(outs) => {
+            let out_arr = outs.get(col_idx).unwrap_or(&outs[0]);
+            Ok((
+                pair_inputs_and_outputs(inputs, out_arr.as_ref()),
+                Some(summary),
+            ))
+        }
+        Err(err) => {
+            warnings.push(format!("preview continuous failed: {err}"));
+            Ok((pair_inputs_with_null_outputs(inputs), Some(summary)))
         }
     }
 }
@@ -2718,6 +2985,7 @@ fn preview_single_column(
         dropped: resolved.action == ColumnAction::Drop,
         warnings: resolved.warnings,
         partition_summary: None,
+        continuous_summary: None,
         dp_summary,
     })
 }
@@ -2734,6 +3002,7 @@ fn effective_key_name_for_parts(
         | ColumnAction::Categorical
         | ColumnAction::CustomCategorical
         | ColumnAction::RandomNumber
+        | ColumnAction::Continuous
         | ColumnAction::EventTimestamps => params.and_then(|p| p.consistent).unwrap_or(false),
         _ => false,
     };
@@ -3023,6 +3292,36 @@ fn to_policy_scalar_rule(
             preserve_nulls: params.and_then(|p| p.preserve_nulls).unwrap_or(true),
             on_null_reference: params.and_then(|p| p.on_null_reference).unwrap_or_default(),
         },
+        ColumnAction::Continuous => {
+            let consistent = params.and_then(|p| p.consistent).unwrap_or(false);
+            let partition_by = params
+                .and_then(|p| p.partition_by.as_ref())
+                .map(|cols| {
+                    cols.iter()
+                        .map(|c| c.trim().to_owned())
+                        .filter(|c| !c.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            ColumnRule::Continuous {
+                link_group: params
+                    .and_then(|p| p.link_group.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                partition_by,
+                max_partitions: params.and_then(|p| p.max_partitions),
+                min: params.and_then(|p| p.min),
+                max: params.and_then(|p| p.max),
+                differential_privacy: params.and_then(|p| p.differential_privacy).unwrap_or(false),
+                epsilon: params.and_then(|p| p.epsilon),
+                min_partition_size: params.and_then(|p| p.min_partition_size),
+                consistent,
+                key_ref: consistent.then_some(key_ref),
+                consistent_with: if consistent { consistent_with } else { None },
+                preserve_nulls: params.and_then(|p| p.preserve_nulls).unwrap_or(true),
+            }
+        }
         ColumnAction::FindAndReplace => ColumnRule::FindAndReplace {
             find: params.and_then(|p| p.find.clone()).unwrap_or_default(),
             replace: params.and_then(|p| p.replace.clone()).unwrap_or_default(),
@@ -4169,6 +4468,62 @@ fn apply_preview_transform_with_entity_keys(
                 Ok(out) => Ok(pair_inputs_and_outputs(inputs, out.as_ref())),
                 Err(err) => {
                     warnings.push(format!("preview categorical failed: {err}"));
+                    Ok(pair_inputs_with_null_outputs(inputs))
+                }
+            }
+        }
+        ColumnRule::Continuous {
+            link_group,
+            max_partitions,
+            min,
+            max,
+            differential_privacy,
+            epsilon,
+            min_partition_size,
+            key_ref,
+            preserve_nulls,
+            ..
+        } => {
+            let key =
+                derive_optional_preview_key(policy_id, table_ref, column, key_ref.as_deref())?;
+            let arr = build_typed_array_best_effort(inputs, logical_type);
+            let bounds = vec![(min.map(FiniteF64::get), max.map(FiniteF64::get))];
+            let mut profiler = ContinuousProfiler::new(ContinuousProfilerConfig {
+                columns: vec![column.to_owned()],
+                bounds: bounds.clone(),
+                max_partitions: max_partitions.unwrap_or(DEFAULT_MAX_CATEGORICAL_PARTITIONS),
+                differential_privacy: *differential_privacy,
+                epsilon: epsilon.map_or(DEFAULT_CONTINUOUS_EPSILON, FiniteF64::get),
+                min_partition_size: min_partition_size
+                    .unwrap_or(DEFAULT_CONTINUOUS_MIN_PARTITION_SIZE),
+            });
+            let arr_refs: [&dyn Array; 1] = [arr.as_ref()];
+            if let Err(err) = profiler.observe_arrays_with_partitions(&arr_refs, &[]) {
+                warnings.push(format!("preview continuous profiling failed: {err}"));
+                return Ok(pair_inputs_with_null_outputs(inputs));
+            }
+            let profile = match profiler.finish() {
+                Ok(p) => p,
+                Err(err) => {
+                    warnings.push(format!("preview continuous profile failed: {err}"));
+                    return Ok(pair_inputs_with_null_outputs(inputs));
+                }
+            };
+            let label = link_group.as_deref().unwrap_or(column);
+            match continuous_arrays_partitioned(
+                label,
+                &arr_refs,
+                &profile,
+                &[],
+                &bounds,
+                &[*preserve_nulls],
+                entity_type,
+                Some(entity_keys),
+                key.as_ref(),
+            ) {
+                Ok(outs) => Ok(pair_inputs_and_outputs(inputs, outs[0].as_ref())),
+                Err(err) => {
+                    warnings.push(format!("preview continuous failed: {err}"));
                     Ok(pair_inputs_with_null_outputs(inputs))
                 }
             }
@@ -8793,6 +9148,235 @@ mod tests {
         for (idx, sample) in diag_col.samples.iter().enumerate().take(5).skip(3) {
             let out = sample.output.as_deref().expect("output");
             assert!(out == "C50" || out == "C51", "row {idx} got {out}");
+        }
+    }
+
+    #[test]
+    fn execute_policy_preview_continuous_linked_partitioned_scrubbed_summary() {
+        let mut ctx = sample_context(PolicyEnvironment::LowerEnv);
+        let columns = vec![
+            "department".to_owned(),
+            "salary".to_owned(),
+            "bonus".to_owned(),
+        ];
+        let mut rows = Vec::new();
+        for i in 0..240 {
+            let dept = if i % 2 == 0 {
+                "SecretDeptAlpha"
+            } else {
+                "SecretDeptBeta"
+            };
+            let salary = if i % 2 == 0 {
+                100_000.0 + ((i / 2 % 12) as f64) * 2_000.0
+            } else {
+                60_000.0 + ((i / 2 % 12) as f64) * 1_500.0
+            };
+            let bonus = salary * 0.15 + 1_000.0;
+            rows.push(vec![
+                Some(dept.to_owned()),
+                Some(format!("{salary:.2}")),
+                Some(format!("{bonus:.2}")),
+            ]);
+        }
+        let shared = Arc::new(StoredTableSampleRows {
+            columns,
+            rows: Sensitive::new(Zeroizing::new(rows)),
+        });
+        ctx.table_rows = Some(TableCachedRows::from_shared(
+            PreviewSampleSource::CatalogUnmasked,
+            shared,
+        ));
+        ctx.catalog_columns = BTreeMap::from([
+            (
+                "department".to_owned(),
+                CatalogColumnDto {
+                    id: Uuid::new_v4(),
+                    name: "department".to_owned(),
+                    ordinal: 0,
+                    native_type: "varchar(64)".to_owned(),
+                    logical_type: "utf8".to_owned(),
+                    nullable: false,
+                    is_primary_key: false,
+                    unsupported_reason: None,
+                    classification_label: Some("public".to_owned()),
+                    description: None,
+                },
+            ),
+            (
+                "salary".to_owned(),
+                CatalogColumnDto {
+                    id: Uuid::new_v4(),
+                    name: "salary".to_owned(),
+                    ordinal: 1,
+                    native_type: "float8".to_owned(),
+                    logical_type: "float64".to_owned(),
+                    nullable: true,
+                    is_primary_key: false,
+                    unsupported_reason: None,
+                    classification_label: Some("confidential".to_owned()),
+                    description: None,
+                },
+            ),
+            (
+                "bonus".to_owned(),
+                CatalogColumnDto {
+                    id: Uuid::new_v4(),
+                    name: "bonus".to_owned(),
+                    ordinal: 2,
+                    native_type: "float8".to_owned(),
+                    logical_type: "float64".to_owned(),
+                    nullable: true,
+                    is_primary_key: false,
+                    unsupported_reason: None,
+                    classification_label: Some("confidential".to_owned()),
+                    description: None,
+                },
+            ),
+        ]);
+
+        let make_col = |name: &str, min: f64, max: f64| PolicyColumnRule {
+            column: name.to_owned(),
+            classification: Some(ClassificationLabel::Confidential),
+            action: ColumnAction::Continuous,
+            key_name: None,
+            entity_type: None,
+            transform_params: Some(TransformParams {
+                link_group: Some("comp_pair".to_owned()),
+                partition_by: Some(vec!["department".to_owned()]),
+                max_partitions: Some(16),
+                min: Some(unbak_policy::FiniteF64::new(min).expect("min")),
+                max: Some(unbak_policy::FiniteF64::new(max).expect("max")),
+                differential_privacy: Some(true),
+                epsilon: Some(unbak_policy::FiniteF64::new(2.0).expect("eps")),
+                min_partition_size: Some(2),
+                preserve_nulls: Some(true),
+                ..Default::default()
+            }),
+            preset_id: None,
+            comment: None,
+            fk_override: false,
+        };
+
+        let req = PolicyPreviewRequest {
+            snapshot_id: None,
+            table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
+                schema_name: "hr".to_owned(),
+                table_name: "employees".to_owned(),
+                entity_key_column: None,
+                entity_type: None,
+                columns: vec![
+                    PolicyColumnRule {
+                        column: "department".to_owned(),
+                        classification: Some(ClassificationLabel::Public),
+                        action: ColumnAction::Keep,
+                        key_name: None,
+                        entity_type: None,
+                        transform_params: None,
+                        preset_id: None,
+                        comment: None,
+                        fk_override: false,
+                    },
+                    make_col("salary", 30_000.0, 400_000.0),
+                    make_col("bonus", 0.0, 100_000.0),
+                ],
+                rows: Vec::new(),
+            },
+            column: None,
+            row_rule_index: None,
+            row_filter: None,
+            use_unmasked: true,
+            reason: Some("continuous preview verification".to_owned()),
+        };
+
+        let resp = execute_policy_preview(&req, &ctx).expect("continuous preview succeeds");
+        let salary_col = resp
+            .columns
+            .iter()
+            .find(|c| c.column == "salary")
+            .expect("salary result");
+        let summary = salary_col
+            .continuous_summary
+            .as_ref()
+            .expect("continuous_summary must be populated");
+        assert!(summary.observed_partitions <= summary.max_partitions);
+        assert_eq!(summary.max_partitions, 16);
+        assert!(summary.suppressed_partitions <= summary.observed_partitions);
+        assert!(summary.differential_privacy);
+        assert!(summary.mean.is_some());
+        assert!(summary.std_dev.is_some());
+        assert_eq!(summary.correlations.len(), 1);
+        assert_eq!(summary.correlations[0].column_a, "salary");
+        assert_eq!(summary.correlations[0].column_b, "bonus");
+        assert!(
+            summary.correlations[0].correlation.get() >= -1.0
+                && summary.correlations[0].correlation.get() <= 1.0
+        );
+
+        // Serialized continuous_summary and warnings must NEVER contain raw partition keys.
+        let summary_json = serde_json::to_string(summary).expect("serialize summary");
+        assert!(!summary_json.contains("SecretDeptAlpha"));
+        assert!(!summary_json.contains("SecretDeptBeta"));
+        for w in &salary_col.warnings {
+            assert!(!w.contains("SecretDeptAlpha"));
+            assert!(!w.contains("SecretDeptBeta"));
+        }
+
+        // When differential_privacy is false, preview must NOT leak un-noised mean, std_dev,
+        // or correlations.
+        let mut non_dp_req = req.clone();
+        for col in &mut non_dp_req.table_rule.columns {
+            if let Some(params) = col.transform_params.as_mut() {
+                params.differential_privacy = Some(false);
+                params.epsilon = None;
+                params.min_partition_size = None;
+            }
+        }
+        let non_dp_resp =
+            execute_policy_preview(&non_dp_req, &ctx).expect("non-DP continuous preview succeeds");
+        let non_dp_summary = non_dp_resp
+            .columns
+            .iter()
+            .find(|c| c.column == "bonus")
+            .and_then(|c| c.continuous_summary.as_ref())
+            .expect("non-DP continuous_summary present");
+        assert!(!non_dp_summary.differential_privacy);
+        assert_eq!(non_dp_summary.observed_partitions, 2);
+        assert_eq!(non_dp_summary.suppressed_partitions, 0);
+        assert!(non_dp_summary.mean.is_none());
+        assert!(non_dp_summary.std_dev.is_none());
+        assert!(non_dp_summary.correlations.is_empty());
+
+        // All emitted DP synthetic samples must stay within [min, max] (suppressed partitions emit NULL).
+        for sample in &salary_col.samples {
+            if let Some(raw) = sample.output.as_deref() {
+                let val: f64 = raw.parse().expect("numeric sample");
+                assert!(
+                    (30_000.0..=400_000.0).contains(&val),
+                    "out of bounds: {val}"
+                );
+            }
+        }
+
+        // All non-DP synthetic samples must be non-null and within [min, max].
+        let non_dp_salary_col = non_dp_resp
+            .columns
+            .iter()
+            .find(|c| c.column == "salary")
+            .expect("non-DP salary result");
+        assert!(!non_dp_salary_col.samples.is_empty());
+        for sample in &non_dp_salary_col.samples {
+            let val: f64 = sample
+                .output
+                .as_deref()
+                .expect("non-null non-DP sample")
+                .parse()
+                .expect("numeric sample");
+            assert!(
+                (30_000.0..=400_000.0).contains(&val),
+                "out of bounds: {val}"
+            );
         }
     }
 

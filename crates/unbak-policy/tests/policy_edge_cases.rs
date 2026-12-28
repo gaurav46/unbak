@@ -2024,3 +2024,365 @@ fn partitioned_categorical_validation_hidden_helpers_and_cycles() {
         PolicyError::InvalidRule { .. }
     ));
 }
+
+#[test]
+fn continuous_policy_compilation_and_guardrails() {
+    let tbl = TableMeta {
+        id: TableId::new("hr", "employees"),
+        columns: vec![
+            col(0, "emp_id", LogicalType::Int64, false),
+            col(1, "department", LogicalType::Utf8, false),
+            col(2, "salary", LogicalType::Float64, true),
+            col(
+                3,
+                "bonus",
+                LogicalType::Decimal {
+                    precision: 10,
+                    scale: 2,
+                },
+                true,
+            ),
+            col(4, "notes", LogicalType::Utf8, true),
+            col(5, "payload", LogicalType::Utf8, true),
+        ],
+        primary_key: vec!["emp_id".to_owned()],
+        foreign_keys: vec![],
+        estimated_rows: None,
+        estimated_bytes: None,
+    };
+    let cls_direct = BTreeMap::from([
+        ("emp_id".to_owned(), ClassificationLabel::Public),
+        ("department".to_owned(), ClassificationLabel::Public),
+        ("salary".to_owned(), ClassificationLabel::PhiDirect),
+        ("bonus".to_owned(), ClassificationLabel::PhiQuasi),
+        ("notes".to_owned(), ClassificationLabel::PhiQuasi),
+        ("payload".to_owned(), ClassificationLabel::PhiQuasi),
+    ]);
+    let cls_quasi = BTreeMap::from([
+        ("emp_id".to_owned(), ClassificationLabel::Public),
+        ("department".to_owned(), ClassificationLabel::Public),
+        ("salary".to_owned(), ClassificationLabel::PhiQuasi),
+        ("bonus".to_owned(), ClassificationLabel::PhiQuasi),
+        ("notes".to_owned(), ClassificationLabel::PhiQuasi),
+        ("payload".to_owned(), ClassificationLabel::PhiQuasi),
+    ]);
+
+    let make_policy = |env: EnvironmentTag, columns: Vec<ColumnPolicy>| PolicySpec {
+        id: "pol-cont".to_owned(),
+        virtual_foreign_keys: Vec::new(),
+        version: 1,
+        environment: env,
+        state: PolicyState::Approved,
+        tables: vec![TablePolicy {
+            table: TableId::new("hr", "employees"),
+            mode: unbak_policy::TableMode::DeIdentify,
+            incremental: None,
+            entity_binding: Some(unbak_policy::EntityBinding {
+                table: TableId::new("hr", "employees"),
+                primary_entity: EntityType::custom("employee").unwrap(),
+                key_column: "emp_id".to_owned(),
+                link_entity: None,
+            }),
+            extra_entity_keys: BTreeMap::new(),
+            columns,
+            row_rules: vec![],
+        }],
+        subsetting: None,
+    };
+
+    // Valid linked multivariate DP continuous rule on phi.direct in lower env.
+    let valid_dp = make_policy(
+        EnvironmentTag::LowerEnv,
+        vec![
+            ColumnPolicy::new("emp_id", ColumnRule::Keep),
+            ColumnPolicy::new("department", ColumnRule::Keep),
+            ColumnPolicy::new(
+                "salary",
+                ColumnRule::Continuous {
+                    link_group: Some("comp_pair".to_owned()),
+                    partition_by: vec!["department".to_owned()],
+                    max_partitions: Some(128),
+                    min: Some(unbak_policy::FiniteF64::new(30_000.0).unwrap()),
+                    max: Some(unbak_policy::FiniteF64::new(300_000.0).unwrap()),
+                    differential_privacy: true,
+                    epsilon: Some(unbak_policy::FiniteF64::new(1.0).unwrap()),
+                    min_partition_size: Some(25),
+                    consistent: true,
+                    key_ref: Some("k-cont".to_owned()),
+                    consistent_with: None,
+                    preserve_nulls: true,
+                },
+            ),
+            ColumnPolicy::new(
+                "bonus",
+                ColumnRule::Continuous {
+                    link_group: Some("comp_pair".to_owned()),
+                    partition_by: vec!["department".to_owned()],
+                    max_partitions: Some(128),
+                    min: Some(unbak_policy::FiniteF64::new(0.0).unwrap()),
+                    max: Some(unbak_policy::FiniteF64::new(80_000.0).unwrap()),
+                    differential_privacy: true,
+                    epsilon: Some(unbak_policy::FiniteF64::new(1.0).unwrap()),
+                    min_partition_size: Some(25),
+                    consistent: true,
+                    key_ref: Some("k-cont".to_owned()),
+                    consistent_with: None,
+                    preserve_nulls: true,
+                },
+            ),
+        ],
+    );
+    let plan = PolicyCompiler::compile(&valid_dp, &tbl, &cls_direct).expect("valid DP continuous");
+    assert!(plan.required_key_refs.contains("k-cont"));
+
+    // Lower-env guardrail unconditionally blocks continuous on `secret` even with valid DP.
+    let mut cls_secret = cls_direct.clone();
+    cls_secret.insert("salary".to_owned(), ClassificationLabel::Secret);
+    assert!(matches!(
+        PolicyCompiler::compile(&valid_dp, &tbl, &cls_secret).unwrap_err(),
+        PolicyError::LowerEnvKeepForbidden { .. }
+    ));
+
+    // Lower-env guardrail blocks weak DP continuous (epsilon > 2.0 or min_partition_size < 25)
+    // on phi.direct.
+    let weak_dp = make_policy(
+        EnvironmentTag::LowerEnv,
+        vec![
+            ColumnPolicy::new("emp_id", ColumnRule::Keep),
+            ColumnPolicy::new(
+                "salary",
+                ColumnRule::Continuous {
+                    link_group: None,
+                    partition_by: vec![],
+                    max_partitions: None,
+                    min: Some(unbak_policy::FiniteF64::new(0.0).unwrap()),
+                    max: Some(unbak_policy::FiniteF64::new(100.0).unwrap()),
+                    differential_privacy: true,
+                    epsilon: Some(unbak_policy::FiniteF64::new(5.0).unwrap()),
+                    min_partition_size: Some(25),
+                    consistent: false,
+                    key_ref: None,
+                    consistent_with: None,
+                    preserve_nulls: true,
+                },
+            ),
+        ],
+    );
+    assert!(matches!(
+        PolicyCompiler::compile(&weak_dp, &tbl, &cls_direct).unwrap_err(),
+        PolicyError::LowerEnvKeepForbidden { .. }
+    ));
+
+    // Lower-env guardrail blocks non-DP continuous on phi.direct.
+    let blocked_non_dp = make_policy(
+        EnvironmentTag::LowerEnv,
+        vec![
+            ColumnPolicy::new("emp_id", ColumnRule::Keep),
+            ColumnPolicy::new(
+                "salary",
+                ColumnRule::Continuous {
+                    link_group: None,
+                    partition_by: vec![],
+                    max_partitions: None,
+                    min: None,
+                    max: None,
+                    differential_privacy: false,
+                    epsilon: None,
+                    min_partition_size: None,
+                    consistent: false,
+                    key_ref: None,
+                    consistent_with: None,
+                    preserve_nulls: true,
+                },
+            ),
+        ],
+    );
+    assert!(matches!(
+        PolicyCompiler::compile(&blocked_non_dp, &tbl, &cls_direct).unwrap_err(),
+        PolicyError::LowerEnvKeepForbidden { .. }
+    ));
+
+    // Lower-env allows non-DP continuous on phi.quasi / pii.
+    assert!(PolicyCompiler::compile(&blocked_non_dp, &tbl, &cls_quasi).is_ok());
+
+    // Reject non-numeric column (notes is Utf8).
+    let non_numeric = make_policy(
+        EnvironmentTag::LowerEnv,
+        vec![ColumnPolicy::new(
+            "notes",
+            ColumnRule::Continuous {
+                link_group: None,
+                partition_by: vec![],
+                max_partitions: None,
+                min: None,
+                max: None,
+                differential_privacy: false,
+                epsilon: None,
+                min_partition_size: None,
+                consistent: false,
+                key_ref: None,
+                consistent_with: None,
+                preserve_nulls: true,
+            },
+        )],
+    );
+    assert!(matches!(
+        PolicyCompiler::compile(&non_numeric, &tbl, &cls_quasi).unwrap_err(),
+        PolicyError::InvalidRule { .. }
+    ));
+
+    // Reject min >= max.
+    let bad_bounds = make_policy(
+        EnvironmentTag::LowerEnv,
+        vec![ColumnPolicy::new(
+            "salary",
+            ColumnRule::Continuous {
+                link_group: None,
+                partition_by: vec![],
+                max_partitions: None,
+                min: Some(unbak_policy::FiniteF64::new(100.0).unwrap()),
+                max: Some(unbak_policy::FiniteF64::new(100.0).unwrap()),
+                differential_privacy: false,
+                epsilon: None,
+                min_partition_size: None,
+                consistent: false,
+                key_ref: None,
+                consistent_with: None,
+                preserve_nulls: true,
+            },
+        )],
+    );
+    assert!(matches!(
+        PolicyCompiler::compile(&bad_bounds, &tbl, &cls_quasi).unwrap_err(),
+        PolicyError::InvalidRule { .. }
+    ));
+
+    // Reject invalid epsilon <= 0 or min_partition_size == 0.
+    let bad_eps = make_policy(
+        EnvironmentTag::LowerEnv,
+        vec![ColumnPolicy::new(
+            "salary",
+            ColumnRule::Continuous {
+                link_group: None,
+                partition_by: vec![],
+                max_partitions: None,
+                min: None,
+                max: None,
+                differential_privacy: true,
+                epsilon: Some(unbak_policy::FiniteF64::new(0.0).unwrap()),
+                min_partition_size: Some(10),
+                consistent: false,
+                key_ref: None,
+                consistent_with: None,
+                preserve_nulls: true,
+            },
+        )],
+    );
+    assert!(matches!(
+        PolicyCompiler::compile(&bad_eps, &tbl, &cls_quasi).unwrap_err(),
+        PolicyError::InvalidRule { .. }
+    ));
+
+    let bad_min_part = make_policy(
+        EnvironmentTag::LowerEnv,
+        vec![ColumnPolicy::new(
+            "salary",
+            ColumnRule::Continuous {
+                link_group: None,
+                partition_by: vec![],
+                max_partitions: None,
+                min: None,
+                max: None,
+                differential_privacy: true,
+                epsilon: Some(unbak_policy::FiniteF64::new(1.0).unwrap()),
+                min_partition_size: Some(0),
+                consistent: false,
+                key_ref: None,
+                consistent_with: None,
+                preserve_nulls: true,
+            },
+        )],
+    );
+    assert!(matches!(
+        PolicyCompiler::compile(&bad_min_part, &tbl, &cls_quasi).unwrap_err(),
+        PolicyError::InvalidRule { .. }
+    ));
+
+    // Reject mismatched link_group partition_by.
+    let mismatched_group = make_policy(
+        EnvironmentTag::LowerEnv,
+        vec![
+            ColumnPolicy::new("department", ColumnRule::Keep),
+            ColumnPolicy::new(
+                "salary",
+                ColumnRule::Continuous {
+                    link_group: Some("comp_pair".to_owned()),
+                    partition_by: vec!["department".to_owned()],
+                    max_partitions: None,
+                    min: None,
+                    max: None,
+                    differential_privacy: false,
+                    epsilon: None,
+                    min_partition_size: None,
+                    consistent: false,
+                    key_ref: None,
+                    consistent_with: None,
+                    preserve_nulls: true,
+                },
+            ),
+            ColumnPolicy::new(
+                "bonus",
+                ColumnRule::Continuous {
+                    link_group: Some("comp_pair".to_owned()),
+                    partition_by: vec![],
+                    max_partitions: None,
+                    min: None,
+                    max: None,
+                    differential_privacy: false,
+                    epsilon: None,
+                    min_partition_size: None,
+                    consistent: false,
+                    key_ref: None,
+                    consistent_with: None,
+                    preserve_nulls: true,
+                },
+            ),
+        ],
+    );
+    assert!(matches!(
+        PolicyCompiler::compile(&mismatched_group, &tbl, &cls_quasi).unwrap_err(),
+        PolicyError::InvalidRule { .. }
+    ));
+
+    // Reject continuous inside json_mask.
+    let nested_json = make_policy(
+        EnvironmentTag::LowerEnv,
+        vec![ColumnPolicy::new(
+            "payload",
+            ColumnRule::JsonMask {
+                path_rules: vec![unbak_policy::PathMaskRule {
+                    path: "$.salary".to_owned(),
+                    rule: Box::new(ColumnRule::Continuous {
+                        link_group: None,
+                        partition_by: vec![],
+                        max_partitions: None,
+                        min: None,
+                        max: None,
+                        differential_privacy: false,
+                        epsilon: None,
+                        min_partition_size: None,
+                        consistent: false,
+                        key_ref: None,
+                        consistent_with: None,
+                        preserve_nulls: true,
+                    }),
+                }],
+                on_parse_error: unbak_policy::ParseErrorFallback::default(),
+            },
+        )],
+    );
+    assert!(matches!(
+        PolicyCompiler::compile(&nested_json, &tbl, &cls_quasi).unwrap_err(),
+        PolicyError::InvalidRule { .. }
+    ));
+}

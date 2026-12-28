@@ -435,6 +435,13 @@ pub const fn validate_regex_group_leaf_action(
                 nested_action: "categorical",
             })
         }
+        SemiStructuredLeafAction::Continuous => {
+            Err(RegexMaskValidationError::NestedCompositeForbidden {
+                rule_index,
+                group_index,
+                nested_action: "continuous",
+            })
+        }
         SemiStructuredLeafAction::Template => {
             Err(RegexMaskValidationError::NestedCompositeForbidden {
                 rule_index,

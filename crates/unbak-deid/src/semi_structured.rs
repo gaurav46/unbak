@@ -425,13 +425,13 @@ impl CompiledLeafRule {
             | ColumnRule::HtmlMask { .. }
             | ColumnRule::CsvMask { .. }
             | ColumnRule::RegexMask { .. }
-            | ColumnRule::Categorical { .. } => {
+            | ColumnRule::Categorical { .. }
+            | ColumnRule::Continuous { .. } => {
                 Err(DeidError::Policy(unbak_policy::PolicyError::InvalidRule {
                     table: "<runtime>".to_owned(),
                     column: column.to_owned(),
-                    reason:
-                        "nested composite/categorical masks (`json_mask`/`xml_mask`/`html_mask`/`csv_mask`/`regex_mask`/`categorical`) are forbidden"
-                            .to_owned(),
+                    reason: "nested composite/two-pass masks (`json_mask`/`xml_mask`/`html_mask`/`csv_mask`/`regex_mask`/`categorical`/`continuous`) are forbidden"
+                        .to_owned(),
                 }))
             }
             ColumnRule::CustomCategorical {

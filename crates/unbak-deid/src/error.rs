@@ -132,6 +132,15 @@ pub enum DeidError {
         max_partitions: usize,
     },
 
+    /// Continuous partitioned profiling exceeded the configured maximum distinct partition limit.
+    #[error("continuous partition limit ({max_partitions}) exceeded on column `{column}`")]
+    ContinuousPartitionLimitExceeded {
+        /// Column name (or link group label).
+        column: String,
+        /// Configured maximum number of distinct partition tuples.
+        max_partitions: usize,
+    },
+
     /// Event timestamps partitioned profiling exceeded the configured maximum distinct partition limit.
     #[error("event timestamps partition limit ({max_partitions}) exceeded on column `{column}`")]
     EventTimestampPartitionLimitExceeded {
@@ -139,6 +148,15 @@ pub enum DeidError {
         column: String,
         /// Configured maximum number of distinct partition tuples.
         max_partitions: usize,
+    },
+
+    /// Invalid Differential Privacy configuration or overflowing noise scale.
+    #[error("invalid differential privacy configuration on column `{column}`: {reason}")]
+    InvalidDpConfig {
+        /// Column name (or link group label).
+        column: String,
+        /// Static validation reason (never embeds raw data).
+        reason: &'static str,
     },
 
     /// Event timestamps profiling exceeded the configured maximum total histogram bin limit.

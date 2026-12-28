@@ -26,6 +26,7 @@ pub mod categorical;
 pub mod character_scramble;
 mod composite_string;
 pub mod constant;
+pub mod continuous;
 mod csprng;
 pub mod date_shift;
 pub mod entity;
@@ -54,6 +55,10 @@ pub use character_scramble::character_scramble_array;
 #[cfg(any(test, feature = "test-support"))]
 pub use character_scramble::character_scramble_str;
 pub use constant::constant_array;
+pub use continuous::{
+    ContinuousCorrelationStat, ContinuousProfile, ContinuousProfileStats, ContinuousProfiler,
+    ContinuousProfilerConfig, continuous_arrays_partitioned,
+};
 pub use date_shift::{
     DEFAULT_REFERENCE_DATE_DAYS, MICROS_PER_DAY, NANOS_PER_DAY, civil_from_days, date_shift_array,
     days_from_civil,
@@ -66,11 +71,12 @@ pub use date_shift::{
 #[cfg(any(test, feature = "test-support"))]
 pub use entity::extract_entity_keys;
 pub use entity::{
-    DOMAIN_CATEGORICAL, DOMAIN_CATEGORICAL_DP, DOMAIN_CHAR_SCRAMBLE, DOMAIN_CUSTOM_CATEGORICAL,
-    DOMAIN_DATE_SHIFT, DOMAIN_EVENT_TIMESTAMPS, DOMAIN_EVENT_TIMESTAMPS_REF, DOMAIN_FAKE,
-    DOMAIN_FAKE_LINKED, DOMAIN_FPE, DOMAIN_NOISE, DOMAIN_RANDOM_NUMBER, DOMAIN_RANDOM_NUMBER_REF,
-    DOMAIN_TOKENIZE, ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG, EntityLinkMap,
-    hmac_sha256_framed,
+    DOMAIN_CATEGORICAL, DOMAIN_CATEGORICAL_DP, DOMAIN_CHAR_SCRAMBLE, DOMAIN_CONTINUOUS,
+    DOMAIN_CONTINUOUS_LINKED, DOMAIN_CONTINUOUS_LINKED_REF, DOMAIN_CONTINUOUS_REF,
+    DOMAIN_CUSTOM_CATEGORICAL, DOMAIN_DATE_SHIFT, DOMAIN_EVENT_TIMESTAMPS,
+    DOMAIN_EVENT_TIMESTAMPS_REF, DOMAIN_FAKE, DOMAIN_FAKE_LINKED, DOMAIN_FPE, DOMAIN_NOISE,
+    DOMAIN_RANDOM_NUMBER, DOMAIN_RANDOM_NUMBER_REF, DOMAIN_TOKENIZE, ENTITY_KEY_ABSENT_TAG,
+    ENTITY_KEY_PRESENT_TAG, EntityLinkMap, hmac_sha256_framed,
 };
 pub use error::{DeidError, Result};
 pub use event_timestamps::{

@@ -18,6 +18,14 @@ export const MIN_CATEGORICAL_DP_MIN_CATEGORY_COUNT = 2;
 export const MAX_CATEGORICAL_DP_MIN_CATEGORY_COUNT = 10000;
 export const MIN_LOWER_ENV_CATEGORICAL_DP_MIN_CATEGORY_COUNT = 15;
 
+const DEFAULT_CONTINUOUS_DP_EPSILON = 1.0;
+const MIN_CONTINUOUS_DP_EPSILON = 0.1;
+const MAX_LOWER_ENV_CONTINUOUS_DP_EPSILON = 2.0;
+
+const DEFAULT_CONTINUOUS_DP_MIN_PARTITION_SIZE = 25;
+const MAX_CONTINUOUS_DP_MIN_PARTITION_SIZE = 10_000;
+const MIN_LOWER_ENV_CONTINUOUS_DP_MIN_PARTITION_SIZE = 25;
+
 /**
  * Returns `true` when `params` enables Differential Privacy on `categorical` with bounds
  * satisfying `lower-env` guardrails (`dp_min_category_count >= 15` and `dp_epsilon <= 2.0`),
@@ -38,13 +46,46 @@ export function isCategoricalDpLowerEnvSafe(params?: TransformParams | null): bo
 }
 
 /**
+ * Returns `true` when `params` enables Differential Privacy on `continuous` with bounds
+ * satisfying `lower-env` guardrails (`epsilon <= 2.0`, `min_partition_size >= 25`, and explicit
+ * finite `min < max` clip bounds with finite `(max - min)^2`), mirroring
+ * `validate_continuous_dp_params` and `is_lower_env_continuous_dp_allowed` in
+ * `crates/unbak-policy/src/model.rs`.
+ */
+export function isContinuousDpLowerEnvSafe(params?: TransformParams | null): boolean {
+  if (params?.differential_privacy !== true) return false;
+  const epsilon = params.epsilon ?? DEFAULT_CONTINUOUS_DP_EPSILON;
+  const minPart = params.min_partition_size ?? DEFAULT_CONTINUOUS_DP_MIN_PARTITION_SIZE;
+  const min = params.min;
+  const max = params.max;
+  if (
+    typeof min !== 'number' ||
+    typeof max !== 'number' ||
+    !Number.isFinite(min) ||
+    !Number.isFinite(max) ||
+    min >= max ||
+    !Number.isFinite((max - min) * (max - min))
+  ) {
+    return false;
+  }
+  return (
+    Number.isFinite(epsilon) &&
+    epsilon >= MIN_CONTINUOUS_DP_EPSILON &&
+    epsilon <= MAX_LOWER_ENV_CONTINUOUS_DP_EPSILON &&
+    Number.isInteger(minPart) &&
+    minPart >= MIN_LOWER_ENV_CONTINUOUS_DP_MIN_PARTITION_SIZE &&
+    minPart <= MAX_CONTINUOUS_DP_MIN_PARTITION_SIZE
+  );
+}
+
+/**
  * Authoritative unconditional lower-env forbidden actions per classification label, mirroring
  * `is_lower_env_action_forbidden` and `forbidden_actions_for_column` in
  * `crates/unbak-server/src/store.rs` and `enforce_lower_env_rule` in
  * `crates/unbak-policy/src/compiler.rs`.
  *
- * Parameter-gated actions (`redact` with `keep_last <= 4` and `categorical` with DP enabled,
- * `dp_min_category_count >= 15`, and `dp_epsilon <= 2.0`) on `phi.direct` /
+ * Parameter-gated actions (`redact` with `keep_last <= 4`, `categorical` with DP enabled,
+ * and `continuous` with DP enabled + explicit `min`/`max`) on `phi.direct` /
  * `free_text_possible_phi` are checked by {@link isLowerEnvActionForbiddenWithParams}.
  */
 export function isLowerEnvActionForbidden(
@@ -71,6 +112,7 @@ export function isLowerEnvActionForbidden(
       action === 'cast' ||
       action === 'noise' ||
       action === 'categorical' ||
+      action === 'continuous' ||
       action === 'find_and_replace' ||
       action === 'event_timestamps'
     );
@@ -92,6 +134,9 @@ export function isLowerEnvActionForbiddenWithParams(
   if (environment !== 'lower-env' || !label) return false;
   if (action === 'categorical' && (label === 'phi.direct' || label === 'free_text_possible_phi')) {
     return !isCategoricalDpLowerEnvSafe(transformParams);
+  }
+  if (action === 'continuous' && (label === 'phi.direct' || label === 'free_text_possible_phi')) {
+    return !isContinuousDpLowerEnvSafe(transformParams);
   }
   return false;
 }
@@ -192,6 +237,11 @@ export function getLowerEnvForbiddenActionReason(
     return label === 'secret'
       ? 'Blocked in lower-env: resampling can leak real secrets'
       : 'Blocked in lower-env: categorical on PHI requires Differential Privacy (min category count ≥ 15, ε ≤ 2.0)';
+  }
+  if (action === 'continuous') {
+    return label === 'secret'
+      ? 'Blocked in lower-env: continuous synthesis is not allowed for secret'
+      : 'Blocked in lower-env: enable Differential privacy (epsilon <= 2.0, min_partition_size >= 25, explicit min/max) for continuous on direct PHI';
   }
   const labelText = label ?? 'sensitive';
   return `Blocked in lower-env: \`${action}\` is not allowed for ${labelText}`;

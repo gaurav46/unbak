@@ -1358,6 +1358,7 @@
           "template",
           "algebraic",
           "cross_table_sum",
+          "continuous",
           "event_timestamps"
         ],
         "type": "string"
@@ -1440,6 +1441,16 @@
           },
           "column": {
             "type": "string"
+          },
+          "continuous_summary": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ContinuousDistributionPreviewSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "dp_summary": {
             "anyOf": [
@@ -2098,6 +2109,81 @@
           "status",
           "total_latency_ms",
           "steps"
+        ],
+        "type": "object"
+      },
+      "ContinuousCorrelationSummary": {
+        "properties": {
+          "column_a": {
+            "type": "string"
+          },
+          "column_b": {
+            "type": "string"
+          },
+          "correlation": {
+            "maximum": 1.0,
+            "minimum": -1.0,
+            "type": "number"
+          }
+        },
+        "required": [
+          "column_a",
+          "column_b",
+          "correlation"
+        ],
+        "type": "object"
+      },
+      "ContinuousDistributionPreviewSummary": {
+        "properties": {
+          "correlations": {
+            "items": {
+              "$ref": "#/components/schemas/ContinuousCorrelationSummary"
+            },
+            "type": "array"
+          },
+          "differential_privacy": {
+            "type": "boolean"
+          },
+          "epsilon": {
+            "maximum": 10.0,
+            "minimum": 0.1,
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "max_partitions": {
+            "maximum": 10000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "mean": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "observed_partitions": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "std_dev": {
+            "minimum": 0,
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "suppressed_partitions": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "observed_partitions",
+          "max_partitions",
+          "suppressed_partitions",
+          "differential_privacy"
         ],
         "type": "object"
       },
@@ -10705,6 +10791,14 @@
               "null"
             ]
           },
+          "epsilon": {
+            "maximum": 10.0,
+            "minimum": 0.1,
+            "type": [
+              "number",
+              "null"
+            ]
+          },
           "expression": {
             "maxLength": 4096,
             "type": [
@@ -10818,6 +10912,14 @@
           "min": {
             "type": [
               "number",
+              "null"
+            ]
+          },
+          "min_partition_size": {
+            "maximum": 10000,
+            "minimum": 2,
+            "type": [
+              "integer",
               "null"
             ]
           },
