@@ -1021,7 +1021,7 @@ export function AppShell({
               ? headerSearchButtonRef
               : commandPaletteOrigin === 'desktop'
                 ? desktopSearchButtonRef
-                : undefined
+                : commandPaletteShortcutTriggerRef
           }
           onReset={() => {
             GlobalCommandPalette.reset();
@@ -1040,7 +1040,7 @@ export function AppShell({
                   ? headerSearchButtonRef
                   : commandPaletteOrigin === 'desktop'
                     ? desktopSearchButtonRef
-                    : undefined
+                    : commandPaletteShortcutTriggerRef
               }
               restoreFocusRef={commandPaletteRestoreFocusRef}
             />

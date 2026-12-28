@@ -431,13 +431,7 @@ export function IncrementalTableModeConfig({
     if (!activePipeline) return;
     const trimmedValue = draftWatermarkValue.trim();
     if (!trimmedValue) {
-      const msg = 'Enter a watermark value before saving.';
-      setEditorError(msg);
-      setResetMessage({
-        contextKey: activeContextKey,
-        tone: 'error',
-        text: msg,
-      });
+      setEditorError('Enter a watermark value before saving.');
       watermarkInputRef.current?.focus();
       return;
     }
@@ -461,6 +455,7 @@ export function IncrementalTableModeConfig({
       if (!isMountedRef.current || activeContextKeyRef.current !== requestContextKey) {
         return;
       }
+      restoreEditFocusRef.current = true;
       setEditingContextKey(null);
       setDraftWatermarkReason('');
       setResetMessage({
@@ -472,13 +467,7 @@ export function IncrementalTableModeConfig({
       if (!isMountedRef.current || activeContextKeyRef.current !== requestContextKey) {
         return;
       }
-      const msg = errorMessage(err, 'Failed to update table watermark.');
-      setEditorError(msg);
-      setResetMessage({
-        contextKey: requestContextKey,
-        tone: 'error',
-        text: msg,
-      });
+      setEditorError(errorMessage(err, 'Failed to update table watermark.'));
       watermarkInputRef.current?.focus();
     }
   };

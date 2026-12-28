@@ -5298,14 +5298,19 @@ export const handlers: HttpHandler[] = [
     const blockingPolicies = state.policies
       .filter((p) => p.connection_id === id)
       .map((p) => (p.archived_at ? `${p.name} (archived)` : p.name))
-      .sort((a, b) => a.localeCompare(b));
+      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     if (blockingPolicies.length > 0) {
-      const summary =
-        blockingPolicies.length <= 3
-          ? blockingPolicies.join(', ')
-          : `${blockingPolicies.slice(0, 3).join(', ')}, +${blockingPolicies.length - 3} more`;
+      if (hasPermission(caller, 'catalog:read')) {
+        const summary =
+          blockingPolicies.length <= 3
+            ? blockingPolicies.join(', ')
+            : `${blockingPolicies.slice(0, 3).join(', ')}, +${blockingPolicies.length - 3} more`;
+        throw conflict(
+          `connection \`${conn.name}\` is referenced by ${blockingPolicies.length} policy(ies) (${summary}) and cannot be deleted`,
+        );
+      }
       throw conflict(
-        `connection \`${conn.name}\` is referenced by ${blockingPolicies.length} policy(ies) (${summary}) and cannot be deleted`,
+        `connection \`${conn.name}\` is referenced by ${blockingPolicies.length} policy(ies) and cannot be deleted`,
       );
     }
     const leasedDiscoveryCount = state.discoveryJobs.filter(
@@ -5505,14 +5510,19 @@ export const handlers: HttpHandler[] = [
     const blockingPolicies = state.policies
       .filter((p) => p.sink_id === id)
       .map((p) => (p.archived_at ? `${p.name} (archived)` : p.name))
-      .sort((a, b) => a.localeCompare(b));
+      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     if (blockingPolicies.length > 0) {
-      const summary =
-        blockingPolicies.length <= 3
-          ? blockingPolicies.join(', ')
-          : `${blockingPolicies.slice(0, 3).join(', ')}, +${blockingPolicies.length - 3} more`;
+      if (hasPermission(caller, 'catalog:read')) {
+        const summary =
+          blockingPolicies.length <= 3
+            ? blockingPolicies.join(', ')
+            : `${blockingPolicies.slice(0, 3).join(', ')}, +${blockingPolicies.length - 3} more`;
+        throw conflict(
+          `sink \`${sink.name}\` is referenced by ${blockingPolicies.length} policy(ies) (${summary}) and cannot be deleted`,
+        );
+      }
       throw conflict(
-        `sink \`${sink.name}\` is referenced by ${blockingPolicies.length} policy(ies) (${summary}) and cannot be deleted`,
+        `sink \`${sink.name}\` is referenced by ${blockingPolicies.length} policy(ies) and cannot be deleted`,
       );
     }
     state.sinks.splice(idx, 1);
@@ -11308,6 +11318,9 @@ export const handlers: HttpHandler[] = [
       if (!rawValue) {
         throw badRequest('watermark_value must be non-empty');
       }
+      if (Array.from(rawValue).length > 128) {
+        throw badRequest('watermark_value must be at most 128 characters');
+      }
       const rawReason = typeof req?.reason === 'string' ? req.reason.trim() : '';
       if (rawReason.length > 500) {
         throw badRequest('reason must be at most 500 characters');
@@ -11339,16 +11352,10 @@ export const handlers: HttpHandler[] = [
             ?.tables.find((t) => t.schema_name === schemaName && t.table_name === tableName)
         : undefined;
 
-      let watermarkColumn = tableRule?.incremental?.watermark_column?.trim() || '';
-      if (!watermarkColumn && existing) {
-        watermarkColumn = existing.watermark_column;
-      }
-      if (!watermarkColumn && catalogTable) {
-        const candidate =
-          catalogTable.columns.find((c) => /^(timestamp|date)/i.test(c.logical_type.trim())) ??
-          catalogTable.columns.find((c) => /^(int|uint)/i.test(c.logical_type.trim()));
-        watermarkColumn = candidate?.name ?? '';
-      }
+      const watermarkColumn =
+        tableRule?.mode === 'incremental'
+          ? (tableRule.incremental?.watermark_column?.trim() ?? '')
+          : '';
       if (!watermarkColumn) {
         throw badRequest(
           `table \`${schemaName}.${tableName}\` is not configured in incremental mode`,
@@ -11374,12 +11381,26 @@ export const handlers: HttpHandler[] = [
         normalizedType === 'uint8' ||
         normalizedType === 'tinyint'
       ) {
+        const range =
+          normalizedType === 'int8'
+            ? { min: -128n, max: 127n, label: '8-bit signed integer' }
+            : normalizedType === 'int16'
+              ? { min: -32768n, max: 32767n, label: '16-bit signed integer' }
+              : normalizedType === 'int32' || normalizedType === 'int'
+                ? { min: -2147483648n, max: 2147483647n, label: '32-bit signed integer' }
+                : normalizedType === 'uint8' || normalizedType === 'tinyint'
+                  ? { min: 0n, max: 255n, label: '8-bit unsigned integer' }
+                  : {
+                      min: -9223372036854775808n,
+                      max: 9223372036854775807n,
+                      label: '64-bit integer',
+                    };
         if (!/^[+-]?\d+$/.test(rawValue)) {
-          throw badRequest('watermark_value must be a valid 64-bit integer');
+          throw badRequest(`watermark_value must be a valid ${range.label}`);
         }
         const parsed = BigInt(rawValue);
-        if (parsed < -9223372036854775808n || parsed > 9223372036854775807n) {
-          throw badRequest('watermark_value must be a valid 64-bit integer');
+        if (parsed < range.min || parsed > range.max) {
+          throw badRequest(`watermark_value must be a valid ${range.label}`);
         }
         canonicalValue = parsed.toString();
       } else if (normalizedType === 'date32' || normalizedType === 'date') {

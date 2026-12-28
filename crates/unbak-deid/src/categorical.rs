@@ -129,10 +129,19 @@ fn encode_partition_key_into(
 /// Batch-level pre-encoded framed partition keys stored in one flat byte buffer with per-row
 /// offsets, enabling reuse across multiple categorical columns and conditional slices sharing the
 /// same `partition_by` columns.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct EncodedPartitionKeys {
     bytes: Vec<u8>,
     offsets: Vec<usize>,
+}
+
+impl std::fmt::Debug for EncodedPartitionKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EncodedPartitionKeys")
+            .field("row_count", &self.len())
+            .field("byte_len", &self.bytes.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl EncodedPartitionKeys {
@@ -779,7 +788,19 @@ pub(crate) fn categorical_array_with_profile(
             rng,
         );
     }
-    if row_indices.is_none() {
+    if let Some(indices) = row_indices {
+        if let Some(encoded) = encoded_partitions {
+            if let Some(&max_idx) = indices.iter().max() {
+                if max_idx >= encoded.len() {
+                    return Err(DeidError::LengthMismatch {
+                        column: column.to_owned(),
+                        expected: max_idx.saturating_add(1),
+                        actual: encoded.len(),
+                    });
+                }
+            }
+        }
+    } else {
         if let Some(keys) = entity_keys {
             keys.validate_len(column, array.len(), None)?;
         }

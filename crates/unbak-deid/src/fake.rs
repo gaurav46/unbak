@@ -504,7 +504,7 @@ pub(crate) struct LinkedFakeSeedCacheKey<'a> {
 /// all-zero digest can never trigger a false cache miss.
 #[derive(Default)]
 pub(crate) struct LinkedFakeSeedCache {
-    seeds: HashMap<ZeroizingKey, Zeroizing<[u8; 32]>>,
+    seeds: HashMap<ZeroizingKey, Box<Zeroizing<[u8; 32]>>>,
 }
 
 impl fmt::Debug for LinkedFakeSeedCache {
@@ -521,12 +521,12 @@ impl LinkedFakeSeedCache {
     }
 
     pub(crate) fn get(&self, entity_key: &str) -> Option<[u8; 32]> {
-        self.seeds.get(entity_key).map(|seed| **seed)
+        self.seeds.get(entity_key).map(|seed| ***seed)
     }
 
     pub(crate) fn insert(&mut self, entity_key: &str, seed: [u8; 32]) {
         self.seeds
-            .insert(ZeroizingKey::new(entity_key), Zeroizing::new(seed));
+            .insert(ZeroizingKey::new(entity_key), Box::new(Zeroizing::new(seed)));
     }
 }
 

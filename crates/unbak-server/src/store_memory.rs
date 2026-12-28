@@ -184,6 +184,7 @@ use crate::store::{
 type TransformPresetConfigSnapshot = (ColumnAction, Option<String>, Option<TransformParams>);
 
 const MAX_WATERMARK_OVERRIDE_REASON_LEN: usize = 500;
+const MAX_WATERMARK_VALUE_LEN: usize = 128;
 
 fn parse_watermark_logical_type(raw: &str) -> Option<LogicalType> {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -230,12 +231,20 @@ fn parse_watermark_timestamp(trimmed: &str) -> Result<Timestamp> {
 fn canonicalize_watermark_value(raw: &str, logical_type: &LogicalType) -> Result<String> {
     let trimmed = raw.trim();
     match logical_type {
-        LogicalType::Int8
-        | LogicalType::Int16
-        | LogicalType::Int32
-        | LogicalType::Int64
-        | LogicalType::UInt8 => trimmed.parse::<i64>().map(|v| v.to_string()).map_err(|_| {
+        LogicalType::Int8 => trimmed.parse::<i8>().map(|v| v.to_string()).map_err(|_| {
+            ServerError::BadRequest("watermark_value must be a valid 8-bit signed integer".to_owned())
+        }),
+        LogicalType::Int16 => trimmed.parse::<i16>().map(|v| v.to_string()).map_err(|_| {
+            ServerError::BadRequest("watermark_value must be a valid 16-bit signed integer".to_owned())
+        }),
+        LogicalType::Int32 => trimmed.parse::<i32>().map(|v| v.to_string()).map_err(|_| {
+            ServerError::BadRequest("watermark_value must be a valid 32-bit signed integer".to_owned())
+        }),
+        LogicalType::Int64 => trimmed.parse::<i64>().map(|v| v.to_string()).map_err(|_| {
             ServerError::BadRequest("watermark_value must be a valid 64-bit integer".to_owned())
+        }),
+        LogicalType::UInt8 => trimmed.parse::<u8>().map(|v| v.to_string()).map_err(|_| {
+            ServerError::BadRequest("watermark_value must be a valid 8-bit unsigned integer".to_owned())
         }),
         LogicalType::Date32 => {
             let date: Date = trimmed.parse().map_err(|_| {
@@ -1249,9 +1258,15 @@ fn format_blocking_policy_conflict(
     resource_kind: &str,
     resource_name: &str,
     mut blocking_policies: Vec<String>,
+    include_names: bool,
 ) -> ServerError {
-    blocking_policies.sort();
     let total = blocking_policies.len();
+    if !include_names {
+        return ServerError::Conflict(format!(
+            "{resource_kind} `{resource_name}` is referenced by {total} policy(ies) and cannot be deleted"
+        ));
+    }
+    blocking_policies.sort();
     let summary = if total <= MAX_CONFLICT_POLICY_NAMES {
         blocking_policies.join(", ")
     } else {
@@ -15719,6 +15734,7 @@ impl MetadataStore for InMemoryStore {
                     "connection",
                     &existing.name,
                     blocking_policies,
+                    actor.has_permission(Permission::CatalogRead),
                 ));
             }
             let now = Timestamp::now();
@@ -16011,6 +16027,7 @@ impl MetadataStore for InMemoryStore {
                     "sink",
                     &existing.name,
                     blocking_policies,
+                    actor.has_permission(Permission::CatalogRead),
                 ));
             }
             guard.sinks.remove(&sink_id);
@@ -25119,6 +25136,11 @@ impl MetadataStore for InMemoryStore {
             return Err(ServerError::BadRequest(
                 "watermark_value must be non-empty".to_owned(),
             ));
+        }
+        if raw_value.chars().count() > MAX_WATERMARK_VALUE_LEN {
+            return Err(ServerError::BadRequest(format!(
+                "watermark_value must be at most {MAX_WATERMARK_VALUE_LEN} characters"
+            )));
         }
         let normalized_reason = req
             .reason
