@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useCallback, useId, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
   Calculator,
@@ -9,7 +9,6 @@ import {
   Sigma,
   X,
 } from 'lucide-react';
-import { previewPolicyColumns } from '../api/hooks';
 import type {
   AlgebraicNullPolicy,
   CatalogColumn,
@@ -19,8 +18,6 @@ import type {
   EmptyGroupFallback,
   PolicyColumnRule,
   PolicyEnvironment,
-  PolicyPreviewRequest,
-  PolicyPreviewResponse,
   PolicyTableRule,
   PolicyVirtualForeignKey,
   PreviewSampleSource,
@@ -39,6 +36,7 @@ import { ScrollableRegion } from './ScrollableRegion';
 import { SlideOverDrawer } from './SlideOverDrawer';
 import { Tabs, type TabItem } from './Tabs';
 import { UnsavedChangesDialog } from './UnsavedChangesDialog';
+import { useColumnPreview } from './useColumnPreview';
 
 export interface NumericRuleDrawerProps {
   policyId: string;
@@ -70,26 +68,7 @@ interface DiscoveredJoinOption {
   label: string;
 }
 
-interface PreviewState {
-  dataKey: string | null;
-  rows: PolicyPreviewResponse['rows'] | null;
-  sampleSource: PreviewSampleSource | null;
-  warnings: string[];
-  error: string | null;
-  fetching: boolean;
-}
-
-const INITIAL_PREVIEW: PreviewState = {
-  dataKey: null,
-  rows: null,
-  sampleSource: null,
-  warnings: [],
-  error: null,
-  fetching: false,
-};
-
 const OPERATORS: readonly string[] = ['+', '-', '*', '/', '(', ')'];
-const PREVIEW_DEBOUNCE_MS = 280;
 const EMPTY_STRING_LIST: string[] = [];
 
 interface ChildNumericColumnOption {
@@ -327,8 +306,6 @@ export function NumericRuleDrawer({
   const [preserveNulls, setPreserveNulls] = useState<boolean>(initPreserveNulls);
 
   const [unsavedOpen, setUnsavedOpen] = useState(false);
-  const [previewRefreshNonce, setPreviewRefreshNonce] = useState(0);
-  const [previewState, setPreviewState] = useState<PreviewState>(INITIAL_PREVIEW);
 
   // Distinct child tables available for Cross-Table Sum dropdown.
   const childTableOptions = useMemo(() => {
@@ -468,116 +445,31 @@ export function NumericRuleDrawer({
         algebraicOnNull !== initAlgOnNull ||
         onDivideByZero !== initDivZero);
 
-  // Build preview payload
-  const previewDraftKey = useMemo(
-    () =>
-      JSON.stringify({
-        mode,
-        childTable,
-        effectiveChildColumn,
-        childKeyColumns,
-        parentKeyColumns,
-        onEmptyGroup,
-        expression,
-        algebraicOnNull,
-        onDivideByZero,
-        preserveNulls,
-        previewRefreshNonce,
-      }),
-    [
-      mode,
-      childTable,
-      effectiveChildColumn,
-      childKeyColumns,
-      parentKeyColumns,
-      onEmptyGroup,
-      expression,
-      algebraicOnNull,
-      onDivideByZero,
-      preserveNulls,
-      previewRefreshNonce,
-    ],
-  );
-
-  useEffect(() => {
-    if (!canPreview || !isValid) return;
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => {
-      void (async () => {
-        setPreviewState({
-          ...INITIAL_PREVIEW,
-          fetching: true,
-        });
-        try {
-          const draftParams: TransformParams =
-            mode === 'cross_table_sum'
-              ? {
-                  child_table: childTable,
-                  child_column: effectiveChildColumn,
-                  child_key_columns: childKeyColumns,
-                  parent_key_columns: parentKeyColumns,
-                  ...(foreignKeyName ? { foreign_key_name: foreignKeyName } : {}),
-                  on_empty_group: onEmptyGroup,
-                  preserve_nulls: preserveNulls,
-                }
-              : {
-                  expression,
-                  algebraic_on_null: algebraicOnNull,
-                  on_divide_by_zero: onDivideByZero,
-                  preserve_nulls: preserveNulls,
-                };
-
-          const updatedCols = tableRule.columns.map((c) =>
-            c.column === columnRule.column
-              ? { ...c, action: mode, transform_params: draftParams }
-              : c,
-          );
-          const req: PolicyPreviewRequest = {
-            snapshot_id: snapshotId,
-            table_rule: {
-              ...tableRule,
-              columns: updatedCols,
-            },
-            column: columnRule.column,
-            use_unmasked: false,
+  const previewColumnRule: PolicyColumnRule = useMemo(() => {
+    const draftParams: TransformParams =
+      mode === 'cross_table_sum'
+        ? {
+            child_table: childTable,
+            child_column: effectiveChildColumn,
+            child_key_columns: childKeyColumns,
+            parent_key_columns: parentKeyColumns,
+            ...(foreignKeyName ? { foreign_key_name: foreignKeyName } : {}),
+            on_empty_group: onEmptyGroup,
+            preserve_nulls: preserveNulls,
+          }
+        : {
+            expression,
+            algebraic_on_null: algebraicOnNull,
+            on_divide_by_zero: onDivideByZero,
+            preserve_nulls: preserveNulls,
           };
-          const resp = await previewPolicyColumns(policyId, req, controller.signal);
-          if (!controller.signal.aborted) {
-            const targetColResult = (resp.columns ?? []).find(
-              (c) => c.column === columnRule.column,
-            );
-            setPreviewState({
-              dataKey: previewDraftKey,
-              rows: resp.rows ?? [],
-              sampleSource: resp.sample_source ?? null,
-              warnings: targetColResult?.warnings ?? [],
-              error: null,
-              fetching: false,
-            });
-          }
-        } catch (err) {
-          if (!controller.signal.aborted) {
-            setPreviewState({
-              dataKey: previewDraftKey,
-              rows: null,
-              sampleSource: null,
-              warnings: [],
-              error: err instanceof Error ? err.message : 'Preview unavailable',
-              fetching: false,
-            });
-          }
-        }
-      })();
-    }, PREVIEW_DEBOUNCE_MS);
-
-    return () => {
-      window.clearTimeout(timer);
-      controller.abort();
-      setPreviewState(INITIAL_PREVIEW);
+    return {
+      ...columnRule,
+      action: mode,
+      transform_params: draftParams,
     };
   }, [
-    canPreview,
-    isValid,
+    columnRule,
     mode,
     childTable,
     effectiveChildColumn,
@@ -589,17 +481,27 @@ export function NumericRuleDrawer({
     algebraicOnNull,
     onDivideByZero,
     preserveNulls,
+  ]);
+
+  const {
+    preview,
+    columnResult,
+    error: previewError,
+    isFetching: isPreviewFetching,
+    isCurrent: hasCurrentPreview,
+    refreshNow,
+  } = useColumnPreview({
     policyId,
     snapshotId,
     tableRule,
-    columnRule.column,
-    previewDraftKey,
-  ]);
+    columnRule: previewColumnRule,
+    includeSiblingColumns: true,
+    enabled: canPreview && isValid,
+  });
 
   const handleModeChange = (nextMode: NumericRuleMode) => {
     if (!editable || nextMode === mode) return;
     setMode(nextMode);
-    setPreviewState(INITIAL_PREVIEW);
   };
 
   const handleChildTableChange = (nextChildTable: string) => {
@@ -768,14 +670,18 @@ export function NumericRuleDrawer({
   const warningMessage =
     activeWarnings.length > 0 && activeErrors.length === 0 ? activeWarnings.join(' ') : null;
 
-  const hasCurrentPreview = canPreview && isValid && previewState.dataKey === previewDraftKey;
-  const activePreviewError = hasCurrentPreview ? previewState.error : null;
+  const activePreviewError =
+    hasCurrentPreview && previewError !== null
+      ? previewError instanceof Error
+        ? previewError.message
+        : 'Preview unavailable'
+      : null;
   const visiblePreviewRows =
-    hasCurrentPreview && activePreviewError === null ? (previewState.rows ?? []) : null;
+    hasCurrentPreview && activePreviewError === null ? (preview?.rows ?? []) : null;
   const activePreviewWarnings =
-    hasCurrentPreview && activePreviewError === null ? previewState.warnings : [];
+    hasCurrentPreview && activePreviewError === null ? (columnResult?.warnings ?? []) : [];
   const activeSampleSource =
-    hasCurrentPreview && activePreviewError === null ? previewState.sampleSource : null;
+    hasCurrentPreview && activePreviewError === null ? (preview?.sample_source ?? null) : null;
   const hasCrossTableOmittedWarning =
     mode === 'cross_table_sum' && activePreviewWarnings.some(isCrossTableSumOmittedWarning);
   const hasPrimaryKeyCell =
@@ -788,7 +694,7 @@ export function NumericRuleDrawer({
   const previewHeaderStatus = formatPreviewHeaderStatus({
     canPreview,
     isValid,
-    fetching: previewState.fetching,
+    fetching: isPreviewFetching,
     hasCurrentPreview,
     error: activePreviewError,
     sampleSource: activeSampleSource,
@@ -1349,14 +1255,14 @@ export function NumericRuleDrawer({
         {/* Sticky footer */}
         <div className="flex items-center justify-between border-t border-outline bg-white px-5 py-3.5">
           <SoftDisabledButton
-            pending={previewState.fetching}
+            pending={isPreviewFetching}
             disabled={!canPreview || !isValid}
             pendingAriaLabel="Refreshing preview"
-            onClick={() => setPreviewRefreshNonce((n) => n + 1)}
+            onClick={refreshNow}
             className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-800 transition-colors hover:text-emerald-950"
           >
             <RefreshCw
-              className={`h-3.5 w-3.5 ${previewState.fetching ? 'animate-spin' : ''}`}
+              className={`h-3.5 w-3.5 ${isPreviewFetching ? 'animate-spin' : ''}`}
               aria-hidden="true"
             />
             Refresh preview
