@@ -5641,11 +5641,17 @@ pub struct UpdatePipelineScheduleRequest {
 
 /// Outcome recorded by the scheduler timeout watchdog when an active run or leased partition
 /// exceeds its configured pipeline timeout.
+///
+/// Both variants carry lightweight top-level [`Run`] snapshots with `run.partitions` left empty
+/// (matching the unhydrated representation stored in the metadata store), because watchdog
+/// consumers only read top-level run metadata and the affected partition is provided directly in
+/// [`TimeoutWatchdogOutcome::PartitionTimedOut::partition`].
 #[derive(Debug, Clone)]
 pub enum TimeoutWatchdogOutcome {
     /// An active run exceeded its pipeline's `run_timeout_secs` and transitioned to `Failed`.
     RunTimedOut {
-        /// Updated run snapshot (`status == RunStatus::Failed`, `failure_reason` populated).
+        /// Updated top-level run snapshot (`status == RunStatus::Failed`, `failure_reason`
+        /// populated, `partitions` intentionally empty).
         run: Run,
         /// Owning pipeline snapshot, if still present.
         pipeline: Option<Pipeline>,
@@ -5660,7 +5666,7 @@ pub enum TimeoutWatchdogOutcome {
     PartitionTimedOut {
         /// Updated partition snapshot (`Pending` if retrying, `Failed` if attempts exhausted).
         partition: Box<RunPartition>,
-        /// Updated parent run snapshot.
+        /// Updated top-level parent run snapshot (`partitions` intentionally empty).
         run: Run,
         /// Owning pipeline snapshot, if still present.
         pipeline: Option<Pipeline>,
