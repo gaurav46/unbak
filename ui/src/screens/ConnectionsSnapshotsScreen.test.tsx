@@ -2007,9 +2007,7 @@ describe('ConnectionsSnapshotsScreen', () => {
     await user.click(noNewShowAll);
 
     await waitFor(() => {
-      expect(
-        screen.queryByRole('button', { name: /show all snapshots for no-new-rows-source/i }),
-      ).not.toBeInTheDocument();
+      expect(noNewShowAll).not.toBeInTheDocument();
     });
     await waitFor(() => {
       expect(noNewHeading).toHaveFocus();

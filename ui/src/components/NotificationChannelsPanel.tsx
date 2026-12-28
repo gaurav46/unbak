@@ -4085,11 +4085,8 @@ export function NotificationChannelsPanel({
                               <OutlinedButton
                                 size="sm"
                                 pending={isRetrying}
-                                aria-label={
-                                  isRetrying
-                                    ? `Retrying delivery ${shortDeliveryId}`
-                                    : `Retry delivery ${shortDeliveryId}`
-                                }
+                                aria-label={`Retry delivery ${shortDeliveryId}`}
+                                pendingAriaLabel={`Retrying… delivery ${shortDeliveryId}`}
                                 onClick={() => void handleRetryDelivery(delivery)}
                               >
                                 <RotateCcw

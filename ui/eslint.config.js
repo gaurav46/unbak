@@ -30,13 +30,13 @@ const NO_LABEL_ARIA_LABEL_RULE = {
 const NO_STATIC_PENDING_ARIA_LABEL_RULES = [
   {
     selector:
-      'JSXOpeningElement[name.name="ActionButton"]:has(JSXAttribute[name.name="pendingLabel"]):not(:has(JSXAttribute[name.name="pendingAriaLabel"])) > JSXAttribute[name.name="aria-label"]:matches([value.type="Literal"], [value.expression.type="Identifier"], [value.expression.type="Literal"], [value.expression.type="TemplateLiteral"], [value.expression.type="MemberExpression"])',
+      'JSXOpeningElement[name.name="ActionButton"]:has(JSXAttribute[name.name="pendingLabel"]):not(:has(JSXAttribute[name.name="pendingAriaLabel"])) > JSXAttribute[name.name="aria-label"]:not([value.expression.type="ConditionalExpression"])',
     message:
       'Pass `pendingAriaLabel` on ActionButton whenever both `pendingLabel` and a static `aria-label` are set so the accessible name stays in sync with the visible pending label (WCAG 2.2 SC 2.5.3).',
   },
   {
     selector:
-      'JSXOpeningElement[name.name="InlineConfirmAction"]:has(JSXAttribute[name.name="confirmPendingLabel"]):not(:has(JSXAttribute[name.name="confirmPendingAriaLabel"])) > JSXAttribute[name.name="confirmAriaLabel"]:matches([value.type="Literal"], [value.expression.type="Identifier"], [value.expression.type="Literal"], [value.expression.type="TemplateLiteral"], [value.expression.type="MemberExpression"])',
+      'JSXOpeningElement[name.name="InlineConfirmAction"]:has(JSXAttribute[name.name="confirmPendingLabel"]):not(:has(JSXAttribute[name.name="confirmPendingAriaLabel"])) > JSXAttribute[name.name="confirmAriaLabel"]:not([value.expression.type="ConditionalExpression"])',
     message:
       'Pass `confirmPendingAriaLabel` on InlineConfirmAction whenever both `confirmPendingLabel` and a static `confirmAriaLabel` are set so the accessible name stays in sync with the visible pending label (WCAG 2.2 SC 2.5.3).',
   },
