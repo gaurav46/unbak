@@ -151,7 +151,7 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
   includes WAL configuration (`replication_slot` and `publication_name`), PostgreSQL `Read Access`
   probes invoke `probe_postgres_wal_prerequisites` to validate `replication_slot` and
   `publication_name` identifiers, verify `SHOW wal_level` equals `logical`, confirm the role has
-  `REPLICATION` privilege (or superuser), and verify `pg_publication` membership.
+  `REPLICATION` privilege (or superuser), and verify `pg_publication` existence.
 - **Connection credential secret formats (`connection_credential`):** `ProbeCredentials::from_secret_bytes`
   accepts either a structured JSON object (produced automatically by the UI's `ConnectionCredentialFields`
   subform before browser `ML-KEM-768` sealing) or a plain-text string for single-token / legacy secrets:
