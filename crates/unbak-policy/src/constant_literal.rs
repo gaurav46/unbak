@@ -141,8 +141,11 @@ pub fn parse_temporal_bounds_for_type(
 /// Parse and validate `[start, end)` bounds when the column's concrete temporal [`LogicalType`]
 /// is not statically known (e.g., semi-structured JSON/XML leaf rules or catalog-free API validation).
 ///
-/// Tries `Date32`, `Time64Nanosecond`, `TimestampMicrosecond`, and `TimestampNanosecond` in order
-/// and requires both literals to parse as the same temporal kind with `start < end`.
+/// Tries `Date32`, `Time64Nanosecond`, and timestamps (`TimestampNanosecond` before
+/// `TimestampMicrosecond` when either literal specifies more than 6 fractional digits so
+/// sub-microsecond bounds are not silently truncated; otherwise `TimestampMicrosecond` before
+/// `TimestampNanosecond`) and requires both literals to parse as the same temporal kind with
+/// `start < end`.
 ///
 /// # Errors
 /// Returns an actionable, cell-value-free description when neither literal parses as a matching
@@ -156,12 +159,24 @@ pub fn parse_temporal_bounds_any(
     if start_trimmed.is_empty() || end_trimmed.is_empty() {
         return Err("both `start_timestamp` and `end_timestamp` must be non-empty".to_owned());
     }
-    for ty in [
-        LogicalType::Date32,
-        LogicalType::Time64Nanosecond,
-        LogicalType::TimestampMicrosecond,
-        LogicalType::TimestampNanosecond,
-    ] {
+    let prefer_nanos =
+        has_sub_microsecond_precision(start_trimmed) || has_sub_microsecond_precision(end_trimmed);
+    let candidate_types = if prefer_nanos {
+        [
+            LogicalType::Date32,
+            LogicalType::Time64Nanosecond,
+            LogicalType::TimestampNanosecond,
+            LogicalType::TimestampMicrosecond,
+        ]
+    } else {
+        [
+            LogicalType::Date32,
+            LogicalType::Time64Nanosecond,
+            LogicalType::TimestampMicrosecond,
+            LogicalType::TimestampNanosecond,
+        ]
+    };
+    for ty in candidate_types {
         if let (Ok(s), Ok(e)) = (
             parse_constant_literal(&ty, start_trimmed),
             parse_constant_literal(&ty, end_trimmed),
@@ -221,9 +236,16 @@ pub fn parse_temporal_bounds_any(
         }
     }
     Err(
-        "expected matching ISO 8601 date (`YYYY-MM-DD`), time (`HH:MM:SS[.fraction]`), or timestamp (`YYYY-MM-DDTHH:MM:SS[.fraction][Z]`) literals"
+        "expected matching ISO 8601 date (`YYYY-MM-DD`), time (`HH:MM:SS[.fraction]`), or timestamp (`YYYY-MM-DDTHH:MM:SS[.fraction][Z|±HH:MM]`) literals"
             .to_owned(),
     )
+}
+
+fn has_sub_microsecond_precision(raw: &str) -> bool {
+    let Some((_, after_dot)) = raw.split_once('.') else {
+        return false;
+    };
+    after_dot.bytes().take_while(u8::is_ascii_digit).count() > 6
 }
 
 /// Parse and validate a constant literal string against `logical_type`.
@@ -560,27 +582,156 @@ fn parse_subsecond_nanos(frac: &str) -> std::result::Result<i64, String> {
     Ok(nanos)
 }
 
+fn parse_tz_offset_secs(raw: &str, sign: i64) -> std::result::Result<i64, String> {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 5 || bytes[2] != b':' {
+        return Err("invalid timezone offset in timestamp literal (expected ±HH:MM)".to_owned());
+    }
+    let h_s = &raw[..2];
+    let m_s = &raw[3..];
+    if !h_s.bytes().all(|b| b.is_ascii_digit()) || !m_s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid timezone offset in timestamp literal (expected ±HH:MM)".to_owned());
+    }
+    let off_h: i64 = h_s
+        .parse()
+        .map_err(|_| "invalid timezone offset hour in timestamp literal".to_owned())?;
+    let off_m: i64 = m_s
+        .parse()
+        .map_err(|_| "invalid timezone offset minute in timestamp literal".to_owned())?;
+    if !(0..24).contains(&off_h) || !(0..60).contains(&off_m) {
+        return Err("out-of-range timezone offset in timestamp literal".to_owned());
+    }
+    Ok(sign * (off_h * 3600 + off_m * 60))
+}
+
 fn parse_timestamp(raw: &str, nanos_precision: bool) -> std::result::Result<i64, String> {
-    let stripped = raw
-        .strip_suffix('Z')
-        .or_else(|| raw.strip_suffix('z'))
-        .unwrap_or(raw);
-    let (date_s, time_s) = stripped
+    let (date_s, time_and_tz) = raw
         .split_once('T')
-        .or_else(|| stripped.split_once('t'))
-        .or_else(|| stripped.split_once(' '))
+        .or_else(|| raw.split_once('t'))
+        .or_else(|| raw.split_once(' '))
         .ok_or_else(|| {
-            "expected timestamp literal in YYYY-MM-DDTHH:MM:SS[.fraction][Z] format".to_owned()
+            "expected timestamp literal in YYYY-MM-DDTHH:MM:SS[.fraction][Z|±HH:MM] format"
+                .to_owned()
         })?;
+    let (time_s, offset_secs) = if let Some(t) = time_and_tz
+        .strip_suffix('Z')
+        .or_else(|| time_and_tz.strip_suffix('z'))
+    {
+        (t, 0_i64)
+    } else if let Some(pos) = time_and_tz.rfind(['+', '-']) {
+        let sign = if time_and_tz.as_bytes()[pos] == b'+' {
+            1_i64
+        } else {
+            -1_i64
+        };
+        let off = parse_tz_offset_secs(&time_and_tz[pos + 1..], sign)?;
+        (&time_and_tz[..pos], off)
+    } else {
+        (time_and_tz, 0_i64)
+    };
     let days = i64::from(parse_date32(date_s)?);
     let time_nanos = parse_time64_nanos(time_s)?;
     if nanos_precision {
-        days.checked_mul(86_400_000_000_000)
-            .and_then(|d| d.checked_add(time_nanos))
-            .ok_or_else(|| "timestamp literal overflows TimestampNanosecond".to_owned())
+        let total = i128::from(days) * 86_400_000_000_000_i128 + i128::from(time_nanos)
+            - i128::from(offset_secs) * 1_000_000_000_i128;
+        i64::try_from(total)
+            .map_err(|_| "timestamp literal overflows TimestampNanosecond".to_owned())
     } else {
-        days.checked_mul(86_400_000_000)
-            .and_then(|d| d.checked_add(time_nanos / 1_000))
-            .ok_or_else(|| "timestamp literal overflows TimestampMicrosecond".to_owned())
+        let total = i128::from(days) * 86_400_000_000_i128 + i128::from(time_nanos / 1_000)
+            - i128::from(offset_secs) * 1_000_000_i128;
+        i64::try_from(total)
+            .map_err(|_| "timestamp literal overflows TimestampMicrosecond".to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_timestamp_normalizes_timezone_offsets_to_utc() {
+        let utc_micros =
+            parse_constant_literal(&LogicalType::TimestampMicrosecond, "2024-01-01T00:00:00Z")
+                .expect("utc timestamp");
+        let plus_micros = parse_constant_literal(
+            &LogicalType::TimestampMicrosecond,
+            "2024-01-01T05:30:00+05:30",
+        )
+        .expect("positive offset");
+        let minus_micros = parse_constant_literal(
+            &LogicalType::TimestampMicrosecond,
+            "2023-12-31T16:00:00-08:00",
+        )
+        .expect("negative offset");
+        assert_eq!(utc_micros, plus_micros);
+        assert_eq!(utc_micros, minus_micros);
+
+        let utc_nanos = parse_constant_literal(
+            &LogicalType::TimestampNanosecond,
+            "2024-01-01T00:00:00.123456789Z",
+        )
+        .expect("utc nanos");
+        let plus_nanos = parse_constant_literal(
+            &LogicalType::TimestampNanosecond,
+            "2024-01-01T05:30:00.123456789+05:30",
+        )
+        .expect("positive offset nanos");
+        assert_eq!(utc_nanos, plus_nanos);
+
+        // Bounds differing only by timezone offset are ordered by their UTC instant.
+        let bounds = parse_temporal_bounds_any("2024-01-01T00:00:00+05:30", "2024-01-01T00:00:00Z")
+            .expect("offset earlier than Z");
+        assert!(
+            matches!(bounds, TemporalBounds::TimestampMicrosecond { start, end } if start < end)
+        );
+
+        // Invalid offsets are rejected.
+        for bad in [
+            "2024-01-01T00:00:00+24:00",
+            "2024-01-01T00:00:00+05:60",
+            "2024-01-01T00:00:00+5:30",
+            "2024-01-01T00:00:00+05:30Z",
+            "2024-01-01T00:00:00+0530",
+        ] {
+            assert!(
+                parse_constant_literal(&LogicalType::TimestampMicrosecond, bad).is_err(),
+                "expected `{bad}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_temporal_bounds_any_preserves_sub_microsecond_precision() {
+        let bounds = parse_temporal_bounds_any(
+            "2024-01-01T00:00:00.000000001Z",
+            "2024-01-01T00:00:00.000000002Z",
+        )
+        .expect("nanosecond bounds must not truncate to equal microseconds");
+        match bounds {
+            TemporalBounds::TimestampNanosecond { start, end } => {
+                assert_eq!(end - start, 1);
+            }
+            other => panic!("expected TimestampNanosecond, got {other:?}"),
+        }
+
+        // Mixed precision where only one bound has >6 fractional digits also uses nanos.
+        let mixed =
+            parse_temporal_bounds_any("2024-01-01T00:00:00Z", "2024-01-01T00:00:00.000000001Z")
+                .expect("mixed nanosecond bound");
+        match mixed {
+            TemporalBounds::TimestampNanosecond { start, end } => {
+                assert_eq!(end - start, 1);
+            }
+            other => panic!("expected TimestampNanosecond, got {other:?}"),
+        }
+
+        // <=6 fractional digits continues to prefer TimestampMicrosecond.
+        let micros =
+            parse_temporal_bounds_any("2024-01-01T00:00:00.000001Z", "2024-01-01T00:00:00.000002Z")
+                .expect("microsecond bounds");
+        assert!(matches!(
+            micros,
+            TemporalBounds::TimestampMicrosecond { start, end } if end - start == 1
+        ));
     }
 }

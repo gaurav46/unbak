@@ -112,6 +112,43 @@ interface IndexedDraftMap {
   values: Record<number, string>;
 }
 
+type LeafNumericDraftKey =
+  | 'keepLastDraft'
+  | 'maxDaysDraft'
+  | 'bucketWidthDraft'
+  | 'precisionDraft'
+  | 'scaleDraft'
+  | 'fixedLenDraft'
+  | 'noiseScaleDraft'
+  | 'noiseMinDraft'
+  | 'noiseMaxDraft'
+  | 'maxCategoriesDraft'
+  | 'maxPartitionsDraft'
+  | 'continuousEpsilonDraft'
+  | 'continuousMinPartitionSizeDraft'
+  | 'continuousMinDraft'
+  | 'continuousMaxDraft'
+  | 'dpEpsilonDraft'
+  | 'dpMinCategoryCountDraft'
+  | 'seqStartDraft'
+  | 'seqStepDraft'
+  | 'randMinDraft'
+  | 'randMaxDraft'
+  | 'randTsStartDraft'
+  | 'randTsEndDraft'
+  | 'sequenceGroupDraft'
+  | 'sequenceOrderDraft';
+
+interface LeafDraftState {
+  numeric: Partial<Record<LeafNumericDraftKey, NumericDraft>>;
+  categoryWeightDrafts: IndexedDraftMap | null;
+}
+
+const EMPTY_LEAF_DRAFT_STATE: LeafDraftState = {
+  numeric: {},
+  categoryWeightDrafts: null,
+};
+
 function parseIntegerDraft(raw: string): number | null {
   const trimmed = raw.trim();
   if (!/^-?\d+$/.test(trimmed)) return null;
@@ -1026,33 +1063,27 @@ export function LeafTransformParamsEditor({
   continuousSummary = null,
   dpSummary = null,
 }: LeafTransformParamsEditorProps) {
-  const [keepLastDraft, setKeepLastDraft] = useState<NumericDraft | null>(null);
-  const [maxDaysDraft, setMaxDaysDraft] = useState<NumericDraft | null>(null);
-  const [bucketWidthDraft, setBucketWidthDraft] = useState<NumericDraft | null>(null);
-  const [precisionDraft, setPrecisionDraft] = useState<NumericDraft | null>(null);
-  const [scaleDraft, setScaleDraft] = useState<NumericDraft | null>(null);
-  const [fixedLenDraft, setFixedLenDraft] = useState<NumericDraft | null>(null);
-  const [noiseScaleDraft, setNoiseScaleDraft] = useState<NumericDraft | null>(null);
-  const [noiseMinDraft, setNoiseMinDraft] = useState<NumericDraft | null>(null);
-  const [noiseMaxDraft, setNoiseMaxDraft] = useState<NumericDraft | null>(null);
-  const [maxCategoriesDraft, setMaxCategoriesDraft] = useState<NumericDraft | null>(null);
-  const [maxPartitionsDraft, setMaxPartitionsDraft] = useState<NumericDraft | null>(null);
-  const [continuousEpsilonDraft, setContinuousEpsilonDraft] = useState<NumericDraft | null>(null);
-  const [continuousMinPartitionSizeDraft, setContinuousMinPartitionSizeDraft] =
-    useState<NumericDraft | null>(null);
-  const [continuousMinDraft, setContinuousMinDraft] = useState<NumericDraft | null>(null);
-  const [continuousMaxDraft, setContinuousMaxDraft] = useState<NumericDraft | null>(null);
-  const [dpEpsilonDraft, setDpEpsilonDraft] = useState<NumericDraft | null>(null);
-  const [dpMinCategoryCountDraft, setDpMinCategoryCountDraft] = useState<NumericDraft | null>(null);
-  const [categoryWeightDrafts, setCategoryWeightDrafts] = useState<IndexedDraftMap | null>(null);
-  const [seqStartDraft, setSeqStartDraft] = useState<NumericDraft | null>(null);
-  const [seqStepDraft, setSeqStepDraft] = useState<NumericDraft | null>(null);
-  const [randMinDraft, setRandMinDraft] = useState<NumericDraft | null>(null);
-  const [randMaxDraft, setRandMaxDraft] = useState<NumericDraft | null>(null);
-  const [randTsStartDraft, setRandTsStartDraft] = useState<NumericDraft | null>(null);
-  const [randTsEndDraft, setRandTsEndDraft] = useState<NumericDraft | null>(null);
-  const [sequenceGroupDraft, setSequenceGroupDraft] = useState<NumericDraft | null>(null);
-  const [sequenceOrderDraft, setSequenceOrderDraft] = useState<NumericDraft | null>(null);
+  const [drafts, setDrafts] = useState<LeafDraftState>(EMPTY_LEAF_DRAFT_STATE);
+  const setNumericDraft = (key: LeafNumericDraftKey, value: NumericDraft | null) => {
+    setDrafts((prev) => {
+      if (value === null) {
+        if (!(key in prev.numeric)) return prev;
+        const nextNumeric = { ...prev.numeric };
+        delete nextNumeric[key];
+        return { ...prev, numeric: nextNumeric };
+      }
+      return { ...prev, numeric: { ...prev.numeric, [key]: value } };
+    });
+  };
+  const setCategoryWeightDrafts = (
+    updater: IndexedDraftMap | null | ((prev: IndexedDraftMap | null) => IndexedDraftMap | null),
+  ) => {
+    setDrafts((prev) => ({
+      ...prev,
+      categoryWeightDrafts:
+        typeof updater === 'function' ? updater(prev.categoryWeightDrafts) : updater,
+    }));
+  };
   const editorIdPrefix = useId();
   const noiseModeLabelId = useId();
   const noiseBoundsErrorId = useId();
@@ -1108,150 +1139,114 @@ export function LeafTransformParamsEditor({
 
   const fullDraftSourceKey = `${draftSourceKey}:${action}:${gModeKey}:${cTypeKey}`;
 
-  const displayedKeepLast =
-    keepLastDraft && keepLastDraft.source === fullDraftSourceKey
-      ? keepLastDraft.value
-      : params?.keep_last !== undefined && params?.keep_last !== null
-        ? String(params.keep_last)
-        : '';
-  const displayedMaxDays =
-    maxDaysDraft && maxDaysDraft.source === fullDraftSourceKey
-      ? maxDaysDraft.value
-      : params?.max_days !== undefined && params?.max_days !== null
-        ? String(params.max_days)
-        : '';
-  const displayedBucketWidth =
-    bucketWidthDraft && bucketWidthDraft.source === fullDraftSourceKey
-      ? bucketWidthDraft.value
-      : String(currentBucketWidth);
-  const displayedPrecision =
-    precisionDraft && precisionDraft.source === fullDraftSourceKey
-      ? precisionDraft.value
-      : String(currentDecimal.precision);
-  const displayedScale =
-    scaleDraft && scaleDraft.source === fullDraftSourceKey
-      ? scaleDraft.value
-      : String(currentDecimal.scale);
-  const displayedFixedLen =
-    fixedLenDraft && fixedLenDraft.source === fullDraftSourceKey
-      ? fixedLenDraft.value
-      : String(currentFixedLen);
-  const displayedNoiseScale =
-    noiseScaleDraft && noiseScaleDraft.source === fullDraftSourceKey
-      ? noiseScaleDraft.value
-      : params?.scale !== undefined && params?.scale !== null
-        ? String(params.scale)
-        : '';
-  const displayedNoiseMin =
-    noiseMinDraft && noiseMinDraft.source === fullDraftSourceKey
-      ? noiseMinDraft.value
-      : params?.min !== undefined && params?.min !== null
-        ? String(params.min)
-        : '';
-  const displayedNoiseMax =
-    noiseMaxDraft && noiseMaxDraft.source === fullDraftSourceKey
-      ? noiseMaxDraft.value
-      : params?.max !== undefined && params?.max !== null
-        ? String(params.max)
-        : '';
-  const displayedMaxCategories =
-    maxCategoriesDraft && maxCategoriesDraft.source === fullDraftSourceKey
-      ? maxCategoriesDraft.value
-      : params?.max_categories !== undefined && params?.max_categories !== null
-        ? String(params.max_categories)
-        : '';
-  const displayedMaxPartitions =
-    maxPartitionsDraft && maxPartitionsDraft.source === fullDraftSourceKey
-      ? maxPartitionsDraft.value
-      : params?.max_partitions !== undefined && params?.max_partitions !== null
-        ? String(params.max_partitions)
-        : '';
-  const displayedContinuousEpsilon =
-    continuousEpsilonDraft && continuousEpsilonDraft.source === fullDraftSourceKey
-      ? continuousEpsilonDraft.value
-      : params?.epsilon !== undefined && params?.epsilon !== null
-        ? String(params.epsilon)
-        : '';
-  const displayedContinuousMinPartitionSize =
-    continuousMinPartitionSizeDraft && continuousMinPartitionSizeDraft.source === fullDraftSourceKey
-      ? continuousMinPartitionSizeDraft.value
-      : params?.min_partition_size !== undefined && params?.min_partition_size !== null
-        ? String(params.min_partition_size)
-        : '';
-  const displayedContinuousMin =
-    continuousMinDraft && continuousMinDraft.source === fullDraftSourceKey
-      ? continuousMinDraft.value
-      : params?.min !== undefined && params?.min !== null
-        ? String(params.min)
-        : '';
-  const displayedContinuousMax =
-    continuousMaxDraft && continuousMaxDraft.source === fullDraftSourceKey
-      ? continuousMaxDraft.value
-      : params?.max !== undefined && params?.max !== null
-        ? String(params.max)
-        : '';
-  const displayedDpEpsilon =
-    dpEpsilonDraft && dpEpsilonDraft.source === fullDraftSourceKey
-      ? dpEpsilonDraft.value
-      : params?.dp_epsilon !== undefined && params?.dp_epsilon !== null
-        ? String(params.dp_epsilon)
-        : '';
-  const displayedDpMinCategoryCount =
-    dpMinCategoryCountDraft && dpMinCategoryCountDraft.source === fullDraftSourceKey
-      ? dpMinCategoryCountDraft.value
-      : params?.dp_min_category_count !== undefined && params?.dp_min_category_count !== null
-        ? String(params.dp_min_category_count)
-        : '';
+  const displayedDraftOr = (key: LeafNumericDraftKey, fallback: string): string => {
+    const draft = drafts.numeric[key];
+    return draft && draft.source === fullDraftSourceKey ? draft.value : fallback;
+  };
+
+  const displayedKeepLast = displayedDraftOr(
+    'keepLastDraft',
+    params?.keep_last !== undefined && params?.keep_last !== null ? String(params.keep_last) : '',
+  );
+  const displayedMaxDays = displayedDraftOr(
+    'maxDaysDraft',
+    params?.max_days !== undefined && params?.max_days !== null ? String(params.max_days) : '',
+  );
+  const displayedBucketWidth = displayedDraftOr('bucketWidthDraft', String(currentBucketWidth));
+  const displayedPrecision = displayedDraftOr('precisionDraft', String(currentDecimal.precision));
+  const displayedScale = displayedDraftOr('scaleDraft', String(currentDecimal.scale));
+  const displayedFixedLen = displayedDraftOr('fixedLenDraft', String(currentFixedLen));
+  const displayedNoiseScale = displayedDraftOr(
+    'noiseScaleDraft',
+    params?.scale !== undefined && params?.scale !== null ? String(params.scale) : '',
+  );
+  const displayedNoiseMin = displayedDraftOr(
+    'noiseMinDraft',
+    params?.min !== undefined && params?.min !== null ? String(params.min) : '',
+  );
+  const displayedNoiseMax = displayedDraftOr(
+    'noiseMaxDraft',
+    params?.max !== undefined && params?.max !== null ? String(params.max) : '',
+  );
+  const displayedMaxCategories = displayedDraftOr(
+    'maxCategoriesDraft',
+    params?.max_categories !== undefined && params?.max_categories !== null
+      ? String(params.max_categories)
+      : '',
+  );
+  const displayedMaxPartitions = displayedDraftOr(
+    'maxPartitionsDraft',
+    params?.max_partitions !== undefined && params?.max_partitions !== null
+      ? String(params.max_partitions)
+      : '',
+  );
+  const displayedContinuousEpsilon = displayedDraftOr(
+    'continuousEpsilonDraft',
+    params?.epsilon !== undefined && params?.epsilon !== null ? String(params.epsilon) : '',
+  );
+  const displayedContinuousMinPartitionSize = displayedDraftOr(
+    'continuousMinPartitionSizeDraft',
+    params?.min_partition_size !== undefined && params?.min_partition_size !== null
+      ? String(params.min_partition_size)
+      : '',
+  );
+  const displayedContinuousMin = displayedDraftOr(
+    'continuousMinDraft',
+    params?.min !== undefined && params?.min !== null ? String(params.min) : '',
+  );
+  const displayedContinuousMax = displayedDraftOr(
+    'continuousMaxDraft',
+    params?.max !== undefined && params?.max !== null ? String(params.max) : '',
+  );
+  const displayedDpEpsilon = displayedDraftOr(
+    'dpEpsilonDraft',
+    params?.dp_epsilon !== undefined && params?.dp_epsilon !== null
+      ? String(params.dp_epsilon)
+      : '',
+  );
+  const displayedDpMinCategoryCount = displayedDraftOr(
+    'dpMinCategoryCountDraft',
+    params?.dp_min_category_count !== undefined && params?.dp_min_category_count !== null
+      ? String(params.dp_min_category_count)
+      : '',
+  );
   const activeCategoryWeightDrafts =
-    categoryWeightDrafts && categoryWeightDrafts.source === fullDraftSourceKey
-      ? categoryWeightDrafts.values
+    drafts.categoryWeightDrafts && drafts.categoryWeightDrafts.source === fullDraftSourceKey
+      ? drafts.categoryWeightDrafts.values
       : null;
-  const displayedSeqStart =
-    seqStartDraft && seqStartDraft.source === fullDraftSourceKey
-      ? seqStartDraft.value
-      : params?.start !== undefined && params?.start !== null
-        ? String(params.start)
-        : '0';
-  const displayedSeqStep =
-    seqStepDraft && seqStepDraft.source === fullDraftSourceKey
-      ? seqStepDraft.value
-      : params?.step !== undefined && params?.step !== null
-        ? String(params.step)
-        : '1';
-  const displayedRandMin =
-    randMinDraft && randMinDraft.source === fullDraftSourceKey
-      ? randMinDraft.value
-      : params?.min !== undefined && params?.min !== null
-        ? String(params.min)
-        : '';
-  const displayedRandMax =
-    randMaxDraft && randMaxDraft.source === fullDraftSourceKey
-      ? randMaxDraft.value
-      : params?.max !== undefined && params?.max !== null
-        ? String(params.max)
-        : '';
-  const displayedRandTsStart =
-    randTsStartDraft && randTsStartDraft.source === fullDraftSourceKey
-      ? randTsStartDraft.value
-      : (params?.start_timestamp ?? '');
-  const displayedRandTsEnd =
-    randTsEndDraft && randTsEndDraft.source === fullDraftSourceKey
-      ? randTsEndDraft.value
-      : (params?.end_timestamp ?? '');
-  const displayedSequenceGroup =
-    sequenceGroupDraft && sequenceGroupDraft.source === fullDraftSourceKey
-      ? sequenceGroupDraft.value
-      : (params?.sequence_group ?? '');
-  const displayedSequenceOrder =
-    sequenceOrderDraft && sequenceOrderDraft.source === fullDraftSourceKey
-      ? sequenceOrderDraft.value
-      : params?.sequence_order !== undefined && params?.sequence_order !== null
-        ? String(params.sequence_order)
-        : '';
+  const displayedSeqStart = displayedDraftOr(
+    'seqStartDraft',
+    params?.start !== undefined && params?.start !== null ? String(params.start) : '0',
+  );
+  const displayedSeqStep = displayedDraftOr(
+    'seqStepDraft',
+    params?.step !== undefined && params?.step !== null ? String(params.step) : '1',
+  );
+  const displayedRandMin = displayedDraftOr(
+    'randMinDraft',
+    params?.min !== undefined && params?.min !== null ? String(params.min) : '',
+  );
+  const displayedRandMax = displayedDraftOr(
+    'randMaxDraft',
+    params?.max !== undefined && params?.max !== null ? String(params.max) : '',
+  );
+  const displayedRandTsStart = displayedDraftOr('randTsStartDraft', params?.start_timestamp ?? '');
+  const displayedRandTsEnd = displayedDraftOr('randTsEndDraft', params?.end_timestamp ?? '');
+  const displayedSequenceGroup = displayedDraftOr(
+    'sequenceGroupDraft',
+    params?.sequence_group ?? '',
+  );
+  const displayedSequenceOrder = displayedDraftOr(
+    'sequenceOrderDraft',
+    params?.sequence_order !== undefined && params?.sequence_order !== null
+      ? String(params.sequence_order)
+      : '',
+  );
 
   useEffect(() => {
     if (!flushRef) return;
     flushRef.current = () => {
+      const n = drafts.numeric;
       const nextParams = computeFlushedLeafTransformParams({
         action,
         params,
@@ -1263,59 +1258,34 @@ export function LeafTransformParamsEditor({
         currentDecimalScale: currentDecimal.scale,
         currentFixedLen,
         fullDraftSourceKey,
-        keepLastDraft,
-        maxDaysDraft,
-        bucketWidthDraft,
-        precisionDraft,
-        scaleDraft,
-        fixedLenDraft,
-        noiseScaleDraft,
-        noiseMinDraft,
-        noiseMaxDraft,
-        maxCategoriesDraft,
-        maxPartitionsDraft,
-        dpEpsilonDraft,
-        dpMinCategoryCountDraft,
-        continuousEpsilonDraft,
-        continuousMinPartitionSizeDraft,
-        continuousMinDraft,
-        continuousMaxDraft,
-        seqStartDraft,
-        seqStepDraft,
-        randMinDraft,
-        randMaxDraft,
-        randTsStartDraft,
-        randTsEndDraft,
-        sequenceGroupDraft,
-        sequenceOrderDraft,
+        keepLastDraft: n.keepLastDraft ?? null,
+        maxDaysDraft: n.maxDaysDraft ?? null,
+        bucketWidthDraft: n.bucketWidthDraft ?? null,
+        precisionDraft: n.precisionDraft ?? null,
+        scaleDraft: n.scaleDraft ?? null,
+        fixedLenDraft: n.fixedLenDraft ?? null,
+        noiseScaleDraft: n.noiseScaleDraft ?? null,
+        noiseMinDraft: n.noiseMinDraft ?? null,
+        noiseMaxDraft: n.noiseMaxDraft ?? null,
+        maxCategoriesDraft: n.maxCategoriesDraft ?? null,
+        maxPartitionsDraft: n.maxPartitionsDraft ?? null,
+        dpEpsilonDraft: n.dpEpsilonDraft ?? null,
+        dpMinCategoryCountDraft: n.dpMinCategoryCountDraft ?? null,
+        continuousEpsilonDraft: n.continuousEpsilonDraft ?? null,
+        continuousMinPartitionSizeDraft: n.continuousMinPartitionSizeDraft ?? null,
+        continuousMinDraft: n.continuousMinDraft ?? null,
+        continuousMaxDraft: n.continuousMaxDraft ?? null,
+        seqStartDraft: n.seqStartDraft ?? null,
+        seqStepDraft: n.seqStepDraft ?? null,
+        randMinDraft: n.randMinDraft ?? null,
+        randMaxDraft: n.randMaxDraft ?? null,
+        randTsStartDraft: n.randTsStartDraft ?? null,
+        randTsEndDraft: n.randTsEndDraft ?? null,
+        sequenceGroupDraft: n.sequenceGroupDraft ?? null,
+        sequenceOrderDraft: n.sequenceOrderDraft ?? null,
       });
 
-      setKeepLastDraft(null);
-      setMaxDaysDraft(null);
-      setBucketWidthDraft(null);
-      setPrecisionDraft(null);
-      setScaleDraft(null);
-      setFixedLenDraft(null);
-      setNoiseScaleDraft(null);
-      setNoiseMinDraft(null);
-      setNoiseMaxDraft(null);
-      setMaxCategoriesDraft(null);
-      setMaxPartitionsDraft(null);
-      setContinuousEpsilonDraft(null);
-      setContinuousMinPartitionSizeDraft(null);
-      setContinuousMinDraft(null);
-      setContinuousMaxDraft(null);
-      setDpEpsilonDraft(null);
-      setDpMinCategoryCountDraft(null);
-      setCategoryWeightDrafts(null);
-      setSeqStartDraft(null);
-      setSeqStepDraft(null);
-      setRandMinDraft(null);
-      setRandMaxDraft(null);
-      setRandTsStartDraft(null);
-      setRandTsEndDraft(null);
-      setSequenceGroupDraft(null);
-      setSequenceOrderDraft(null);
+      setDrafts(EMPTY_LEAF_DRAFT_STATE);
 
       return nextParams;
     };
@@ -1334,31 +1304,7 @@ export function LeafTransformParamsEditor({
     currentDecimal.scale,
     currentFixedLen,
     fullDraftSourceKey,
-    keepLastDraft,
-    maxDaysDraft,
-    bucketWidthDraft,
-    precisionDraft,
-    scaleDraft,
-    fixedLenDraft,
-    noiseScaleDraft,
-    noiseMinDraft,
-    noiseMaxDraft,
-    maxCategoriesDraft,
-    seqStartDraft,
-    seqStepDraft,
-    randMinDraft,
-    randMaxDraft,
-    randTsStartDraft,
-    randTsEndDraft,
-    maxPartitionsDraft,
-    continuousEpsilonDraft,
-    continuousMinPartitionSizeDraft,
-    continuousMinDraft,
-    continuousMaxDraft,
-    sequenceGroupDraft,
-    sequenceOrderDraft,
-    dpEpsilonDraft,
-    dpMinCategoryCountDraft,
+    drafts,
   ]);
 
   const inputClass = compact
@@ -1400,7 +1346,7 @@ export function LeafTransformParamsEditor({
         value={displayedKeepLast}
         onChange={(e) => {
           const raw = e.target.value;
-          setKeepLastDraft({ source: fullDraftSourceKey, value: raw });
+          setNumericDraft('keepLastDraft', { source: fullDraftSourceKey, value: raw });
           const trimmed = raw.trim();
           if (!/^\d+$/.test(trimmed)) return;
           const parsed = Number.parseInt(trimmed, 10);
@@ -1413,7 +1359,7 @@ export function LeafTransformParamsEditor({
         }}
         onBlur={() => {
           const parsed = parseIntegerDraft(displayedKeepLast);
-          setKeepLastDraft(null);
+          setNumericDraft('keepLastDraft', null);
           if (parsed === null) return;
           const clamped = Math.min(maxKeepLast, Math.max(0, parsed));
           if (clamped !== params?.keep_last) {
@@ -1552,7 +1498,7 @@ export function LeafTransformParamsEditor({
         value={displayedMaxDays}
         onChange={(e) => {
           const raw = e.target.value;
-          setMaxDaysDraft({ source: fullDraftSourceKey, value: raw });
+          setNumericDraft('maxDaysDraft', { source: fullDraftSourceKey, value: raw });
           const trimmed = raw.trim();
           if (!/^\d+$/.test(trimmed)) return;
           const parsed = Number.parseInt(trimmed, 10);
@@ -1565,7 +1511,7 @@ export function LeafTransformParamsEditor({
         }}
         onBlur={() => {
           const parsed = parseIntegerDraft(displayedMaxDays);
-          setMaxDaysDraft(null);
+          setNumericDraft('maxDaysDraft', null);
           if (parsed === null) return;
           const clamped = Math.min(MAX_SHIFT_DAYS, Math.max(1, parsed));
           if (clamped !== params?.max_days) {
@@ -1640,7 +1586,7 @@ export function LeafTransformParamsEditor({
         value={displayedBucketWidth}
         onChange={(e) => {
           const raw = e.target.value;
-          setBucketWidthDraft({ source: fullDraftSourceKey, value: raw });
+          setNumericDraft('bucketWidthDraft', { source: fullDraftSourceKey, value: raw });
           const trimmed = raw.trim();
           if (!/^\d+$/.test(trimmed)) return;
           const parsed = Number.parseInt(trimmed, 10);
@@ -1650,7 +1596,7 @@ export function LeafTransformParamsEditor({
         }}
         onBlur={() => {
           const parsed = parseIntegerDraft(displayedBucketWidth);
-          setBucketWidthDraft(null);
+          setNumericDraft('bucketWidthDraft', null);
           if (parsed === null) return;
           const clamped = Math.max(2, parsed);
           if (clamped !== currentBucketWidth) {
@@ -1776,14 +1722,14 @@ export function LeafTransformParamsEditor({
                 value={displayedPrecision}
                 onChange={(e) => {
                   const raw = e.target.value;
-                  setPrecisionDraft({ source: fullDraftSourceKey, value: raw });
+                  setNumericDraft('precisionDraft', { source: fullDraftSourceKey, value: raw });
                   const trimmed = raw.trim();
                   if (!/^\d+$/.test(trimmed)) return;
                   const parsed = Number.parseInt(trimmed, 10);
                   if (parsed >= 1 && parsed <= 38 && parsed !== currentDecimal.precision) {
                     const nextScale = Math.min(currentDecimal.scale, parsed);
                     if (nextScale !== currentDecimal.scale) {
-                      setScaleDraft(null);
+                      setNumericDraft('scaleDraft', null);
                     }
                     onChange({
                       target_type: {
@@ -1797,12 +1743,12 @@ export function LeafTransformParamsEditor({
                 }}
                 onBlur={() => {
                   const parsed = parseIntegerDraft(displayedPrecision);
-                  setPrecisionDraft(null);
+                  setNumericDraft('precisionDraft', null);
                   if (parsed === null) return;
                   const clamped = Math.min(38, Math.max(1, parsed));
                   const nextScale = Math.min(currentDecimal.scale, clamped);
                   if (nextScale !== currentDecimal.scale) {
-                    setScaleDraft(null);
+                    setNumericDraft('scaleDraft', null);
                   }
                   if (clamped !== currentDecimal.precision || nextScale !== currentDecimal.scale) {
                     onChange({
@@ -1828,7 +1774,7 @@ export function LeafTransformParamsEditor({
                 value={displayedScale}
                 onChange={(e) => {
                   const raw = e.target.value;
-                  setScaleDraft({ source: fullDraftSourceKey, value: raw });
+                  setNumericDraft('scaleDraft', { source: fullDraftSourceKey, value: raw });
                   const trimmed = raw.trim();
                   if (!/^\d+$/.test(trimmed)) return;
                   const parsed = Number.parseInt(trimmed, 10);
@@ -1849,7 +1795,7 @@ export function LeafTransformParamsEditor({
                 }}
                 onBlur={() => {
                   const parsed = parseIntegerDraft(displayedScale);
-                  setScaleDraft(null);
+                  setNumericDraft('scaleDraft', null);
                   if (parsed === null) return;
                   const clamped = Math.min(currentDecimal.precision, Math.max(0, parsed));
                   if (clamped !== currentDecimal.scale) {
@@ -1878,7 +1824,7 @@ export function LeafTransformParamsEditor({
               value={displayedFixedLen}
               onChange={(e) => {
                 const raw = e.target.value;
-                setFixedLenDraft({ source: fullDraftSourceKey, value: raw });
+                setNumericDraft('fixedLenDraft', { source: fullDraftSourceKey, value: raw });
                 const trimmed = raw.trim();
                 if (!/^\d+$/.test(trimmed)) return;
                 const parsed = Number.parseInt(trimmed, 10);
@@ -1892,7 +1838,7 @@ export function LeafTransformParamsEditor({
               }}
               onBlur={() => {
                 const parsed = parseIntegerDraft(displayedFixedLen);
-                setFixedLenDraft(null);
+                setNumericDraft('fixedLenDraft', null);
                 if (parsed === null) return;
                 const clamped = Math.max(1, parsed);
                 if (clamped !== currentFixedLen) {
@@ -1967,6 +1913,7 @@ export function LeafTransformParamsEditor({
 
     const trimmedNoiseScale = displayedNoiseScale.trim();
     const parsedNoiseScale = parseFiniteNumberDraft(displayedNoiseScale);
+    const noiseScaleDraft = drafts.numeric.noiseScaleDraft ?? null;
     const hasNoiseScaleDraft =
       noiseScaleDraft !== null && noiseScaleDraft.source === fullDraftSourceKey;
     const noiseScaleError =
@@ -1991,7 +1938,7 @@ export function LeafTransformParamsEditor({
         value={displayedNoiseScale}
         onChange={(e) => {
           const raw = e.target.value;
-          setNoiseScaleDraft({ source: fullDraftSourceKey, value: raw });
+          setNumericDraft('noiseScaleDraft', { source: fullDraftSourceKey, value: raw });
           const parsed = parseFiniteNumberDraft(raw);
           if (parsed !== null && parsed > 0 && parsed !== params?.scale) {
             onChange({
@@ -2004,7 +1951,7 @@ export function LeafTransformParamsEditor({
         onBlur={() => {
           const parsed = parseFiniteNumberDraft(displayedNoiseScale);
           if (parsed !== null && parsed > 0) {
-            setNoiseScaleDraft(null);
+            setNumericDraft('noiseScaleDraft', null);
             if (parsed !== params?.scale) {
               onChange({
                 ...params,
@@ -2028,7 +1975,7 @@ export function LeafTransformParamsEditor({
         value={displayedNoiseMin}
         onChange={(e) => {
           const raw = e.target.value;
-          setNoiseMinDraft({ source: fullDraftSourceKey, value: raw });
+          setNumericDraft('noiseMinDraft', { source: fullDraftSourceKey, value: raw });
           const trimmed = raw.trim();
           if (!trimmed) {
             if (params?.min !== undefined && params?.min !== null) {
@@ -2043,7 +1990,7 @@ export function LeafTransformParamsEditor({
         }}
         onBlur={() => {
           const trimmed = displayedNoiseMin.trim();
-          setNoiseMinDraft(null);
+          setNumericDraft('noiseMinDraft', null);
           if (!trimmed) {
             if (params?.min !== undefined && params?.min !== null) {
               onChange({ ...params, min: undefined });
@@ -2069,7 +2016,7 @@ export function LeafTransformParamsEditor({
         value={displayedNoiseMax}
         onChange={(e) => {
           const raw = e.target.value;
-          setNoiseMaxDraft({ source: fullDraftSourceKey, value: raw });
+          setNumericDraft('noiseMaxDraft', { source: fullDraftSourceKey, value: raw });
           const trimmed = raw.trim();
           if (!trimmed) {
             if (params?.max !== undefined && params?.max !== null) {
@@ -2084,7 +2031,7 @@ export function LeafTransformParamsEditor({
         }}
         onBlur={() => {
           const trimmed = displayedNoiseMax.trim();
-          setNoiseMaxDraft(null);
+          setNumericDraft('noiseMaxDraft', null);
           if (!trimmed) {
             if (params?.max !== undefined && params?.max !== null) {
               onChange({ ...params, max: undefined });
@@ -2500,8 +2447,8 @@ export function LeafTransformParamsEditor({
 
     const handleToggleDp = () => {
       if (!editable) return;
-      setDpEpsilonDraft(null);
-      setDpMinCategoryCountDraft(null);
+      setNumericDraft('dpEpsilonDraft', null);
+      setNumericDraft('dpMinCategoryCountDraft', null);
       if (dpEnabled) {
         const next: TransformParams = { ...params };
         delete next.differential_privacy;
@@ -2572,7 +2519,7 @@ export function LeafTransformParamsEditor({
                     value={displayedDpEpsilon}
                     onChange={(e) => {
                       const raw = e.target.value;
-                      setDpEpsilonDraft({ source: fullDraftSourceKey, value: raw });
+                      setNumericDraft('dpEpsilonDraft', { source: fullDraftSourceKey, value: raw });
                       const trimmed = raw.trim();
                       if (!trimmed) {
                         const next: TransformParams = { ...params };
@@ -2596,7 +2543,7 @@ export function LeafTransformParamsEditor({
                     onBlur={() => {
                       const trimmed = displayedDpEpsilon.trim();
                       if (!trimmed) {
-                        setDpEpsilonDraft(null);
+                        setNumericDraft('dpEpsilonDraft', null);
                         return;
                       }
                       const parsed = Number(trimmed);
@@ -2605,7 +2552,7 @@ export function LeafTransformParamsEditor({
                         parsed >= MIN_CATEGORICAL_DP_EPSILON &&
                         parsed <= MAX_CATEGORICAL_DP_EPSILON
                       ) {
-                        setDpEpsilonDraft(null);
+                        setNumericDraft('dpEpsilonDraft', null);
                         if (parsed !== params?.dp_epsilon) {
                           onChange({
                             ...params,
@@ -2643,7 +2590,10 @@ export function LeafTransformParamsEditor({
                     value={displayedDpMinCategoryCount}
                     onChange={(e) => {
                       const raw = e.target.value;
-                      setDpMinCategoryCountDraft({ source: fullDraftSourceKey, value: raw });
+                      setNumericDraft('dpMinCategoryCountDraft', {
+                        source: fullDraftSourceKey,
+                        value: raw,
+                      });
                       const trimmed = raw.trim();
                       if (!trimmed) {
                         const next: TransformParams = { ...params };
@@ -2667,7 +2617,7 @@ export function LeafTransformParamsEditor({
                     onBlur={() => {
                       const trimmed = displayedDpMinCategoryCount.trim();
                       if (!trimmed) {
-                        setDpMinCategoryCountDraft(null);
+                        setNumericDraft('dpMinCategoryCountDraft', null);
                         return;
                       }
                       const parsed = parseIntegerDraft(trimmed);
@@ -2676,7 +2626,7 @@ export function LeafTransformParamsEditor({
                         parsed >= MIN_CATEGORICAL_DP_MIN_CATEGORY_COUNT &&
                         parsed <= MAX_CATEGORICAL_DP_MIN_CATEGORY_COUNT
                       ) {
-                        setDpMinCategoryCountDraft(null);
+                        setNumericDraft('dpMinCategoryCountDraft', null);
                         if (parsed !== params?.dp_min_category_count) {
                           onChange({
                             ...params,
@@ -2843,7 +2793,7 @@ export function LeafTransformParamsEditor({
                 value={displayedMaxCategories}
                 onChange={(e) => {
                   const raw = e.target.value;
-                  setMaxCategoriesDraft({ source: fullDraftSourceKey, value: raw });
+                  setNumericDraft('maxCategoriesDraft', { source: fullDraftSourceKey, value: raw });
                   const trimmed = raw.trim();
                   if (!trimmed) {
                     const next: TransformParams = { ...params };
@@ -2862,12 +2812,12 @@ export function LeafTransformParamsEditor({
                 onBlur={() => {
                   const trimmed = displayedMaxCategories.trim();
                   if (!trimmed) {
-                    setMaxCategoriesDraft(null);
+                    setNumericDraft('maxCategoriesDraft', null);
                     return;
                   }
                   const parsed = parseIntegerDraft(trimmed);
                   if (parsed !== null && parsed >= 1 && parsed <= 100000) {
-                    setMaxCategoriesDraft(null);
+                    setNumericDraft('maxCategoriesDraft', null);
                     if (parsed !== params?.max_categories) {
                       onChange({
                         ...params,
@@ -2904,7 +2854,7 @@ export function LeafTransformParamsEditor({
                 value={displayedMaxPartitions}
                 onChange={(e) => {
                   const raw = e.target.value;
-                  setMaxPartitionsDraft({ source: fullDraftSourceKey, value: raw });
+                  setNumericDraft('maxPartitionsDraft', { source: fullDraftSourceKey, value: raw });
                   const trimmed = raw.trim();
                   if (!trimmed) {
                     const next: TransformParams = { ...params };
@@ -2923,12 +2873,12 @@ export function LeafTransformParamsEditor({
                 onBlur={() => {
                   const trimmed = displayedMaxPartitions.trim();
                   if (!trimmed) {
-                    setMaxPartitionsDraft(null);
+                    setNumericDraft('maxPartitionsDraft', null);
                     return;
                   }
                   const parsed = parseIntegerDraft(trimmed);
                   if (parsed !== null && parsed >= 1 && parsed <= 10000) {
-                    setMaxPartitionsDraft(null);
+                    setNumericDraft('maxPartitionsDraft', null);
                     if (parsed !== params?.max_partitions) {
                       onChange({
                         ...params,
@@ -3215,7 +3165,7 @@ export function LeafTransformParamsEditor({
                 value={displayedMaxPartitions}
                 onChange={(e) => {
                   const raw = e.target.value;
-                  setMaxPartitionsDraft({ source: fullDraftSourceKey, value: raw });
+                  setNumericDraft('maxPartitionsDraft', { source: fullDraftSourceKey, value: raw });
                   const trimmed = raw.trim();
                   if (!trimmed) {
                     const next: TransformParams = { ...params };
@@ -3234,12 +3184,12 @@ export function LeafTransformParamsEditor({
                 onBlur={() => {
                   const trimmed = displayedMaxPartitions.trim();
                   if (!trimmed) {
-                    setMaxPartitionsDraft(null);
+                    setNumericDraft('maxPartitionsDraft', null);
                     return;
                   }
                   const parsed = parseIntegerDraft(trimmed);
                   if (parsed !== null && parsed >= 1 && parsed <= 10000) {
-                    setMaxPartitionsDraft(null);
+                    setNumericDraft('maxPartitionsDraft', null);
                     if (parsed !== params?.max_partitions) {
                       onChange({
                         ...params,
@@ -3295,7 +3245,10 @@ export function LeafTransformParamsEditor({
                     value={displayedContinuousEpsilon}
                     onChange={(e) => {
                       const raw = e.target.value;
-                      setContinuousEpsilonDraft({ source: fullDraftSourceKey, value: raw });
+                      setNumericDraft('continuousEpsilonDraft', {
+                        source: fullDraftSourceKey,
+                        value: raw,
+                      });
                       const trimmed = raw.trim();
                       if (!trimmed) {
                         const next: TransformParams = { ...params };
@@ -3311,12 +3264,12 @@ export function LeafTransformParamsEditor({
                     onBlur={() => {
                       const trimmed = displayedContinuousEpsilon.trim();
                       if (!trimmed) {
-                        setContinuousEpsilonDraft(null);
+                        setNumericDraft('continuousEpsilonDraft', null);
                         return;
                       }
                       const parsed = parseFiniteNumberDraft(trimmed);
                       if (parsed !== null && parsed >= 0.1 && parsed <= 10.0) {
-                        setContinuousEpsilonDraft(null);
+                        setNumericDraft('continuousEpsilonDraft', null);
                         if (parsed !== params?.epsilon) {
                           onChange({ ...params, epsilon: parsed });
                         }
@@ -3350,7 +3303,7 @@ export function LeafTransformParamsEditor({
                     value={displayedContinuousMinPartitionSize}
                     onChange={(e) => {
                       const raw = e.target.value;
-                      setContinuousMinPartitionSizeDraft({
+                      setNumericDraft('continuousMinPartitionSizeDraft', {
                         source: fullDraftSourceKey,
                         value: raw,
                       });
@@ -3369,12 +3322,12 @@ export function LeafTransformParamsEditor({
                     onBlur={() => {
                       const trimmed = displayedContinuousMinPartitionSize.trim();
                       if (!trimmed) {
-                        setContinuousMinPartitionSizeDraft(null);
+                        setNumericDraft('continuousMinPartitionSizeDraft', null);
                         return;
                       }
                       const parsed = parseIntegerDraft(trimmed);
                       if (parsed !== null && parsed >= 2 && parsed <= 10000) {
-                        setContinuousMinPartitionSizeDraft(null);
+                        setNumericDraft('continuousMinPartitionSizeDraft', null);
                         if (parsed !== params?.min_partition_size) {
                           onChange({ ...params, min_partition_size: parsed });
                         }
@@ -3410,7 +3363,10 @@ export function LeafTransformParamsEditor({
                   value={displayedContinuousMin}
                   onChange={(e) => {
                     const raw = e.target.value;
-                    setContinuousMinDraft({ source: fullDraftSourceKey, value: raw });
+                    setNumericDraft('continuousMinDraft', {
+                      source: fullDraftSourceKey,
+                      value: raw,
+                    });
                     const trimmed = raw.trim();
                     if (!trimmed) {
                       const next: TransformParams = { ...params };
@@ -3426,12 +3382,12 @@ export function LeafTransformParamsEditor({
                   onBlur={() => {
                     const trimmed = displayedContinuousMin.trim();
                     if (!trimmed) {
-                      setContinuousMinDraft(null);
+                      setNumericDraft('continuousMinDraft', null);
                       return;
                     }
                     const parsed = parseFiniteNumberDraft(trimmed);
                     if (parsed !== null) {
-                      setContinuousMinDraft(null);
+                      setNumericDraft('continuousMinDraft', null);
                       if (parsed !== params?.min) {
                         onChange({ ...params, min: parsed });
                       }
@@ -3455,7 +3411,10 @@ export function LeafTransformParamsEditor({
                   value={displayedContinuousMax}
                   onChange={(e) => {
                     const raw = e.target.value;
-                    setContinuousMaxDraft({ source: fullDraftSourceKey, value: raw });
+                    setNumericDraft('continuousMaxDraft', {
+                      source: fullDraftSourceKey,
+                      value: raw,
+                    });
                     const trimmed = raw.trim();
                     if (!trimmed) {
                       const next: TransformParams = { ...params };
@@ -3471,12 +3430,12 @@ export function LeafTransformParamsEditor({
                   onBlur={() => {
                     const trimmed = displayedContinuousMax.trim();
                     if (!trimmed) {
-                      setContinuousMaxDraft(null);
+                      setNumericDraft('continuousMaxDraft', null);
                       return;
                     }
                     const parsed = parseFiniteNumberDraft(trimmed);
                     if (parsed !== null) {
-                      setContinuousMaxDraft(null);
+                      setNumericDraft('continuousMaxDraft', null);
                       if (parsed !== params?.max) {
                         onChange({ ...params, max: parsed });
                       }
@@ -3859,7 +3818,7 @@ export function LeafTransformParamsEditor({
                 value={displayedSeqStart}
                 onChange={(e) => {
                   const raw = e.target.value;
-                  setSeqStartDraft({ source: fullDraftSourceKey, value: raw });
+                  setNumericDraft('seqStartDraft', { source: fullDraftSourceKey, value: raw });
                   const parsed = parseIntegerDraft(raw);
                   if (parsed !== null && parsed !== params?.start) {
                     onChange({
@@ -3872,7 +3831,7 @@ export function LeafTransformParamsEditor({
                 onBlur={() => {
                   const parsed = parseIntegerDraft(displayedSeqStart);
                   if (parsed !== null) {
-                    setSeqStartDraft(null);
+                    setNumericDraft('seqStartDraft', null);
                     if (parsed !== params?.start) {
                       onChange({
                         ...params,
@@ -3898,7 +3857,7 @@ export function LeafTransformParamsEditor({
                 value={displayedSeqStep}
                 onChange={(e) => {
                   const raw = e.target.value;
-                  setSeqStepDraft({ source: fullDraftSourceKey, value: raw });
+                  setNumericDraft('seqStepDraft', { source: fullDraftSourceKey, value: raw });
                   const parsed = parseIntegerDraft(raw);
                   if (parsed !== null && parsed >= 1 && parsed !== params?.step) {
                     onChange({
@@ -3911,7 +3870,7 @@ export function LeafTransformParamsEditor({
                 onBlur={() => {
                   const parsed = parseIntegerDraft(displayedSeqStep);
                   if (parsed !== null && parsed >= 1) {
-                    setSeqStepDraft(null);
+                    setNumericDraft('seqStepDraft', null);
                     if (parsed !== params?.step) {
                       onChange({
                         ...params,
@@ -3980,7 +3939,7 @@ export function LeafTransformParamsEditor({
                 value={displayedRandMin}
                 onChange={(e) => {
                   const raw = e.target.value;
-                  setRandMinDraft({ source: fullDraftSourceKey, value: raw });
+                  setNumericDraft('randMinDraft', { source: fullDraftSourceKey, value: raw });
                   const parsed = parseFiniteNumberDraft(raw);
                   if (parsed !== null && parsed !== params?.min) {
                     onChange({
@@ -3992,7 +3951,7 @@ export function LeafTransformParamsEditor({
                 onBlur={() => {
                   const parsed = parseFiniteNumberDraft(displayedRandMin);
                   if (parsed !== null) {
-                    setRandMinDraft(null);
+                    setNumericDraft('randMinDraft', null);
                     if (parsed !== params?.min) {
                       onChange({
                         ...params,
@@ -4016,7 +3975,7 @@ export function LeafTransformParamsEditor({
                 value={displayedRandMax}
                 onChange={(e) => {
                   const raw = e.target.value;
-                  setRandMaxDraft({ source: fullDraftSourceKey, value: raw });
+                  setNumericDraft('randMaxDraft', { source: fullDraftSourceKey, value: raw });
                   const parsed = parseFiniteNumberDraft(raw);
                   if (parsed !== null && parsed !== params?.max) {
                     onChange({
@@ -4028,7 +3987,7 @@ export function LeafTransformParamsEditor({
                 onBlur={() => {
                   const parsed = parseFiniteNumberDraft(displayedRandMax);
                   if (parsed !== null) {
-                    setRandMaxDraft(null);
+                    setNumericDraft('randMaxDraft', null);
                     if (parsed !== params?.max) {
                       onChange({
                         ...params,
@@ -4098,7 +4057,7 @@ export function LeafTransformParamsEditor({
                 value={displayedRandTsStart}
                 onChange={(e) => {
                   const raw = e.target.value;
-                  setRandTsStartDraft({ source: fullDraftSourceKey, value: raw });
+                  setNumericDraft('randTsStartDraft', { source: fullDraftSourceKey, value: raw });
                   const trimmed = raw.trim();
                   if (trimmed.length > 0 && trimmed !== params?.start_timestamp) {
                     onChange({
@@ -4110,7 +4069,7 @@ export function LeafTransformParamsEditor({
                 onBlur={() => {
                   const trimmed = displayedRandTsStart.trim();
                   if (trimmed.length > 0) {
-                    setRandTsStartDraft(null);
+                    setNumericDraft('randTsStartDraft', null);
                     if (trimmed !== params?.start_timestamp) {
                       onChange({
                         ...params,
@@ -4133,7 +4092,7 @@ export function LeafTransformParamsEditor({
                 value={displayedRandTsEnd}
                 onChange={(e) => {
                   const raw = e.target.value;
-                  setRandTsEndDraft({ source: fullDraftSourceKey, value: raw });
+                  setNumericDraft('randTsEndDraft', { source: fullDraftSourceKey, value: raw });
                   const trimmed = raw.trim();
                   if (trimmed.length > 0 && trimmed !== params?.end_timestamp) {
                     onChange({
@@ -4145,7 +4104,7 @@ export function LeafTransformParamsEditor({
                 onBlur={() => {
                   const trimmed = displayedRandTsEnd.trim();
                   if (trimmed.length > 0) {
-                    setRandTsEndDraft(null);
+                    setNumericDraft('randTsEndDraft', null);
                     if (trimmed !== params?.end_timestamp) {
                       onChange({
                         ...params,
@@ -4324,7 +4283,10 @@ export function LeafTransformParamsEditor({
                   value={displayedSequenceGroup}
                   onChange={(e) => {
                     const raw = e.target.value;
-                    setSequenceGroupDraft({ source: fullDraftSourceKey, value: raw });
+                    setNumericDraft('sequenceGroupDraft', {
+                      source: fullDraftSourceKey,
+                      value: raw,
+                    });
                     const trimmed = raw.trim();
                     if (!trimmed) {
                       const next: TransformParams = { ...params };
@@ -4342,7 +4304,7 @@ export function LeafTransformParamsEditor({
                   onBlur={() => {
                     const trimmed = displayedSequenceGroup.trim();
                     if (!trimmed || validateSequenceGroupName(trimmed) === null) {
-                      setSequenceGroupDraft(null);
+                      setNumericDraft('sequenceGroupDraft', null);
                     }
                   }}
                   className={`${inputClass} font-mono`}
@@ -4380,7 +4342,10 @@ export function LeafTransformParamsEditor({
                   value={displayedSequenceOrder}
                   onChange={(e) => {
                     const raw = e.target.value;
-                    setSequenceOrderDraft({ source: fullDraftSourceKey, value: raw });
+                    setNumericDraft('sequenceOrderDraft', {
+                      source: fullDraftSourceKey,
+                      value: raw,
+                    });
                     const trimmed = raw.trim();
                     if (!trimmed) {
                       const next: TransformParams = { ...params };
@@ -4399,12 +4364,12 @@ export function LeafTransformParamsEditor({
                   onBlur={() => {
                     const trimmed = displayedSequenceOrder.trim();
                     if (!trimmed) {
-                      setSequenceOrderDraft(null);
+                      setNumericDraft('sequenceOrderDraft', null);
                       return;
                     }
                     const parsed = parseIntegerDraft(trimmed);
                     if (parsed !== null && parsed >= 1 && parsed <= 65535) {
-                      setSequenceOrderDraft(null);
+                      setNumericDraft('sequenceOrderDraft', null);
                       if (parsed !== params?.sequence_order) {
                         onChange({
                           ...params,
@@ -4560,7 +4525,10 @@ export function LeafTransformParamsEditor({
                   value={displayedMaxPartitions}
                   onChange={(e) => {
                     const raw = e.target.value;
-                    setMaxPartitionsDraft({ source: fullDraftSourceKey, value: raw });
+                    setNumericDraft('maxPartitionsDraft', {
+                      source: fullDraftSourceKey,
+                      value: raw,
+                    });
                     const trimmed = raw.trim();
                     if (!trimmed) {
                       const next: TransformParams = { ...params };
@@ -4579,12 +4547,12 @@ export function LeafTransformParamsEditor({
                   onBlur={() => {
                     const trimmed = displayedMaxPartitions.trim();
                     if (!trimmed) {
-                      setMaxPartitionsDraft(null);
+                      setNumericDraft('maxPartitionsDraft', null);
                       return;
                     }
                     const parsed = parseIntegerDraft(trimmed);
                     if (parsed !== null && parsed >= 1 && parsed <= 10000) {
-                      setMaxPartitionsDraft(null);
+                      setNumericDraft('maxPartitionsDraft', null);
                       if (parsed !== params?.max_partitions) {
                         onChange({
                           ...params,

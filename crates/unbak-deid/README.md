@@ -6,7 +6,7 @@ Arrow-native deterministic de-identification engine for unbak
 ## Purpose
 
 Implements `unbak_core::Transform` via [`DeidTransform`](src/transform.rs) operating directly on
-Arrow `RecordBatch`es with 17 de-identification techniques:
+Arrow `RecordBatch`es with 18 de-identification techniques:
 
 1. **Deterministic Tokenization** (`tokenize.rs`): domain-separated, `u32` big-endian
    length-prefixed `HMAC-SHA256` via `hmac_sha256_framed` / `FramedHmacPrefix` (`DOMAIN_TOKENIZE`
@@ -135,11 +135,17 @@ Arrow `RecordBatch`es with 17 de-identification techniques:
     unkeyed CSPRNG or keyed HMAC-SHA256 (`DOMAIN_CONTINUOUS` / `DOMAIN_CONTINUOUS_LINKED` /
     `DOMAIN_CONTINUOUS_REF` / `DOMAIN_CONTINUOUS_LINKED_REF`, optionally seeded by
     `consistent_with`).
+18. **Bounded Random Timestamp Generation** (`random_timestamp.rs`): `random_timestamp_array` emits
+    data-free uniform synthetic temporal values in `[start_timestamp, end_timestamp)` across
+    `Date32`, `Time64Nanosecond`, `TimestampMicrosecond`, and `TimestampNanosecond` (preserving
+    Arrow timezone metadata), supporting both unkeyed counter-mode `HMAC-SHA256` CSPRNG
+    (`consistent == false`) and keyed deterministic `HMAC-SHA256` (`DOMAIN_RANDOM_TIMESTAMP` /
+    `DOMAIN_RANDOM_TIMESTAMP_REF`, optionally seeded by `consistent_with`).
 
 Also enforces compiled `RowRule::ExcludeWhen` row filtering, `RowRule::ConditionalColumn` per-row
 overrides, `consistent_with` / `consistency_key_column` reference-column seeding across
 `character_scramble`, `date_shift`, `fake`, `noise`, `categorical`, `custom_categorical`,
-`random_number`, `continuous`, and `event_timestamps`, cross-table sum aggregate injection
+`random_number`, `random_timestamp`, `continuous`, and `event_timestamps`, cross-table sum aggregate injection
 (`AGGREGATE_INJECTED_METADATA_KEY`), and automatic dropping of hidden helper columns
 (`CompiledTablePlan::hidden_columns`).
 

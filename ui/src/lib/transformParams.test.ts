@@ -1665,7 +1665,7 @@ describe('policyJson and policyDiff with transform_params', () => {
 
   it('supports random_timestamp labels, seeding, sanitization, summary, and validation', () => {
     expect(LEAF_COLUMN_ACTIONS).toContain('random_timestamp');
-    expect(formatColumnActionLabel('random_timestamp')).toBe('Random Timestamp');
+    expect(formatColumnActionLabel('random_timestamp')).toBe('Random timestamp');
 
     expect(actionSupportsKeyName('random_timestamp')).toBe(false);
     expect(actionSupportsKeyName('random_timestamp', { consistent: true })).toBe(true);
@@ -1776,6 +1776,73 @@ describe('policyJson and policyDiff with transform_params', () => {
         'shift_start',
       ),
     ).toBeNull();
+
+    // Years 0000–0099 must not be mapped to 1900–1999 by Date.UTC.
+    expect(
+      validateTransformParams(
+        'random_timestamp',
+        'lower-env',
+        'phi.direct',
+        {
+          start_timestamp: '0000-01-01',
+          end_timestamp: '0099-12-31',
+        },
+        'historical_date',
+      ),
+    ).toBeNull();
+    expect(
+      validateTransformParams(
+        'random_timestamp',
+        'lower-env',
+        'phi.direct',
+        {
+          start_timestamp: '0050-01-01',
+          end_timestamp: '1900-01-01',
+        },
+        'historical_date',
+      ),
+    ).toBeNull();
+    expect(
+      validateTransformParams(
+        'random_timestamp',
+        'lower-env',
+        'phi.direct',
+        {
+          start_timestamp: '0001-02-29',
+          end_timestamp: '0002-01-01',
+        },
+        'historical_date',
+      ),
+    ).toMatch(/valid ISO 8601/i);
+
+    // Timezone offsets normalize to UTC instants consistently with Rust.
+    expect(
+      validateTransformParams(
+        'random_timestamp',
+        'lower-env',
+        'phi.direct',
+        {
+          start_timestamp: '2024-01-01T00:00:00+05:30',
+          end_timestamp: '2024-01-01T00:00:00Z',
+        },
+        'admitted_at',
+      ),
+    ).toBeNull();
+
+    // Diff formatting includes start_timestamp and end_timestamp.
+    expect(
+      formatTransformParamsForDiff({
+        start_timestamp: '2024-01-01T00:00:00Z',
+        end_timestamp: '2026-01-01T00:00:00Z',
+        consistent: true,
+        preserve_nulls: true,
+      }),
+    ).toEqual([
+      'consistent=true',
+      'preserve_nulls=true',
+      'start_timestamp=2024-01-01T00:00:00Z',
+      'end_timestamp=2026-01-01T00:00:00Z',
+    ]);
   });
 
   it('sanitizes, strips for presets, and preserves active column partition_by for categorical', () => {

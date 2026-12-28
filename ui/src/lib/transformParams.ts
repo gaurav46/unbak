@@ -130,7 +130,7 @@ export function formatColumnActionLabel(action: ColumnAction): string {
     case 'random_number':
       return 'Random number';
     case 'random_timestamp':
-      return 'Random Timestamp';
+      return 'Random timestamp';
     case 'template':
       return 'Template';
     case 'algebraic':
@@ -2251,6 +2251,20 @@ export function formatTransformParamsForDiff(params: TransformParams | null | un
   if (params.step !== undefined && params.step !== null) {
     parts.push(`step=${params.step}`);
   }
+  if (
+    params.start_timestamp !== undefined &&
+    params.start_timestamp !== null &&
+    params.start_timestamp.trim()
+  ) {
+    parts.push(`start_timestamp=${params.start_timestamp.trim()}`);
+  }
+  if (
+    params.end_timestamp !== undefined &&
+    params.end_timestamp !== null &&
+    params.end_timestamp.trim()
+  ) {
+    parts.push(`end_timestamp=${params.end_timestamp.trim()}`);
+  }
   if (params.partition_by && params.partition_by.length > 0) {
     parts.push(`partition_by=[${params.partition_by.join(', ')}]`);
   }
@@ -2387,8 +2401,8 @@ function parseGregorianDateDays(year: number, month: number, day: number): bigin
   if (month < 1 || month > 12 || day < 1 || day > 31) {
     return null;
   }
-  const utcMs = Date.UTC(year, month - 1, day);
-  const check = new Date(utcMs);
+  const check = new Date(0);
+  check.setUTCFullYear(year, month - 1, day);
   if (
     check.getUTCFullYear() !== year ||
     check.getUTCMonth() !== month - 1 ||
@@ -2396,7 +2410,7 @@ function parseGregorianDateDays(year: number, month: number, day: number): bigin
   ) {
     return null;
   }
-  return BigInt(Math.floor(utcMs / 86_400_000));
+  return BigInt(Math.floor(check.getTime() / 86_400_000));
 }
 
 function parseTimeOfDayNanos(
