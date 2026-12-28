@@ -971,7 +971,7 @@ impl WalCdcBatchDecoder {
                 .cloned()
                 .unwrap_or(PgTupleColumn::Null);
             if matches!(val, PgTupleColumn::UnchangedToast) {
-                if is_deleted {
+                if is_deleted && !self.primary_key_indices.contains(&proj_idx) {
                     // Delete tombstones only identify rows by key; non-key columns are null.
                     val = PgTupleColumn::Null;
                 } else if let Some(old_val) = col_idx_opt
@@ -1119,7 +1119,19 @@ fn build_bool_col(
             PgTupleColumn::UnchangedToast => return Err(unchanged_toast_err(table, col_name)),
             PgTupleColumn::Text(bytes) => {
                 let s = parse_text_str(bytes, col_name, row_idx)?;
-                let val = matches!(s, "t" | "true" | "1");
+                let val = match s {
+                    "t" | "true" | "1" => true,
+                    "f" | "false" | "0" => false,
+                    _ => {
+                        return Err(PgSourceError::MalformedField {
+                            row_index: row_idx,
+                            col_index: col_idx,
+                            column: col_name.to_owned(),
+                            offset: 0,
+                            reason: "invalid boolean value in pgoutput".to_owned(),
+                        });
+                    }
+                };
                 b.append_value(val);
             }
             PgTupleColumn::Binary(bytes) => {
@@ -2309,5 +2321,147 @@ mod tests {
         assert!(validate_pg_snapshot_name("").is_err());
         assert!(validate_pg_snapshot_name("00000003-00000001-1'; DROP TABLE x; --").is_err());
         assert!(validate_pg_snapshot_name(&"a".repeat(MAX_PG_SNAPSHOT_NAME_LEN + 1)).is_err());
+    }
+
+    #[tokio::test]
+    async fn delete_with_unchanged_toast_pk_fails_closed() {
+        let cancel = CancellationToken::new();
+        let mut decoder = orders_decoder();
+        let cols = orders_relation_cols();
+        decoder
+            .push_message(
+                &PgWalMessage {
+                    lsn: 0x100,
+                    payload: encode_pgoutput_relation(16384, "public", "orders", b'd', &cols),
+                },
+                &cancel,
+            )
+            .await
+            .expect("relation");
+
+        // Non-key UnchangedToast on DELETE maps to NULL, while PK UnchangedToast must fail closed.
+        let delete_non_key_toast = encode_pgoutput_delete(
+            16384,
+            true,
+            &[
+                PgTupleColumn::Text(b"42".to_vec()),
+                PgTupleColumn::UnchangedToast,
+            ],
+        );
+        decoder
+            .push_message(
+                &PgWalMessage {
+                    lsn: 0x200,
+                    payload: delete_non_key_toast,
+                },
+                &cancel,
+            )
+            .await
+            .expect("non-key toast on delete allowed");
+        let (batch, _) = decoder.finish().expect("finish").expect("batch");
+        assert_eq!(batch.num_rows(), 1);
+        assert!(batch.column(1).is_null(0));
+
+        let delete_pk_toast = encode_pgoutput_delete(
+            16384,
+            true,
+            &[
+                PgTupleColumn::UnchangedToast,
+                PgTupleColumn::Text(b"open".to_vec()),
+            ],
+        );
+        let err = decoder
+            .push_message(
+                &PgWalMessage {
+                    lsn: 0x300,
+                    payload: delete_pk_toast,
+                },
+                &cancel,
+            )
+            .await
+            .expect_err("unchanged toast PK on delete must fail closed");
+        assert!(matches!(
+            err,
+            PgSourceError::UnchangedToastColumn { ref column, .. } if column == "order_id"
+        ));
+    }
+
+    #[tokio::test]
+    async fn bool_text_column_rejects_unrecognized_literals() {
+        let cancel = CancellationToken::new();
+        let base_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int8, false),
+            Field::new("flag", DataType::Boolean, true),
+            Field::new("code", DataType::UInt8, true),
+        ]));
+        let budget = Arc::new(ByteBudget::new(1024 * 1024).expect("budget"));
+        let mut decoder = WalCdcBatchDecoder::new(
+            TableId::new("public", "items"),
+            &base_schema,
+            &["id".to_owned()],
+            64 * 1024,
+            budget,
+        );
+        decoder
+            .push_message(
+                &PgWalMessage {
+                    lsn: 0x10,
+                    payload: sample_items_relation(),
+                },
+                &cancel,
+            )
+            .await
+            .expect("relation");
+
+        for (lsn, literal, expected) in [
+            (0x20_u64, b"t".as_slice(), true),
+            (0x21, b"true".as_slice(), true),
+            (0x22, b"1".as_slice(), true),
+            (0x23, b"f".as_slice(), false),
+            (0x24, b"false".as_slice(), false),
+            (0x25, b"0".as_slice(), false),
+        ] {
+            let payload = encode_pgoutput_insert(
+                1,
+                &[
+                    PgTupleColumn::Text(b"1".to_vec()),
+                    PgTupleColumn::Text(literal.to_vec()),
+                    PgTupleColumn::Text(b"2".to_vec()),
+                ],
+            );
+            decoder
+                .push_message(&PgWalMessage { lsn, payload }, &cancel)
+                .await
+                .expect("valid bool literal");
+            let (batch, _) = decoder.finish().expect("finish").expect("batch");
+            let flags = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<BooleanArray>()
+                .expect("flag");
+            assert_eq!(flags.value(0), expected);
+        }
+
+        for invalid in [b"maybe".as_slice(), b"".as_slice(), b"TRUE".as_slice()] {
+            let payload = encode_pgoutput_insert(
+                1,
+                &[
+                    PgTupleColumn::Text(b"1".to_vec()),
+                    PgTupleColumn::Text(invalid.to_vec()),
+                    PgTupleColumn::Text(b"2".to_vec()),
+                ],
+            );
+            decoder
+                .push_message(&PgWalMessage { lsn: 0x30, payload }, &cancel)
+                .await
+                .expect("buffered");
+            let err = decoder
+                .finish()
+                .expect_err("unrecognized bool literal must fail");
+            assert!(matches!(
+                err,
+                PgSourceError::MalformedField { ref column, .. } if column == "flag"
+            ));
+        }
     }
 }
