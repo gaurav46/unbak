@@ -7,6 +7,7 @@
 //! Format details are documented in `docs/formats/mssql-page-record.md`.
 
 use crate::error::{BakError, BakResult};
+use crate::le::read_u16_le;
 
 /// Minimum fixed-region length of a SQL Server data record (Status A + Status B + `fixed_len`).
 const MIN_FIXED_LEN: usize = 4;
@@ -113,19 +114,18 @@ pub fn parse_record<'a>(
     page_id: i32,
     slot: u16,
 ) -> BakResult<ParsedRecord<'a>> {
-    let hdr = record_bytes
-        .get(0..MIN_FIXED_LEN)
-        .ok_or(BakError::InvalidRecord {
-            file_id,
-            page_id,
-            slot,
-            detail: "record shorter than 4-byte fixed header",
-        })?;
+    let hdr_err = || BakError::InvalidRecord {
+        file_id,
+        page_id,
+        slot,
+        detail: "record shorter than 4-byte fixed header",
+    };
+    let hdr = record_bytes.get(0..MIN_FIXED_LEN).ok_or_else(hdr_err)?;
 
     let status_a = hdr[0];
     let status_b = hdr[1];
     let record_type = RecordType::from_status_a(status_a);
-    let fixed_len = usize::from(u16::from_le_bytes([hdr[2], hdr[3]]));
+    let fixed_len = usize::from(read_u16_le(hdr, 2).ok_or_else(hdr_err)?);
 
     if fixed_len < MIN_FIXED_LEN || fixed_len > record_bytes.len() {
         return Err(BakError::InvalidRecord {
@@ -141,15 +141,12 @@ pub fn parse_record<'a>(
     let mut null_bitmap: &'a [u8] = &[];
 
     if (status_a & STATUS_A_HAS_NULL_BITMAP) != 0 {
-        let nc_bytes = record_bytes
-            .get(cursor..cursor + 2)
-            .ok_or(BakError::InvalidRecord {
-                file_id,
-                page_id,
-                slot,
-                detail: "truncated column count before NULL bitmap",
-            })?;
-        num_columns = u16::from_le_bytes([nc_bytes[0], nc_bytes[1]]);
+        num_columns = read_u16_le(record_bytes, cursor).ok_or(BakError::InvalidRecord {
+            file_id,
+            page_id,
+            slot,
+            detail: "truncated column count before NULL bitmap",
+        })?;
         if usize::from(num_columns) > MAX_RECORD_COLUMNS {
             return Err(BakError::InvalidRecord {
                 file_id,
@@ -184,15 +181,12 @@ pub fn parse_record<'a>(
     if (status_a & STATUS_A_HAS_VARIABLE_COLUMNS) != 0 {
         // Some records have the has-variable flag set only when var columns are present after the
         // NULL bitmap; validate exact bounds.
-        let vc_bytes = record_bytes
-            .get(cursor..cursor + 2)
-            .ok_or(BakError::InvalidRecord {
-                file_id,
-                page_id,
-                slot,
-                detail: "truncated variable column count",
-            })?;
-        var_col_count = u16::from_le_bytes([vc_bytes[0], vc_bytes[1]]);
+        var_col_count = read_u16_le(record_bytes, cursor).ok_or(BakError::InvalidRecord {
+            file_id,
+            page_id,
+            slot,
+            detail: "truncated variable column count",
+        })?;
         if usize::from(var_col_count) > MAX_RECORD_COLUMNS {
             return Err(BakError::InvalidRecord {
                 file_id,
@@ -371,16 +365,12 @@ impl<'a> ParsedRecord<'a> {
         let pos = idx.checked_mul(2).ok_or(BakError::Overflow {
             context: "var_offset_entry_pos",
         })?;
-        let pair = self
-            .var_offsets_bytes
-            .get(pos..pos + 2)
-            .ok_or(BakError::InvalidRecord {
-                file_id: self.file_id,
-                page_id: self.page_id,
-                slot: self.slot,
-                detail: "variable offset entry out of bounds",
-            })?;
-        Ok(u16::from_le_bytes([pair[0], pair[1]]))
+        read_u16_le(self.var_offsets_bytes, pos).ok_or(BakError::InvalidRecord {
+            file_id: self.file_id,
+            page_id: self.page_id,
+            slot: self.slot,
+            detail: "variable offset entry out of bounds",
+        })
     }
 }
 

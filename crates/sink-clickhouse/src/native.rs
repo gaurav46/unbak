@@ -60,26 +60,9 @@ pub fn write_leb128_u64(mut value: u64, out: &mut Vec<u8>) {
 /// `[ef, cd, ab, 89, 67, 45, 23, 01, 10, 32, 54, 76, 98, ba, dc, fe]`.
 #[inline]
 pub fn encode_uuid_clickhouse(rfc4122_bytes: &[u8; 16]) -> [u8; 16] {
-    let hi = u64::from_be_bytes([
-        rfc4122_bytes[0],
-        rfc4122_bytes[1],
-        rfc4122_bytes[2],
-        rfc4122_bytes[3],
-        rfc4122_bytes[4],
-        rfc4122_bytes[5],
-        rfc4122_bytes[6],
-        rfc4122_bytes[7],
-    ]);
-    let lo = u64::from_be_bytes([
-        rfc4122_bytes[8],
-        rfc4122_bytes[9],
-        rfc4122_bytes[10],
-        rfc4122_bytes[11],
-        rfc4122_bytes[12],
-        rfc4122_bytes[13],
-        rfc4122_bytes[14],
-        rfc4122_bytes[15],
-    ]);
+    let (chunks, _) = rfc4122_bytes.as_chunks::<8>();
+    let hi = u64::from_be_bytes(chunks[0]);
+    let lo = u64::from_be_bytes(chunks[1]);
     let hi_le = hi.to_le_bytes();
     let lo_le = lo.to_le_bytes();
     [

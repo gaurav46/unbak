@@ -666,15 +666,14 @@ fn uniform_u64_from_seed(seed: &[u8; 32], total_weight: u64) -> u64 {
         return 0;
     }
     let limit = u64::MAX - (u64::MAX % total_weight);
-    for chunk in seed.as_chunks::<8>().0 {
+    let (chunks, _) = seed.as_chunks::<8>();
+    for chunk in chunks {
         let v = u64::from_be_bytes(*chunk);
         if v < limit {
             return v % total_weight;
         }
     }
-    let fallback = u64::from_be_bytes([
-        seed[0], seed[1], seed[2], seed[3], seed[4], seed[5], seed[6], seed[7],
-    ]);
+    let fallback = u64::from_be_bytes(chunks[0]);
     fallback % total_weight
 }
 

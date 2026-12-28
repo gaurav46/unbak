@@ -86,9 +86,8 @@ pub fn compute_entity_day_offset_opt(
 
 fn digest_to_day_offset(digest: &[u8; 32], max_days: u16) -> i32 {
     let max_days_u64 = u64::from(max_days.max(1));
-    let raw = u64::from_be_bytes([
-        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
-    ]);
+    let (chunks, _) = digest.as_chunks::<8>();
+    let raw = u64::from_be_bytes(chunks[0]);
     let span = max_days_u64 * 2;
     let bucket = raw % span;
     if bucket < max_days_u64 {

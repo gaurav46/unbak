@@ -7,6 +7,7 @@
 use std::ops::ControlFlow;
 
 use crate::error::{BakError, BakResult};
+use crate::le::{read_u16_le, read_u32_le, read_u64_le};
 use crate::page::PAGE_SIZE;
 
 /// Fixed size of an MTF 1.0 Common Descriptor Block (`DBLK`) header in bytes.
@@ -58,11 +59,12 @@ impl MtfBlockHeader {
             .ok_or(BakError::Overflow {
                 context: "mtf_dblk_end",
             })?;
-        let hdr = data.get(offset..end).ok_or(BakError::UnexpectedEof {
+        let hdr_err = || BakError::UnexpectedEof {
             context: "mtf_dblk_header",
             offset,
             needed: MTF_DBLK_HEADER_SIZE,
-        })?;
+        };
+        let hdr = data.get(offset..end).ok_or_else(hdr_err)?;
 
         let tag = [hdr[0], hdr[1], hdr[2], hdr[3]];
         if !tag.iter().all(u8::is_ascii_uppercase) {
@@ -72,16 +74,12 @@ impl MtfBlockHeader {
             });
         }
 
-        let block_attributes = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
-        let offset_to_first_stream = u16::from_le_bytes([hdr[8], hdr[9]]);
+        let block_attributes = read_u32_le(hdr, 4).ok_or_else(hdr_err)?;
+        let offset_to_first_stream = read_u16_le(hdr, 8).ok_or_else(hdr_err)?;
         let os_id = hdr[10];
         let os_version = hdr[11];
-        let displayable_size = u64::from_le_bytes([
-            hdr[12], hdr[13], hdr[14], hdr[15], hdr[16], hdr[17], hdr[18], hdr[19],
-        ]);
-        let format_logical_address = u64::from_le_bytes([
-            hdr[20], hdr[21], hdr[22], hdr[23], hdr[24], hdr[25], hdr[26], hdr[27],
-        ]);
+        let displayable_size = read_u64_le(hdr, 12).ok_or_else(hdr_err)?;
+        let format_logical_address = read_u64_le(hdr, 20).ok_or_else(hdr_err)?;
 
         Ok(Self {
             tag,
@@ -125,11 +123,12 @@ impl MtfStreamHeader {
             .ok_or(BakError::Overflow {
                 context: "mtf_stream_hdr_end",
             })?;
-        let hdr = data.get(offset..end).ok_or(BakError::UnexpectedEof {
+        let hdr_err = || BakError::UnexpectedEof {
             context: "mtf_stream_header",
             offset,
             needed: MTF_STREAM_HEADER_SIZE,
-        })?;
+        };
+        let hdr = data.get(offset..end).ok_or_else(hdr_err)?;
 
         let tag = [hdr[0], hdr[1], hdr[2], hdr[3]];
         if !tag.iter().all(u8::is_ascii_graphic) {
@@ -139,14 +138,12 @@ impl MtfStreamHeader {
             });
         }
 
-        let fs_attributes = u16::from_le_bytes([hdr[4], hdr[5]]);
-        let media_attributes = u16::from_le_bytes([hdr[6], hdr[7]]);
-        let length = u64::from_le_bytes([
-            hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
-        ]);
-        let encryption_algorithm = u16::from_le_bytes([hdr[16], hdr[17]]);
-        let compression_algorithm = u16::from_le_bytes([hdr[18], hdr[19]]);
-        let checksum = u16::from_le_bytes([hdr[20], hdr[21]]);
+        let fs_attributes = read_u16_le(hdr, 4).ok_or_else(hdr_err)?;
+        let media_attributes = read_u16_le(hdr, 6).ok_or_else(hdr_err)?;
+        let length = read_u64_le(hdr, 8).ok_or_else(hdr_err)?;
+        let encryption_algorithm = read_u16_le(hdr, 16).ok_or_else(hdr_err)?;
+        let compression_algorithm = read_u16_le(hdr, 18).ok_or_else(hdr_err)?;
+        let checksum = read_u16_le(hdr, 20).ok_or_else(hdr_err)?;
 
         Ok(Self {
             tag,

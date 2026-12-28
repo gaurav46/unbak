@@ -18,6 +18,7 @@ use unbak_core::{Catalog, ColumnMeta, TableId, TableMeta};
 use unbak_types::{LogicalType, MssqlTypeMapper, NativeType, TypeMapper};
 
 use crate::error::{BakError, BakResult};
+use crate::le::{read_i16_le, read_i32_le, read_i64_le, read_u16_le, read_u32_le, read_u64_le};
 #[cfg(any(test, feature = "test-support"))]
 use crate::page::is_zeroed_page;
 use crate::page::{PAGE_SIZE, Page, PageLsn, PageType};
@@ -491,10 +492,17 @@ fn parse_boot_checkpoint_lsn(page: &Page<'_>) -> BakResult<Option<PageLsn>> {
     let Some(raw) = slot0.get(BOOT_CHECKPT_LSN_OFFSET..end) else {
         return Ok(None);
     };
+    let (Some(vlf_seq), Some(block_offset), Some(slot_number)) = (
+        read_u32_le(raw, 0),
+        read_u32_le(raw, 4),
+        read_u16_le(raw, 8),
+    ) else {
+        return Ok(None);
+    };
     let lsn = PageLsn {
-        vlf_seq: u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
-        block_offset: u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
-        slot_number: u16::from_le_bytes([raw[8], raw[9]]),
+        vlf_seq,
+        block_offset,
+        slot_number,
     };
     if lsn.is_zero() {
         Ok(None)
@@ -543,8 +551,12 @@ fn parse_sysowners_page(
         if !rec.record_type().is_live_data() || rec.fixed_len() < 8 {
             continue;
         }
-        let id_bytes = rec.fixed_slice(4, 4)?;
-        let id = i32::from_le_bytes([id_bytes[0], id_bytes[1], id_bytes[2], id_bytes[3]]);
+        let id = read_i32_le(rec.fixed_slice(4, 4)?, 0).ok_or(BakError::InvalidRecord {
+            file_id: hdr.file_id,
+            page_id: hdr.page_id,
+            slot,
+            detail: "fixed column slice out of record bounds",
+        })?;
         let name_var = rec.var_slice(0)?;
         if !name_var.is_complex && !name_var.bytes.is_empty() {
             let name = decode_utf16le_into(name_var.bytes, scratch, "sysowners.name", "nvarchar")?;
@@ -576,25 +588,21 @@ fn parse_sysschobjs_page(
         if nsclass != 0 {
             continue;
         }
-        let status_bytes = rec.fixed_slice(13, 4)?;
-        let status = i32::from_le_bytes([
-            status_bytes[0],
-            status_bytes[1],
-            status_bytes[2],
-            status_bytes[3],
-        ]);
+        let fixed_err = || BakError::InvalidRecord {
+            file_id: hdr.file_id,
+            page_id: hdr.page_id,
+            slot,
+            detail: "fixed column slice out of record bounds",
+        };
+        let status = read_i32_le(rec.fixed_slice(13, 4)?, 0).ok_or_else(fixed_err)?;
         if (status & STATUS_IS_MS_SHIPPED) != 0 {
             continue;
         }
-        let nsid_bytes = rec.fixed_slice(8, 4)?;
-        let schema_id =
-            i32::from_le_bytes([nsid_bytes[0], nsid_bytes[1], nsid_bytes[2], nsid_bytes[3]]);
+        let schema_id = read_i32_le(rec.fixed_slice(8, 4)?, 0).ok_or_else(fixed_err)?;
         if schema_id == SYS_SCHEMA_ID {
             continue;
         }
-        let oid_bytes = rec.fixed_slice(4, 4)?;
-        let object_id =
-            i32::from_le_bytes([oid_bytes[0], oid_bytes[1], oid_bytes[2], oid_bytes[3]]);
+        let object_id = read_i32_le(rec.fixed_slice(4, 4)?, 0).ok_or_else(fixed_err)?;
         let name_var = rec.var_slice(0)?;
         if name_var.is_complex || name_var.bytes.is_empty() {
             continue;
@@ -619,18 +627,16 @@ fn parse_sysrowsets_page(page: &Page<'_>, rowsets: &mut Vec<SysRowsetRow>) -> Ba
         if !rec.record_type().is_live_data() || rec.fixed_len() < 39 {
             continue;
         }
-        let rsid_b = rec.fixed_slice(4, 8)?;
-        let hobt_id = u64::from_le_bytes([
-            rsid_b[0], rsid_b[1], rsid_b[2], rsid_b[3], rsid_b[4], rsid_b[5], rsid_b[6], rsid_b[7],
-        ]);
-        let oid_b = rec.fixed_slice(13, 4)?;
-        let object_id = i32::from_le_bytes([oid_b[0], oid_b[1], oid_b[2], oid_b[3]]);
-        let idx_b = rec.fixed_slice(17, 4)?;
-        let index_id = i32::from_le_bytes([idx_b[0], idx_b[1], idx_b[2], idx_b[3]]);
-        let rows_b = rec.fixed_slice(31, 8)?;
-        let row_count = i64::from_le_bytes([
-            rows_b[0], rows_b[1], rows_b[2], rows_b[3], rows_b[4], rows_b[5], rows_b[6], rows_b[7],
-        ]);
+        let fixed_err = || BakError::InvalidRecord {
+            file_id: hdr.file_id,
+            page_id: hdr.page_id,
+            slot,
+            detail: "fixed column slice out of record bounds",
+        };
+        let hobt_id = read_u64_le(rec.fixed_slice(4, 8)?, 0).ok_or_else(fixed_err)?;
+        let object_id = read_i32_le(rec.fixed_slice(13, 4)?, 0).ok_or_else(fixed_err)?;
+        let index_id = read_i32_le(rec.fixed_slice(17, 4)?, 0).ok_or_else(fixed_err)?;
+        let row_count = read_i64_le(rec.fixed_slice(31, 8)?, 0).ok_or_else(fixed_err)?;
         rowsets.push(SysRowsetRow {
             hobt_id,
             object_id,
@@ -661,26 +667,15 @@ fn parse_sysallocunits_page(
         {
             continue;
         }
-        let auid_b = rec.fixed_slice(4, 8)?;
-        let auid = u64::from_le_bytes([
-            auid_b[0], auid_b[1], auid_b[2], auid_b[3], auid_b[4], auid_b[5], auid_b[6], auid_b[7],
-        ]);
-        let owner_b = rec.fixed_slice(13, 8)?;
-        let owner_hobt_id = u64::from_le_bytes([
-            owner_b[0], owner_b[1], owner_b[2], owner_b[3], owner_b[4], owner_b[5], owner_b[6],
-            owner_b[7],
-        ]);
-        let dpages_b = rec.fixed_slice(53, 8)?;
-        let data_pages = i64::from_le_bytes([
-            dpages_b[0],
-            dpages_b[1],
-            dpages_b[2],
-            dpages_b[3],
-            dpages_b[4],
-            dpages_b[5],
-            dpages_b[6],
-            dpages_b[7],
-        ]);
+        let fixed_err = || BakError::InvalidRecord {
+            file_id: hdr.file_id,
+            page_id: hdr.page_id,
+            slot,
+            detail: "fixed column slice out of record bounds",
+        };
+        let auid = read_u64_le(rec.fixed_slice(4, 8)?, 0).ok_or_else(fixed_err)?;
+        let owner_hobt_id = read_u64_le(rec.fixed_slice(13, 8)?, 0).ok_or_else(fixed_err)?;
+        let data_pages = read_i64_le(rec.fixed_slice(53, 8)?, 0).ok_or_else(fixed_err)?;
         alloc_units.push(SysAllocUnitRow {
             auid,
             alloc_type,
@@ -705,23 +700,24 @@ fn parse_syscolpars_page(
         if !rec.record_type().is_live_data() || rec.fixed_len() < 31 {
             continue;
         }
-        let num_b = rec.fixed_slice(8, 2)?;
-        let number = i16::from_le_bytes([num_b[0], num_b[1]]);
+        let fixed_err = || BakError::InvalidRecord {
+            file_id: hdr.file_id,
+            page_id: hdr.page_id,
+            slot,
+            detail: "fixed column slice out of record bounds",
+        };
+        let number = read_i16_le(rec.fixed_slice(8, 2)?, 0).ok_or_else(fixed_err)?;
         // `number == 0` identifies table columns (non-zero is procedure parameters).
         if number != 0 {
             continue;
         }
-        let oid_b = rec.fixed_slice(4, 4)?;
-        let object_id = i32::from_le_bytes([oid_b[0], oid_b[1], oid_b[2], oid_b[3]]);
-        let cid_b = rec.fixed_slice(10, 4)?;
-        let col_id = i32::from_le_bytes([cid_b[0], cid_b[1], cid_b[2], cid_b[3]]);
+        let object_id = read_i32_le(rec.fixed_slice(4, 4)?, 0).ok_or_else(fixed_err)?;
+        let col_id = read_i32_le(rec.fixed_slice(10, 4)?, 0).ok_or_else(fixed_err)?;
         let xtype = rec.fixed_slice(14, 1)?[0];
-        let len_b = rec.fixed_slice(19, 2)?;
-        let max_length = i16::from_le_bytes([len_b[0], len_b[1]]);
+        let max_length = read_i16_le(rec.fixed_slice(19, 2)?, 0).ok_or_else(fixed_err)?;
         let precision = rec.fixed_slice(21, 1)?[0];
         let scale = rec.fixed_slice(22, 1)?[0];
-        let status_b = rec.fixed_slice(27, 4)?;
-        let status = u32::from_le_bytes([status_b[0], status_b[1], status_b[2], status_b[3]]);
+        let status = read_u32_le(rec.fixed_slice(27, 4)?, 0).ok_or_else(fixed_err)?;
         // Bit 0 (`0x01`) of `syscolpars.status` is NOT NULL.
         let nullable = (status & 0x01) == 0;
 
@@ -756,20 +752,20 @@ fn parse_sysrscols_page(
         if !rec.record_type().is_live_data() || rec.fixed_len() < 54 {
             continue;
         }
-        let rsid_b = rec.fixed_slice(4, 8)?;
-        let hobt_id = u64::from_le_bytes([
-            rsid_b[0], rsid_b[1], rsid_b[2], rsid_b[3], rsid_b[4], rsid_b[5], rsid_b[6], rsid_b[7],
-        ]);
-        let hbcol_b = rec.fixed_slice(16, 4)?;
-        let hbcolid = i32::from_le_bytes([hbcol_b[0], hbcol_b[1], hbcol_b[2], hbcol_b[3]]);
-        let ord_b = rec.fixed_slice(36, 2)?;
-        let ordkey = u16::from_le_bytes([ord_b[0], ord_b[1]]);
-        let off_b = rec.fixed_slice(44, 2)?;
-        let leaf_offset = i16::from_le_bytes([off_b[0], off_b[1]]);
-        let nb_b = rec.fixed_slice(48, 2)?;
-        let leaf_null_bit = u16::from_le_bytes([nb_b[0], nb_b[1]]);
-        let bp_b = rec.fixed_slice(52, 2)?;
-        let leaf_bit_position = u8::try_from(u16::from_le_bytes([bp_b[0], bp_b[1]])).unwrap_or(0);
+        let fixed_err = || BakError::InvalidRecord {
+            file_id: hdr.file_id,
+            page_id: hdr.page_id,
+            slot,
+            detail: "fixed column slice out of record bounds",
+        };
+        let hobt_id = read_u64_le(rec.fixed_slice(4, 8)?, 0).ok_or_else(fixed_err)?;
+        let hbcolid = read_i32_le(rec.fixed_slice(16, 4)?, 0).ok_or_else(fixed_err)?;
+        let ordkey = read_u16_le(rec.fixed_slice(36, 2)?, 0).ok_or_else(fixed_err)?;
+        let leaf_offset = read_i16_le(rec.fixed_slice(44, 2)?, 0).ok_or_else(fixed_err)?;
+        let leaf_null_bit = read_u16_le(rec.fixed_slice(48, 2)?, 0).ok_or_else(fixed_err)?;
+        let leaf_bit_position =
+            u8::try_from(read_u16_le(rec.fixed_slice(52, 2)?, 0).ok_or_else(fixed_err)?)
+                .unwrap_or(0);
 
         rscols.entry(hobt_id).or_default().insert(
             hbcolid,

@@ -7,6 +7,7 @@ use tokio_util::sync::CancellationToken;
 use unbak_core::Error as CoreError;
 
 use crate::error::{BakError, BakResult};
+use crate::le::read_u32_le;
 use crate::reader::{
     BakReadAt, ReadRange, SliceReader, max_coalesced_span_len_by, next_coalesced_span_by,
     read_range_checked,
@@ -205,11 +206,12 @@ pub fn detect_format(data: &[u8]) -> BakResult<ContainerFormat> {
         return Ok(ContainerFormat::MtfUncompressed);
     }
 
-    let hdr = data.get(0..16).ok_or(BakError::UnexpectedEof {
+    let hdr_err = || BakError::UnexpectedEof {
         context: "container_magic",
         offset: 0,
         needed: 16,
-    })?;
+    };
+    let hdr = data.get(0..16).ok_or_else(hdr_err)?;
 
     if hdr.get(0..8) != Some(MSSQLBAK_MAGIC.as_slice()) {
         return Err(BakError::InvalidContainer {
@@ -218,14 +220,14 @@ pub fn detect_format(data: &[u8]) -> BakResult<ContainerFormat> {
         });
     }
 
-    let version = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+    let version = read_u32_le(hdr, 8).ok_or_else(hdr_err)?;
     if version != MSSQLBAK_VERSION_2 {
         return Err(BakError::UnsupportedFeature {
             detail: "only MSSQLBAK version 2 is supported in P0",
         });
     }
 
-    let alg_id = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
+    let alg_id = read_u32_le(hdr, 12).ok_or_else(hdr_err)?;
     let algorithm = match alg_id {
         3 => CompressionAlgorithm::Xpress,
         4 => CompressionAlgorithm::Zstd,
@@ -956,11 +958,14 @@ fn parse_seek_index_trailer_from_reader<R: BakReadAt + ?Sized>(
     let mut hdr = [0u8; 40];
     window.read_exact(off, &mut hdr, "mssqlbak_seek_index_header")?;
 
-    let count = usize::try_from(u32::from_le_bytes([hdr[28], hdr[29], hdr[30], hdr[31]])).map_err(
-        |_| BakError::Overflow {
-            context: "seek_index_count",
-        },
-    )?;
+    let raw_count = read_u32_le(&hdr, 28).ok_or(BakError::UnexpectedEof {
+        context: "mssqlbak_seek_index_header",
+        offset: usize::try_from(off).unwrap_or(usize::MAX),
+        needed: 40,
+    })?;
+    let count = usize::try_from(raw_count).map_err(|_| BakError::Overflow {
+        context: "seek_index_count",
+    })?;
     let cumulative = seek_index
         .len()
         .checked_add(count)
@@ -1005,12 +1010,9 @@ fn parse_seek_index_trailer_from_reader<R: BakReadAt + ?Sized>(
         if batch_cap == 0 {
             let mut pair = [0u8; 16];
             window.read_exact(cursor, &mut pair, "mssqlbak_seek_index_entries")?;
-            let uncompressed_offset = u64::from_le_bytes([
-                pair[0], pair[1], pair[2], pair[3], pair[4], pair[5], pair[6], pair[7],
-            ]);
-            let compressed_offset = u64::from_le_bytes([
-                pair[8], pair[9], pair[10], pair[11], pair[12], pair[13], pair[14], pair[15],
-            ]);
+            let (chunks, _) = pair.as_chunks::<8>();
+            let uncompressed_offset = u64::from_le_bytes(chunks[0]);
+            let compressed_offset = u64::from_le_bytes(chunks[1]);
             seek_index.push(SeekIndexEntry {
                 uncompressed_offset,
                 compressed_offset,
@@ -1024,12 +1026,9 @@ fn parse_seek_index_trailer_from_reader<R: BakReadAt + ?Sized>(
         let step = remaining.min(batch_cap);
         let buf = window.read_slice(cursor, step, "mssqlbak_seek_index_entries")?;
         for pair in buf.as_chunks::<16>().0 {
-            let uncompressed_offset = u64::from_le_bytes([
-                pair[0], pair[1], pair[2], pair[3], pair[4], pair[5], pair[6], pair[7],
-            ]);
-            let compressed_offset = u64::from_le_bytes([
-                pair[8], pair[9], pair[10], pair[11], pair[12], pair[13], pair[14], pair[15],
-            ]);
+            let (chunks, _) = pair.as_chunks::<8>();
+            let uncompressed_offset = u64::from_le_bytes(chunks[0]);
+            let compressed_offset = u64::from_le_bytes(chunks[1]);
             seek_index.push(SeekIndexEntry {
                 uncompressed_offset,
                 compressed_offset,
