@@ -3427,14 +3427,14 @@ fn apply_preview_transform_with_entity_keys(
         }
         ColumnRule::CrossTableSum { .. } => {
             warnings.push(
-                "cross_table_sum aggregates child table rows at pipeline execution time; showing sample value"
+                "cross_table_sum aggregates child table rows at pipeline execution time; preview output is unavailable"
                     .to_owned(),
             );
             Ok(inputs
                 .iter()
                 .map(|input| PreviewSamplePair {
                     input: input.clone(),
-                    output: Some(input.clone()),
+                    output: None,
                 })
                 .collect())
         }
@@ -7688,5 +7688,48 @@ mod tests {
             let out = sample.output.as_deref().expect("output");
             assert!(out == "C50" || out == "C51", "row {idx} got {out}");
         }
+    }
+
+    #[test]
+    fn cross_table_sum_preview_does_not_echo_plaintext_input() {
+        let mut warnings = Vec::new();
+        let inputs = vec!["1234.56".to_owned(), "7890.12".to_owned()];
+        let pairs = apply_preview_transform(
+            Uuid::nil(),
+            "dbo.orders",
+            "subtotal",
+            &LogicalType::Decimal {
+                precision: 18,
+                scale: 2,
+            },
+            &EntityType::Custom("order".to_owned()),
+            &ColumnRule::CrossTableSum {
+                child_table: unbak_core::TableId::new("dbo", "order_items"),
+                child_column: "amount".to_owned(),
+                child_key_columns: vec!["order_id".to_owned()],
+                parent_key_columns: vec!["id".to_owned()],
+                foreign_key_name: None,
+                on_empty_group: unbak_policy::EmptyGroupFallback::Zero,
+                preserve_nulls: true,
+            },
+            None,
+            &inputs,
+            &mut warnings,
+        )
+        .expect("apply_preview_transform");
+
+        assert_eq!(pairs.len(), 2);
+        for pair in &pairs {
+            assert_eq!(
+                pair.output, None,
+                "cross_table_sum preview must not echo plaintext source value"
+            );
+        }
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("preview output is unavailable")),
+            "expected unavailable preview warning, got {warnings:?}"
+        );
     }
 }

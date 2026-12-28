@@ -32,6 +32,11 @@ pub struct KeySetExport {
     pub id: KeySetId,
 }
 
+/// Arrow field metadata key attached by `AggregateInjectTransform` to each injected
+/// `cross_table_sum` column so `DeidTransform` can verify injection and fail closed when executed
+/// standalone.
+pub const CROSS_TABLE_SUM_INJECTED_METADATA_KEY: &str = "unbak.cross_table_sum_injected";
+
 /// Canonical identifier for a cross-table numeric sum exported by a child table and imported by
 /// a parent table in a later execution wave.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]

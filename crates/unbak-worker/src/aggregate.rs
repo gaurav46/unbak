@@ -21,12 +21,13 @@ use arrow_array::{
     Array, ArrayRef, Decimal128Array, Float32Array, Float64Array, Int8Array, Int16Array,
     Int32Array, Int64Array, RecordBatch, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
-use arrow_schema::{DataType, SchemaRef};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use unbak_core::{BudgetPermit, ByteBudget, Error, Transform};
 use unbak_policy::{
-    AggregateExport, AggregateId, AggregateImport, EmptyGroupFallback, RowPredicate,
+    AggregateExport, AggregateId, AggregateImport, CROSS_TABLE_SUM_INJECTED_METADATA_KEY,
+    EmptyGroupFallback, RowPredicate,
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -183,8 +184,15 @@ impl AggregateAccum {
                 let sum_bytes: [u8; 8] = buf[40..48].try_into().map_err(|_| {
                     std::io::Error::new(std::io::ErrorKind::InvalidData, "float sum slice")
                 })?;
+                let sum = f64::from_le_bytes(sum_bytes);
+                if !sum.is_finite() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "non-finite float sum in aggregate spill record",
+                    ));
+                }
                 Self::Float {
-                    sum: f64::from_le_bytes(sum_bytes),
+                    sum,
                     non_null_count,
                 }
             }
@@ -207,6 +215,7 @@ struct MutableAggregateBucket {
 }
 
 type PendingSpill = (
+    AggregateId,
     PathBuf,
     Vec<(KeyDigest, AggregateAccum)>,
     Option<BudgetPermit>,
@@ -522,9 +531,7 @@ impl AggregateStore {
                         let drained: Vec<(KeyDigest, AggregateAccum)> =
                             std::mem::take(&mut victim.in_memory).into_iter().collect();
                         let permit = victim.permit.take();
-                        victim.spill_files.push(spill_path.clone());
-                        guard.spill_count = guard.spill_count.saturating_add(1);
-                        to_spill = Some((spill_path, drained, permit));
+                        to_spill = Some((victim_id, spill_path, drained, permit));
                     }
                 } else {
                     // Nothing in-memory to spill; spill a chunk directly from `pending`.
@@ -532,18 +539,28 @@ impl AggregateStore {
                     let spill_path = self.next_spill_path("direct");
                     let chunk = pending[cursor..cursor + take].to_vec();
                     let entry = guard.buckets.entry(agg_id.clone()).or_default();
-                    let AggregateBucketState::Mutable(bucket) = entry else {
+                    let AggregateBucketState::Mutable(_) = entry else {
                         return Err(Error::bug("aggregate bucket unexpectedly sealed"));
                     };
-                    bucket.spill_files.push(spill_path.clone());
-                    guard.spill_count = guard.spill_count.saturating_add(1);
                     cursor += take;
-                    to_spill = Some((spill_path, chunk, None));
+                    to_spill = Some((agg_id.clone(), spill_path, chunk, None));
                 }
             }
 
-            if let Some((path, entries, permit)) = to_spill {
+            if let Some((target_id, path, entries, permit)) = to_spill {
                 write_sorted_spill_file(&path, &entries)?;
+                {
+                    let mut guard = self
+                        .inner
+                        .lock()
+                        .map_err(|_| Error::bug("aggregate store lock poisoned"))?;
+                    let entry = guard.buckets.entry(target_id).or_default();
+                    let AggregateBucketState::Mutable(bucket) = entry else {
+                        return Err(Error::bug("aggregate bucket unexpectedly sealed"));
+                    };
+                    bucket.spill_files.push(path);
+                    guard.spill_count = guard.spill_count.saturating_add(1);
+                }
                 // Drop permit only after spill write completes, freeing ByteBudget headroom.
                 drop(permit);
             }
@@ -1140,6 +1157,33 @@ impl AggregateInjectTransform {
     pub fn new(imports: Vec<AggregateImport>, store: Arc<AggregateStore>) -> Self {
         Self { imports, store }
     }
+
+    fn mark_injected_schema(&self, input: &SchemaRef) -> SchemaRef {
+        if self.imports.is_empty() {
+            return Arc::clone(input);
+        }
+        let fields: Vec<Arc<Field>> = input
+            .fields()
+            .iter()
+            .map(|field| {
+                if self
+                    .imports
+                    .iter()
+                    .any(|import| import.target_column == field.name().as_str())
+                {
+                    let mut meta = field.metadata().clone();
+                    meta.insert(
+                        CROSS_TABLE_SUM_INJECTED_METADATA_KEY.to_owned(),
+                        "true".to_owned(),
+                    );
+                    Arc::new((**field).clone().with_metadata(meta))
+                } else {
+                    Arc::clone(field)
+                }
+            })
+            .collect();
+        Arc::new(Schema::new_with_metadata(fields, input.metadata().clone()))
+    }
 }
 
 impl Transform for AggregateInjectTransform {
@@ -1148,15 +1192,21 @@ impl Transform for AggregateInjectTransform {
     }
 
     fn output_schema(&self, input: &SchemaRef) -> unbak_core::Result<SchemaRef> {
-        Ok(Arc::clone(input))
+        Ok(self.mark_injected_schema(input))
     }
 
     fn apply(&self, batch: RecordBatch) -> unbak_core::Result<RecordBatch> {
-        if batch.num_rows() == 0 || self.imports.is_empty() {
+        if self.imports.is_empty() {
             return Ok(batch);
         }
 
         let schema = batch.schema();
+        let marked_schema = self.mark_injected_schema(&schema);
+        if batch.num_rows() == 0 {
+            return RecordBatch::try_new(marked_schema, batch.columns().to_vec())
+                .map_err(|err| Error::arrow("aggregate_inject_batch", &err));
+        }
+
         let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
         let mut key_buf = Vec::new();
 
@@ -1194,7 +1244,7 @@ impl Transform for AggregateInjectTransform {
             columns[target_idx] = replaced;
         }
 
-        RecordBatch::try_new(schema, columns)
+        RecordBatch::try_new(marked_schema, columns)
             .map_err(|err| Error::arrow("aggregate_inject_batch", &err))
     }
 }
@@ -1511,5 +1561,21 @@ mod tests {
             );
         }
         assert_eq!(results[20], None);
+    }
+
+    #[test]
+    fn decode_record_rejects_non_finite_float_sums() {
+        let digest = [0xAB_u8; KEY_DIGEST_BYTES];
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let encoded = AggregateAccum::encode_record(
+                &digest,
+                AggregateAccum::Float {
+                    sum: bad,
+                    non_null_count: 1,
+                },
+            );
+            let err = AggregateAccum::decode_record(&encoded).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        }
     }
 }

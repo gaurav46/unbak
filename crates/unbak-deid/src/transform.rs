@@ -15,9 +15,10 @@ use arrow_select::zip::zip;
 use futures::stream::{self, StreamExt as _, TryStreamExt as _};
 use unbak_core::{KeyProvider, SecretBytes, Transform};
 use unbak_policy::{
-    BoundPredicate, ColumnRule, CompiledAlgebraicExpr, CompiledColumnPlan, CompiledConditionalRule,
-    CompiledTablePlan, CompiledTemplate, DEFAULT_MAX_CATEGORICAL_DISTINCT,
-    DEFAULT_MAX_CATEGORICAL_PARTITIONS, EntityType, ParsedConstant, RowPredicate, TableMode,
+    BoundPredicate, CROSS_TABLE_SUM_INJECTED_METADATA_KEY, ColumnRule, CompiledAlgebraicExpr,
+    CompiledColumnPlan, CompiledConditionalRule, CompiledTablePlan, CompiledTemplate,
+    DEFAULT_MAX_CATEGORICAL_DISTINCT, DEFAULT_MAX_CATEGORICAL_PARTITIONS, EntityType,
+    ParsedConstant, RowPredicate, TableMode,
 };
 use unbak_types::LogicalType;
 
@@ -1033,6 +1034,20 @@ impl DeidTransform {
 
         let schema_index = index_schema_fields(schema.as_ref());
         self.validate_input_schema_with_index(&schema_index)?;
+        if !matches!(
+            self.plan.mode,
+            TableMode::Truncate | TableMode::PreserveDestination
+        ) {
+            for col_plan in &self.plan.output_columns {
+                if matches!(col_plan.rule, ColumnRule::CrossTableSum { .. })
+                    && !is_cross_table_sum_injected(schema.as_ref(), &col_plan.name)
+                {
+                    return Err(DeidError::CrossTableSumNotInjected {
+                        column: col_plan.name.clone(),
+                    });
+                }
+            }
+        }
         let output_column_indices = self
             .plan
             .output_columns
@@ -1173,7 +1188,15 @@ impl DeidTransform {
         ctx: &mut BatchDeidContext<'a>,
     ) -> Result<ArrayRef> {
         match rule {
-            ColumnRule::Keep | ColumnRule::CrossTableSum { .. } => Ok(Arc::clone(src_arr)),
+            ColumnRule::Keep => Ok(Arc::clone(src_arr)),
+            ColumnRule::CrossTableSum { .. } => {
+                if !is_cross_table_sum_injected(ctx.batch.schema_ref().as_ref(), &col_plan.name) {
+                    return Err(DeidError::CrossTableSumNotInjected {
+                        column: col_plan.name.clone(),
+                    });
+                }
+                Ok(Arc::clone(src_arr))
+            }
             ColumnRule::Drop | ColumnRule::Null => Ok(null_array(src_arr.as_ref())),
             ColumnRule::Redact {
                 mask_char,
@@ -2499,6 +2522,14 @@ fn compile_conditional_rules(
 
 fn cast_column(src_arr: &ArrayRef, target_type: &LogicalType) -> Result<ArrayRef> {
     cast_array(src_arr.as_ref(), target_type)
+}
+
+fn is_cross_table_sum_injected(schema: &Schema, column: &str) -> bool {
+    schema
+        .field_with_name(column)
+        .ok()
+        .and_then(|field| field.metadata().get(CROSS_TABLE_SUM_INJECTED_METADATA_KEY))
+        .is_some_and(|val| val == "true")
 }
 
 impl Transform for DeidTransform {
@@ -8643,5 +8674,108 @@ mod tests {
                 other => panic!("unexpected evaluated dept {other}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn standalone_deid_transform_fails_closed_for_uninjected_cross_table_sum() {
+        let meta = TableMeta {
+            id: TableId::new("dbo", "orders"),
+            columns: vec![
+                col_meta(0, "id", LogicalType::Int64, false),
+                col_meta(1, "subtotal", LogicalType::Int64, true),
+            ],
+            primary_key: vec!["id".into()],
+            foreign_keys: Vec::new(),
+            estimated_rows: Some(2),
+            estimated_bytes: None,
+        };
+        let spec = PolicySpec {
+            id: "xsum-fail-closed".into(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            subsetting: None,
+            virtual_foreign_keys: Vec::new(),
+            tables: vec![TablePolicy {
+                table: TableId::new("dbo", "orders"),
+                mode: TableMode::DeIdentify,
+                columns: vec![
+                    ColumnPolicy::new("id", ColumnRule::Keep),
+                    ColumnPolicy::new(
+                        "subtotal",
+                        ColumnRule::CrossTableSum {
+                            child_table: TableId::new("dbo", "order_items"),
+                            child_column: "amount".into(),
+                            child_key_columns: vec!["order_id".into()],
+                            parent_key_columns: vec!["id".into()],
+                            foreign_key_name: None,
+                            on_empty_group: unbak_policy::EmptyGroupFallback::Zero,
+                            preserve_nulls: true,
+                        },
+                    ),
+                ],
+                row_rules: Vec::new(),
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+                incremental: None,
+            }],
+        };
+        let cls = BTreeMap::from([
+            ("id".to_owned(), ClassificationLabel::PhiQuasi),
+            ("subtotal".to_owned(), ClassificationLabel::PhiQuasi),
+        ]);
+        let table_plan = PolicyCompiler::compile(&spec, &meta, &cls).expect("compile");
+        let keys = test_keys().await;
+        let transform = DeidTransform::from_plan(table_plan, &keys).await.unwrap();
+
+        let raw_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("subtotal", DataType::Int64, true),
+        ]));
+        let raw_batch = RecordBatch::try_new(
+            Arc::clone(&raw_schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(Int64Array::from(vec![Some(999), Some(888)])),
+            ],
+        )
+        .unwrap();
+
+        let schema_err = transform.output_schema(&raw_schema).unwrap_err();
+        assert!(schema_err.to_string().contains("cross_table_sum"));
+        let apply_err = transform.apply(raw_batch).unwrap_err();
+        assert!(apply_err.to_string().contains("cross_table_sum"));
+
+        let injected_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("subtotal", DataType::Int64, true).with_metadata(HashMap::from([(
+                CROSS_TABLE_SUM_INJECTED_METADATA_KEY.to_owned(),
+                "true".to_owned(),
+            )])),
+        ]));
+        let injected_batch = RecordBatch::try_new(
+            Arc::clone(&injected_schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(Int64Array::from(vec![Some(100), Some(250)])),
+            ],
+        )
+        .unwrap();
+        let out_schema = transform.output_schema(&injected_schema).unwrap();
+        assert!(
+            !out_schema
+                .field_with_name("subtotal")
+                .unwrap()
+                .metadata()
+                .contains_key(CROSS_TABLE_SUM_INJECTED_METADATA_KEY)
+        );
+        let out_batch = transform.apply(injected_batch).unwrap();
+        let out_sub = out_batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(out_sub.value(0), 100);
+        assert_eq!(out_sub.value(1), 250);
     }
 }

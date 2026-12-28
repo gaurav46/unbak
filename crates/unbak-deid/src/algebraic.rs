@@ -130,11 +130,12 @@ impl ScaledDec {
         // (and up to 6 extra digits for intermediate division accuracy when it fits in i128).
         let base_scale = preferred_scale.max(a.scale);
         let extra_scale = base_scale.clamp(6, 18);
-        let mut try_scales = [extra_scale, base_scale];
-        if try_scales[0] == try_scales[1] {
-            try_scales[1] = base_scale;
-        }
-        for work_scale in try_scales {
+        let try_scales: &[u8] = if extra_scale == base_scale {
+            &[base_scale]
+        } else {
+            &[extra_scale, base_scale]
+        };
+        for &work_scale in try_scales {
             let shift = i32::from(work_scale) + i32::from(b.scale) - i32::from(a.scale);
             if shift >= 0 {
                 if let Ok(shift_u8) = u8::try_from(shift)
@@ -601,7 +602,15 @@ pub fn evaluate_algebraic_array(
                 column: ref_col.clone(),
             })?;
         let col = NumericColumn::from_array(ref_col, arr.as_ref())?;
-        if row_indices.is_none() && col.len() != n {
+        if let Some(indices) = row_indices {
+            if let Some(&bad_idx) = indices.iter().find(|&&idx| idx >= col.len()) {
+                return Err(DeidError::LengthMismatch {
+                    column: ref_col.clone(),
+                    expected: bad_idx.saturating_add(1),
+                    actual: col.len(),
+                });
+            }
+        } else if col.len() != n {
             return Err(DeidError::LengthMismatch {
                 column: ref_col.clone(),
                 expected: n,
@@ -924,6 +933,37 @@ mod tests {
                 ref column,
                 operation: "algebraic"
             } if column == "total"
+        ));
+    }
+
+    #[test]
+    fn rejects_out_of_bounds_row_indices_without_panicking() {
+        let compiled = CompiledAlgebraicExpr::parse("a + b").unwrap();
+        let src: ArrayRef = Arc::new(Int64Array::from(vec![Some(0), Some(0)]));
+        let a: ArrayRef = Arc::new(Int64Array::from(vec![Some(10), Some(20)]));
+        let b: ArrayRef = Arc::new(Int64Array::from(vec![Some(1), Some(2)]));
+        let mut siblings = BTreeMap::new();
+        siblings.insert("a", &a);
+        siblings.insert("b", &b);
+
+        let err = evaluate_algebraic_array(
+            "total",
+            &compiled,
+            src.as_ref(),
+            &siblings,
+            true,
+            AlgebraicNullPolicy::PropagateNull,
+            DivisionByZeroBehavior::Null,
+            Some(&[0, 5]),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            DeidError::LengthMismatch {
+                ref column,
+                expected: 6,
+                actual: 2,
+            } if column == "a"
         ));
     }
 }

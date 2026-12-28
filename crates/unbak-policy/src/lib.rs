@@ -68,8 +68,9 @@ pub use semi_structured::{
     validate_semi_structured_path_rules, validate_semi_structured_path_rules_bounds,
 };
 pub use subset::{
-    AggregateExport, AggregateId, AggregateImport, CompiledPolicyPlan, ExecutionWave,
-    ForeignKeyFilter, KeySetExport, KeySetId, SubsetTableRole, TableExecutionStep,
+    AggregateExport, AggregateId, AggregateImport, CROSS_TABLE_SUM_INJECTED_METADATA_KEY,
+    CompiledPolicyPlan, ExecutionWave, ForeignKeyFilter, KeySetExport, KeySetId, SubsetTableRole,
+    TableExecutionStep,
 };
 pub use template::{
     CompiledTemplate, MAX_FILTER_ARG_BYTES, MAX_FILTER_CHAIN_DEPTH, MAX_TEMPLATE_BYTES,

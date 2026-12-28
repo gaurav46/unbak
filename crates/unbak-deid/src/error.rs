@@ -145,6 +145,15 @@ pub enum DeidError {
         max_bytes: usize,
     },
 
+    /// A `cross_table_sum` column was executed without prior `AggregateInjectTransform` injection.
+    #[error(
+        "column `{column}` uses `cross_table_sum` and must be injected via `WorkerRunner`/`AggregateInjectTransform` before `DeidTransform`"
+    )]
+    CrossTableSumNotInjected {
+        /// Column name.
+        column: String,
+    },
+
     /// Policy evaluation or schema error.
     #[error(transparent)]
     Policy(#[from] unbak_policy::PolicyError),
