@@ -25,7 +25,8 @@ export function isLowerEnvActionForbidden(
       action === 'generalize' ||
       action === 'cast' ||
       action === 'noise' ||
-      action === 'categorical'
+      action === 'categorical' ||
+      action === 'find_and_replace'
     );
   }
   if (label === 'secret') {
@@ -35,7 +36,8 @@ export function isLowerEnvActionForbidden(
       action === 'generalize' ||
       action === 'cast' ||
       action === 'noise' ||
-      action === 'categorical'
+      action === 'categorical' ||
+      action === 'find_and_replace'
     );
   }
   return false;

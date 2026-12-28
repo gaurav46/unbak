@@ -4,13 +4,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use unbak_core::{Catalog, ForeignKeyMeta, TableId, TableMeta};
 
-use crate::compiler::{CompiledTablePlan, PolicyCompiler};
+use crate::compiler::{
+    CompiledTablePlan, PolicyCompiler, enforce_lower_env_rule, is_numeric_logical_type,
+};
 use crate::error::{PolicyError, Result};
 use crate::fk_propagation::{ResolvedFkInheritance, propagate_fk_rules};
 use crate::model::{
-    ClassificationLabel, CycleBreakEdge, EnvironmentTag, LookupTableMode, OutOfSubsetTableMode,
-    PolicySpec, PolicyState, SubsetTarget, SubsettingConfig, TableMode, TablePolicy,
-    VirtualForeignKey,
+    ClassificationLabel, ColumnRule, CycleBreakEdge, EmptyGroupFallback, EnvironmentTag,
+    LookupTableMode, OutOfSubsetTableMode, PolicySpec, PolicyState, SubsetTarget, SubsettingConfig,
+    TableMode, TablePolicy, VirtualForeignKey,
 };
 use crate::predicate::RowPredicate;
 
@@ -28,6 +30,40 @@ pub struct KeySetId {
 pub struct KeySetExport {
     /// Identifier under which the worker stores the kept key tuples.
     pub id: KeySetId,
+}
+
+/// Canonical identifier for a cross-table numeric sum exported by a child table and imported by
+/// a parent table in a later execution wave.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AggregateId {
+    /// Child table whose masked numeric column is accumulated.
+    pub child_table: TableId,
+    /// Numeric column on `child_table` whose masked values are summed.
+    pub child_column: String,
+    /// Ordered foreign-key columns on `child_table` encoded as the group key.
+    pub child_key_columns: Vec<String>,
+}
+
+/// Cross-table aggregate export directive attached to a child [`TableExecutionStep`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AggregateExport {
+    /// Identifier under which the worker accumulates per-key masked child sums.
+    pub id: AggregateId,
+}
+
+/// Cross-table aggregate import directive attached to a parent [`TableExecutionStep`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AggregateImport {
+    /// Identifier of the sealed aggregate exported by a prior wave's child table.
+    pub id: AggregateId,
+    /// Ordered key columns on this parent table matching `id.child_key_columns`.
+    pub parent_key_columns: Vec<String>,
+    /// Target rollup column on this parent table overwritten with the recomputed sum.
+    pub target_column: String,
+    /// Fallback when a parent key has zero matching non-null child rows.
+    pub on_empty_group: EmptyGroupFallback,
+    /// Preserve existing `NULL` values in `target_column` when `true`.
+    pub preserve_nulls: bool,
 }
 
 /// Foreign-key membership filter matching local column tuples against a previously collected
@@ -92,8 +128,16 @@ pub struct TableExecutionStep {
     pub mode: TableMode,
     /// Subsetting role for this table.
     pub role: SubsetTableRole,
+    /// When `true`, this step runs only a lightweight source scan + subsetting filter to export
+    /// `emit_key_sets` without writing or committing to the sink. A later wave runs the full
+    /// write/commit step once dependent child cross-table sums have been accumulated.
+    pub key_scan_only: bool,
     /// Kept-key sets this table must export for later waves.
     pub emit_key_sets: Vec<KeySetExport>,
+    /// Masked child numeric aggregates this table must accumulate for later waves.
+    pub emit_aggregates: Vec<AggregateExport>,
+    /// Sealed child aggregates this table must import before sink writes.
+    pub import_aggregates: Vec<AggregateImport>,
 }
 
 /// A set of independent tables that can execute concurrently before the next wave begins.
@@ -206,19 +250,35 @@ pub(crate) fn compile_policy_inner(
     let fk_propagation =
         propagate_fk_rules(&policy_tables, &catalog_map, &effective_vfks, &break_set)?;
 
-    // If no subsetting is configured, compile all tables in Wave 0.
+    // Validate all CrossTableSum rules across tables, collect aggregate exports/imports,
+    // verify child numeric types and lower-env guardrails, and reject rollup cycles.
+    let rollup_plan = collect_and_validate_cross_table_sums(
+        policy,
+        &fk_propagation.effective_tables,
+        &catalog_map,
+        classifications,
+        &effective_vfks,
+    )?;
+
+    // If no subsetting is configured, schedule tables respecting cross-table rollup waves
+    // (or collapse into Wave 0 when no cross-table sums exist).
     let Some(subsetting) = policy.subsetting.as_ref() else {
         let mut compiled_tables = BTreeMap::new();
-        let mut wave_steps = Vec::with_capacity(policy_tables.len());
+        let mut roles: BTreeMap<TableId, SubsetTableRole> = BTreeMap::new();
         for (table_id, table_policy) in &fk_propagation.effective_tables {
             let catalog_table = catalog_map[table_id];
             let cls = classifications.get(table_id).unwrap_or(&empty_cls);
+            let helpers = rollup_plan
+                .helper_columns
+                .get(table_id)
+                .cloned()
+                .unwrap_or_default();
             let plan = PolicyCompiler::compile_table_with_helpers(
                 policy,
                 table_policy,
                 catalog_table,
                 cls,
-                &BTreeSet::new(),
+                &helpers,
             )?;
             let role = match table_policy.mode {
                 TableMode::DeIdentify => SubsetTableRole::Full,
@@ -226,22 +286,18 @@ pub(crate) fn compile_policy_inner(
                 TableMode::Truncate => SubsetTableRole::Truncate,
                 TableMode::PreserveDestination => SubsetTableRole::PreserveDestination,
             };
-            wave_steps.push(TableExecutionStep {
-                table: table_id.clone(),
-                mode: table_policy.mode,
-                role,
-                emit_key_sets: Vec::new(),
-            });
+            roles.insert(table_id.clone(), role);
             compiled_tables.insert(table_id.clone(), plan);
         }
-        let waves = if wave_steps.is_empty() {
-            Vec::new()
-        } else {
-            vec![ExecutionWave {
-                index: 0,
-                tables: wave_steps,
-            }]
-        };
+        let waves = schedule_waves_with_rollups(
+            &policy_tables,
+            &BTreeMap::new(),
+            &rollup_plan.deps,
+            &roles,
+            &BTreeMap::new(),
+            &rollup_plan.exports,
+            &rollup_plan.imports,
+        )?;
         return Ok(CompiledPolicyPlan {
             policy_id: policy.id.clone(),
             policy_version: policy.version,
@@ -528,6 +584,9 @@ pub(crate) fn compile_policy_inner(
                 }
             }
         }
+        if let Some(agg_helpers) = rollup_plan.helper_columns.get(table_id) {
+            helpers.extend(agg_helpers.iter().cloned());
+        }
 
         let plan = PolicyCompiler::compile_table_with_helpers(
             policy,
@@ -540,8 +599,17 @@ pub(crate) fn compile_policy_inner(
         roles.insert(table_id.clone(), role);
     }
 
-    // Topological wave scheduling (Kahn's algorithm in deterministic BTreeSet order).
-    let waves = schedule_waves(&policy_tables, &exec_deps, &roles, &exports_map)?;
+    // Topological wave scheduling (Kahn's algorithm in deterministic BTreeSet order), splitting
+    // subsetted parent tables into a lightweight key-scan pass when child rollups depend on them.
+    let waves = schedule_waves_with_rollups(
+        &policy_tables,
+        &exec_deps,
+        &rollup_plan.deps,
+        &roles,
+        &exports_map,
+        &rollup_plan.exports,
+        &rollup_plan.imports,
+    )?;
 
     Ok(CompiledPolicyPlan {
         policy_id: policy.id.clone(),
@@ -830,28 +898,488 @@ fn dfs_cycle<'a>(
     None
 }
 
-fn schedule_waves(
-    policy_tables: &BTreeMap<TableId, &TablePolicy>,
-    exec_deps: &BTreeMap<TableId, BTreeSet<TableId>>,
-    roles: &BTreeMap<TableId, SubsetTableRole>,
-    exports_map: &BTreeMap<TableId, BTreeSet<KeySetId>>,
-) -> Result<Vec<ExecutionWave>> {
-    let mut in_degree: BTreeMap<&TableId, usize> = BTreeMap::new();
-    let mut dependents: BTreeMap<&TableId, Vec<&TableId>> = BTreeMap::new();
+#[derive(Default)]
+struct RollupPlan {
+    deps: BTreeMap<TableId, BTreeSet<TableId>>,
+    exports: BTreeMap<TableId, BTreeSet<AggregateId>>,
+    imports: BTreeMap<TableId, Vec<AggregateImport>>,
+    helper_columns: BTreeMap<TableId, BTreeSet<String>>,
+}
 
-    for (table_id, deps) in exec_deps {
-        in_degree.insert(table_id, deps.len());
-        for prereq in deps {
-            dependents.entry(prereq).or_default().push(table_id);
+#[expect(clippy::too_many_lines)]
+fn collect_and_validate_cross_table_sums(
+    policy: &PolicySpec,
+    effective_tables: &BTreeMap<TableId, TablePolicy>,
+    catalog_map: &BTreeMap<TableId, &TableMeta>,
+    classifications: &BTreeMap<TableId, BTreeMap<String, ClassificationLabel>>,
+    effective_vfks: &[&VirtualForeignKey],
+) -> Result<RollupPlan> {
+    let mut plan = RollupPlan::default();
+    let empty_cls = BTreeMap::new();
+
+    for (parent_id, parent_policy) in effective_tables {
+        if matches!(
+            parent_policy.mode,
+            TableMode::Truncate | TableMode::PreserveDestination
+        ) {
+            continue;
+        }
+        let parent_meta = catalog_map[parent_id];
+        let parent_col_names: HashSet<&str> = parent_meta
+            .columns
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+
+        for col in &parent_policy.columns {
+            let ColumnRule::CrossTableSum {
+                child_table,
+                child_column,
+                child_key_columns,
+                parent_key_columns,
+                foreign_key_name,
+                on_empty_group,
+                preserve_nulls,
+            } = &col.rule
+            else {
+                continue;
+            };
+
+            if child_table == parent_id {
+                return Err(PolicyError::InvalidRule {
+                    table: parent_id.to_string(),
+                    column: col.name.clone(),
+                    reason: format!("`cross_table_sum` cycle detected: {parent_id} -> {parent_id}"),
+                });
+            }
+
+            let Some(child_policy) = effective_tables.get(child_table) else {
+                return Err(PolicyError::InvalidRule {
+                    table: parent_id.to_string(),
+                    column: col.name.clone(),
+                    reason: format!(
+                        "`cross_table_sum` references child table `{child_table}` which is not allow-listed in the policy"
+                    ),
+                });
+            };
+            if matches!(
+                child_policy.mode,
+                TableMode::Truncate | TableMode::PreserveDestination
+            ) {
+                return Err(PolicyError::InvalidRule {
+                    table: parent_id.to_string(),
+                    column: col.name.clone(),
+                    reason: format!(
+                        "`cross_table_sum` cannot aggregate from `{child_table}` because its table mode does not emit rows"
+                    ),
+                });
+            }
+
+            let child_meta = catalog_map[child_table];
+            let child_cols_by_name: HashMap<&str, &unbak_core::ColumnMeta> = child_meta
+                .columns
+                .iter()
+                .map(|c| (c.name.as_str(), c))
+                .collect();
+
+            let Some(child_col_meta) = child_cols_by_name.get(child_column.as_str()).copied()
+            else {
+                return Err(PolicyError::InvalidRule {
+                    table: parent_id.to_string(),
+                    column: col.name.clone(),
+                    reason: format!(
+                        "`cross_table_sum` references unknown child column `{child_table}.{child_column}`"
+                    ),
+                });
+            };
+
+            let Some(child_col_policy) = child_policy
+                .columns
+                .iter()
+                .find(|c| c.name == *child_column)
+            else {
+                return Err(PolicyError::InvalidRule {
+                    table: parent_id.to_string(),
+                    column: col.name.clone(),
+                    reason: format!(
+                        "`cross_table_sum` references child column `{child_table}.{child_column}` which is not allow-listed in the policy"
+                    ),
+                });
+            };
+
+            if matches!(child_col_policy.rule, ColumnRule::Drop) {
+                return Err(PolicyError::InvalidRule {
+                    table: parent_id.to_string(),
+                    column: col.name.clone(),
+                    reason: format!(
+                        "`cross_table_sum` references dropped child column `{child_table}.{child_column}`"
+                    ),
+                });
+            }
+
+            let child_output_type = match &child_col_policy.rule {
+                ColumnRule::Cast(target_ty) => target_ty,
+                _ => &child_col_meta.logical_type,
+            };
+            if !is_numeric_logical_type(child_output_type) {
+                return Err(PolicyError::InvalidRule {
+                    table: parent_id.to_string(),
+                    column: col.name.clone(),
+                    reason: format!(
+                        "`cross_table_sum` requires numeric child column `{child_table}.{child_column}`, got `{child_output_type}`"
+                    ),
+                });
+            }
+
+            // Enforce lower-env privacy guardrails on the referenced child column.
+            let child_cls_map = classifications.get(child_table).unwrap_or(&empty_cls);
+            if let Some(&child_label) = child_cls_map.get(child_column) {
+                enforce_lower_env_rule(
+                    policy.environment,
+                    &child_table.to_string(),
+                    child_column,
+                    child_label,
+                    &child_col_policy.rule,
+                )?;
+                for row_rule in &child_policy.row_rules {
+                    if let crate::model::RowRule::ConditionalColumn {
+                        column: cond_col,
+                        rule: cond_rule,
+                        ..
+                    } = row_rule
+                        && cond_col == child_column
+                    {
+                        enforce_lower_env_rule(
+                            policy.environment,
+                            &child_table.to_string(),
+                            child_column,
+                            child_label,
+                            cond_rule,
+                        )?;
+                    }
+                }
+            }
+
+            if child_key_columns.is_empty()
+                || parent_key_columns.is_empty()
+                || child_key_columns.len() != parent_key_columns.len()
+            {
+                return Err(PolicyError::InvalidRule {
+                    table: parent_id.to_string(),
+                    column: col.name.clone(),
+                    reason: "`cross_table_sum` requires non-empty `child_key_columns` and `parent_key_columns` of equal length"
+                        .to_owned(),
+                });
+            }
+
+            for ck in child_key_columns {
+                if !child_cols_by_name.contains_key(ck.as_str()) {
+                    return Err(PolicyError::InvalidRule {
+                        table: parent_id.to_string(),
+                        column: col.name.clone(),
+                        reason: format!(
+                            "`cross_table_sum` references unknown child key column `{child_table}.{ck}`"
+                        ),
+                    });
+                }
+            }
+            for pk in parent_key_columns {
+                if !parent_col_names.contains(pk.as_str()) {
+                    return Err(PolicyError::InvalidRule {
+                        table: parent_id.to_string(),
+                        column: col.name.clone(),
+                        reason: format!(
+                            "`cross_table_sum` references unknown parent key column `{parent_id}.{pk}`"
+                        ),
+                    });
+                }
+            }
+
+            if let Some(fk_name) = foreign_key_name {
+                let matches_physical = child_meta.foreign_keys.iter().any(|fk| {
+                    fk.name == *fk_name
+                        && fk.referenced_table == *parent_id
+                        && fk.columns == *child_key_columns
+                        && fk.referenced_columns == *parent_key_columns
+                });
+                let matches_virtual = effective_vfks.iter().any(|vfk| {
+                    vfk.name == *fk_name
+                        && vfk.child_table == *child_table
+                        && vfk.parent_table == *parent_id
+                        && vfk.child_columns == *child_key_columns
+                        && vfk.parent_columns == *parent_key_columns
+                });
+                if !matches_physical && !matches_virtual {
+                    return Err(PolicyError::InvalidRule {
+                        table: parent_id.to_string(),
+                        column: col.name.clone(),
+                        reason: format!(
+                            "`cross_table_sum` foreign_key_name `{fk_name}` does not match any physical or virtual FK from `{child_table}` to `{parent_id}` with the specified key columns"
+                        ),
+                    });
+                }
+            }
+
+            let agg_id = AggregateId {
+                child_table: child_table.clone(),
+                child_column: child_column.clone(),
+                child_key_columns: child_key_columns.clone(),
+            };
+            plan.exports
+                .entry(child_table.clone())
+                .or_default()
+                .insert(agg_id.clone());
+            plan.imports
+                .entry(parent_id.clone())
+                .or_default()
+                .push(AggregateImport {
+                    id: agg_id,
+                    parent_key_columns: parent_key_columns.clone(),
+                    target_column: col.name.clone(),
+                    on_empty_group: *on_empty_group,
+                    preserve_nulls: *preserve_nulls,
+                });
+            plan.deps
+                .entry(parent_id.clone())
+                .or_default()
+                .insert(child_table.clone());
+            plan.helper_columns
+                .entry(child_table.clone())
+                .or_default()
+                .extend(child_key_columns.iter().cloned());
+            plan.helper_columns
+                .entry(parent_id.clone())
+                .or_default()
+                .extend(parent_key_columns.iter().cloned());
         }
     }
 
-    // `in_degree` is a `BTreeMap`, so initial zero-dependency tables are already in ascending
-    // `TableId` order.
-    let mut ready: Vec<&TableId> = in_degree
+    // Reject cycles across cross-table rollup edges.
+    if let Some(cycle) = detect_table_dep_cycle(&plan.deps) {
+        let first_table = cycle
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "<unknown>".to_owned());
+        return Err(PolicyError::InvalidRule {
+            table: first_table,
+            column: "*".to_owned(),
+            reason: format!(
+                "`cross_table_sum` rollup cycle detected: {}",
+                cycle.join(" -> ")
+            ),
+        });
+    }
+
+    Ok(plan)
+}
+
+fn detect_table_dep_cycle(deps: &BTreeMap<TableId, BTreeSet<TableId>>) -> Option<Vec<String>> {
+    let mut state: BTreeMap<&TableId, VisitState> = BTreeMap::new();
+    let mut stack: Vec<&TableId> = Vec::new();
+    for node in deps.keys() {
+        if !state.contains_key(node)
+            && let Some(cycle) = dfs_table_dep_cycle(node, deps, &mut state, &mut stack)
+        {
+            return Some(cycle);
+        }
+    }
+    None
+}
+
+fn dfs_table_dep_cycle<'a>(
+    node: &'a TableId,
+    deps: &'a BTreeMap<TableId, BTreeSet<TableId>>,
+    state: &mut BTreeMap<&'a TableId, VisitState>,
+    stack: &mut Vec<&'a TableId>,
+) -> Option<Vec<String>> {
+    state.insert(node, VisitState::Visiting);
+    stack.push(node);
+
+    if let Some(neighbors) = deps.get(node) {
+        for next in neighbors {
+            match state.get(next).copied() {
+                Some(VisitState::Visiting) => {
+                    if let Some(pos) = stack.iter().position(|t| *t == next) {
+                        let mut cycle: Vec<String> =
+                            stack[pos..].iter().map(ToString::to_string).collect();
+                        cycle.push(next.to_string());
+                        return Some(cycle);
+                    }
+                }
+                Some(VisitState::Visited) => {}
+                None => {
+                    if let Some(cycle) = dfs_table_dep_cycle(next, deps, state, stack) {
+                        return Some(cycle);
+                    }
+                }
+            }
+        }
+    }
+
+    stack.pop();
+    state.insert(node, VisitState::Visited);
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct WaveNode {
+    table: TableId,
+    key_scan_only: bool,
+}
+
+#[expect(clippy::too_many_lines)]
+fn schedule_waves_with_rollups(
+    policy_tables: &BTreeMap<TableId, &TablePolicy>,
+    subset_deps: &BTreeMap<TableId, BTreeSet<TableId>>,
+    rollup_deps: &BTreeMap<TableId, BTreeSet<TableId>>,
+    roles: &BTreeMap<TableId, SubsetTableRole>,
+    exports_map: &BTreeMap<TableId, BTreeSet<KeySetId>>,
+    agg_exports_map: &BTreeMap<TableId, BTreeSet<AggregateId>>,
+    agg_imports_map: &BTreeMap<TableId, Vec<AggregateImport>>,
+) -> Result<Vec<ExecutionWave>> {
+    if policy_tables.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Determine which key-exporting tables must be split into a lightweight `key_scan_only` pass
+    // followed by a write/commit pass because a cross-table rollup creates a bidirectional
+    // dependency between subsetting (parent -> child) and aggregation (child -> parent).
+    let mut split_tables: BTreeSet<TableId> = BTreeSet::new();
+    if !rollup_deps.is_empty() && !exports_map.is_empty() {
+        // Any table `T` that exports key sets AND has transitive rollup dependencies (either
+        // directly or via an ancestor/descendant) whose subsetting descendants overlap with
+        // `T`'s rollup prerequisites is split into `KeyScan(T)` + `Write(T)`.
+        for table_id in exports_map.keys() {
+            if rollup_deps.get(table_id).is_some_and(|d| !d.is_empty()) {
+                split_tables.insert(table_id.clone());
+                continue;
+            }
+            // Also check if any table that transitively depends on `table_id` via `rollup_deps`
+            // is reachable from `table_id` via `subset_deps`.
+            let mut subset_desc = BTreeSet::new();
+            let mut q = VecDeque::new();
+            q.push_back(table_id);
+            while let Some(curr) = q.pop_front() {
+                for (dep_table, prereqs) in subset_deps {
+                    if prereqs.contains(curr) && subset_desc.insert(dep_table) {
+                        q.push_back(dep_table);
+                    }
+                }
+            }
+            let mut rollup_prereqs = BTreeSet::new();
+            let mut rq = VecDeque::new();
+            rq.push_back(table_id);
+            while let Some(curr) = rq.pop_front() {
+                if let Some(prereqs) = rollup_deps.get(curr) {
+                    for p in prereqs {
+                        if rollup_prereqs.insert(p) {
+                            rq.push_back(p);
+                        }
+                    }
+                }
+            }
+            if subset_desc.intersection(&rollup_prereqs).next().is_some() {
+                split_tables.insert(table_id.clone());
+            }
+        }
+    }
+
+    // Build unified node dependency graph.
+    let mut node_deps: BTreeMap<WaveNode, BTreeSet<WaveNode>> = BTreeMap::new();
+    for table_id in policy_tables.keys() {
+        if split_tables.contains(table_id) {
+            node_deps.insert(
+                WaveNode {
+                    table: table_id.clone(),
+                    key_scan_only: true,
+                },
+                BTreeSet::new(),
+            );
+        }
+        node_deps.insert(
+            WaveNode {
+                table: table_id.clone(),
+                key_scan_only: false,
+            },
+            BTreeSet::new(),
+        );
+    }
+
+    for table_id in policy_tables.keys() {
+        let key_dep_target = |prereq: &TableId| WaveNode {
+            table: prereq.clone(),
+            key_scan_only: split_tables.contains(prereq),
+        };
+
+        if split_tables.contains(table_id) {
+            let scan_node = WaveNode {
+                table: table_id.clone(),
+                key_scan_only: true,
+            };
+            if let Some(prereqs) = subset_deps.get(table_id) {
+                let entry = node_deps.entry(scan_node.clone()).or_default();
+                for p in prereqs {
+                    entry.insert(key_dep_target(p));
+                }
+            }
+            let write_node = WaveNode {
+                table: table_id.clone(),
+                key_scan_only: false,
+            };
+            let entry = node_deps.entry(write_node).or_default();
+            entry.insert(scan_node);
+            if let Some(prereqs) = subset_deps.get(table_id) {
+                for p in prereqs {
+                    entry.insert(key_dep_target(p));
+                }
+            }
+            if let Some(r_prereqs) = rollup_deps.get(table_id) {
+                for child in r_prereqs {
+                    entry.insert(WaveNode {
+                        table: child.clone(),
+                        key_scan_only: false,
+                    });
+                }
+            }
+        } else {
+            let write_node = WaveNode {
+                table: table_id.clone(),
+                key_scan_only: false,
+            };
+            let entry = node_deps.entry(write_node).or_default();
+            if let Some(prereqs) = subset_deps.get(table_id) {
+                for p in prereqs {
+                    entry.insert(key_dep_target(p));
+                }
+            }
+            if let Some(r_prereqs) = rollup_deps.get(table_id) {
+                for child in r_prereqs {
+                    entry.insert(WaveNode {
+                        table: child.clone(),
+                        key_scan_only: false,
+                    });
+                }
+            }
+        }
+    }
+
+    // Kahn's algorithm in deterministic WaveNode order.
+    let mut in_degree: BTreeMap<WaveNode, usize> = BTreeMap::new();
+    let mut dependents: BTreeMap<WaveNode, Vec<WaveNode>> = BTreeMap::new();
+    for (node, deps) in &node_deps {
+        in_degree.insert(node.clone(), deps.len());
+        for prereq in deps {
+            dependents
+                .entry(prereq.clone())
+                .or_default()
+                .push(node.clone());
+        }
+    }
+
+    let mut ready: Vec<WaveNode> = in_degree
         .iter()
         .filter(|(_, deg)| **deg == 0)
-        .map(|(id, _)| *id)
+        .map(|(node, _)| node.clone())
         .collect();
 
     let mut waves = Vec::new();
@@ -859,31 +1387,61 @@ fn schedule_waves(
 
     while !ready.is_empty() {
         let mut steps = Vec::with_capacity(ready.len());
-        let mut next_ready: Vec<&TableId> = Vec::new();
+        let mut next_ready: Vec<WaveNode> = Vec::new();
 
-        for table_id in &ready {
+        for node in &ready {
             scheduled += 1;
-            let tp = policy_tables[*table_id];
-            let role = roles[*table_id].clone();
-            let emit_key_sets = exports_map.get(*table_id).map_or_default(|set| {
-                set.iter()
+            let tp = policy_tables[&node.table];
+            let role = roles[&node.table].clone();
+            let is_split = split_tables.contains(&node.table);
+
+            let emit_key_sets = if node.key_scan_only || !is_split {
+                exports_map.get(&node.table).map_or_default(|set| {
+                    set.iter()
+                        .cloned()
+                        .map(|id| KeySetExport { id })
+                        .collect::<Vec<_>>()
+                })
+            } else {
+                Vec::new()
+            };
+
+            let emit_aggregates = if node.key_scan_only {
+                Vec::new()
+            } else {
+                agg_exports_map.get(&node.table).map_or_default(|set| {
+                    set.iter()
+                        .cloned()
+                        .map(|id| AggregateExport { id })
+                        .collect::<Vec<_>>()
+                })
+            };
+
+            let import_aggregates = if node.key_scan_only {
+                Vec::new()
+            } else {
+                agg_imports_map
+                    .get(&node.table)
                     .cloned()
-                    .map(|id| KeySetExport { id })
-                    .collect::<Vec<_>>()
-            });
+                    .unwrap_or_default()
+            };
+
             steps.push(TableExecutionStep {
-                table: (*table_id).clone(),
+                table: node.table.clone(),
                 mode: tp.mode,
                 role,
+                key_scan_only: node.key_scan_only,
                 emit_key_sets,
+                emit_aggregates,
+                import_aggregates,
             });
 
-            if let Some(children) = dependents.get(table_id) {
+            if let Some(children) = dependents.get(node) {
                 for dependent in children {
                     if let Some(deg) = in_degree.get_mut(dependent) {
                         *deg = deg.saturating_sub(1);
                         if *deg == 0 {
-                            next_ready.push(dependent);
+                            next_ready.push(dependent.clone());
                         }
                     }
                 }
@@ -899,16 +1457,52 @@ fn schedule_waves(
         ready = next_ready;
     }
 
-    if scheduled < exec_deps.len() {
-        let cycle: Vec<String> = in_degree
+    if scheduled < node_deps.len() {
+        let mut cycle_tables: Vec<String> = in_degree
             .iter()
             .filter(|(_, deg)| **deg > 0)
-            .map(|(id, _)| id.to_string())
+            .map(|(node, _)| node.table.to_string())
             .collect();
-        return Err(PolicyError::ForeignKeyCycle { cycle });
+        cycle_tables.sort();
+        cycle_tables.dedup();
+        if !rollup_deps.is_empty() {
+            let first = cycle_tables
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "<unknown>".to_owned());
+            return Err(PolicyError::InvalidRule {
+                table: first,
+                column: "*".to_owned(),
+                reason: format!(
+                    "cross-table rollup and foreign-key dependency cycle detected involving: {}",
+                    cycle_tables.join(" -> ")
+                ),
+            });
+        }
+        return Err(PolicyError::ForeignKeyCycle {
+            cycle: cycle_tables,
+        });
     }
 
     Ok(waves)
+}
+
+#[cfg(test)]
+fn schedule_waves(
+    policy_tables: &BTreeMap<TableId, &TablePolicy>,
+    exec_deps: &BTreeMap<TableId, BTreeSet<TableId>>,
+    roles: &BTreeMap<TableId, SubsetTableRole>,
+    exports_map: &BTreeMap<TableId, BTreeSet<KeySetId>>,
+) -> Result<Vec<ExecutionWave>> {
+    schedule_waves_with_rollups(
+        policy_tables,
+        exec_deps,
+        &BTreeMap::new(),
+        roles,
+        exports_map,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    )
 }
 
 #[cfg(test)]

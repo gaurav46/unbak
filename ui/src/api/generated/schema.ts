@@ -2070,6 +2070,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/usage/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Download workspace usage report as formula-sanitized RFC 4180 CSV (catalog:read; records usage.export audit event) */
+        get: operations["exportUsageReport"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/usage/summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Aggregate workspace row and byte usage on demand across runs and partition manifests (catalog:read) */
+        get: operations["getUsageSummary"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/users": {
         parameters: {
             query?: never;
@@ -2482,6 +2516,8 @@ export interface components {
             policy_version: number;
         };
         /** @enum {string} */
+        AlgebraicNullPolicy: "propagate_null" | "zero";
+        /** @enum {string} */
         ApiTokenStatus: "active" | "revoked" | "expired";
         ApiTokenSummary: {
             /** Format: date-time */
@@ -2768,7 +2804,7 @@ export interface components {
             target_mode?: components["schemas"]["TargetMode"] | null;
         };
         /** @enum {string} */
-        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask" | "character_scramble" | "regex_mask" | "noise" | "constant" | "categorical" | "custom_categorical" | "sequential_integer" | "random_number" | "template";
+        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask" | "character_scramble" | "regex_mask" | "find_and_replace" | "noise" | "constant" | "categorical" | "custom_categorical" | "sequential_integer" | "random_number" | "template" | "algebraic" | "cross_table_sum";
         ColumnFkInheritanceDto: {
             conflict_reason?: string | null;
             constraint_name: string;
@@ -3178,6 +3214,8 @@ export interface components {
         DiscoveryJobStatus: "pending" | "leased" | "completed" | "failed" | "cancelled";
         /** @enum {string} */
         DiscoveryJobTrigger: "manual" | "scheduler";
+        /** @enum {string} */
+        DivisionByZeroBehavior: "null" | "error";
         DocEntry: {
             description: string;
             /** Format: uuid */
@@ -3221,6 +3259,8 @@ export interface components {
             read_mode: components["schemas"]["PlannedReadMode"];
             warnings: string[];
         };
+        /** @enum {string} */
+        EmptyGroupFallback: "zero" | "null";
         ErrorBody: {
             code: string;
             message: string;
@@ -3791,6 +3831,27 @@ export interface components {
             /** Format: uuid */
             pipeline_id: string;
             total: number;
+        };
+        PipelineUsageRollup: {
+            /** Format: uint64 */
+            bytes_written: number;
+            /** Format: uuid */
+            connection_id?: string | null;
+            deleted: boolean;
+            /** Format: date-time */
+            last_run_at: string | null;
+            /** Format: uuid */
+            pipeline_id: string | null;
+            pipeline_name: string;
+            read_mode: components["schemas"]["PlannedReadMode"];
+            /** Format: uint64 */
+            rows_in: number;
+            /** Format: uint64 */
+            rows_out: number;
+            /** Format: uint64 */
+            run_count: number;
+            /** Format: uuid */
+            sink_id?: string | null;
         };
         /** @enum {string} */
         PlannedReadMode: "streaming" | "selective" | "columnstore";
@@ -4758,6 +4819,21 @@ export interface components {
         };
         /** @enum {string} */
         TableSyncStatus: "committed" | "failed" | "running" | "pending" | "aborted";
+        TableUsageRollup: {
+            /** Format: uint64 */
+            bytes_written: number;
+            /** Format: date-time */
+            last_run_at: string | null;
+            read_mode: components["schemas"]["PlannedReadMode"];
+            /** Format: uint64 */
+            rows_in: number;
+            /** Format: uint64 */
+            rows_out: number;
+            /** Format: uint64 */
+            run_count: number;
+            table_name: string;
+            table_schema: string;
+        };
         TableWatermark: {
             last_delta_rows: number;
             /** Format: uuid */
@@ -4858,8 +4934,15 @@ export interface components {
             tls_mode: components["schemas"]["SmtpTlsMode"];
         };
         TransformParams: {
+            algebraic_on_null?: components["schemas"]["AlgebraicNullPolicy"] | null;
+            child_column?: string | null;
+            child_key_columns?: string[] | null;
+            child_table?: string | null;
             consistent?: boolean | null;
             consistent_with?: string | null;
+            expression?: string | null;
+            find?: string | null;
+            foreign_key_name?: string | null;
             format_preserving?: boolean | null;
             generalize_over_89?: boolean | null;
             keep_last?: number | null;
@@ -4873,14 +4956,18 @@ export interface components {
             min?: number | null;
             mode?: components["schemas"]["GeneralizeMode"] | null;
             noise_mode?: components["schemas"]["NoiseMode"] | null;
+            on_divide_by_zero?: components["schemas"]["DivisionByZeroBehavior"] | null;
+            on_empty_group?: components["schemas"]["EmptyGroupFallback"] | null;
             on_no_match?: components["schemas"]["NoMatchFallback"] | null;
             on_null_reference?: components["schemas"]["NullReferenceBehavior"] | null;
             on_parse_error?: components["schemas"]["ParseErrorFallback"] | null;
+            parent_key_columns?: string[] | null;
             partition_by?: string[] | null;
             path_rules?: components["schemas"]["PathRuleParam"][] | null;
             preserve_case?: boolean | null;
             preserve_nulls?: boolean | null;
             regex_rules?: components["schemas"]["RegexRuleParam"][] | null;
+            replace?: string | null;
             replace_all?: boolean | null;
             scale?: number | null;
             /** Format: int64 */
@@ -4889,6 +4976,7 @@ export interface components {
             step?: number | null;
             target_type?: components["schemas"]["LogicalTypeParam"] | null;
             template?: string | null;
+            use_regex?: boolean | null;
             value?: string | null;
             values?: components["schemas"]["CustomCategoryValue"][] | null;
         };
@@ -5094,6 +5182,23 @@ export interface components {
             object_ref: string;
             owner?: string | null;
             tags?: string[];
+        };
+        UsageSummaryResponse: {
+            /** Format: uint64 */
+            bytes_written: number;
+            /** Format: date-time */
+            from: string;
+            include_non_committed: boolean;
+            pipelines: components["schemas"]["PipelineUsageRollup"][];
+            /** Format: uint64 */
+            rows_in: number;
+            /** Format: uint64 */
+            rows_out: number;
+            tables: components["schemas"]["TableUsageRollup"][];
+            /** Format: date-time */
+            to: string;
+            /** Format: uint64 */
+            total_runs: number;
         };
         UserInvitation: {
             /** Format: date-time */
@@ -16574,6 +16679,164 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PropagateTransformPresetResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    exportUsageReport: {
+        parameters: {
+            query?: {
+                /** @description Inclusive ISO-8601 UTC start timestamp (defaults to 30 days before `to`) */
+                from?: string;
+                /** @description Inclusive ISO-8601 UTC end timestamp (defaults to now) */
+                to?: string;
+                /** @description Optional active pipeline UUID filter */
+                pipeline_id?: string;
+                /** @description Optional source connection UUID filter */
+                connection_id?: string;
+                /** @description Optional target sink UUID filter */
+                sink_id?: string;
+                /** @description Whether to include non-committed runs in addition to committed runs (defaults to false) */
+                include_non_committed?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Usage report CSV attachment (bounded to 10,000 rows and 16 MiB) */
+            200: {
+                headers: {
+                    /** @description Attachment filename (`unbak-usage-report.csv`) */
+                    "Content-Disposition"?: string;
+                    /** @description Set to `true` when additional matching rows were omitted due to row or byte bounds */
+                    "X-Usage-Export-Truncated"?: "true" | "false";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/csv": string;
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Insufficient permissions (requires catalog:read) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Invalid query parameter or inverted date range (from > to) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Too many concurrent audit verifications; retry shortly */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    getUsageSummary: {
+        parameters: {
+            query?: {
+                /** @description Inclusive ISO-8601 UTC start timestamp (defaults to 30 days before `to`) */
+                from?: string;
+                /** @description Inclusive ISO-8601 UTC end timestamp (defaults to now) */
+                to?: string;
+                /** @description Optional active pipeline UUID filter */
+                pipeline_id?: string;
+                /** @description Optional source connection UUID filter */
+                connection_id?: string;
+                /** @description Optional target sink UUID filter */
+                sink_id?: string;
+                /** @description Whether to include non-committed runs in addition to committed runs (defaults to false) */
+                include_non_committed?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UsageSummaryResponse"];
                 };
             };
             /** @description Unauthorized */

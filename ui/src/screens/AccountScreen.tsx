@@ -1518,6 +1518,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                               pending={isRevoking}
                               disabled={signingOutOthers}
                               aria-label={`Revoke session ${session.device}`}
+                              pendingAriaLabel={`Revoking… session ${session.device}`}
                               onClick={() => void handleRevokeSession(session, removableIndex)}
                               size="sm"
                             >

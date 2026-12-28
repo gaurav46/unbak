@@ -87,6 +87,7 @@ const SCREEN_PATHS: Record<ScreenId, string> = {
   presets: '/presets',
   approvals: '/approvals',
   pipelines: '/pipelines',
+  usage: '/usage',
   keys: '/keys',
   users: '/users',
   alerts: '/alerts',
@@ -103,6 +104,7 @@ const PATH_TO_SCREEN: Record<string, ScreenId> = {
   '/presets': 'presets',
   '/approvals': 'approvals',
   '/pipelines': 'pipelines',
+  '/usage': 'usage',
   '/keys': 'keys',
   '/users': 'users',
   '/alerts': 'alerts',
@@ -120,6 +122,7 @@ const ALLOWED_PARAMS_BY_SCREEN: Record<ScreenId, readonly (keyof RouteParams)[]>
   presets: ['presetId'],
   approvals: ['policyId', 'versionId'],
   pipelines: ['runId', 'pipelineId', 'policyId'],
+  usage: ['pipelineId', 'connectionId', 'sinkId'],
   keys: ['tab', 'secretId', 'purpose', 'unused'],
   users: ['tab', 'userId', 'roleId'],
   alerts: [],
@@ -136,6 +139,7 @@ const VALID_SCREENS = new Set<ScreenId>([
   'presets',
   'approvals',
   'pipelines',
+  'usage',
   'keys',
   'users',
   'alerts',
@@ -531,6 +535,9 @@ export function routeFromRealtimeEvent(event: RealtimeEvent): AppRoute | null {
 
     case 'system':
       return { screen: 'system', params: {} };
+
+    case 'usage':
+      return { screen: 'usage', params: {} };
 
     case 'security':
       if (event.kind === 'pqc_keys_rotated' || event.resource_kind === 'pqc_key') {

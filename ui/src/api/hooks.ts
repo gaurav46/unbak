@@ -2709,6 +2709,60 @@ export function useVerifyAuditLog() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Workspace data usage report & CSV export
+// ---------------------------------------------------------------------------------------------
+
+export interface UsageQueryFilters {
+  from?: string;
+  to?: string;
+  pipeline_id?: string;
+  connection_id?: string;
+  sink_id?: string;
+  include_non_committed?: boolean;
+}
+
+function compactUsageQuery(filters?: UsageQueryFilters): UsageQueryFilters | undefined {
+  if (!filters) return undefined;
+  const out: UsageQueryFilters = {};
+  if (filters.from?.trim()) out.from = filters.from.trim();
+  if (filters.to?.trim()) out.to = filters.to.trim();
+  if (filters.pipeline_id?.trim()) out.pipeline_id = filters.pipeline_id.trim();
+  if (filters.connection_id?.trim()) out.connection_id = filters.connection_id.trim();
+  if (filters.sink_id?.trim()) out.sink_id = filters.sink_id.trim();
+  if (filters.include_non_committed) out.include_non_committed = true;
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export function useUsageSummary(filters?: UsageQueryFilters, options?: { enabled?: boolean }) {
+  const compact = compactUsageQuery(filters);
+  return useQuery({
+    queryKey: ['usage', 'summary', compact ?? {}],
+    queryFn: ({ signal }) =>
+      apiCall('get', '/usage/summary', {
+        query: compact,
+        signal,
+      }),
+    enabled: options?.enabled ?? true,
+  });
+}
+
+export function useExportUsageReport() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (filters?: UsageQueryFilters) => {
+      const compact = compactUsageQuery(filters);
+      return apiDownload('get', '/usage/export', {
+        query: compact,
+        accept: 'text/csv',
+      });
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+// ---------------------------------------------------------------------------------------------
 // Active interactive sessions (Account Settings)
 // ---------------------------------------------------------------------------------------------
 
