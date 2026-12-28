@@ -20,7 +20,6 @@ use unbak_policy::{
     EntityType, ParsedConstant, RowPredicate, TableMode,
 };
 use unbak_types::LogicalType;
-use zeroize::Zeroizing;
 
 use crate::categorical::{
     CategoricalProfile, CategoricalProfiler, CompiledCategoricalPrefixes, WeightedCategoryTable,
@@ -35,8 +34,8 @@ use crate::csprng::CsprngStream;
 #[cfg(test)]
 use crate::date_shift::DateShiftLookupStats;
 use crate::date_shift::{
-    DEFAULT_REFERENCE_DATE_DAYS, DateOffsetCacheKey, DateShiftPrefixes, DateShiftRef,
-    date_shift_array_with_cache,
+    DEFAULT_REFERENCE_DATE_DAYS, DateOffsetCache, DateOffsetCacheKey, DateShiftPrefixes,
+    DateShiftRef, date_shift_array_with_cache,
 };
 use crate::entity::{EntityKeyColumn, EntityLinkMap};
 use crate::error::{DeidError, Result};
@@ -146,16 +145,16 @@ where
 /// Ephemeral, stateless-across-batches context created once per [`DeidTransform::apply`] call.
 ///
 /// Borrows entity-key columns from the filtered batch without per-row heap allocations, caches
-/// lazy per-row date-shift offsets (`0_i32` sentinel) across date columns sharing the same
+/// lazy entity-keyed date-shift offsets across date columns sharing the same
 /// `(entity_key_column, entity_type, key_ref, max_days)` tuple, and caches zeroized 32-byte
-/// linked fake HMAC-SHA256 seeds across columnar and semi-structured rules sharing the same
-/// `(entity_key_column, entity_type, key_ref, link_group)` tuple.
+/// linked fake HMAC-SHA256 seeds by entity key across columnar and semi-structured rules sharing
+/// the same `(entity_key_column, entity_type, key_ref, link_group)` tuple.
 struct BatchDeidContext<'a> {
     batch: &'a RecordBatch,
     out_slots: Vec<Option<ArrayRef>>,
     entity_keys: BTreeMap<&'a str, EntityKeyColumn<'a>>,
     evaluated_outputs: BTreeMap<&'a str, ArrayRef>,
-    date_offsets: BTreeMap<DateOffsetCacheKey<'a>, Zeroizing<Vec<i32>>>,
+    date_offsets: BTreeMap<DateOffsetCacheKey<'a>, DateOffsetCache>,
     linked_fake_seeds: BTreeMap<LinkedFakeSeedCacheKey<'a>, LinkedFakeSeedCache>,
     categorical_rng: CsprngStream,
     noise_rng: NoiseScratch,
@@ -1152,10 +1151,7 @@ impl DeidTransform {
                         key_ref: key_ref.as_str(),
                         link_group: group,
                     };
-                    let batch_rows = ctx.batch.num_rows();
-                    ctx.linked_fake_seeds
-                        .entry(cache_key)
-                        .or_insert_with(|| LinkedFakeSeedCache::new(batch_rows))
+                    ctx.linked_fake_seeds.entry(cache_key).or_default()
                 });
                 let precompiled = match compiled_column_hmac {
                     Some(CompiledColumnRuleHmac::Fake(p)) => Some(p),
@@ -1201,11 +1197,7 @@ impl DeidTransform {
                     key_ref: key_ref.as_str(),
                     max_days: *max_days,
                 };
-                let batch_rows = ctx.batch.num_rows();
-                let cached_offsets = ctx
-                    .date_offsets
-                    .entry(cache_key)
-                    .or_insert_with(|| Zeroizing::new(vec![0_i32; batch_rows]));
+                let cached_offsets = ctx.date_offsets.entry(cache_key).or_default();
                 let precompiled = match compiled_column_hmac {
                     Some(CompiledColumnRuleHmac::DateShift(p)) => Some(p),
                     _ => None,
@@ -1226,7 +1218,7 @@ impl DeidTransform {
                     self.date_ref,
                     self.entity_links.as_ref(),
                     precompiled,
-                    Some(cached_offsets.as_mut_slice()),
+                    Some(cached_offsets),
                     #[cfg(test)]
                     Some(&mut ctx.stats.date_shift),
                 )
@@ -1625,13 +1617,11 @@ impl DeidTransform {
         } else {
             None
         };
-        let batch_rows = ctx.batch.num_rows();
         if let Some(compiled) = compiled {
             let exec_ctx = CompositeStringExecCtx {
                 entity_key_column,
                 entity_keys,
                 row_indices,
-                batch_rows,
                 date_ref: self.date_ref,
                 entity_links: self.entity_links.as_ref(),
                 date_offsets: Some(&mut ctx.date_offsets),
@@ -1652,7 +1642,6 @@ impl DeidTransform {
             entity_key_column: entity_key_column.map(|_| ""),
             entity_keys,
             row_indices,
-            batch_rows,
             date_ref: self.date_ref,
             entity_links: self.entity_links.as_ref(),
             date_offsets: Some(&mut local_date_offsets),
@@ -3199,18 +3188,480 @@ mod tests {
 
     #[test]
     fn linked_fake_seed_cache_handles_all_zero_digest_without_false_miss() {
-        let mut cache = LinkedFakeSeedCache::new(3);
-        assert_eq!(cache.get(0), None);
-        assert_eq!(cache.get(1), None);
-        assert_eq!(cache.get(2), None);
+        let mut cache = LinkedFakeSeedCache::new();
+        assert_eq!(cache.get("PAT-0"), None);
+        assert_eq!(cache.get("PAT-1"), None);
+        assert_eq!(cache.get(""), None);
 
-        cache.insert(1, [0_u8; 32]);
-        assert_eq!(cache.get(0), None);
-        assert_eq!(cache.get(1), Some([0_u8; 32]));
-        assert_eq!(cache.get(2), None);
-        // Out-of-bounds access is safely ignored.
-        assert_eq!(cache.get(99), None);
-        cache.insert(99, [1_u8; 32]);
+        let zero_seed = [0_u8; 32];
+        cache.insert("PAT-1", zero_seed);
+        assert_eq!(cache.get("PAT-0"), None);
+        assert_eq!(cache.get("PAT-1"), Some(zero_seed));
+        assert_eq!(cache.get(""), None);
+
+        cache.insert("", [1_u8; 32]);
+        assert_eq!(cache.get(""), Some([1_u8; 32]));
+        assert_eq!(cache.get("PAT-1"), Some(zero_seed));
+        assert_eq!(cache.get("PAT-99"), None);
+    }
+
+    #[test]
+    fn date_offset_cache_indexes_by_entity_key_and_redacts_debug() {
+        let mut cache = DateOffsetCache::new();
+        assert_eq!(cache.get("PAT-1"), None);
+        assert_eq!(cache.get(""), None);
+
+        cache.insert("PAT-1", -42);
+        cache.insert("", 17);
+        assert_eq!(cache.get("PAT-1"), Some(-42));
+        assert_eq!(cache.get(""), Some(17));
+        assert_eq!(cache.get("PAT-2"), None);
+
+        let dbg = format!("{cache:?}");
+        assert!(dbg.contains("DateOffsetCache"));
+        assert!(dbg.contains("entry_count: 2"));
+        assert!(!dbg.contains("PAT-1"));
+        assert!(!dbg.contains("-42"));
+    }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn repeated_entity_keys_compute_once_per_distinct_key_across_date_shift_fakes_and_semi_structured()
+     {
+        use unbak_policy::{ParseErrorFallback, PathMaskRule};
+
+        use crate::date_shift::{civil_from_days, compute_entity_day_offset_opt, days_from_civil};
+        use crate::fake::generate_fake_opt;
+
+        let table_id = TableId::new("dbo", "fact_encounters");
+        let meta = TableMeta {
+            id: table_id.clone(),
+            columns: vec![
+                col_meta(0, "patient_id", LogicalType::Utf8, true),
+                col_meta(1, "dob", LogicalType::Date32, false),
+                col_meta(2, "admit_date", LogicalType::Date32, false),
+                col_meta(3, "first_name", LogicalType::Utf8, false),
+                col_meta(4, "last_name", LogicalType::Utf8, false),
+                col_meta(5, "unlinked_email", LogicalType::Utf8, false),
+                col_meta(6, "payload_json", LogicalType::Utf8, false),
+                col_meta(7, "payload_xml", LogicalType::Utf8, false),
+            ],
+            primary_key: vec!["patient_id".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+
+        let policy = PolicySpec {
+            subsetting: None,
+            id: "pol-repeated-keys-cache".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                mode: unbak_policy::TableMode::DeIdentify,
+                table: table_id.clone(),
+                columns: vec![
+                    ColumnPolicy::new("patient_id", ColumnRule::Drop),
+                    ColumnPolicy::new(
+                        "dob",
+                        ColumnRule::DateShift {
+                            key_ref: "k-shift".to_owned(),
+                            max_days: 180,
+                            entity_type: None,
+                            generalize_over_89: false,
+                            consistent_with: None,
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "admit_date",
+                        ColumnRule::DateShift {
+                            key_ref: "k-shift".to_owned(),
+                            max_days: 180,
+                            entity_type: None,
+                            generalize_over_89: false,
+                            consistent_with: None,
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "first_name",
+                        ColumnRule::Fake {
+                            key_ref: "k-fake".to_owned(),
+                            kind: FakeKind::FirstName,
+                            link_group: Some("person".to_owned()),
+                            consistent_with: None,
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "last_name",
+                        ColumnRule::Fake {
+                            key_ref: "k-fake".to_owned(),
+                            kind: FakeKind::LastName,
+                            link_group: Some("person".to_owned()),
+                            consistent_with: None,
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "unlinked_email",
+                        ColumnRule::Fake {
+                            key_ref: "k-fake".to_owned(),
+                            kind: FakeKind::Email,
+                            link_group: None,
+                            consistent_with: None,
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "payload_json",
+                        ColumnRule::JsonMask {
+                            path_rules: vec![
+                                PathMaskRule {
+                                    path: "$.visit_date".to_owned(),
+                                    rule: Box::new(ColumnRule::DateShift {
+                                        key_ref: "k-shift".to_owned(),
+                                        max_days: 180,
+                                        entity_type: None,
+                                        generalize_over_89: false,
+                                        consistent_with: None,
+                                    }),
+                                },
+                                PathMaskRule {
+                                    path: "$.full_name".to_owned(),
+                                    rule: Box::new(ColumnRule::Fake {
+                                        key_ref: "k-fake".to_owned(),
+                                        kind: FakeKind::FullName,
+                                        link_group: Some("person".to_owned()),
+                                        consistent_with: None,
+                                    }),
+                                },
+                            ],
+                            on_parse_error: ParseErrorFallback::FailRun,
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "payload_xml",
+                        ColumnRule::XmlMask {
+                            path_rules: vec![
+                                PathMaskRule {
+                                    path: "//event_date".to_owned(),
+                                    rule: Box::new(ColumnRule::DateShift {
+                                        key_ref: "k-shift".to_owned(),
+                                        max_days: 180,
+                                        entity_type: None,
+                                        generalize_over_89: false,
+                                        consistent_with: None,
+                                    }),
+                                },
+                                PathMaskRule {
+                                    path: "//email".to_owned(),
+                                    rule: Box::new(ColumnRule::Fake {
+                                        key_ref: "k-fake".to_owned(),
+                                        kind: FakeKind::Email,
+                                        link_group: Some("person".to_owned()),
+                                        consistent_with: None,
+                                    }),
+                                },
+                            ],
+                            on_parse_error: ParseErrorFallback::FailRun,
+                        },
+                    ),
+                ],
+                row_rules: vec![],
+                entity_binding: Some(EntityBinding {
+                    table: table_id,
+                    primary_entity: EntityType::Patient,
+                    key_column: "patient_id".to_owned(),
+                    link_entity: None,
+                }),
+                extra_entity_keys: BTreeMap::new(),
+                incremental: None,
+            }],
+            virtual_foreign_keys: Vec::new(),
+        };
+
+        let classifications = BTreeMap::from([
+            ("patient_id".to_owned(), ClassificationLabel::PhiDirect),
+            ("dob".to_owned(), ClassificationLabel::PhiQuasi),
+            ("admit_date".to_owned(), ClassificationLabel::PhiQuasi),
+            ("first_name".to_owned(), ClassificationLabel::PhiDirect),
+            ("last_name".to_owned(), ClassificationLabel::PhiDirect),
+            ("unlinked_email".to_owned(), ClassificationLabel::PhiDirect),
+            ("payload_json".to_owned(), ClassificationLabel::PhiDirect),
+            ("payload_xml".to_owned(), ClassificationLabel::PhiDirect),
+        ]);
+        let plan = PolicyCompiler::compile(&policy, &meta, &classifications).expect("compile");
+        let keys = test_keys().await;
+        let shift_key = keys.get_key("k-shift").await.expect("shift key");
+        let fake_key = keys.get_key("k-fake").await.expect("fake key");
+        let xform = DeidTransform::from_plan(plan, &keys).await.expect("xform");
+
+        // 12 rows, 3 distinct present keys ("PAT-A", "PAT-B", "") across 10 present rows + 2 None rows.
+        let patient_ids: Vec<Option<&str>> = vec![
+            Some("PAT-A"),
+            Some("PAT-B"),
+            Some("PAT-A"),
+            Some(""),
+            None,
+            Some("PAT-B"),
+            Some("PAT-A"),
+            Some(""),
+            None,
+            Some("PAT-A"),
+            Some("PAT-B"),
+            Some("PAT-A"),
+        ];
+        let rows = patient_ids.len();
+        let dobs: Vec<i32> = (0..rows)
+            .map(|i| 10_000 + i32::try_from(i).expect("i32"))
+            .collect();
+        let admits: Vec<i32> = (0..rows)
+            .map(|i| 19_500 + i32::try_from(i).expect("i32"))
+            .collect();
+        let raw_strs = vec!["raw"; rows];
+        let json_docs = vec![r#"{"visit_date":"2024-06-15","full_name":"Orig Name"}"#; rows];
+        let xml_docs = vec![
+            "<enc><event_date>2024-06-20</event_date><email>orig@example.com</email></enc>";
+            rows
+        ];
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("patient_id", DataType::Utf8, true),
+            Field::new("dob", DataType::Date32, false),
+            Field::new("admit_date", DataType::Date32, false),
+            Field::new("first_name", DataType::Utf8, false),
+            Field::new("last_name", DataType::Utf8, false),
+            Field::new("unlinked_email", DataType::Utf8, false),
+            Field::new("payload_json", DataType::Utf8, false),
+            Field::new("payload_xml", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(patient_ids.clone())),
+                Arc::new(Date32Array::from(dobs.clone())),
+                Arc::new(Date32Array::from(admits.clone())),
+                Arc::new(StringArray::from(raw_strs.clone())),
+                Arc::new(StringArray::from(raw_strs.clone())),
+                Arc::new(StringArray::from(raw_strs)),
+                Arc::new(StringArray::from(json_docs)),
+                Arc::new(StringArray::from(xml_docs)),
+            ],
+        )
+        .expect("batch");
+
+        let (out, stats) = xform.apply_inner_with_stats(&batch).expect("apply");
+
+        let distinct_present = 3_usize;
+        let present_rows = 10_usize;
+        // 4 date-shift rules (dob, admit_date, json $.visit_date, xml //event_date):
+        // computed once per distinct present entity key (3), hit on all remaining 37 lookups.
+        assert_eq!(stats.date_shift.computations, distinct_present);
+        assert_eq!(
+            stats.date_shift.cache_hits,
+            present_rows * 4 - distinct_present
+        );
+
+        // Linked "person" group (first_name, last_name, json $.full_name, xml //email): 3 computations, 37 hits.
+        // Unlinked unlinked_email: 3 computations, 7 hits.
+        assert_eq!(stats.fake_seeds.computations, distinct_present * 2);
+        assert_eq!(
+            stats.fake_seeds.cache_hits,
+            (present_rows * 4 - distinct_present) + (present_rows - distinct_present)
+        );
+
+        let out_dob = out
+            .column(0)
+            .as_any()
+            .downcast_ref::<Date32Array>()
+            .expect("dob");
+        let out_admit = out
+            .column(1)
+            .as_any()
+            .downcast_ref::<Date32Array>()
+            .expect("admit");
+        let out_first = out
+            .column(2)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("first_name");
+        let out_unlinked = out
+            .column(4)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("unlinked_email");
+        let out_json = out
+            .column(5)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("payload_json");
+
+        let base_json_day = days_from_civil(2024, 6, 15);
+        for (row, ekey) in patient_ids.iter().enumerate() {
+            let expected_offset =
+                compute_entity_day_offset_opt(&EntityType::Patient, *ekey, &shift_key, 180, None);
+            assert_eq!(out_dob.value(row), dobs[row] + expected_offset);
+            assert_eq!(out_admit.value(row), admits[row] + expected_offset);
+
+            assert_eq!(
+                out_first.value(row),
+                generate_fake_opt(
+                    FakeKind::FirstName,
+                    &EntityType::Patient,
+                    *ekey,
+                    "first_name",
+                    Some("person"),
+                    &fake_key,
+                )
+            );
+            assert_eq!(
+                out_unlinked.value(row),
+                generate_fake_opt(
+                    FakeKind::Email,
+                    &EntityType::Patient,
+                    *ekey,
+                    "unlinked_email",
+                    None,
+                    &fake_key,
+                )
+            );
+
+            let (sy, sm, sd) = civil_from_days(base_json_day + expected_offset);
+            let expected_date_str = format!("{sy:04}-{sm:02}-{sd:02}");
+            let v: serde_json::Value = serde_json::from_str(out_json.value(row)).expect("json");
+            assert_eq!(v["visit_date"], expected_date_str);
+        }
+        // Empty string key (row 3) and NULL key (row 4) must not collide.
+        assert_ne!(out_dob.value(3) - dobs[3], out_dob.value(4) - dobs[4]);
+        assert_ne!(out_unlinked.value(3), out_unlinked.value(4));
+    }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn repeated_member_keys_with_entity_links_compute_date_shift_once_per_distinct_member() {
+        use crate::date_shift::compute_entity_day_offset_opt;
+
+        let table_id = TableId::new("dbo", "member_claims_repeated");
+        let meta = TableMeta {
+            id: table_id.clone(),
+            columns: vec![
+                col_meta(0, "member_id", LogicalType::Utf8, false),
+                col_meta(1, "service_date", LogicalType::Date32, false),
+                col_meta(2, "paid_date", LogicalType::Date32, false),
+            ],
+            primary_key: vec!["member_id".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+        let policy = PolicySpec {
+            subsetting: None,
+            id: "pol-member-repeated".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                mode: unbak_policy::TableMode::DeIdentify,
+                table: table_id.clone(),
+                columns: vec![
+                    ColumnPolicy::new("member_id", ColumnRule::Drop),
+                    ColumnPolicy::new(
+                        "service_date",
+                        ColumnRule::DateShift {
+                            key_ref: "k-shift".to_owned(),
+                            max_days: 180,
+                            entity_type: None,
+                            generalize_over_89: false,
+                            consistent_with: None,
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "paid_date",
+                        ColumnRule::DateShift {
+                            key_ref: "k-shift".to_owned(),
+                            max_days: 180,
+                            entity_type: None,
+                            generalize_over_89: false,
+                            consistent_with: None,
+                        },
+                    ),
+                ],
+                row_rules: vec![],
+                entity_binding: Some(EntityBinding {
+                    table: table_id,
+                    primary_entity: EntityType::Member,
+                    key_column: "member_id".to_owned(),
+                    link_entity: None,
+                }),
+                extra_entity_keys: BTreeMap::new(),
+                incremental: None,
+            }],
+            virtual_foreign_keys: Vec::new(),
+        };
+        let classifications = BTreeMap::from([
+            ("member_id".to_owned(), ClassificationLabel::PhiDirect),
+            ("service_date".to_owned(), ClassificationLabel::PhiQuasi),
+            ("paid_date".to_owned(), ClassificationLabel::PhiQuasi),
+        ]);
+        let plan = PolicyCompiler::compile(&policy, &meta, &classifications).expect("compile");
+        let keys = test_keys().await;
+        let shift_key = keys.get_key("k-shift").await.expect("shift key");
+
+        let mut links = EntityLinkMap::new();
+        links.insert_member_to_patient("MEM-1", "PAT-99");
+
+        let xform = DeidTransform::from_plan(plan, &keys)
+            .await
+            .expect("xform")
+            .with_entity_links(links.clone());
+
+        let member_ids = vec!["MEM-1", "MEM-2", "MEM-1", "MEM-2", "MEM-1", "MEM-2"];
+        let service_dates = vec![19_000, 19_010, 19_020, 19_030, 19_040, 19_050];
+        let paid_dates = vec![19_005, 19_015, 19_025, 19_035, 19_045, 19_055];
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("member_id", DataType::Utf8, false),
+            Field::new("service_date", DataType::Date32, false),
+            Field::new("paid_date", DataType::Date32, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(member_ids.clone())),
+                Arc::new(Date32Array::from(service_dates.clone())),
+                Arc::new(Date32Array::from(paid_dates.clone())),
+            ],
+        )
+        .expect("batch");
+
+        let (out, stats) = xform.apply_inner_with_stats(&batch).expect("apply");
+        assert_eq!(stats.date_shift.computations, 2);
+        assert_eq!(stats.date_shift.cache_hits, 10);
+
+        let out_service = out
+            .column(0)
+            .as_any()
+            .downcast_ref::<Date32Array>()
+            .expect("service_date");
+        let patient_off = compute_entity_day_offset_opt(
+            &EntityType::Patient,
+            Some("PAT-99"),
+            &shift_key,
+            180,
+            None,
+        );
+        let unlinked_off = compute_entity_day_offset_opt(
+            &EntityType::Member,
+            Some("MEM-2"),
+            &shift_key,
+            180,
+            Some(&links),
+        );
+        for (i, mid) in member_ids.iter().enumerate() {
+            let expected_off = if *mid == "MEM-1" {
+                patient_off
+            } else {
+                unlinked_off
+            };
+            assert_eq!(out_service.value(i), service_dates[i] + expected_off);
+        }
     }
 
     #[tokio::test]
@@ -3781,10 +4232,11 @@ mod tests {
 
         let (out, stats) = xform.apply_inner_with_stats(&batch).expect("apply");
 
-        // 5 distinct linked cache keys * 4 rows = 20 computations;
+        // 5 distinct linked cache keys * 4 rows = 20 linked computations +
+        // 1 unlinked column * 4 unique keys = 4 local computations (24 total);
         // only group_a_last hits group_a_first = 4 cache hits;
-        // unlinked_first stays uncached (0 hits, 0 linked computations).
-        assert_eq!(stats.fake_seeds.computations, 5 * rows);
+        // unlinked_first uses its own local entity-key cache (isolated from linked groups).
+        assert_eq!(stats.fake_seeds.computations, 6 * rows);
         assert_eq!(stats.fake_seeds.cache_hits, rows);
 
         let col_str = |idx: usize| -> &StringArray {
