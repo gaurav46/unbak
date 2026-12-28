@@ -710,6 +710,10 @@ export function PipelinesRunsScreen({
   const [expandedStatusPipelineIds, setExpandedStatusPipelineIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
+  const expandedStatusMembershipKey = useMemo(
+    () => Array.from(expandedStatusPipelineIds).sort().join(','),
+    [expandedStatusPipelineIds],
+  );
   const [localPipelineFilter, setLocalPipelineFilter] = useState(routePipelineId ?? '');
   const pipelineFilter = onSelectPipeline ? (routePipelineId ?? '') : localPipelineFilter;
   const updatePipelineFilter = useCallback(
@@ -737,6 +741,13 @@ export function PipelinesRunsScreen({
         setDeleteTarget(null);
         setDeleteError(null);
         setEditingPipelineId((current) => (current === targetId ? null : current));
+        setEditingScheduleId((current) => (current === targetId ? null : current));
+        setExpandedStatusPipelineIds((prev) => {
+          if (!prev.has(targetId)) return prev;
+          const next = new Set(prev);
+          next.delete(targetId);
+          return next;
+        });
         setRunOptionsTarget((current) => (current?.pipeline.id === targetId ? null : current));
         setSelectedPipelineIds((prev) => {
           if (!prev.has(targetId)) return prev;
@@ -1627,7 +1638,7 @@ export function PipelinesRunsScreen({
             editingScheduleId={editingScheduleId}
             expandedStatusPipelineIds={expandedStatusPipelineIds}
             activeRunId={activeRunId}
-            layoutSyncKey={`${showCreate ? 1 : 0}:${actionError ? 1 : 0}:${isBulkScheduleBarVisible ? 1 : 0}:${bulkScheduleResult ? 1 : 0}:${editingPipelineId ?? ''}:${editingScheduleId ?? ''}:${expandedStatusPipelineIds.size}`}
+            layoutSyncKey={`${showCreate ? 1 : 0}:${actionError ? 1 : 0}:${isBulkScheduleBarVisible ? 1 : 0}:${bulkScheduleResult ? 1 : 0}:${editingPipelineId ?? ''}:${editingScheduleId ?? ''}:${expandedStatusMembershipKey}`}
             onToggleSelection={togglePipelineSelection}
             onToggleStatusPanel={togglePipelineStatusPanel}
             onEditOpenChange={handleEditOpenChange}
@@ -1709,7 +1720,6 @@ export function PipelinesRunsScreen({
         pipelineFilter={pipelineFilter}
         onChangePipelineFilter={updatePipelineFilter}
         effectiveSelectedRunId={effectiveSelectedRunId}
-        hasControlledRunSelection={Boolean(onSelectRun)}
         onSelectRun={selectRun}
         externalRunSelection={externalRunSelection}
         onActiveRunIdChange={setActiveRunId}
@@ -1959,10 +1969,16 @@ function measurePipelineRowElement(
 }
 
 type PipelineGridRow =
-  | { readonly kind: 'full'; readonly key: string; readonly pipelines: readonly [Pipeline] }
+  | {
+      readonly kind: 'full';
+      readonly key: string;
+      readonly startIndex: number;
+      readonly pipelines: readonly [Pipeline];
+    }
   | {
       readonly kind: 'pair';
       readonly key: string;
+      readonly startIndex: number;
       readonly pipelines: readonly [Pipeline] | readonly [Pipeline, Pipeline];
     };
 
@@ -1975,19 +1991,22 @@ function buildPipelineGridRows(
 ): PipelineGridRow[] {
   const rows: PipelineGridRow[] = [];
   let pendingCollapsed: Pipeline | null = null;
+  let pendingStartIndex = 0;
 
   const flushPending = () => {
     if (pendingCollapsed) {
       rows.push({
         kind: 'pair',
         key: pendingCollapsed.id,
+        startIndex: pendingStartIndex,
         pipelines: [pendingCollapsed],
       });
       pendingCollapsed = null;
     }
   };
 
-  for (const pipe of pipelines) {
+  for (let index = 0; index < pipelines.length; index += 1) {
+    const pipe = pipelines[index]!;
     const isExpanded =
       expandedStatusPipelineIds.has(pipe.id) || (canCreate && editingScheduleId === pipe.id);
 
@@ -1996,6 +2015,7 @@ function buildPipelineGridRows(
       rows.push({
         kind: 'full',
         key: pipe.id,
+        startIndex: index,
         pipelines: [pipe],
       });
       continue;
@@ -2005,11 +2025,13 @@ function buildPipelineGridRows(
       rows.push({
         kind: 'pair',
         key: pendingCollapsed.id,
+        startIndex: pendingStartIndex,
         pipelines: [pendingCollapsed, pipe],
       });
       pendingCollapsed = null;
     } else {
       pendingCollapsed = pipe;
+      pendingStartIndex = index;
     }
   }
 
@@ -2788,6 +2810,14 @@ const VirtualizedPipelinesGrid = memo(function VirtualizedPipelinesGrid({
         : null;
 
     observer?.observe(node);
+    if (observer) {
+      let ancestor = node.parentElement;
+      while (ancestor) {
+        observer.observe(ancestor);
+        if (ancestor === document.body) break;
+        ancestor = ancestor.parentElement;
+      }
+    }
     window.addEventListener('resize', handleResize);
     return () => {
       observer?.disconnect();
@@ -2801,13 +2831,35 @@ const VirtualizedPipelinesGrid = memo(function VirtualizedPipelinesGrid({
   const secondaryCardNodesRef = useRef<Set<HTMLElement>>(new Set());
   const secondaryResizeObserverRef = useRef<ResizeObserver | null>(null);
 
+  const pruneSecondaryCardNodes = useCallback(() => {
+    const observer = secondaryResizeObserverRef.current;
+    for (const tracked of Array.from(secondaryCardNodesRef.current)) {
+      if (!tracked.isConnected || tracked.getAttribute('data-col-index') !== '1') {
+        secondaryCardNodesRef.current.delete(tracked);
+        observer?.unobserve(tracked);
+      }
+    }
+  }, []);
+
   useLayoutEffect(() => {
     if (typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver((entries) => {
       const container = gridRef.current;
       if (!container) return;
       for (const entry of entries) {
-        const rowIndex = entry.target.getAttribute('data-row-index');
+        const target = entry.target;
+        if (
+          !(target instanceof HTMLElement) ||
+          !target.isConnected ||
+          target.getAttribute('data-col-index') !== '1'
+        ) {
+          if (target instanceof HTMLElement) {
+            secondaryCardNodesRef.current.delete(target);
+          }
+          observer.unobserve(target);
+          continue;
+        }
+        const rowIndex = target.getAttribute('data-row-index');
         if (rowIndex === null) continue;
         const primary = container.querySelector<HTMLElement>(`[data-index="${rowIndex}"]`);
         if (primary) {
@@ -2825,26 +2877,41 @@ const VirtualizedPipelinesGrid = memo(function VirtualizedPipelinesGrid({
     };
   }, [virtualizer]);
 
-  const registerSecondaryCardRef = useCallback((node: HTMLDivElement | null) => {
-    const observer = secondaryResizeObserverRef.current;
-    if (node) {
-      secondaryCardNodesRef.current.add(node);
-      observer?.observe(node);
-      return;
-    }
-    for (const tracked of Array.from(secondaryCardNodesRef.current)) {
-      if (!tracked.isConnected) {
-        secondaryCardNodesRef.current.delete(tracked);
-        observer?.unobserve(tracked);
+  const registerPrimaryCardRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      if (node && secondaryCardNodesRef.current.has(node)) {
+        secondaryCardNodesRef.current.delete(node);
+        secondaryResizeObserverRef.current?.unobserve(node);
       }
-    }
-  }, []);
+      virtualizer.measureElement(node);
+    },
+    [virtualizer],
+  );
+
+  const registerSecondaryCardRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      const observer = secondaryResizeObserverRef.current;
+      if (node) {
+        secondaryCardNodesRef.current.add(node);
+        observer?.observe(node);
+        return;
+      }
+      pruneSecondaryCardNodes();
+    },
+    [pruneSecondaryCardNodes],
+  );
 
   const virtualItems = virtualizer.getVirtualItems();
+
+  useLayoutEffect(() => {
+    pruneSecondaryCardNodes();
+  }, [pruneSecondaryCardNodes, virtualItems, visualRows]);
 
   return (
     <div
       ref={gridRef}
+      role="list"
+      aria-label="Pipelines"
       data-testid="virtualized-pipelines-grid"
       data-scroll-margin={scrollMargin}
       style={{ height: `${virtualizer.getTotalSize()}px`, position: 'relative' }}
@@ -2862,11 +2929,14 @@ const VirtualizedPipelinesGrid = memo(function VirtualizedPipelinesGrid({
           return (
             <div
               key={pipe.id}
+              role="listitem"
+              aria-setsize={pipelines.length}
+              aria-posinset={row.startIndex + colIndex + 1}
               data-index={isPrimaryInRow ? virtualRow.index : undefined}
               data-row-index={virtualRow.index}
               data-row-kind={row.kind}
               data-col-index={colIndex}
-              ref={isPrimaryInRow ? virtualizer.measureElement : registerSecondaryCardRef}
+              ref={isPrimaryInRow ? registerPrimaryCardRef : registerSecondaryCardRef}
               style={{
                 position: 'absolute',
                 top: 0,
@@ -2938,7 +3008,6 @@ interface RunsHistorySectionProps {
   pipelineFilter: string;
   onChangePipelineFilter: (next: string) => void;
   effectiveSelectedRunId: string | null;
-  hasControlledRunSelection: boolean;
   onSelectRun: (runId: string | null) => void;
   externalRunSelection: ExternalRunSelectionRequest | null;
   onActiveRunIdChange: (runId: string | null) => void;
@@ -2964,7 +3033,6 @@ const RunsHistorySection = memo(function RunsHistorySection({
   pipelineFilter,
   onChangePipelineFilter,
   effectiveSelectedRunId,
-  hasControlledRunSelection,
   onSelectRun,
   externalRunSelection,
   onActiveRunIdChange,
@@ -3083,14 +3151,10 @@ const RunsHistorySection = memo(function RunsHistorySection({
       if (totalRuns === 1 && onlyMatch) {
         setLookupFeedback(null);
         setPinnedRunId(onlyMatch.id);
-        if (!hasControlledRunSelection) {
-          onSelectRun(onlyMatch.id);
-        } else {
-          setPendingAutoSelect((prev) => ({
-            id: (prev?.id ?? 0) + 1,
-            runId: onlyMatch.id,
-          }));
-        }
+        setPendingAutoSelect((prev) => ({
+          id: (prev?.id ?? 0) + 1,
+          runId: onlyMatch.id,
+        }));
       } else if (totalRuns > 1) {
         setLookupFeedback(
           `Multiple runs (${totalRuns}) match "${submittedLookupId}". Select a row from the table below or enter a full run UUID.`,

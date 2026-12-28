@@ -15740,14 +15740,25 @@ describe('PipelinesRunsScreen', () => {
     expect(renderedCards.length).toBeLessThan(totalPipelines);
 
     const grid = screen.getByTestId('virtualized-pipelines-grid');
+    expect(grid).toHaveAttribute('role', 'list');
     const initialRowZero = grid.querySelector(
       '[data-row-index="0"][data-col-index="0"]',
+    ) as HTMLElement;
+    const initialRowZeroColOne = grid.querySelector(
+      '[data-row-index="0"][data-col-index="1"]',
     ) as HTMLElement;
     const initialRowOne = grid.querySelector(
       '[data-row-index="1"][data-col-index="0"]',
     ) as HTMLElement;
     expect(initialRowZero).toHaveAttribute('data-row-kind', 'pair');
+    expect(initialRowZero).toHaveAttribute('role', 'listitem');
+    expect(initialRowZero).toHaveAttribute('aria-setsize', String(totalPipelines));
+    expect(initialRowZero).toHaveAttribute('aria-posinset', '1');
+    expect(initialRowZeroColOne).toHaveAttribute('role', 'listitem');
+    expect(initialRowZeroColOne).toHaveAttribute('aria-setsize', String(totalPipelines));
+    expect(initialRowZeroColOne).toHaveAttribute('aria-posinset', '2');
     expect(initialRowOne).not.toBeNull();
+    expect(initialRowOne).toHaveAttribute('aria-posinset', '3');
 
     const extractTranslateY = (el: HTMLElement): number => {
       const match = /translateY\((-?\d+(?:\.\d+)?)px\)/.exec(el.style.transform);
