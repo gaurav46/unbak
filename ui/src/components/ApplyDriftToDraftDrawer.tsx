@@ -1,4 +1,4 @@
-import { memo, useCallback, useId, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useId, useMemo, useRef, useState, type RefObject } from 'react';
 import {
   CircleMinus,
   CirclePlus,
@@ -309,6 +309,7 @@ export interface ApplyDriftToDraftDrawerProps {
   changes: readonly SchemaChange[];
   candidatePolicies: readonly Policy[];
   defaultPolicyId: string | null;
+  returnFocusRef?: RefObject<HTMLElement | null>;
   onClose: () => void;
   onStaged: (result: ApplySchemaChangesToDraftResponse, firstTableKey: string | undefined) => void;
 }
@@ -319,6 +320,7 @@ export function ApplyDriftToDraftDrawer({
   changes,
   candidatePolicies,
   defaultPolicyId,
+  returnFocusRef,
   onClose,
   onStaged,
 }: ApplyDriftToDraftDrawerProps) {
@@ -330,6 +332,7 @@ export function ApplyDriftToDraftDrawer({
       changes={changes}
       candidatePolicies={candidatePolicies}
       defaultPolicyId={defaultPolicyId}
+      returnFocusRef={returnFocusRef}
       onClose={onClose}
       onStaged={onStaged}
     />
@@ -340,6 +343,7 @@ function ApplyDriftToDraftDrawerContent({
   changes,
   candidatePolicies,
   defaultPolicyId,
+  returnFocusRef,
   onClose,
   onStaged,
 }: Omit<ApplyDriftToDraftDrawerProps, 'open' | 'openKey'>) {
@@ -474,6 +478,7 @@ function ApplyDriftToDraftDrawerContent({
       onClose={applyMutation.isPending ? () => {} : onClose}
       labelledBy={titleId}
       initialFocusRef={closeBtnRef}
+      returnFocusRef={returnFocusRef}
       widthClassName="max-w-[440px]"
       bodyClassName="px-5 py-4 space-y-4"
       header={

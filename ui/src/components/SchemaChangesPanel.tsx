@@ -1384,6 +1384,7 @@ export function SchemaChangesPanel({
               changes={applyDrawerState.changes}
               candidatePolicies={activeDrawerTarget.policies}
               defaultPolicyId={activeDrawerTarget.defaultPolicyId}
+              returnFocusRef={applyDrawerTriggerRef}
               onClose={handleCloseApplyDrawer}
               onStaged={handleDraftStaged}
             />

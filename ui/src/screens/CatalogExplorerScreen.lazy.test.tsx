@@ -246,4 +246,43 @@ describe('CatalogExplorerScreen two-stage lazy split', () => {
       await screen.findByRole('dialog', { name: /apply drift to draft policy/i }),
     ).toBeInTheDocument();
   });
+
+  it('restores focus to the triggering button when closing a first-time lazily loaded ApplyDriftToDraftDrawer', async () => {
+    const user = userEvent.setup();
+
+    let resolveDrawerImport: (() => void) | null = null;
+    setLazyImportInterceptor((id, importer) => {
+      if (id === 'apply-drift-to-draft-drawer') {
+        return new Promise((resolve, reject) => {
+          resolveDrawerImport = () => {
+            void importer().then(resolve, reject);
+          };
+        });
+      }
+      return importer();
+    });
+
+    renderAppAs('alex.steward', 'catalog');
+    await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
+
+    const legacyRow = (await screen.findByText('legacy_mrn')).closest('tr');
+    expect(legacyRow).not.toBeNull();
+    const applyBtn = within(legacyRow!).getByRole('button', { name: /^apply to draft$/i });
+    await user.click(applyBtn);
+
+    const loadingDialog = await screen.findByRole('dialog', {
+      name: 'Apply schema changes to draft',
+    });
+    expect(within(loadingDialog).getByRole('button', { name: 'Cancel' })).toHaveFocus();
+
+    // Resolving the lazy chunk unmounts the focused loading Cancel button and mounts the drawer.
+    resolveDrawerImport!();
+    const drawer = await screen.findByRole('dialog', { name: /apply drift to draft policy/i });
+    expect(within(drawer).getByRole('button', { name: 'Close drawer' })).toHaveFocus();
+
+    // Closing the drawer must fall back to applyDrawerTriggerRef instead of losing focus.
+    await user.click(within(drawer).getByRole('button', { name: 'Close drawer' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(applyBtn).toHaveFocus();
+  });
 });
