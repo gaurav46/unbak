@@ -15,11 +15,12 @@ use unbak_core::SecretBytes;
 use unbak_policy::{
     MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST, MAX_REDACT_KEEP_LAST, RegexMaskValidationError,
     SemiStructuredFormat, SemiStructuredLeafAction, SemiStructuredValidationError,
-    compile_and_inspect_regex_pattern, validate_lower_env_no_match_fallback,
-    validate_lower_env_parse_error_fallback, validate_lower_env_regex_sub_rule,
-    validate_lower_env_semi_structured_sub_rule, validate_regex_group_leaf_action,
-    validate_regex_rules_bounds, validate_semi_structured_path_entry,
-    validate_semi_structured_path_rules_bounds,
+    compile_and_inspect_regex_pattern, validate_csv_default_rule_action, validate_csv_index_entry,
+    validate_csv_index_rules_bounds, validate_csv_mask_config,
+    validate_lower_env_no_match_fallback, validate_lower_env_parse_error_fallback,
+    validate_lower_env_regex_sub_rule, validate_lower_env_semi_structured_sub_rule,
+    validate_regex_group_leaf_action, validate_regex_rules_bounds,
+    validate_semi_structured_path_entry, validate_semi_structured_path_rules_bounds,
 };
 use uuid::Uuid;
 
@@ -4246,11 +4247,19 @@ pub(crate) fn validate_policy_definition_with_lookup(
                         link_groups.insert(group, (col.column.clone(), eff_key, eff_entity));
                     }
                 }
-            } else if matches!(col.action, ColumnAction::JsonMask | ColumnAction::XmlMask) {
+            } else if matches!(
+                col.action,
+                ColumnAction::JsonMask | ColumnAction::XmlMask | ColumnAction::HtmlMask
+            ) {
                 return Err(ServerError::Validation(format!(
                     "column `{table_key}.{}` action `{}` requires `transform_params.path_rules` with at least one path rule",
                     col.column,
                     col.action.as_str()
+                )));
+            } else if col.action == ColumnAction::CsvMask {
+                return Err(ServerError::Validation(format!(
+                    "column `{table_key}.{}` action `csv_mask` requires `transform_params` with at least one `index_rules` entry or a `default_rule`",
+                    col.column
                 )));
             } else if col.action == ColumnAction::RegexMask {
                 return Err(ServerError::Validation(format!(
@@ -4335,11 +4344,15 @@ pub(crate) fn validate_policy_definition_with_lookup(
                     )?;
                 } else if matches!(
                     override_action,
-                    ColumnAction::JsonMask | ColumnAction::XmlMask
+                    ColumnAction::JsonMask | ColumnAction::XmlMask | ColumnAction::HtmlMask
                 ) {
                     return Err(ServerError::Validation(format!(
                         "row rule override `{table_key}.{col_name}` action `{}` requires `transform_params.path_rules` with at least one path rule",
                         override_action.as_str()
+                    )));
+                } else if override_action == ColumnAction::CsvMask {
+                    return Err(ServerError::Validation(format!(
+                        "row rule override `{table_key}.{col_name}` action `csv_mask` requires `transform_params` with at least one `index_rules` entry or a `default_rule`"
                     )));
                 } else if override_action == ColumnAction::RegexMask {
                     return Err(ServerError::Validation(format!(
@@ -4699,6 +4712,7 @@ pub fn validate_transform_params(
         Generalize,
         Cast,
         SemiStructured,
+        CsvMask,
         CharacterScramble,
         RegexMask,
         Noise,
@@ -4718,7 +4732,10 @@ pub fn validate_transform_params(
         ColumnAction::DateShift => Some(ParamGroup::DateShift),
         ColumnAction::Generalize => Some(ParamGroup::Generalize),
         ColumnAction::Cast => Some(ParamGroup::Cast),
-        ColumnAction::JsonMask | ColumnAction::XmlMask => Some(ParamGroup::SemiStructured),
+        ColumnAction::JsonMask | ColumnAction::XmlMask | ColumnAction::HtmlMask => {
+            Some(ParamGroup::SemiStructured)
+        }
+        ColumnAction::CsvMask => Some(ParamGroup::CsvMask),
         ColumnAction::CharacterScramble => Some(ParamGroup::CharacterScramble),
         ColumnAction::RegexMask => Some(ParamGroup::RegexMask),
         ColumnAction::Noise => Some(ParamGroup::Noise),
@@ -4736,7 +4753,7 @@ pub fn validate_transform_params(
         (false, true) => Some("link_group"),
         (false, false) => None,
     };
-    let set_groups: [(ParamGroup, Option<&'static str>); 15] = [
+    let set_groups: [(ParamGroup, Option<&'static str>); 16] = [
         (
             ParamGroup::Redact,
             (params.mask_char.is_some() || params.keep_last.is_some())
@@ -4765,8 +4782,27 @@ pub fn validate_transform_params(
         ),
         (
             ParamGroup::SemiStructured,
-            (params.path_rules.is_some() || params.on_parse_error.is_some())
-                .then_some("path_rules/on_parse_error"),
+            if params.path_rules.is_some() {
+                Some(if allowed_group == Some(ParamGroup::CsvMask) {
+                    "path_rules"
+                } else {
+                    "path_rules/on_parse_error"
+                })
+            } else if params.on_parse_error.is_some() && allowed_group != Some(ParamGroup::CsvMask)
+            {
+                Some("path_rules/on_parse_error")
+            } else {
+                None
+            },
+        ),
+        (
+            ParamGroup::CsvMask,
+            (params.delimiter.is_some()
+                || params.quote_char.is_some()
+                || params.preserve_quotes.is_some()
+                || params.index_rules.is_some()
+                || params.default_rule.is_some())
+            .then_some("delimiter/quote_char/preserve_quotes/index_rules/default_rule"),
         ),
         (
             ParamGroup::CharacterScramble,
@@ -5113,6 +5149,10 @@ pub fn validate_transform_params(
         }
     }
 
+    if action == ColumnAction::CsvMask {
+        validate_csv_mask_params(params, environment, effective_label, target_desc)?;
+    }
+
     if action == ColumnAction::RegexMask {
         let Some(regex_rules) = params.regex_rules.as_ref() else {
             return Err(ServerError::Validation(format!(
@@ -5195,10 +5235,177 @@ pub fn validate_transform_params(
     Ok(())
 }
 
+fn validate_csv_mask_params(
+    params: &TransformParams,
+    environment: Option<PolicyEnvironment>,
+    effective_label: Option<ClassificationLabel>,
+    target_desc: &str,
+) -> Result<()> {
+    let delimiter = match params.delimiter.as_deref() {
+        None => ',',
+        Some(raw) => {
+            let mut chars = raw.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) => c,
+                _ => {
+                    return Err(map_semi_structured_validation_error(
+                        SemiStructuredValidationError::InvalidCsvDelimiter,
+                        ColumnAction::CsvMask,
+                        target_desc,
+                    ));
+                }
+            }
+        }
+    };
+    let quote_char = match params.quote_char.as_deref() {
+        None => Some('"'),
+        Some("") => None,
+        Some(raw) => {
+            let mut chars = raw.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) => Some(c),
+                _ => {
+                    return Err(map_semi_structured_validation_error(
+                        SemiStructuredValidationError::InvalidCsvQuoteChar,
+                        ColumnAction::CsvMask,
+                        target_desc,
+                    ));
+                }
+            }
+        }
+    };
+    validate_csv_mask_config(delimiter, quote_char).map_err(|err| {
+        map_semi_structured_validation_error(err, ColumnAction::CsvMask, target_desc)
+    })?;
+
+    let index_rules = params.index_rules.as_deref().unwrap_or(&[]);
+    validate_csv_index_rules_bounds(index_rules.len(), params.default_rule.is_some()).map_err(
+        |err| map_semi_structured_validation_error(err, ColumnAction::CsvMask, target_desc),
+    )?;
+
+    let fallback = params.on_parse_error.unwrap_or_default();
+    if environment == Some(PolicyEnvironment::LowerEnv)
+        && let Some(label) = effective_label
+    {
+        validate_lower_env_parse_error_fallback(label, fallback).map_err(|err| {
+            map_semi_structured_validation_error(err, ColumnAction::CsvMask, target_desc)
+        })?;
+    }
+
+    for (pos, sub) in index_rules.iter().enumerate() {
+        let sub_desc = format!("{target_desc} index_rules[{pos}]");
+        let leaf = semi_structured_leaf_action(
+            sub.action,
+            sub.transform_params.as_deref().and_then(|p| p.keep_last),
+        );
+        validate_csv_index_entry(pos, sub.index, leaf).map_err(|err| {
+            map_semi_structured_validation_error(err, ColumnAction::CsvMask, target_desc)
+        })?;
+
+        if let Some(key) = sub.key_name.as_deref() {
+            if !action_supports_key_name_with_params(sub.action, sub.transform_params.as_deref()) {
+                return Err(unsupported_key_name_error(&sub_desc, sub.action));
+            }
+            if key.len() > MAX_TRANSFORM_PRESET_KEY_NAME_LEN {
+                return Err(ServerError::Validation(format!(
+                    "{sub_desc} `key_name` exceeds maximum of {MAX_TRANSFORM_PRESET_KEY_NAME_LEN} bytes"
+                )));
+            }
+        }
+
+        if environment == Some(PolicyEnvironment::LowerEnv)
+            && let Some(label) = effective_label
+        {
+            validate_lower_env_semi_structured_sub_rule(label, pos, leaf).map_err(|err| {
+                map_semi_structured_validation_error(err, ColumnAction::CsvMask, target_desc)
+            })?;
+        }
+
+        if let Some(sub_params) = sub.transform_params.as_deref() {
+            validate_transform_params(
+                sub.action,
+                sub_params,
+                environment,
+                effective_label,
+                &sub_desc,
+            )?;
+        } else if sub.action == ColumnAction::CustomCategorical {
+            return Err(ServerError::Validation(format!(
+                "{sub_desc} `custom_categorical` requires `transform_params.values` with at least one category value"
+            )));
+        } else if sub.action == ColumnAction::RandomNumber {
+            return Err(ServerError::Validation(format!(
+                "{sub_desc} `random_number` requires `transform_params.min` and `transform_params.max` with min < max"
+            )));
+        }
+    }
+
+    if let Some(def) = params.default_rule.as_deref() {
+        let def_desc = format!("{target_desc} default_rule");
+        let leaf = semi_structured_leaf_action(
+            def.action,
+            def.transform_params.as_deref().and_then(|p| p.keep_last),
+        );
+        validate_csv_default_rule_action(leaf).map_err(|err| {
+            map_semi_structured_validation_error(err, ColumnAction::CsvMask, target_desc)
+        })?;
+
+        if let Some(key) = def.key_name.as_deref() {
+            if !action_supports_key_name_with_params(def.action, def.transform_params.as_deref()) {
+                return Err(unsupported_key_name_error(&def_desc, def.action));
+            }
+            if key.len() > MAX_TRANSFORM_PRESET_KEY_NAME_LEN {
+                return Err(ServerError::Validation(format!(
+                    "{def_desc} `key_name` exceeds maximum of {MAX_TRANSFORM_PRESET_KEY_NAME_LEN} bytes"
+                )));
+            }
+        }
+
+        if environment == Some(PolicyEnvironment::LowerEnv)
+            && let Some(label) = effective_label
+            && let Err(SemiStructuredValidationError::LowerEnvSubRuleForbidden {
+                label,
+                action: leaf_action,
+                ..
+            }) = validate_lower_env_semi_structured_sub_rule(label, 0, leaf)
+        {
+            return Err(map_semi_structured_validation_error(
+                SemiStructuredValidationError::LowerEnvDefaultRuleForbidden {
+                    label,
+                    action: leaf_action,
+                },
+                ColumnAction::CsvMask,
+                target_desc,
+            ));
+        }
+
+        if let Some(def_params) = def.transform_params.as_deref() {
+            validate_transform_params(
+                def.action,
+                def_params,
+                environment,
+                effective_label,
+                &def_desc,
+            )?;
+        } else if def.action == ColumnAction::CustomCategorical {
+            return Err(ServerError::Validation(format!(
+                "{def_desc} `custom_categorical` requires `transform_params.values` with at least one category value"
+            )));
+        } else if def.action == ColumnAction::RandomNumber {
+            return Err(ServerError::Validation(format!(
+                "{def_desc} `random_number` requires `transform_params.min` and `transform_params.max` with min < max"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
 const fn semi_structured_format(action: ColumnAction) -> Option<SemiStructuredFormat> {
     match action {
         ColumnAction::JsonMask => Some(SemiStructuredFormat::Json),
         ColumnAction::XmlMask => Some(SemiStructuredFormat::Xml),
+        ColumnAction::HtmlMask => Some(SemiStructuredFormat::Html),
         _ => None,
     }
 }
@@ -5224,6 +5431,8 @@ const fn semi_structured_leaf_action(
         ColumnAction::Cast => SemiStructuredLeafAction::Cast,
         ColumnAction::JsonMask => SemiStructuredLeafAction::JsonMask,
         ColumnAction::XmlMask => SemiStructuredLeafAction::XmlMask,
+        ColumnAction::HtmlMask => SemiStructuredLeafAction::HtmlMask,
+        ColumnAction::CsvMask => SemiStructuredLeafAction::CsvMask,
         ColumnAction::CharacterScramble => SemiStructuredLeafAction::CharacterScramble,
         ColumnAction::RegexMask => SemiStructuredLeafAction::RegexMask,
         ColumnAction::Noise => SemiStructuredLeafAction::Noise,
@@ -5331,6 +5540,47 @@ fn map_semi_structured_validation_error(
             format!(
                 "{target_desc} path_rules[{index}] cannot use `template` inside `{}`",
                 outer_format.rule_label()
+            )
+        }
+        SemiStructuredValidationError::LowerEnvDefaultRuleForbidden {
+            label,
+            action: leaf_action,
+        } => {
+            format!(
+                "lower-env policy forbids `{}` default_rule in `{}` on {} {target_desc}",
+                leaf_action.as_str(),
+                action.as_str(),
+                label.as_str()
+            )
+        }
+        SemiStructuredValidationError::InvalidCsvDelimiter => {
+            format!(
+                "{target_desc} `csv_mask` delimiter must be a single non-control character (or tab `\\t`)"
+            )
+        }
+        SemiStructuredValidationError::InvalidCsvQuoteChar => {
+            format!(
+                "{target_desc} `csv_mask` quote_char must be empty or a single non-control character"
+            )
+        }
+        SemiStructuredValidationError::CsvDelimiterEqualsQuote => {
+            format!("{target_desc} `csv_mask` delimiter and quote_char must be distinct characters")
+        }
+        SemiStructuredValidationError::EmptyCsvRules => {
+            format!(
+                "{target_desc} `csv_mask` requires at least one entry in `index_rules` or a `default_rule`"
+            )
+        }
+        SemiStructuredValidationError::TooManyCsvIndexRules { count, max } => {
+            format!("{target_desc} `csv_mask` exceeds maximum of {max} index rules (got {count})")
+        }
+        SemiStructuredValidationError::CsvFieldIndexOutOfBounds {
+            rule_pos,
+            field_index,
+            max,
+        } => {
+            format!(
+                "{target_desc} index_rules[{rule_pos}] field index {field_index} must be < {max}"
             )
         }
     };
@@ -7300,6 +7550,23 @@ pub fn transform_params_has_consistent_with(params: &TransformParams) -> bool {
     }) {
         return true;
     }
+    if params.index_rules.as_ref().is_some_and(|rules| {
+        rules.iter().any(|rule| {
+            rule.transform_params
+                .as_deref()
+                .is_some_and(transform_params_has_consistent_with)
+        })
+    }) {
+        return true;
+    }
+    if params
+        .default_rule
+        .as_deref()
+        .and_then(|rule| rule.transform_params.as_deref())
+        .is_some_and(transform_params_has_consistent_with)
+    {
+        return true;
+    }
     params.regex_rules.as_ref().is_some_and(|rules| {
         rules.iter().any(|rule| {
             rule.groups.iter().any(|group| {
@@ -7350,6 +7617,23 @@ pub fn transform_params_has_partition_by(params: &TransformParams) -> bool {
     }) {
         return true;
     }
+    if params.index_rules.as_ref().is_some_and(|rules| {
+        rules.iter().any(|rule| {
+            rule.transform_params
+                .as_deref()
+                .is_some_and(transform_params_has_partition_by)
+        })
+    }) {
+        return true;
+    }
+    if params
+        .default_rule
+        .as_deref()
+        .and_then(|rule| rule.transform_params.as_deref())
+        .is_some_and(transform_params_has_partition_by)
+    {
+        return true;
+    }
     params.regex_rules.as_ref().is_some_and(|rules| {
         rules.iter().any(|rule| {
             rule.groups.iter().any(|group| {
@@ -7377,6 +7661,16 @@ pub fn strip_consistent_with_from_params(
             rule.transform_params =
                 strip_consistent_with_from_params(rule.transform_params.as_deref()).map(Box::new);
         }
+    }
+    if let Some(rules) = cleaned.index_rules.as_mut() {
+        for rule in rules {
+            rule.transform_params =
+                strip_consistent_with_from_params(rule.transform_params.as_deref()).map(Box::new);
+        }
+    }
+    if let Some(def) = cleaned.default_rule.as_mut() {
+        def.transform_params =
+            strip_consistent_with_from_params(def.transform_params.as_deref()).map(Box::new);
     }
     if let Some(rules) = cleaned.regex_rules.as_mut() {
         for rule in rules {
@@ -7499,11 +7793,18 @@ pub fn validate_custom_transform_preset(
             ));
         }
         validate_transform_params(action, params, None, None, "transform preset")?;
-    } else if matches!(action, ColumnAction::JsonMask | ColumnAction::XmlMask) {
+    } else if matches!(
+        action,
+        ColumnAction::JsonMask | ColumnAction::XmlMask | ColumnAction::HtmlMask
+    ) {
         return Err(ServerError::Validation(format!(
             "transform preset action `{}` requires `transform_params.path_rules` with at least one path rule",
             action.as_str()
         )));
+    } else if action == ColumnAction::CsvMask {
+        return Err(ServerError::Validation(
+            "transform preset action `csv_mask` requires `transform_params` with at least one `index_rules` entry or a `default_rule`".to_owned(),
+        ));
     } else if action == ColumnAction::RegexMask {
         return Err(ServerError::Validation(
             "transform preset action `regex_mask` requires `transform_params.regex_rules` with at least one regex rule".to_owned(),
@@ -10422,6 +10723,11 @@ mod tests {
             step: None,
             template: None,
             on_null_reference: None,
+            delimiter: None,
+            quote_char: None,
+            preserve_quotes: None,
+            index_rules: None,
+            default_rule: None,
         };
 
         // For JsonMask, peel off each preceding disallowed group in exact precedence order.

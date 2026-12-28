@@ -511,6 +511,24 @@ const fn default_true() -> bool {
     true
 }
 
+const fn default_csv_delimiter() -> char {
+    ','
+}
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "serde default function for Option<char> field"
+)]
+const fn default_csv_quote_char() -> Option<char> {
+    Some('"')
+}
+
+/// Maximum number of ordered zero-based field index sub-rules permitted in [`ColumnRule::CsvMask`].
+pub const MAX_CSV_INDEX_RULES: usize = 64;
+
+/// Exclusive upper bound on zero-based field index targeted by [`CsvIndexMaskRule`].
+pub const MAX_CSV_FIELD_INDEX: usize = 1_024;
+
 const fn default_step_one() -> i64 {
     1
 }
@@ -543,15 +561,28 @@ impl NullReferenceBehavior {
     }
 }
 
-/// A single path-targeted sub-rule inside [`ColumnRule::JsonMask`] or [`ColumnRule::XmlMask`].
+/// A single path-targeted sub-rule inside [`ColumnRule::JsonMask`], [`ColumnRule::XmlMask`], or
+/// [`ColumnRule::HtmlMask`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PathMaskRule {
-    /// `JSONPath` (for `json_mask`, e.g. `$.patient.mrn`) or `XPath` (for `xml_mask`, e.g.
-    /// `//patient/mrn` or `//patient/@mrn`) expression targeting leaf values.
+    /// `JSONPath` (for `json_mask`, e.g. `$.patient.mrn`) or `XPath` (for `xml_mask`/`html_mask`,
+    /// e.g. `//patient/mrn`, `//span[@class='patient-name']`, or `//a/@href`) expression targeting
+    /// leaf values.
     pub path: String,
     /// Leaf scalar transformation rule applied to every matched value.
-    /// Nested [`ColumnRule::JsonMask`], [`ColumnRule::XmlMask`], and [`ColumnRule::RegexMask`]
-    /// rules are forbidden.
+    /// Nested [`ColumnRule::JsonMask`], [`ColumnRule::XmlMask`], [`ColumnRule::HtmlMask`],
+    /// [`ColumnRule::CsvMask`], and [`ColumnRule::RegexMask`] rules are forbidden.
+    pub rule: Box<ColumnRule>,
+}
+
+/// A single zero-based field index sub-rule inside [`ColumnRule::CsvMask`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CsvIndexMaskRule {
+    /// Zero-based delimited field index (must be `< MAX_CSV_FIELD_INDEX`).
+    pub index: usize,
+    /// Leaf scalar transformation rule applied to the targeted field.
+    /// Nested composite rules (`json_mask`, `xml_mask`, `html_mask`, `csv_mask`, `regex_mask`),
+    /// two-pass `categorical`, and cross-column `template` are forbidden.
     pub rule: Box<ColumnRule>,
 }
 
@@ -651,6 +682,35 @@ pub enum ColumnRule {
         /// Ordered `XPath` leaf transformation rules (at least one required).
         path_rules: Vec<PathMaskRule>,
         /// Fallback applied when a row's XML payload fails to parse.
+        #[serde(default)]
+        on_parse_error: ParseErrorFallback,
+    },
+    /// Path-targeted masking of HTML5 fragments and documents using ordered `XPath` sub-rules.
+    HtmlMask {
+        /// Ordered `XPath` leaf transformation rules (at least one required).
+        path_rules: Vec<PathMaskRule>,
+        /// Fallback applied when a row's HTML5 payload fails to parse.
+        #[serde(default)]
+        on_parse_error: ParseErrorFallback,
+    },
+    /// Delimited-text (RFC 4180 CSV) field masking by zero-based field index.
+    CsvMask {
+        /// Single-character field delimiter (default: `','`).
+        #[serde(default = "default_csv_delimiter")]
+        delimiter: char,
+        /// Optional quote character (default: `Some('"')`; `None` disables quoting).
+        #[serde(default = "default_csv_quote_char")]
+        quote_char: Option<char>,
+        /// Preserve original field quoting when `true` (default: `true`); when `false`, quote only
+        /// fields that require quoting per RFC 4180.
+        #[serde(default = "default_true")]
+        preserve_quotes: bool,
+        /// Ordered zero-based field index leaf transformation rules.
+        index_rules: Vec<CsvIndexMaskRule>,
+        /// Optional default leaf transformation rule applied to unmapped field indices.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_rule: Option<Box<ColumnRule>>,
+        /// Fallback applied when a row's CSV cell fails to parse.
         #[serde(default)]
         on_parse_error: ParseErrorFallback,
     },

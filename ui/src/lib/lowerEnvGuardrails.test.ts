@@ -28,6 +28,8 @@ const EXHAUSTIVE_COLUMN_ACTIONS: Record<ColumnAction, true> = {
   cast: true,
   json_mask: true,
   xml_mask: true,
+  html_mask: true,
+  csv_mask: true,
   character_scramble: true,
   regex_mask: true,
   noise: true,

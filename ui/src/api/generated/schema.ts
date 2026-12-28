@@ -2767,7 +2767,7 @@ export interface components {
             target_mode?: components["schemas"]["TargetMode"] | null;
         };
         /** @enum {string} */
-        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask" | "character_scramble" | "regex_mask" | "noise" | "constant" | "categorical" | "custom_categorical" | "sequential_integer" | "random_number" | "template";
+        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask" | "html_mask" | "csv_mask" | "character_scramble" | "regex_mask" | "noise" | "constant" | "categorical" | "custom_categorical" | "sequential_integer" | "random_number" | "template";
         ColumnFkInheritanceDto: {
             conflict_reason?: string | null;
             constraint_name: string;
@@ -3083,6 +3083,17 @@ export interface components {
             pqc_encrypted_password?: components["schemas"]["PqcEncryptedEnvelope"] | null;
             roles: string[];
             username: string;
+        };
+        CsvDefaultRuleParam: {
+            action: components["schemas"]["ColumnAction"];
+            key_name?: string | null;
+            transform_params?: components["schemas"]["TransformParams"] | null;
+        };
+        CsvIndexRuleParam: {
+            action: components["schemas"]["ColumnAction"];
+            index: number;
+            key_name?: string | null;
+            transform_params?: components["schemas"]["TransformParams"] | null;
         };
         CustomCategoryValue: {
             value: string;
@@ -4853,8 +4864,11 @@ export interface components {
         TransformParams: {
             consistent?: boolean | null;
             consistent_with?: string | null;
+            default_rule?: components["schemas"]["CsvDefaultRuleParam"] | null;
+            delimiter?: string | null;
             format_preserving?: boolean | null;
             generalize_over_89?: boolean | null;
+            index_rules?: components["schemas"]["CsvIndexRuleParam"][] | null;
             keep_last?: number | null;
             kind?: components["schemas"]["FakeKind"] | null;
             link_group?: string | null;
@@ -4873,6 +4887,8 @@ export interface components {
             path_rules?: components["schemas"]["PathRuleParam"][] | null;
             preserve_case?: boolean | null;
             preserve_nulls?: boolean | null;
+            preserve_quotes?: boolean | null;
+            quote_char?: string | null;
             regex_rules?: components["schemas"]["RegexRuleParam"][] | null;
             replace_all?: boolean | null;
             scale?: number | null;

@@ -30,15 +30,16 @@ pub use fk_propagation::{
     propagate_fk_diagnostics,
 };
 pub use model::{
-    ClassificationLabel, ColumnPolicy, ColumnRule, CustomCategoryValue, CycleBreakEdge,
-    DEFAULT_MAX_CATEGORICAL_DISTINCT, DEFAULT_MAX_CATEGORICAL_PARTITIONS, EntityBinding,
-    EntityType, EnvironmentTag, FakeKind, FiniteF64, GeneralizeMode, IncrementalTableConfig,
-    IncrementalWriteStrategy, LookupTableMode, MAX_CATEGORICAL_DISTINCT_LIMIT,
-    MAX_CATEGORICAL_PARTITIONS_LIMIT, MAX_CUSTOM_CATEGORIES, MAX_LINK_GROUP_LEN, NoMatchFallback,
-    NoiseMode, NullReferenceBehavior, OutOfSubsetTableMode, ParseErrorFallback, PathMaskRule,
-    PolicySpec, PolicyState, RegexMaskRule, RowRule, SubsetTarget, SubsettingConfig, TableMode,
-    TablePolicy, VirtualForeignKey, validate_custom_categories, validate_link_group,
-    validate_max_categories, validate_max_partitions,
+    ClassificationLabel, ColumnPolicy, ColumnRule, CsvIndexMaskRule, CustomCategoryValue,
+    CycleBreakEdge, DEFAULT_MAX_CATEGORICAL_DISTINCT, DEFAULT_MAX_CATEGORICAL_PARTITIONS,
+    EntityBinding, EntityType, EnvironmentTag, FakeKind, FiniteF64, GeneralizeMode,
+    IncrementalTableConfig, IncrementalWriteStrategy, LookupTableMode,
+    MAX_CATEGORICAL_DISTINCT_LIMIT, MAX_CATEGORICAL_PARTITIONS_LIMIT, MAX_CSV_FIELD_INDEX,
+    MAX_CSV_INDEX_RULES, MAX_CUSTOM_CATEGORIES, MAX_LINK_GROUP_LEN, NoMatchFallback, NoiseMode,
+    NullReferenceBehavior, OutOfSubsetTableMode, ParseErrorFallback, PathMaskRule, PolicySpec,
+    PolicyState, RegexMaskRule, RowRule, SubsetTarget, SubsettingConfig, TableMode, TablePolicy,
+    VirtualForeignKey, validate_custom_categories, validate_link_group, validate_max_categories,
+    validate_max_partitions,
 };
 pub use path::{
     JsonPath, JsonPathSegment, MAX_PATH_EXPRESSION_BYTES, MAX_PATH_RULES, MAX_PATH_SEGMENTS,
@@ -57,9 +58,12 @@ pub use regex_mask::{
 };
 pub use semi_structured::{
     SemiStructuredFormat, SemiStructuredLeafAction, SemiStructuredValidationError,
+    validate_csv_default_rule_action, validate_csv_index_entry, validate_csv_index_rules_bounds,
+    validate_csv_mask_config, validate_lower_env_csv_mask_rule,
     validate_lower_env_parse_error_fallback, validate_lower_env_semi_structured_rule,
-    validate_lower_env_semi_structured_sub_rule, validate_semi_structured_path_entry,
-    validate_semi_structured_path_rules, validate_semi_structured_path_rules_bounds,
+    validate_lower_env_semi_structured_sub_rule, validate_semi_structured_leaf_nesting,
+    validate_semi_structured_path_entry, validate_semi_structured_path_rules,
+    validate_semi_structured_path_rules_bounds,
 };
 pub use subset::{
     CompiledPolicyPlan, ExecutionWave, ForeignKeyFilter, KeySetExport, KeySetId, SubsetTableRole,

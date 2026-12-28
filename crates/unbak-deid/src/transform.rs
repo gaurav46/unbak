@@ -1242,11 +1242,15 @@ impl DeidTransform {
             | ColumnRule::XmlMask {
                 path_rules,
                 on_parse_error,
+            }
+            | ColumnRule::HtmlMask {
+                path_rules,
+                on_parse_error,
             } => {
-                let format = if matches!(rule, ColumnRule::JsonMask { .. }) {
-                    SemiStructuredFormat::Json
-                } else {
-                    SemiStructuredFormat::Xml
+                let format = match rule {
+                    ColumnRule::JsonMask { .. } => SemiStructuredFormat::Json,
+                    ColumnRule::XmlMask { .. } => SemiStructuredFormat::Xml,
+                    _ => SemiStructuredFormat::Html,
                 };
                 let ent = entity_type.unwrap_or(&EntityType::Patient);
                 self.apply_composite_string(
@@ -1259,6 +1263,43 @@ impl DeidTransform {
                             &col_plan.name,
                             format,
                             path_rules,
+                            ent,
+                            &self.keys,
+                        )
+                    },
+                    |compiled, exec_ctx| {
+                        mask_semi_structured_array_compiled(
+                            &col_plan.name,
+                            src_arr.as_ref(),
+                            compiled,
+                            *on_parse_error,
+                            exec_ctx,
+                        )
+                    },
+                )
+            }
+            ColumnRule::CsvMask {
+                delimiter,
+                quote_char,
+                preserve_quotes,
+                index_rules,
+                default_rule,
+                on_parse_error,
+            } => {
+                let ent = entity_type.unwrap_or(&EntityType::Patient);
+                self.apply_composite_string(
+                    compiled_semi,
+                    entity_key_column,
+                    row_indices,
+                    ctx,
+                    || {
+                        CompiledSemiStructuredPlan::compile_csv(
+                            &col_plan.name,
+                            *delimiter,
+                            *quote_char,
+                            *preserve_quotes,
+                            index_rules,
+                            default_rule.as_deref(),
                             ent,
                             &self.keys,
                         )
@@ -1769,6 +1810,32 @@ fn compile_semi_structured_for_rule(
             column,
             SemiStructuredFormat::Xml,
             path_rules,
+            entity_type,
+            keys,
+        )
+        .map(Some),
+        ColumnRule::HtmlMask { path_rules, .. } => CompiledSemiStructuredPlan::compile(
+            column,
+            SemiStructuredFormat::Html,
+            path_rules,
+            entity_type,
+            keys,
+        )
+        .map(Some),
+        ColumnRule::CsvMask {
+            delimiter,
+            quote_char,
+            preserve_quotes,
+            index_rules,
+            default_rule,
+            ..
+        } => CompiledSemiStructuredPlan::compile_csv(
+            column,
+            *delimiter,
+            *quote_char,
+            *preserve_quotes,
+            index_rules,
+            default_rule.as_deref(),
             entity_type,
             keys,
         )

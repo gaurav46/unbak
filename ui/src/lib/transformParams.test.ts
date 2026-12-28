@@ -1740,4 +1740,73 @@ describe('policyJson and policyDiff with transform_params', () => {
     }
     expect(input).toEqual(snapshot);
   });
+
+  it('seeds, sanitizes, and summarizes csv_mask and html_mask transform params', () => {
+    const htmlSeed = seedTransformParamsForAction('html_mask', null, {
+      environment: 'lower-env',
+      classification: 'phi.direct',
+    });
+    expect(htmlSeed?.path_rules?.length).toBeGreaterThan(0);
+    expect(htmlSeed?.path_rules?.[0]?.path.startsWith('/')).toBe(true);
+    expect(htmlSeed?.on_parse_error).toBe('null');
+    expect(
+      summarizeColumnParams({
+        column: 'clinical_note_html',
+        action: 'html_mask',
+        transform_params: htmlSeed,
+      }),
+    ).toContain('1 path');
+
+    const csvSeed = seedTransformParamsForAction('csv_mask', null, {
+      environment: 'lower-env',
+      classification: 'phi.direct',
+    });
+    expect(csvSeed?.delimiter).toBe(',');
+    expect(csvSeed?.quote_char).toBe('"');
+    expect(csvSeed?.index_rules?.length).toBeGreaterThan(0);
+    expect(csvSeed?.on_parse_error).toBe('null');
+    expect(
+      summarizeColumnParams({
+        column: 'billing_csv',
+        action: 'csv_mask',
+        transform_params: csvSeed,
+      }),
+    ).toContain('1 field');
+
+    const sanitizedCsv = sanitizeTransformParamsForAction('csv_mask', {
+      delimiter: '|',
+      quote_char: '"',
+      preserve_quotes: true,
+      index_rules: [
+        {
+          index: 1,
+          action: 'redact',
+          transform_params: { mask_char: '*', keep_last: 4, max_days: 90 },
+        },
+      ],
+      default_rule: {
+        action: 'tokenize',
+        key_name: 'k1',
+      },
+      on_parse_error: 'redact',
+      max_days: 30,
+    });
+    expect(sanitizedCsv).toEqual({
+      delimiter: '|',
+      quote_char: '"',
+      preserve_quotes: true,
+      index_rules: [
+        {
+          index: 1,
+          action: 'redact',
+          transform_params: { mask_char: '*', keep_last: 4 },
+        },
+      ],
+      default_rule: {
+        action: 'tokenize',
+        key_name: 'k1',
+      },
+      on_parse_error: 'redact',
+    });
+  });
 });

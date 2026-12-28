@@ -1,6 +1,7 @@
 import type {
   ClassificationLabel,
   ColumnAction,
+  CsvIndexRuleParam,
   CustomCategoryValue,
   FakeKind,
   GeneralizeMode,
@@ -86,6 +87,10 @@ export function formatColumnActionLabel(action: ColumnAction): string {
       return 'JSON mask';
     case 'xml_mask':
       return 'XML mask';
+    case 'html_mask':
+      return 'HTML mask';
+    case 'csv_mask':
+      return 'CSV mask';
     case 'character_scramble':
       return 'Character scramble';
     case 'regex_mask':
@@ -196,15 +201,21 @@ export function allowedLowerEnvLeafActions(context?: PolicyColumnContext): Colum
 }
 
 /**
- * Return a backend-compliant default path rule for `json_mask` or `xml_mask` given the
+ * Return a backend-compliant default path rule for `json_mask`, `xml_mask`, or `html_mask` given the
  * column's environment and classification (avoids `redact` on `lower-env` `secret` columns).
  */
 export function defaultPathRuleForAction(
-  action: 'json_mask' | 'xml_mask',
+  action: 'json_mask' | 'xml_mask' | 'html_mask',
   path?: string,
   context?: PolicyColumnContext,
 ): PathRuleParam {
-  const resolvedPath = path ?? (action === 'json_mask' ? '$.patient.ssn' : '/record/patient/ssn');
+  const resolvedPath =
+    path ??
+    (action === 'json_mask'
+      ? '$.patient.ssn'
+      : action === 'html_mask'
+        ? '//span/@data-mrn'
+        : '/record/patient/ssn');
   if (isLowerEnvLeafActionBlocked('redact', context)) {
     return {
       path: resolvedPath,
@@ -220,10 +231,32 @@ export function defaultPathRuleForAction(
 }
 
 export function defaultPathRulesForAction(
-  action: 'json_mask' | 'xml_mask',
+  action: 'json_mask' | 'xml_mask' | 'html_mask',
   context?: PolicyColumnContext,
 ): PathRuleParam[] {
   return [defaultPathRuleForAction(action, undefined, context)];
+}
+
+/**
+ * Return a backend-compliant default CSV field index rule for `csv_mask`.
+ */
+export function defaultCsvIndexRule(index = 1, context?: PolicyColumnContext): CsvIndexRuleParam {
+  if (isLowerEnvLeafActionBlocked('redact', context)) {
+    return {
+      index,
+      action: 'character_scramble',
+      transform_params: { preserve_case: true },
+    };
+  }
+  return {
+    index,
+    action: 'redact',
+    transform_params: { mask_char: '*', keep_last: 4 },
+  };
+}
+
+export function defaultCsvIndexRules(context?: PolicyColumnContext): CsvIndexRuleParam[] {
+  return [defaultCsvIndexRule(1, context)];
 }
 
 /**
@@ -842,8 +875,11 @@ function sanitizeCompositeLeafAction(leaf: RegexCaptureGroupParam): RegexCapture
   const leafAction: ColumnAction =
     leaf.action === 'json_mask' ||
     leaf.action === 'xml_mask' ||
+    leaf.action === 'html_mask' ||
+    leaf.action === 'csv_mask' ||
     leaf.action === 'regex_mask' ||
-    leaf.action === 'categorical'
+    leaf.action === 'categorical' ||
+    leaf.action === 'template'
       ? 'null'
       : leaf.action;
   const subParams = sanitizeTransformParamsForAction(leafAction, leaf.transform_params);
@@ -915,12 +951,37 @@ export function sanitizeTransformParamsForAction(
       }
       break;
     case 'json_mask':
-    case 'xml_mask': {
+    case 'xml_mask':
+    case 'html_mask': {
       if (Array.isArray(params.path_rules)) {
         clean.path_rules = params.path_rules.map((sub): PathRuleParam => ({
           path: sub.path,
           ...sanitizeCompositeLeafAction(sub),
         }));
+      }
+      if (params.on_parse_error !== undefined && params.on_parse_error !== null) {
+        clean.on_parse_error = params.on_parse_error;
+      }
+      break;
+    }
+    case 'csv_mask': {
+      if (params.delimiter !== undefined && params.delimiter !== null) {
+        clean.delimiter = params.delimiter;
+      }
+      if (params.quote_char !== undefined && params.quote_char !== null) {
+        clean.quote_char = params.quote_char;
+      }
+      if (params.preserve_quotes !== undefined && params.preserve_quotes !== null) {
+        clean.preserve_quotes = params.preserve_quotes;
+      }
+      if (Array.isArray(params.index_rules)) {
+        clean.index_rules = params.index_rules.map((sub): CsvIndexRuleParam => ({
+          index: sub.index,
+          ...sanitizeCompositeLeafAction(sub),
+        }));
+      }
+      if (params.default_rule !== undefined && params.default_rule !== null) {
+        clean.default_rule = sanitizeCompositeLeafAction(params.default_rule);
       }
       if (params.on_parse_error !== undefined && params.on_parse_error !== null) {
         clean.on_parse_error = params.on_parse_error;
@@ -1214,11 +1275,24 @@ export function seedTransformParamsForAction(
 ): TransformParams | null {
   const sanitized = sanitizeTransformParamsForAction(action, currentParams);
   if (
-    (action === 'json_mask' || action === 'xml_mask') &&
+    (action === 'json_mask' || action === 'xml_mask' || action === 'html_mask') &&
     (!sanitized?.path_rules || sanitized.path_rules.length === 0)
   ) {
     return {
       path_rules: defaultPathRulesForAction(action, context),
+      on_parse_error: sanitized?.on_parse_error ?? 'null',
+    };
+  }
+  if (
+    action === 'csv_mask' &&
+    (!sanitized?.index_rules || sanitized.index_rules.length === 0) &&
+    !sanitized?.default_rule
+  ) {
+    return {
+      delimiter: sanitized?.delimiter ?? ',',
+      quote_char: sanitized?.quote_char ?? '"',
+      preserve_quotes: sanitized?.preserve_quotes ?? true,
+      index_rules: defaultCsvIndexRules(context),
       on_parse_error: sanitized?.on_parse_error ?? 'null',
     };
   }
@@ -1395,11 +1469,20 @@ export function summarizeColumnParams(
       return params?.target_type ? `Cast · ${formatLogicalTypeParam(params.target_type)}` : 'Auto';
     }
     case 'json_mask':
-    case 'xml_mask': {
+    case 'xml_mask':
+    case 'html_mask': {
       const count = params?.path_rules?.length ?? 0;
       const fallback = params?.on_parse_error ?? 'null';
       const pathLabel = `${count} ${count === 1 ? 'path' : 'paths'}`;
       return `${pathLabel} · fallback: ${fallback}`;
+    }
+    case 'csv_mask': {
+      const count = params?.index_rules?.length ?? 0;
+      const delim = params?.delimiter ?? ',';
+      const delimLabel = delim === '\t' ? 'TAB' : `"${delim}"`;
+      const fallback = params?.on_parse_error ?? 'null';
+      const fieldLabel = `${count} ${count === 1 ? 'field' : 'fields'}`;
+      return `${fieldLabel} · delim ${delimLabel} · fallback: ${fallback}`;
     }
     case 'character_scramble': {
       const parts: string[] = [];

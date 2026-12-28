@@ -162,7 +162,11 @@ function getPresetLowerEnvBlockReasonForLabel(
     return `Blocked in lower-env: \`redact\` with \`keep_last > ${MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST}\` is not allowed for ${label}`;
   }
 
-  if (preset.action === 'json_mask' || preset.action === 'xml_mask') {
+  if (
+    preset.action === 'json_mask' ||
+    preset.action === 'xml_mask' ||
+    preset.action === 'html_mask'
+  ) {
     const fallback = params.on_parse_error ?? 'null';
     if (isSensitiveLowerEnvLabel(label) && fallback === 'keep') {
       return `Blocked in lower-env: \`on_parse_error: keep\` is not allowed for ${label}`;
@@ -181,6 +185,43 @@ function getPresetLowerEnvBlockReasonForLabel(
         sub.transform_params.keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST
       ) {
         return `Blocked in lower-env: path rule \`redact\` with \`keep_last > ${MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST}\` is not allowed for ${label}`;
+      }
+    }
+  }
+
+  if (preset.action === 'csv_mask') {
+    const fallback = params.on_parse_error ?? 'null';
+    if (isSensitiveLowerEnvLabel(label) && fallback === 'keep') {
+      return `Blocked in lower-env: \`on_parse_error: keep\` is not allowed for ${label}`;
+    }
+    if (label === 'secret' && fallback === 'redact') {
+      return 'Blocked in lower-env: `on_parse_error: redact` is not allowed for secret';
+    }
+    for (const sub of params.index_rules ?? []) {
+      if (isLowerEnvLeafActionBlocked(sub.action, { environment, classification: label })) {
+        return `Blocked in lower-env: CSV field rule action \`${sub.action}\` is not allowed for ${label}`;
+      }
+      if (
+        sub.action === 'redact' &&
+        (label === 'phi.direct' || label === 'free_text_possible_phi') &&
+        typeof sub.transform_params?.keep_last === 'number' &&
+        sub.transform_params.keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST
+      ) {
+        return `Blocked in lower-env: CSV field rule \`redact\` with \`keep_last > ${MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST}\` is not allowed for ${label}`;
+      }
+    }
+    const defRule = params.default_rule;
+    if (defRule) {
+      if (isLowerEnvLeafActionBlocked(defRule.action, { environment, classification: label })) {
+        return `Blocked in lower-env: CSV default rule action \`${defRule.action}\` is not allowed for ${label}`;
+      }
+      if (
+        defRule.action === 'redact' &&
+        (label === 'phi.direct' || label === 'free_text_possible_phi') &&
+        typeof defRule.transform_params?.keep_last === 'number' &&
+        defRule.transform_params.keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST
+      ) {
+        return `Blocked in lower-env: CSV default rule \`redact\` with \`keep_last > ${MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST}\` is not allowed for ${label}`;
       }
     }
   }

@@ -1310,6 +1310,8 @@
           "cast",
           "json_mask",
           "xml_mask",
+          "html_mask",
+          "csv_mask",
           "character_scramble",
           "regex_mask",
           "noise",
@@ -2699,6 +2701,68 @@
           "username",
           "display_name",
           "roles"
+        ],
+        "type": "object"
+      },
+      "CsvDefaultRuleParam": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/ColumnAction"
+          },
+          "key_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "transform_params": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TransformParams"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "CsvIndexRuleParam": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/ColumnAction"
+          },
+          "index": {
+            "maximum": 1023,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "key_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "transform_params": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TransformParams"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "index",
+          "action"
         ],
         "type": "object"
       },
@@ -10221,6 +10285,24 @@
               "null"
             ]
           },
+          "default_rule": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CsvDefaultRuleParam"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "delimiter": {
+            "maxLength": 1,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "format_preserving": {
             "type": [
               "boolean",
@@ -10231,6 +10313,20 @@
             "type": [
               "boolean",
               "null"
+            ]
+          },
+          "index_rules": {
+            "oneOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/CsvIndexRuleParam"
+                },
+                "maxItems": 64,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "keep_last": {
@@ -10389,6 +10485,19 @@
           "preserve_nulls": {
             "type": [
               "boolean",
+              "null"
+            ]
+          },
+          "preserve_quotes": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "quote_char": {
+            "maxLength": 1,
+            "type": [
+              "string",
               "null"
             ]
           },

@@ -680,6 +680,8 @@ const fn rule_kind_label(rule: &ColumnRule) -> &'static str {
         ColumnRule::Cast(_) => "cast",
         ColumnRule::JsonMask { .. } => "json_mask",
         ColumnRule::XmlMask { .. } => "xml_mask",
+        ColumnRule::HtmlMask { .. } => "html_mask",
+        ColumnRule::CsvMask { .. } => "csv_mask",
         ColumnRule::RegexMask { .. } => "regex_mask",
         ColumnRule::Noise { .. } => "noise",
         ColumnRule::Constant { .. } => "constant",
