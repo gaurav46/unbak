@@ -306,9 +306,7 @@ impl CatalogAccumulator {
             let mut primary_hobt: Option<u64> = None;
 
             for rs in obj_rowsets {
-                if primary_hobt.is_none() {
-                    primary_hobt = Some(rs.hobt_id);
-                }
+                primary_hobt.get_or_insert(rs.hobt_id);
                 if let Ok(r) = u64::try_from(rs.row_count) {
                     total_rows = total_rows.saturating_add(r);
                 }
