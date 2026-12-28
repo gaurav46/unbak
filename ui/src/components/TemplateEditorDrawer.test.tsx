@@ -298,10 +298,10 @@ describe('TemplateEditorDrawer', () => {
     expect(onClose).not.toHaveBeenCalled();
     expect(editor).toHaveFocus();
 
-    // Open filter picker via click/Enter and press Escape while focus remains on Filters
+    // Open filter picker via click/Enter: focus moves to search input, Escape restores focus to Filters
     await user.click(filtersBtn);
     expect(screen.getByRole('region', { name: /Liquid filter picker/i })).toBeInTheDocument();
-    expect(filtersBtn).toHaveFocus();
+    expect(screen.getByRole('textbox', { name: /Search Liquid filters/i })).toHaveFocus();
     await user.keyboard('{Escape}');
     expect(screen.queryByRole('region', { name: /Liquid filter picker/i })).not.toBeInTheDocument();
     expect(onClose).not.toHaveBeenCalled();
@@ -912,5 +912,109 @@ describe('TemplateEditorDrawer', () => {
     await user.type(editor, '{{{{ ssn }}@example.test');
     expect(screen.getByText('Invalid dependencies')).toBeInTheDocument();
     expect(screen.queryByText('Invalid DAG')).not.toBeInTheDocument();
+  });
+
+  it('keeps only role="option" children with tabIndex=-1 inside listbox and unmounts listbox on zero matches', async () => {
+    const user = userEvent.setup();
+    renderDrawer({
+      columnRule: {
+        column: 'email',
+        action: 'template',
+        classification: 'phi.direct',
+        transform_params: { template: '', preserve_nulls: true, on_null_reference: 'empty' },
+      },
+    });
+
+    const editor = screen.getByRole('combobox', { name: /Template expression/i });
+    const insertBtn = screen.getByRole('button', { name: /Insert column/i });
+
+    await user.click(insertBtn);
+    const listbox = screen.getByRole('listbox', { name: /Sibling column suggestions/i });
+    const directChildren = Array.from(listbox.children);
+    expect(directChildren.length).toBeGreaterThan(0);
+    for (const child of directChildren) {
+      expect(child).toHaveAttribute('role', 'option');
+      expect(child).toHaveAttribute('tabindex', '-1');
+    }
+
+    // Header text renders in the floating popup, outside role="listbox"
+    const headerText = screen.getByText(/Sibling columns in patients/i);
+    expect(listbox).not.toContainElement(headerText);
+
+    // Zero matches unmount role="listbox" and clear aria-controls / aria-expanded
+    await user.type(editor, '{{{{ zzz_no_match');
+    expect(
+      screen.queryByRole('listbox', { name: /Sibling column suggestions/i }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText(/No matching non-dropped sibling columns\./i)).toBeInTheDocument();
+    expect(editor).toHaveAttribute('aria-expanded', 'false');
+    expect(editor).not.toHaveAttribute('aria-controls');
+    expect(editor).not.toHaveAttribute('aria-activedescendant');
+    expect(insertBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(insertBtn).not.toHaveAttribute('aria-controls');
+  });
+
+  it('closes column autocomplete on Tab without trapping focus in populated, blocked, and empty states', async () => {
+    const user = userEvent.setup();
+    renderDrawer({
+      columnRule: {
+        column: 'email',
+        action: 'template',
+        classification: 'phi.direct',
+        transform_params: { template: '', preserve_nulls: true, on_null_reference: 'empty' },
+      },
+    });
+
+    const editor = screen.getByRole('combobox', { name: /Template expression/i });
+    const insertBtn = screen.getByRole('button', { name: /Insert column/i });
+
+    // Populated state: Tab closes listbox and advances focus past options without inserting
+    await user.click(insertBtn);
+    expect(
+      screen.getByRole('listbox', { name: /Sibling column suggestions/i }),
+    ).toBeInTheDocument();
+    expect(editor).toHaveFocus();
+
+    await user.tab();
+    expect(
+      screen.queryByRole('listbox', { name: /Sibling column suggestions/i }),
+    ).not.toBeInTheDocument();
+    expect(editor).toHaveValue('');
+    expect(editor).not.toHaveFocus();
+
+    // Blocked-option state: Tab still closes listbox and advances focus
+    await user.click(insertBtn);
+    await user.keyboard('{ArrowDown}{ArrowDown}'); // highlights lower-env blocked `ssn`
+    const ssnOption = screen.getByRole('option', { name: /ssn/i });
+    expect(ssnOption).toHaveAttribute('aria-selected', 'true');
+    expect(ssnOption).toBeDisabled();
+
+    await user.tab();
+    expect(
+      screen.queryByRole('listbox', { name: /Sibling column suggestions/i }),
+    ).not.toBeInTheDocument();
+    expect(editor).not.toHaveFocus();
+
+    // Empty state: Tab closes the empty popup and advances focus
+    await user.clear(editor);
+    await user.type(editor, '{{{{ zzz_no_match');
+    expect(screen.getByText(/No matching non-dropped sibling columns\./i)).toBeInTheDocument();
+
+    await user.tab();
+    expect(
+      screen.queryByText(/No matching non-dropped sibling columns\./i),
+    ).not.toBeInTheDocument();
+    expect(editor).not.toHaveFocus();
+  });
+
+  it('moves focus to the filter search input when Filters (19) opens', async () => {
+    const user = userEvent.setup();
+    renderDrawer();
+
+    const filtersBtn = screen.getByRole('button', { name: /Filters \(19\)/i });
+    await user.click(filtersBtn);
+
+    const searchInput = screen.getByRole('textbox', { name: /Search Liquid filters/i });
+    expect(searchInput).toHaveFocus();
   });
 });

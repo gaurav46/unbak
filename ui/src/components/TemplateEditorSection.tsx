@@ -258,13 +258,13 @@ export function TemplateEditorSection({
   }, [filterQuery]);
 
   const isColMenuVisible = colMenuOpen && editable;
+  const hasColListbox = isColMenuVisible && availableSiblings.length > 0;
   const isFilterPickerVisible = filterPickerOpen && editable;
   const safeColHighlightIdx =
     availableSiblings.length > 0 ? Math.min(colHighlightIdx, availableSiblings.length - 1) : 0;
-  const activeOptionId =
-    isColMenuVisible && availableSiblings.length > 0
-      ? `${colListboxId}-option-${safeColHighlightIdx}`
-      : undefined;
+  const activeOptionId = hasColListbox
+    ? `${colListboxId}-option-${safeColHighlightIdx}`
+    : undefined;
 
   const armColMenuFocusRestore = useDismissFocusRestore({
     isVisible: isColMenuVisible,
@@ -299,6 +299,28 @@ export function TemplateEditorSection({
       }
     });
   };
+
+  useEffect(() => {
+    if (!isColMenuVisible) return;
+    const node = colListboxRef.current;
+    if (!node) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        armColMenuFocusRestore();
+        setColMenuOpen(false);
+        setAutocompleteReplaceStart(null);
+      }
+    };
+    node.addEventListener('keydown', handleKeyDown);
+    return () => node.removeEventListener('keydown', handleKeyDown);
+  }, [isColMenuVisible, armColMenuFocusRestore]);
+
+  useEffect(() => {
+    if (!isFilterPickerVisible) return;
+    filterSearchInputRef.current?.focus();
+  }, [isFilterPickerVisible]);
 
   useEffect(() => {
     if (!isFilterPickerVisible) return;
@@ -540,17 +562,16 @@ export function TemplateEditorSection({
     setFilterPickerOpen(false);
   };
 
-  const closeColMenu = () => {
-    armColMenuFocusRestore();
-    setColMenuOpen(false);
-    setAutocompleteReplaceStart(null);
-  };
-
   const handleTextareaKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (!colMenuOpen) return;
     if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
+      setColMenuOpen(false);
+      setAutocompleteReplaceStart(null);
+      return;
+    }
+    if (e.key === 'Tab') {
       setColMenuOpen(false);
       setAutocompleteReplaceStart(null);
       return;
@@ -564,7 +585,7 @@ export function TemplateEditorSection({
       setColHighlightIdx(
         (prev) => (prev - 1 + availableSiblings.length) % availableSiblings.length,
       );
-    } else if (e.key === 'Enter' || e.key === 'Tab') {
+    } else if (e.key === 'Enter') {
       const picked = availableSiblings[safeColHighlightIdx];
       if (picked && !picked.lowerEnvBlocked) {
         e.preventDefault();
@@ -624,8 +645,8 @@ export function TemplateEditorSection({
               type="button"
               size="sm"
               disabled={!editable}
-              aria-expanded={isColMenuVisible}
-              aria-controls={isColMenuVisible ? colListboxId : undefined}
+              aria-expanded={hasColListbox}
+              aria-controls={hasColListbox ? colListboxId : undefined}
               onClick={() => {
                 const nextOpen = !colMenuOpen;
                 setColFilter('');
@@ -681,8 +702,8 @@ export function TemplateEditorSection({
             role="combobox"
             aria-autocomplete="list"
             aria-haspopup="listbox"
-            aria-expanded={isColMenuVisible}
-            aria-controls={isColMenuVisible ? colListboxId : undefined}
+            aria-expanded={hasColListbox}
+            aria-controls={hasColListbox ? colListboxId : undefined}
             aria-activedescendant={activeOptionId}
             aria-invalid={!validation.valid}
             aria-describedby={
@@ -706,17 +727,6 @@ export function TemplateEditorSection({
           {isColMenuVisible && (
             <div
               ref={colListboxRef}
-              id={colListboxId}
-              role="listbox"
-              tabIndex={-1}
-              aria-label="Sibling column suggestions"
-              onKeyDown={(e) => {
-                if (e.key === 'Escape') {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  closeColMenu();
-                }
-              }}
               className="absolute left-0 right-0 z-20 mt-1 max-h-56 overflow-y-auto rounded-lg border border-outline bg-white p-1.5 shadow-lg"
             >
               <div className="flex items-center justify-between px-2 py-1 text-[11px] font-medium text-ink-muted">
@@ -728,39 +738,42 @@ export function TemplateEditorSection({
                   No matching non-dropped sibling columns.
                 </p>
               ) : (
-                availableSiblings.map((sib, idx) => (
-                  <button
-                    key={sib.column}
-                    id={`${colListboxId}-option-${idx}`}
-                    type="button"
-                    role="option"
-                    aria-selected={idx === safeColHighlightIdx}
-                    disabled={sib.lowerEnvBlocked}
-                    onMouseDown={(e) => {
-                      e.preventDefault();
-                    }}
-                    onClick={() => {
-                      if (!sib.lowerEnvBlocked) insertColumnPlaceholder(sib.column);
-                    }}
-                    className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors ${
-                      sib.lowerEnvBlocked
-                        ? 'cursor-not-allowed opacity-50'
-                        : idx === safeColHighlightIdx
-                          ? 'bg-emerald-50 text-emerald-900'
-                          : 'text-ink hover:bg-surface-subtle'
-                    }`}
-                  >
-                    <span className="font-mono font-medium">{sib.column}</span>
-                    <span className="flex items-center gap-1.5 text-[11px] text-ink-muted">
-                      <span className="rounded bg-surface-subtle px-1.5 py-0.5 font-mono">
-                        {formatColumnActionLabel(sib.action)}
+                <div id={colListboxId} role="listbox" aria-label="Sibling column suggestions">
+                  {availableSiblings.map((sib, idx) => (
+                    <button
+                      key={sib.column}
+                      id={`${colListboxId}-option-${idx}`}
+                      type="button"
+                      role="option"
+                      tabIndex={-1}
+                      aria-selected={idx === safeColHighlightIdx}
+                      disabled={sib.lowerEnvBlocked}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                      }}
+                      onClick={() => {
+                        if (!sib.lowerEnvBlocked) insertColumnPlaceholder(sib.column);
+                      }}
+                      className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors ${
+                        sib.lowerEnvBlocked
+                          ? 'cursor-not-allowed opacity-50'
+                          : idx === safeColHighlightIdx
+                            ? 'bg-emerald-50 text-emerald-900'
+                            : 'text-ink hover:bg-surface-subtle'
+                      }`}
+                    >
+                      <span className="font-mono font-medium">{sib.column}</span>
+                      <span className="flex items-center gap-1.5 text-[11px] text-ink-muted">
+                        <span className="rounded bg-surface-subtle px-1.5 py-0.5 font-mono">
+                          {formatColumnActionLabel(sib.action)}
+                        </span>
+                        {sib.lowerEnvBlocked && (
+                          <span className="text-rose-600">blocked in lower-env</span>
+                        )}
                       </span>
-                      {sib.lowerEnvBlocked && (
-                        <span className="text-rose-600">blocked in lower-env</span>
-                      )}
-                    </span>
-                  </button>
-                ))
+                    </button>
+                  ))}
+                </div>
               )}
             </div>
           )}
