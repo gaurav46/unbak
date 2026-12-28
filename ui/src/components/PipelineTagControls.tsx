@@ -27,6 +27,7 @@ import { useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import { useFocusHandoff } from '../lib/useFocusHandoff';
 import {
   ActionButton,
+  Checkbox,
   CheckboxGroup,
   FieldError,
   FormErrorSummary,
@@ -437,8 +438,7 @@ export function InlinePipelineTagPicker({
                           : 'cursor-pointer hover:bg-slate-50'
                       } ${checked ? 'bg-indigo-50/70 text-slate-900' : 'text-slate-700'}`}
                     >
-                      <input
-                        type="checkbox"
+                      <Checkbox
                         checked={checked}
                         disabled={blockedByLimit}
                         aria-disabled={isUpdating ? 'true' : undefined}
@@ -447,7 +447,7 @@ export function InlinePipelineTagPicker({
                           if (isUpdating || blockedByLimit) return;
                           void handleToggle(tag.id);
                         }}
-                        className="h-3.5 w-3.5 shrink-0 rounded border border-outline accent-indigo-600 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+                        className="shrink-0"
                       />
                       <span
                         className={`h-2 w-2 shrink-0 rounded-full ${style.dot}`}
