@@ -1303,7 +1303,7 @@ async fn uncovered_handlers_cors_auth_errors_abort_fail_and_store_edge_cases() {
         Method::POST,
         "/api/sinks",
         Some(&op_tok),
-        Some(json!({ "name": "dup-sink", "kind": "iceberg" })),
+        Some(json!({ "name": "dup-sink", "kind": "iceberg", "object_store_url": "s3://lake/wh" })),
     )
     .await;
     assert_eq!(st, StatusCode::CONFLICT);

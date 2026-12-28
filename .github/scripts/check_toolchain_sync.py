@@ -33,6 +33,11 @@ CARGO_NIGHTLY_INVOCATION_RE = re.compile(
 )
 RUST_TOOLCHAIN_ACTION_RE = re.compile(r"^dtolnay/rust-toolchain(?:@.*)?$")
 ZIG_SETUP_ACTION_RE = re.compile(r"^mlugg/setup-zig(?:@.*)?$")
+CI_WORKFLOW_REL = ".github/workflows/ci.yml"
+GITHUB_PATH_APPEND_RE = re.compile(r">>\s*[\"']?\$\{?GITHUB_PATH\}?[\"']?")
+CARGO_BIN_PATH_RE = re.compile(r"\$\{?CARGO_HOME\b|\.cargo/bin\b")
+RUSTC_VERSION_RE = re.compile(r"\brustc\s+--version\b")
+RUST_TOOLCHAIN_TOML_RE = re.compile(r"\brust-toolchain\.toml\b")
 INITDB_PREFIX = "/docker-entrypoint-initdb.d/"
 COMPOSE_MIGRATIONS_PREFIX = "../migrations/"
 
@@ -264,6 +269,70 @@ def check_compose_rust_sync(root: Path, expected: str) -> tuple[int, list[str]]:
     return rust_image_count + rustup_env_count, errors
 
 
+def _strip_shell_comments(script: str) -> str:
+    """Return non-comment lines from a shell run script."""
+    return "\n".join(
+        line for line in script.splitlines() if not line.lstrip().startswith("#")
+    )
+
+
+def _check_ci_rust_job_guardrails(
+    rel_file: str, scope_label: str, steps: list[Any]
+) -> list[str]:
+    """Verify ci.yml jobs.rust prepends Cargo bin to GITHUB_PATH before dtolnay/rust-toolchain and checks rustc --version after it."""
+    rust_toolchain_idx: int | None = None
+    path_prepend_indices: list[int] = []
+    rustc_verify_indices: list[int] = []
+
+    for idx, step in enumerate(steps):
+        if not isinstance(step, dict):
+            continue
+        uses = step.get("uses")
+        if isinstance(uses, str) and RUST_TOOLCHAIN_ACTION_RE.match(uses.strip()):
+            if rust_toolchain_idx is None:
+                rust_toolchain_idx = idx
+        run_script = step.get("run")
+        if isinstance(run_script, str):
+            active_script = _strip_shell_comments(run_script)
+            if GITHUB_PATH_APPEND_RE.search(active_script) and CARGO_BIN_PATH_RE.search(
+                active_script
+            ):
+                path_prepend_indices.append(idx)
+            if RUSTC_VERSION_RE.search(active_script) and RUST_TOOLCHAIN_TOML_RE.search(
+                active_script
+            ):
+                rustc_verify_indices.append(idx)
+
+    errors: list[str] = []
+    if not path_prepend_indices:
+        errors.append(
+            f"{rel_file} ({scope_label}): missing a step before dtolnay/rust-toolchain "
+            "that prepends ${CARGO_HOME:-$HOME/.cargo}/bin to $GITHUB_PATH"
+        )
+    elif rust_toolchain_idx is not None and not any(
+        idx < rust_toolchain_idx for idx in path_prepend_indices
+    ):
+        errors.append(
+            f"{rel_file} ({scope_label}): the $GITHUB_PATH Cargo bin prepend step "
+            "must appear before dtolnay/rust-toolchain"
+        )
+
+    if not rustc_verify_indices:
+        errors.append(
+            f"{rel_file} ({scope_label}): missing a step after dtolnay/rust-toolchain "
+            "that verifies active 'rustc --version' against rust-toolchain.toml"
+        )
+    elif rust_toolchain_idx is not None and not any(
+        idx > rust_toolchain_idx for idx in rustc_verify_indices
+    ):
+        errors.append(
+            f"{rel_file} ({scope_label}): the 'rustc --version' verification step "
+            "must appear after dtolnay/rust-toolchain"
+        )
+
+    return errors
+
+
 def check_workflow_toolchains(root: Path, expected: str) -> tuple[int, list[str]]:
     """Verify dtolnay/rust-toolchain (stable and shared dated nightly), cargo +nightly invocations, and mlugg/setup-zig pins across .github/workflows/*.yml and .github/actions/*/action.yml."""
     workflows_dir = root / WORKFLOWS_REL
@@ -332,6 +401,8 @@ def check_workflow_toolchains(root: Path, expected: str) -> tuple[int, list[str]
     nightly_invocations: list[tuple[str, str, str, str, str | None]] = []
 
     for rel_file, scope_label, steps in step_scopes:
+        if rel_file == CI_WORKFLOW_REL and scope_label == "job 'rust'":
+            errors.extend(_check_ci_rust_job_guardrails(rel_file, scope_label, steps))
         scope_nightly_pin: str | None = None
         scope_invocations: list[tuple[str, str]] = []
         for idx, step in enumerate(steps, start=1):

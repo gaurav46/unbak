@@ -631,6 +631,29 @@ async fn diagnostic_run_logs_enforce_rbac_redaction_encryption_audit_and_ttl() {
             .is_none()
     );
 
+    // Calling GET /runs/{id}/logs?mode=diagnostic on an expired run must NOT append a new
+    // run.diagnostic_logs.view audit entry (count remains 1 from the pre-expiry read in step 6).
+    let (st, audit_after_expired_val) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/audit?limit=100",
+        Some(&fx.admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let audit_after_expired: AuditListResponse =
+        serde_json::from_value(audit_after_expired_val).expect("audit list after expiry");
+    let diag_view_count_after_expiry = audit_after_expired
+        .entries
+        .iter()
+        .filter(|e| e.action == "run.diagnostic_logs.view" && e.resource_id == run_id_str)
+        .count();
+    assert_eq!(
+        diag_view_count_after_expiry, 1,
+        "expired diagnostic log read must not append a run.diagnostic_logs.view audit entry"
+    );
+
     // Download after expiration sets X-Run-Logs-Diagnostic-Expired: true and returns empty body.
     let (st, headers, bytes) = send_raw(
         &fx.app,
