@@ -201,6 +201,40 @@ function deriveHeaderDriftBadgeState(input: {
   return { kind: 'ready-clean' };
 }
 
+function resolveCandidatePolicies(
+  changes: readonly SchemaChange[],
+  activePolicies: readonly Policy[],
+): { policies: Policy[]; defaultPolicyId: string | null; mixedConnections: boolean } {
+  if (changes.length === 0) {
+    return { policies: [], defaultPolicyId: null, mixedConnections: false };
+  }
+  const connIds = new Set(changes.map((c) => c.connection_id));
+  if (connIds.size > 1) {
+    return { policies: [], defaultPolicyId: null, mixedConnections: true };
+  }
+  const targetConnId = changes[0]!.connection_id;
+  const impactedOrder: string[] = [];
+  const impactedSet = new Set<string>();
+  for (const ch of changes) {
+    for (const pol of ch.affected_policies) {
+      if (!impactedSet.has(pol.policy_id)) {
+        impactedSet.add(pol.policy_id);
+        impactedOrder.push(pol.policy_id);
+      }
+    }
+  }
+  const matching = activePolicies.filter((p) => p.connection_id === targetConnId);
+  matching.sort((a, b) => {
+    const aImpacted = impactedSet.has(a.id) ? 0 : 1;
+    const bImpacted = impactedSet.has(b.id) ? 0 : 1;
+    if (aImpacted !== bImpacted) return aImpacted - bImpacted;
+    return a.name.localeCompare(b.name);
+  });
+  const defaultPolicyId =
+    impactedOrder.find((id) => matching.some((p) => p.id === id)) ?? matching[0]?.id ?? null;
+  return { policies: matching, defaultPolicyId, mixedConnections: false };
+}
+
 interface SchemaChangesPanelProps {
   connectionId: string | null;
   snapshotId: string | null;
@@ -247,6 +281,8 @@ export function SchemaChangesPanel({
   const [applyDrawerState, setApplyDrawerState] = useState<{
     openKey: number;
     changes: readonly SchemaChange[];
+    candidatePolicies: readonly Policy[];
+    defaultPolicyId: string | null;
     fromBulk: boolean;
   } | null>(null);
   const [stagedDraftBanner, setStagedDraftBanner] = useState<{
@@ -298,39 +334,6 @@ export function SchemaChangesPanel({
         : (policiesQuery.data ?? []).filter((p) => !p.archived_at && p.latest_version > 0),
     [policiesQuery.data, hasPoliciesError],
   );
-
-  const resolveCandidatePolicies = (
-    changes: readonly SchemaChange[],
-  ): { policies: Policy[]; defaultPolicyId: string | null; mixedConnections: boolean } => {
-    if (changes.length === 0) {
-      return { policies: [], defaultPolicyId: null, mixedConnections: false };
-    }
-    const connIds = new Set(changes.map((c) => c.connection_id));
-    if (connIds.size > 1) {
-      return { policies: [], defaultPolicyId: null, mixedConnections: true };
-    }
-    const targetConnId = changes[0]!.connection_id;
-    const impactedOrder: string[] = [];
-    const impactedSet = new Set<string>();
-    for (const ch of changes) {
-      for (const pol of ch.affected_policies) {
-        if (!impactedSet.has(pol.policy_id)) {
-          impactedSet.add(pol.policy_id);
-          impactedOrder.push(pol.policy_id);
-        }
-      }
-    }
-    const matching = activePolicies.filter((p) => p.connection_id === targetConnId);
-    matching.sort((a, b) => {
-      const aImpacted = impactedSet.has(a.id) ? 0 : 1;
-      const bImpacted = impactedSet.has(b.id) ? 0 : 1;
-      if (aImpacted !== bImpacted) return aImpacted - bImpacted;
-      return a.name.localeCompare(b.name);
-    });
-    const defaultPolicyId =
-      impactedOrder.find((id) => matching.some((p) => p.id === id)) ?? matching[0]?.id ?? null;
-    return { policies: matching, defaultPolicyId, mixedConnections: false };
-  };
 
   const allChanges = useMemo(() => changesQuery.data ?? [], [changesQuery.data]);
 
@@ -476,18 +479,8 @@ export function SchemaChangesPanel({
   }, [selectedBreakingCount, selectedAcknowledgedCount]);
 
   const bulkCandidateTarget = useMemo(
-    () => resolveCandidatePolicies(activeSelectedChanges),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    () => resolveCandidatePolicies(activeSelectedChanges, activePolicies),
     [activeSelectedChanges, activePolicies],
-  );
-
-  const activeDrawerTarget = useMemo(
-    () =>
-      applyDrawerState
-        ? resolveCandidatePolicies(applyDrawerState.changes)
-        : { policies: [], defaultPolicyId: null, mixedConnections: false },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [applyDrawerState, activePolicies],
   );
 
   useEffect(() => {
@@ -500,14 +493,17 @@ export function SchemaChangesPanel({
     (changes: readonly SchemaChange[], fromBulk: boolean) => {
       applyDrawerTriggerRef.current =
         document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      const target = resolveCandidatePolicies(changes, activePolicies);
       setActionError(null);
       setApplyDrawerState((prev) => ({
         openKey: (prev?.openKey ?? 0) + 1,
         changes,
+        candidatePolicies: target.policies,
+        defaultPolicyId: target.defaultPolicyId,
         fromBulk,
       }));
     },
-    [],
+    [activePolicies],
   );
 
   const handleCloseApplyDrawer = useCallback(() => {
@@ -1390,8 +1386,9 @@ export function SchemaChangesPanel({
               open={true}
               openKey={applyDrawerState.openKey}
               changes={applyDrawerState.changes}
-              candidatePolicies={activeDrawerTarget.policies}
-              defaultPolicyId={activeDrawerTarget.defaultPolicyId}
+              candidatePolicies={applyDrawerState.candidatePolicies}
+              defaultPolicyId={applyDrawerState.defaultPolicyId}
+              policiesQueryState={policiesQueryState}
               returnFocusRef={applyDrawerTriggerRef}
               onClose={handleCloseApplyDrawer}
               onStaged={handleDraftStaged}
