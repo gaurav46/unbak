@@ -525,7 +525,8 @@ sinks:
     # Scope credentials read-only to the backup bucket/prefix and write-only to
     # the Iceberg warehouse prefix (07-security.md).
     workloadIdentity:
-      # AWS EKS IRSA: sets eks.amazonaws.com/role-arn
+      # AWS EKS IRSA: sets eks.amazonaws.com/role-arn (note: external secret store currently
+      # reads static/STS env vars AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY/AWS_SESSION_TOKEN)
       awsRoleArn: ""
       # GKE Workload Identity: sets iam.gke.io/gcp-service-account
       gcpServiceAccount: ""

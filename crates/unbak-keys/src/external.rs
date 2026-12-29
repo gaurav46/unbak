@@ -626,7 +626,7 @@ impl AwsSecretsManagerStore {
         let access = self.config.access_key_id.as_deref().ok_or_else(|| {
             KeyError::ExternalAccessDenied {
                 backend: SecretStorageBackend::AwsSecretsManager.as_str(),
-                hint: "AWS credentials are not configured; attach an IAM role via EKS Pod Identity/IRSA or set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.".to_owned(),
+                hint: "AWS credentials are not configured; set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY (plus optional AWS_SESSION_TOKEN for STS). Native EKS Pod Identity/IRSA web-identity token exchange is not yet implemented.".to_owned(),
             }
         })?;
         let secret = self

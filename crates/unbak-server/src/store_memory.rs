@@ -10571,11 +10571,13 @@ impl InMemoryStore {
     /// [`KeyError::InvalidKekLength`], and [`KeyError::Io`].
     pub fn try_from_env() -> unbak_keys::Result<Self> {
         let kek_provider = try_default_kek_provider()?;
-        Ok(Self::with_limits_and_kek(
+        let external_secret_stores = ExternalSecretStoreRegistry::from_env()?;
+        Ok(Self::with_limits_kek_and_external_stores(
             Argon2Limiter::default(),
             MAX_CONCURRENT_AUDIT_VERIFICATIONS,
             AUDIT_VERIFY_ACQUIRE_TIMEOUT,
             kek_provider,
+            Arc::new(external_secret_stores),
         ))
     }
 
@@ -10596,6 +10598,22 @@ impl InMemoryStore {
         timeout: Duration,
         kek_provider: Arc<dyn KekProvider>,
     ) -> Self {
+        Self::with_limits_kek_and_external_stores(
+            argon2_limiter,
+            max_concurrent,
+            timeout,
+            kek_provider,
+            Arc::new(ExternalSecretStoreRegistry::new()),
+        )
+    }
+
+    fn with_limits_kek_and_external_stores(
+        argon2_limiter: Argon2Limiter,
+        max_concurrent: usize,
+        timeout: Duration,
+        kek_provider: Arc<dyn KekProvider>,
+        external_secret_stores: Arc<ExternalSecretStoreRegistry>,
+    ) -> Self {
         let (audit_tx, audit_rx) = mpsc::channel(AUDIT_QUEUE_CAPACITY);
         let initial_routing = Arc::new(NotificationRoutingSnapshot::empty());
         let (notification_routing_tx, _initial_routing_rx) = watch::channel(initial_routing);
@@ -10605,9 +10623,7 @@ impl InMemoryStore {
             pqc_replay: Arc::new(StdMutex::new(PqcReplayState::new())),
             pqc_rotate_lock: Arc::new(AsyncMutex::new(())),
             kek_provider,
-            external_secret_stores: Arc::new(
-                ExternalSecretStoreRegistry::from_env().unwrap_or_default(),
-            ),
+            external_secret_stores,
             audit_log: Arc::new(RwLock::new(AuditLogState::default())),
             run_logs: Arc::new(RwLock::new(BTreeMap::new())),
             diagnostic_run_logs: Arc::new(RwLock::new(BTreeMap::new())),
