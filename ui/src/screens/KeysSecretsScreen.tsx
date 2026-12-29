@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { useDeleteKey, useKeyMetadata, useKeys, useRotateKey } from '../api/hooks';
-import type { SecretRef, SecretUsageRef } from '../api/types';
+import type { SecretRef, SecretStorageBackend, SecretUsageRef } from '../api/types';
 import { AsyncSection } from '../components/AsyncSection';
 import { CreateSecretDialog } from '../components/CreateSecretDialog';
 import { EditSecretDialog } from '../components/EditSecretDialog';
@@ -49,10 +49,15 @@ import {
   type KeysUnusedParam,
 } from '../lib/router';
 import {
+  ALL_SECRET_BACKENDS,
   CREATABLE_SECRET_PURPOSES,
+  formatSecretBackendLabel,
   formatSecretPurposeLabel,
   formatUsageChipLabel,
+  getSecretBackendBadgeClass,
   getSecretPurposeBadgeClass,
+  isExternalStorageBackend,
+  truncateExternalRef,
   type SecretPurposeValue,
 } from '../lib/secretMetadata';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
@@ -226,6 +231,7 @@ export function KeysSecretsScreen({
 
   const [searchQuery, setSearchQuery] = useState('');
   const [localPurposeFilter, setLocalPurposeFilter] = useState<string>(selectedPurpose ?? 'all');
+  const [backendFilter, setBackendFilter] = useState<'all' | SecretStorageBackend>('all');
   const [localUnusedOnly, setLocalUnusedOnly] = useState<boolean>(selectedUnused);
 
   const purposeFilter = onUpdateFilterParams ? (selectedPurpose ?? 'all') : localPurposeFilter;
@@ -256,7 +262,11 @@ export function KeysSecretsScreen({
   }, [onUpdateFilterParams, unusedOnly]);
 
   const normalizedSearch = searchQuery.trim().toLowerCase();
-  const hasActiveFilters = normalizedSearch.length > 0 || purposeFilter !== 'all' || unusedOnly;
+  const hasActiveFilters =
+    normalizedSearch.length > 0 ||
+    purposeFilter !== 'all' ||
+    backendFilter !== 'all' ||
+    unusedOnly;
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const armFilterClearFocus = useDismissFocusRestore({
@@ -267,6 +277,7 @@ export function KeysSecretsScreen({
   const handleClearFilters = useCallback(() => {
     armFilterClearFocus();
     setSearchQuery('');
+    setBackendFilter('all');
     if (onUpdateFilterParams) {
       onUpdateFilterParams({
         purpose: null,
@@ -497,32 +508,41 @@ export function KeysSecretsScreen({
         if (unusedOnly && (secret.used_by ?? []).length > 0) {
           return false;
         }
+        if (backendFilter !== 'all') {
+          const secretBackend = secret.storage_backend ?? 'internal_envelope';
+          if (secretBackend !== backendFilter) return false;
+        }
         if (normalizedSearch.length > 0) {
           const matches =
             secret.name.toLowerCase().includes(normalizedSearch) ||
             secret.id.toLowerCase().includes(normalizedSearch) ||
             secret.kek_id.toLowerCase().includes(normalizedSearch) ||
+            (secret.external_ref?.toLowerCase().includes(normalizedSearch) ?? false) ||
+            formatSecretBackendLabel(secret.storage_backend)
+              .toLowerCase()
+              .includes(normalizedSearch) ||
             secret.purpose.toLowerCase().includes(normalizedSearch) ||
             formatSecretPurposeLabel(secret.purpose).toLowerCase().includes(normalizedSearch);
           if (!matches) return false;
         }
         return true;
       }),
-    [secrets, purposeFilter, unusedOnly, normalizedSearch],
+    [secrets, purposeFilter, backendFilter, unusedOnly, normalizedSearch],
   );
 
   const hasFilteredRef = useRef(false);
-  const prevFiltersRef = useRef({ searchQuery, purposeFilter, unusedOnly });
+  const prevFiltersRef = useRef({ searchQuery, purposeFilter, backendFilter, unusedOnly });
 
   useEffect(() => {
     const prev = prevFiltersRef.current;
     if (
       prev.searchQuery !== searchQuery ||
       prev.purposeFilter !== purposeFilter ||
+      prev.backendFilter !== backendFilter ||
       prev.unusedOnly !== unusedOnly
     ) {
       hasFilteredRef.current = true;
-      prevFiltersRef.current = { searchQuery, purposeFilter, unusedOnly };
+      prevFiltersRef.current = { searchQuery, purposeFilter, backendFilter, unusedOnly };
     }
     if (!hasFilteredRef.current) return;
     const timer = window.setTimeout(() => {
@@ -531,7 +551,15 @@ export function KeysSecretsScreen({
       );
     }, KEYS_FILTER_ANNOUNCE_DEBOUNCE_MS);
     return () => window.clearTimeout(timer);
-  }, [announce, filteredSecrets.length, secrets.length, searchQuery, purposeFilter, unusedOnly]);
+  }, [
+    announce,
+    filteredSecrets.length,
+    secrets.length,
+    searchQuery,
+    purposeFilter,
+    backendFilter,
+    unusedOnly,
+  ]);
 
   const selectedSecret = useMemo(
     () => (selectedSecretId ? (secrets.find((s) => s.id === selectedSecretId) ?? null) : null),
@@ -697,7 +725,7 @@ export function KeysSecretsScreen({
                       ref={searchInputRef}
                       type="search"
                       aria-label="Search keys and secrets"
-                      placeholder="Search by name, secret ID, or KEK…"
+                      placeholder="Search by name, ID, KEK, or external ref…"
                       value={searchQuery}
                       onChange={(e) => setSearchQuery(e.target.value)}
                       className="w-full rounded-lg py-1.5 pl-9 pr-3 text-sm"
@@ -713,6 +741,21 @@ export function KeysSecretsScreen({
                     {purposeOptions.map((purpose) => (
                       <option key={purpose} value={purpose}>
                         {formatSecretPurposeLabel(purpose)}
+                      </option>
+                    ))}
+                  </Select>
+                  <Select
+                    aria-label="Filter by backend"
+                    value={backendFilter}
+                    onChange={(e) =>
+                      setBackendFilter(e.target.value as 'all' | SecretStorageBackend)
+                    }
+                    className="rounded-lg px-3 py-1.5 text-sm"
+                  >
+                    <option value="all">All backends</option>
+                    {ALL_SECRET_BACKENDS.map((backend) => (
+                      <option key={backend.value} value={backend.value}>
+                        {backend.label}
                       </option>
                     ))}
                   </Select>
@@ -815,7 +858,10 @@ export function KeysSecretsScreen({
                           Purpose
                         </th>
                         <th scope="col" className="px-3 py-2.5">
-                          KEK ID
+                          Backend
+                        </th>
+                        <th scope="col" className="px-3 py-2.5">
+                          KEK / Ref
                         </th>
                         <th scope="col" className="px-3 py-2.5">
                           Algorithm
@@ -909,8 +955,25 @@ export function KeysSecretsScreen({
                                 {formatSecretPurposeLabel(secret.purpose)}
                               </span>
                             </td>
+                            <td className="px-3 py-3 whitespace-nowrap">
+                              <span
+                                className={`inline-flex rounded-full border px-2 py-0.5 text-[11px] font-medium ${getSecretBackendBadgeClass(secret.storage_backend)}`}
+                              >
+                                {formatSecretBackendLabel(secret.storage_backend)}
+                              </span>
+                            </td>
                             <td className="px-3 py-3 font-mono text-slate-700 whitespace-nowrap">
-                              {secret.kek_id}
+                              {isExternalStorageBackend(secret.storage_backend) &&
+                              secret.external_ref ? (
+                                <code
+                                  className="font-mono text-[11px] text-slate-700"
+                                  title={secret.external_ref}
+                                >
+                                  {truncateExternalRef(secret.external_ref)}
+                                </code>
+                              ) : (
+                                secret.kek_id || '—'
+                              )}
                             </td>
                             <td className="px-3 py-3 font-mono text-slate-600 whitespace-nowrap">
                               {secret.algorithm}
@@ -953,8 +1016,15 @@ export function KeysSecretsScreen({
                                   Edit
                                 </OutlinedButton>
                                 <OutlinedButton
-                                  disabled={!canManageKeys}
-                                  disabledReason="Rotating keys requires the Admin role."
+                                  disabled={
+                                    !canManageKeys ||
+                                    isExternalStorageBackend(secret.storage_backend)
+                                  }
+                                  disabledReason={
+                                    !canManageKeys
+                                      ? 'Rotating keys requires the Admin role.'
+                                      : 'External secret references are rotated in the external secret store.'
+                                  }
                                   onClick={() => openRotateModal(secret)}
                                   aria-label={`Rotate key ${secret.name}`}
                                   size="sm"
