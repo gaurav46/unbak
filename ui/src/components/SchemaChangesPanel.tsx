@@ -269,6 +269,10 @@ export function SchemaChangesPanel({
   const pendingRowFocusCloseRef = useRef<
     'cancel' | 'confirm-acknowledged' | 'confirm-resolved' | null
   >(null);
+  const triagingRowRef = useRef<{
+    id: string;
+    targetStatus: TriageTargetStatus;
+  } | null>(null);
   const triageNoteDraftRef = useRef('');
   const shouldFocusTriageInputRef = useRef(false);
   const popoverResetKey = `${connectionId ?? ''}:${snapshotId ?? ''}:${statusFilter}:${severityFilter}:${searchTerm}`;
@@ -740,16 +744,19 @@ export function SchemaChangesPanel({
   }, [armBulkFocusRestore]);
 
   const handleStartRowTriage = useCallback((changeId: string, targetStatus: TriageTargetStatus) => {
+    const nextRow = { id: changeId, targetStatus };
     triageNoteDraftRef.current = '';
     shouldFocusTriageInputRef.current = true;
+    triagingRowRef.current = nextRow;
     setActionError(null);
-    setTriagingRow({ id: changeId, targetStatus });
+    setTriagingRow(nextRow);
   }, []);
 
   const handleCancelRowTriage = useCallback(() => {
     triageNoteDraftRef.current = '';
     shouldFocusTriageInputRef.current = false;
     pendingRowFocusCloseRef.current = 'cancel';
+    triagingRowRef.current = null;
     setTriagingRow(null);
   }, []);
 
@@ -786,11 +793,19 @@ export function SchemaChangesPanel({
         },
         {
           onSuccess: () => {
-            triageNoteDraftRef.current = '';
-            shouldFocusTriageInputRef.current = false;
-            pendingRowFocusCloseRef.current =
-              targetStatus === 'acknowledged' ? 'confirm-acknowledged' : 'confirm-resolved';
-            setTriagingRow(null);
+            const isCurrentTriage =
+              triagingRowRef.current?.id === change.id &&
+              triagingRowRef.current.targetStatus === targetStatus;
+            if (isCurrentTriage) {
+              triageNoteDraftRef.current = '';
+              shouldFocusTriageInputRef.current = false;
+              pendingRowFocusCloseRef.current =
+                targetStatus === 'acknowledged' ? 'confirm-acknowledged' : 'confirm-resolved';
+              triagingRowRef.current = null;
+              setTriagingRow((prev) =>
+                prev?.id === change.id && prev.targetStatus === targetStatus ? null : prev,
+              );
+            }
             if (targetStatus === 'resolved') {
               setSelectedIds((prev) => {
                 if (!prev.has(change.id)) return prev;

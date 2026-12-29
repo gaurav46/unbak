@@ -2243,4 +2243,124 @@ describe('Schema drift ledger UI', () => {
       expect(submittedNotes).toEqual(['Retry me after 500 (retried)']);
     });
   });
+
+  it('does not clear a newly opened row triage form or draft note when a prior row resolve finishes in flight', async () => {
+    const changes: SchemaChange[] = Array.from({ length: 100 }, (_, idx) => {
+      const padded = String(idx).padStart(3, '0');
+      return {
+        id: `chg-${padded}`,
+        connection_id: CONN_CLINICAL,
+        snapshot_id: SNAP_CLINICAL_FULL,
+        previous_snapshot_id: SNAP_CLINICAL_FULL,
+        schema_name: 'dbo',
+        table_name: 'Patients',
+        column_name: `col_${padded}`,
+        change_kind: 'column_added',
+        severity: 'non_breaking',
+        previous_native_type: null,
+        new_native_type: 'varchar(64)',
+        previous_logical_type: null,
+        new_logical_type: 'utf8',
+        previous_nullable: null,
+        new_nullable: true,
+        previous_is_primary_key: null,
+        new_is_primary_key: false,
+        details: `column added col_${padded}`,
+        affected_policy_ids: [],
+        affected_policies: [],
+        status: 'unresolved',
+        resolved_by: null,
+        resolved_at: null,
+        resolution_note: null,
+        detected_at: '2026-12-01T02:00:04Z',
+      };
+    });
+
+    const deferredRow0: { finish: (() => void) | null } = { finish: null };
+    const submittedBodies: Array<{ id: string; status: string; note: string | null }> = [];
+    server.use(
+      http.get(`${API_BASE}/schema-changes`, () => HttpResponse.json(changes)),
+      http.post(`${API_BASE}/schema-changes/:id/resolve`, async ({ params, request }) => {
+        const body = (await request.json()) as {
+          status: 'acknowledged' | 'resolved';
+          note: string | null;
+        };
+        const id = String(params.id);
+        submittedBodies.push({ id, status: body.status, note: body.note });
+        const target = changes.find((c) => c.id === id)!;
+        if (id === 'chg-000') {
+          return new Promise((resolve) => {
+            deferredRow0.finish = () => {
+              target.status = body.status;
+              target.resolution_note = body.note;
+              resolve(HttpResponse.json({ ...target }));
+            };
+          });
+        }
+        target.status = body.status;
+        target.resolution_note = body.note;
+        return HttpResponse.json({ ...target });
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
+    const tableRegion = await screen.findByRole('region', { name: /schema changes table/i });
+    expect(await within(tableRegion).findByText('col_000')).toBeInTheDocument();
+
+    // Start confirming row 0 while keeping its resolve request in flight.
+    const row0 = within(tableRegion).getByText('col_000').closest('tr')!;
+    await user.click(within(row0).getByRole('button', { name: /^acknowledge$/i }));
+    await user.type(within(row0).getByLabelText(/acknowledgement note for col_000/i), 'Row 0 note');
+    await user.click(within(row0).getByRole('button', { name: /^confirm$/i }));
+
+    // Switch to row 1 and type a draft note while row 0 is still resolving.
+    const row1 = within(tableRegion).getByText('col_001').closest('tr')!;
+    await user.click(within(row1).getByRole('button', { name: /^mark resolved$/i }));
+    const row1Input = within(row1).getByLabelText(/resolution note for col_001/i);
+    await user.type(row1Input, 'Keep row 1 draft');
+    expect(row1Input).toHaveValue('Keep row 1 draft');
+
+    // Complete row 0's resolve; row 1's inline form and draft note must remain intact.
+    deferredRow0.finish?.();
+    await waitFor(() => {
+      expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+        /acknowledged schema change on dbo\.patients\.col_000/i,
+      );
+    });
+    expect(within(row1).getByLabelText(/resolution note for col_001/i)).toHaveValue(
+      'Keep row 1 draft',
+    );
+
+    // Scroll away and back to confirm row 1's ref-backed draft note was not cleared either.
+    Object.defineProperty(tableRegion, 'scrollTop', {
+      configurable: true,
+      writable: true,
+      value: 4000,
+    });
+    fireEvent.scroll(tableRegion);
+    expect(within(tableRegion).queryByText('col_001')).not.toBeInTheDocument();
+
+    Object.defineProperty(tableRegion, 'scrollTop', {
+      configurable: true,
+      writable: true,
+      value: 0,
+    });
+    fireEvent.scroll(tableRegion);
+
+    const remountedRow1 = within(tableRegion).getByText('col_001').closest('tr')!;
+    expect(within(remountedRow1).getByLabelText(/resolution note for col_001/i)).toHaveValue(
+      'Keep row 1 draft',
+    );
+
+    await user.click(within(remountedRow1).getByRole('button', { name: /^confirm$/i }));
+    await waitFor(() => {
+      expect(submittedBodies).toEqual([
+        { id: 'chg-000', status: 'acknowledged', note: 'Row 0 note' },
+        { id: 'chg-001', status: 'resolved', note: 'Keep row 1 draft' },
+      ]);
+    });
+  });
 });
