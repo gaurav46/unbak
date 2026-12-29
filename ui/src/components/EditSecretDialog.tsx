@@ -6,8 +6,10 @@ import type { PqcEncryptedEnvelope, SecretRef } from '../api/types';
 import { hasPemCertificateBlock } from '../lib/pemValidation';
 import { sealSecretForUpdate } from '../lib/secretEnvelope';
 import {
+  formatSecretBackendLabel,
   formatSecretPurposeLabel,
   getSecretEditImpactCopy,
+  isExternalStorageBackend,
   isServerGeneratedPurpose,
 } from '../lib/secretMetadata';
 import {
@@ -67,6 +69,7 @@ export function EditSecretDialog({
   const isRemoved = isOpen && secret === null;
   const updateKey = useUpdateKey();
   const [name, setName] = useState('');
+  const [externalRef, setExternalRef] = useState('');
   const [secretValue, setSecretValue] = useState('');
   const [connectionCredential, setConnectionCredential] = useState<ConnectionCredentialValue>(() =>
     createEmptyConnectionCredential('raw'),
@@ -81,6 +84,7 @@ export function EditSecretDialog({
   const [sealing, setSealing] = useState(false);
   const [fieldErrors, setFieldErrors] = useState<{
     name?: string;
+    externalRef?: string;
     secretValue?: string;
     connectionCredentialField?: ConnectionCredentialErrorField;
     tlsCert?: string;
@@ -102,6 +106,7 @@ export function EditSecretDialog({
     setPrevSessionId(sessionId);
     if (secret && isOpen) {
       setName(secret.name);
+      setExternalRef(secret.external_ref ?? '');
       setOpenedBaseline({ id: secret.id, name: secret.name, version: secret.version });
       setSecretValue('');
       setConnectionCredential(createEmptyConnectionCredential('raw'));
@@ -111,6 +116,7 @@ export function EditSecretDialog({
       setFieldErrors({});
       setServerError(null);
     } else {
+      setExternalRef('');
       setOpenedBaseline(null);
       setSecretValue('');
       setConnectionCredential(createEmptyConnectionCredential('raw'));
@@ -146,6 +152,7 @@ export function EditSecretDialog({
 
   const isSubmitting = updateKey.isPending || sealing;
   const purposeLabel = secret ? formatSecretPurposeLabel(secret.purpose) : '';
+  const isExternalBackend = secret ? isExternalStorageBackend(secret.storage_backend) : false;
   const isServerGenerated = secret ? isServerGeneratedPurpose(secret.purpose) : false;
   const isConnectionCredential = secret?.purpose === 'connection_credential';
   const isBackupCert = secret?.purpose === 'backup_cert';
@@ -169,10 +176,14 @@ export function EditSecretDialog({
     if (!secret || isSubmitting || submittingRef.current) return;
 
     const trimmedName = name.trim();
+    const trimmedExternalRef = externalRef.trim();
     const trimmedReason = reason.trim();
     const nameChanged = trimmedName !== secret.name;
+    const externalRefChanged =
+      isExternalBackend && trimmedExternalRef !== (secret.external_ref ?? '');
     const nextFieldErrors: {
       name?: string;
+      externalRef?: string;
       secretValue?: string;
       connectionCredentialField?: ConnectionCredentialErrorField;
       tlsCert?: string;
@@ -186,7 +197,11 @@ export function EditSecretDialog({
     }
 
     let secretPayload: string | null = null;
-    if (isConnectionCredential) {
+    if (isExternalBackend) {
+      if (!trimmedExternalRef) {
+        nextFieldErrors.externalRef = 'External secret reference is required.';
+      }
+    } else if (isConnectionCredential) {
       const connValidation = validateAndSerializeConnectionCredential(connectionCredential, {
         required: false,
       });
@@ -238,6 +253,7 @@ export function EditSecretDialog({
 
     if (
       nextFieldErrors.name ||
+      nextFieldErrors.externalRef ||
       nextFieldErrors.secretValue ||
       nextFieldErrors.tlsCert ||
       nextFieldErrors.tlsKey ||
@@ -247,6 +263,8 @@ export function EditSecretDialog({
       setServerError(null);
       if (nextFieldErrors.name) {
         focusFieldById('edit-secret-name');
+      } else if (nextFieldErrors.externalRef) {
+        focusFieldById('edit-secret-external-ref');
       } else if (nextFieldErrors.secretValue || nextFieldErrors.tlsCert || nextFieldErrors.tlsKey) {
         focusFieldById(secretFocusTargetId);
       } else {
@@ -255,13 +273,15 @@ export function EditSecretDialog({
       return;
     }
 
-    const hasNewValue = secretPayload !== null;
+    const hasNewValue = isExternalBackend ? externalRefChanged : secretPayload !== null;
     if (!nameChanged && !hasNewValue) {
       setFieldErrors({});
       setServerError(
-        isServerGenerated
-          ? 'Enter a new logical name to update this key.'
-          : 'Change the secret name or enter a new secret value to save.',
+        isExternalBackend
+          ? 'Change the secret name or external secret reference to save.'
+          : isServerGenerated
+            ? 'Enter a new logical name to update this key.'
+            : 'Change the secret name or enter a new secret value to save.',
       );
       return;
     }
@@ -271,7 +291,7 @@ export function EditSecretDialog({
     submittingRef.current = true;
     try {
       let pqcEncryptedSecret: PqcEncryptedEnvelope | null = null;
-      if (secretPayload !== null) {
+      if (!isExternalBackend && secretPayload !== null) {
         setSealing(true);
         let challengeRes = await apiCall('post', '/crypto/pqc-challenge');
         const pqcKeys = await apiCall('get', '/crypto/pqc-keys');
@@ -291,6 +311,7 @@ export function EditSecretDialog({
         secretId: secret.id,
         body: {
           name: nameChanged ? trimmedName : null,
+          external_ref: externalRefChanged ? trimmedExternalRef : null,
           kek_id: null,
           pqc_encrypted_secret: pqcEncryptedSecret,
           reason: trimmedReason,
@@ -448,7 +469,31 @@ export function EditSecretDialog({
               )}
             </FormField>
 
-            {isServerGenerated ? (
+            {isExternalBackend ? (
+              <FormField
+                id="edit-secret-external-ref"
+                label="External Secret Reference"
+                error={fieldErrors.externalRef}
+                hint={`Stored in ${formatSecretBackendLabel(secret.storage_backend)}. Update the reference pointer here; secret plaintext is never stored in Unbak.`}
+              >
+                {(controlProps) => (
+                  <TextInput
+                    {...controlProps}
+                    type="text"
+                    required
+                    value={externalRef}
+                    onChange={(e) => {
+                      setExternalRef(e.target.value);
+                      if (fieldErrors.externalRef) {
+                        setFieldErrors((prev) => ({ ...prev, externalRef: undefined }));
+                      }
+                      if (serverError) setServerError(null);
+                    }}
+                    className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                  />
+                )}
+              </FormField>
+            ) : isServerGenerated ? (
               <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
                 Key material for <span className="font-medium text-slate-800">{purposeLabel}</span>{' '}
                 is generated on the server and cannot be overwritten manually. You can update the

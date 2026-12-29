@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 pub use unbak_classify::{ColumnRule, ColumnTypeClass, RulePack};
 pub use unbak_core::DestinationNamespaceMode;
-pub use unbak_keys::PqcEncryptedEnvelope;
+pub use unbak_keys::{ExternalBackendHealth, PqcEncryptedEnvelope, SecretStorageBackend};
 pub use unbak_policy::{
     CustomCategoryValue, FakeKind, FiniteF64, GeneralizeMode, IncrementalReplicationMethod,
     IncrementalWriteStrategy, NoMatchFallback, NoiseMode, NullReferenceBehavior,
@@ -1572,10 +1572,16 @@ pub struct SecretRef {
     pub name: String,
     /// Purpose tag (for example `"tokenization"`, `"date_shift"`, `"connection_credential"`).
     pub purpose: String,
-    /// Key-encryption-key identifier that wrapped this secret's DEK.
+    /// Key-encryption-key identifier that wrapped this secret's DEK (empty for external secret references).
     pub kek_id: String,
-    /// Envelope algorithm (for example `"AES-256-GCM"`).
+    /// Envelope algorithm (for example `"AES-256-GCM"`, or `"EXTERNAL"` for external secret references).
     pub algorithm: String,
+    /// Storage backend where secret material resides (`internal_envelope` by default).
+    #[serde(default)]
+    pub storage_backend: SecretStorageBackend,
+    /// Non-sensitive external secret reference pointer (ARN, GCP resource name, Azure URL, or Vault path).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_ref: Option<String>,
     /// Monotonic key version (`>= 1`).
     pub version: u32,
     /// Creator user ID.
@@ -1589,14 +1595,46 @@ pub struct SecretRef {
     pub used_by: Vec<SecretUsageRef>,
 }
 
-/// Non-sensitive KEK metadata returned by `GET /api/keys/metadata` (ADR 0008).
+/// Non-sensitive KEK and external secret backend metadata returned by `GET /api/keys/metadata` (ADR 0008).
 ///
-/// Exposes only the active KEK identifier so clients can prefill or inspect the default KEK
-/// without ever exposing raw key material.
+/// Exposes only the active KEK identifier and external secret store health status so clients can
+/// prefill defaults or check configured backends without ever exposing raw key material.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct KeyMetadataResponse {
     /// Identifier of the server's currently active external KEK.
     pub active_kek_id: String,
+    /// Non-sensitive configuration and health status for supported external secret store backends.
+    #[serde(default)]
+    pub external_backends: Vec<ExternalBackendHealth>,
+}
+
+/// Request body for `POST /api/keys/validate-external-ref` to validate reference syntax and read
+/// access before saving an external secret reference.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ValidateExternalSecretRefRequest {
+    /// Target external secret store backend.
+    pub storage_backend: SecretStorageBackend,
+    /// Provider-specific external secret reference pointer (ARN, GCP resource name, Azure URL, or Vault path).
+    pub external_ref: String,
+}
+
+/// Non-sensitive response returned by `POST /api/keys/validate-external-ref`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ValidateExternalSecretRefResponse {
+    /// `true` only when both reference syntax and read access succeeded.
+    pub valid: bool,
+    /// `true` when the reference matches the target provider's syntax rules.
+    pub syntax_valid: bool,
+    /// `true` when the configured external backend confirmed read access (plaintext immediately zeroized).
+    pub readable: bool,
+    /// Target external secret store backend.
+    pub storage_backend: SecretStorageBackend,
+    /// Redacted status or diagnostic message (never contains secret plaintext).
+    pub message: String,
+    /// Optional actionable remediation hint for permissions or path format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
 }
 
 /// Request body for `POST /api/keys` to register an envelope-encrypted key or secret.
@@ -1613,6 +1651,12 @@ pub struct CreateSecretRequest {
     /// When omitted, `null`, or blank, defaults to the server's active KEK ID.
     #[serde(default)]
     pub kek_id: Option<String>,
+    /// Target storage backend (`internal_envelope` by default, or an external secret store).
+    #[serde(default)]
+    pub storage_backend: SecretStorageBackend,
+    /// External secret reference pointer required when `storage_backend` is not `internal_envelope`.
+    #[serde(default)]
+    pub external_ref: Option<String>,
     /// Optional hex-encoded ciphertext (when uploading an encrypted secret; omitted to generate a key).
     #[serde(default)]
     pub ciphertext_hex: Option<String>,
@@ -1634,6 +1678,8 @@ impl fmt::Debug for CreateSecretRequest {
             .field("name", &self.name)
             .field("purpose", &self.purpose)
             .field("kek_id", &self.kek_id)
+            .field("storage_backend", &self.storage_backend)
+            .field("external_ref", &self.external_ref)
             .field("ciphertext_hex", &"<redacted>")
             .field("wrapped_dek_hex", &"<redacted>")
             .field(
@@ -1655,6 +1701,12 @@ pub struct UpdateSecretRequest {
     /// Optional target KEK identifier used to wrap the DEK.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kek_id: Option<String>,
+    /// Optional updated external secret storage backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_backend: Option<SecretStorageBackend>,
+    /// Optional updated external secret reference pointer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_ref: Option<String>,
     /// Optional FIPS 203 `ML-KEM-768 + AES-256-GCM` encapsulated replacement credential sealed in
     /// the browser against `GET /api/crypto/pqc-keys` (`credential_kem`) using a single-use
     /// challenge from `POST /api/crypto/pqc-challenge` with AAD
@@ -1672,6 +1724,8 @@ impl fmt::Debug for UpdateSecretRequest {
         f.debug_struct("UpdateSecretRequest")
             .field("name", &self.name)
             .field("kek_id", &self.kek_id)
+            .field("storage_backend", &self.storage_backend)
+            .field("external_ref", &self.external_ref)
             .field(
                 "pqc_encrypted_secret",
                 &self.pqc_encrypted_secret.as_ref().map(|e| &e.key_id),
@@ -7751,8 +7805,22 @@ pub struct LeaseProbeJobRequest {
     pub lease_ttl_secs: Option<i64>,
 }
 
+/// Non-sensitive external secret pointer delivered to `unbak-worker` inside a [`LeasedProbeJob`]
+/// so the worker resolves credentials directly from the external secret store into zeroizing memory.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExternalSecretLeaseRef {
+    /// Logical secret ID.
+    pub secret_id: Uuid,
+    /// Secret purpose tag enforced by the worker before resolution.
+    pub purpose: String,
+    /// External secret store backend.
+    pub storage_backend: SecretStorageBackend,
+    /// External secret reference pointer (ARN, GCP resource name, Azure URL, or Vault path).
+    pub external_ref: String,
+}
+
 /// A leased probe job paired with its non-secret target specification and optional KEK-wrapped
-/// secret envelope (never plaintext; ADR 0008).
+/// secret envelope or external secret reference pointer (never plaintext; ADR 0008).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LeasedProbeJob {
     /// Leased probe job metadata.
@@ -7763,15 +7831,25 @@ pub struct LeasedProbeJob {
     /// Workers unwrap this envelope into zeroizing `SecretBytes` and drop it immediately after use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrapped_secret: Option<unbak_keys::WrappedSecret>,
+    /// Optional external secret reference pointer required for this probe job.
+    /// Workers resolve this pointer directly from the external secret store into zeroizing `SecretBytes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_secret: Option<ExternalSecretLeaseRef>,
     /// Optional KEK-wrapped SSH tunnel credential envelope required when SSH tunneling is enabled.
     /// Workers unwrap this envelope into zeroizing `SecretBytes` and drop it immediately after use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrapped_ssh_tunnel_secret: Option<unbak_keys::WrappedSecret>,
+    /// Optional external secret reference pointer for SSH tunnel credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_ssh_tunnel_secret: Option<ExternalSecretLeaseRef>,
     /// Optional KEK-wrapped TLS client certificate and private key payload (`tls_client_cert`
     /// purpose) for PostgreSQL mTLS probes. Workers unwrap into zeroizing `SecretBytes` and drop
     /// immediately after building the per-probe TLS client configuration (ADR 0008).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrapped_tls_secret: Option<unbak_keys::WrappedSecret>,
+    /// Optional external secret reference pointer for PostgreSQL mTLS client certificates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_tls_secret: Option<ExternalSecretLeaseRef>,
 }
 
 /// Response returned by `POST /api/worker/probes/lease`.
@@ -8784,6 +8862,8 @@ mod tests {
         assert!(!resp_dbg.contains("unbak_pqt_CANARY_999"));
 
         let secret_req = CreateSecretRequest {
+            storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+            external_ref: None,
             name: "k1".to_owned(),
             purpose: "tokenization".to_owned(),
             kek_id: Some("kek-1".to_owned()),

@@ -22,7 +22,7 @@ use unbak_core::{
     BudgetPermit, ByteBudget, CheckpointTracker, CommitInfo, Ctx, Error, MAX_BUDGET_CAPACITY,
     Partition, PartitionCheckpoint, SendableBatchStream, Sink, Source, StageHandle, Transform,
 };
-use unbak_keys::KekProvider;
+use unbak_keys::{ExternalSecretStoreRegistry, KekProvider};
 use unbak_server::models::{
     LeasedWork, PartitionWriteManifest, PushPartitionLogItem, ReportedLineageEdge, RunLogLevel,
 };
@@ -89,6 +89,9 @@ pub struct WorkerConfig {
     /// Optional KEK provider used by worker-side authenticated probes to unwrap KEK-protected
     /// credential envelopes (ADR 0008).
     pub kek_provider: Option<Arc<dyn KekProvider>>,
+    /// Registry of configured external secret store backends (AWS Secrets Manager, GCP Secret
+    /// Manager, Azure Key Vault, `HashiCorp` Vault) used to resolve external secret references.
+    pub external_secret_stores: Arc<ExternalSecretStoreRegistry>,
     /// Network SSRF policy enforced by worker-side authenticated probes.
     pub probe_policy: ProbePolicy,
     /// Per-worker concurrency cap for active probe executions.
@@ -113,6 +116,10 @@ impl fmt::Debug for WorkerConfig {
             .field("poll_interval", &self.poll_interval)
             .field("allowed_backup_dir", &self.allowed_backup_dir)
             .field("has_kek_provider", &self.kek_provider.is_some())
+            .field(
+                "has_external_secret_stores",
+                &!self.external_secret_stores.is_empty(),
+            )
             .field("probe_policy", &self.probe_policy)
             .field("max_concurrent_probes", &self.max_concurrent_probes)
             .field(
@@ -137,6 +144,7 @@ impl WorkerConfig {
             poll_interval: Duration::from_millis(250),
             allowed_backup_dir: None,
             kek_provider: None,
+            external_secret_stores: Arc::new(ExternalSecretStoreRegistry::new()),
             probe_policy: ProbePolicy::strict(),
             max_concurrent_probes: DEFAULT_MAX_CONCURRENT_PROBES,
             discovery_table_concurrency: None,
@@ -2084,7 +2092,8 @@ impl WorkerRunner {
             self.config.probe_policy,
             self.config.allowed_backup_dir.clone(),
             self.config.max_concurrent_probes,
-        );
+        )
+        .with_external_secret_stores(Arc::clone(&self.config.external_secret_stores));
         let mut completed = 0usize;
         let mut state = PollLoopState::new(
             &self.config.worker_id,

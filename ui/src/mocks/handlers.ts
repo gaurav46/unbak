@@ -123,6 +123,7 @@ import type {
   PostJobScriptExecution,
   PostJobScriptInput,
   PqcEncryptedEnvelope,
+  ValidateExternalSecretRefRequest,
   PreviewRow,
   PreviewRowCell,
   PreviewSamplePair,
@@ -6092,7 +6093,88 @@ export const handlers: HttpHandler[] = [
   // --- envelope-encrypted keys & secrets (ADR 0008) -------------------------------------------
   route('get', '/keys/metadata', ({ caller }) => {
     requireAnyPermission(caller, ['keys:read', 'keys:manage']);
-    return { active_kek_id: 'kek-primary-2026' };
+    return {
+      active_kek_id: 'kek-primary-2026',
+      external_backends: [
+        {
+          backend: 'aws_secrets_manager' as const,
+          label: 'AWS Secrets Manager',
+          configured: true,
+          healthy: true,
+          message: 'Configured via AWS Secrets Manager (us-east-1)',
+        },
+        {
+          backend: 'gcp_secret_manager' as const,
+          label: 'Google Cloud Secret Manager',
+          configured: false,
+          healthy: false,
+          message: 'Not configured',
+        },
+        {
+          backend: 'azure_key_vault' as const,
+          label: 'Azure Key Vault',
+          configured: false,
+          healthy: false,
+          message: 'Not configured',
+        },
+        {
+          backend: 'hashicorp_vault' as const,
+          label: 'HashiCorp Vault',
+          configured: true,
+          healthy: true,
+          message: 'Configured via HashiCorp Vault KV v2',
+        },
+      ],
+    };
+  }),
+  route('post', '/keys/validate-external-ref', async ({ request, caller }) => {
+    requirePermission(caller, 'keys:manage');
+    const body = await jsonBody<ValidateExternalSecretRefRequest>(request);
+    const backend = body.storage_backend;
+    const ref = body.external_ref?.trim() ?? '';
+    if (backend === 'internal_envelope') {
+      throw validation('storage_backend must be an external secret store backend');
+    }
+    if (!ref || ref.includes(' ')) {
+      return {
+        storage_backend: backend,
+        valid: false,
+        syntax_valid: false,
+        readable: false,
+        message: 'External secret reference must be non-empty and contain no spaces.',
+        hint: 'Check the reference format required by the selected secret manager provider.',
+      };
+    }
+    const isConfigured = backend === 'aws_secrets_manager' || backend === 'hashicorp_vault';
+    if (!isConfigured) {
+      return {
+        storage_backend: backend,
+        valid: false,
+        syntax_valid: true,
+        readable: false,
+        message: `${backend} is not configured on this server`,
+        hint: 'Configure the external secret backend environment variables or Helm values.',
+      };
+    }
+    if (ref.includes('denied')) {
+      return {
+        storage_backend: backend,
+        valid: false,
+        syntax_valid: true,
+        readable: false,
+        message: 'Access denied reading from external secret store',
+        hint: 'Grant read-only secret access to the Unbak workload identity.',
+      };
+    }
+    const label = backend === 'aws_secrets_manager' ? 'AWS Secrets Manager' : 'HashiCorp Vault';
+    return {
+      storage_backend: backend,
+      valid: true,
+      syntax_valid: true,
+      readable: true,
+      message: `Read access verified against ${label} — Unbak can resolve this reference at runtime without storing secret bytes.`,
+      hint: null,
+    };
   }),
   route('get', '/keys', ({ caller }) => {
     requirePermission(caller, 'keys:read');
@@ -6109,45 +6191,71 @@ export const handlers: HttpHandler[] = [
       const body = await jsonBody<CreateSecretRequest>(request);
       const name = body.name?.trim() ?? '';
       const purpose = body.purpose?.trim() ?? '';
-      const kekId = body.kek_id?.trim() || 'kek-primary-2026';
+      const storageBackend = body.storage_backend ?? 'internal_envelope';
+      const externalRef = body.external_ref?.trim() || null;
+      const isExternal = storageBackend !== 'internal_envelope';
+      const kekId = isExternal ? '' : body.kek_id?.trim() || 'kek-primary-2026';
       if (!name || !purpose) {
         throw validation('secret name and purpose must be non-empty');
       }
       const hasPqc = body.pqc_encrypted_secret != null;
       const hasCt = body.ciphertext_hex != null;
       const hasDek = body.wrapped_dek_hex != null;
-      if (hasPqc && (hasCt || hasDek)) {
-        throw validation(
-          'pqc_encrypted_secret cannot be combined with ciphertext_hex or wrapped_dek_hex',
-        );
-      }
-      if (hasCt !== hasDek) {
-        throw validation(
-          'ciphertext_hex and wrapped_dek_hex must either both be provided or both be omitted',
-        );
-      }
-      if (body.pqc_encrypted_secret != null) {
-        const { password: plaintext } = await resolvePasswordInput(
-          `keys.create:${name}:${purpose}`,
-          body.pqc_encrypted_secret,
-          null,
-        );
-        if (!plaintext) {
-          throw validation('decrypted secret value must be non-empty');
+      if (isExternal) {
+        if (['tokenization', 'date_shift', 'fake_seed'].includes(purpose)) {
+          throw validation(
+            `secret purpose \`${purpose}\` must use internal_envelope storage (ADR 0008)`,
+          );
         }
-      }
-      const hexRe = /^[0-9a-fA-F]+$/;
-      if (
-        body.ciphertext_hex != null &&
-        (body.ciphertext_hex.length % 2 !== 0 || !hexRe.test(body.ciphertext_hex))
-      ) {
-        throw validation('invalid hex ciphertext');
-      }
-      if (
-        body.wrapped_dek_hex != null &&
-        (body.wrapped_dek_hex.length % 2 !== 0 || !hexRe.test(body.wrapped_dek_hex))
-      ) {
-        throw validation('invalid hex wrapped_dek');
+        if (hasPqc || hasCt || hasDek) {
+          throw validation(
+            'external secret references cannot include pqc_encrypted_secret, ciphertext_hex, or wrapped_dek_hex',
+          );
+        }
+        if (!externalRef) {
+          throw validation(
+            'external_ref must be provided when storage_backend is an external secret store',
+          );
+        }
+      } else {
+        if (externalRef) {
+          throw validation(
+            'external_ref is only allowed when storage_backend is an external secret store',
+          );
+        }
+        if (hasPqc && (hasCt || hasDek)) {
+          throw validation(
+            'pqc_encrypted_secret cannot be combined with ciphertext_hex or wrapped_dek_hex',
+          );
+        }
+        if (hasCt !== hasDek) {
+          throw validation(
+            'ciphertext_hex and wrapped_dek_hex must either both be provided or both be omitted',
+          );
+        }
+        if (body.pqc_encrypted_secret != null) {
+          const { password: plaintext } = await resolvePasswordInput(
+            `keys.create:${name}:${purpose}`,
+            body.pqc_encrypted_secret,
+            null,
+          );
+          if (!plaintext) {
+            throw validation('decrypted secret value must be non-empty');
+          }
+        }
+        const hexRe = /^[0-9a-fA-F]+$/;
+        if (
+          body.ciphertext_hex != null &&
+          (body.ciphertext_hex.length % 2 !== 0 || !hexRe.test(body.ciphertext_hex))
+        ) {
+          throw validation('invalid hex ciphertext');
+        }
+        if (
+          body.wrapped_dek_hex != null &&
+          (body.wrapped_dek_hex.length % 2 !== 0 || !hexRe.test(body.wrapped_dek_hex))
+        ) {
+          throw validation('invalid hex wrapped_dek');
+        }
       }
       if (state.secrets.some((s) => s.name === name)) {
         throw conflict(`secret "${name}" already exists`);
@@ -6156,8 +6264,10 @@ export const handlers: HttpHandler[] = [
         id: nextMockId(MOCK_ID_KIND.secret),
         name,
         purpose,
+        storage_backend: storageBackend,
+        external_ref: isExternal ? externalRef : null,
         kek_id: kekId,
-        algorithm: 'AES-256-GCM',
+        algorithm: isExternal ? 'EXTERNAL' : 'AES-256-GCM',
         version: 1,
         created_by: caller.id,
         created_at: new Date().toISOString(),
@@ -6197,6 +6307,11 @@ export const handlers: HttpHandler[] = [
     }
     const secret = state.secrets.find((s) => s.id === params.id);
     if (!secret) throw notFound('secret', params.id ?? '');
+    if (secret.storage_backend && secret.storage_backend !== 'internal_envelope') {
+      throw validation(
+        'external secret references are rotated in the external secret store, not via Unbak KEK rotation',
+      );
+    }
     secret.kek_id = body.kek_id.trim();
     secret.version += 1;
     secret.rotated_at = new Date().toISOString();

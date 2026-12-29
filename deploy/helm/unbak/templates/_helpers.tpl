@@ -377,6 +377,33 @@ Validate worker authentication mode and numeric CLI arguments at render time:
 {{- end }}
 
 {{/*
+Compute cloud workload identity annotations for the server ServiceAccount.
+*/}}
+{{- define "unbak.server.workloadIdentityAnnotations" -}}
+{{- $merged := dict -}}
+{{- with .Values.commonAnnotations -}}
+  {{- $merged = merge $merged (deepCopy .) -}}
+{{- end -}}
+{{- with .Values.server.serviceAccount.annotations -}}
+  {{- $merged = merge $merged (deepCopy .) -}}
+{{- end -}}
+{{- with .Values.externalSecretStores -}}
+  {{- if and .awsSecretsManager .awsSecretsManager.enabled .awsSecretsManager.awsRoleArn -}}
+    {{- $_ := set $merged "eks.amazonaws.com/role-arn" .awsSecretsManager.awsRoleArn -}}
+  {{- end -}}
+  {{- if and .gcpSecretManager .gcpSecretManager.enabled .gcpSecretManager.gcpServiceAccount -}}
+    {{- $_ := set $merged "iam.gke.io/gcp-service-account" .gcpSecretManager.gcpServiceAccount -}}
+  {{- end -}}
+  {{- if and .azureKeyVault .azureKeyVault.enabled .azureKeyVault.azureClientId -}}
+    {{- $_ := set $merged "azure.workload.identity/client-id" .azureKeyVault.azureClientId -}}
+  {{- end -}}
+{{- end -}}
+{{- if $merged -}}
+{{ toYaml $merged }}
+{{- end -}}
+{{- end }}
+
+{{/*
 Compute cloud workload identity annotations for the worker ServiceAccount.
 */}}
 {{- define "unbak.worker.workloadIdentityAnnotations" -}}
@@ -387,6 +414,17 @@ Compute cloud workload identity annotations for the worker ServiceAccount.
 {{- end -}}
 {{- with .Values.worker.serviceAccount.annotations -}}
   {{- $merged = merge $merged (deepCopy .) -}}
+{{- end -}}
+{{- with .Values.externalSecretStores -}}
+  {{- if and .awsSecretsManager .awsSecretsManager.enabled .awsSecretsManager.awsRoleArn -}}
+    {{- $_ := set $merged "eks.amazonaws.com/role-arn" .awsSecretsManager.awsRoleArn -}}
+  {{- end -}}
+  {{- if and .gcpSecretManager .gcpSecretManager.enabled .gcpSecretManager.gcpServiceAccount -}}
+    {{- $_ := set $merged "iam.gke.io/gcp-service-account" .gcpSecretManager.gcpServiceAccount -}}
+  {{- end -}}
+  {{- if and .azureKeyVault .azureKeyVault.enabled .azureKeyVault.azureClientId -}}
+    {{- $_ := set $merged "azure.workload.identity/client-id" .azureKeyVault.azureClientId -}}
+  {{- end -}}
 {{- end -}}
 {{- if $wi.awsRoleArn -}}
   {{- $_ := set $merged "eks.amazonaws.com/role-arn" $wi.awsRoleArn -}}
@@ -399,6 +437,105 @@ Compute cloud workload identity annotations for the worker ServiceAccount.
 {{- end -}}
 {{- if $merged -}}
 {{ toYaml $merged }}
+{{- end -}}
+{{- end }}
+
+{{/*
+Environment variables for optional external secret store backends.
+*/}}
+{{- define "unbak.externalSecretStores.env" -}}
+{{- with .Values.externalSecretStores -}}
+{{- if and .awsSecretsManager .awsSecretsManager.enabled }}
+{{- if .awsSecretsManager.region }}
+- name: UNBAK_AWS_SECRETS_REGION
+  value: {{ .awsSecretsManager.region | quote }}
+{{- end }}
+{{- if .awsSecretsManager.endpoint }}
+- name: UNBAK_AWS_SECRETS_ENDPOINT
+  value: {{ .awsSecretsManager.endpoint | quote }}
+{{- end }}
+{{- end }}
+{{- if and .gcpSecretManager .gcpSecretManager.enabled }}
+- name: UNBAK_GCP_SECRETS_ENABLED
+  value: "true"
+{{- if .gcpSecretManager.endpoint }}
+- name: UNBAK_GCP_SECRETS_ENDPOINT
+  value: {{ .gcpSecretManager.endpoint | quote }}
+{{- end }}
+{{- if .gcpSecretManager.tokenFile }}
+- name: UNBAK_GCP_SECRETS_TOKEN_FILE
+  value: {{ .gcpSecretManager.tokenFile | quote }}
+{{- end }}
+{{- end }}
+{{- if and .azureKeyVault .azureKeyVault.enabled }}
+- name: UNBAK_AZURE_KEYVAULT_ENABLED
+  value: "true"
+{{- if .azureKeyVault.vaultUrl }}
+- name: UNBAK_AZURE_KEYVAULT_VAULT_URL
+  value: {{ .azureKeyVault.vaultUrl | quote }}
+{{- end }}
+{{- if .azureKeyVault.tokenFile }}
+- name: UNBAK_AZURE_KEYVAULT_TOKEN_FILE
+  value: {{ .azureKeyVault.tokenFile | quote }}
+{{- end }}
+{{- end }}
+{{- if and .hashicorpVault .hashicorpVault.enabled }}
+{{- if .hashicorpVault.addr }}
+- name: UNBAK_VAULT_ADDR
+  value: {{ .hashicorpVault.addr | quote }}
+{{- end }}
+{{- if .hashicorpVault.namespace }}
+- name: UNBAK_VAULT_NAMESPACE
+  value: {{ .hashicorpVault.namespace | quote }}
+{{- end }}
+{{- if .hashicorpVault.kvVersion }}
+- name: UNBAK_VAULT_KV_VERSION
+  value: {{ .hashicorpVault.kvVersion | quote }}
+{{- end }}
+{{- if .hashicorpVault.kubernetesRole }}
+- name: UNBAK_VAULT_K8S_ROLE
+  value: {{ .hashicorpVault.kubernetesRole | quote }}
+{{- end }}
+{{- if .hashicorpVault.kubernetesMount }}
+- name: UNBAK_VAULT_K8S_MOUNT
+  value: {{ .hashicorpVault.kubernetesMount | quote }}
+{{- end }}
+{{- if .hashicorpVault.existingTokenSecretName }}
+- name: UNBAK_VAULT_TOKEN_FILE
+  value: {{ clean .hashicorpVault.tokenMountPath | quote }}
+{{- end }}
+{{- end }}
+{{- end -}}
+{{- end }}
+
+{{/*
+Optional volumeMounts for external secret store auth tokens (e.g. HashiCorp Vault).
+*/}}
+{{- define "unbak.externalSecretStores.volumeMounts" -}}
+{{- with .Values.externalSecretStores -}}
+{{- if and .hashicorpVault .hashicorpVault.enabled .hashicorpVault.existingTokenSecretName }}
+- name: vault-token
+  mountPath: {{ dir (clean .hashicorpVault.tokenMountPath) | quote }}
+  readOnly: true
+{{- end }}
+{{- end -}}
+{{- end }}
+
+{{/*
+Optional volumes for external secret store auth tokens (e.g. HashiCorp Vault).
+*/}}
+{{- define "unbak.externalSecretStores.volumes" -}}
+{{- with .Values.externalSecretStores -}}
+{{- if and .hashicorpVault .hashicorpVault.enabled .hashicorpVault.existingTokenSecretName }}
+- name: vault-token
+  secret:
+    secretName: {{ .hashicorpVault.existingTokenSecretName | quote }}
+    defaultMode: {{ default 288 .hashicorpVault.defaultMode }}
+    optional: false
+    items:
+      - key: {{ default "token" .hashicorpVault.tokenSecretKey | quote }}
+        path: {{ base (clean .hashicorpVault.tokenMountPath) | quote }}
+{{- end }}
 {{- end -}}
 {{- end }}
 

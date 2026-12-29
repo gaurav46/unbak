@@ -245,10 +245,13 @@ export type PqcPublicKeysResponse = Schemas['PqcPublicKeysResponse'];
 export type RotatePqcKeysRequest = Schemas['RotatePqcKeysRequest'];
 
 export type SecretUsageRef = Schemas['SecretUsageRef'];
+export type SecretStorageBackend = Schemas['SecretStorageBackend'];
 export type SecretRef = Schemas['SecretRef'];
 export type CreateSecretRequest = Schemas['CreateSecretRequest'];
 export type UpdateSecretRequest = Schemas['UpdateSecretRequest'];
 export type RotateSecretRequest = Schemas['RotateSecretRequest'];
+export type ValidateExternalSecretRefRequest = Schemas['ValidateExternalSecretRefRequest'];
+export type ValidateExternalSecretRefResponse = Schemas['ValidateExternalSecretRefResponse'];
 
 export type AuditEntry = Schemas['AuditEntry'];
 

@@ -4834,11 +4834,16 @@ async fn keys_metadata_rbac_and_optional_kek_id_defaulting() {
             send_json(&h.app, Method::GET, "/api/keys/metadata", Some(tok), None).await;
         assert_eq!(st, StatusCode::OK);
         let obj = meta.as_object().expect("KeyMetadataResponse object");
-        assert_eq!(obj.len(), 1, "metadata must expose only active_kek_id");
+        assert_eq!(
+            obj.len(),
+            2,
+            "metadata must expose only active_kek_id and external_backends"
+        );
         assert_eq!(
             obj.get("active_kek_id").and_then(Value::as_str),
             Some("default")
         );
+        assert!(obj.get("external_backends").is_some_and(Value::is_array));
     }
 
     // Custom role with ONLY keys:manage (without keys:read) -> 200.
@@ -4944,7 +4949,17 @@ async fn keys_metadata_rbac_and_optional_kek_id_defaulting() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(meta, json!({ "active_kek_id": "dev-kek-01" }));
+    let obj = meta.as_object().expect("KeyMetadataResponse object");
+    assert_eq!(
+        obj.len(),
+        2,
+        "metadata must expose only active_kek_id and external_backends"
+    );
+    assert_eq!(
+        obj.get("active_kek_id").and_then(Value::as_str),
+        Some("dev-kek-01")
+    );
+    assert!(obj.get("external_backends").is_some_and(Value::is_array));
     assert!(
         !meta.to_string().contains(&synthetic_key_hex),
         "KEK material must never appear in metadata response"

@@ -773,6 +773,81 @@ describe('LeafTransformParamsEditor', () => {
       expect(document.activeElement).not.toBe(screen.getByRole('button', { name: 'Close drawer' }));
       expect(document.activeElement).not.toBe(document.body);
     });
+
+    it('flags invalid categorical partition_by chips inline while keeping hidden columns valid and clears alert on removal', async () => {
+      const user = userEvent.setup();
+      const columns: readonly TableColumnOption[] = [
+        { name: 'diagnosis_code', dataType: 'utf8', action: 'categorical' },
+        { name: 'department', dataType: 'utf8', action: 'keep' },
+        { name: 'hidden_region', dataType: 'utf8' },
+        { name: 'dropped_col', dataType: 'utf8', action: 'drop' },
+        { name: 'fake_col', dataType: 'utf8', action: 'fake' },
+      ];
+
+      function ControlledHarness() {
+        const [params, setParams] = useState<TransformParams | null>({
+          partition_by: [
+            'department',
+            'hidden_region',
+            'diagnosis_code',
+            'ghost_col',
+            'dropped_col',
+            'fake_col',
+          ],
+        });
+        return (
+          <LeafTransformParamsEditor
+            action="categorical"
+            params={params}
+            editable
+            maxKeepLast={4}
+            draftSourceKey="cat-invalid-chips"
+            tableColumns={columns}
+            currentColumnName="diagnosis_code"
+            onChange={setParams}
+          />
+        );
+      }
+
+      render(<ControlledHarness />);
+
+      const list = screen.getByRole('list', { name: 'Selected partition columns' });
+      const items = within(list).getAllByRole('listitem');
+      expect(items).toHaveLength(6);
+
+      // Keep and hidden columns stay valid (indigo).
+      expect(items[0]).not.toHaveAttribute('data-invalid');
+      expect(items[0]?.className).toContain('border-indigo-200');
+      expect(items[1]).not.toHaveAttribute('data-invalid');
+      expect(items[1]?.className).toContain('border-indigo-200');
+
+      // Self-reference, missing catalog column, drop, and fake are flagged invalid (rose).
+      for (const invalidItem of items.slice(2)) {
+        expect(invalidItem).toHaveAttribute('data-invalid', 'true');
+        expect(invalidItem.className).toContain('border-rose-300');
+      }
+
+      const addSelect = screen.getByRole('combobox', { name: 'Partition by' });
+      expect(addSelect).toHaveAttribute('aria-invalid', 'true');
+
+      const alert = screen.getByTestId('categorical-partition-by-error');
+      expect(alert).toHaveAttribute('role', 'alert');
+      expect(alert).toHaveTextContent(/diagnosis_code.*cannot partition itself/i);
+      expect(alert).toHaveTextContent(/ghost_col.*unknown or not listed/i);
+      expect(alert).toHaveTextContent(/dropped_col.*dropped/i);
+      expect(alert).toHaveTextContent(/fake_col.*uses fake/i);
+
+      await user.click(
+        screen.getByRole('button', { name: 'Remove partition column diagnosis_code' }),
+      );
+      await user.click(screen.getByRole('button', { name: 'Remove partition column ghost_col' }));
+      await user.click(screen.getByRole('button', { name: 'Remove partition column dropped_col' }));
+      await user.click(screen.getByRole('button', { name: 'Remove partition column fake_col' }));
+
+      expect(screen.queryByTestId('categorical-partition-by-error')).not.toBeInTheDocument();
+      expect(addSelect).not.toHaveAttribute('aria-invalid');
+      expect(within(list).getAllByRole('listitem')).toHaveLength(2);
+    });
   });
 
   describe('continuous', () => {
@@ -876,6 +951,77 @@ describe('LeafTransformParamsEditor', () => {
       expect(previewCard).toHaveTextContent('0.74');
       expect(previewCard).toHaveTextContent('1 partition suppressed below min partition size.');
       expect(previewCard).toHaveTextContent('No raw source rows shown.');
+    });
+
+    it('flags invalid continuous partition_by chips inline while keeping hidden columns valid and clears alert on removal', async () => {
+      const user = userEvent.setup();
+      const columns: readonly TableColumnOption[] = [
+        { name: 'salary', dataType: 'decimal(12,2)', action: 'continuous' },
+        { name: 'department', dataType: 'utf8', action: 'keep' },
+        { name: 'hidden_region', dataType: 'utf8' },
+        { name: 'dropped_col', dataType: 'utf8', action: 'drop' },
+        { name: 'fake_col', dataType: 'utf8', action: 'fake' },
+      ];
+
+      function ControlledHarness() {
+        const [params, setParams] = useState<TransformParams | null>({
+          partition_by: [
+            'department',
+            'hidden_region',
+            'salary',
+            'ghost_col',
+            'dropped_col',
+            'fake_col',
+          ],
+        });
+        return (
+          <LeafTransformParamsEditor
+            action="continuous"
+            params={params}
+            editable
+            maxKeepLast={4}
+            draftSourceKey="cont-invalid-chips"
+            tableColumns={columns}
+            currentColumnName="salary"
+            onChange={setParams}
+          />
+        );
+      }
+
+      render(<ControlledHarness />);
+
+      const list = screen.getByRole('list', { name: 'Selected partition columns' });
+      const items = within(list).getAllByRole('listitem');
+      expect(items).toHaveLength(6);
+
+      expect(items[0]).not.toHaveAttribute('data-invalid');
+      expect(items[0]?.className).toContain('border-indigo-200');
+      expect(items[1]).not.toHaveAttribute('data-invalid');
+      expect(items[1]?.className).toContain('border-indigo-200');
+
+      for (const invalidItem of items.slice(2)) {
+        expect(invalidItem).toHaveAttribute('data-invalid', 'true');
+        expect(invalidItem.className).toContain('border-rose-300');
+      }
+
+      const addSelect = screen.getByRole('combobox', { name: 'Partition by' });
+      expect(addSelect).toHaveAttribute('aria-invalid', 'true');
+
+      const alert = screen.getByTestId('continuous-partition-by-error');
+      expect(alert).toHaveAttribute('role', 'alert');
+      expect(alert).toHaveTextContent(/salary.*cannot partition itself/i);
+      expect(alert).toHaveTextContent(/ghost_col.*unknown or not listed/i);
+      expect(alert).toHaveTextContent(/dropped_col.*dropped/i);
+      expect(alert).toHaveTextContent(/fake_col.*uses fake/i);
+
+      await user.click(screen.getByRole('button', { name: 'Remove partition column salary' }));
+      await user.click(screen.getByRole('button', { name: 'Remove partition column ghost_col' }));
+      await user.click(screen.getByRole('button', { name: 'Remove partition column dropped_col' }));
+      await user.click(screen.getByRole('button', { name: 'Remove partition column fake_col' }));
+
+      expect(screen.queryByTestId('continuous-partition-by-error')).not.toBeInTheDocument();
+      expect(addSelect).not.toHaveAttribute('aria-invalid');
+      expect(within(list).getAllByRole('listitem')).toHaveLength(2);
     });
   });
 
@@ -1049,6 +1195,7 @@ describe('LeafTransformParamsEditor', () => {
         purpose: 'tokenization',
         algorithm: 'hmac-sha256',
         kek_id: 'kek-1',
+        storage_backend: 'internal_envelope',
         version: 1,
         created_at: '2026-01-01T00:00:00Z',
         used_by: [],

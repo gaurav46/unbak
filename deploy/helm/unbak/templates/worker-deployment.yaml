@@ -29,7 +29,7 @@ spec:
     metadata:
       labels:
         {{- include "unbak.worker.labels" . | nindent 8 }}
-        {{- if .Values.sinks.objectStore.workloadIdentity.azureClientId }}
+        {{- if or .Values.sinks.objectStore.workloadIdentity.azureClientId (and .Values.externalSecretStores .Values.externalSecretStores.azureKeyVault .Values.externalSecretStores.azureKeyVault.enabled .Values.externalSecretStores.azureKeyVault.azureClientId) }}
         azure.workload.identity/use: "true"
         {{- end }}
         {{- with .Values.worker.podLabels }}
@@ -112,6 +112,10 @@ spec:
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: {{ .Values.tracing.otlpEndpoint | quote }}
             {{- end }}
+            {{- $extEnv := include "unbak.externalSecretStores.env" . }}
+            {{- if $extEnv }}
+            {{- $extEnv | nindent 12 }}
+            {{- end }}
             {{- with .Values.worker.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -124,6 +128,10 @@ spec:
             - name: worker-auth
               mountPath: {{ dir (clean .Values.worker.auth.mountPath) | quote }}
               readOnly: true
+            {{- $extMounts := include "unbak.externalSecretStores.volumeMounts" . }}
+            {{- if $extMounts }}
+            {{- $extMounts | nindent 12 }}
+            {{- end }}
             - name: scratch
               mountPath: {{ .Values.worker.ephemeralScratch.mountPath | quote }}
       volumes:
@@ -143,6 +151,10 @@ spec:
             items:
               - key: {{ include "unbak.worker.authSecretKey" . | quote }}
                 path: {{ base (clean .Values.worker.auth.mountPath) | quote }}
+        {{- $extVols := include "unbak.externalSecretStores.volumes" . }}
+        {{- if $extVols }}
+        {{- $extVols | nindent 8 }}
+        {{- end }}
         - name: scratch
           emptyDir:
             sizeLimit: {{ .Values.worker.ephemeralScratch.sizeLimit }}

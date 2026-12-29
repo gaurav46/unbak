@@ -81,6 +81,9 @@ fn make_lease(
 ) -> LeasedProbeJob {
     let now = Timestamp::now();
     LeasedProbeJob {
+        external_secret: None,
+        external_ssh_tunnel_secret: None,
+        external_tls_secret: None,
         job: ProbeJob {
             id: Uuid::new_v4(),
             target_kind,
