@@ -14,11 +14,13 @@ use crate::error::{PolicyError, Result};
 use crate::model::{
     AlgebraicNullPolicy, ClassificationLabel, ColumnRule, CsvIndexMaskRule, DivisionByZeroBehavior,
     EmptyGroupFallback, EntityBinding, EntityType, EnvironmentTag, FakeKind, GeneralizeMode,
-    IncrementalReplicationMethod, IncrementalTableConfig, IncrementalWriteStrategy,
-    NoMatchFallback, NullReferenceBehavior, ParseErrorFallback, PathMaskRule, PolicySpec,
-    PolicyState, RegexMaskRule, RowRule, TableMode, TablePolicy, WalDeleteMode,
+    GeoRole, IncrementalReplicationMethod, IncrementalTableConfig, IncrementalWriteStrategy,
+    MAX_GEO_GRID_SIZE_KM, MAX_GEO_MIN_CELL_COUNT, MIN_GEO_GRID_SIZE_KM, NoMatchFallback,
+    NullReferenceBehavior, ParseErrorFallback, PathMaskRule, PolicySpec, PolicyState,
+    RegexMaskRule, RowRule, TableMode, TablePolicy, WalDeleteMode, is_lower_env_geo_allowed,
     validate_continuous_dp_params, validate_custom_categories, validate_email_domain,
-    validate_link_group, validate_max_categories, validate_max_partitions, validate_sequence_group,
+    validate_geo_group, validate_link_group, validate_max_categories, validate_max_partitions,
+    validate_sequence_group,
 };
 use crate::predicate::RowPredicate;
 use crate::regex_mask::{
@@ -646,6 +648,14 @@ impl PolicyCompiler {
                                 .to_owned(),
                         });
                     }
+                    if matches!(rule, ColumnRule::Geo { .. }) {
+                        return Err(PolicyError::InvalidRule {
+                            table: table_name.clone(),
+                            column: column.clone(),
+                            reason: "conditional column rule cannot use `geo`; apply `geo` at the column level"
+                                .to_owned(),
+                        });
+                    }
 
                     let target_classification = output_columns[target_idx].classification;
                     let target_output_type = output_columns[target_idx].output_type.clone();
@@ -765,6 +775,7 @@ impl PolicyCompiler {
             &output_columns,
             &conditional_rules,
         )?;
+        validate_geo_groups(&table_name, &mut output_columns)?;
 
         // Validate template and algebraic sibling column references, enforce lower-env sibling
         // guardrails, and compute deterministic topological evaluation order across output columns.
@@ -873,88 +884,62 @@ fn register_helpers_and_rewrite_rule(
         helper_cols.insert(part_col.clone());
     }
 
-    match rule {
+    let consistent_with = consistency_key_column.map(str::to_owned);
+    let mut rewritten = rule.clone();
+    match &mut rewritten {
         ColumnRule::Fake {
-            key_ref,
-            kind,
+            link_group: lg,
+            consistent_with: cw,
             email_domain,
             ..
-        } => ColumnRule::Fake {
-            key_ref: key_ref.clone(),
-            kind: *kind,
-            link_group,
-            consistent_with: consistency_key_column.map(str::to_owned),
-            email_domain: email_domain
+        } => {
+            *lg = link_group;
+            *cw = consistent_with;
+            *email_domain = email_domain
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(str::to_ascii_lowercase),
-        },
+                .map(str::to_ascii_lowercase);
+        }
         ColumnRule::Categorical {
-            consistent,
-            key_ref,
-            max_categories,
-            max_partitions,
-            differential_privacy,
-            dp_epsilon,
-            dp_min_category_count,
+            consistent_with: cw,
+            partition_by,
             ..
-        } => ColumnRule::Categorical {
-            consistent: *consistent,
-            key_ref: key_ref.clone(),
-            max_categories: *max_categories,
-            consistent_with: consistency_key_column.map(str::to_owned),
-            partition_by: partition_by_columns,
-            max_partitions: *max_partitions,
-            differential_privacy: *differential_privacy,
-            dp_epsilon: *dp_epsilon,
-            dp_min_category_count: *dp_min_category_count,
-        },
+        } => {
+            *cw = consistent_with;
+            *partition_by = partition_by_columns;
+        }
         ColumnRule::EventTimestamps {
             sequence_group,
-            sequence_order,
-            max_partitions,
-            consistent,
-            key_ref,
-            preserve_nulls,
+            partition_by,
+            consistent_with: cw,
             ..
-        } => ColumnRule::EventTimestamps {
-            sequence_group: sequence_group.as_deref().map(|s| s.trim().to_owned()),
-            sequence_order: *sequence_order,
-            partition_by: partition_by_columns,
-            max_partitions: *max_partitions,
-            consistent: *consistent,
-            key_ref: key_ref.clone(),
-            consistent_with: consistency_key_column.map(str::to_owned),
-            preserve_nulls: *preserve_nulls,
-        },
+        } => {
+            *sequence_group = sequence_group.as_deref().map(|s| s.trim().to_owned());
+            *partition_by = partition_by_columns;
+            *cw = consistent_with;
+        }
+        ColumnRule::Geo {
+            geo_group,
+            consistent_with: cw,
+            ..
+        } => {
+            *geo_group = geo_group.trim().to_owned();
+            *cw = consistent_with;
+        }
         ColumnRule::Continuous {
-            max_partitions,
-            min,
-            max,
-            differential_privacy,
-            epsilon,
-            min_partition_size,
-            consistent,
-            key_ref,
-            preserve_nulls,
+            link_group: lg,
+            partition_by,
+            consistent_with: cw,
             ..
-        } => ColumnRule::Continuous {
-            link_group,
-            partition_by: partition_by_columns,
-            max_partitions: *max_partitions,
-            min: *min,
-            max: *max,
-            differential_privacy: *differential_privacy,
-            epsilon: *epsilon,
-            min_partition_size: *min_partition_size,
-            consistent: *consistent,
-            key_ref: key_ref.clone(),
-            consistent_with: consistency_key_column.map(str::to_owned),
-            preserve_nulls: *preserve_nulls,
-        },
-        other => other.clone(),
+        } => {
+            *lg = link_group;
+            *partition_by = partition_by_columns;
+            *cw = consistent_with;
+        }
+        _ => {}
     }
+    rewritten
 }
 
 fn build_entity_key_map(
@@ -1114,6 +1099,13 @@ fn map_semi_structured_error(
                 reason: format!("`event_timestamps` is forbidden at path_rules[{index}]"),
             }
         }
+        SemiStructuredValidationError::NestedGeoForbidden { index, .. } => {
+            PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: col_name.to_owned(),
+                reason: format!("`geo` is forbidden at path_rules[{index}]"),
+            }
+        }
         SemiStructuredValidationError::LowerEnvParseErrorFallbackForbidden { label, .. }
         | SemiStructuredValidationError::LowerEnvSubRuleForbidden { label, .. }
         | SemiStructuredValidationError::LowerEnvDefaultRuleForbidden { label, .. } => {
@@ -1207,6 +1199,7 @@ pub(crate) fn enforce_lower_env_rule(
                 *dp_epsilon,
                 *dp_min_category_count,
             ),
+            ColumnRule::Geo { min_cell_count, .. } => !is_lower_env_geo_allowed(*min_cell_count),
             ColumnRule::Redact { keep_last, .. } => *keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST,
             ColumnRule::JsonMask {
                 path_rules,
@@ -1251,6 +1244,7 @@ pub(crate) fn enforce_lower_env_rule(
             | ColumnRule::Categorical { .. }
             | ColumnRule::Continuous { .. }
             | ColumnRule::EventTimestamps { .. }
+            | ColumnRule::Geo { .. }
             | ColumnRule::Noise { .. }
             | ColumnRule::FindAndReplace { .. } => true,
             ColumnRule::JsonMask {
@@ -1623,6 +1617,127 @@ fn validate_event_timestamp_sequences(
                     "`event_timestamps` conditional row overrides cannot specify `sequence_group`"
                         .to_owned(),
             });
+        }
+    }
+
+    Ok(())
+}
+
+struct GeoGroupEntry {
+    lat_idx: Option<usize>,
+    lon_idx: Option<usize>,
+    first_col: String,
+    grid_size_km_bits: u64,
+    min_cell_count: usize,
+    consistent: bool,
+    key_ref: Option<String>,
+    consistent_with: Option<String>,
+    preserve_nulls: bool,
+}
+
+#[expect(clippy::too_many_lines)]
+fn validate_geo_groups(table_name: &str, output_columns: &mut [CompiledColumnPlan]) -> Result<()> {
+    let mut groups: BTreeMap<String, GeoGroupEntry> = BTreeMap::new();
+
+    for (idx, col) in output_columns.iter().enumerate() {
+        let ColumnRule::Geo {
+            role,
+            geo_group,
+            grid_size_km,
+            min_cell_count,
+            consistent,
+            key_ref,
+            consistent_with,
+            preserve_nulls,
+        } = &col.rule
+        else {
+            continue;
+        };
+
+        let grid_bits = grid_size_km.get().to_bits();
+        if let Some(entry) = groups.get_mut(geo_group.as_str()) {
+            let slot = match role {
+                GeoRole::Latitude => &mut entry.lat_idx,
+                GeoRole::Longitude => &mut entry.lon_idx,
+            };
+            if slot.is_some() {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col.name.clone(),
+                    reason: format!(
+                        "`geo` group `{geo_group}` already has a `{}` column; each `geo_group` must contain exactly one `latitude` and one `longitude` column",
+                        role.as_str()
+                    ),
+                });
+            }
+            if entry.grid_size_km_bits != grid_bits
+                || entry.min_cell_count != *min_cell_count
+                || entry.consistent != *consistent
+                || entry.key_ref != *key_ref
+                || entry.consistent_with != *consistent_with
+                || entry.preserve_nulls != *preserve_nulls
+            {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col.name.clone(),
+                    reason: format!(
+                        "`geo` group `{geo_group}` parameters (`grid_size_km`, `min_cell_count`, `consistent`, `key_ref`, `consistent_with`, `preserve_nulls`) must match paired column `{}`",
+                        entry.first_col
+                    ),
+                });
+            }
+            *slot = Some(idx);
+        } else {
+            let (lat_idx, lon_idx) = match role {
+                GeoRole::Latitude => (Some(idx), None),
+                GeoRole::Longitude => (None, Some(idx)),
+            };
+            groups.insert(
+                geo_group.clone(),
+                GeoGroupEntry {
+                    lat_idx,
+                    lon_idx,
+                    first_col: col.name.clone(),
+                    grid_size_km_bits: grid_bits,
+                    min_cell_count: *min_cell_count,
+                    consistent: *consistent,
+                    key_ref: key_ref.clone(),
+                    consistent_with: consistent_with.clone(),
+                    preserve_nulls: *preserve_nulls,
+                },
+            );
+        }
+    }
+
+    for (group, entry) in groups {
+        match (entry.lat_idx, entry.lon_idx) {
+            (Some(lat_idx), Some(lon_idx)) => {
+                if entry.preserve_nulls {
+                    let paired_nullable =
+                        output_columns[lat_idx].nullable || output_columns[lon_idx].nullable;
+                    output_columns[lat_idx].nullable = paired_nullable;
+                    output_columns[lon_idx].nullable = paired_nullable;
+                }
+            }
+            (Some(_), None) => {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: entry.first_col,
+                    reason: format!(
+                        "`geo` group `{group}` is missing its paired `longitude` column"
+                    ),
+                });
+            }
+            (None, Some(_)) => {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: entry.first_col,
+                    reason: format!(
+                        "`geo` group `{group}` is missing its paired `latitude` column"
+                    ),
+                });
+            }
+            (None, None) => unreachable!("geo group entry always has at least one column"),
         }
     }
 
@@ -2872,6 +2987,69 @@ fn validate_column_rule(
             validated.partition_by_columns = partition_by_columns;
             Ok(validated)
         }
+        ColumnRule::Geo {
+            geo_group,
+            grid_size_km,
+            min_cell_count,
+            consistent,
+            key_ref,
+            consistent_with,
+            preserve_nulls,
+            ..
+        } => {
+            if !matches!(
+                col_meta.logical_type,
+                LogicalType::Float32 | LogicalType::Float64 | LogicalType::Decimal { .. }
+            ) {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_meta.name.clone(),
+                    reason: format!(
+                        "`geo` requires Float32, Float64, or Decimal128, got `{}`",
+                        col_meta.logical_type
+                    ),
+                });
+            }
+            validate_geo_group(geo_group).map_err(|reason| PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: col_meta.name.clone(),
+                reason: reason.to_owned(),
+            })?;
+            let km = grid_size_km.get();
+            if !(MIN_GEO_GRID_SIZE_KM..=MAX_GEO_GRID_SIZE_KM).contains(&km) {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_meta.name.clone(),
+                    reason: format!(
+                        "`geo` `grid_size_km` must be between {MIN_GEO_GRID_SIZE_KM} and {MAX_GEO_GRID_SIZE_KM} km"
+                    ),
+                });
+            }
+            if *min_cell_count == 0 || *min_cell_count > MAX_GEO_MIN_CELL_COUNT {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_meta.name.clone(),
+                    reason: format!(
+                        "`geo` `min_cell_count` must be between 1 and {MAX_GEO_MIN_CELL_COUNT}"
+                    ),
+                });
+            }
+            let mut validated = validate_optional_consistent_key(
+                table_name,
+                col_meta,
+                "geo",
+                *consistent,
+                key_ref.as_deref(),
+                consistent_with.as_deref(),
+                entity_override,
+                default_entity,
+                entity_keys,
+                catalog_cols,
+                required_key_refs,
+            )?;
+            validated.nullable = col_meta.nullable && *preserve_nulls;
+            Ok(validated)
+        }
     }
 }
 
@@ -3556,6 +3734,9 @@ fn validate_composite_leaf_rule(
         }
         ColumnRule::EventTimestamps { .. } => {
             unreachable!("nested event_timestamps rules are rejected by leaf validation")
+        }
+        ColumnRule::Geo { .. } => {
+            unreachable!("nested geo rules are rejected by leaf validation")
         }
         ColumnRule::CustomCategorical {
             values,
@@ -6824,5 +7005,331 @@ mod semi_structured_tests {
                 Err(PolicyError::InvalidRule { .. })
             ));
         }
+    }
+
+    fn geo_test_meta() -> TableMeta {
+        TableMeta {
+            id: TableId::new("dbo", "patient_visits"),
+            columns: vec![
+                ColumnMeta {
+                    name: "patient_id".to_owned(),
+                    native_type: NativeType::new("bigint"),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                    is_primary_key: true,
+                    ordinal: 0,
+                },
+                ColumnMeta {
+                    name: "patient_lat".to_owned(),
+                    native_type: NativeType::new("float"),
+                    logical_type: LogicalType::Float64,
+                    nullable: true,
+                    is_primary_key: false,
+                    ordinal: 1,
+                },
+                ColumnMeta {
+                    name: "patient_lon".to_owned(),
+                    native_type: NativeType::new("real"),
+                    logical_type: LogicalType::Float32,
+                    nullable: false,
+                    is_primary_key: false,
+                    ordinal: 2,
+                },
+                ColumnMeta {
+                    name: "alt_lat".to_owned(),
+                    native_type: NativeType::new("decimal(9,6)"),
+                    logical_type: LogicalType::Decimal {
+                        precision: 9,
+                        scale: 6,
+                    },
+                    nullable: true,
+                    is_primary_key: false,
+                    ordinal: 3,
+                },
+                ColumnMeta {
+                    name: "label_text".to_owned(),
+                    native_type: NativeType::new("nvarchar"),
+                    logical_type: LogicalType::Utf8,
+                    nullable: true,
+                    is_primary_key: false,
+                    ordinal: 4,
+                },
+            ],
+            primary_key: vec!["patient_id".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: Some(1_000),
+            estimated_bytes: None,
+        }
+    }
+
+    fn geo_rule(
+        role: GeoRole,
+        group: &str,
+        grid_size_km: f64,
+        min_cell_count: usize,
+        consistent: bool,
+        key_ref: Option<&str>,
+    ) -> ColumnRule {
+        ColumnRule::Geo {
+            role,
+            geo_group: group.to_owned(),
+            grid_size_km: crate::model::FiniteF64::new(grid_size_km).unwrap(),
+            min_cell_count,
+            consistent,
+            key_ref: key_ref.map(str::to_owned),
+            consistent_with: None,
+            preserve_nulls: true,
+        }
+    }
+
+    fn geo_test_policy(
+        env: EnvironmentTag,
+        columns: Vec<ColumnPolicy>,
+        row_rules: Vec<RowRule>,
+    ) -> PolicySpec {
+        PolicySpec {
+            id: "pol-geo".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: env,
+            tables: vec![TablePolicy {
+                table: TableId::new("dbo", "patient_visits"),
+                mode: TableMode::default(),
+                entity_binding: Some(EntityBinding {
+                    table: TableId::new("dbo", "patient_visits"),
+                    primary_entity: EntityType::Patient,
+                    key_column: "patient_id".to_owned(),
+                    link_entity: None,
+                }),
+                extra_entity_keys: BTreeMap::new(),
+                columns,
+                row_rules,
+                incremental: None,
+            }],
+            subsetting: None,
+            virtual_foreign_keys: vec![],
+        }
+    }
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn geo_paired_columns_compile_and_unpaired_or_mismatched_fail() {
+        let meta = geo_test_meta();
+        let mut cls = BTreeMap::new();
+        cls.insert("patient_id".to_owned(), ClassificationLabel::Public);
+        cls.insert("patient_lat".to_owned(), ClassificationLabel::PhiDirect);
+        cls.insert("patient_lon".to_owned(), ClassificationLabel::PhiDirect);
+        cls.insert("alt_lat".to_owned(), ClassificationLabel::PhiDirect);
+        cls.insert("label_text".to_owned(), ClassificationLabel::Public);
+
+        // 1. Valid paired Float64 + Float32 in lower-env with min_cell_count=15 and consistent key.
+        let valid = geo_test_policy(
+            EnvironmentTag::LowerEnv,
+            vec![
+                ColumnPolicy::new("patient_id", ColumnRule::Keep),
+                ColumnPolicy::new(
+                    "patient_lat",
+                    geo_rule(
+                        GeoRole::Latitude,
+                        "patient_home",
+                        4.9,
+                        15,
+                        true,
+                        Some("geo-hmac-v1"),
+                    ),
+                ),
+                ColumnPolicy::new(
+                    "patient_lon",
+                    geo_rule(
+                        GeoRole::Longitude,
+                        "patient_home",
+                        4.9,
+                        15,
+                        true,
+                        Some("geo-hmac-v1"),
+                    ),
+                ),
+            ],
+            vec![],
+        );
+        let plan = PolicyCompiler::compile(&valid, &meta, &cls)
+            .expect("paired Geo policy should compile cleanly");
+        assert!(plan.required_key_refs.contains("geo-hmac-v1"));
+        // Because patient_lat is nullable and preserve_nulls=true, patient_lon output becomes nullable too.
+        let lon_plan = plan
+            .output_columns
+            .iter()
+            .find(|c| c.name == "patient_lon")
+            .unwrap();
+        assert!(lon_plan.nullable);
+
+        // 2. Unpaired latitude column fails.
+        let unpaired = geo_test_policy(
+            EnvironmentTag::LowerEnv,
+            vec![ColumnPolicy::new(
+                "patient_lat",
+                geo_rule(GeoRole::Latitude, "patient_home", 4.9, 15, false, None),
+            )],
+            vec![],
+        );
+        assert!(matches!(
+            PolicyCompiler::compile(&unpaired, &meta, &cls),
+            Err(PolicyError::InvalidRule { .. })
+        ));
+
+        // 3. Duplicate role (two latitudes in same geo_group) fails.
+        let dup_role = geo_test_policy(
+            EnvironmentTag::LowerEnv,
+            vec![
+                ColumnPolicy::new(
+                    "patient_lat",
+                    geo_rule(GeoRole::Latitude, "patient_home", 4.9, 15, false, None),
+                ),
+                ColumnPolicy::new(
+                    "alt_lat",
+                    geo_rule(GeoRole::Latitude, "patient_home", 4.9, 15, false, None),
+                ),
+            ],
+            vec![],
+        );
+        assert!(matches!(
+            PolicyCompiler::compile(&dup_role, &meta, &cls),
+            Err(PolicyError::InvalidRule { .. })
+        ));
+
+        // 4. Mismatched grid_size_km between lat and lon fails.
+        let mismatched = geo_test_policy(
+            EnvironmentTag::LowerEnv,
+            vec![
+                ColumnPolicy::new(
+                    "patient_lat",
+                    geo_rule(GeoRole::Latitude, "patient_home", 4.9, 15, false, None),
+                ),
+                ColumnPolicy::new(
+                    "patient_lon",
+                    geo_rule(GeoRole::Longitude, "patient_home", 10.0, 15, false, None),
+                ),
+            ],
+            vec![],
+        );
+        assert!(matches!(
+            PolicyCompiler::compile(&mismatched, &meta, &cls),
+            Err(PolicyError::InvalidRule { .. })
+        ));
+
+        // 5. Non-numeric column fails.
+        let non_numeric = geo_test_policy(
+            EnvironmentTag::ProdAnalytics,
+            vec![
+                ColumnPolicy::new(
+                    "label_text",
+                    geo_rule(GeoRole::Latitude, "g1", 4.9, 15, false, None),
+                ),
+                ColumnPolicy::new(
+                    "patient_lon",
+                    geo_rule(GeoRole::Longitude, "g1", 4.9, 15, false, None),
+                ),
+            ],
+            vec![],
+        );
+        assert!(matches!(
+            PolicyCompiler::compile(&non_numeric, &meta, &cls),
+            Err(PolicyError::InvalidRule { .. })
+        ));
+
+        // 6. Conditional row override with Geo fails.
+        let cond_geo = geo_test_policy(
+            EnvironmentTag::ProdAnalytics,
+            vec![
+                ColumnPolicy::new("patient_lat", ColumnRule::Keep),
+                ColumnPolicy::new("patient_lon", ColumnRule::Keep),
+            ],
+            vec![RowRule::ConditionalColumn {
+                when: RowPredicate::parse("patient_id > 0").unwrap(),
+                column: "patient_lat".to_owned(),
+                rule: geo_rule(GeoRole::Latitude, "g1", 4.9, 15, false, None),
+            }],
+        );
+        assert!(matches!(
+            PolicyCompiler::compile(&cond_geo, &meta, &cls),
+            Err(PolicyError::InvalidRule { .. })
+        ));
+    }
+
+    #[test]
+    fn geo_lower_env_guardrails() {
+        let meta = geo_test_meta();
+
+        for label in [
+            ClassificationLabel::PhiDirect,
+            ClassificationLabel::FreeTextPossiblePhi,
+        ] {
+            let mut cls = BTreeMap::new();
+            cls.insert("patient_id".to_owned(), ClassificationLabel::Public);
+            cls.insert("patient_lat".to_owned(), label);
+            cls.insert("patient_lon".to_owned(), label);
+
+            // min_cell_count < 15 rejected on phi.direct / free_text_possible_phi in lower-env.
+            let low_density = geo_test_policy(
+                EnvironmentTag::LowerEnv,
+                vec![
+                    ColumnPolicy::new(
+                        "patient_lat",
+                        geo_rule(GeoRole::Latitude, "g1", 4.9, 14, false, None),
+                    ),
+                    ColumnPolicy::new(
+                        "patient_lon",
+                        geo_rule(GeoRole::Longitude, "g1", 4.9, 14, false, None),
+                    ),
+                ],
+                vec![],
+            );
+            assert!(matches!(
+                PolicyCompiler::compile(&low_density, &meta, &cls),
+                Err(PolicyError::LowerEnvKeepForbidden { .. })
+            ));
+
+            // min_cell_count >= 15 succeeds.
+            let safe_density = geo_test_policy(
+                EnvironmentTag::LowerEnv,
+                vec![
+                    ColumnPolicy::new(
+                        "patient_lat",
+                        geo_rule(GeoRole::Latitude, "g1", 4.9, 15, false, None),
+                    ),
+                    ColumnPolicy::new(
+                        "patient_lon",
+                        geo_rule(GeoRole::Longitude, "g1", 4.9, 15, false, None),
+                    ),
+                ],
+                vec![],
+            );
+            PolicyCompiler::compile(&safe_density, &meta, &cls)
+                .expect("min_cell_count >= 15 should compile on PHI in lower-env");
+        }
+
+        // Secret column unconditionally forbidden in lower-env even with min_cell_count >= 15.
+        let mut secret_cls = BTreeMap::new();
+        secret_cls.insert("patient_id".to_owned(), ClassificationLabel::Public);
+        secret_cls.insert("patient_lat".to_owned(), ClassificationLabel::Secret);
+        secret_cls.insert("patient_lon".to_owned(), ClassificationLabel::Secret);
+        let secret_pol = geo_test_policy(
+            EnvironmentTag::LowerEnv,
+            vec![
+                ColumnPolicy::new(
+                    "patient_lat",
+                    geo_rule(GeoRole::Latitude, "g1", 4.9, 25, false, None),
+                ),
+                ColumnPolicy::new(
+                    "patient_lon",
+                    geo_rule(GeoRole::Longitude, "g1", 4.9, 25, false, None),
+                ),
+            ],
+            vec![],
+        );
+        assert!(matches!(
+            PolicyCompiler::compile(&secret_pol, &meta, &secret_cls),
+            Err(PolicyError::LowerEnvKeepForbidden { .. })
+        ));
     }
 }
