@@ -24,7 +24,7 @@ use arrow_array::{
     StringArray,
 };
 use arrow_schema::{DataType, Field, Schema};
-use unbak_core::{ColumnMeta, TableId, TableMeta, Transform};
+use unbak_core::{ByteBudget, ColumnMeta, TableId, TableMeta, Transform};
 use unbak_deid::{
     CategoricalProfiler, ContinuousProfiler, ContinuousProfilerConfig, DeidTransform, EntityLinkMap,
 };
@@ -4020,6 +4020,128 @@ async fn run_continuous_benches(keys: &EnvelopeKeyProvider) {
     }
 }
 
+fn build_wide_csv_batch(rows: usize, fields_per_row: usize) -> (TableMeta, RecordBatch) {
+    let table_id = TableId::new("dbo", "csv_wide_bench");
+    let meta = TableMeta {
+        id: table_id,
+        columns: vec![
+            col_meta(0, "row_id", LogicalType::Int64, false),
+            col_meta(1, "csv_payload", LogicalType::Utf8, false),
+        ],
+        primary_key: vec!["row_id".to_owned()],
+        foreign_keys: vec![],
+        estimated_rows: Some(rows as u64),
+        estimated_bytes: None,
+    };
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("row_id", DataType::Int64, false),
+        Field::new("csv_payload", DataType::Utf8, false),
+    ]));
+    let ids: Vec<i64> = (0..rows)
+        .map(|i| i64::try_from(i + 1).expect("i64"))
+        .collect();
+    let payloads: Vec<String> = (0..rows)
+        .map(|r| {
+            let mut row = String::with_capacity(fields_per_row * 16);
+            for f in 0..fields_per_row {
+                if f > 0 {
+                    row.push(',');
+                }
+                if f % 16 == 3 {
+                    row.push_str(&format!("\"Field {r}-{f}, quoted\""));
+                } else {
+                    row.push_str(&format!("val_{r:04}_{f:03}"));
+                }
+            }
+            row
+        })
+        .collect();
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(StringArray::from(payloads)),
+        ],
+    )
+    .expect("wide csv bench batch");
+    (meta, batch)
+}
+
+async fn build_wide_csv_transform(
+    meta: &TableMeta,
+    keys: &EnvelopeKeyProvider,
+    rule_count: usize,
+    budget: Option<Arc<ByteBudget>>,
+) -> DeidTransform {
+    let index_rules: Vec<CsvIndexMaskRule> = (0..rule_count)
+        .map(|i| CsvIndexMaskRule {
+            index: i * 2,
+            rule: Box::new(ColumnRule::Redact {
+                mask_char: '*',
+                keep_last: 4,
+            }),
+        })
+        .collect();
+    let policy = PolicySpec {
+        virtual_foreign_keys: Vec::new(),
+        subsetting: None,
+        id: format!("pol-bench-csv-wide-{rule_count}"),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![TablePolicy {
+            incremental: None,
+            mode: unbak_policy::TableMode::DeIdentify,
+            table: meta.id.clone(),
+            columns: vec![
+                ColumnPolicy::new("row_id", ColumnRule::Keep),
+                ColumnPolicy::new(
+                    "csv_payload",
+                    ColumnRule::CsvMask {
+                        delimiter: ',',
+                        quote_char: Some('"'),
+                        preserve_quotes: true,
+                        index_rules,
+                        default_rule: None,
+                        on_parse_error: ParseErrorFallback::Null,
+                    },
+                ),
+            ],
+            row_rules: vec![],
+            entity_binding: None,
+            extra_entity_keys: BTreeMap::new(),
+        }],
+    };
+    let classifications: BTreeMap<String, ClassificationLabel> = meta
+        .columns
+        .iter()
+        .map(|c| (c.name.clone(), ClassificationLabel::Public))
+        .collect();
+    let plan =
+        PolicyCompiler::compile(&policy, meta, &classifications).expect("compile csv wide policy");
+    let transform = DeidTransform::from_plan(plan, keys)
+        .await
+        .expect("build csv wide transform");
+    match budget {
+        Some(b) => transform.with_byte_budget(b),
+        None => transform,
+    }
+}
+
+async fn run_csv_mask_benches(keys: &EnvelopeKeyProvider) {
+    let (meta, batch) = build_wide_csv_batch(SEMI_STRUCTURED_ROWS_PER_BATCH, 128);
+    let t_unbudgeted = build_wide_csv_transform(&meta, keys, 64, None).await;
+    bench_scenario("csv_mask_wide_128fields_64rules", &t_unbudgeted, &batch);
+
+    let budget = Arc::new(ByteBudget::new(64 * 1024 * 1024).expect("csv bench budget"));
+    let t_budgeted = build_wide_csv_transform(&meta, keys, 64, Some(budget)).await;
+    bench_scenario(
+        "csv_mask_wide_128fields_64rules_budgeted",
+        &t_budgeted,
+        &batch,
+    );
+}
+
 fn main() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -4257,5 +4379,8 @@ fn main() {
 
         // 17. Continuous Pass 1 profiling and Pass 2 sampling (unpartitioned, partitioned, sparse-null).
         run_continuous_benches(&keys).await;
+
+        // 18. Wide CSV masking (128 fields/row, 64 index rules, with and without active ByteBudget).
+        run_csv_mask_benches(&keys).await;
     });
 }
