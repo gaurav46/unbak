@@ -903,15 +903,16 @@ export function GeoRuleDrawer({
                 </p>
               )}
 
-              <div aria-live="polite" aria-atomic="true">
-                {activePreview.warnings.length > 0 && (
-                  <ul className="space-y-1 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
-                    {activePreview.warnings.map((w) => (
-                      <li key={w}>• {w}</li>
-                    ))}
-                  </ul>
-                )}
-              </div>
+              {activePreview.warnings.length > 0 && (
+                <ul
+                  aria-label="Preview warnings"
+                  className="space-y-1 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900"
+                >
+                  {activePreview.warnings.map((w) => (
+                    <li key={w}>• {w}</li>
+                  ))}
+                </ul>
+              )}
             </section>
           </div>
         </ScrollableRegion>

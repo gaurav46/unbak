@@ -471,11 +471,11 @@ describe('GeoRuleDrawer', () => {
       expect(header).toHaveAttribute('scope', 'col');
     }
 
-    // Warnings render inside a mounted polite live region with registered amber tokens
-    const warningItem = screen.getByText(/Sparse cells detected in sample/i);
-    const warningList = warningItem.closest('ul');
-    expect(warningList?.className).toContain('text-amber-900');
-    expect(warningList?.parentElement).toHaveAttribute('aria-live', 'polite');
+    // Warnings render in a labelled list with registered amber tokens (announced once via LiveStatusRegion)
+    const warningList = screen.getByRole('list', { name: 'Preview warnings' });
+    expect(warningList).toHaveTextContent(/Sparse cells detected in sample/i);
+    expect(warningList.className).toContain('text-amber-900');
+    expect(warningList.closest('[aria-live]')).toBeNull();
 
     // Focus and activate Refresh preview, then verify focus stays on the button during fetch
     const refreshBtn = screen.getByRole('button', { name: /Refresh preview/i });
