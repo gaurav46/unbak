@@ -11,7 +11,11 @@ export function bytesToPipelineMemoryMib(bytes: number): number {
   return Math.min(MAX_MEMORY_BUDGET_MIB, bytesToMemoryMib(bytes));
 }
 
+export type WorkerMemoryQueryStatus = 'loading' | 'error' | 'ready';
+type WorkerMemoryTelemetryStatus = 'loading' | 'error' | 'empty' | 'ready';
+
 export interface OnlineWorkerMemorySummary {
+  telemetryStatus: WorkerMemoryTelemetryStatus;
   onlineWorkerCount: number;
   reportingWorkerCount: number;
   lowestCeilingBytes: number | null;
@@ -23,7 +27,34 @@ export interface OnlineWorkerMemorySummary {
 
 export function summarizeOnlineWorkerMemory(
   workers: readonly WorkerStatus[] | undefined,
+  queryStatus: WorkerMemoryQueryStatus = 'ready',
 ): OnlineWorkerMemorySummary {
+  if (queryStatus === 'loading') {
+    return {
+      telemetryStatus: 'loading',
+      onlineWorkerCount: 0,
+      reportingWorkerCount: 0,
+      lowestCeilingBytes: null,
+      lowestCeilingMib: null,
+      defaultMinMib: null,
+      defaultMaxMib: null,
+      telemetryLabel: 'Loading worker memory limits...',
+    };
+  }
+
+  if (queryStatus === 'error') {
+    return {
+      telemetryStatus: 'error',
+      onlineWorkerCount: 0,
+      reportingWorkerCount: 0,
+      lowestCeilingBytes: null,
+      lowestCeilingMib: null,
+      defaultMinMib: null,
+      defaultMaxMib: null,
+      telemetryLabel: 'Unable to load worker memory limits. Clamp checks are unavailable.',
+    };
+  }
+
   const onlineWorkers = (workers ?? []).filter((w) => w.status === 'online');
   const onlineWorkerCount = onlineWorkers.length;
 
@@ -56,22 +87,34 @@ export function summarizeOnlineWorkerMemory(
   const defaultMinMib = defaultMinBytes !== null ? bytesToMemoryMib(defaultMinBytes) : null;
   const defaultMaxMib = defaultMaxBytes !== null ? bytesToMemoryMib(defaultMaxBytes) : null;
 
-  let telemetryLabel = 'No online workers reported a memory ceiling';
-  if (lowestCeilingMib !== null) {
-    const workerCountLabel =
-      onlineWorkerCount === 1 ? '1 online worker' : `${onlineWorkerCount} online workers`;
-    if (defaultMinMib !== null && defaultMaxMib !== null) {
-      const defaultRange =
-        defaultMinMib === defaultMaxMib
-          ? `${defaultMinMib} MiB`
-          : `${defaultMinMib}–${defaultMaxMib} MiB`;
-      telemetryLabel = `Fleet default: ${defaultRange} · Active ceiling: ${lowestCeilingMib} MiB (${workerCountLabel})`;
-    } else {
-      telemetryLabel = `Active ceiling: ${lowestCeilingMib} MiB (${workerCountLabel})`;
-    }
+  if (lowestCeilingMib === null) {
+    return {
+      telemetryStatus: 'empty',
+      onlineWorkerCount,
+      reportingWorkerCount,
+      lowestCeilingBytes,
+      lowestCeilingMib,
+      defaultMinMib,
+      defaultMaxMib,
+      telemetryLabel: 'No online workers reported a memory ceiling',
+    };
+  }
+
+  const workerCountLabel =
+    onlineWorkerCount === 1 ? '1 online worker' : `${onlineWorkerCount} online workers`;
+  let telemetryLabel: string;
+  if (defaultMinMib !== null && defaultMaxMib !== null) {
+    const defaultRange =
+      defaultMinMib === defaultMaxMib
+        ? `${defaultMinMib} MiB`
+        : `${defaultMinMib}–${defaultMaxMib} MiB`;
+    telemetryLabel = `Fleet default: ${defaultRange} · Active ceiling: ${lowestCeilingMib} MiB (${workerCountLabel})`;
+  } else {
+    telemetryLabel = `Active ceiling: ${lowestCeilingMib} MiB (${workerCountLabel})`;
   }
 
   return {
+    telemetryStatus: 'ready',
     onlineWorkerCount,
     reportingWorkerCount,
     lowestCeilingBytes,
@@ -105,25 +148,33 @@ export function getMemoryBudgetClampState(
   };
 }
 
-export function formatWorkerMemoryTelemetry(worker: WorkerStatus): string | null {
+export function formatWorkerMemoryLimitsCompact(worker: WorkerStatus): string | null {
   const defaultBytes =
-    typeof worker.default_memory_limit_bytes === 'number' && worker.default_memory_limit_bytes > 0
+    typeof worker.default_memory_limit_bytes === 'number' &&
+    Number.isFinite(worker.default_memory_limit_bytes) &&
+    worker.default_memory_limit_bytes > 0
       ? worker.default_memory_limit_bytes
       : null;
   const ceilingBytes =
     typeof worker.effective_memory_ceiling_bytes === 'number' &&
+    Number.isFinite(worker.effective_memory_ceiling_bytes) &&
     worker.effective_memory_ceiling_bytes > 0
       ? worker.effective_memory_ceiling_bytes
       : null;
 
   if (defaultBytes !== null && ceilingBytes !== null) {
-    return `Memory: ${bytesToMemoryMib(defaultBytes)} MiB default · ${bytesToMemoryMib(ceilingBytes)} MiB ceiling`;
+    return `${bytesToMemoryMib(defaultBytes)} MiB default · ${bytesToMemoryMib(ceilingBytes)} MiB ceiling`;
   }
   if (ceilingBytes !== null) {
-    return `Memory: ${bytesToMemoryMib(ceilingBytes)} MiB ceiling`;
+    return `${bytesToMemoryMib(ceilingBytes)} MiB ceiling`;
   }
   if (defaultBytes !== null) {
-    return `Memory: ${bytesToMemoryMib(defaultBytes)} MiB default`;
+    return `${bytesToMemoryMib(defaultBytes)} MiB default`;
   }
   return null;
+}
+
+export function formatWorkerMemoryTelemetry(worker: WorkerStatus): string | null {
+  const compact = formatWorkerMemoryLimitsCompact(worker);
+  return compact ? `Memory: ${compact}` : null;
 }
