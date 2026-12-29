@@ -500,11 +500,11 @@ function OutputNameCell({
         }}
         className={`h-7 rounded-md px-2 font-mono text-[11px] transition-colors focus:outline-hidden focus:ring-2 ${
           errorMessage
-            ? 'bg-rose-50/70 text-rose-950 focus:ring-rose-600/20'
+            ? '!bg-rose-50/70 text-rose-950 focus:ring-rose-600/20'
             : !editable
               ? 'border-slate-200 bg-slate-50 text-slate-600 placeholder:text-slate-400 cursor-not-allowed'
               : isRenamed
-                ? 'border-primary bg-indigo-50/40 text-slate-900 focus:border-primary focus:ring-indigo-500/25'
+                ? 'border-primary !bg-indigo-50/40 text-slate-900 focus:border-primary focus:ring-indigo-500/25'
                 : 'focus:border-primary focus:ring-indigo-500/25'
         }`}
       />

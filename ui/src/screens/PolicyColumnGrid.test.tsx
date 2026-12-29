@@ -1302,6 +1302,7 @@ describe('PolicyColumnGrid FK row heights and formatted inherited action labels'
     const ssnInput = screen.getByLabelText<HTMLInputElement>('Output name for SSN_Num');
 
     expect(patIdInput.value).toBe('patient_id');
+    expect(patIdInput).toHaveClass('!bg-indigo-50/40');
     expect(balInput.value).toBe('');
     expect(balInput).toHaveAttribute('placeholder', 'AcctBalAmt');
     expect(ssnInput).toBeDisabled();
@@ -1332,6 +1333,7 @@ describe('PolicyColumnGrid FK row heights and formatted inherited action labels'
     expect(patIdConflict).toHaveTextContent('Duplicate output name "patient_id"');
     expect(balConflict).toHaveTextContent('Duplicate output name "PATIENT_ID"');
     expect(balInput).toHaveAttribute('aria-invalid', 'true');
+    expect(balInput).toHaveClass('!bg-rose-50/70');
     const balErrorId = balInput.getAttribute('aria-describedby');
     expect(balErrorId).toBeTruthy();
     const balLiveRegion = balErrorId ? document.getElementById(balErrorId) : null;
