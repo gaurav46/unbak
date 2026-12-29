@@ -118,6 +118,7 @@ import { formatRbacRequirement } from '../lib/rbacGuidance';
 import { buildAbsoluteRouteUrl, type AppRoute, type PipelineWizardStepParam } from '../lib/router';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
 import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
+import { AsyncSection } from './AsyncSection';
 import { DialogErrorBoundary } from './DialogErrorBoundary';
 import { ErrorBoundary } from './ErrorBoundary';
 import {
@@ -629,7 +630,10 @@ export function GuidedPipelineSetupWizard({
 
   const [policyModeOverride, setPolicyModeOverride] = useState<'existing' | 'create' | null>(null);
   const policyMode: 'existing' | 'create' =
-    policyModeOverride ?? (matchingPolicies.length > 0 ? 'existing' : 'create');
+    policyModeOverride ??
+    (matchingPolicies.length > 0 || policiesQuery.isLoading || policiesQuery.isError
+      ? 'existing'
+      : 'create');
 
   // Deny-by-default: start with no tables selected when switching snapshots; users explicitly opt in.
   const [selectedTableKeys, setSelectedTableKeys] = useState<Set<string>>(() => new Set());
@@ -775,6 +779,13 @@ export function GuidedPipelineSetupWizard({
         endpointChanged && prev.policyId !== null && next.policyId === null;
 
       setWizardState((current) => applyWizardStateTransition(current, patch));
+
+      if (next.connectionId !== prev.connectionId) {
+        setDiscoveryErrorState(null);
+        setClassificationReviewErrorState(null);
+      } else if (next.snapshotId !== prev.snapshotId) {
+        setClassificationReviewErrorState(null);
+      }
 
       if (endpointChanged) {
         setPipelineNameTouched(false);
@@ -1701,33 +1712,31 @@ export function GuidedPipelineSetupWizard({
               </form>
             )}
 
-            {connectionsQuery.isError ? (
-              <QueryErrorBanner
-                title="Unable to load source connections"
-                error={connectionsQuery.error}
-                onRetry={() => void connectionsQuery.refetch()}
-                isRetrying={connectionsQuery.isFetching}
-                testId="wizard-connections-error"
-              />
-            ) : connectionsQuery.isLoading ? (
-              <LoadingStatus className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-700">
-                <LoaderCircle
-                  className="h-3.5 w-3.5 animate-spin text-indigo-600"
-                  aria-hidden="true"
-                />
-                <span>Loading source connections…</span>
-              </LoadingStatus>
-            ) : connections.length === 0 ? (
-              <div className="rounded-lg border border-dashed border-slate-300 p-5 text-center text-xs text-slate-600 space-y-2">
-                <Database className="h-5 w-5 mx-auto text-slate-400" aria-hidden="true" />
-                <p className="font-medium text-slate-800">No source connections registered yet.</p>
-                {canManageConnections && !showNewSourceForm && (
-                  <ActionButton size="sm" onClick={() => setShowNewSourceForm(true)}>
-                    Register your first source
-                  </ActionButton>
-                )}
-              </div>
-            ) : (
+            <AsyncSection
+              isLoading={connectionsQuery.isLoading}
+              error={connectionsQuery.isError ? connectionsQuery.error : null}
+              isEmpty={connections.length === 0}
+              onRetry={() => void connectionsQuery.refetch()}
+              isRetrying={connectionsQuery.isFetching}
+              loadingVariant="cards"
+              loadingCount={2}
+              loadingLabel="Loading source connections…"
+              errorTitle="Unable to load source connections"
+              errorTestId="wizard-connections-error"
+              empty={
+                <div className="rounded-lg border border-dashed border-slate-300 p-5 text-center text-xs text-slate-600 space-y-2">
+                  <Database className="h-5 w-5 mx-auto text-slate-400" aria-hidden="true" />
+                  <p className="font-medium text-slate-800">
+                    No source connections registered yet.
+                  </p>
+                  {canManageConnections && !showNewSourceForm && (
+                    <ActionButton size="sm" onClick={() => setShowNewSourceForm(true)}>
+                      Register your first source
+                    </ActionButton>
+                  )}
+                </div>
+              }
+            >
               <div
                 className="grid grid-cols-1 sm:grid-cols-2 gap-3"
                 role="radiogroup"
@@ -1768,7 +1777,7 @@ export function GuidedPipelineSetupWizard({
                   );
                 })}
               </div>
-            )}
+            </AsyncSection>
 
             {/* Snapshot discovery for selected source */}
             {selectedConnection && (
@@ -1829,13 +1838,26 @@ export function GuidedPipelineSetupWizard({
                   </div>
                 )}
 
-                {snapshots.length === 0 ? (
-                  <p className="text-[11px] text-slate-600">
-                    {activeDiscoveryJob
-                      ? 'Discovery scan is running. Snapshots will appear automatically when ready.'
-                      : 'No snapshots discovered yet for this source. You can still continue and select an existing policy.'}
-                  </p>
-                ) : (
+                <AsyncSection
+                  isLoading={snapshotsQuery.isLoading}
+                  error={snapshotsQuery.isError ? snapshotsQuery.error : null}
+                  isEmpty={snapshots.length === 0}
+                  onRetry={() => void snapshotsQuery.refetch()}
+                  isRetrying={snapshotsQuery.isFetching}
+                  loadingVariant="compact"
+                  loadingCount={2}
+                  loadingLabel="Loading discovered snapshots…"
+                  errorTitle="Unable to load discovered snapshots"
+                  errorTestId="wizard-snapshots-error"
+                  errorCompact
+                  empty={
+                    <p className="text-[11px] text-slate-600">
+                      {activeDiscoveryJob
+                        ? 'Discovery scan is running. Snapshots will appear automatically when ready.'
+                        : 'No snapshots discovered yet for this source. You can still continue and select an existing policy.'}
+                    </p>
+                  }
+                >
                   <label className="block max-w-md">
                     <span className="font-medium text-slate-700">Active snapshot</span>
                     <Select
@@ -1850,7 +1872,7 @@ export function GuidedPipelineSetupWizard({
                       ))}
                     </Select>
                   </label>
-                )}
+                </AsyncSection>
               </div>
             )}
           </div>
@@ -1958,32 +1980,28 @@ export function GuidedPipelineSetupWizard({
               </form>
             )}
 
-            {sinksQuery.isError && sinks.length === 0 ? (
-              <QueryErrorBanner
-                title="Unable to load target sinks"
-                error={sinksQuery.error}
-                onRetry={() => void sinksQuery.refetch()}
-                isRetrying={sinksQuery.isFetching}
-                testId="wizard-sinks-error"
-              />
-            ) : sinksQuery.isLoading ? (
-              <LoadingStatus className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-700">
-                <LoaderCircle
-                  className="h-3.5 w-3.5 animate-spin text-indigo-600"
-                  aria-hidden="true"
-                />
-                <span>Loading target sinks…</span>
-              </LoadingStatus>
-            ) : sinks.length === 0 ? (
-              <div className="rounded-lg border border-dashed border-slate-300 p-5 text-center text-xs text-slate-600 space-y-2">
-                <p className="font-medium text-slate-800">No target sinks registered yet.</p>
-                {canManageConnections && !showNewSinkForm && (
-                  <ActionButton size="sm" onClick={() => setShowNewSinkForm(true)}>
-                    Register your first sink
-                  </ActionButton>
-                )}
-              </div>
-            ) : (
+            <AsyncSection
+              isLoading={sinksQuery.isLoading}
+              error={sinksQuery.isError ? sinksQuery.error : null}
+              isEmpty={sinks.length === 0}
+              onRetry={() => void sinksQuery.refetch()}
+              isRetrying={sinksQuery.isFetching}
+              loadingVariant="cards"
+              loadingCount={2}
+              loadingLabel="Loading target sinks…"
+              errorTitle="Unable to load target sinks"
+              errorTestId="wizard-sinks-error"
+              empty={
+                <div className="rounded-lg border border-dashed border-slate-300 p-5 text-center text-xs text-slate-600 space-y-2">
+                  <p className="font-medium text-slate-800">No target sinks registered yet.</p>
+                  {canManageConnections && !showNewSinkForm && (
+                    <ActionButton size="sm" onClick={() => setShowNewSinkForm(true)}>
+                      Register your first sink
+                    </ActionButton>
+                  )}
+                </div>
+              }
+            >
               <div
                 className="grid grid-cols-1 sm:grid-cols-2 gap-3"
                 role="radiogroup"
@@ -2024,7 +2042,7 @@ export function GuidedPipelineSetupWizard({
                   );
                 })}
               </div>
-            )}
+            </AsyncSection>
           </div>
         )}
 
@@ -2079,22 +2097,34 @@ export function GuidedPipelineSetupWizard({
 
             {policyMode === 'existing' ? (
               <div className="space-y-3">
-                {matchingPolicies.length === 0 ? (
-                  <div className="rounded-lg border border-dashed border-slate-300 p-5 text-center text-xs text-slate-600 space-y-2">
-                    <p className="font-medium text-slate-800">
-                      No existing policies match this source and sink pair.
-                    </p>
-                    {canAuthorPolicies ? (
-                      <ActionButton size="sm" onClick={() => setPolicyModeOverride('create')}>
-                        Create deny-by-default policy draft
-                      </ActionButton>
-                    ) : (
-                      <p className="text-slate-600">
-                        {formatRbacRequirement('policies:author', 'author a new policy')}
+                <AsyncSection
+                  isLoading={policiesQuery.isLoading}
+                  error={policiesQuery.isError ? policiesQuery.error : null}
+                  isEmpty={matchingPolicies.length === 0}
+                  onRetry={() => void policiesQuery.refetch()}
+                  isRetrying={policiesQuery.isFetching}
+                  loadingVariant="list"
+                  loadingCount={2}
+                  loadingLabel="Loading matching policies…"
+                  errorTitle="Unable to load matching policies"
+                  errorTestId="wizard-policies-error"
+                  empty={
+                    <div className="rounded-lg border border-dashed border-slate-300 p-5 text-center text-xs text-slate-600 space-y-2">
+                      <p className="font-medium text-slate-800">
+                        No existing policies match this source and sink pair.
                       </p>
-                    )}
-                  </div>
-                ) : (
+                      {canAuthorPolicies ? (
+                        <ActionButton size="sm" onClick={() => setPolicyModeOverride('create')}>
+                          Create deny-by-default policy draft
+                        </ActionButton>
+                      ) : (
+                        <p className="text-slate-600">
+                          {formatRbacRequirement('policies:author', 'author a new policy')}
+                        </p>
+                      )}
+                    </div>
+                  }
+                >
                   <div className="space-y-2" role="radiogroup" aria-label="Matching policies">
                     {matchingPolicies.map((pol, index) => {
                       const selected = pol.id === wizardState.policyId;
@@ -2149,7 +2179,7 @@ export function GuidedPipelineSetupWizard({
                       );
                     })}
                   </div>
-                )}
+                </AsyncSection>
               </div>
             ) : (
               <div className="space-y-4">
@@ -2501,7 +2531,6 @@ export function GuidedPipelineSetupWizard({
                           </LoadingStatus>
                         ) : isCatalogError ? (
                           <QueryErrorBanner
-                            compact
                             title={
                               snapshotsQuery.isError && !catalogQuery.isError
                                 ? 'Unable to load snapshots'
@@ -2584,6 +2613,19 @@ export function GuidedPipelineSetupWizard({
                                     Back to Step 1
                                   </OutlinedButton>
                                 </div>
+                                {discoveryError && (
+                                  <div
+                                    role="alert"
+                                    data-testid="wizard-discovery-error"
+                                    className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-900"
+                                  >
+                                    <CircleExclamationPoint
+                                      className="mt-0.5 h-4 w-4 shrink-0 text-rose-600"
+                                      aria-hidden="true"
+                                    />
+                                    <p className="font-medium wrap-break-word">{discoveryError}</p>
+                                  </div>
+                                )}
                               </div>
                             </div>
                           </div>
@@ -2656,6 +2698,21 @@ export function GuidedPipelineSetupWizard({
                                         Back to Step 1
                                       </OutlinedButton>
                                     </div>
+                                    {discoveryError && (
+                                      <div
+                                        role="alert"
+                                        data-testid="wizard-discovery-error"
+                                        className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-900"
+                                      >
+                                        <CircleExclamationPoint
+                                          className="mt-0.5 h-4 w-4 shrink-0 text-rose-600"
+                                          aria-hidden="true"
+                                        />
+                                        <p className="font-medium wrap-break-word">
+                                          {discoveryError}
+                                        </p>
+                                      </div>
+                                    )}
                                   </div>
                                 </div>
                               </div>
@@ -2754,10 +2811,10 @@ export function GuidedPipelineSetupWizard({
             ) : allVersionsQuery.isLoading &&
               !selectedVersionSummary &&
               !isSelectedVersionApproved ? (
-              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-6 text-xs text-slate-600 flex items-center gap-2">
+              <LoadingStatus className="rounded-xl border border-slate-200 bg-slate-50/70 p-6 text-xs text-slate-600 flex items-center gap-2">
                 <RefreshCw className="h-4 w-4 animate-spin text-indigo-700" aria-hidden="true" />
                 <span>Loading policy approval status…</span>
-              </div>
+              </LoadingStatus>
             ) : isSelectedVersionApproved ? (
               <div
                 data-testid="approval-ready-card"
