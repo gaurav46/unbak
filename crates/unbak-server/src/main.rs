@@ -21,9 +21,8 @@ use unbak_server::notifications::{NotificationDispatcherConfig, spawn_notificati
 use unbak_server::{
     AppState, DEFAULT_SCHEDULER_TICK_INTERVAL, DEFAULT_WORKER_SWEEP_INTERVAL, EventHub,
     InMemoryStore, MetadataStore, NewUser, OidcConfig, OidcEnvInput, OidcRuntime, ProbePolicy,
-    ServerMetrics, build_metrics_router,
-    build_router, dummy_password_hash_async, normalize_console_origin, secret_string,
-    spawn_scheduler, spawn_worker_fleet_sweeper,
+    ServerMetrics, build_metrics_router, build_router, dummy_password_hash_async,
+    normalize_console_origin, secret_string, spawn_scheduler, spawn_worker_fleet_sweeper,
 };
 
 /// Default timeout for reading HTTP/1 request headers before closing stalled connections.
