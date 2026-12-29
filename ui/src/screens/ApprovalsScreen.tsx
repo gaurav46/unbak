@@ -876,6 +876,7 @@ const ApprovalCard = memo(function ApprovalCard({
   const copyLinkLabel = linkCopied ? 'Link copied' : 'Copy link';
   const openInPolicyEditorLabel = 'Open in Policy Editor';
   const auditDetailsLabel = 'Audit details';
+  const auditDetailsHint = 'Verification hash';
   const copyHashLabel = hashCopied ? 'Copied' : 'Copy hash';
 
   return (
@@ -1333,7 +1334,10 @@ const ApprovalCard = memo(function ApprovalCard({
         <div className="pt-1">
           <button
             type="button"
-            aria-label={formatRowActionLabel(auditDetailsLabel, policyVersionSubject)}
+            aria-label={formatRowActionLabel(
+              `${auditDetailsLabel} ${auditDetailsHint}`,
+              policyVersionSubject,
+            )}
             aria-expanded={auditOpen}
             aria-controls={auditOpen ? auditPanelId : undefined}
             onClick={() => setAuditOpen((prev) => !prev)}
@@ -1345,8 +1349,8 @@ const ApprovalCard = memo(function ApprovalCard({
                 aria-hidden="true"
               />
               <span>{auditDetailsLabel}</span>
-            </span>
-            <span className="text-[11px] text-slate-500">Verification hash</span>
+            </span>{' '}
+            <span className="text-[11px] text-slate-500">{auditDetailsHint}</span>
           </button>
           {auditOpen && (
             <div
