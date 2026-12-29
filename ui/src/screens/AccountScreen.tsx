@@ -661,7 +661,7 @@ function ServerUrlField({
         id={errorId}
         live="polite"
         error={validation.ok ? null : validation.error}
-        className="mt-1 text-[11px] text-rose-800"
+        className="mt-1! text-[11px]! text-rose-800!"
       />
     </div>
   );
@@ -1791,7 +1791,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                         id={kekFileErrorId}
                         live="polite"
                         error={kekFileValidation.ok ? null : kekFileValidation.error}
-                        className="mt-1 text-[11px] text-rose-800"
+                        className="mt-1! text-[11px]! text-rose-800!"
                       />
                     </div>
 
@@ -1843,7 +1843,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                         error={
                           allowedBackupDirValidation.ok ? null : allowedBackupDirValidation.error
                         }
-                        className="mt-1 text-[11px] text-rose-800"
+                        className="mt-1! text-[11px]! text-rose-800!"
                       />
                     </div>
                   </div>
