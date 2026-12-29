@@ -42,6 +42,8 @@ def _write_repo_fixture(
     release_toolchain: str = "1.100.0",
     release_zig_version: str | None = "0.17.0",
     include_zig_step: bool = True,
+    release_install_tool: str | None = "cargo-zigbuild@0.25.1",
+    include_install_action_step: bool = True,
     migrations: tuple[str, ...] = ("0001_initial.up.sql", "0002_extra.up.sql"),
     mounted_migrations: tuple[str, ...] | None = None,
 ) -> None:
@@ -185,6 +187,17 @@ def _write_repo_fixture(
             "      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29\n"
             f"{zig_with_block}"
         )
+    install_step_block = ""
+    if include_install_action_step:
+        install_with_block = (
+            f"        with:\n          tool: {release_install_tool}\n"
+            if release_install_tool is not None
+            else ""
+        )
+        install_step_block = (
+            "      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87\n"
+            f"{install_with_block}"
+        )
     (wf_dir / "release.yml").write_text(
         "name: Release\n"
         "jobs:\n"
@@ -193,7 +206,8 @@ def _write_repo_fixture(
         "      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31\n"
         "        with:\n"
         f"          toolchain: {release_toolchain}\n"
-        f"{zig_step_block}",
+        f"{zig_step_block}"
+        f"{install_step_block}",
         encoding="utf-8",
     )
 
@@ -625,6 +639,119 @@ class CheckToolchainSyncTest(unittest.TestCase):
                     "zig-helper/action.yaml" in e
                     and "mlugg/setup-zig" in e
                     and "latest" in e
+                    for e in errors
+                ),
+                msg=f"unexpected errors: {errors}",
+            )
+
+    def test_workflow_without_install_action_step_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_repo_fixture(root, include_install_action_step=False)
+            _, _, _, errors = check_toolchain_sync.check_toolchain_sync(root)
+            self.assertEqual(errors, [])
+
+    def test_workflow_valid_install_action_pins_pass(self) -> None:
+        for tool_spec in (
+            "cargo-zigbuild@0.25.1",
+            '"cargo-zigbuild@0.25.1, cargo-cyclonedx@0.5.10"',
+            '" cargo-zigbuild@0.25.1 , cargo-fuzz@0.13.2 "',
+        ):
+            with self.subTest(release_install_tool=tool_spec):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    _write_repo_fixture(root, release_install_tool=tool_spec)
+                    _, _, _, errors = check_toolchain_sync.check_toolchain_sync(root)
+                    self.assertEqual(errors, [])
+
+    def test_workflow_missing_or_empty_install_action_tool_fails(self) -> None:
+        for raw_tool in (None, '""', '"   "', "null", "true", "false"):
+            with self.subTest(release_install_tool=raw_tool):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    _write_repo_fixture(root, release_install_tool=raw_tool)
+                    _, _, _, errors = check_toolchain_sync.check_toolchain_sync(root)
+                    self.assertTrue(
+                        any(
+                            "release.yml" in e
+                            and "taiki-e/install-action" in e
+                            and "missing pinned" in e
+                            for e in errors
+                        ),
+                        msg=f"unexpected errors: {errors}",
+                    )
+
+    def test_workflow_unpinned_or_non_semver_install_action_tool_fails(self) -> None:
+        for bad_tool, expected_fragment in (
+            ("cargo-zigbuild", "cargo-zigbuild"),
+            ('"cargo-zigbuild@0.25.1, cargo-cyclonedx"', "cargo-cyclonedx"),
+            ("cargo-zigbuild@latest", "cargo-zigbuild@latest"),
+            ("cargo-zigbuild@v0.25.1", "cargo-zigbuild@v0.25.1"),
+            ("cargo-zigbuild@0.25", "cargo-zigbuild@0.25"),
+            ("cargo-zigbuild@0.25.1-rc.1", "cargo-zigbuild@0.25.1-rc.1"),
+            ('"@0.25.1"', "@0.25.1"),
+            ('"cargo-zigbuild@"', "cargo-zigbuild@"),
+            ('"cargo-zigbuild @ 0.25.1"', "cargo-zigbuild @ 0.25.1"),
+        ):
+            with self.subTest(release_install_tool=bad_tool):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    _write_repo_fixture(root, release_install_tool=bad_tool)
+                    _, _, _, errors = check_toolchain_sync.check_toolchain_sync(root)
+                    self.assertTrue(
+                        any(
+                            "release.yml" in e
+                            and "taiki-e/install-action" in e
+                            and expected_fragment in e
+                            for e in errors
+                        ),
+                        msg=f"unexpected errors: {errors}",
+                    )
+
+    def test_workflow_empty_comma_segment_install_action_tool_fails(self) -> None:
+        for bad_tool in (
+            '"cargo-zigbuild@0.25.1,"',
+            '",cargo-zigbuild@0.25.1"',
+            '"cargo-zigbuild@0.25.1,,cargo-cyclonedx@0.5.10"',
+            '"cargo-zigbuild@0.25.1,   "',
+        ):
+            with self.subTest(release_install_tool=bad_tool):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    _write_repo_fixture(root, release_install_tool=bad_tool)
+                    _, _, _, errors = check_toolchain_sync.check_toolchain_sync(root)
+                    self.assertTrue(
+                        any(
+                            "release.yml" in e
+                            and "taiki-e/install-action" in e
+                            and "empty comma-separated entry" in e
+                            for e in errors
+                        ),
+                        msg=f"unexpected errors: {errors}",
+                    )
+
+    def test_composite_action_unpinned_install_action_tool_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_repo_fixture(root)
+            action_dir = root / ".github" / "actions" / "run-fuzz-target"
+            action_dir.mkdir(parents=True)
+            (action_dir / "action.yml").write_text(
+                "name: Run fuzz\n"
+                "runs:\n"
+                "  using: composite\n"
+                "  steps:\n"
+                "    - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87\n"
+                "      with:\n"
+                "        tool: cargo-fuzz\n",
+                encoding="utf-8",
+            )
+            _, _, _, errors = check_toolchain_sync.check_toolchain_sync(root)
+            self.assertTrue(
+                any(
+                    "run-fuzz-target/action.yml" in e
+                    and "taiki-e/install-action" in e
+                    and "cargo-fuzz" in e
                     for e in errors
                 ),
                 msg=f"unexpected errors: {errors}",

@@ -1332,6 +1332,21 @@ class CheckDocSyncTest(unittest.TestCase):
         )
         self.assertEqual(errors, [], msg=f"unexpected errors: {errors}")
 
+    def test_cargo_bin_flag_does_not_trigger_direct_bin_flag_check(self) -> None:
+        doc = (
+            "Runs `cargo check --locked --bin unbak --bin unbak-server --bin unbak-worker`.\n"
+            "```bash\n"
+            "cargo check --locked --bin unbak --bin unbak-server --bin unbak-worker\n"
+            "```\n"
+        )
+        errors = check_doc_sync.check_cli_flags_in_doc(
+            "docs/ci.md",
+            doc,
+            {"--listen", "--help", "--version"},
+            {"--server-url", "--help", "--version"},
+        )
+        self.assertEqual(errors, [], msg=f"unexpected errors: {errors}")
+
     def test_missing_probe_secret_purpose_in_crate_readmes_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
