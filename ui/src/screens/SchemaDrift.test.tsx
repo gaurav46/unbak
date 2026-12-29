@@ -9,7 +9,13 @@ import type { SchemaChange } from '../api/types';
 import { SchemaChangesPanel } from '../components/SchemaChangesPanel';
 import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
 import { SessionProvider } from '../context/SessionContext';
-import { CONN_CLINICAL, POLICY_CLINICAL, SINK_CLICKHOUSE, SNAP_CLINICAL_FULL } from '../mocks/data';
+import {
+  CONN_CLINICAL,
+  POLICY_CLINICAL,
+  SINK_CLICKHOUSE,
+  SNAP_CLINICAL_DIFF,
+  SNAP_CLINICAL_FULL,
+} from '../mocks/data';
 import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
@@ -2242,5 +2248,88 @@ describe('Schema drift ledger UI', () => {
     await waitFor(() => {
       expect(submittedNotes).toEqual(['Retry me after 500 (retried)']);
     });
+  });
+
+  it('keeps the open Apply Drift drawer mounted on its policy snapshot with overrides intact when policiesQuery fails in the background, restores focus on close, and never phantom-reopens on recovery', async () => {
+    let failPolicies = false;
+    server.use(
+      http.get(`${API_BASE}/policies`, () => {
+        if (failPolicies) {
+          return HttpResponse.json(
+            { error: { code: 'service_unavailable', message: 'Policies service unavailable' } },
+            { status: 503 },
+          );
+        }
+        return undefined;
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const session = issueMockSession('alex.steward');
+    const user = userEvent.setup();
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={session}>
+          <LiveAnnouncerProvider>
+            <SchemaChangesPanel connectionId={CONN_CLINICAL} snapshotId={SNAP_CLINICAL_DIFF} />
+          </LiveAnnouncerProvider>
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    const pronounsRow = (await screen.findByText('preferred_pronouns')).closest('tr');
+    expect(pronounsRow).not.toBeNull();
+    const rowApplyBtn = within(pronounsRow!).getByRole('button', { name: /^apply to draft$/i });
+    await waitFor(() => {
+      expect(rowApplyBtn).toBeEnabled();
+    });
+
+    await user.click(rowApplyBtn);
+    const dialog = await screen.findByRole('dialog', { name: /apply drift to draft policy/i });
+    const pronounsSelect = await within(dialog).findByLabelText<HTMLSelectElement>(
+      /^default transform for dbo\.patients\.preferred_pronouns$/i,
+    );
+    await user.selectOptions(pronounsSelect, 'redact');
+    expect(pronounsSelect).toHaveValue('redact');
+    expect(
+      within(dialog).queryByTestId('apply-drift-policies-snapshot-warning'),
+    ).not.toBeInTheDocument();
+
+    // Background policy refresh fails while the drawer is open.
+    failPolicies = true;
+    await queryClient.invalidateQueries({ queryKey: ['policies'] });
+
+    // Drawer remains mounted on its snapshot, preserves operator overrides, and warns about refresh failure.
+    const snapshotWarning = await within(dialog).findByTestId(
+      'apply-drift-policies-snapshot-warning',
+    );
+    expect(snapshotWarning).toHaveTextContent(/policy list refresh failed/i);
+    expect(
+      within(dialog).getByLabelText<HTMLSelectElement>(
+        /^default transform for dbo\.patients\.preferred_pronouns$/i,
+      ),
+    ).toHaveValue('redact');
+
+    // Closing the drawer clears applyDrawerState and restores focus to the triggering Apply button.
+    await user.click(within(dialog).getByRole('button', { name: /^cancel$/i }));
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('dialog', { name: /apply drift to draft policy/i }),
+      ).not.toBeInTheDocument();
+    });
+    expect(rowApplyBtn).toHaveFocus();
+
+    // Subsequent policy query recovery must NOT reopen the closed drawer.
+    failPolicies = false;
+    await queryClient.invalidateQueries({ queryKey: ['policies'] });
+    await waitFor(() => {
+      expect(screen.queryByTestId('policies-load-error-banner')).not.toBeInTheDocument();
+    });
+    expect(
+      screen.queryByRole('dialog', { name: /apply drift to draft policy/i }),
+    ).not.toBeInTheDocument();
   });
 });
