@@ -7132,4 +7132,380 @@ describe('TransformPresetDrawer', () => {
     expect(alert).toHaveTextContent(/phi_cat.*phi\.direct/i);
     expect(alert).toHaveTextContent(/hidden_ward.*hidden/i);
   });
+
+  it('buffers invalid custom csv_mask delimiter and quote drafts locally without mutating state or firing failed previews', async () => {
+    const user = userEvent.setup();
+    const onUpdateColumn = vi.fn();
+    let previewRequests = 0;
+    server.use(
+      http.post('/api/policies/:id/preview', () => {
+        previewRequests += 1;
+        return HttpResponse.json({
+          table: 'dbo.patients',
+          columns: [
+            {
+              column: 'billing_csv',
+              action: 'csv_mask',
+              samples: [{ before: '1,2', after: '1,***' }],
+              warnings: [],
+            },
+          ],
+        });
+      }),
+    );
+
+    const queryClient = createQueryClient();
+    const session = issueMockSession('alex.steward');
+    const colRule: PolicyColumnRule = {
+      column: 'billing_csv',
+      action: 'csv_mask',
+      classification: 'public',
+      transform_params: {
+        delimiter: '^',
+        quote_char: '`',
+        preserve_quotes: true,
+        index_rules: [{ index: 0, action: 'null' }],
+        on_parse_error: 'null',
+      },
+    };
+    const tableRule: PolicyTableRule = {
+      schema_name: 'dbo',
+      table_name: 'patients',
+      columns: [colRule],
+    };
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <LiveAnnouncerProvider>
+          <SessionProvider initialSession={session}>
+            <TransformPresetDrawer
+              policyId={POLICY_CLINICAL}
+              snapshotId={SNAP_CLINICAL_FULL}
+              environment="prod-analytics"
+              tableRule={tableRule}
+              columnRule={colRule}
+              presets={[]}
+              editable
+              canAuthor
+              canPreview
+              onUpdateColumn={onUpdateColumn}
+              onClose={vi.fn()}
+            />
+          </SessionProvider>
+        </LiveAnnouncerProvider>
+      </QueryClientProvider>,
+    );
+
+    const dialog = screen.getByRole('dialog');
+    await waitFor(() => expect(previewRequests).toBeGreaterThanOrEqual(1));
+    const initialPreviewCount = previewRequests;
+
+    const delimInput = within(dialog).getByTestId('csv-delimiter-input');
+    const quoteInput = within(dialog).getByTestId('csv-quote-input');
+
+    // Clearing custom delimiter shows inline error with aria-describedby without mutating policy state or firing preview.
+    await user.clear(delimInput);
+    expect(delimInput).toHaveValue('');
+    expect(delimInput).toHaveAttribute('aria-describedby');
+    expect(
+      within(dialog).getByText(/must be a single non-control character \(or tab\)/i),
+    ).toBeInTheDocument();
+    expect(onUpdateColumn).not.toHaveBeenCalled();
+
+    // Multi-character custom delimiter (typing into '^' or pasting 'ab') stays buffered locally.
+    fireEvent.change(delimInput, { target: { value: 'ab' } });
+    expect(delimInput).toHaveValue('ab');
+    expect(onUpdateColumn).not.toHaveBeenCalled();
+
+    // Clearing custom quote shows inline error without mutating policy state or disabling quoting.
+    await user.clear(quoteInput);
+    expect(quoteInput).toHaveValue('');
+    expect(quoteInput).toHaveAttribute('aria-describedby');
+    expect(
+      within(dialog).getByText(/^must be a single non-control character\.$/i),
+    ).toBeInTheDocument();
+    expect(within(dialog).queryByTestId('csv-quote-disabled-note')).not.toBeInTheDocument();
+    expect(onUpdateColumn).not.toHaveBeenCalled();
+
+    // Multi-character custom quote stays buffered locally.
+    fireEvent.change(quoteInput, { target: { value: '``' } });
+    expect(quoteInput).toHaveValue('``');
+    expect(onUpdateColumn).not.toHaveBeenCalled();
+    expect(previewRequests).toBe(initialPreviewCount);
+
+    // Fixing custom delimiter to a valid character while quote is still invalid commits only the valid delimiter.
+    await user.clear(delimInput);
+    await user.type(delimInput, '~');
+    expect(onUpdateColumn).toHaveBeenCalledTimes(1);
+    const firstPatch = onUpdateColumn.mock.calls[0]?.[0] as Partial<PolicyColumnRule> | undefined;
+    expect(firstPatch?.transform_params?.delimiter).toBe('~');
+    expect(firstPatch?.transform_params?.quote_char).toBe('`');
+
+    // Fixing custom quote commits the valid quote character.
+    await user.clear(quoteInput);
+    await user.type(quoteInput, '!');
+    expect(onUpdateColumn).toHaveBeenCalledTimes(2);
+    const secondPatch = onUpdateColumn.mock.calls[1]?.[0] as Partial<PolicyColumnRule> | undefined;
+    expect(secondPatch?.transform_params?.quote_char).toBe('!');
+  });
+
+  it('disables preset submit and Apply Override on invalid csv_mask rules and focuses the first invalid input on keyboard submit', async () => {
+    const user = userEvent.setup();
+    const onApply = vi.fn();
+    const onClose = vi.fn();
+    const queryClient = createQueryClient();
+    const session = issueMockSession('alex.steward');
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <LiveAnnouncerProvider>
+          <SessionProvider initialSession={session}>
+            <TransformPresetDrawer
+              policyId={POLICY_CLINICAL}
+              snapshotId={SNAP_CLINICAL_FULL}
+              environment="prod-analytics"
+              tableRule={SAMPLE_TABLE_RULE}
+              columnRule={{ ...SAMPLE_COLUMN_RULE, classification: 'public' }}
+              presets={SAMPLE_PRESETS}
+              editable
+              canAuthor
+              canPreview={false}
+              onUpdateColumn={vi.fn()}
+              onClose={onClose}
+              conditionalOverride={{
+                rowRuleIndex: 0,
+                predicate: "region = 'EU'",
+                override: {
+                  action: 'csv_mask',
+                  transform_params: {
+                    delimiter: '^',
+                    quote_char: '`',
+                    preserve_quotes: true,
+                    index_rules: [
+                      { index: 0, action: 'null' },
+                      { index: 1, action: 'redact', transform_params: { keep_last: 2 } },
+                    ],
+                    on_parse_error: 'null',
+                  },
+                },
+                onApply,
+              }}
+            />
+          </SessionProvider>
+        </LiveAnnouncerProvider>
+      </QueryClientProvider>,
+    );
+
+    const dialog = screen.getByRole('dialog', { name: /configure conditional override/i });
+    const applyBtn = within(dialog).getByTestId('apply-override-button');
+    expect(applyBtn).toBeEnabled();
+
+    // Open Save as preset form.
+    await user.click(within(dialog).getByRole('button', { name: /save as preset/i }));
+    const saveForm = within(dialog).getByTestId('preset-save-form');
+    const createPresetBtn = within(saveForm).getByRole('button', { name: /create preset/i });
+    expect(createPresetBtn).toBeEnabled();
+
+    // Duplicate field index disables both Apply Override (even with canPreview=false) and Create preset.
+    const secondIndexInput = within(within(dialog).getByTestId('csv-index-rule-1')).getByLabelText(
+      /field index/i,
+    );
+    fireEvent.change(secondIndexInput, { target: { value: '0' } });
+    expect(applyBtn).toBeDisabled();
+    expect(createPresetBtn).toBeDisabled();
+
+    // Keyboard submit on the preset form blocks submission, shows error, and focuses first invalid index input.
+    fireEvent.submit(saveForm);
+    const firstIndexInput = within(within(dialog).getByTestId('csv-index-rule-0')).getByLabelText(
+      /field index/i,
+    );
+    expect(firstIndexInput).toHaveFocus();
+    expect(within(saveForm).getByRole('alert')).toHaveTextContent(/duplicate field index 0/i);
+
+    // Out-of-range index (> 1023) keeps buttons disabled and focuses that index input on submit.
+    fireEvent.change(secondIndexInput, { target: { value: '1024' } });
+    expect(applyBtn).toBeDisabled();
+    expect(createPresetBtn).toBeDisabled();
+    fireEvent.submit(saveForm);
+    expect(secondIndexInput).toHaveFocus();
+
+    // Restore valid index -> buttons re-enable.
+    fireEvent.change(secondIndexInput, { target: { value: '2' } });
+    expect(applyBtn).toBeEnabled();
+    expect(createPresetBtn).toBeEnabled();
+
+    // Invalid custom quote equal to delimiter disables buttons and focuses custom quote input on submit.
+    const quoteInput = within(dialog).getByTestId('csv-quote-input');
+    await user.clear(quoteInput);
+    await user.type(quoteInput, '^');
+    expect(applyBtn).toBeDisabled();
+    expect(createPresetBtn).toBeDisabled();
+    fireEvent.submit(saveForm);
+    expect(quoteInput).toHaveFocus();
+
+    // Invalid custom delimiter disables buttons and focuses custom delimiter input first on submit.
+    const delimInput = within(dialog).getByTestId('csv-delimiter-input');
+    await user.clear(delimInput);
+    expect(applyBtn).toBeDisabled();
+    expect(createPresetBtn).toBeDisabled();
+    fireEvent.submit(saveForm);
+    expect(delimInput).toHaveFocus();
+
+    // Pick a preset delimiter -> clears invalid delimiter draft and commits buffered '^' quote (now valid against '|').
+    await user.selectOptions(within(dialog).getByTestId('csv-delimiter-select'), '|');
+    expect(applyBtn).toBeEnabled();
+    expect(createPresetBtn).toBeEnabled();
+
+    await user.click(applyBtn);
+    expect(onApply).toHaveBeenCalledTimes(1);
+    const [appliedPredicate, appliedSpec] = onApply.mock.calls[0] as [
+      string,
+      { action: string; transform_params?: { delimiter?: string; quote_char?: string } },
+    ];
+    expect(appliedPredicate).toBe("region = 'EU'");
+    expect(appliedSpec.action).toBe('csv_mask');
+    expect(appliedSpec.transform_params?.delimiter).toBe('|');
+    expect(appliedSpec.transform_params?.quote_char).toBe('^');
+  });
+
+  it('clears local invalid csv_mask custom character drafts when switching columns or entering override mode', async () => {
+    const user = userEvent.setup();
+    const queryClient = createQueryClient();
+    const session = issueMockSession('alex.steward');
+    const colA: PolicyColumnRule = {
+      column: 'csv_a',
+      action: 'csv_mask',
+      classification: 'public',
+      transform_params: {
+        delimiter: '^',
+        quote_char: '`',
+        preserve_quotes: true,
+        index_rules: [{ index: 0, action: 'null' }],
+        on_parse_error: 'null',
+      },
+    };
+    const colB: PolicyColumnRule = {
+      column: 'csv_b',
+      action: 'csv_mask',
+      classification: 'public',
+      transform_params: {
+        delimiter: '~',
+        quote_char: '!',
+        preserve_quotes: true,
+        index_rules: [{ index: 0, action: 'null' }],
+        on_parse_error: 'null',
+      },
+    };
+    const tableRule: PolicyTableRule = {
+      schema_name: 'dbo',
+      table_name: 'patients',
+      columns: [colA, colB],
+    };
+
+    const { rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <LiveAnnouncerProvider>
+          <SessionProvider initialSession={session}>
+            <TransformPresetDrawer
+              policyId={POLICY_CLINICAL}
+              snapshotId={SNAP_CLINICAL_FULL}
+              environment="prod-analytics"
+              tableRule={tableRule}
+              columnRule={colA}
+              presets={[]}
+              editable
+              canAuthor
+              canPreview={false}
+              onUpdateColumn={vi.fn()}
+              onClose={vi.fn()}
+            />
+          </SessionProvider>
+        </LiveAnnouncerProvider>
+      </QueryClientProvider>,
+    );
+
+    const delimInputA = screen.getByTestId('csv-delimiter-input');
+    await user.type(delimInputA, '!');
+    expect(delimInputA).toHaveValue('^!');
+    expect(
+      screen.getByText(/must be a single non-control character \(or tab\)/i),
+    ).toBeInTheDocument();
+
+    // Switching columns clears the local invalid draft.
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <LiveAnnouncerProvider>
+          <SessionProvider initialSession={session}>
+            <TransformPresetDrawer
+              policyId={POLICY_CLINICAL}
+              snapshotId={SNAP_CLINICAL_FULL}
+              environment="prod-analytics"
+              tableRule={tableRule}
+              columnRule={colB}
+              presets={[]}
+              editable
+              canAuthor
+              canPreview={false}
+              onUpdateColumn={vi.fn()}
+              onClose={vi.fn()}
+            />
+          </SessionProvider>
+        </LiveAnnouncerProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(screen.getByTestId('csv-delimiter-input')).toHaveValue('~');
+    expect(
+      screen.queryByText(/must be a single non-control character \(or tab\)/i),
+    ).not.toBeInTheDocument();
+
+    // Type an invalid draft on colB, then switch into override mode -> clears local invalid draft.
+    await user.type(screen.getByTestId('csv-delimiter-input'), '?');
+    expect(screen.getByTestId('csv-delimiter-input')).toHaveValue('~?');
+    expect(
+      screen.getByText(/must be a single non-control character \(or tab\)/i),
+    ).toBeInTheDocument();
+
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <LiveAnnouncerProvider>
+          <SessionProvider initialSession={session}>
+            <TransformPresetDrawer
+              policyId={POLICY_CLINICAL}
+              snapshotId={SNAP_CLINICAL_FULL}
+              environment="prod-analytics"
+              tableRule={tableRule}
+              columnRule={colB}
+              presets={[]}
+              editable
+              canAuthor
+              canPreview={false}
+              onUpdateColumn={vi.fn()}
+              onClose={vi.fn()}
+              conditionalOverride={{
+                rowRuleIndex: 0,
+                predicate: "region = 'US'",
+                override: {
+                  action: 'csv_mask',
+                  transform_params: {
+                    delimiter: '^',
+                    quote_char: '`',
+                    preserve_quotes: true,
+                    index_rules: [{ index: 0, action: 'null' }],
+                    on_parse_error: 'null',
+                  },
+                },
+                onApply: vi.fn(),
+              }}
+            />
+          </SessionProvider>
+        </LiveAnnouncerProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(screen.getByTestId('csv-delimiter-input')).not.toHaveValue('~?');
+    expect(
+      screen.queryByText(/must be a single non-control character \(or tab\)/i),
+    ).not.toBeInTheDocument();
+  });
 });
