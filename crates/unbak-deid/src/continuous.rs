@@ -31,7 +31,7 @@ use arrow_array::builder::{Decimal128Builder, PrimitiveBuilder};
 use arrow_array::types::{
     Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type,
 };
-use arrow_array::{Array, ArrayRef, ArrowPrimitiveType, Decimal128Array, PrimitiveArray};
+use arrow_array::{Array, ArrayRef, Decimal128Array, PrimitiveArray};
 use arrow_schema::DataType;
 use unbak_core::{BudgetPermit, ByteBudget, SecretBytes};
 use unbak_policy::{
@@ -40,7 +40,7 @@ use unbak_policy::{
 };
 use zeroize::Zeroizing;
 
-use crate::categorical::{PartitionKeyColumn, encode_partition_key_into};
+use crate::categorical::{EncodedPartitionKeys, PartitionKeyColumn, encode_partition_key_into};
 use crate::csprng::CsprngStream;
 use crate::downcast;
 use crate::entity::{
@@ -517,6 +517,65 @@ impl ContinuousProfiler {
         Ok(())
     }
 
+    fn ensure_unpartitioned_accumulator(
+        &mut self,
+        dim: usize,
+        acc_bytes: usize,
+    ) -> Result<&mut PartitionAccumulator> {
+        if !self.partitions.contains_key(&[][..]) {
+            if self.partitions.len() >= self.config.max_partitions {
+                return Err(DeidError::ContinuousPartitionLimitExceeded {
+                    column: self.config.columns[0].clone(),
+                    max_partitions: self.config.max_partitions,
+                });
+            }
+            let permit = self.budget.try_acquire(acc_bytes)?.ok_or_else(|| {
+                DeidError::Core(unbak_core::Error::BudgetExceeded {
+                    requested: acc_bytes,
+                    capacity: self.budget.capacity(),
+                })
+            })?;
+            self.budget_permits.push(permit);
+            self.partitions
+                .insert(Vec::new(), PartitionAccumulator::new(dim));
+        }
+        Ok(self
+            .partitions
+            .entry(Vec::new())
+            .or_insert_with(|| PartitionAccumulator::new(dim)))
+    }
+
+    fn observe_partitioned_row(
+        &mut self,
+        key_slice: &[u8],
+        dim: usize,
+        acc_bytes: usize,
+        row_vals: &[Option<f64>],
+    ) -> Result<()> {
+        if let Some(acc) = self.partitions.get_mut(key_slice) {
+            acc.observe_row(row_vals);
+            return Ok(());
+        }
+        if self.partitions.len() >= self.config.max_partitions {
+            return Err(DeidError::ContinuousPartitionLimitExceeded {
+                column: self.config.columns[0].clone(),
+                max_partitions: self.config.max_partitions,
+            });
+        }
+        let needed = key_slice.len().saturating_add(acc_bytes);
+        let permit = self.budget.try_acquire(needed)?.ok_or_else(|| {
+            DeidError::Core(unbak_core::Error::BudgetExceeded {
+                requested: needed,
+                capacity: self.budget.capacity(),
+            })
+        })?;
+        self.budget_permits.push(permit);
+        let mut acc = PartitionAccumulator::new(dim);
+        acc.observe_row(row_vals);
+        self.partitions.insert(key_slice.to_vec(), acc);
+        Ok(())
+    }
+
     /// Observe a batch of aligned numeric arrays and optional partition-key arrays.
     ///
     /// # Errors
@@ -586,51 +645,110 @@ impl ContinuousProfiler {
             Vec::new()
         };
 
+        if num_rows == 0 {
+            return Ok(());
+        }
+
         let acc_bytes = PartitionAccumulator::estimated_bytes(dim);
-        let mut key_buf = Vec::new();
-        let mut scratch = String::new();
         let mut row_vals = vec![None; dim];
 
-        for row in 0..num_rows {
-            if part_cols.is_empty() {
-                key_buf.clear();
-            } else {
-                encode_partition_key_into(&part_cols, row, &mut key_buf, &mut scratch)?;
-            }
-
-            if !self.partitions.contains_key(&key_buf) {
-                if self.partitions.len() >= self.config.max_partitions {
-                    return Err(DeidError::ContinuousPartitionLimitExceeded {
-                        column: self.config.columns[0].clone(),
-                        max_partitions: self.config.max_partitions,
-                    });
-                }
-                let needed = key_buf.len().saturating_add(acc_bytes);
-                let permit = self.budget.try_acquire(needed)?.ok_or_else(|| {
-                    DeidError::Core(unbak_core::Error::BudgetExceeded {
-                        requested: needed,
-                        capacity: self.budget.capacity(),
-                    })
-                })?;
-                self.budget_permits.push(permit);
-                self.partitions
-                    .insert(key_buf.clone(), PartitionAccumulator::new(dim));
-            }
-
-            for i in 0..dim {
-                let mut val = readers[i].value_f64(row);
-                if self.config.differential_privacy
-                    && let Some(v) = val
-                {
-                    let (lo, hi) = dp_clips[i];
-                    val = Some(v.clamp(lo, hi));
-                }
-                row_vals[i] = val;
-            }
-
-            if let Some(acc) = self.partitions.get_mut(&key_buf) {
+        if part_cols.is_empty() {
+            let acc = self.ensure_unpartitioned_accumulator(dim, acc_bytes)?;
+            for row in 0..num_rows {
+                read_row_values(&readers, &dp_clips, row, &mut row_vals);
                 acc.observe_row(&row_vals);
             }
+            return Ok(());
+        }
+
+        let mut key_buf = Vec::new();
+        let mut scratch = String::new();
+        for row in 0..num_rows {
+            encode_partition_key_into(&part_cols, row, &mut key_buf, &mut scratch)?;
+            read_row_values(&readers, &dp_clips, row, &mut row_vals);
+            self.observe_partitioned_row(&key_buf, dim, acc_bytes, &row_vals)?;
+        }
+
+        Ok(())
+    }
+
+    /// Observe a batch of aligned numeric arrays using pre-encoded partition keys shared across
+    /// profilers in the same batch.
+    ///
+    /// # Errors
+    /// Returns [`DeidError::UnsupportedType`] if any target array is non-numeric,
+    /// [`DeidError::LengthMismatch`] if array or encoded partition lengths differ, or
+    /// [`DeidError::ContinuousPartitionLimitExceeded`] if distinct partitions exceed
+    /// `max_partitions`.
+    pub(crate) fn observe_arrays_with_encoded_partitions(
+        &mut self,
+        arrays: &[&dyn Array],
+        encoded_partitions: &EncodedPartitionKeys,
+    ) -> Result<()> {
+        let dim = self.config.columns.len();
+        if arrays.len() != dim || dim == 0 {
+            return Err(DeidError::LengthMismatch {
+                column: self
+                    .config
+                    .columns
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "<continuous>".to_owned()),
+                expected: dim,
+                actual: arrays.len(),
+            });
+        }
+        let num_rows = arrays[0].len();
+        for (i, arr) in arrays.iter().enumerate() {
+            if arr.len() != num_rows {
+                return Err(DeidError::LengthMismatch {
+                    column: self.config.columns[i].clone(),
+                    expected: num_rows,
+                    actual: arr.len(),
+                });
+            }
+        }
+        if encoded_partitions.len() != num_rows {
+            return Err(DeidError::LengthMismatch {
+                column: self.config.columns[0].clone(),
+                expected: num_rows,
+                actual: encoded_partitions.len(),
+            });
+        }
+
+        let readers: Vec<NumericColumnReader<'_>> = arrays
+            .iter()
+            .enumerate()
+            .map(|(i, arr)| NumericColumnReader::new(&self.config.columns[i], *arr))
+            .collect::<Result<Vec<_>>>()?;
+
+        self.validate_config()?;
+
+        let dp_clips: Vec<(f64, f64)> = if self.config.differential_privacy {
+            self.config
+                .bounds
+                .iter()
+                .enumerate()
+                .map(|(i, &b)| effective_dp_clip_bounds(&self.config.columns[i], b))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
+
+        if num_rows == 0 {
+            return Ok(());
+        }
+
+        let acc_bytes = PartitionAccumulator::estimated_bytes(dim);
+        let mut row_vals = vec![None; dim];
+        for row in 0..num_rows {
+            read_row_values(&readers, &dp_clips, row, &mut row_vals);
+            self.observe_partitioned_row(
+                encoded_partitions.row_key(row),
+                dim,
+                acc_bytes,
+                &row_vals,
+            )?;
         }
 
         Ok(())
@@ -1094,6 +1212,7 @@ pub(crate) enum CompiledContinuousPrefixes {
     Keyed {
         present_prefix: FramedHmacPrefix,
         absent_prefix: FramedHmacPrefix,
+        absent_block0_normals: (f64, f64),
     },
 }
 
@@ -1123,9 +1242,14 @@ impl CompiledContinuousPrefixes {
             .with_part(group_or_column.as_bytes());
         let present_prefix = base.with_part(ENTITY_KEY_PRESENT_TAG);
         let absent_prefix = base.with_part(ENTITY_KEY_ABSENT_TAG);
+        let block0_bytes = 0u32.to_be_bytes();
+        let digest = Zeroizing::new(absent_prefix.finalize_with(&[&block0_bytes]));
+        let (b0, b1) = digest_to_u64_pair(&digest);
+        let absent_block0_normals = box_muller_pair(b0, b1);
         Self::Keyed {
             present_prefix,
             absent_prefix,
+            absent_block0_normals,
         }
     }
 
@@ -1133,27 +1257,31 @@ impl CompiledContinuousPrefixes {
         let Self::Keyed {
             present_prefix,
             absent_prefix,
+            absent_block0_normals,
         } = self;
         let mut idx = 0usize;
         let mut block: u32 = 0;
+        if entity_key.is_none() && dim > 0 {
+            out_z[0] = absent_block0_normals.0;
+            if dim > 1 {
+                out_z[1] = absent_block0_normals.1;
+            }
+            idx = 2;
+            block = 1;
+        }
         while idx < dim {
             let block_bytes = block.to_be_bytes();
             let digest = Zeroizing::new(match entity_key {
                 Some(k) => present_prefix.finalize_with(&[k.as_bytes(), &block_bytes]),
                 None => absent_prefix.finalize_with(&[&block_bytes]),
             });
-            let b0 = u64::from_be_bytes([
-                digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6],
-                digest[7],
-            ]);
-            let b1 = u64::from_be_bytes([
-                digest[8], digest[9], digest[10], digest[11], digest[12], digest[13], digest[14],
-                digest[15],
-            ]);
-            let (z0, z1) = box_muller(b0, b1);
-            out_z[idx] = z0;
+            let (b0, b1) = digest_to_u64_pair(&digest);
             if idx + 1 < dim {
+                let (z0, z1) = box_muller_pair(b0, b1);
+                out_z[idx] = z0;
                 out_z[idx + 1] = z1;
+            } else {
+                out_z[idx] = box_muller_single(b0, b1);
             }
             idx += 2;
             block = block.wrapping_add(1);
@@ -1161,12 +1289,55 @@ impl CompiledContinuousPrefixes {
     }
 }
 
-fn box_muller(b0: u64, b1: u64) -> (f64, f64) {
+#[inline]
+fn read_row_values(
+    readers: &[NumericColumnReader<'_>],
+    dp_clips: &[(f64, f64)],
+    row: usize,
+    row_vals: &mut [Option<f64>],
+) {
+    if dp_clips.is_empty() {
+        for (i, reader) in readers.iter().enumerate() {
+            row_vals[i] = reader.value_f64(row);
+        }
+    } else {
+        for (i, reader) in readers.iter().enumerate() {
+            row_vals[i] = reader.value_f64(row).map(|v| {
+                let (lo, hi) = dp_clips[i];
+                v.clamp(lo, hi)
+            });
+        }
+    }
+}
+
+#[inline]
+fn digest_to_u64_pair(digest: &[u8; 32]) -> (u64, u64) {
+    let b0 = u64::from_be_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ]);
+    let b1 = u64::from_be_bytes([
+        digest[8], digest[9], digest[10], digest[11], digest[12], digest[13], digest[14],
+        digest[15],
+    ]);
+    (b0, b1)
+}
+
+#[inline]
+fn box_muller_pair(b0: u64, b1: u64) -> (f64, f64) {
     let u1 = u64_to_unit_open_zero(b0);
     let u2 = u64_to_unit_open_zero(b1);
     let r = (-2.0 * u1.ln()).sqrt();
     let theta = TAU * u2;
     (r * theta.cos(), r * theta.sin())
+}
+
+#[inline]
+fn box_muller_single(b0: u64, b1: u64) -> f64 {
+    let u1 = u64_to_unit_open_zero(b0);
+    let u2 = u64_to_unit_open_zero(b1);
+    let r = (-2.0 * u1.ln()).sqrt();
+    let theta = TAU * u2;
+    r * theta.cos()
 }
 
 fn draw_standard_normals_csprng(
@@ -1179,10 +1350,12 @@ fn draw_standard_normals_csprng(
     while idx < dim {
         let b0 = rng.next_u64(column, "continuous")?;
         let b1 = rng.next_u64(column, "continuous")?;
-        let (z0, z1) = box_muller(b0, b1);
-        out_z[idx] = z0;
         if idx + 1 < dim {
+            let (z0, z1) = box_muller_pair(b0, b1);
+            out_z[idx] = z0;
             out_z[idx + 1] = z1;
+        } else {
+            out_z[idx] = box_muller_single(b0, b1);
         }
         idx += 2;
     }
@@ -1273,29 +1446,61 @@ pub(crate) fn sample_continuous_group_partitioned(
         .map(|arr| PartitionKeyColumn::new(*arr))
         .collect::<Result<Vec<_>>>()?;
 
-    let mut per_col_values: Vec<Vec<Option<f64>>> =
-        (0..dim).map(|_| Vec::with_capacity(num_rows)).collect();
+    let mut builders: Vec<NumericColumnBuilder> = (0..dim)
+        .map(|i| {
+            NumericColumnBuilder::with_capacity(
+                &profile.columns[i],
+                source_arrays[i].data_type(),
+                num_rows,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let unpartitioned_dist = if part_cols.is_empty() {
+        let dist = profile.distributions.get(&[][..]);
+        if dist.is_none_or(|d| d.suppressed) {
+            for builder in &mut builders {
+                builder.append_nulls(num_rows);
+            }
+            return Ok(builders
+                .into_iter()
+                .map(NumericColumnBuilder::finish)
+                .collect());
+        }
+        dist
+    } else {
+        None
+    };
+
     let mut key_buf = Vec::new();
     let mut scratch = String::new();
     let mut z = vec![0.0f64; dim];
 
     for row in 0..num_rows {
-        if part_cols.is_empty() {
-            key_buf.clear();
+        let dist = if let Some(d) = unpartitioned_dist {
+            d
         } else {
             encode_partition_key_into(&part_cols, row, &mut key_buf, &mut scratch)?;
-        }
-
-        let Some(dist) = profile.distributions.get(&key_buf) else {
-            for col_vals in &mut per_col_values {
-                col_vals.push(None);
+            let Some(d) = profile.distributions.get(&key_buf) else {
+                for builder in &mut builders {
+                    builder.append_null();
+                }
+                continue;
+            };
+            if d.suppressed {
+                for builder in &mut builders {
+                    builder.append_null();
+                }
+                continue;
             }
-            continue;
+            d
         };
 
-        if dist.suppressed {
-            for col_vals in &mut per_col_values {
-                col_vals.push(None);
+        let any_needed = (0..dim)
+            .any(|i| dist.has_data[i] && !(preserve_nulls[i] && source_arrays[i].is_null(row)));
+        if !any_needed {
+            for builder in &mut builders {
+                builder.append_null();
             }
             continue;
         }
@@ -1312,7 +1517,7 @@ pub(crate) fn sample_continuous_group_partitioned(
 
         for i in 0..dim {
             if !dist.has_data[i] || (preserve_nulls[i] && source_arrays[i].is_null(row)) {
-                per_col_values[i].push(None);
+                builders[i].append_null();
                 continue;
             }
             let mut val = dist.means[i];
@@ -1337,19 +1542,14 @@ pub(crate) fn sample_continuous_group_partitioned(
             if val == 0.0 {
                 val = 0.0;
             }
-            per_col_values[i].push(Some(val));
+            builders[i].append_value(val);
         }
     }
 
-    let mut outputs = Vec::with_capacity(dim);
-    for i in 0..dim {
-        outputs.push(build_numeric_array(
-            &profile.columns[i],
-            source_arrays[i].data_type(),
-            &per_col_values[i],
-        )?);
-    }
-    Ok(outputs)
+    Ok(builders
+        .into_iter()
+        .map(NumericColumnBuilder::finish)
+        .collect())
 }
 
 /// Public helper for Pass 2 univariate or multivariate continuous sampling (used by server preview
@@ -1389,53 +1589,97 @@ pub fn continuous_arrays_partitioned(
     )
 }
 
-fn build_numeric_array(
-    column: &str,
-    data_type: &DataType,
-    values: &[Option<f64>],
-) -> Result<ArrayRef> {
-    match data_type {
-        DataType::Int8 => Ok(build_primitive::<Int8Type>(values, clamp_to_i8)),
-        DataType::Int16 => Ok(build_primitive::<Int16Type>(values, clamp_to_i16)),
-        DataType::Int32 => Ok(build_primitive::<Int32Type>(values, clamp_to_i32)),
-        DataType::Int64 => Ok(build_primitive::<Int64Type>(values, clamp_to_i64)),
-        DataType::UInt8 => Ok(build_primitive::<UInt8Type>(values, clamp_to_u8)),
-        DataType::Float32 => Ok(build_primitive::<Float32Type>(values, clamp_to_f32)),
-        DataType::Float64 => Ok(build_primitive::<Float64Type>(values, |v| v)),
-        DataType::Decimal128(precision, scale) => Ok(build_decimal128(values, *precision, *scale)),
-        other => Err(DeidError::UnsupportedType {
-            column: column.to_owned(),
-            operation: "continuous",
-            data_type: format!("{other:?}"),
-        }),
-    }
+enum NumericColumnBuilder {
+    Int8(PrimitiveBuilder<Int8Type>),
+    Int16(PrimitiveBuilder<Int16Type>),
+    Int32(PrimitiveBuilder<Int32Type>),
+    Int64(PrimitiveBuilder<Int64Type>),
+    UInt8(PrimitiveBuilder<UInt8Type>),
+    Float32(PrimitiveBuilder<Float32Type>),
+    Float64(PrimitiveBuilder<Float64Type>),
+    Decimal128 {
+        builder: Decimal128Builder,
+        bounds: Decimal128Bounds,
+    },
 }
 
-fn build_primitive<T: ArrowPrimitiveType>(
-    values: &[Option<f64>],
-    convert: fn(f64) -> T::Native,
-) -> ArrayRef {
-    let mut builder = PrimitiveBuilder::<T>::with_capacity(values.len());
-    for v in values {
-        match *v {
-            Some(x) => builder.append_value(convert(x)),
-            None => builder.append_null(),
+impl NumericColumnBuilder {
+    fn with_capacity(column: &str, data_type: &DataType, capacity: usize) -> Result<Self> {
+        match data_type {
+            DataType::Int8 => Ok(Self::Int8(PrimitiveBuilder::with_capacity(capacity))),
+            DataType::Int16 => Ok(Self::Int16(PrimitiveBuilder::with_capacity(capacity))),
+            DataType::Int32 => Ok(Self::Int32(PrimitiveBuilder::with_capacity(capacity))),
+            DataType::Int64 => Ok(Self::Int64(PrimitiveBuilder::with_capacity(capacity))),
+            DataType::UInt8 => Ok(Self::UInt8(PrimitiveBuilder::with_capacity(capacity))),
+            DataType::Float32 => Ok(Self::Float32(PrimitiveBuilder::with_capacity(capacity))),
+            DataType::Float64 => Ok(Self::Float64(PrimitiveBuilder::with_capacity(capacity))),
+            DataType::Decimal128(precision, scale) => {
+                let bounds = Decimal128Bounds::new(*precision, *scale);
+                let builder = Decimal128Builder::with_capacity(capacity)
+                    .with_data_type(DataType::Decimal128(*precision, *scale));
+                Ok(Self::Decimal128 { builder, bounds })
+            }
+            other => Err(DeidError::UnsupportedType {
+                column: column.to_owned(),
+                operation: "continuous",
+                data_type: format!("{other:?}"),
+            }),
         }
     }
-    Arc::new(builder.finish())
-}
 
-fn build_decimal128(values: &[Option<f64>], precision: u8, scale: i8) -> ArrayRef {
-    let bounds = Decimal128Bounds::new(precision, scale);
-    let mut builder = Decimal128Builder::with_capacity(values.len())
-        .with_data_type(DataType::Decimal128(precision, scale));
-    for v in values {
-        match *v {
-            Some(x) => builder.append_value(bounds.clamp(x)),
-            None => builder.append_null(),
+    #[inline]
+    fn append_value(&mut self, value: f64) {
+        match self {
+            Self::Int8(b) => b.append_value(clamp_to_i8(value)),
+            Self::Int16(b) => b.append_value(clamp_to_i16(value)),
+            Self::Int32(b) => b.append_value(clamp_to_i32(value)),
+            Self::Int64(b) => b.append_value(clamp_to_i64(value)),
+            Self::UInt8(b) => b.append_value(clamp_to_u8(value)),
+            Self::Float32(b) => b.append_value(clamp_to_f32(value)),
+            Self::Float64(b) => b.append_value(value),
+            Self::Decimal128 { builder, bounds } => builder.append_value(bounds.clamp(value)),
         }
     }
-    Arc::new(builder.finish())
+
+    #[inline]
+    fn append_null(&mut self) {
+        match self {
+            Self::Int8(b) => b.append_null(),
+            Self::Int16(b) => b.append_null(),
+            Self::Int32(b) => b.append_null(),
+            Self::Int64(b) => b.append_null(),
+            Self::UInt8(b) => b.append_null(),
+            Self::Float32(b) => b.append_null(),
+            Self::Float64(b) => b.append_null(),
+            Self::Decimal128 { builder, .. } => builder.append_null(),
+        }
+    }
+
+    fn append_nulls(&mut self, count: usize) {
+        match self {
+            Self::Int8(b) => b.append_nulls(count),
+            Self::Int16(b) => b.append_nulls(count),
+            Self::Int32(b) => b.append_nulls(count),
+            Self::Int64(b) => b.append_nulls(count),
+            Self::UInt8(b) => b.append_nulls(count),
+            Self::Float32(b) => b.append_nulls(count),
+            Self::Float64(b) => b.append_nulls(count),
+            Self::Decimal128 { builder, .. } => builder.append_nulls(count),
+        }
+    }
+
+    fn finish(self) -> ArrayRef {
+        match self {
+            Self::Int8(mut b) => Arc::new(b.finish()),
+            Self::Int16(mut b) => Arc::new(b.finish()),
+            Self::Int32(mut b) => Arc::new(b.finish()),
+            Self::Int64(mut b) => Arc::new(b.finish()),
+            Self::UInt8(mut b) => Arc::new(b.finish()),
+            Self::Float32(mut b) => Arc::new(b.finish()),
+            Self::Float64(mut b) => Arc::new(b.finish()),
+            Self::Decimal128 { mut builder, .. } => Arc::new(builder.finish()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1785,5 +2029,274 @@ mod tests {
         )
         .expect_err("mismatched row_indices must return LengthMismatch, not panic");
         assert!(matches!(err, DeidError::LengthMismatch { .. }));
+    }
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn keyed_sampling_matches_reference_bit_for_bit_across_dims_and_absent_keys() {
+        let key = SecretBytes::new(vec![0x42_u8; 32]);
+        let entity_type = EntityType::Patient;
+
+        for (linked, cross_column) in [(false, false), (true, false), (false, true), (true, true)] {
+            let domain = match (linked, cross_column) {
+                (false, false) => DOMAIN_CONTINUOUS,
+                (false, true) => DOMAIN_CONTINUOUS_REF,
+                (true, false) => DOMAIN_CONTINUOUS_LINKED,
+                (true, true) => DOMAIN_CONTINUOUS_LINKED_REF,
+            };
+            let prefix = CompiledContinuousPrefixes::compile(
+                "comp_group",
+                &entity_type,
+                &key,
+                linked,
+                cross_column,
+            );
+            let ref_base = FramedHmacPrefix::new(&key, domain)
+                .with_part(entity_type.domain_tag().as_bytes())
+                .with_part(b"comp_group");
+            let ref_present = ref_base.with_part(ENTITY_KEY_PRESENT_TAG);
+            let ref_absent = ref_base.with_part(ENTITY_KEY_ABSENT_TAG);
+
+            for dim in [1usize, 2, 3, 4] {
+                for ent_key in [None, Some("pat-42")] {
+                    let mut actual = vec![0.0_f64; dim];
+                    prefix.draw_standard_normals(ent_key, dim, &mut actual);
+
+                    let mut expected = vec![0.0_f64; dim];
+                    let mut idx = 0usize;
+                    let mut block: u32 = 0;
+                    while idx < dim {
+                        let block_bytes = block.to_be_bytes();
+                        let digest = match ent_key {
+                            Some(k) => ref_present.finalize_with(&[k.as_bytes(), &block_bytes]),
+                            None => ref_absent.finalize_with(&[&block_bytes]),
+                        };
+                        let (b0, b1) = digest_to_u64_pair(&digest);
+                        let (z0, z1) = box_muller_pair(b0, b1);
+                        expected[idx] = z0;
+                        if idx + 1 < dim {
+                            expected[idx + 1] = z1;
+                        }
+                        idx += 2;
+                        block = block.wrapping_add(1);
+                    }
+
+                    for i in 0..dim {
+                        assert_eq!(
+                            actual[i].to_bits(),
+                            expected[i].to_bits(),
+                            "bit mismatch for linked={linked} cross={cross_column} dim={dim} ent_key={ent_key:?} idx={i}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Verify observe_arrays_with_partitions and observe_arrays_with_encoded_partitions produce
+        // identical profiles and bit-for-bit identical keyed outputs across Float64, Int32, and
+        // Decimal128.
+        let f64_arr: ArrayRef = Arc::new(Float64Array::from(vec![
+            Some(10.5),
+            Some(20.5),
+            Some(30.5),
+            Some(40.5),
+        ]));
+        let i32_arr: ArrayRef = Arc::new(Int32Array::from(vec![
+            Some(100),
+            Some(200),
+            Some(300),
+            Some(400),
+        ]));
+        let dec_arr: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![Some(1050_i128), Some(2050), Some(3050), Some(4050)])
+                .with_precision_and_scale(10, 2)
+                .unwrap(),
+        );
+        let parts: ArrayRef = Arc::new(StringArray::from(vec!["east", "east", "west", "west"]));
+        let cfg = ContinuousProfilerConfig {
+            columns: vec!["f".to_owned(), "i".to_owned(), "d".to_owned()],
+            bounds: vec![
+                (Some(0.0), Some(100.0)),
+                (Some(0.0), Some(1000.0)),
+                (Some(0.0), Some(100.0)),
+            ],
+            max_partitions: 8,
+            differential_privacy: false,
+            epsilon: 1.0,
+            min_partition_size: 25,
+        };
+        let mut p_direct = ContinuousProfiler::new(cfg.clone());
+        p_direct
+            .observe_arrays_with_partitions(
+                &[f64_arr.as_ref(), i32_arr.as_ref(), dec_arr.as_ref()],
+                &[parts.as_ref()],
+            )
+            .unwrap();
+        let prof_direct = p_direct.finish().unwrap();
+
+        let encoded = EncodedPartitionKeys::encode("f", &[parts.as_ref()], 4).unwrap();
+        let mut p_encoded = ContinuousProfiler::new(cfg);
+        p_encoded
+            .observe_arrays_with_encoded_partitions(
+                &[f64_arr.as_ref(), i32_arr.as_ref(), dec_arr.as_ref()],
+                &encoded,
+            )
+            .unwrap();
+        let prof_encoded = p_encoded.finish().unwrap();
+
+        assert_eq!(prof_direct.stats(), prof_encoded.stats());
+
+        let ent_keys = vec![
+            Some(unbak_core::Sensitive::new("e1".to_owned())),
+            None,
+            Some(unbak_core::Sensitive::new("e2".to_owned())),
+            None,
+        ];
+        let bounds = [
+            (Some(0.0), Some(100.0)),
+            (Some(0.0), Some(1000.0)),
+            (Some(0.0), Some(100.0)),
+        ];
+        let out_direct = continuous_arrays_partitioned(
+            "comp_group",
+            &[f64_arr.as_ref(), i32_arr.as_ref(), dec_arr.as_ref()],
+            &prof_direct,
+            &[parts.as_ref()],
+            &bounds,
+            &[true, true, true],
+            &entity_type,
+            Some(&ent_keys),
+            Some(&key),
+        )
+        .unwrap();
+        let out_encoded = continuous_arrays_partitioned(
+            "comp_group",
+            &[f64_arr.as_ref(), i32_arr.as_ref(), dec_arr.as_ref()],
+            &prof_encoded,
+            &[parts.as_ref()],
+            &bounds,
+            &[true, true, true],
+            &entity_type,
+            Some(&ent_keys),
+            Some(&key),
+        )
+        .unwrap();
+        assert_eq!(out_direct, out_encoded);
+    }
+
+    #[test]
+    fn preserve_nulls_skips_all_null_rows_and_preserves_multivariate_partial_null_keyed_output() {
+        let mut profiler = ContinuousProfiler::new(ContinuousProfilerConfig {
+            columns: vec!["x".to_owned(), "y".to_owned()],
+            bounds: vec![(None, None), (None, None)],
+            max_partitions: 8,
+            differential_privacy: false,
+            epsilon: 1.0,
+            min_partition_size: 25,
+        });
+        let train_x: ArrayRef = Arc::new(Float64Array::from(vec![10.0, 20.0, 30.0, 40.0]));
+        let train_y: ArrayRef = Arc::new(Float64Array::from(vec![15.0, 22.0, 35.0, 41.0]));
+        profiler
+            .observe_arrays_with_partitions(&[train_x.as_ref(), train_y.as_ref()], &[])
+            .unwrap();
+        let profile = profiler.finish().unwrap();
+
+        let src_x: ArrayRef =
+            Arc::new(Float64Array::from(vec![Some(10.0), None, None, Some(40.0)]));
+        let src_y: ArrayRef =
+            Arc::new(Float64Array::from(vec![Some(15.0), None, Some(35.0), None]));
+        let key = SecretBytes::new(vec![0x77_u8; 32]);
+        let ent_keys: Vec<Option<unbak_core::Sensitive<String>>> = (0..4)
+            .map(|_| Some(unbak_core::Sensitive::new("same-entity".to_owned())))
+            .collect();
+
+        let out = continuous_arrays_partitioned(
+            "xy",
+            &[src_x.as_ref(), src_y.as_ref()],
+            &profile,
+            &[],
+            &[(None, None), (None, None)],
+            &[true, true],
+            &EntityType::Patient,
+            Some(&ent_keys),
+            Some(&key),
+        )
+        .unwrap();
+        let out_x = out[0].as_any().downcast_ref::<Float64Array>().unwrap();
+        let out_y = out[1].as_any().downcast_ref::<Float64Array>().unwrap();
+
+        assert!(!out_x.is_null(0) && !out_y.is_null(0));
+        assert!(out_x.is_null(1) && out_y.is_null(1));
+        assert!(out_x.is_null(2) && !out_y.is_null(2));
+        assert!(!out_x.is_null(3) && out_y.is_null(3));
+        // Partial-null rows must still draw the full z vector so non-null columns match bit-for-bit.
+        assert_eq!(out_y.value(2).to_bits(), out_y.value(0).to_bits());
+        assert_eq!(out_x.value(3).to_bits(), out_x.value(0).to_bits());
+    }
+
+    #[test]
+    fn empty_batch_does_not_insert_partition_or_consume_budget_and_validates_types() {
+        let tiny_budget = ByteBudget::new(1).expect("1-byte budget");
+        let mut profiler = ContinuousProfiler::with_budget(
+            ContinuousProfilerConfig {
+                columns: vec!["x".to_owned()],
+                bounds: vec![(None, None)],
+                max_partitions: 4,
+                differential_privacy: false,
+                epsilon: 1.0,
+                min_partition_size: 25,
+            },
+            tiny_budget,
+        );
+        let empty_f64: ArrayRef = Arc::new(Float64Array::from(Vec::<Option<f64>>::new()));
+        let empty_parts: ArrayRef = Arc::new(StringArray::from(Vec::<Option<&str>>::new()));
+        profiler
+            .observe_arrays_with_partitions(&[empty_f64.as_ref()], &[])
+            .expect("empty unpartitioned batch must not acquire budget");
+        let empty_encoded = EncodedPartitionKeys::encode("x", &[empty_parts.as_ref()], 0).unwrap();
+        profiler
+            .observe_arrays_with_encoded_partitions(&[empty_f64.as_ref()], &empty_encoded)
+            .expect("empty encoded batch must not acquire budget");
+        assert!(profiler.budget_permits.is_empty());
+        assert!(profiler.partitions.is_empty());
+        let empty_profile = profiler.finish().unwrap();
+        assert_eq!(empty_profile.stats().observed_partitions, 0);
+
+        // max_partitions == 0 must still fail when num_rows > 0 on unpartitioned path.
+        let mut zero_cap = ContinuousProfiler::new(ContinuousProfilerConfig {
+            columns: vec!["x".to_owned()],
+            bounds: vec![(None, None)],
+            max_partitions: 0,
+            differential_privacy: false,
+            epsilon: 1.0,
+            min_partition_size: 25,
+        });
+        let one_f64: ArrayRef = Arc::new(Float64Array::from(vec![1.0]));
+        let err = zero_cap
+            .observe_arrays_with_partitions(&[one_f64.as_ref()], &[])
+            .expect_err("non-empty unpartitioned batch must enforce max_partitions");
+        assert!(matches!(
+            err,
+            DeidError::ContinuousPartitionLimitExceeded { .. }
+        ));
+
+        // Unsupported Arrow types must fail on both empty and missing/suppressed-partition batches.
+        let empty_str: ArrayRef = Arc::new(StringArray::from(Vec::<Option<&str>>::new()));
+        let non_empty_str: ArrayRef = Arc::new(StringArray::from(vec!["not-numeric"]));
+        for bad_arr in [&empty_str, &non_empty_str] {
+            let err = continuous_arrays_partitioned(
+                "x",
+                &[bad_arr.as_ref()],
+                &empty_profile,
+                &[],
+                &[(None, None)],
+                &[true],
+                &EntityType::Patient,
+                None,
+                None,
+            )
+            .expect_err("unsupported Arrow type must fail even on empty or suppressed batches");
+            assert!(matches!(err, DeidError::UnsupportedType { .. }));
+        }
     }
 }
