@@ -504,6 +504,7 @@ fn build_patients_policy(keep_ssn: bool, state: PolicyState) -> PolicySpec {
                         kind: FakeKind::FirstName,
                         link_group: None,
                         consistent_with: None,
+                        email_domain: None,
                     },
                 ),
                 ColumnPolicy::new(
@@ -513,6 +514,7 @@ fn build_patients_policy(keep_ssn: bool, state: PolicyState) -> PolicySpec {
                         kind: FakeKind::LastName,
                         link_group: None,
                         consistent_with: None,
+                        email_domain: None,
                     },
                 ),
                 ColumnPolicy::new(
@@ -540,6 +542,7 @@ fn build_patients_policy(keep_ssn: bool, state: PolicyState) -> PolicySpec {
                         kind: FakeKind::Email,
                         link_group: None,
                         consistent_with: None,
+                        email_domain: None,
                     },
                 ),
                 ColumnPolicy::new(
