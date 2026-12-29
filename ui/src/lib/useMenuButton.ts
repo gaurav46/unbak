@@ -106,6 +106,12 @@ export function useMenuButton(options: UseMenuButtonOptions = {}): UseMenuButton
 
   const handleTriggerKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLButtonElement>) => {
+      if (
+        event.currentTarget.disabled ||
+        event.currentTarget.getAttribute('aria-disabled') === 'true'
+      ) {
+        return;
+      }
       if (event.key === 'ArrowDown') {
         event.preventDefault();
         focusTargetOnOpenRef.current = 'first';
