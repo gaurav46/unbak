@@ -505,7 +505,7 @@ test.describe('ScrollableRegion keyboard scrolling and accessibility', () => {
     await page.setViewportSize({ width: 1280, height: 800 });
 
     const connId = '00000000-0000-4000-8002-000000000001';
-    const snapshotId = '00000000-0000-4000-8003-000000000001';
+    const snapshotId = '00000000-0000-4000-8004-000000000001';
     const sinkId = '00000000-0000-4000-8003-000000000001';
     const ineligibleTables = Array.from({ length: 14 }, (_, index) => ({
       id: `tbl-ineligible-${index + 1}`,
