@@ -27,9 +27,10 @@ import { useSession } from '../context/SessionContext';
 import { formatBytes, formatNumber } from '../lib/format';
 import { asLabel } from '../lib/policyColumnRows';
 import { formatClassificationLabel } from '../lib/presentation';
+import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { ActionButton, FieldError, OutlinedButton, Select, TextInput } from './FormControls';
 import { InlineConfirmAction } from './InlineConfirmAction';
-import { LiveStatusRegion, LoadingStatus } from './LiveStatusRegion';
+import { LiveStatusRegion, LoadingStatus, type LiveStatusRegionProps } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
 import { SkeletonBlock } from './Skeleton';
 
@@ -671,6 +672,14 @@ export function IncrementalTableModeConfig({
   const primaryKey = catalog?.primary_key ?? [];
   const hasPrimaryKey = primaryKey.length > 0;
   const tombstoneButtonRef = useRef<HTMLButtonElement | null>(null);
+  const watermarkSelectRef = useRef<HTMLSelectElement | null>(null);
+  const watermarkMethodButtonRef = useRef<HTMLButtonElement | null>(null);
+
+  const armUnsupportedWalFocusRestore = useDismissFocusRestore({
+    isVisible: isWalCdc && !isPostgresSource,
+    returnFocusRef: watermarkSelectRef,
+    fallbackRef: watermarkMethodButtonRef,
+  });
 
   // Query pipelines bound to this policy so we can display and reset the committed watermark.
   const pipelinesQuery = usePipelines({ enabled: canReadCatalog && Boolean(policyId) });
@@ -1000,6 +1009,7 @@ export function IncrementalTableModeConfig({
   const watermarkValueErrorId = `${idPrefix}-watermark-override-error`;
   const watermarkReasonInputId = `${idPrefix}-watermark-override-reason`;
   const watermarkHelperId = `${idPrefix}-watermark-helper`;
+  const lookbackHelperId = `${idPrefix}-lookback-helper`;
   const watermarkErrorId = `${idPrefix}-watermark-error`;
   const nullableWatermarkWarningId = `${idPrefix}-nullable-watermark-warning`;
   const writeStrategyHelperId = `${idPrefix}-write-strategy-helper`;
@@ -1037,6 +1047,63 @@ export function IncrementalTableModeConfig({
     tableWatermark?.committed_lsn || tableWatermark?.watermark_value || null;
   const walSyncMethodHelperId = `${idPrefix}-wal-sync-method-helper`;
 
+  const walVerificationLiveProps: Pick<
+    LiveStatusRegionProps,
+    'message' | 'tone' | 'variant' | 'className' | 'bannerTestId' | 'alertTestId' | 'action'
+  > = (() => {
+    switch (walVerificationState.kind) {
+      case 'unverified':
+        return {
+          message: null,
+          tone: 'info',
+          variant: 'inline',
+        };
+      case 'checking':
+        return {
+          message: 'Checking PostgreSQL WAL CDC configuration…',
+          tone: 'info',
+          variant: 'inline',
+          className: 'sr-only',
+        };
+      case 'not_configured':
+        return {
+          message: walCdcError,
+          tone: 'warning',
+          variant: 'compact',
+          bannerTestId: 'wal-cdc-setup-notice',
+          className: 'w-full flex-wrap items-center justify-between gap-2 text-[11px] font-normal',
+          action: onOpenConnection
+            ? {
+                label: 'Configure replication settings in Connections',
+                onClick: onOpenConnection,
+              }
+            : undefined,
+        };
+      case 'verified':
+        return {
+          message: `Verified ${formatWatermarkValue(walVerificationState.verifiedAt)} · ${walVerificationState.message}`,
+          tone: 'success',
+          variant: 'inline',
+          bannerTestId: 'wal-cdc-verified-summary',
+          className: 'text-[11px] text-emerald-800',
+        };
+      case 'failed':
+        return {
+          message: walVerificationState.hint
+            ? `${walVerificationState.message} ${walVerificationState.hint}`
+            : walVerificationState.message,
+          tone: 'error',
+          variant: 'compact',
+          alertTestId: 'wal-cdc-probe-error',
+          className: 'rounded-md px-2.5 py-2 text-[11px] font-normal',
+        };
+      default: {
+        const _exhaustive: never = walVerificationState;
+        return _exhaustive;
+      }
+    }
+  })();
+
   return (
     <div data-testid="incremental-config-panel" className="space-y-4 pt-1">
       {/* Sync method toggle (Watermark column vs WAL CDC pgoutput) */}
@@ -1071,6 +1138,7 @@ export function IncrementalTableModeConfig({
           className="inline-grid grid-cols-2 gap-1 p-1 rounded-lg border border-slate-200 bg-slate-50"
         >
           <button
+            ref={watermarkMethodButtonRef}
             type="button"
             disabled={!editable}
             aria-pressed={!isWalCdc}
@@ -1131,7 +1199,10 @@ export function IncrementalTableModeConfig({
                 <OutlinedButton
                   size="sm"
                   tone="neutral"
-                  onClick={() => handleMethodChange('watermark')}
+                  onClick={() => {
+                    armUnsupportedWalFocusRestore();
+                    handleMethodChange('watermark');
+                  }}
                 >
                   Switch to Watermark column
                 </OutlinedButton>
@@ -1256,48 +1327,10 @@ export function IncrementalTableModeConfig({
                   </div>
                 </div>
 
-                {walVerificationState.kind === 'not_configured' && (
-                  <div
-                    role="status"
-                    data-testid="wal-cdc-setup-notice"
-                    className="rounded-md border border-amber-200 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-950 space-y-1.5"
-                  >
-                    <p>{walCdcError}</p>
-                    {onOpenConnection && (
-                      <button
-                        type="button"
-                        onClick={onOpenConnection}
-                        className="font-semibold text-amber-900 underline underline-offset-2 hover:text-amber-950"
-                      >
-                        Configure replication settings in Connections
-                      </button>
-                    )}
-                  </div>
-                )}
-
-                {walVerificationState.kind === 'verified' && (
-                  <p
-                    role="status"
-                    data-testid="wal-cdc-verified-summary"
-                    className="text-[11px] text-emerald-800"
-                  >
-                    Verified {formatWatermarkValue(walVerificationState.verifiedAt)} ·{' '}
-                    {walVerificationState.message}
-                  </p>
-                )}
-
-                {walVerificationState.kind === 'failed' && (
-                  <div
-                    role="alert"
-                    data-testid="wal-cdc-probe-error"
-                    className="rounded-md border border-rose-200 bg-rose-50 px-2.5 py-2 text-[11px] text-rose-900 space-y-1"
-                  >
-                    <p className="font-medium">{walVerificationState.message}</p>
-                    {walVerificationState.hint && (
-                      <p className="text-rose-800">{walVerificationState.hint}</p>
-                    )}
-                  </div>
-                )}
+                <LiveStatusRegion
+                  testId="wal-cdc-verification-status"
+                  {...walVerificationLiveProps}
+                />
 
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
                   <OutlinedButton
@@ -1451,6 +1484,7 @@ export function IncrementalTableModeConfig({
               Watermark column
             </label>
             <Select
+              ref={watermarkSelectRef}
               id={watermarkSelectId}
               aria-label="Watermark column"
               disabled={!editable || hasNoOrderableColumns}
@@ -1551,6 +1585,7 @@ export function IncrementalTableModeConfig({
               <input
                 id={lookbackInputId}
                 aria-label="Lookback overlap (seconds)"
+                aria-describedby={lookbackHelperId}
                 type="number"
                 min={0}
                 step={1}
@@ -1564,7 +1599,7 @@ export function IncrementalTableModeConfig({
                 sec
               </span>
             </div>
-            <p className="text-[11px] text-slate-500">
+            <p id={lookbackHelperId} className="text-[11px] text-slate-500">
               Overlap window to re-read late-arriving updates
             </p>
           </div>
