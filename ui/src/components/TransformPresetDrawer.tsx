@@ -100,6 +100,7 @@ import {
   sanitizeTransformParamsForAction,
   stripConsistentWithFromParams,
   validateLinkGroupName,
+  validateTableLinkGroupConflicts,
 } from '../lib/transformParams';
 import {
   CompositeLeafSubRuleControls,
@@ -110,7 +111,6 @@ import {
 import {
   ActionButton,
   Checkbox,
-  ClearableTextInput,
   focusFieldById,
   FormErrorSummary,
   FormField,
@@ -126,6 +126,7 @@ import {
   LeafTransformParamsEditor,
   type TableColumnOption,
 } from './LeafTransformParamsEditor';
+import { LinkGroupField, type LinkGroupSiblingInfo } from './LinkGroupField';
 import { LoadingStatus } from './LiveStatusRegion';
 import {
   buildNumericTransformParams,
@@ -642,11 +643,38 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       ? invalidLinkGroupDraft.value
       : null;
   const linkGroupInputValue = activeInvalidLinkGroup ?? params?.link_group ?? '';
-  const linkGroupError =
+  const syntaxLinkGroupError =
     activeInvalidLinkGroup !== null ? validateLinkGroupName(activeInvalidLinkGroup) : null;
+
+  const effectiveTableColumns = useMemo(() => {
+    let replaced = false;
+    const next = tableRule.columns.map((col) => {
+      if (col.column === effectiveRule.column) {
+        replaced = true;
+        return effectiveRule;
+      }
+      return col;
+    });
+    return replaced ? next : [...next, effectiveRule];
+  }, [tableRule.columns, effectiveRule]);
+
+  const tableLinkGroupConflicts = useMemo(
+    () => validateTableLinkGroupConflicts(effectiveTableColumns),
+    [effectiveTableColumns],
+  );
+
+  const crossActionCollisionError =
+    supportsLinkGroup && activeLinkGroup && syntaxLinkGroupError === null
+      ? (tableLinkGroupConflicts.byLinkGroup[activeLinkGroup]?.crossActionCollision?.message ??
+        null)
+      : null;
+
+  const linkGroupError = syntaxLinkGroupError ?? crossActionCollisionError;
   const hasActiveLinkGroupError = supportsLinkGroup && linkGroupError !== null;
   const activeOverrideError = hasActiveLinkGroupError ? overrideError : null;
-  const formPresetError = hasActiveLinkGroupError ? INVALID_LINK_GROUP_PRESET_ERROR : presetError;
+  const formPresetError = hasActiveLinkGroupError
+    ? (crossActionCollisionError ?? INVALID_LINK_GROUP_PRESET_ERROR)
+    : presetError;
 
   const initialOverridePredicate = conditionalOverride?.predicate ?? '';
   const initialOverrideSpec = conditionalOverride?.override ?? null;
@@ -756,8 +784,12 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     return Array.from(groups).sort();
   }, [tableRule.columns, effectiveRule.action]);
 
-  const siblingLinkedColumns = useMemo(() => {
+  const siblingLinkedColumns = useMemo<LinkGroupSiblingInfo[]>(() => {
     if (!activeLinkGroup) return [];
+    const mismatches =
+      effectiveRule.action === 'continuous'
+        ? (tableLinkGroupConflicts.byLinkGroup[activeLinkGroup]?.continuousMismatches ?? [])
+        : [];
     return tableRule.columns
       .filter(
         (col) =>
@@ -765,8 +797,26 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
           col.action === effectiveRule.action &&
           col.transform_params?.link_group?.trim() === activeLinkGroup,
       )
-      .map((col) => col.column);
-  }, [activeLinkGroup, effectiveRule.action, effectiveRule.column, tableRule.columns]);
+      .map((col) => {
+        if (effectiveRule.action !== 'continuous') {
+          return { column: col.column };
+        }
+        const match = mismatches.find(
+          (entry) =>
+            (entry.column === effectiveRule.column && entry.otherColumn === col.column) ||
+            (entry.column === col.column && entry.otherColumn === effectiveRule.column),
+        );
+        return match
+          ? { column: col.column, mismatchedFields: match.mismatchedFields }
+          : { column: col.column };
+      });
+  }, [
+    activeLinkGroup,
+    effectiveRule.action,
+    effectiveRule.column,
+    tableLinkGroupConflicts,
+    tableRule.columns,
+  ]);
 
   const linkedPreviewColumns = useMemo(() => {
     if (isOverrideMode) return undefined;
@@ -1251,7 +1301,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     }
     if (hasActiveLinkGroupError) {
       setPredicateError(null);
-      setOverrideError(INVALID_LINK_GROUP_OVERRIDE_ERROR);
+      setOverrideError(crossActionCollisionError ?? INVALID_LINK_GROUP_OVERRIDE_ERROR);
       focusFieldById(linkGroupInputId);
       return;
     }
@@ -1327,7 +1377,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     if (createPreset.isPending || updatePreset.isPending) return;
     if (hasActiveLinkGroupError) {
       setPresetNameError(null);
-      setPresetError(INVALID_LINK_GROUP_PRESET_ERROR);
+      setPresetError(crossActionCollisionError ?? INVALID_LINK_GROUP_PRESET_ERROR);
       return;
     }
     if (hasInvalidTemplate || hasInvalidNumeric) {
@@ -2963,173 +3013,74 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
             (docked ? dockedPreviewColumnResult : previewColumnResult)?.continuous_summary ?? null
           }
           extraContinuousContent={
-            <div className="space-y-1.5">
-              <FormField
-                id={linkGroupInputId}
-                label="Link group"
-                error={linkGroupError}
-                className="space-y-1"
-              >
-                {(controlProps) => (
-                  <div className="mt-1 flex flex-wrap items-center gap-2">
-                    <ClearableTextInput
-                      {...controlProps}
-                      disabled={!editable}
-                      list={linkGroupDatalistId}
-                      value={linkGroupInputValue}
-                      maxLength={64}
-                      placeholder="e.g. comp_pair"
-                      clearLabel="Clear link group"
-                      clearButtonContent="Clear"
-                      containerClassName="min-w-0 flex-1"
-                      onChange={(e) => {
-                        const raw = e.target.value;
-                        const trimmed = raw.trim();
-                        if (!trimmed) {
-                          clearInvalidLinkGroupDraft();
-                          updateParams({ ...params, link_group: undefined });
-                          return;
-                        }
-                        if (validateLinkGroupName(trimmed) === null) {
-                          clearInvalidLinkGroupDraft();
-                          updateParams({ ...params, link_group: trimmed });
-                        } else {
-                          setInvalidLinkGroupDraft({
-                            source: draftSourceKey,
-                            value: raw,
-                          });
-                        }
-                      }}
-                      onClear={() => {
-                        clearInvalidLinkGroupDraft();
-                        updateParams({ ...params, link_group: undefined });
-                      }}
-                      className="rounded-md px-2.5 py-1.5 font-mono text-xs"
-                      clearButtonClassName="rounded-md"
-                    >
-                      <datalist id={linkGroupDatalistId}>
-                        {existingLinkGroups.map((group) => (
-                          <option key={group} value={group} />
-                        ))}
-                      </datalist>
-                    </ClearableTextInput>
-                    {!linkGroupError && activeLinkGroup && siblingLinkedColumns.length > 0 && (
-                      <div className="flex flex-wrap gap-1.5" data-testid="link-group-siblings">
-                        {siblingLinkedColumns.map((sibling) => (
-                          <span
-                            key={sibling}
-                            className="inline-flex items-center rounded-md border border-indigo-200 bg-indigo-50 px-2 py-1 font-mono text-[11px] font-medium text-indigo-900"
-                          >
-                            {sibling}
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </FormField>
-
-              {!linkGroupError && (
-                <p className="text-[11px] text-slate-500">
-                  Jointly fits covariance across linked numeric columns.
-                </p>
-              )}
-            </div>
+            <LinkGroupField
+              id={linkGroupInputId}
+              datalistId={linkGroupDatalistId}
+              action="continuous"
+              value={linkGroupInputValue}
+              activeLinkGroup={activeLinkGroup}
+              existingLinkGroups={existingLinkGroups}
+              error={linkGroupError}
+              disabled={!editable}
+              siblings={siblingLinkedColumns}
+              tableLabel={`${tableRule.schema_name}.${tableRule.table_name}`}
+              onChange={(raw) => {
+                const trimmed = raw.trim();
+                if (!trimmed) {
+                  clearInvalidLinkGroupDraft();
+                  updateParams({ ...params, link_group: undefined });
+                  return;
+                }
+                if (validateLinkGroupName(trimmed) === null) {
+                  clearInvalidLinkGroupDraft();
+                  updateParams({ ...params, link_group: trimmed });
+                } else {
+                  setInvalidLinkGroupDraft({
+                    source: draftSourceKey,
+                    value: raw,
+                  });
+                }
+              }}
+              onClear={() => {
+                clearInvalidLinkGroupDraft();
+                updateParams({ ...params, link_group: undefined });
+              }}
+            />
           }
           extraFakeContent={
-            <div className="space-y-1.5">
-              <FormField
-                id={linkGroupInputId}
-                label="Link group"
-                error={linkGroupError}
-                className="space-y-1"
-              >
-                {(controlProps) => (
-                  <ClearableTextInput
-                    {...controlProps}
-                    disabled={!editable}
-                    list={linkGroupDatalistId}
-                    value={linkGroupInputValue}
-                    maxLength={64}
-                    placeholder="e.g. patient_identity"
-                    clearLabel="Clear link group"
-                    clearButtonContent="Clear"
-                    containerClassName="mt-1"
-                    onChange={(e) => {
-                      const raw = e.target.value;
-                      const trimmed = raw.trim();
-                      if (!trimmed) {
-                        clearInvalidLinkGroupDraft();
-                        updateParams({ ...params, link_group: undefined });
-                        return;
-                      }
-                      if (validateLinkGroupName(trimmed) === null) {
-                        clearInvalidLinkGroupDraft();
-                        updateParams({ ...params, link_group: trimmed });
-                      } else {
-                        setInvalidLinkGroupDraft({
-                          source: draftSourceKey,
-                          value: raw,
-                        });
-                      }
-                    }}
-                    onClear={() => {
-                      clearInvalidLinkGroupDraft();
-                      updateParams({ ...params, link_group: undefined });
-                    }}
-                    className="rounded-md px-2.5 py-1.5 font-mono text-xs"
-                    clearButtonClassName="rounded-md"
-                  >
-                    <datalist id={linkGroupDatalistId}>
-                      {existingLinkGroups.map((group) => (
-                        <option key={group} value={group} />
-                      ))}
-                    </datalist>
-                  </ClearableTextInput>
-                )}
-              </FormField>
-
-              {!linkGroupError && activeLinkGroup && siblingLinkedColumns.length > 0 && (
-                <div className="space-y-1.5" data-testid="link-group-siblings">
-                  <p className="text-[11px] text-slate-600">
-                    Shares entity seed with {siblingLinkedColumns.length} other{' '}
-                    {siblingLinkedColumns.length === 1 ? 'column' : 'columns'} in{' '}
-                    <span className="font-mono">
-                      {tableRule.schema_name}.{tableRule.table_name}
-                    </span>
-                  </p>
-                  <div className="flex flex-wrap gap-1.5">
-                    {siblingLinkedColumns.map((sibling) => (
-                      <span
-                        key={sibling}
-                        className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-[11px] text-slate-700"
-                      >
-                        {sibling}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {!linkGroupError && activeLinkGroup && siblingLinkedColumns.length === 0 && (
-                <p className="text-[11px] text-slate-500">
-                  Assign{' '}
-                  <code className="font-mono font-medium text-slate-700">{activeLinkGroup}</code> to
-                  other fake columns in{' '}
-                  <span className="font-mono">
-                    {tableRule.schema_name}.{tableRule.table_name}
-                  </span>{' '}
-                  to share an entity seed.
-                </p>
-              )}
-
-              {!linkGroupError && !activeLinkGroup && (
-                <p className="text-[11px] text-slate-500">
-                  Optional. Columns with the same link group emit coherent synthetic identities per
-                  row.
-                </p>
-              )}
-            </div>
+            <LinkGroupField
+              id={linkGroupInputId}
+              datalistId={linkGroupDatalistId}
+              action="fake"
+              value={linkGroupInputValue}
+              activeLinkGroup={activeLinkGroup}
+              existingLinkGroups={existingLinkGroups}
+              error={linkGroupError}
+              disabled={!editable}
+              siblings={siblingLinkedColumns}
+              tableLabel={`${tableRule.schema_name}.${tableRule.table_name}`}
+              onChange={(raw) => {
+                const trimmed = raw.trim();
+                if (!trimmed) {
+                  clearInvalidLinkGroupDraft();
+                  updateParams({ ...params, link_group: undefined });
+                  return;
+                }
+                if (validateLinkGroupName(trimmed) === null) {
+                  clearInvalidLinkGroupDraft();
+                  updateParams({ ...params, link_group: trimmed });
+                } else {
+                  setInvalidLinkGroupDraft({
+                    source: draftSourceKey,
+                    value: raw,
+                  });
+                }
+              }}
+              onClear={() => {
+                clearInvalidLinkGroupDraft();
+                updateParams({ ...params, link_group: undefined });
+              }}
+            />
           }
         />
       )}
