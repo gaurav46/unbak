@@ -12,6 +12,7 @@ import {
 import {
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -306,6 +307,17 @@ function ImportPipelineModalBody({
   const jsonTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const summaryActionRef = useRef<HTMLButtonElement | null>(null);
   const pendingRetryFocusIdRef = useRef<string | null>(null);
+  const isMountedRef = useRef(true);
+  const fileReadSeqRef = useRef(0);
+  const pendingSummaryFocusRef = useRef(false);
+  const [summaryFocusRequestSeq, setSummaryFocusRequestSeq] = useState(0);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const retryLookupWithFocus = (targetId: string, status: PickerQueryStatus) => {
     pendingRetryFocusIdRef.current = targetId;
@@ -348,12 +360,21 @@ function ImportPipelineModalBody({
     fallbackToMainContent: false,
   });
 
-  const armSummaryFocus = useDismissFocusRestore({
-    isVisible: !isLoadedSummaryVisible,
-    returnFocusRef: summaryActionRef,
-    onFallbackFocus: modalFocus?.restoreModalFocus,
-    fallbackToMainContent: false,
-  });
+  const armSummaryFocus = () => {
+    pendingSummaryFocusRef.current = true;
+    setSummaryFocusRequestSeq((seq) => seq + 1);
+  };
+
+  useLayoutEffect(() => {
+    if (!isLoadedSummaryVisible || !pendingSummaryFocusRef.current) return;
+    pendingSummaryFocusRef.current = false;
+    const target = summaryActionRef.current;
+    if (target && target.isConnected && !target.disabled) {
+      target.focus();
+      if (document.activeElement === target) return;
+    }
+    modalFocus?.restoreModalFocus();
+  }, [isLoadedSummaryVisible, summaryFocusRequestSeq, modalFocus]);
 
   const keepUploadTriggerFocus = () => {
     const trigger = isLoadedSummaryVisible ? summaryActionRef.current : uploadTriggerRef.current;
@@ -391,8 +412,11 @@ function ImportPipelineModalBody({
       keepUploadTriggerFocus();
       return;
     }
+    const readSeq = fileReadSeqRef.current + 1;
+    fileReadSeqRef.current = readSeq;
     const reader = new FileReader();
     reader.onload = () => {
+      if (!isMountedRef.current || fileReadSeqRef.current !== readSeq) return;
       const text = typeof reader.result === 'string' ? reader.result : '';
       const nextParsed = parsePipelineExportJson(text);
       if (nextParsed.error || !nextParsed.exportBundle) {
@@ -407,6 +431,7 @@ function ImportPipelineModalBody({
       );
     };
     reader.onerror = () => {
+      if (!isMountedRef.current || fileReadSeqRef.current !== readSeq) return;
       onFileError('Could not read the selected file.');
       keepUploadTriggerFocus();
     };

@@ -278,6 +278,94 @@ class CheckIgnoredTestsPolicyTest(unittest.TestCase):
         self.assertEqual(discovered, {"sink-clickhouse", "unbak-testkit", "unbak-worker"})
         self.assertEqual(configured_after, discovered)
 
+    def test_non_ignored_benchmark_test_name_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src = Path(tmpdir) / "sample.rs"
+            src.write_text(
+                "#[tokio::test]\n"
+                "async fn store_scaling_benchmark() {\n"
+                "    assert_eq!(1, 1);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            ignored_count, errors = check_ignored_tests.check_rust_file(src)
+            self.assertEqual(ignored_count, 0)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("store_scaling_benchmark", errors[0])
+            self.assertIn("crates/<crate>/benches/", errors[0])
+
+    def test_non_ignored_p95_and_speedup_assertions_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src = Path(tmpdir) / "sample.rs"
+            src.write_text(
+                "#[test]\n"
+                "fn checks_indexed_lookup() {\n"
+                "    let p95_latency = Duration::from_millis(5);\n"
+                "    assert!(p95_latency < Duration::from_secs(1), \"p95 too slow\");\n"
+                "    let speedup = 12.0;\n"
+                "    assert!(speedup >= 10.0, \"expected >= 10x speedup\");\n"
+                "    assert!(indexed_elapsed < legacy_elapsed, \"expected indexed faster\");\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            ignored_count, errors = check_ignored_tests.check_rust_file(src)
+            self.assertEqual(ignored_count, 0)
+            self.assertEqual(len(errors), 3)
+            self.assertTrue(any("percentile latency" in e for e in errors))
+            self.assertTrue(any("speedup" in e for e in errors))
+            self.assertTrue(any("relative wall-clock" in e for e in errors))
+
+    def test_non_ignored_benchmark_elapsed_budget_assertion_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src = Path(tmpdir) / "sample.rs"
+            src.write_text(
+                "#[tokio::test(flavor = \"multi_thread\", worker_threads = 2)]\n"
+                "async fn checks_large_schema() {\n"
+                "    let elapsed = start.elapsed();\n"
+                "    assert!(\n"
+                "        elapsed < Duration::from_millis(250),\n"
+                "        \"1000-table regression budget exceeded: {elapsed:?}\"\n"
+                "    );\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            _, errors = check_ignored_tests.check_rust_file(src)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("regression-budget", errors[0])
+
+    def test_legitimate_timeout_and_cancellation_tests_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src = Path(tmpdir) / "timeout.rs"
+            src.write_text(
+                "#[tokio::test]\n"
+                "async fn shutdown_cancels_in_flight_request_promptly() {\n"
+                "    let cancel_start = Instant::now();\n"
+                "    assert!(\n"
+                "        cancel_start.elapsed() < Duration::from_secs(1),\n"
+                "        \"shutdown cancellation took too long\"\n"
+                "    );\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            ignored_count, errors = check_ignored_tests.check_rust_file(src)
+            self.assertEqual(ignored_count, 0)
+            self.assertEqual(errors, [])
+
+    def test_benches_directory_is_exempt_from_non_ignored_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            benches_dir = Path(tmpdir) / "benches"
+            benches_dir.mkdir()
+            src = benches_dir / "my_bench.rs"
+            src.write_text(
+                "#[test]\n"
+                "fn bench_example() {\n"
+                "    assert!(indexed_elapsed < legacy_elapsed);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            _, errors = check_ignored_tests.check_rust_file(src)
+            self.assertEqual(errors, [])
+
 
 if __name__ == "__main__":
     unittest.main()

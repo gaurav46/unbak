@@ -21,6 +21,7 @@ const DEFERRED_CHUNK_IDS = new Set([
   'import-pipeline-modal',
   'destination-naming-section',
   'post-job-scripts-editor',
+  'guided-pipeline-setup-wizard',
 ]);
 
 describe('PipelinesRunsScreen lazy-loaded panels, modals, and editors', () => {
@@ -35,7 +36,7 @@ describe('PipelinesRunsScreen lazy-loaded panels, modals, and editors', () => {
     vi.restoreAllMocks();
   });
 
-  it('keeps all five deferred components out of static imports and keeps postJobSql out of postJobScriptsForm', () => {
+  it('keeps all six deferred components out of runtime static imports and keeps postJobSql out of postJobScriptsForm', () => {
     const screenSource = readFileSync(
       resolve(process.cwd(), 'src/screens/PipelinesRunsScreen.tsx'),
       'utf8',
@@ -45,21 +46,26 @@ describe('PipelinesRunsScreen lazy-loaded panels, modals, and editors', () => {
       'utf8',
     );
 
-    const staticImportRe = /^\s*import\s+[\s\S]*?\s+from\s+['"]([^'"]+)['"];?/gm;
-    const staticSpecifiers = Array.from(screenSource.matchAll(staticImportRe), (m) => m[1]);
+    const staticValueImportRe = /^\s*import\s+(?!type\b)[\s\S]*?\s+from\s+['"]([^'"]+)['"];?/gm;
+    const staticValueSpecifiers = Array.from(
+      screenSource.matchAll(staticValueImportRe),
+      (m) => m[1],
+    );
 
-    expect(staticSpecifiers).not.toContain('../components/PipelineSyncStatusPanel');
-    expect(staticSpecifiers).not.toContain('../components/ImportPipelineModal');
-    expect(staticSpecifiers).not.toContain('../components/RunTimelinePanel');
-    expect(staticSpecifiers).not.toContain('../components/DestinationNamingSection');
-    expect(staticSpecifiers).not.toContain('../components/PostJobScriptsEditor');
-    expect(staticSpecifiers).toContain('../lib/postJobScriptsForm');
+    expect(staticValueSpecifiers).not.toContain('../components/PipelineSyncStatusPanel');
+    expect(staticValueSpecifiers).not.toContain('../components/ImportPipelineModal');
+    expect(staticValueSpecifiers).not.toContain('../components/RunTimelinePanel');
+    expect(staticValueSpecifiers).not.toContain('../components/DestinationNamingSection');
+    expect(staticValueSpecifiers).not.toContain('../components/PostJobScriptsEditor');
+    expect(staticValueSpecifiers).not.toContain('../components/GuidedPipelineSetupWizard');
+    expect(staticValueSpecifiers).not.toContain('../lib/pipelineSetupWizard');
+    expect(staticValueSpecifiers).toContain('../lib/postJobScriptsForm');
 
     expect(formHelpersSource).not.toMatch(/postJobSql/);
     expect(formHelpersSource).not.toMatch(/PostJobScriptsEditor/);
   });
 
-  it('does not invoke any of the five deferred lazy loaders during initial Pipelines & Runs render', async () => {
+  it('does not invoke any of the six deferred lazy loaders during initial Pipelines & Runs render', async () => {
     const invokedDeferredIds: string[] = [];
     setLazyImportInterceptor((id, importer) => {
       if (id && DEFERRED_CHUNK_IDS.has(id)) {
@@ -383,5 +389,73 @@ describe('PipelinesRunsScreen lazy-loaded panels, modals, and editors', () => {
         on_failure: 'warn_continue',
       },
     ]);
+  });
+
+  it('shows LazyInlineSection loading status while GuidedPipelineSetupWizard chunk loads and renders once resolved', async () => {
+    const user = userEvent.setup();
+
+    let resolveImport: (() => void) | null = null;
+    setLazyImportInterceptor((id, importer) => {
+      if (id === 'guided-pipeline-setup-wizard') {
+        return new Promise((resolve, reject) => {
+          resolveImport = () => {
+            void importer().then(resolve, reject);
+          };
+        });
+      }
+      return importer();
+    });
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    await user.click(screen.getByRole('button', { name: /guided setup/i }));
+
+    const loadingText = await screen.findByText('Loading guided pipeline setup…');
+    expect(loadingText.closest('[role="status"]')).not.toBeNull();
+    expect(screen.queryByTestId('guided-pipeline-setup-wizard')).not.toBeInTheDocument();
+
+    resolveImport!();
+    expect(await screen.findByTestId('guided-pipeline-setup-wizard')).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Guided Pipeline Setup' })).toBeInTheDocument();
+  });
+
+  it('recovers from a simulated GuidedPipelineSetupWizard chunk load failure via inline ErrorBoundary', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const user = userEvent.setup();
+
+    let shouldFail = true;
+    let attempts = 0;
+    setLazyImportInterceptor((id, importer) => {
+      if (id === 'guided-pipeline-setup-wizard') {
+        attempts += 1;
+        if (shouldFail) {
+          return Promise.reject(
+            new TypeError(
+              'Failed to fetch dynamically imported module: GuidedPipelineSetupWizard.js',
+            ),
+          );
+        }
+      }
+      return importer();
+    });
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    await user.click(screen.getByRole('button', { name: /guided setup/i }));
+
+    const alert = await screen.findByRole('alert');
+    expect(attempts).toBe(MAX_LAZY_RETRIES + 1);
+    expect(alert).toHaveTextContent('Unable to load Guided Pipeline Setup.');
+    expect(alert).toHaveTextContent(
+      'This section could not be loaded after a brief network interruption.',
+    );
+
+    shouldFail = false;
+    await user.click(within(alert).getByRole('button', { name: 'Try again' }));
+
+    expect(await screen.findByTestId('guided-pipeline-setup-wizard')).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Guided Pipeline Setup' })).toBeInTheDocument();
   });
 });
