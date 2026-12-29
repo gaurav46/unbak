@@ -135,6 +135,7 @@ fn setup_router() -> (Arc<InMemoryStore>, Router) {
 #[tokio::test]
 async fn signup_is_disabled_by_default_and_rejects_registration() {
     let (_store, app) = setup_router();
+    let signup_pw = format!("Sgn!{}", uuid::Uuid::new_v4().simple());
 
     let (status, body) = send_json(&app, Method::GET, "/api/auth/signup/status", None, None).await;
     assert_eq!(status, StatusCode::OK);
@@ -150,7 +151,7 @@ async fn signup_is_disabled_by_default_and_rejects_registration() {
             "display_name": "Maya Lin",
             "email": "maya.lin@acme.com",
             "username": "maya.lin",
-            "password": "synthetic-signup-pass-1"
+            "password": signup_pw
         })),
     )
     .await;
@@ -160,17 +161,13 @@ async fn signup_is_disabled_by_default_and_rejects_registration() {
 #[tokio::test]
 async fn signup_settings_require_users_manage_and_validate_domains_and_roles() {
     let (store, app) = setup_router();
-    bootstrap_user(&store, "admin", "synthetic-admin-pass-1", vec![Role::Admin]).await;
-    bootstrap_user(
-        &store,
-        "viewer",
-        "synthetic-viewer-pass-1",
-        vec![Role::Viewer],
-    )
-    .await;
+    let admin_pw = format!("Adm!{}", uuid::Uuid::new_v4().simple());
+    let viewer_pw = format!("Vwr!{}", uuid::Uuid::new_v4().simple());
+    bootstrap_user(&store, "admin", &admin_pw, vec![Role::Admin]).await;
+    bootstrap_user(&store, "viewer", &viewer_pw, vec![Role::Viewer]).await;
 
-    let admin_login = login_user(&app, "admin", "synthetic-admin-pass-1").await;
-    let viewer_login = login_user(&app, "viewer", "synthetic-viewer-pass-1").await;
+    let admin_login = login_user(&app, "admin", &admin_pw).await;
+    let viewer_login = login_user(&app, "viewer", &viewer_pw).await;
 
     // Non-admin viewer cannot read or update signup settings.
     let (s, _) = send_json(
@@ -367,8 +364,11 @@ async fn signup_settings_require_users_manage_and_validate_domains_and_roles() {
 #[tokio::test]
 async fn pqc_self_service_signup_enforces_domain_allowlist_and_uniqueness() {
     let (store, app) = setup_router();
-    bootstrap_user(&store, "admin", "synthetic-admin-pass-1", vec![Role::Admin]).await;
-    let admin_login = login_user(&app, "admin", "synthetic-admin-pass-1").await;
+    let admin_pw = format!("Adm!{}", uuid::Uuid::new_v4().simple());
+    let signup_pw = format!("Sgn!{}", uuid::Uuid::new_v4().simple());
+    let signup_pw_2 = format!("Sgn2!{}", uuid::Uuid::new_v4().simple());
+    bootstrap_user(&store, "admin", &admin_pw, vec![Role::Admin]).await;
+    let admin_login = login_user(&app, "admin", &admin_pw).await;
 
     // Enable signup for acme.com with default role viewer.
     let (s, body) = send_json(
@@ -393,13 +393,8 @@ async fn pqc_self_service_signup_enforces_domain_allowlist_and_uniqueness() {
     let pqc_keys = fetch_pqc_keys(&app).await;
 
     // Disallowed domain fails with 403 and does not leak acme.com.
-    let bad_domain_sealed = seal_password_pqc(
-        &app,
-        &pqc_keys,
-        "auth.signup:external.user",
-        "synthetic-signup-pass-1",
-    )
-    .await;
+    let bad_domain_sealed =
+        seal_password_pqc(&app, &pqc_keys, "auth.signup:external.user", &signup_pw).await;
     let (s, body) = send_json(
         &app,
         Method::POST,
@@ -430,20 +425,14 @@ async fn pqc_self_service_signup_enforces_domain_allowlist_and_uniqueness() {
             "display_name": "Spoof User",
             "email": "spoof@evilacme.com",
             "username": "spoof.user",
-            "password": "synthetic-signup-pass-1"
+            "password": signup_pw
         })),
     )
     .await;
     assert_eq!(s, StatusCode::FORBIDDEN);
 
     // Valid PQC-sealed signup with allowed domain succeeds (201) and signs the user in.
-    let sealed = seal_password_pqc(
-        &app,
-        &pqc_keys,
-        "auth.signup:maya.lin",
-        "synthetic-signup-pass-1",
-    )
-    .await;
+    let sealed = seal_password_pqc(&app, &pqc_keys, "auth.signup:maya.lin", &signup_pw).await;
     let (s, body) = send_json(
         &app,
         Method::POST,
@@ -457,7 +446,7 @@ async fn pqc_self_service_signup_enforces_domain_allowlist_and_uniqueness() {
         })),
     )
     .await;
-    assert_eq!(s, StatusCode::CREATED, "pqc signup failed: {body}");
+    assert_eq!(s, StatusCode::CREATED, "signup failed: {body}");
     let signup_resp: LoginResponse = serde_json::from_value(body).expect("parse LoginResponse");
     assert_eq!(signup_resp.user.username, "maya.lin");
     assert_eq!(signup_resp.user.display_name, "Maya Lin");
@@ -478,13 +467,7 @@ async fn pqc_self_service_signup_enforces_domain_allowlist_and_uniqueness() {
     assert_eq!(me.id, signup_resp.user.id);
 
     // Duplicate username fails with uniform 403 without exposing existing user profile details.
-    let dup_sealed = seal_password_pqc(
-        &app,
-        &pqc_keys,
-        "auth.signup:maya.lin",
-        "synthetic-signup-pass-2",
-    )
-    .await;
+    let dup_sealed = seal_password_pqc(&app, &pqc_keys, "auth.signup:maya.lin", &signup_pw_2).await;
     let (s, dup_body) = send_json(
         &app,
         Method::POST,
@@ -502,13 +485,8 @@ async fn pqc_self_service_signup_enforces_domain_allowlist_and_uniqueness() {
     assert!(!dup_body.to_string().contains("Maya Lin"));
 
     // Duplicate email (case-insensitive) fails with uniform 403 without exposing existing username/display_name.
-    let dup_email_sealed = seal_password_pqc(
-        &app,
-        &pqc_keys,
-        "auth.signup:maya.lin2",
-        "synthetic-signup-pass-2",
-    )
-    .await;
+    let dup_email_sealed =
+        seal_password_pqc(&app, &pqc_keys, "auth.signup:maya.lin2", &signup_pw_2).await;
     let (s, dup_email_body) = send_json(
         &app,
         Method::POST,
