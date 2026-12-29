@@ -480,6 +480,7 @@ fn compiler_covers_all_validation_errors_and_prod_analytics_and_generalize_modes
             kind: FakeKind::FirstName,
             link_group: None,
             consistent_with: None,
+            email_domain: None,
         },
     });
     let cond_plan = PolicyCompiler::compile(
@@ -501,6 +502,7 @@ fn compiler_covers_all_validation_errors_and_prod_analytics_and_generalize_modes
                 kind: FakeKind::FirstName,
                 link_group: None,
                 consistent_with: None,
+                email_domain: None,
             },
         )],
         row_rules: vec![],
@@ -525,6 +527,7 @@ fn compiler_covers_all_validation_errors_and_prod_analytics_and_generalize_modes
                 kind: FakeKind::FirstName,
                 link_group: None,
                 consistent_with: None,
+                email_domain: None,
             },
         )
         .with_entity(EntityType::custom("provider").unwrap()),
@@ -572,6 +575,7 @@ fn compiler_covers_all_validation_errors_and_prod_analytics_and_generalize_modes
                 kind: FakeKind::FirstName,
                 link_group: None,
                 consistent_with: None,
+                email_domain: None,
             },
         ),
         ColumnPolicy::new(
@@ -1219,6 +1223,7 @@ fn compiler_validates_fake_link_groups_format_key_ref_and_entity_type() {
                     kind: FakeKind::FirstName,
                     link_group: Some(" patient_identity ".to_owned()),
                     consistent_with: None,
+                    email_domain: None,
                 },
             ),
             ColumnPolicy::new(
@@ -1228,6 +1233,7 @@ fn compiler_validates_fake_link_groups_format_key_ref_and_entity_type() {
                     kind: FakeKind::LastName,
                     link_group: Some("patient_identity".to_owned()),
                     consistent_with: None,
+                    email_domain: None,
                 },
             ),
             ColumnPolicy::new(
@@ -1237,6 +1243,7 @@ fn compiler_validates_fake_link_groups_format_key_ref_and_entity_type() {
                     kind: FakeKind::FullName,
                     link_group: Some("patient_identity".to_owned()),
                     consistent_with: None,
+                    email_domain: None,
                 },
             ),
             ColumnPolicy::new(
@@ -1246,6 +1253,7 @@ fn compiler_validates_fake_link_groups_format_key_ref_and_entity_type() {
                     kind: FakeKind::Email,
                     link_group: Some("patient_identity".to_owned()),
                     consistent_with: None,
+                    email_domain: None,
                 },
             ),
             ColumnPolicy::new(
@@ -1255,6 +1263,7 @@ fn compiler_validates_fake_link_groups_format_key_ref_and_entity_type() {
                     kind: FakeKind::FullName,
                     link_group: Some("emergency-contact_1".to_owned()),
                     consistent_with: None,
+                    email_domain: None,
                 },
             ),
         ])],
@@ -1293,6 +1302,7 @@ fn compiler_validates_fake_link_groups_format_key_ref_and_entity_type() {
                     kind: FakeKind::FirstName,
                     link_group: Some(bad.to_owned()),
                     consistent_with: None,
+                    email_domain: None,
                 },
             )])],
             virtual_foreign_keys: Vec::new(),
@@ -1321,6 +1331,7 @@ fn compiler_validates_fake_link_groups_format_key_ref_and_entity_type() {
                     kind: FakeKind::FirstName,
                     link_group: Some("patient_identity".to_owned()),
                     consistent_with: None,
+                    email_domain: None,
                 },
             ),
             ColumnPolicy::new(
@@ -1330,6 +1341,7 @@ fn compiler_validates_fake_link_groups_format_key_ref_and_entity_type() {
                     kind: FakeKind::LastName,
                     link_group: Some("patient_identity".to_owned()),
                     consistent_with: None,
+                    email_domain: None,
                 },
             ),
         ])],
@@ -1356,6 +1368,7 @@ fn compiler_validates_fake_link_groups_format_key_ref_and_entity_type() {
                     kind: FakeKind::FirstName,
                     link_group: Some("patient_identity".to_owned()),
                     consistent_with: None,
+                    email_domain: None,
                 },
             ),
             ColumnPolicy::new(
@@ -1365,6 +1378,7 @@ fn compiler_validates_fake_link_groups_format_key_ref_and_entity_type() {
                     kind: FakeKind::LastName,
                     link_group: Some("patient_identity".to_owned()),
                     consistent_with: None,
+                    email_domain: None,
                 },
             )
             .with_entity(EntityType::Member),
@@ -1436,6 +1450,7 @@ fn categorical_custom_categorical_and_new_fake_kinds_validation() {
                 kind: FakeKind::Ssn,
                 link_group: None,
                 consistent_with: None,
+                email_domain: None,
             },
         ),
         ColumnPolicy::new("dob", ColumnRule::Null),
@@ -1464,6 +1479,7 @@ fn categorical_custom_categorical_and_new_fake_kinds_validation() {
                 kind: FakeKind::CreditCard,
                 link_group: None,
                 consistent_with: None,
+                email_domain: None,
             },
         ),
         ColumnPolicy::new(
@@ -1473,6 +1489,7 @@ fn categorical_custom_categorical_and_new_fake_kinds_validation() {
                 kind: FakeKind::Uuid,
                 link_group: None,
                 consistent_with: None,
+                email_domain: None,
             },
         ),
     ]);
@@ -2383,6 +2400,179 @@ fn continuous_policy_compilation_and_guardrails() {
     );
     assert!(matches!(
         PolicyCompiler::compile(&nested_json, &tbl, &cls_quasi).unwrap_err(),
+        PolicyError::InvalidRule { .. }
+    ));
+}
+
+#[test]
+fn fake_unique_email_and_email_domain_validation() {
+    use unbak_policy::validate_email_domain;
+
+    // Valid hostnames (including whitespace trimming and lowercasing)
+    assert_eq!(
+        validate_email_domain("qa.example.test").unwrap(),
+        "qa.example.test"
+    );
+    assert_eq!(
+        validate_email_domain("  QA.Example-1.Test  ").unwrap(),
+        "qa.example-1.test"
+    );
+    assert_eq!(
+        validate_email_domain("synthetic.invalid").unwrap(),
+        "synthetic.invalid"
+    );
+
+    // Invalid hostnames: empty, spaces, '@', empty labels, leading/trailing hyphens, single label, too long
+    for bad in [
+        "",
+        "   ",
+        "qa example.test",
+        "user@qa.example.test",
+        ".qa.example.test",
+        "qa.example.test.",
+        "qa..example.test",
+        "-qa.example.test",
+        "qa-.example.test",
+        "localhost",
+        "qa.example.123",
+        "qa.example.t",
+        &format!("{}.test", "a".repeat(64)),
+        &format!("{}.test", vec!["a".repeat(50); 6].join(".")),
+    ] {
+        assert!(
+            validate_email_domain(bad).is_err(),
+            "expected validate_email_domain({bad:?}) to fail"
+        );
+    }
+
+    let tbl = rich_table_meta();
+    let cls = rich_classifications();
+    let make_policy = |env: EnvironmentTag, columns: Vec<ColumnPolicy>| PolicySpec {
+        subsetting: None,
+        id: "pol-unique-email".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: env,
+        tables: vec![TablePolicy {
+            mode: unbak_policy::TableMode::DeIdentify,
+            table: tbl.id.clone(),
+            columns,
+            row_rules: vec![],
+            entity_binding: Some(EntityBinding {
+                table: tbl.id.clone(),
+                primary_entity: EntityType::Patient,
+                key_column: "patient_id".to_owned(),
+                link_entity: None,
+            }),
+            extra_entity_keys: BTreeMap::new(),
+            incremental: None,
+        }],
+        virtual_foreign_keys: Vec::new(),
+    };
+
+    // Valid UniqueEmail with custom domain (normalized to lowercase) and link_group/consistent_with
+    let valid_policy = make_policy(
+        EnvironmentTag::LowerEnv,
+        vec![
+            ColumnPolicy::new(
+                "name",
+                ColumnRule::Fake {
+                    key_ref: "k-fake".to_owned(),
+                    kind: FakeKind::UniqueEmail,
+                    link_group: Some("user_identity".to_owned()),
+                    consistent_with: Some("patient_id".to_owned()),
+                    email_domain: Some("  QA.Example.Test ".to_owned()),
+                },
+            ),
+            ColumnPolicy::new(
+                "ssn",
+                ColumnRule::Fake {
+                    key_ref: "k-fake".to_owned(),
+                    kind: FakeKind::FirstName,
+                    link_group: Some("user_identity".to_owned()),
+                    consistent_with: None,
+                    email_domain: None,
+                },
+            ),
+        ],
+    );
+    let compiled = PolicyCompiler::compile(&valid_policy, &tbl, &cls).unwrap();
+    let email_plan = compiled
+        .output_columns
+        .iter()
+        .find(|c| c.name == "name")
+        .unwrap();
+    assert_eq!(
+        email_plan.rule,
+        ColumnRule::Fake {
+            key_ref: "k-fake".to_owned(),
+            kind: FakeKind::UniqueEmail,
+            link_group: Some("user_identity".to_owned()),
+            consistent_with: Some("patient_id".to_owned()),
+            email_domain: Some("qa.example.test".to_owned()),
+        }
+    );
+
+    // Reject email_domain on non-email FakeKind (top-level)
+    let bad_kind = make_policy(
+        EnvironmentTag::LowerEnv,
+        vec![ColumnPolicy::new(
+            "name",
+            ColumnRule::Fake {
+                key_ref: "k-fake".to_owned(),
+                kind: FakeKind::FirstName,
+                link_group: None,
+                consistent_with: None,
+                email_domain: Some("qa.example.test".to_owned()),
+            },
+        )],
+    );
+    assert!(matches!(
+        PolicyCompiler::compile(&bad_kind, &tbl, &cls).unwrap_err(),
+        PolicyError::InvalidRule { .. }
+    ));
+
+    // Reject invalid email_domain on UniqueEmail
+    let bad_domain = make_policy(
+        EnvironmentTag::LowerEnv,
+        vec![ColumnPolicy::new(
+            "name",
+            ColumnRule::Fake {
+                key_ref: "k-fake".to_owned(),
+                kind: FakeKind::UniqueEmail,
+                link_group: None,
+                consistent_with: None,
+                email_domain: Some("bad@domain.test".to_owned()),
+            },
+        )],
+    );
+    assert!(matches!(
+        PolicyCompiler::compile(&bad_domain, &tbl, &cls).unwrap_err(),
+        PolicyError::InvalidRule { .. }
+    ));
+
+    // Reject email_domain on non-email FakeKind inside JsonMask
+    let bad_nested = make_policy(
+        EnvironmentTag::LowerEnv,
+        vec![ColumnPolicy::new(
+            "name",
+            ColumnRule::JsonMask {
+                path_rules: vec![unbak_policy::PathMaskRule {
+                    path: "$.name".to_owned(),
+                    rule: Box::new(ColumnRule::Fake {
+                        key_ref: "k-fake".to_owned(),
+                        kind: FakeKind::FullName,
+                        link_group: None,
+                        consistent_with: None,
+                        email_domain: Some("qa.example.test".to_owned()),
+                    }),
+                }],
+                on_parse_error: unbak_policy::ParseErrorFallback::default(),
+            },
+        )],
+    );
+    assert!(matches!(
+        PolicyCompiler::compile(&bad_nested, &tbl, &cls).unwrap_err(),
         PolicyError::InvalidRule { .. }
     ));
 }
