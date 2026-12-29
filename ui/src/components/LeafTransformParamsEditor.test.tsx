@@ -640,11 +640,24 @@ describe('LeafTransformParamsEditor', () => {
       expect(previewCard).toHaveTextContent('3 rows');
       expect(previewCard).toHaveTextContent(/Approaching max_partitions cap/i);
 
-      // Validate max_partitions bounds error.
+      // Categorical PartitionByField links its helperText ID at rest and omits errorContainerId.
+      const partitionSelect = screen.getByRole('combobox', { name: 'Partition by' });
+      const helperText = screen.getByText(/resamples within each unique tuple/i);
+      expect(helperText.id).toMatch(/-helper$/);
+      expect(partitionSelect).toHaveAttribute('aria-describedby', helperText.id);
+
+      // Validate max_partitions bounds error via persistent polite live region.
       const maxPartInput = screen.getByLabelText('Max partitions');
       await user.clear(maxPartInput);
       await user.type(maxPartInput, '10001');
-      expect(screen.getByRole('alert')).toHaveTextContent(/between 1 and 10000/i);
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(maxPartInput).toHaveAttribute('aria-invalid', 'true');
+      const maxPartErrorId = maxPartInput.getAttribute('aria-describedby');
+      expect(maxPartErrorId).toBeTruthy();
+      const maxPartErrorEl = document.getElementById(maxPartErrorId!);
+      expect(maxPartErrorEl).toHaveAttribute('aria-live', 'polite');
+      expect(maxPartErrorEl).toHaveAttribute('aria-atomic', 'true');
+      expect(maxPartErrorEl).toHaveTextContent(/between 1 and 10000/i);
 
       // Removing chip clears partition_by.
       await user.click(screen.getByLabelText('Remove partition column department'));
@@ -703,11 +716,31 @@ describe('LeafTransformParamsEditor', () => {
       expect(dpCard).toHaveTextContent('≥ 15');
       expect(dpCard).toHaveTextContent(/tokenize, fake, or custom_categorical/i);
 
-      // Lower-env PHI rejects epsilon > 2.0 inline.
+      // Lower-env PHI rejects epsilon > 2.0 inline via persistent polite live region.
       const epsInput = screen.getByLabelText('Privacy budget (epsilon)');
       await user.clear(epsInput);
       await user.type(epsInput, '3.0');
-      expect(screen.getByRole('alert')).toHaveTextContent(/Lower-env PHI requires epsilon ≤ 2/i);
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(epsInput).toHaveAttribute('aria-invalid', 'true');
+      const epsErrorId = epsInput.getAttribute('aria-describedby');
+      expect(epsErrorId).toBeTruthy();
+      const epsErrorEl = document.getElementById(epsErrorId!);
+      expect(epsErrorEl).toHaveAttribute('aria-live', 'polite');
+      expect(epsErrorEl).toHaveAttribute('aria-atomic', 'true');
+      expect(epsErrorEl).toHaveTextContent(/Lower-env PHI requires epsilon ≤ 2/i);
+
+      // Lower-env PHI rejects min_category_count < 15 inline via persistent polite live region.
+      const minCatInput = screen.getByLabelText('Min category count');
+      await user.clear(minCatInput);
+      await user.type(minCatInput, '5');
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(minCatInput).toHaveAttribute('aria-invalid', 'true');
+      const minCatErrorId = minCatInput.getAttribute('aria-describedby');
+      expect(minCatErrorId).toBeTruthy();
+      const minCatErrorEl = document.getElementById(minCatErrorId!);
+      expect(minCatErrorEl).toHaveAttribute('aria-live', 'polite');
+      expect(minCatErrorEl).toHaveAttribute('aria-atomic', 'true');
+      expect(minCatErrorEl).toHaveTextContent(/Lower-env PHI requires min category count ≥ 15/i);
 
       // Toggling DP off clears all DP params.
       await user.click(screen.getByRole('switch', { name: 'Differential privacy' }));
@@ -831,9 +864,15 @@ describe('LeafTransformParamsEditor', () => {
           onChange={onChange}
         />,
       );
-      expect(screen.getByRole('alert')).toHaveTextContent(
-        /requires finite min clip and max clip bounds/i,
-      );
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      const minClipInput = screen.getByLabelText(/^min clip$/i);
+      expect(minClipInput).toHaveAttribute('aria-invalid', 'true');
+      const boundsErrorId = minClipInput.getAttribute('aria-describedby');
+      expect(boundsErrorId).toBeTruthy();
+      const boundsErrorEl = document.getElementById(boundsErrorId!);
+      expect(boundsErrorEl).toHaveAttribute('aria-live', 'polite');
+      expect(boundsErrorEl).toHaveAttribute('aria-atomic', 'true');
+      expect(boundsErrorEl).toHaveTextContent(/requires finite min clip and max clip bounds/i);
 
       // Rerender with clip bounds + scrubbed continuousSummary.
       rerender(
@@ -916,30 +955,37 @@ describe('LeafTransformParamsEditor', () => {
       expect(epsilonInput).toHaveAttribute('max', '2');
       expect(minPartInput).toHaveAttribute('min', '25');
 
-      // Enter epsilon = 5 and min_partition_size = 10 -> lower-env inline alerts appear.
+      // Enter epsilon = 5 and min_partition_size = 10 -> polite live regions populate without role="alert".
       await user.clear(epsilonInput);
       await user.type(epsilonInput, '5');
       await user.clear(minPartInput);
       await user.type(minPartInput, '10');
 
-      const alerts = screen.getAllByRole('alert');
-      expect(
-        alerts.some((el) => /lower-env phi requires epsilon <= 2\./i.test(el.textContent ?? '')),
-      ).toBe(true);
-      expect(
-        alerts.some((el) =>
-          /lower-env phi requires min partition size >= 25\./i.test(el.textContent ?? ''),
-        ),
-      ).toBe(true);
-      expect(
-        alerts.some((el) =>
-          /differential privacy requires finite min clip and max clip bounds\./i.test(
-            el.textContent ?? '',
-          ),
-        ),
-      ).toBe(true);
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      const epsilonErrorId = epsilonInput.getAttribute('aria-describedby');
+      const minPartErrorId = minPartInput.getAttribute('aria-describedby');
+      const boundsErrorId = minClipInput.getAttribute('aria-describedby');
+      expect(epsilonErrorId).toBeTruthy();
+      expect(minPartErrorId).toBeTruthy();
+      expect(boundsErrorId).toBeTruthy();
+      expect(maxClipInput).toHaveAttribute('aria-describedby', boundsErrorId!);
 
-      // Fix all three fields -> all inline alerts clear.
+      const epsilonErrorEl = document.getElementById(epsilonErrorId!);
+      const minPartErrorEl = document.getElementById(minPartErrorId!);
+      const boundsErrorEl = document.getElementById(boundsErrorId!);
+      for (const el of [epsilonErrorEl, minPartErrorEl, boundsErrorEl]) {
+        expect(el).toHaveAttribute('aria-live', 'polite');
+        expect(el).toHaveAttribute('aria-atomic', 'true');
+      }
+      expect(epsilonErrorEl).toHaveTextContent(/lower-env phi requires epsilon <= 2\./i);
+      expect(minPartErrorEl).toHaveTextContent(
+        /lower-env phi requires min partition size >= 25\./i,
+      );
+      expect(boundsErrorEl).toHaveTextContent(
+        /differential privacy requires finite min clip and max clip bounds\./i,
+      );
+
+      // Fix all three fields -> all polite live regions clear and stay mounted.
       await user.clear(epsilonInput);
       await user.type(epsilonInput, '2');
       await user.clear(minPartInput);
@@ -948,6 +994,17 @@ describe('LeafTransformParamsEditor', () => {
       await user.type(maxClipInput, '400000');
 
       expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(epsilonInput).not.toHaveAttribute('aria-invalid');
+      expect(epsilonInput).not.toHaveAttribute('aria-describedby');
+      expect(minPartInput).not.toHaveAttribute('aria-invalid');
+      expect(minPartInput).not.toHaveAttribute('aria-describedby');
+      expect(minClipInput).not.toHaveAttribute('aria-invalid');
+      expect(minClipInput).not.toHaveAttribute('aria-describedby');
+      expect(maxClipInput).not.toHaveAttribute('aria-invalid');
+      expect(maxClipInput).not.toHaveAttribute('aria-describedby');
+      expect(epsilonErrorEl).toBeEmptyDOMElement();
+      expect(minPartErrorEl).toBeEmptyDOMElement();
+      expect(boundsErrorEl).toBeEmptyDOMElement();
     });
 
     it('keeps general continuous DP bounds when isLowerEnvPhiDirect is false', () => {
@@ -1529,9 +1586,12 @@ describe('LeafTransformParamsEditor', () => {
 
       expect(optionValues).toEqual(['', 'department', 'care_unit']);
       expect(optionLabels.some((label) => label.includes('(hidden)'))).toBe(false);
-      expect(screen.getByTestId('event-timestamps-partition-by-hint')).toHaveTextContent(
+      const hint = screen.getByTestId('event-timestamps-partition-by-hint');
+      expect(hint).toHaveTextContent(
         /Only included keep or categorical columns are eligible; sensitive columns are excluded in lower-env/i,
       );
+      expect(hint.id).toMatch(/-hint$/);
+      expect(select).toHaveAttribute('aria-describedby', hint.id);
     });
 
     it('keeps included keep and categorical columns selectable in prod-analytics regardless of classification', () => {
@@ -1595,6 +1655,7 @@ describe('LeafTransformParamsEditor', () => {
       );
 
       expect(screen.queryByTestId('event-timestamps-partition-by-hint')).not.toBeInTheDocument();
+      expect(screen.getByLabelText('Partition by')).not.toHaveAttribute('aria-describedby');
     });
 
     it('flags pre-existing invalid partition_by chips inline with rose styling, alert text, working removal, and focus restoration', async () => {
@@ -1655,13 +1716,19 @@ describe('LeafTransformParamsEditor', () => {
         expect(invalidItem.className).toContain('border-rose-300');
       }
 
-      const alert = screen.getByTestId('event-timestamps-partition-by-error');
-      expect(alert).toHaveAttribute('role', 'alert');
-      expect(alert).toHaveTextContent(/hidden_ward.*hidden/i);
-      expect(alert).toHaveTextContent(/dropped_col.*dropped/i);
-      expect(alert).toHaveTextContent(/redacted_col.*uses redact/i);
-      expect(alert).toHaveTextContent(/direct_phi_cat.*phi\.direct/i);
-      expect(alert).toHaveTextContent(/ghost_col.*unknown or not listed/i);
+      const errorRegion = screen.getByTestId('event-timestamps-partition-by-error');
+      expect(errorRegion).not.toHaveAttribute('role', 'alert');
+      expect(errorRegion).toHaveAttribute('aria-live', 'polite');
+      expect(errorRegion).toHaveAttribute('aria-atomic', 'true');
+      expect(errorRegion).toHaveTextContent(/hidden_ward.*hidden/i);
+      expect(errorRegion).toHaveTextContent(/dropped_col.*dropped/i);
+      expect(errorRegion).toHaveTextContent(/redacted_col.*uses redact/i);
+      expect(errorRegion).toHaveTextContent(/direct_phi_cat.*phi\.direct/i);
+      expect(errorRegion).toHaveTextContent(/ghost_col.*unknown or not listed/i);
+
+      const select = screen.getByLabelText('Partition by');
+      expect(select).toHaveAttribute('aria-invalid', 'true');
+      expect(select).toHaveAttribute('aria-describedby', errorRegion.id);
 
       // Removing an invalid chip removes it and moves focus to the next chip's remove button
       const removeHiddenBtn = screen.getByRole('button', {
@@ -1675,8 +1742,11 @@ describe('LeafTransformParamsEditor', () => {
       expect(
         screen.getByRole('button', { name: 'Remove partition column dropped_col' }),
       ).toHaveFocus();
+      // Once hidden_ward is unselected it becomes an excluded sibling, so the hint ID joins aria-describedby.
+      const hint = screen.getByTestId('event-timestamps-partition-by-hint');
+      expect(select).toHaveAttribute('aria-describedby', `${errorRegion.id} ${hint.id}`);
 
-      // Remove remaining invalid chips; alert clears once only valid `department` remains
+      // Remove remaining invalid chips; live region clears and stays mounted while hint remains described.
       await user.click(screen.getByRole('button', { name: 'Remove partition column dropped_col' }));
       await user.click(
         screen.getByRole('button', { name: 'Remove partition column redacted_col' }),
@@ -1686,7 +1756,10 @@ describe('LeafTransformParamsEditor', () => {
       );
       await user.click(screen.getByRole('button', { name: 'Remove partition column ghost_col' }));
 
-      expect(screen.queryByTestId('event-timestamps-partition-by-error')).not.toBeInTheDocument();
+      expect(screen.getByTestId('event-timestamps-partition-by-error')).toBeEmptyDOMElement();
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(select).not.toHaveAttribute('aria-invalid');
+      expect(select).toHaveAttribute('aria-describedby', hint.id);
       expect(within(list).getAllByRole('listitem')).toHaveLength(1);
     });
   });
@@ -1811,20 +1884,24 @@ describe('LeafTransformParamsEditor', () => {
     const addSelect = screen.getByRole('combobox', { name: 'Partition by' });
     expect(addSelect).toHaveAttribute('aria-invalid', 'true');
 
-    const alert = screen.getByTestId('continuous-partition-by-error');
-    expect(alert).toHaveAttribute('role', 'alert');
-    expect(alert).toHaveTextContent(/salary.*cannot partition itself/i);
-    expect(alert).toHaveTextContent(/ghost_col.*unknown or not listed/i);
-    expect(alert).toHaveTextContent(/dropped_col.*dropped/i);
-    expect(alert).toHaveTextContent(/fake_col.*uses fake/i);
+    const errorRegion = screen.getByTestId('continuous-partition-by-error');
+    expect(errorRegion).not.toHaveAttribute('role', 'alert');
+    expect(errorRegion).toHaveAttribute('aria-live', 'polite');
+    expect(errorRegion).toHaveAttribute('aria-atomic', 'true');
+    expect(errorRegion).toHaveTextContent(/salary.*cannot partition itself/i);
+    expect(errorRegion).toHaveTextContent(/ghost_col.*unknown or not listed/i);
+    expect(errorRegion).toHaveTextContent(/dropped_col.*dropped/i);
+    expect(errorRegion).toHaveTextContent(/fake_col.*uses fake/i);
 
     await user.click(screen.getByRole('button', { name: 'Remove partition column salary' }));
     await user.click(screen.getByRole('button', { name: 'Remove partition column ghost_col' }));
     await user.click(screen.getByRole('button', { name: 'Remove partition column dropped_col' }));
     await user.click(screen.getByRole('button', { name: 'Remove partition column fake_col' }));
 
-    expect(screen.queryByTestId('continuous-partition-by-error')).not.toBeInTheDocument();
+    expect(screen.getByTestId('continuous-partition-by-error')).toBeEmptyDOMElement();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(addSelect).not.toHaveAttribute('aria-invalid');
+    expect(addSelect).not.toHaveAttribute('aria-describedby');
     expect(within(list).getAllByRole('listitem')).toHaveLength(2);
   });
 });

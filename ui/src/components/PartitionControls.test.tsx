@@ -237,9 +237,18 @@ describe('PartitionByField', () => {
     render(<Harness />);
 
     expect(screen.getByText('Optional')).toBeInTheDocument();
-    expect(screen.getByText('Resamples within each unique tuple.')).toBeInTheDocument();
+    const helper = screen.getByText('Resamples within each unique tuple.');
+    expect(helper).toBeInTheDocument();
+    expect(helper).toHaveAttribute('id', 'test-partition-select-helper');
 
     const addSelect = screen.getByLabelText('Partition by');
+    expect(addSelect).toHaveAttribute('aria-describedby', 'test-partition-select-helper');
+    expect(addSelect).not.toHaveAttribute('aria-invalid');
+    const errorRegion = document.getElementById('test-partition-select-error');
+    expect(errorRegion).toBeInTheDocument();
+    expect(errorRegion).toHaveAttribute('aria-live', 'polite');
+    expect(errorRegion).toHaveAttribute('aria-atomic', 'true');
+    expect(errorRegion).toBeEmptyDOMElement();
     expect(
       Array.from(addSelect.querySelectorAll('option')).map((opt) => opt.getAttribute('value')),
     ).toEqual(['', 'hidden_region']);
@@ -357,27 +366,92 @@ describe('PartitionByField', () => {
         Array.from(select.querySelectorAll('option')).map((opt) => opt.getAttribute('value')),
       ).toEqual(['']);
 
-      const alert = screen.getByTestId('default-partition-error');
-      expect(alert).toHaveAttribute('role', 'alert');
-      expect(alert).toHaveTextContent(/department.*duplicated/i);
-      expect(alert).toHaveTextContent(/target_col.*cannot partition itself/i);
-      expect(alert).toHaveTextContent(/ghost_col.*unknown or not listed/i);
-      expect(alert).toHaveTextContent(/dropped_col.*dropped/i);
-      expect(alert).toHaveTextContent(/fake_col.*uses fake/i);
+      const errorRegion = screen.getByTestId('default-partition-error');
+      expect(errorRegion).not.toHaveAttribute('role', 'alert');
+      expect(errorRegion).toHaveAttribute('aria-live', 'polite');
+      expect(errorRegion).toHaveAttribute('aria-atomic', 'true');
+      expect(errorRegion).toHaveTextContent(/department.*duplicated/i);
+      expect(errorRegion).toHaveTextContent(/target_col.*cannot partition itself/i);
+      expect(errorRegion).toHaveTextContent(/ghost_col.*unknown or not listed/i);
+      expect(errorRegion).toHaveTextContent(/dropped_col.*dropped/i);
+      expect(errorRegion).toHaveTextContent(/fake_col.*uses fake/i);
 
-      // Remove all invalid chips; valid chips remain and alert/aria-invalid clear.
+      // Remove all invalid chips; valid chips remain and live region/aria-invalid clear.
       await user.click(within(items[2]!).getByRole('button'));
       await user.click(screen.getByRole('button', { name: 'Remove partition column target_col' }));
       await user.click(screen.getByRole('button', { name: 'Remove partition column ghost_col' }));
       await user.click(screen.getByRole('button', { name: 'Remove partition column dropped_col' }));
       await user.click(screen.getByRole('button', { name: 'Remove partition column fake_col' }));
 
-      expect(screen.queryByTestId('default-partition-error')).not.toBeInTheDocument();
+      expect(screen.getByTestId('default-partition-error')).toBeEmptyDOMElement();
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
       expect(select).not.toHaveAttribute('aria-invalid');
       expect(select).not.toHaveAttribute('aria-describedby');
       expect(within(list).getAllByRole('listitem')).toHaveLength(2);
     } finally {
       consoleErrorSpy.mockRestore();
+    }
+  });
+
+  it('merges error, renderHint, and helperText IDs into Select aria-describedby with zero dangling IDs', () => {
+    const { rerender } = render(
+      <PartitionByField
+        selectedColumns={[]}
+        tableColumns={SAMPLE_COLUMNS}
+        currentColumnName="target_col"
+        editable
+        selectId="hint-select"
+        labelClassName="block text-xs"
+        selectClassName="w-full"
+        helperText="Resamples per partition."
+        renderHint={(excludedCount, hintId) =>
+          excludedCount > 0 ? (
+            <p id={hintId} data-testid="custom-hint">
+              {excludedCount} columns excluded.
+            </p>
+          ) : null
+        }
+        onAddColumn={vi.fn()}
+        onRemoveColumn={vi.fn()}
+      />,
+    );
+
+    const select = screen.getByLabelText('Partition by');
+    expect(select).toHaveAttribute('aria-describedby', 'hint-select-hint hint-select-helper');
+    expect(screen.getByTestId('custom-hint')).toHaveAttribute('id', 'hint-select-hint');
+    expect(screen.getByText('Resamples per partition.')).toHaveAttribute(
+      'id',
+      'hint-select-helper',
+    );
+
+    // When an invalid column is selected, errorContainerId is merged in front.
+    rerender(
+      <PartitionByField
+        selectedColumns={['ghost_col']}
+        tableColumns={SAMPLE_COLUMNS}
+        currentColumnName="target_col"
+        editable
+        selectId="hint-select"
+        labelClassName="block text-xs"
+        selectClassName="w-full"
+        helperText="Resamples per partition."
+        renderHint={(excludedCount) =>
+          excludedCount > 0 ? <span>{excludedCount} excluded without explicit id.</span> : null
+        }
+        onAddColumn={vi.fn()}
+        onRemoveColumn={vi.fn()}
+      />,
+    );
+
+    expect(select).toHaveAttribute(
+      'aria-describedby',
+      'hint-select-error hint-select-hint hint-select-helper',
+    );
+    expect(document.getElementById('hint-select-hint')).toHaveTextContent(
+      '3 excluded without explicit id.',
+    );
+    for (const id of (select.getAttribute('aria-describedby') ?? '').split(/\s+/)) {
+      expect(document.getElementById(id)).toBeInTheDocument();
     }
   });
 });
@@ -418,26 +492,38 @@ describe('MaxPartitionsField', () => {
     const input = screen.getByLabelText('Max partitions');
     expect(input).toHaveAttribute('placeholder', MAX_PARTITIONS_PLACEHOLDER);
     expect(input).toHaveValue(50);
+    expect(input).not.toHaveAttribute('aria-invalid');
+    expect(input).not.toHaveAttribute('aria-describedby');
 
-    // Invalid upper bound shows alert and does not commit
+    // Persistent polite live region is mounted at rest and empty.
+    const errorRegion = document.getElementById('max-part-err');
+    expect(errorRegion).toBeInTheDocument();
+    expect(errorRegion).toHaveAttribute('aria-live', 'polite');
+    expect(errorRegion).toHaveAttribute('aria-atomic', 'true');
+    expect(errorRegion).toBeEmptyDOMElement();
+
+    // Invalid upper bound populates polite live region without mounting role="alert"
     await user.clear(input);
     expect(onCommit).toHaveBeenLastCalledWith(null);
 
     await user.type(input, '10001');
-    const alert = screen.getByRole('alert');
-    expect(alert).toHaveAttribute('id', 'max-part-err');
-    expect(alert).toHaveTextContent(/between 1 and 10000/i);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(errorRegion).toHaveTextContent(/between 1 and 10000/i);
+    expect(input).toHaveAttribute('aria-invalid', 'true');
     expect(input).toHaveAttribute('aria-describedby', 'max-part-err');
 
     // Blur while invalid keeps error visible
     await user.click(screen.getByRole('button', { name: 'Outside' }));
-    expect(screen.getByRole('alert')).toBeInTheDocument();
+    expect(errorRegion).toHaveTextContent(/between 1 and 10000/i);
 
-    // Enter valid value -> commits and clears alert
+    // Enter valid value -> commits and clears error while keeping polite region mounted
     await user.clear(input);
     await user.type(input, '250');
     expect(onCommit).toHaveBeenLastCalledWith(250);
-    expect(screen.queryByRole('alert')).toBeNull();
+    expect(errorRegion).toBeEmptyDOMElement();
+    expect(input).not.toHaveAttribute('aria-invalid');
+    expect(input).not.toHaveAttribute('aria-describedby');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 });
 

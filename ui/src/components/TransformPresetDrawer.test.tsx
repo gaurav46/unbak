@@ -5132,7 +5132,13 @@ describe('TransformPresetDrawer', () => {
     fireEvent.blur(maxCatInput);
     expect(maxCatInput).toHaveValue(0);
     expect(maxCatInput).toHaveAttribute('aria-invalid', 'true');
-    expect(within(catDialog).getByRole('alert')).toHaveTextContent(/1 and 100000/i);
+    expect(within(catDialog).queryByRole('alert')).not.toBeInTheDocument();
+    const maxCatErrorId = maxCatInput.getAttribute('aria-describedby');
+    expect(maxCatErrorId).toBeTruthy();
+    const maxCatErrorEl = document.getElementById(maxCatErrorId!);
+    expect(maxCatErrorEl).toHaveAttribute('aria-live', 'polite');
+    expect(maxCatErrorEl).toHaveAttribute('aria-atomic', 'true');
+    expect(maxCatErrorEl).toHaveTextContent(/1 and 100000/i);
 
     fireEvent.change(maxCatInput, { target: { value: '100001' } });
     expect(maxCatInput).toHaveValue(100001);
