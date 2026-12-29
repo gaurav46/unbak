@@ -6,6 +6,7 @@ import {
   formatPercent,
   formatQualifiedTableName,
   formatRelativeTime,
+  formatRowActionLabel,
   formatShortHash,
 } from './format';
 
@@ -97,6 +98,31 @@ describe('format utilities', () => {
       expect(formatQualifiedTableName('dbo', 'Patients')).toBe('dbo.Patients');
       expect(formatQualifiedTableName('public', 'orders')).toBe('public.orders');
       expect(formatQualifiedTableName('', 'users')).toBe('users');
+    });
+  });
+
+  describe('formatRowActionLabel', () => {
+    it('formats row-scoped accessible names with the visible action prefix', () => {
+      expect(formatRowActionLabel('Acknowledge', 'public.customers.email')).toBe(
+        'Acknowledge for public.customers.email',
+      );
+      expect(formatRowActionLabel('Revoke', 'alex@example.com')).toBe(
+        'Revoke for alex@example.com',
+      );
+      expect(formatRowActionLabel('Resending…', 'alex@example.com')).toBe(
+        'Resending… for alex@example.com',
+      );
+      expect(formatRowActionLabel('Copy link', 'Lower-Env Clinical De-ID v3')).toBe(
+        'Copy link for Lower-Env Clinical De-ID v3',
+      );
+    });
+
+    it('trims surrounding whitespace and omits "for" when subject is empty', () => {
+      expect(formatRowActionLabel('  Edit access  ', '  alex.steward  ')).toBe(
+        'Edit access for alex.steward',
+      );
+      expect(formatRowActionLabel('Edit access', '')).toBe('Edit access');
+      expect(formatRowActionLabel('Edit access', '   ')).toBe('Edit access');
     });
   });
 

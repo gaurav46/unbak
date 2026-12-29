@@ -28,6 +28,7 @@ import type {
 } from '../api/types';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
+import { formatRowActionLabel } from '../lib/format';
 import {
   formatLowerEnvBlockedHint,
   getLowerEnvRecommendedSafeAction,
@@ -320,6 +321,12 @@ const RecommendationItemRow = memo(function RecommendationItemRow({
   const presetBlockAlertId = `recommendation-preset-block-${safeRowId}`;
   const manualKeyHintId = `rec-key-hint-${safeRowId}`;
   const hasPresetBlock = Boolean(presetBlockReason);
+  const previewActionLabel =
+    !preview || preview.loading
+      ? 'Preview masked output'
+      : preview.error
+        ? 'Retry masked preview'
+        : 'Refresh masked preview';
 
   return (
     <div
@@ -484,17 +491,14 @@ const RecommendationItemRow = memo(function RecommendationItemRow({
         <div className="ml-6 space-y-1.5">
           <button
             type="button"
+            aria-label={formatRowActionLabel(previewActionLabel, rowKey)}
             aria-busy={preview?.loading ?? false}
             aria-disabled={preview?.loading ?? false}
             onClick={() => void onLoadPreview(item, action, tokenKey)}
             className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-700 hover:text-indigo-900 hover:underline aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
           >
             <Eye className="h-3 w-3" aria-hidden="true" />
-            {!preview || preview.loading
-              ? 'Preview masked output'
-              : preview.error
-                ? 'Retry masked preview'
-                : 'Refresh masked preview'}
+            {previewActionLabel}
           </button>
 
           {preview &&

@@ -1487,4 +1487,53 @@ describe('RecommendedRulesDrawer', () => {
     expect(document.getElementById('main-content')).toHaveFocus();
     hiddenCase.unmount();
   });
+
+  it('exposes rowKey-scoped accessible names across Preview, Retry, and Refresh masked preview states', async () => {
+    const user = userEvent.setup();
+    let shouldFail = true;
+    server.use(
+      http.post(`${API_BASE}/policies/:policyId/preview`, () => {
+        if (shouldFail) {
+          return HttpResponse.json({ message: 'Preview failed' }, { status: 500 });
+        }
+        return HttpResponse.json({
+          policy_id: SAMPLE_POLICY.id,
+          snapshot_id: 'snap-1',
+          schema_name: 'dbo',
+          table_name: 'Patients',
+          sample_rows: 1,
+          used_unmasked: false,
+          columns: [
+            {
+              column: 'mrn',
+              action: 'tokenize',
+              dropped: false,
+              samples: [{ before: '***-1001', after: 'tok_9821' }],
+            },
+          ],
+        });
+      }),
+    );
+
+    renderDrawer({ canPreview: true });
+    const rowKey = 'dbo.Patients.mrn';
+
+    const previewBtn = await screen.findByRole('button', {
+      name: `Preview masked output for ${rowKey}`,
+    });
+    expect(previewBtn).toHaveTextContent('Preview masked output');
+
+    await user.click(previewBtn);
+    const retryBtn = await screen.findByRole('button', {
+      name: `Retry masked preview for ${rowKey}`,
+    });
+    expect(retryBtn).toHaveTextContent('Retry masked preview');
+
+    shouldFail = false;
+    await user.click(retryBtn);
+    const refreshBtn = await screen.findByRole('button', {
+      name: `Refresh masked preview for ${rowKey}`,
+    });
+    expect(refreshBtn).toHaveTextContent('Refresh masked preview');
+  });
 });

@@ -72,7 +72,7 @@ describe('Schema drift ledger UI', () => {
     // Acknowledge preferred_pronouns with a note.
     const pronounsRow = (await screen.findByText('preferred_pronouns')).closest('tr');
     expect(pronounsRow).not.toBeNull();
-    await user.click(within(pronounsRow!).getByRole('button', { name: /^acknowledge$/i }));
+    await user.click(within(pronounsRow!).getByRole('button', { name: /^acknowledge for /i }));
     const inlineHint = within(pronounsRow!).getByText(/do not include phi/i);
     expect(inlineHint).toBeInTheDocument();
     const inlineNoteInput = within(pronounsRow!).getByLabelText(
@@ -174,9 +174,9 @@ describe('Schema drift ledger UI', () => {
     // Acknowledged row (telehealth_url) offers Mark Resolved (and not Acknowledge).
     const ackRow = screen.getByText('telehealth_url').closest('tr')!;
     expect(
-      within(ackRow).queryByRole('button', { name: /^acknowledge$/i }),
+      within(ackRow).queryByRole('button', { name: /^acknowledge for /i }),
     ).not.toBeInTheDocument();
-    await user.click(within(ackRow).getByRole('button', { name: /^mark resolved$/i }));
+    await user.click(within(ackRow).getByRole('button', { name: /^mark resolved for /i }));
 
     // Reject note exceeding 1,024 UTF-8 bytes before submitting.
     const noteInput = within(ackRow).getByLabelText(/resolution note for telehealth_url/i);
@@ -195,7 +195,7 @@ describe('Schema drift ledger UI', () => {
     });
     expect(within(ackRow).getByText('Policy v3 updated to exclude URL')).toBeInTheDocument();
     expect(
-      within(ackRow).queryByRole('button', { name: /^mark resolved$/i }),
+      within(ackRow).queryByRole('button', { name: /^mark resolved for /i }),
     ).not.toBeInTheDocument();
     expect(within(ackRow).getByRole('checkbox')).toBeDisabled();
   });
@@ -297,7 +297,7 @@ describe('Schema drift ledger UI', () => {
     expect(screen.getByTestId('bulk-triage-bar')).toHaveTextContent('1 visible selected');
 
     const pronounsRow = screen.getByText('preferred_pronouns').closest('tr')!;
-    await user.click(within(pronounsRow).getByRole('button', { name: /^acknowledge$/i }));
+    await user.click(within(pronounsRow).getByRole('button', { name: /^acknowledge for /i }));
     await user.type(
       within(pronounsRow).getByLabelText(/acknowledgement note for preferred_pronouns/i),
       'Draft note in progress',
@@ -323,8 +323,8 @@ describe('Schema drift ledger UI', () => {
     await user.click(changesTab);
 
     expect(await screen.findByText('legacy_mrn')).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: /^acknowledge$/i })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: /^mark resolved$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^acknowledge for /i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^mark resolved for /i })).not.toBeInTheDocument();
     expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
     expect(screen.queryByTestId('bulk-triage-bar')).not.toBeInTheDocument();
   });
@@ -606,17 +606,17 @@ describe('Schema drift ledger UI', () => {
 
     // Requirement 3: opening inline row triage moves focus to note input; Cancel restores focus to trigger.
     const pronounsRow = screen.getByText('preferred_pronouns').closest('tr')!;
-    await user.click(within(pronounsRow).getByRole('button', { name: /^acknowledge$/i }));
+    await user.click(within(pronounsRow).getByRole('button', { name: /^acknowledge for /i }));
     const noteInput = within(pronounsRow).getByLabelText(
       /acknowledgement note for preferred_pronouns/i,
     );
     expect(noteInput).toHaveFocus();
 
     await user.click(within(pronounsRow).getByRole('button', { name: /^cancel$/i }));
-    expect(within(pronounsRow).getByRole('button', { name: /^acknowledge$/i })).toHaveFocus();
+    expect(within(pronounsRow).getByRole('button', { name: /^acknowledge for /i })).toHaveFocus();
 
     // Confirming inline row triage restores focus to a connected control and never drops to document.body.
-    await user.click(within(pronounsRow).getByRole('button', { name: /^acknowledge$/i }));
+    await user.click(within(pronounsRow).getByRole('button', { name: /^acknowledge for /i }));
     expect(
       within(pronounsRow).getByLabelText(/acknowledgement note for preferred_pronouns/i),
     ).toHaveFocus();
@@ -627,7 +627,7 @@ describe('Schema drift ledger UI', () => {
       ).not.toBeInTheDocument();
     });
     expect(document.activeElement).not.toBe(document.body);
-    expect(within(pronounsRow).getByRole('button', { name: /^mark resolved$/i })).toHaveFocus();
+    expect(within(pronounsRow).getByRole('button', { name: /^mark resolved for /i })).toHaveFocus();
 
     // Completing bulk resolve for all remaining triageable rows falls back to #main-content when select-all disables.
     await user.click(selectAll);
@@ -1152,7 +1152,7 @@ describe('Schema drift ledger UI', () => {
 
     // Typing in InlineTriageForm triggers zero SchemaChangeRow re-renders.
     const firstRow = within(tableRegion).getByText('col_0000').closest('tr')!;
-    fireEvent.click(within(firstRow).getByRole('button', { name: /^acknowledge$/i }));
+    fireEvent.click(within(firstRow).getByRole('button', { name: /^acknowledge for /i }));
     const inlineNoteInput = within(firstRow).getByLabelText(/acknowledgement note for col_0000/i);
     rowKindReads = 0;
     for (const value of ['x', 'xy', 'xyz', 'xyza', 'xyzab']) {
@@ -1234,7 +1234,7 @@ describe('Schema drift ledger UI', () => {
     expect(await within(tableRegion).findByText('col_000')).toBeInTheDocument();
 
     const firstRow = within(tableRegion).getByText('col_000').closest('tr')!;
-    await user.click(within(firstRow).getByRole('button', { name: /^acknowledge$/i }));
+    await user.click(within(firstRow).getByRole('button', { name: /^acknowledge for /i }));
     await user.click(within(firstRow).getByRole('button', { name: /^confirm$/i }));
 
     // Scroll the triaging row out of the virtual viewport while the resolve request is in flight.
@@ -1336,7 +1336,7 @@ describe('Schema drift ledger UI', () => {
     const legacyRow = (await screen.findByText('legacy_mrn')).closest('tr');
     expect(legacyRow).not.toBeNull();
 
-    await user.click(within(legacyRow!).getByRole('button', { name: /^apply to draft$/i }));
+    await user.click(within(legacyRow!).getByRole('button', { name: /^apply to draft for /i }));
 
     const dialog = await screen.findByRole('dialog', { name: /apply drift to draft policy/i });
     const previewRow = within(dialog).getByTestId('apply-drift-row-legacy_mrn');
@@ -1372,7 +1372,7 @@ describe('Schema drift ledger UI', () => {
     expect(banner).toHaveAttribute('role', 'status');
     expect(banner).toHaveTextContent('');
 
-    await user.click(within(legacyRow!).getByRole('button', { name: /^apply to draft$/i }));
+    await user.click(within(legacyRow!).getByRole('button', { name: /^apply to draft for /i }));
     const dialog = await screen.findByRole('dialog', { name: /apply drift to draft policy/i });
     await user.click(within(dialog).getByRole('button', { name: /^stage draft v4$/i }));
 
@@ -1407,7 +1407,7 @@ describe('Schema drift ledger UI', () => {
     expect(legacyRow).not.toBeNull();
 
     // Row Apply to Draft stays visible and disabled with a loading tooltip while policies load.
-    const rowApplyBtn = within(legacyRow!).getByRole('button', { name: /^apply to draft$/i });
+    const rowApplyBtn = within(legacyRow!).getByRole('button', { name: /^apply to draft for /i });
     expect(rowApplyBtn).toHaveAttribute('aria-disabled', 'true');
     expect(rowApplyBtn).toHaveAttribute('title', 'Loading active policies…');
 
@@ -1457,7 +1457,7 @@ describe('Schema drift ledger UI', () => {
     );
 
     // Row Apply button remains visible and disabled with an error tooltip.
-    const rowApplyBtn = within(legacyRow!).getByRole('button', { name: /^apply to draft$/i });
+    const rowApplyBtn = within(legacyRow!).getByRole('button', { name: /^apply to draft for /i });
     expect(rowApplyBtn).toHaveAttribute('aria-disabled', 'true');
     expect(rowApplyBtn).toHaveAttribute(
       'title',
@@ -1507,7 +1507,7 @@ describe('Schema drift ledger UI', () => {
     await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
     const zipRow = (await screen.findByText('zip_code')).closest('tr');
     expect(zipRow).not.toBeNull();
-    await user.click(within(zipRow!).getByRole('button', { name: /^apply to draft$/i }));
+    await user.click(within(zipRow!).getByRole('button', { name: /^apply to draft for /i }));
 
     const dialog = await screen.findByRole('dialog', { name: /apply drift to draft policy/i });
     expect(within(dialog).getByTestId('apply-drift-preview-loading')).toHaveAttribute(
@@ -1556,7 +1556,7 @@ describe('Schema drift ledger UI', () => {
     await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
     const pronounsRow = (await screen.findByText('preferred_pronouns')).closest('tr');
     expect(pronounsRow).not.toBeNull();
-    await user.click(within(pronounsRow!).getByRole('button', { name: /^apply to draft$/i }));
+    await user.click(within(pronounsRow!).getByRole('button', { name: /^apply to draft for /i }));
 
     const dialog = await screen.findByRole('dialog', { name: /apply drift to draft policy/i });
     const policySelect = within(dialog).getByLabelText(/target policy/i);
@@ -1609,7 +1609,7 @@ describe('Schema drift ledger UI', () => {
     await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
     const pronounsRow = (await screen.findByText('preferred_pronouns')).closest('tr');
     expect(pronounsRow).not.toBeNull();
-    await user.click(within(pronounsRow!).getByRole('button', { name: /^apply to draft$/i }));
+    await user.click(within(pronounsRow!).getByRole('button', { name: /^apply to draft for /i }));
 
     const dialog = await screen.findByRole('dialog', { name: /apply drift to draft policy/i });
     const policySelect = within(dialog).getByLabelText(/target policy/i);
@@ -1747,7 +1747,7 @@ describe('Schema drift ledger UI', () => {
     // 3. Inline row Confirm preserves focus while pending.
     const zipRow = screen.getByText('zip_code').closest('tr');
     expect(zipRow).not.toBeNull();
-    await user.click(within(zipRow!).getByRole('button', { name: /^acknowledge$/i }));
+    await user.click(within(zipRow!).getByRole('button', { name: /^acknowledge for /i }));
     const confirmBtn = within(zipRow!).getByRole('button', { name: /^confirm$/i });
 
     await user.click(confirmBtn);
@@ -2068,7 +2068,7 @@ describe('Schema drift ledger UI', () => {
 
     // Open inline Acknowledge form on row 0: note input should receive initial focus.
     const row0 = within(tableRegion).getByText('col_000').closest('tr')!;
-    await user.click(within(row0).getByRole('button', { name: /^acknowledge$/i }));
+    await user.click(within(row0).getByRole('button', { name: /^acknowledge for /i }));
     const row0NoteInput = within(row0).getByLabelText(/acknowledgement note for col_000/i);
     expect(row0NoteInput).toHaveFocus();
     await user.type(row0NoteInput, 'Waiting on DBA verification');
@@ -2105,7 +2105,7 @@ describe('Schema drift ledger UI', () => {
 
     // Switching to another row resets the draft note and re-arms initial focus.
     const row1 = within(tableRegion).getByText('col_001').closest('tr')!;
-    await user.click(within(row1).getByRole('button', { name: /^mark resolved$/i }));
+    await user.click(within(row1).getByRole('button', { name: /^mark resolved for /i }));
     const row1NoteInput = within(row1).getByLabelText(/resolution note for col_001/i);
     expect(row1NoteInput).toHaveValue('');
     expect(row1NoteInput).toHaveFocus();
@@ -2113,7 +2113,7 @@ describe('Schema drift ledger UI', () => {
     // Cancel clears the draft note so reopening starts empty and focused.
     await user.type(row1NoteInput, 'Draft to discard');
     await user.click(within(row1).getByRole('button', { name: /^cancel$/i }));
-    await user.click(within(row1).getByRole('button', { name: /^mark resolved$/i }));
+    await user.click(within(row1).getByRole('button', { name: /^mark resolved for /i }));
     const reopenedRow1Input = within(row1).getByLabelText(/resolution note for col_001/i);
     expect(reopenedRow1Input).toHaveValue('');
     expect(reopenedRow1Input).toHaveFocus();
@@ -2142,7 +2142,7 @@ describe('Schema drift ledger UI', () => {
     });
 
     const freshRow0 = within(tableRegion).getByText('col_000').closest('tr')!;
-    await user.click(within(freshRow0).getByRole('button', { name: /^acknowledge$/i }));
+    await user.click(within(freshRow0).getByRole('button', { name: /^acknowledge for /i }));
     const freshRow0Input = within(freshRow0).getByLabelText(/acknowledgement note for col_000/i);
     expect(freshRow0Input).toHaveValue('');
     expect(freshRow0Input).toHaveFocus();
@@ -2212,7 +2212,7 @@ describe('Schema drift ledger UI', () => {
     expect(await within(tableRegion).findByText('col_000')).toBeInTheDocument();
 
     const row0 = within(tableRegion).getByText('col_000').closest('tr')!;
-    await user.click(within(row0).getByRole('button', { name: /^acknowledge$/i }));
+    await user.click(within(row0).getByRole('button', { name: /^acknowledge for /i }));
     const row0NoteInput = within(row0).getByLabelText(/acknowledgement note for col_000/i);
     await user.type(row0NoteInput, 'Retry me after 500');
     await user.click(within(row0).getByRole('button', { name: /^confirm$/i }));
@@ -2282,7 +2282,7 @@ describe('Schema drift ledger UI', () => {
 
     const pronounsRow = (await screen.findByText('preferred_pronouns')).closest('tr');
     expect(pronounsRow).not.toBeNull();
-    const rowApplyBtn = within(pronounsRow!).getByRole('button', { name: /^apply to draft$/i });
+    const rowApplyBtn = within(pronounsRow!).getByRole('button', { name: /^apply to draft for /i });
     await waitFor(() => {
       expect(rowApplyBtn).toBeEnabled();
     });
@@ -2331,5 +2331,115 @@ describe('Schema drift ledger UI', () => {
     expect(
       screen.queryByRole('dialog', { name: /apply drift to draft policy/i }),
     ).not.toBeInTheDocument();
+  });
+
+  it('exposes table-and-column-scoped accessible names on Apply to Draft, Open in Policy, Acknowledge, and Mark Resolved row buttons', async () => {
+    server.use(
+      http.get(`${API_BASE}/schema-changes`, () =>
+        HttpResponse.json([
+          {
+            id: 'chg-col-scoped',
+            connection_id: CONN_CLINICAL,
+            snapshot_id: SNAP_CLINICAL_DIFF,
+            previous_snapshot_id: 'snap-prev',
+            schema_name: 'public',
+            table_name: 'customers',
+            column_name: 'email',
+            change_kind: 'column_added',
+            severity: 'breaking',
+            old_type: null,
+            new_type: 'text',
+            old_nullable: null,
+            new_nullable: false,
+            status: 'unresolved',
+            resolution_note: null,
+            resolved_by: null,
+            resolved_at: null,
+            detected_at: '2026-04-02T10:00:00Z',
+            affected_policies: [
+              {
+                policy_id: 'pol-clinical-1',
+                policy_name: 'Lower-Env Clinical De-ID',
+                policy_version: 3,
+              },
+            ],
+          },
+          {
+            id: 'chg-table-scoped',
+            connection_id: CONN_CLINICAL,
+            snapshot_id: SNAP_CLINICAL_DIFF,
+            previous_snapshot_id: 'snap-prev',
+            schema_name: 'public',
+            table_name: 'audit_events',
+            column_name: null,
+            change_kind: 'table_added',
+            severity: 'non_breaking',
+            old_type: null,
+            new_type: null,
+            old_nullable: null,
+            new_nullable: null,
+            status: 'unresolved',
+            resolution_note: null,
+            resolved_by: null,
+            resolved_at: null,
+            detected_at: '2026-04-02T10:00:00Z',
+            affected_policies: [
+              {
+                policy_id: 'pol-clinical-1',
+                policy_name: 'Lower-Env Clinical De-ID',
+                policy_version: 3,
+              },
+            ],
+          },
+        ]),
+      ),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const session = issueMockSession('alex.steward');
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={session}>
+          <LiveAnnouncerProvider>
+            <SchemaChangesPanel
+              connectionId={CONN_CLINICAL}
+              snapshotId={SNAP_CLINICAL_DIFF}
+              onOpenPolicy={() => {}}
+            />
+          </LiveAnnouncerProvider>
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    const colSubject = 'public.customers.email';
+    expect(
+      await screen.findByRole('button', { name: `Apply to Draft for ${colSubject}` }),
+    ).toHaveTextContent('Apply to Draft');
+    expect(
+      screen.getByRole('button', { name: `Open in Policy for ${colSubject}` }),
+    ).toHaveTextContent('Open in Policy');
+    expect(screen.getByRole('button', { name: `Acknowledge for ${colSubject}` })).toHaveTextContent(
+      'Acknowledge',
+    );
+    expect(
+      screen.getByRole('button', { name: `Mark Resolved for ${colSubject}` }),
+    ).toHaveTextContent('Mark Resolved');
+
+    const tableSubject = 'public.audit_events';
+    expect(
+      screen.getByRole('button', { name: `Apply to Draft for ${tableSubject}` }),
+    ).toHaveTextContent('Apply to Draft');
+    expect(
+      screen.getByRole('button', { name: `Open in Policy for ${tableSubject}` }),
+    ).toHaveTextContent('Open in Policy');
+    expect(
+      screen.getByRole('button', { name: `Acknowledge for ${tableSubject}` }),
+    ).toHaveTextContent('Acknowledge');
+    expect(
+      screen.getByRole('button', { name: `Mark Resolved for ${tableSubject}` }),
+    ).toHaveTextContent('Mark Resolved');
   });
 });
