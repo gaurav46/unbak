@@ -929,7 +929,7 @@ export function NumericRuleEditorSection({
         id={errorsId}
         live="polite"
         error={errorMessage}
-        className="mt-0 rounded-md border border-rose-200 bg-rose-50 px-3 py-2.5 text-rose-900"
+        className="mt-0! rounded-md border border-rose-200 bg-rose-50 px-3 py-2.5 text-rose-900"
       />
       <LiveStatusRegion
         id={warningsId}
