@@ -418,7 +418,11 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       },
   );
   const [predicateError, setPredicateError] = useState<string | null>(null);
-  const [overrideError, setOverrideError] = useState<string | null>(null);
+  const [overrideError, setOverrideError] = useState<{
+    scope: string;
+    source: 'link_group' | 'find_and_replace' | 'csv_mask';
+    message: string;
+  } | null>(null);
 
   const effectiveRule: PolicyColumnRule = useMemo(
     () =>
@@ -636,14 +640,15 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   const effectiveCsvQuoteChar = activeCsvQuoteDraft ?? currentCsvQuoteChar;
   const isCustomCsvDelimiter =
     customCsvDelimiterScope === csvScopeKey ||
-    activeCsvDelimiterDraft !== null ||
-    !CSV_DELIMITER_PRESET_VALUES.has(currentCsvDelimiter);
+    !CSV_DELIMITER_PRESET_VALUES.has(effectiveCsvDelimiter);
   const isCustomCsvQuote =
     customCsvQuoteScope === csvScopeKey ||
-    activeCsvQuoteDraft !== null ||
-    !CSV_QUOTE_PRESET_VALUES.has(currentCsvQuoteChar);
-  const csvDelimiterSelectValue = isCustomCsvDelimiter ? CSV_CUSTOM_SENTINEL : currentCsvDelimiter;
-  const csvQuoteSelectValue = isCustomCsvQuote ? CSV_CUSTOM_SENTINEL : currentCsvQuoteChar;
+    activeCsvQuoteDraft === '' ||
+    !CSV_QUOTE_PRESET_VALUES.has(effectiveCsvQuoteChar);
+  const csvDelimiterSelectValue = isCustomCsvDelimiter
+    ? CSV_CUSTOM_SENTINEL
+    : effectiveCsvDelimiter;
+  const csvQuoteSelectValue = isCustomCsvQuote ? CSV_CUSTOM_SENTINEL : effectiveCsvQuoteChar;
   const isCsvQuotingDisabled = effectiveCsvQuoteChar === '' && activeCsvQuoteDraft === null;
   const currentCsvIndexRules: CsvIndexRuleParam[] = useMemo(
     () =>
@@ -712,8 +717,21 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   const linkGroupError =
     activeInvalidLinkGroup !== null ? validateLinkGroupName(activeInvalidLinkGroup) : null;
   const hasActiveLinkGroupError = supportsLinkGroup && linkGroupError !== null;
-  const activeOverrideError =
-    hasActiveLinkGroupError || hasInvalidCsvMask || hasInvalidFindAndReplace ? overrideError : null;
+  const activeOverrideError = (() => {
+    if (!overrideError || overrideError.scope !== draftSourceKey) return null;
+    switch (overrideError.source) {
+      case 'link_group':
+        return hasActiveLinkGroupError ? overrideError.message : null;
+      case 'find_and_replace':
+        return hasInvalidFindAndReplace ? overrideError.message : null;
+      case 'csv_mask':
+        return hasInvalidCsvMask ? overrideError.message : null;
+      default: {
+        const _exhaustive: never = overrideError.source;
+        return _exhaustive;
+      }
+    }
+  })();
   const formPresetError = hasActiveLinkGroupError ? INVALID_LINK_GROUP_PRESET_ERROR : presetError;
 
   const initialOverridePredicate = conditionalOverride?.predicate ?? '';
@@ -1201,6 +1219,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
 
   const updateParams = (nextParams: TransformParams | null) => {
     setIsConfirmingDelete(false);
+    setOverrideError((prev) => (prev && prev.source !== 'link_group' ? null : prev));
     const cleaned = sanitizeTransformParamsForAction(effectiveRule.action, nextParams);
     const nextPatch: Partial<PolicyColumnRule> = { transform_params: cleaned, preset_id: null };
     if (!actionSupportsKeyName(effectiveRule.action, cleaned) && effectiveRule.key_name) {
@@ -1349,21 +1368,33 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     }
     if (hasActiveLinkGroupError) {
       setPredicateError(null);
-      setOverrideError(INVALID_LINK_GROUP_OVERRIDE_ERROR);
+      setOverrideError({
+        scope: draftSourceKey,
+        source: 'link_group',
+        message: INVALID_LINK_GROUP_OVERRIDE_ERROR,
+      });
       focusFieldById(linkGroupInputId);
       return;
     }
     if (hasInvalidTemplate || hasInvalidNumeric) {
       return;
     }
-    if (hasInvalidFindAndReplace) {
+    if (findAndReplaceValidationError !== null) {
       setPredicateError(null);
-      setOverrideError(findAndReplaceValidationError);
+      setOverrideError({
+        scope: draftSourceKey,
+        source: 'find_and_replace',
+        message: findAndReplaceValidationError,
+      });
       return;
     }
-    if (hasInvalidCsvMask) {
+    if (isCsvMask && csvMaskError !== null) {
       setPredicateError(null);
-      setOverrideError(csvMaskError);
+      setOverrideError({
+        scope: draftSourceKey,
+        source: 'csv_mask',
+        message: csvMaskError,
+      });
       focusFirstInvalidCsvMaskInput();
       return;
     }
@@ -3459,12 +3490,12 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                           return;
                         }
                         setCustomCsvDelimiterScope(null);
-                        setCsvDelimiterDraft(null);
                         if (
                           activeCsvQuoteDraft !== null &&
                           activeCsvQuoteDraft !== '' &&
                           validateCsvQuoteChar(activeCsvQuoteDraft, selected) === null
                         ) {
+                          setCsvDelimiterDraft(null);
                           setCsvQuoteDraft(null);
                           updateCsvMaskParams({
                             delimiter: selected,
@@ -3472,6 +3503,11 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                           });
                           return;
                         }
+                        if (validateCsvQuoteChar(currentCsvQuoteChar, selected) !== null) {
+                          setCsvDelimiterDraft({ scope: csvDraftScopeKey, value: selected });
+                          return;
+                        }
+                        setCsvDelimiterDraft(null);
                         updateCsvMaskParams({ delimiter: selected });
                       }}
                       className="w-full rounded-md bg-white px-2 py-1.5 text-xs"
@@ -3552,19 +3588,24 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                           return;
                         }
                         setCustomCsvQuoteScope(null);
-                        setCsvQuoteDraft(null);
                         if (
                           activeCsvDelimiterDraft !== null &&
                           validateCsvDelimiter(activeCsvDelimiterDraft) === null &&
                           validateCsvQuoteChar(selected, activeCsvDelimiterDraft) === null
                         ) {
                           setCsvDelimiterDraft(null);
+                          setCsvQuoteDraft(null);
                           updateCsvMaskParams({
                             delimiter: activeCsvDelimiterDraft,
                             quote_char: selected,
                           });
                           return;
                         }
+                        if (validateCsvQuoteChar(selected, currentCsvDelimiter) !== null) {
+                          setCsvQuoteDraft({ scope: csvDraftScopeKey, value: selected });
+                          return;
+                        }
+                        setCsvQuoteDraft(null);
                         updateCsvMaskParams({ quote_char: selected });
                       }}
                       className="w-full rounded-md bg-white px-2 py-1.5 text-xs"
@@ -3606,7 +3647,10 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                             });
                             return;
                           }
-                          if (validateCsvQuoteChar(nextValue, effectiveCsvDelimiter) !== null) {
+                          if (
+                            validateCsvQuoteChar(nextValue, effectiveCsvDelimiter) !== null ||
+                            validateCsvQuoteChar(nextValue, currentCsvDelimiter) !== null
+                          ) {
                             setCsvQuoteDraft({ scope: csvDraftScopeKey, value: nextValue });
                             return;
                           }

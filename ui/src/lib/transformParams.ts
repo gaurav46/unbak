@@ -806,12 +806,13 @@ export function validateCsvQuoteChar(quoteChar: string, delimiter: string): stri
 }
 
 /**
- * Validate `csv_mask` transform parameters matching server checks in
+ * Validate `csv_mask` transform parameters, aligning with server checks in
  * `crates/unbak-server/src/store.rs:validate_csv_mask_params` and
- * `crates/unbak-policy/src/semi_structured.rs`:
+ * `crates/unbak-policy/src/semi_structured.rs` plus UI-only duplicate-index protection:
  * - delimiter & quote character rules (including rejecting control chars and quote == delimiter),
  * - non-empty rule coverage (`index_rules` non-empty or `default_rule` set) and max rule count,
- * - field index integer bounds (`0..1023`) and duplicate field index detection.
+ * - field index integer bounds (`0..1023`),
+ * - duplicate `index_rules[].index` detection (UI-only check to prevent ambiguous overlapping rules).
  */
 export function validateCsvMaskParams(params?: TransformParams | null): CsvMaskValidationResult {
   const delimiter =

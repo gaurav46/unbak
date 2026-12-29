@@ -7508,4 +7508,171 @@ describe('TransformPresetDrawer', () => {
       screen.queryByText(/must be a single non-control character \(or tab\)/i),
     ).not.toBeInTheDocument();
   });
+
+  it('buffers colliding preset delimiter and preset quote selections without mutating parent policy state', async () => {
+    const user = userEvent.setup();
+
+    // Case 1: custom quote '|' collides with preset delimiter '|'.
+    const { unmount, onUpdateSpy } = renderStatefulDrawer({
+      canPreview: false,
+      initialColumnRule: {
+        column: 'csv_payload',
+        action: 'csv_mask',
+        classification: 'public',
+        transform_params: {
+          delimiter: ',',
+          quote_char: '|',
+          preserve_quotes: true,
+          index_rules: [{ index: 0, action: 'null' }],
+          on_parse_error: 'null',
+        },
+      },
+    });
+
+    const dialog = screen.getByRole('dialog');
+    const delimSelect = within(dialog).getByTestId('csv-delimiter-select');
+    const quoteSelect = within(dialog).getByTestId('csv-quote-select');
+
+    await user.selectOptions(delimSelect, '|');
+    expect(delimSelect).toHaveValue('|');
+    expect(within(dialog).queryByTestId('csv-delimiter-input')).not.toBeInTheDocument();
+    expect(within(dialog).getByText('Quote character must differ from delimiter.')).toBeVisible();
+    expect(onUpdateSpy).not.toHaveBeenCalled();
+
+    // Switching quote preset to '"' resolves the collision and commits both delimiter and quote.
+    await user.selectOptions(quoteSelect, '"');
+    expect(
+      within(dialog).queryByText('Quote character must differ from delimiter.'),
+    ).not.toBeInTheDocument();
+    expect(onUpdateSpy).toHaveBeenCalledTimes(1);
+    const committedFromDelimiter = onUpdateSpy.mock.calls[0]?.[0] as {
+      transform_params?: { delimiter?: string; quote_char?: string };
+    };
+    expect(committedFromDelimiter.transform_params?.delimiter).toBe('|');
+    expect(committedFromDelimiter.transform_params?.quote_char).toBe('"');
+
+    unmount();
+
+    // Case 2: custom delimiter '"' collides with preset quote '"'.
+    const { onUpdateSpy: onUpdateQuoteCollision } = renderStatefulDrawer({
+      canPreview: false,
+      initialColumnRule: {
+        column: 'csv_payload_quote',
+        action: 'csv_mask',
+        classification: 'public',
+        transform_params: {
+          delimiter: '"',
+          quote_char: "'",
+          preserve_quotes: true,
+          index_rules: [{ index: 0, action: 'null' }],
+          on_parse_error: 'null',
+        },
+      },
+    });
+
+    const dialog2 = screen.getByRole('dialog');
+    const delimSelect2 = within(dialog2).getByTestId('csv-delimiter-select');
+    const quoteSelect2 = within(dialog2).getByTestId('csv-quote-select');
+
+    await user.selectOptions(quoteSelect2, '"');
+    expect(quoteSelect2).toHaveValue('"');
+    expect(within(dialog2).queryByTestId('csv-quote-input')).not.toBeInTheDocument();
+    expect(within(dialog2).getByText('Quote character must differ from delimiter.')).toBeVisible();
+    expect(onUpdateQuoteCollision).not.toHaveBeenCalled();
+
+    // Switching delimiter preset to ',' resolves the collision and commits both delimiter and quote.
+    await user.selectOptions(delimSelect2, ',');
+    expect(
+      within(dialog2).queryByText('Quote character must differ from delimiter.'),
+    ).not.toBeInTheDocument();
+    expect(onUpdateQuoteCollision).toHaveBeenCalledTimes(1);
+    const committedFromQuote = onUpdateQuoteCollision.mock.calls[0]?.[0] as {
+      transform_params?: { delimiter?: string; quote_char?: string };
+    };
+    expect(committedFromQuote.transform_params?.delimiter).toBe(',');
+    expect(committedFromQuote.transform_params?.quote_char).toBe('"');
+  });
+
+  it('scopes overrideError by validation source so fixing one error does not resurface it on another invalid state', async () => {
+    const user = userEvent.setup();
+    const queryClient = createQueryClient();
+    const session = issueMockSession('alex.steward');
+    const columnRule: PolicyColumnRule = {
+      column: 'notes',
+      action: 'find_and_replace',
+      classification: 'public',
+      transform_params: {
+        find: '',
+        replace: 'MASKED',
+        use_regex: false,
+      },
+    };
+    const tableRule: PolicyTableRule = {
+      schema_name: 'dbo',
+      table_name: 'patients',
+      columns: [columnRule],
+    };
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <LiveAnnouncerProvider>
+          <SessionProvider initialSession={session}>
+            <TransformPresetDrawer
+              policyId={POLICY_CLINICAL}
+              snapshotId={SNAP_CLINICAL_FULL}
+              environment="prod-analytics"
+              tableRule={tableRule}
+              columnRule={columnRule}
+              presets={[]}
+              editable
+              canAuthor
+              canPreview={false}
+              onUpdateColumn={vi.fn()}
+              onClose={vi.fn()}
+              conditionalOverride={{
+                rowRuleIndex: 0,
+                predicate: "region = 'EU'",
+                override: {
+                  action: 'find_and_replace',
+                  transform_params: {
+                    find: '',
+                    replace: 'MASKED',
+                    use_regex: false,
+                  },
+                },
+                onApply: vi.fn(),
+              }}
+            />
+          </SessionProvider>
+        </LiveAnnouncerProvider>
+      </QueryClientProvider>,
+    );
+
+    const dialog = screen.getByRole('dialog');
+    const applyBtn = within(dialog).getByTestId('apply-override-button');
+    expect(applyBtn).toBeDisabled();
+
+    // Force-invoke handleApplyOverride while find_and_replace is invalid to populate overrideError.
+    applyBtn.removeAttribute('disabled');
+    fireEvent.click(applyBtn);
+    const expectedFindError = 'Find text is required.';
+    expect(within(dialog).getByRole('alert')).toHaveTextContent(expectedFindError);
+
+    // Fix find_and_replace, then switch action to csv_mask and enter an invalid custom delimiter draft.
+    const findInput = within(dialog).getByLabelText(/^find$/i);
+    await user.type(findInput, 'secret');
+    expect(applyBtn).toBeEnabled();
+    expect(within(dialog).queryByText(expectedFindError)).not.toBeInTheDocument();
+
+    // Switch action to csv_mask and introduce an invalid custom delimiter draft.
+    const actionSelect = within(dialog).getByLabelText(/^action$/i);
+    await user.selectOptions(actionSelect, 'csv_mask');
+    await user.selectOptions(within(dialog).getByTestId('csv-delimiter-select'), '__custom__');
+    const delimInput = within(dialog).getByTestId('csv-delimiter-input');
+    await user.clear(delimInput);
+
+    expect(applyBtn).toBeDisabled();
+    // Stale find_and_replace error must not resurface when csv_mask becomes invalid.
+    expect(within(dialog).queryByText(expectedFindError)).not.toBeInTheDocument();
+  });
 });
