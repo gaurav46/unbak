@@ -53,8 +53,9 @@ schema verification against `ui/src/api/generated/schema.ts` when `ui/src/api/op
 `ui/package.json`, `ui/package-lock.json`, `.github/scripts/check_release_version.py`, or workflow
 changes; `python3 .github/scripts/check_toolchain_sync.py` on `rust-toolchain.toml`, `Cargo.toml`,
 `Dockerfile`, `deploy/docker-compose.yml`, `migrations/*`, or workflow/script changes (verifying
-both stable Rust `1.100.1` parity and a single shared dated `nightly-YYYY-MM-DD` pin across fuzz
-workflows and `cargo +nightly-YYYY-MM-DD` invocations);
+both stable Rust `1.100.1` parity, a single shared dated `nightly-YYYY-MM-DD` pin across fuzz
+workflows and `cargo +nightly-YYYY-MM-DD` invocations, and exact `X.Y.Z` pins on `mlugg/setup-zig`
+and `taiki-e/install-action` (`<tool>@X.Y.Z`) steps);
 `docker compose -f deploy/docker-compose.yml --profile app --profile ui config --quiet` on
 `deploy/docker-compose.yml` changes; `.github/scripts/` workflow/container policy checks and unit
 tests (including `prune_main_caches.py` retention of the newest two `v0-rust-integration-full-*`
@@ -113,9 +114,10 @@ python3 deploy/helm/verify_render.py
 ### Workflows (`workflows` job, requires PyYAML)
 
 `check_toolchain_sync.py` checks `.github/workflows/*.yml` and `.github/actions/*/action.yml`,
-rejecting bare `nightly` and enforcing one shared dated `nightly-YYYY-MM-DD` pin (currently in
+rejecting bare `nightly`, enforcing one shared dated `nightly-YYYY-MM-DD` pin (currently in
 `.github/actions/run-fuzz-target/action.yml`, shared by `ci.yml` and `nightly.yml`; do not add
-`fuzz/rust-toolchain.toml`, because `fuzz/` `fmt` and `clippy` run on stable `1.100.1`).
+`fuzz/rust-toolchain.toml`, because `fuzz/` `fmt` and `clippy` run on stable `1.100.1`), and
+requiring exact `X.Y.Z` pins on `mlugg/setup-zig` and `taiki-e/install-action` (`<tool>@X.Y.Z`) steps.
 
 ```bash
 python3 .github/scripts/check_workflow_timeouts.py

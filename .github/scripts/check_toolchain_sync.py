@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify Rust toolchain parity across manifests, containers, and workflows, pinned Zig setup steps, plus Compose SQL migration mounts."""
+"""Verify Rust toolchain parity across manifests, containers, and workflows, pinned Zig and taiki-e/install-action setup steps, plus Compose SQL migration mounts."""
 
 from __future__ import annotations
 
@@ -33,6 +33,8 @@ CARGO_NIGHTLY_INVOCATION_RE = re.compile(
 )
 RUST_TOOLCHAIN_ACTION_RE = re.compile(r"^dtolnay/rust-toolchain(?:@.*)?$")
 ZIG_SETUP_ACTION_RE = re.compile(r"^mlugg/setup-zig(?:@.*)?$")
+INSTALL_ACTION_RE = re.compile(r"^taiki-e/install-action(?:@.*)?$")
+INSTALL_TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 CI_WORKFLOW_REL = ".github/workflows/ci.yml"
 GITHUB_PATH_APPEND_RE = re.compile(r">>\s*[\"']?\$\{?GITHUB_PATH\}?[\"']?")
 CARGO_BIN_PATH_RE = re.compile(r"\$\{?CARGO_HOME\b|\.cargo/bin\b")
@@ -334,7 +336,7 @@ def _check_ci_rust_job_guardrails(
 
 
 def check_workflow_toolchains(root: Path, expected: str) -> tuple[int, list[str]]:
-    """Verify dtolnay/rust-toolchain (stable and shared dated nightly), cargo +nightly invocations, and mlugg/setup-zig pins across .github/workflows/*.yml and .github/actions/*/action.yml."""
+    """Verify dtolnay/rust-toolchain (stable and shared dated nightly), cargo +nightly invocations, mlugg/setup-zig pins, and taiki-e/install-action tool@X.Y.Z pins across .github/workflows/*.yml and .github/actions/*/action.yml."""
     workflows_dir = root / WORKFLOWS_REL
     if not workflows_dir.is_dir():
         return 0, [f"{WORKFLOWS_REL}: directory does not exist"]
@@ -466,6 +468,43 @@ def check_workflow_toolchains(root: Path, expected: str) -> tuple[int, list[str]
                             "mlugg/setup-zig 'with.version' must be an exact X.Y.Z release "
                             f"(found {version!r})"
                         )
+                elif INSTALL_ACTION_RE.match(uses_str):
+                    raw_tool = (
+                        with_cfg.get("tool") if isinstance(with_cfg, dict) else None
+                    )
+                    tool_spec = _coerce_scalar_str(raw_tool)
+                    if tool_spec is None:
+                        errors.append(
+                            f"{rel_file} ({scope_label}, {step_label}): "
+                            "taiki-e/install-action is missing pinned 'with.tool' "
+                            "(expected one or more comma-separated '<tool>@X.Y.Z' pins)"
+                        )
+                    else:
+                        for raw_entry in tool_spec.split(","):
+                            entry = raw_entry.strip()
+                            if not entry:
+                                errors.append(
+                                    f"{rel_file} ({scope_label}, {step_label}): "
+                                    "taiki-e/install-action 'with.tool' contains an empty "
+                                    f"comma-separated entry (found {tool_spec!r})"
+                                )
+                                continue
+                            if "@" not in entry:
+                                errors.append(
+                                    f"{rel_file} ({scope_label}, {step_label}): "
+                                    "taiki-e/install-action 'with.tool' entry must pin an exact "
+                                    f"'<tool>@X.Y.Z' version (found {entry!r})"
+                                )
+                                continue
+                            tool_name, version = entry.split("@", 1)
+                            if not INSTALL_TOOL_NAME_RE.fullmatch(
+                                tool_name
+                            ) or not EXACT_SEMVER_RE.fullmatch(version):
+                                errors.append(
+                                    f"{rel_file} ({scope_label}, {step_label}): "
+                                    "taiki-e/install-action 'with.tool' entry must match "
+                                    f"'<tool>@X.Y.Z' with an exact semver release (found {entry!r})"
+                                )
 
             run_script = step.get("run")
             if isinstance(run_script, str):
@@ -639,7 +678,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "dtolnay/rust-toolchain workflow steps match rust-toolchain.toml, that nightly "
             "workflow steps and cargo +nightly invocations share one exact dated "
             "nightly-YYYY-MM-DD pin, that every mlugg/setup-zig workflow step pins an exact "
-            "X.Y.Z release, and that every migrations/*.up.sql file is mounted in "
+            "X.Y.Z release, that every taiki-e/install-action step pins exact '<tool>@X.Y.Z' "
+            "versions, and that every migrations/*.up.sql file is mounted in "
             "deploy/docker-compose.yml."
         )
     )
