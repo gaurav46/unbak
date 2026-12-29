@@ -1,3 +1,4 @@
+import { useRef, useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -286,6 +287,7 @@ function renderDrawer(options?: {
   changes?: readonly SchemaChange[];
   policies?: readonly Policy[];
   defaultPolicyId?: string | null;
+  policiesQueryState?: 'loading' | 'error' | 'ready';
   onStaged?: (result: ApplySchemaChangesToDraftResponse, firstTableKey: string | undefined) => void;
 }) {
   const { accessToken } = issueMockSession('alex.steward');
@@ -306,6 +308,7 @@ function renderDrawer(options?: {
         changes={options?.changes ?? SAMPLE_CHANGES}
         candidatePolicies={options?.policies ?? [LOWER_POLICY, PROD_POLICY]}
         defaultPolicyId={options?.defaultPolicyId ?? LOWER_POLICY.id}
+        policiesQueryState={options?.policiesQueryState}
         onClose={onClose}
         onStaged={onStaged}
       />
@@ -345,13 +348,13 @@ describe('ApplyDriftToDraftDrawer (server-authoritative preview rules)', () => {
     renderDrawer({ onStaged });
 
     const dialog = await screen.findByRole('dialog', { name: /apply drift to draft policy/i });
-    expect(within(dialog).getByTestId('apply-drift-rules-sync-bar')).toHaveTextContent(
-      /lower-env rules synced from server/i,
-    );
 
     // Wait for server preview rows to render (WCAG 2.5.3 prefixed visible label).
     const ssnSelect = await within(dialog).findByLabelText<HTMLSelectElement>(
       /^default transform for public\.patients\.ssn$/i,
+    );
+    expect(within(dialog).getByTestId('apply-drift-rules-sync-bar')).toHaveTextContent(
+      /lower-env rules synced from server/i,
     );
     const notesSelect = within(dialog).getByLabelText<HTMLSelectElement>(
       /^default transform for public\.patients\.clinical_notes$/i,
@@ -513,6 +516,10 @@ describe('ApplyDriftToDraftDrawer (server-authoritative preview rules)', () => {
       'role',
       'status',
     );
+    const syncBar = within(dialog).getByTestId('apply-drift-rules-sync-bar');
+    expect(syncBar).toHaveTextContent(/syncing lower-env rules from server/i);
+    expect(syncBar).not.toHaveTextContent(/synced from server/i);
+    expect(syncBar.querySelector('.lucide-shield-check')).toBeNull();
     expect(within(dialog).getByRole('button', { name: /^stage draft v4$/i })).toHaveAttribute(
       'aria-disabled',
       'true',
@@ -523,9 +530,15 @@ describe('ApplyDriftToDraftDrawer (server-authoritative preview rules)', () => {
 
     const errorBanner = await within(dialog).findByTestId('apply-drift-preview-error');
     expect(errorBanner).toHaveTextContent(/preview backend temporarily unavailable/i);
-    expect(within(dialog).getByRole('button', { name: /^stage draft v4$/i })).toHaveAttribute(
-      'aria-disabled',
-      'true',
+    expect(syncBar).toHaveTextContent(/rules sync unavailable/i);
+    expect(syncBar.querySelector('.lucide-shield-check')).toBeNull();
+    expect(within(dialog).getByTestId('apply-drift-preview-lock')).toBeInTheDocument();
+    expect(within(dialog).getByText(/resolve failed checks to stage draft/i)).toBeInTheDocument();
+    const stageBtn = within(dialog).getByRole('button', { name: /^stage draft v4$/i });
+    expect(stageBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(stageBtn).toHaveAttribute(
+      'title',
+      'Resolve the preview error before staging drift changes.',
     );
 
     // Click Retry preview and verify recovery.
@@ -533,7 +546,12 @@ describe('ApplyDriftToDraftDrawer (server-authoritative preview rules)', () => {
     expect(
       await within(dialog).findByLabelText(/^default transform for public\.patients\.ssn$/i),
     ).toHaveValue('tokenize');
-    expect(within(dialog).getByRole('button', { name: /^stage draft v4$/i })).toBeEnabled();
+    expect(syncBar).toHaveTextContent(/lower-env rules synced from server/i);
+    expect(within(dialog).queryByTestId('apply-drift-preview-lock')).not.toBeInTheDocument();
+    expect(
+      within(dialog).queryByText(/resolve failed checks to stage draft/i),
+    ).not.toBeInTheDocument();
+    expect(stageBtn).toBeEnabled();
   });
 
   it('maintains read-only preview parity with apply-to-draft in default MSW handlers', async () => {
@@ -689,6 +707,19 @@ describe('ApplyDriftToDraftDrawer (server-authoritative preview rules)', () => {
     expect(retryBtn).not.toBeDisabled();
     expect(attempt).toBe(2);
 
+    // During pending retry after an error with no cached data, all error guards stay consistent.
+    const syncBar = within(dialog).getByTestId('apply-drift-rules-sync-bar');
+    expect(syncBar).toHaveTextContent(/rules sync unavailable/i);
+    expect(syncBar.querySelector('.lucide-shield-check')).toBeNull();
+    expect(within(dialog).getByTestId('apply-drift-preview-lock')).toBeInTheDocument();
+    expect(within(dialog).getByText(/resolve failed checks to stage draft/i)).toBeInTheDocument();
+    const stageBtn = within(dialog).getByRole('button', { name: /^stage draft v4$/i });
+    expect(stageBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(stageBtn).toHaveAttribute(
+      'title',
+      'Resolve the preview error before staging drift changes.',
+    );
+
     // Duplicate click while in flight is ignored.
     await user.click(retryBtn);
     expect(attempt).toBe(2);
@@ -821,5 +852,76 @@ describe('ApplyDriftToDraftDrawer (server-authoritative preview rules)', () => {
     expect(capturedApplyBody!.column_overrides).toEqual([
       expect.objectContaining({ column_name: 'ssn', action: 'redact' }),
     ]);
+  });
+
+  it('shows a non-blocking snapshot warning when policiesQueryState is error while keeping the drawer interactive', async () => {
+    server.use(
+      http.post(`${API_BASE}/schema-changes/preview-draft`, async ({ request }) => {
+        const body = (await request.json()) as PreviewSchemaChangesForDraftRequest;
+        return HttpResponse.json(buildServerPreview(LOWER_POLICY, body.schema_change_ids));
+      }),
+    );
+
+    renderDrawer({ changes: [SAMPLE_CHANGES[0]!], policiesQueryState: 'error' });
+    const dialog = await screen.findByRole('dialog', { name: /apply drift to draft policy/i });
+
+    const warning = within(dialog).getByTestId('apply-drift-policies-snapshot-warning');
+    expect(warning).toHaveAttribute('role', 'status');
+    expect(warning).toHaveTextContent(/policy list refresh failed/i);
+    expect(
+      await within(dialog).findByLabelText(/^default transform for public\.patients\.ssn$/i),
+    ).toHaveValue('tokenize');
+    expect(within(dialog).getByRole('button', { name: /^stage draft v4$/i })).toBeEnabled();
+  });
+
+  it('renders an accessible fallback drawer when candidatePolicies is empty and restores focus to returnFocusRef on close', async () => {
+    const user = userEvent.setup();
+    const { accessToken } = issueMockSession('alex.steward');
+    setBearerToken(accessToken);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const onCloseSpy = vi.fn();
+
+    function EmptyPolicyHarness() {
+      const [open, setOpen] = useState(false);
+      const triggerRef = useRef<HTMLButtonElement | null>(null);
+      return (
+        <QueryClientProvider client={queryClient}>
+          <button ref={triggerRef} type="button" onClick={() => setOpen(true)}>
+            Open empty drawer
+          </button>
+          <ApplyDriftToDraftDrawer
+            open={open}
+            openKey={1}
+            changes={[SAMPLE_CHANGES[0]!]}
+            candidatePolicies={[]}
+            defaultPolicyId={null}
+            returnFocusRef={triggerRef}
+            onClose={() => {
+              onCloseSpy();
+              setOpen(false);
+            }}
+            onStaged={vi.fn()}
+          />
+        </QueryClientProvider>
+      );
+    }
+
+    render(<EmptyPolicyHarness />);
+    const trigger = screen.getByRole('button', { name: /open empty drawer/i });
+    await user.click(trigger);
+
+    const dialog = await screen.findByRole('dialog', { name: /apply drift to draft policy/i });
+    const fallback = within(dialog).getByTestId('apply-drift-no-policy-fallback');
+    expect(fallback).toHaveAttribute('role', 'alert');
+    expect(fallback).toHaveTextContent(/no eligible target policy available/i);
+
+    await user.click(within(dialog).getByRole('button', { name: /^close$/i }));
+    expect(onCloseSpy).toHaveBeenCalledTimes(1);
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /apply drift to draft policy/i })).toBeNull();
+    });
+    expect(trigger).toHaveFocus();
   });
 });
