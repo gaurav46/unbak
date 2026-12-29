@@ -9,7 +9,13 @@ import type { SchemaChange } from '../api/types';
 import { SchemaChangesPanel } from '../components/SchemaChangesPanel';
 import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
 import { SessionProvider } from '../context/SessionContext';
-import { CONN_CLINICAL, POLICY_CLINICAL, SINK_CLICKHOUSE, SNAP_CLINICAL_FULL } from '../mocks/data';
+import {
+  CONN_CLINICAL,
+  POLICY_CLINICAL,
+  SINK_CLICKHOUSE,
+  SNAP_CLINICAL_DIFF,
+  SNAP_CLINICAL_FULL,
+} from '../mocks/data';
 import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
@@ -2002,5 +2008,328 @@ describe('Schema drift ledger UI', () => {
     expect(screen.queryByRole('button', { name: /clear filters/i })).not.toBeInTheDocument();
     expect(severitySelect).toHaveFocus();
     expect(searchInput).not.toHaveFocus();
+  });
+
+  it('preserves inline triage note across virtualizer unmount and remount without stealing focus, and resets on switch, cancel, or confirm', async () => {
+    const changes: SchemaChange[] = Array.from({ length: 100 }, (_, idx) => {
+      const padded = String(idx).padStart(3, '0');
+      return {
+        id: `chg-${padded}`,
+        connection_id: CONN_CLINICAL,
+        snapshot_id: SNAP_CLINICAL_FULL,
+        previous_snapshot_id: SNAP_CLINICAL_FULL,
+        schema_name: 'dbo',
+        table_name: 'Patients',
+        column_name: `col_${padded}`,
+        change_kind: 'column_added',
+        severity: 'non_breaking',
+        previous_native_type: null,
+        new_native_type: 'varchar(64)',
+        previous_logical_type: null,
+        new_logical_type: 'utf8',
+        previous_nullable: null,
+        new_nullable: true,
+        previous_is_primary_key: null,
+        new_is_primary_key: false,
+        details: `column added col_${padded}`,
+        affected_policy_ids: [],
+        affected_policies: [],
+        status: 'unresolved',
+        resolved_by: null,
+        resolved_at: null,
+        resolution_note: null,
+        detected_at: '2026-12-01T02:00:04Z',
+      };
+    });
+
+    const submittedBodies: Array<{ id: string; status: string; note: string | null }> = [];
+    server.use(
+      http.get(`${API_BASE}/schema-changes`, () => HttpResponse.json(changes)),
+      http.post(`${API_BASE}/schema-changes/:id/resolve`, async ({ params, request }) => {
+        const body = (await request.json()) as {
+          status: 'acknowledged' | 'resolved';
+          note: string | null;
+        };
+        const id = String(params.id);
+        submittedBodies.push({ id, status: body.status, note: body.note });
+        const target = changes.find((c) => c.id === id)!;
+        target.status = body.status;
+        target.resolution_note = body.note;
+        return HttpResponse.json({ ...target });
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
+    const tableRegion = await screen.findByRole('region', { name: /schema changes table/i });
+    expect(await within(tableRegion).findByText('col_000')).toBeInTheDocument();
+
+    // Open inline Acknowledge form on row 0: note input should receive initial focus.
+    const row0 = within(tableRegion).getByText('col_000').closest('tr')!;
+    await user.click(within(row0).getByRole('button', { name: /^acknowledge$/i }));
+    const row0NoteInput = within(row0).getByLabelText(/acknowledgement note for col_000/i);
+    expect(row0NoteInput).toHaveFocus();
+    await user.type(row0NoteInput, 'Waiting on DBA verification');
+    expect(row0NoteInput).toHaveValue('Waiting on DBA verification');
+
+    // Scroll past the overscan window so row 0 unmounts.
+    Object.defineProperty(tableRegion, 'scrollTop', {
+      configurable: true,
+      writable: true,
+      value: 4000,
+    });
+    fireEvent.scroll(tableRegion);
+    expect(within(tableRegion).queryByText('col_000')).not.toBeInTheDocument();
+
+    // Move keyboard focus elsewhere before scrolling back.
+    const searchInput = screen.getByRole('searchbox', { name: /filter schema changes/i });
+    searchInput.focus();
+    expect(searchInput).toHaveFocus();
+
+    // Scroll back to top: row 0 remounts with draft note intact and does NOT steal focus.
+    Object.defineProperty(tableRegion, 'scrollTop', {
+      configurable: true,
+      writable: true,
+      value: 0,
+    });
+    fireEvent.scroll(tableRegion);
+    const remountedRow0 = within(tableRegion).getByText('col_000').closest('tr')!;
+    const remountedNoteInput = within(remountedRow0).getByLabelText(
+      /acknowledgement note for col_000/i,
+    );
+    expect(remountedNoteInput).toHaveValue('Waiting on DBA verification');
+    expect(searchInput).toHaveFocus();
+    expect(remountedNoteInput).not.toHaveFocus();
+
+    // Switching to another row resets the draft note and re-arms initial focus.
+    const row1 = within(tableRegion).getByText('col_001').closest('tr')!;
+    await user.click(within(row1).getByRole('button', { name: /^mark resolved$/i }));
+    const row1NoteInput = within(row1).getByLabelText(/resolution note for col_001/i);
+    expect(row1NoteInput).toHaveValue('');
+    expect(row1NoteInput).toHaveFocus();
+
+    // Cancel clears the draft note so reopening starts empty and focused.
+    await user.type(row1NoteInput, 'Draft to discard');
+    await user.click(within(row1).getByRole('button', { name: /^cancel$/i }));
+    await user.click(within(row1).getByRole('button', { name: /^mark resolved$/i }));
+    const reopenedRow1Input = within(row1).getByLabelText(/resolution note for col_001/i);
+    expect(reopenedRow1Input).toHaveValue('');
+    expect(reopenedRow1Input).toHaveFocus();
+
+    // Confirming after an unmount/remount submits the persisted draft note and clears it for future forms.
+    await user.type(reopenedRow1Input, 'Confirmed after scroll');
+    Object.defineProperty(tableRegion, 'scrollTop', {
+      configurable: true,
+      writable: true,
+      value: 4000,
+    });
+    fireEvent.scroll(tableRegion);
+    Object.defineProperty(tableRegion, 'scrollTop', {
+      configurable: true,
+      writable: true,
+      value: 0,
+    });
+    fireEvent.scroll(tableRegion);
+
+    const remountedRow1 = within(tableRegion).getByText('col_001').closest('tr')!;
+    await user.click(within(remountedRow1).getByRole('button', { name: /^confirm$/i }));
+    await waitFor(() => {
+      expect(submittedBodies).toEqual([
+        { id: 'chg-001', status: 'resolved', note: 'Confirmed after scroll' },
+      ]);
+    });
+
+    const freshRow0 = within(tableRegion).getByText('col_000').closest('tr')!;
+    await user.click(within(freshRow0).getByRole('button', { name: /^acknowledge$/i }));
+    const freshRow0Input = within(freshRow0).getByLabelText(/acknowledgement note for col_000/i);
+    expect(freshRow0Input).toHaveValue('');
+    expect(freshRow0Input).toHaveFocus();
+  });
+
+  it('keeps inline triage draft note intact after a failed resolve request across virtualizer unmount and remount', async () => {
+    const changes: SchemaChange[] = Array.from({ length: 100 }, (_, idx) => {
+      const padded = String(idx).padStart(3, '0');
+      return {
+        id: `chg-${padded}`,
+        connection_id: CONN_CLINICAL,
+        snapshot_id: SNAP_CLINICAL_FULL,
+        previous_snapshot_id: SNAP_CLINICAL_FULL,
+        schema_name: 'dbo',
+        table_name: 'Patients',
+        column_name: `col_${padded}`,
+        change_kind: 'column_added',
+        severity: 'non_breaking',
+        previous_native_type: null,
+        new_native_type: 'varchar(64)',
+        previous_logical_type: null,
+        new_logical_type: 'utf8',
+        previous_nullable: null,
+        new_nullable: true,
+        previous_is_primary_key: null,
+        new_is_primary_key: false,
+        details: `column added col_${padded}`,
+        affected_policy_ids: [],
+        affected_policies: [],
+        status: 'unresolved',
+        resolved_by: null,
+        resolved_at: null,
+        resolution_note: null,
+        detected_at: '2026-12-01T02:00:04Z',
+      };
+    });
+
+    let attempts = 0;
+    const submittedNotes: Array<string | null> = [];
+    server.use(
+      http.get(`${API_BASE}/schema-changes`, () => HttpResponse.json(changes)),
+      http.post(`${API_BASE}/schema-changes/:id/resolve`, async ({ params, request }) => {
+        attempts += 1;
+        const body = (await request.json()) as {
+          status: 'acknowledged' | 'resolved';
+          note: string | null;
+        };
+        if (attempts === 1) {
+          return HttpResponse.json(
+            { error: { code: 'internal', message: 'Temporary database lock' } },
+            { status: 500 },
+          );
+        }
+        submittedNotes.push(body.note);
+        const target = changes.find((c) => c.id === String(params.id))!;
+        target.status = body.status;
+        target.resolution_note = body.note;
+        return HttpResponse.json({ ...target });
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
+    const tableRegion = await screen.findByRole('region', { name: /schema changes table/i });
+    expect(await within(tableRegion).findByText('col_000')).toBeInTheDocument();
+
+    const row0 = within(tableRegion).getByText('col_000').closest('tr')!;
+    await user.click(within(row0).getByRole('button', { name: /^acknowledge$/i }));
+    const row0NoteInput = within(row0).getByLabelText(/acknowledgement note for col_000/i);
+    await user.type(row0NoteInput, 'Retry me after 500');
+    await user.click(within(row0).getByRole('button', { name: /^confirm$/i }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/temporary database lock/i);
+    expect(row0NoteInput).toHaveValue('Retry me after 500');
+
+    // Scroll away and back: failed draft note remains intact for editing and retry.
+    Object.defineProperty(tableRegion, 'scrollTop', {
+      configurable: true,
+      writable: true,
+      value: 4000,
+    });
+    fireEvent.scroll(tableRegion);
+    expect(within(tableRegion).queryByText('col_000')).not.toBeInTheDocument();
+
+    Object.defineProperty(tableRegion, 'scrollTop', {
+      configurable: true,
+      writable: true,
+      value: 0,
+    });
+    fireEvent.scroll(tableRegion);
+
+    const remountedRow0 = within(tableRegion).getByText('col_000').closest('tr')!;
+    const remountedInput = within(remountedRow0).getByLabelText(
+      /acknowledgement note for col_000/i,
+    );
+    expect(remountedInput).toHaveValue('Retry me after 500');
+
+    await user.type(remountedInput, ' (retried)');
+    await user.click(within(remountedRow0).getByRole('button', { name: /^confirm$/i }));
+
+    await waitFor(() => {
+      expect(submittedNotes).toEqual(['Retry me after 500 (retried)']);
+    });
+  });
+
+  it('keeps the open Apply Drift drawer mounted on its policy snapshot with overrides intact when policiesQuery fails in the background, restores focus on close, and never phantom-reopens on recovery', async () => {
+    let failPolicies = false;
+    server.use(
+      http.get(`${API_BASE}/policies`, () => {
+        if (failPolicies) {
+          return HttpResponse.json(
+            { error: { code: 'service_unavailable', message: 'Policies service unavailable' } },
+            { status: 503 },
+          );
+        }
+        return undefined;
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const session = issueMockSession('alex.steward');
+    const user = userEvent.setup();
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={session}>
+          <LiveAnnouncerProvider>
+            <SchemaChangesPanel connectionId={CONN_CLINICAL} snapshotId={SNAP_CLINICAL_DIFF} />
+          </LiveAnnouncerProvider>
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    const pronounsRow = (await screen.findByText('preferred_pronouns')).closest('tr');
+    expect(pronounsRow).not.toBeNull();
+    const rowApplyBtn = within(pronounsRow!).getByRole('button', { name: /^apply to draft$/i });
+    await waitFor(() => {
+      expect(rowApplyBtn).toBeEnabled();
+    });
+
+    await user.click(rowApplyBtn);
+    const dialog = await screen.findByRole('dialog', { name: /apply drift to draft policy/i });
+    const pronounsSelect = await within(dialog).findByLabelText<HTMLSelectElement>(
+      /^default transform for dbo\.patients\.preferred_pronouns$/i,
+    );
+    await user.selectOptions(pronounsSelect, 'redact');
+    expect(pronounsSelect).toHaveValue('redact');
+    expect(
+      within(dialog).queryByTestId('apply-drift-policies-snapshot-warning'),
+    ).not.toBeInTheDocument();
+
+    // Background policy refresh fails while the drawer is open.
+    failPolicies = true;
+    await queryClient.invalidateQueries({ queryKey: ['policies'] });
+
+    // Drawer remains mounted on its snapshot, preserves operator overrides, and warns about refresh failure.
+    const snapshotWarning = await within(dialog).findByTestId(
+      'apply-drift-policies-snapshot-warning',
+    );
+    expect(snapshotWarning).toHaveTextContent(/policy list refresh failed/i);
+    expect(
+      within(dialog).getByLabelText<HTMLSelectElement>(
+        /^default transform for dbo\.patients\.preferred_pronouns$/i,
+      ),
+    ).toHaveValue('redact');
+
+    // Closing the drawer clears applyDrawerState and restores focus to the triggering Apply button.
+    await user.click(within(dialog).getByRole('button', { name: /^cancel$/i }));
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('dialog', { name: /apply drift to draft policy/i }),
+      ).not.toBeInTheDocument();
+    });
+    expect(rowApplyBtn).toHaveFocus();
+
+    // Subsequent policy query recovery must NOT reopen the closed drawer.
+    failPolicies = false;
+    await queryClient.invalidateQueries({ queryKey: ['policies'] });
+    await waitFor(() => {
+      expect(screen.queryByTestId('policies-load-error-banner')).not.toBeInTheDocument();
+    });
+    expect(
+      screen.queryByRole('dialog', { name: /apply drift to draft policy/i }),
+    ).not.toBeInTheDocument();
   });
 });

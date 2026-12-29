@@ -5,6 +5,7 @@ export type AccessTab = 'users' | 'roles';
 export type CatalogView = 'tree' | 'changes';
 export type ClassificationTab = 'queue' | 'rules';
 export type KeysTab = 'secrets' | 'pqc';
+export type SystemTab = 'status' | 'settings';
 export type PolicyPanel = 'recommendations';
 export type KeysUnusedParam = 'true';
 export type PipelineWizardParam = 'setup';
@@ -29,7 +30,7 @@ interface RouteParams {
   unused?: KeysUnusedParam;
   userId?: string;
   roleId?: string;
-  tab?: AccessTab | ClassificationTab | KeysTab;
+  tab?: AccessTab | ClassificationTab | KeysTab | SystemTab;
   view?: CatalogView;
   panel?: PolicyPanel;
   wizard?: PipelineWizardParam;
@@ -58,13 +59,32 @@ export interface AppRoute {
 }
 
 export type PublicAuthRoute =
-  { kind: 'invite'; token: string } | { kind: 'password-reset'; token: string } | null;
+  | { kind: 'invite'; token: string }
+  | { kind: 'password-reset'; token: string }
+  | { kind: 'oidc-callback'; code: string | null; returnTo: string | null; error: string | null }
+  | null;
+
+function sanitizeRelativeReturnTo(raw: string | null): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > 512 ||
+    !trimmed.startsWith('/') ||
+    trimmed.startsWith('//') ||
+    trimmed.includes('\\') ||
+    hasControlChars(trimmed)
+  ) {
+    return null;
+  }
+  return trimmed;
+}
 
 /**
- * Parse a public unauthenticated auth pathname (`/invite/:token` or `/reset-password/:token`).
- * Returns `null` for all workspace and root paths.
+ * Parse a public unauthenticated auth pathname (`/invite/:token`, `/reset-password/:token`,
+ * or `/auth/oidc/callback`). Returns `null` for all workspace and root paths.
  */
-export function parsePublicAuthRoute(pathname: string): PublicAuthRoute {
+export function parsePublicAuthRoute(pathname: string, search = ''): PublicAuthRoute {
   const inviteMatch = /^\/invite\/([^/]+)\/?$/.exec(pathname);
   if (inviteMatch?.[1]) {
     try {
@@ -80,6 +100,13 @@ export function parsePublicAuthRoute(pathname: string): PublicAuthRoute {
     } catch {
       return { kind: 'password-reset', token: resetMatch[1] };
     }
+  }
+  if (/^\/auth\/oidc\/callback\/?$/.test(pathname)) {
+    const params = new URLSearchParams(search);
+    const code = params.get('code')?.trim() || null;
+    const returnTo = sanitizeRelativeReturnTo(params.get('return_to'));
+    const error = params.get('error')?.trim() || null;
+    return { kind: 'oidc-callback', code, returnTo, error };
   }
   return null;
 }
@@ -142,7 +169,7 @@ const ALLOWED_PARAMS_BY_SCREEN: Record<ScreenId, readonly (keyof RouteParams)[]>
   users: ['tab', 'userId', 'roleId'],
   alerts: [],
   security: [],
-  system: [],
+  system: ['tab'],
   account: [],
 };
 
@@ -166,6 +193,7 @@ const VALID_SCREENS = new Set<ScreenId>([
 const VALID_ACCESS_TABS = new Set<AccessTab>(['users', 'roles']);
 const VALID_CLASSIFICATION_TABS = new Set<ClassificationTab>(['queue', 'rules']);
 const VALID_KEYS_TABS = new Set<KeysTab>(['secrets', 'pqc']);
+const VALID_SYSTEM_TABS = new Set<SystemTab>(['status', 'settings']);
 const VALID_CATALOG_VIEWS = new Set<CatalogView>(['tree', 'changes']);
 const VALID_POLICY_PANELS = new Set<PolicyPanel>(['recommendations']);
 const VALID_KEYS_UNUSED = new Set<KeysUnusedParam>(['true']);
@@ -217,6 +245,8 @@ function setValidatedParam(
       params.tab = raw as ClassificationTab;
     } else if (screen === 'keys' && VALID_KEYS_TABS.has(raw as KeysTab)) {
       params.tab = raw as KeysTab;
+    } else if (screen === 'system' && VALID_SYSTEM_TABS.has(raw as SystemTab)) {
+      params.tab = raw as SystemTab;
     }
   } else if (key === 'view') {
     if (VALID_CATALOG_VIEWS.has(raw as CatalogView)) {

@@ -55,12 +55,12 @@ use crate::models::{
     InvitationDeliveryStatus, LeaseDiscoveryJobRequest, LeasePartitionRequest,
     LeaseProbeJobRequest, LeaseWorkRequest, LeasedDiscoveryJob, LeasedProbeJob, LeasedWork,
     LineageEdge, LoginResponse, LogoutOtherSessionsResponse, LogoutResponse, NotificationChannel,
-    NotificationChannelKind, NotificationDelivery, Permission, PermissionOverride, Pipeline,
-    PipelineExport, PipelineHealthStatus, PipelineScheduleStatus, PipelineSyncSummaryResponse,
-    PipelineTag, PipelineTimelineCategory, PipelineTimelineResponse, Policy,
-    PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport, PolicyVersion,
-    PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse, PqcEncryptedEnvelope,
-    PqcPublicKeysResponse, PreviewSchemaChangesForDraftRequest,
+    NotificationChannelKind, NotificationDelivery, OidcUserUpsert, Permission, PermissionOverride,
+    Pipeline, PipelineExport, PipelineHealthStatus, PipelineScheduleStatus,
+    PipelineSyncSummaryResponse, PipelineTag, PipelineTimelineCategory, PipelineTimelineResponse,
+    Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport,
+    PolicyVersion, PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse,
+    PqcEncryptedEnvelope, PqcPublicKeysResponse, PreviewSchemaChangesForDraftRequest,
     PreviewSchemaChangesForDraftResponse, ProbeJob, ProbeJobTargetKind, ProbeJobTargetSpec,
     ProbeStepResult, PropagateTransformPresetRequest, PropagateTransformPresetResponse,
     PushPartitionLogsRequest, PushPartitionLogsResponse, RecordPostJobResultRequest,
@@ -68,21 +68,22 @@ use crate::models::{
     RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
     RevokeSessionResponse, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
     RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogMode,
-    RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
-    SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary, SecretRef,
-    SeedSampleDatasetResponse, SetTableWatermarkRequest, SinkPolicyTablesEntry, SinkRecord,
-    SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TableWatermark,
-    TableWatermarkListResponse, TimeoutWatchdogOutcome, TransformParams,
-    TransformPresetExportBundle, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
-    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
-    UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
-    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
-    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UsageExportResult, UsageSummaryResponse,
-    UserInvitation, UserProfile, ValidateInvitationResponse, ValidatePasswordResetResponse,
-    WebhookCustomHeader, WebhookPayloadProperty, WorkerActivityKind, WorkerFleetSummary,
-    WorkerFleetTransition, WorkerMemoryTelemetry, WorkerStatus,
-    WorkspacePipelineHealthSummaryResponse, WorkspaceSmtpSettings,
+    RunLogsResponse, RunPartition, RunStatus, RuntimeEnvironmentSettingOverride,
+    ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
+    SchemaChangesSummary, SecretRef, SeedSampleDatasetResponse, SetTableWatermarkRequest,
+    SinkPolicyTablesEntry, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
+    SuggestionStatus, TableWatermark, TableWatermarkListResponse, TimeoutWatchdogOutcome,
+    TransformParams, TransformPresetExportBundle, TransformPresetRecord, TransformPresetUsage,
+    UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
+    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
+    UpdatePipelineScheduleRequest, UpdatePipelineTagRequest, UpdatePolicyRequest,
+    UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest,
+    UpdateUserRequest, UpdateWorkspaceSignupSettingsRequest, UpdateWorkspaceSmtpSettingsRequest,
+    UpsertDocRequest, UsageExportResult, UsageSummaryResponse, UserInvitation, UserProfile,
+    ValidateInvitationResponse, ValidatePasswordResetResponse, WebhookCustomHeader,
+    WebhookPayloadProperty, WorkerActivityKind, WorkerFleetSummary, WorkerFleetTransition,
+    WorkerMemoryTelemetry, WorkerStatus, WorkspacePipelineHealthSummaryResponse,
+    WorkspaceSignupSettings, WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
 
@@ -2632,6 +2633,16 @@ pub trait MetadataStore: Send + Sync {
     /// Create a local user with Argon2id password hash and RBAC roles.
     async fn create_user(&self, user: NewUser) -> Result<UserProfile>;
 
+    /// Resolve or provision an OIDC user by `(issuer, subject)` and synchronize their RBAC roles.
+    async fn upsert_oidc_user(&self, input: OidcUserUpsert) -> Result<UserProfile>;
+
+    /// Mark an existing user account as a dedicated non-human service account (e.g. `unbak-worker`)
+    /// so it may continue authenticating via local credentials when `UNBAK_OIDC_REQUIRE_SSO_AUTH` is enabled.
+    async fn mark_service_account(&self, user_id: Uuid) -> Result<()>;
+
+    /// Returns `true` when `username` matches an active dedicated service account.
+    async fn is_service_account_username(&self, username: &str) -> Result<bool>;
+
     /// Verify username + password via Argon2id and return the authenticated user's profile.
     async fn authenticate_password(
         &self,
@@ -2736,6 +2747,17 @@ pub trait MetadataStore: Send + Sync {
 
     /// Return the server's currently active external KEK identifier (ADR 0008; never key bytes).
     async fn active_kek_id(&self) -> Result<String>;
+
+    /// Return non-sensitive configuration and health status for supported external secret backends.
+    async fn external_secret_backend_statuses(
+        &self,
+    ) -> Result<Vec<crate::models::ExternalBackendHealth>>;
+
+    /// Validate an external secret reference's syntax and read access without exposing plaintext.
+    async fn validate_external_secret_ref(
+        &self,
+        req: crate::models::ValidateExternalSecretRefRequest,
+    ) -> Result<crate::models::ValidateExternalSecretRefResponse>;
 
     /// List envelope-encrypted secret references (never returns plaintext).
     async fn list_secrets(&self) -> Result<Vec<SecretRef>>;
@@ -4020,6 +4042,30 @@ pub trait MetadataStore: Send + Sync {
             .await
     }
 
+    /// Fetch the current workspace-level self-service signup policy.
+    async fn get_signup_settings(&self) -> Result<WorkspaceSignupSettings>;
+
+    /// Update the workspace-level self-service signup policy and append an `ML-DSA-65`-signed
+    /// audit entry.
+    async fn update_signup_settings(
+        &self,
+        actor: &AuthUser,
+        req: UpdateWorkspaceSignupSettingsRequest,
+    ) -> Result<WorkspaceSignupSettings>;
+
+    /// Complete opt-in self-service registration for a new user whose email domain matches the
+    /// workspace allowlist, binding the configured default least-privilege role, recording a
+    /// signed audit event, and minting an `ML-DSA-65` session token.
+    async fn signup_user(
+        &self,
+        username: String,
+        display_name: String,
+        email: String,
+        password_hash: String,
+        pqc_transport: &str,
+        device: &str,
+    ) -> Result<LoginResponse>;
+
     /// Fetch the current workspace-level SMTP relay configuration (never returns raw passwords).
     async fn get_smtp_settings(&self) -> Result<WorkspaceSmtpSettings>;
 
@@ -4034,6 +4080,24 @@ pub trait MetadataStore: Send + Sync {
     /// Clear the workspace-level SMTP relay configuration and append an `ML-DSA-65`-signed audit
     /// entry.
     async fn clear_smtp_settings(&self, actor: &AuthUser) -> Result<WorkspaceSmtpSettings>;
+
+    /// List all persisted live runtime environment setting overrides keyed by setting name.
+    async fn list_runtime_setting_overrides(
+        &self,
+    ) -> Result<BTreeMap<String, RuntimeEnvironmentSettingOverride>>;
+
+    /// Persist a validated live runtime environment setting override and append an
+    /// `ML-DSA-65`-signed audit entry.
+    async fn upsert_runtime_setting_override(
+        &self,
+        actor: &AuthUser,
+        key: &str,
+        value: serde_json::Value,
+    ) -> Result<RuntimeEnvironmentSettingOverride>;
+
+    /// Delete a persisted live runtime environment setting override (restoring startup/default
+    /// behavior) and append an `ML-DSA-65`-signed audit entry. Returns `true` if an override existed.
+    async fn delete_runtime_setting_override(&self, actor: &AuthUser, key: &str) -> Result<bool>;
 
     /// Validate that `actor` is authorized to bind or reuse `secret_id` for a draft SMTP relay
     /// test targeting `(host, port)` without persisting any changes.
@@ -4057,6 +4121,114 @@ pub trait MetadataStore: Send + Sync {
         secret_id: Option<Uuid>,
         custom_headers: &[WebhookCustomHeader],
     ) -> Result<()>;
+}
+
+/// Maximum number of allowed email domains that may be configured for self-service signup.
+pub const MAX_SIGNUP_ALLOWED_DOMAINS: usize = 100;
+
+/// Maximum UTF-8 byte length of a user display name.
+pub const MAX_DISPLAY_NAME_LEN: usize = 128;
+
+/// Validate and normalize a single self-service signup email domain (e.g. `acme.com`).
+///
+/// Trims whitespace, strips a single optional leading `@`, lowercases ASCII, and enforces
+/// RFC-style DNS hostname labels (`[a-z0-9-]`, no leading/trailing `-`, at least one dot,
+/// no wildcards, total length `<= 253`, label length `1..=63`).
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if the domain is empty, malformed, or contains wildcards
+/// or control/whitespace characters.
+pub fn validate_signup_domain(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_prefix('@').unwrap_or(trimmed).trim();
+    if stripped.is_empty() {
+        return Err(ServerError::Validation(
+            "allowed email domain must be non-empty".to_owned(),
+        ));
+    }
+    if stripped.len() > 253 {
+        return Err(ServerError::Validation(
+            "allowed email domain must be at most 253 characters".to_owned(),
+        ));
+    }
+    if stripped
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(ServerError::Validation(
+            "allowed email domain must not contain whitespace or control characters".to_owned(),
+        ));
+    }
+    let normalized = stripped.to_ascii_lowercase();
+    let labels: Vec<&str> = normalized.split('.').collect();
+    if labels.len() < 2 {
+        return Err(ServerError::Validation(format!(
+            "allowed email domain `{normalized}` must include a dot (e.g. acme.com)"
+        )));
+    }
+    for label in &labels {
+        if label.is_empty() || label.len() > 63 {
+            return Err(ServerError::Validation(format!(
+                "allowed email domain `{normalized}` contains an invalid DNS label"
+            )));
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return Err(ServerError::Validation(format!(
+                "allowed email domain `{normalized}` labels must not start or end with `-`"
+            )));
+        }
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(ServerError::Validation(format!(
+                "allowed email domain `{normalized}` may only contain ASCII letters, digits, hyphens, and dots"
+            )));
+        }
+    }
+    Ok(normalized)
+}
+
+/// Validate, normalize, and case-insensitively deduplicate the workspace signup domain allowlist.
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if any domain is invalid or the list exceeds
+/// [`MAX_SIGNUP_ALLOWED_DOMAINS`].
+pub fn validate_signup_allowed_domains(domains: &[String]) -> Result<Vec<String>> {
+    let mut deduped = Vec::with_capacity(domains.len().min(MAX_SIGNUP_ALLOWED_DOMAINS));
+    for raw in domains {
+        let normalized = validate_signup_domain(raw)?;
+        if !deduped.contains(&normalized) {
+            if deduped.len() >= MAX_SIGNUP_ALLOWED_DOMAINS {
+                return Err(ServerError::Validation(format!(
+                    "self-service signup allowlist may contain at most {MAX_SIGNUP_ALLOWED_DOMAINS} domains"
+                )));
+            }
+            deduped.push(normalized);
+        }
+    }
+    Ok(deduped)
+}
+
+/// Extract the lowercase domain portion of a normalized email address (`local@domain`).
+pub fn email_domain(normalized_email: &str) -> Option<String> {
+    let (_, domain) = normalized_email.rsplit_once('@')?;
+    let trimmed = domain.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+/// Returns `true` when `role_name` or its granted `permissions` are considered high-risk and
+/// therefore forbidden as the automatic default role for self-service signup.
+///
+/// Blocks `admin`, `approver`, and any custom role containing at least one high-risk permission
+/// ([`Permission::is_high_risk`]).
+pub fn is_high_risk_signup_role(role_name: &str, permissions: &[Permission]) -> bool {
+    role_name == Role::Admin.as_str()
+        || role_name == Role::Approver.as_str()
+        || permissions.iter().any(|p| p.is_high_risk())
 }
 
 /// Validate a local login username (`^[A-Za-z0-9._-]{2,64}$`).
@@ -4160,6 +4332,7 @@ pub(crate) const fn is_lower_env_action_forbidden(
                 | ColumnAction::Categorical
                 | ColumnAction::Continuous
                 | ColumnAction::EventTimestamps
+                | ColumnAction::Geo
                 | ColumnAction::Noise
                 | ColumnAction::FindAndReplace
         ),
@@ -4205,6 +4378,12 @@ pub(crate) fn is_lower_env_action_forbidden_with_params(
             let eps = params.and_then(|p| p.dp_epsilon);
             let min_count = params.and_then(|p| p.dp_min_category_count);
             return !unbak_policy::is_categorical_dp_lower_env_safe(dp, eps, min_count);
+        }
+        if action == ColumnAction::Geo {
+            let min_cell_count = params
+                .and_then(|p| p.min_cell_count)
+                .unwrap_or(unbak_policy::DEFAULT_GEO_MIN_CELL_COUNT);
+            return !unbak_policy::is_lower_env_geo_allowed(min_cell_count);
         }
     }
     false
@@ -4415,8 +4594,10 @@ pub(crate) fn validate_policy_definition_with_lookup(
                     | ColumnAction::Categorical
                     | ColumnAction::CustomCategorical
                     | ColumnAction::RandomNumber
+                    | ColumnAction::RandomTimestamp
                     | ColumnAction::Continuous
                     | ColumnAction::EventTimestamps
+                    | ColumnAction::Geo
             ) && let Some(key) = col.key_name.as_deref()
                 && !key.trim().is_empty()
                 && !action_supports_key_name_with_params(col.action, col.transform_params.as_ref())
@@ -4621,6 +4802,11 @@ pub(crate) fn validate_policy_definition_with_lookup(
                     "column `{table_key}.{}` action `random_number` requires `transform_params.min` and `transform_params.max` with min < max",
                     col.column
                 )));
+            } else if col.action == ColumnAction::RandomTimestamp {
+                return Err(ServerError::Validation(format!(
+                    "column `{table_key}.{}` action `random_timestamp` requires `transform_params.start_timestamp` and `transform_params.end_timestamp` with start_timestamp < end_timestamp",
+                    col.column
+                )));
             } else if col.action == ColumnAction::Template {
                 return Err(ServerError::Validation(format!(
                     "column `{table_key}.{}` action `template` requires `transform_params.template`",
@@ -4668,6 +4854,11 @@ pub(crate) fn validate_policy_definition_with_lookup(
                 if override_action == ColumnAction::EventTimestamps {
                     return Err(ServerError::Validation(format!(
                         "row rule override on `{table_key}.{col_name}` cannot use `event_timestamps`; configure `event_timestamps` on the base column rule"
+                    )));
+                }
+                if override_action == ColumnAction::Geo {
+                    return Err(ServerError::Validation(format!(
+                        "row rule override on `{table_key}.{col_name}` cannot use `geo`; configure `geo` on the base column rule"
                     )));
                 }
                 if environment == PolicyEnvironment::LowerEnv
@@ -4739,6 +4930,10 @@ pub(crate) fn validate_policy_definition_with_lookup(
                     return Err(ServerError::Validation(format!(
                         "row rule override `{table_key}.{col_name}` action `random_number` requires `transform_params.min` and `transform_params.max` with min < max"
                     )));
+                } else if override_action == ColumnAction::RandomTimestamp {
+                    return Err(ServerError::Validation(format!(
+                        "row rule override `{table_key}.{col_name}` action `random_timestamp` requires `transform_params.start_timestamp` and `transform_params.end_timestamp` with start_timestamp < end_timestamp"
+                    )));
                 } else if override_action == ColumnAction::Template {
                     return Err(ServerError::Validation(format!(
                         "row rule override `{table_key}.{col_name}` action `template` requires `transform_params.template`"
@@ -4753,6 +4948,7 @@ pub(crate) fn validate_policy_definition_with_lookup(
 
         validate_table_template_dag(table, &table_key, &col_info, environment)?;
         validate_table_event_timestamps(table, &table_key, &col_info, environment)?;
+        validate_table_geo_groups(table, &table_key)?;
     }
 
     if let Some(ref sub) = definition.subsetting {
@@ -5029,6 +5225,135 @@ fn validate_table_template_dag(
 
 /// Validate `event_timestamps` sequence groups, unique `sequence_order` values, and `partition_by`
 /// sibling column rules (including `lower-env` sensitivity guardrails) for `table`.
+fn validate_table_geo_groups(
+    table: &crate::models::PolicyTableRule,
+    table_key: &str,
+) -> Result<()> {
+    type GeoColInfo<'a> = (
+        &'a crate::models::PolicyColumnRule,
+        f64,
+        usize,
+        bool,
+        Option<&'a str>,
+        Option<&'a str>,
+        bool,
+    );
+    struct GeoGroupPair<'a> {
+        lat: Option<GeoColInfo<'a>>,
+        lon: Option<GeoColInfo<'a>>,
+    }
+
+    let mut groups: BTreeMap<String, GeoGroupPair<'_>> = BTreeMap::new();
+    for col in &table.columns {
+        if col.action != ColumnAction::Geo {
+            continue;
+        }
+        let Some(params) = col.transform_params.as_ref() else {
+            return Err(ServerError::Validation(format!(
+                "column `{table_key}.{}` `geo` requires `transform_params` with `role` and `geo_group`",
+                col.column
+            )));
+        };
+        let Some(role) = params.role else {
+            return Err(ServerError::Validation(format!(
+                "column `{table_key}.{}` `geo` requires `role` (`latitude` or `longitude`)",
+                col.column
+            )));
+        };
+        let Some(raw_group) = params.geo_group.as_deref() else {
+            return Err(ServerError::Validation(format!(
+                "column `{table_key}.{}` `geo` requires `geo_group`",
+                col.column
+            )));
+        };
+        let group = unbak_policy::validate_geo_group(raw_group).map_err(|reason| {
+            ServerError::Validation(format!("column `{table_key}.{}` {reason}", col.column))
+        })?;
+        let grid_size_km = params.grid_size_km.map_or(
+            unbak_policy::DEFAULT_GEO_GRID_SIZE_KM,
+            unbak_policy::FiniteF64::get,
+        );
+        let min_cell_count = params
+            .min_cell_count
+            .unwrap_or(unbak_policy::DEFAULT_GEO_MIN_CELL_COUNT);
+        let consistent = params.consistent.unwrap_or(false);
+        let key_name = col
+            .key_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let consistent_with = params
+            .consistent_with
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let preserve_nulls = params.preserve_nulls.unwrap_or(true);
+
+        let entry = groups.entry(group.clone()).or_insert(GeoGroupPair {
+            lat: None,
+            lon: None,
+        });
+        let slot = match role {
+            unbak_policy::GeoRole::Latitude => &mut entry.lat,
+            unbak_policy::GeoRole::Longitude => &mut entry.lon,
+        };
+        if let Some((prev_col, ..)) = slot {
+            return Err(ServerError::Validation(format!(
+                "table `{table_key}` geo_group `{group}` has duplicate `{}` columns `{}` and `{}`",
+                role.as_str(),
+                prev_col.column,
+                col.column
+            )));
+        }
+        *slot = Some((
+            col,
+            grid_size_km,
+            min_cell_count,
+            consistent,
+            key_name,
+            consistent_with,
+            preserve_nulls,
+        ));
+    }
+
+    for (group, pair) in groups {
+        match (pair.lat, pair.lon) {
+            (
+                Some((lat_col, lat_grid, lat_min, lat_cons, lat_key, lat_cw, lat_nulls)),
+                Some((lon_col, lon_grid, lon_min, lon_cons, lon_key, lon_cw, lon_nulls)),
+            ) => {
+                if (lat_grid - lon_grid).abs() > f64::EPSILON
+                    || lat_min != lon_min
+                    || lat_cons != lon_cons
+                    || lat_key != lon_key
+                    || lat_cw != lon_cw
+                    || lat_nulls != lon_nulls
+                {
+                    return Err(ServerError::Validation(format!(
+                        "table `{table_key}` geo_group `{group}` paired columns `{}` and `{}` must have identical `grid_size_km`, `min_cell_count`, `consistent`, `key_name`, `consistent_with`, and `preserve_nulls`",
+                        lat_col.column, lon_col.column
+                    )));
+                }
+            }
+            (Some((lat_col, ..)), None) => {
+                return Err(ServerError::Validation(format!(
+                    "table `{table_key}` geo_group `{group}` has `latitude` column `{}` without a paired `longitude` column",
+                    lat_col.column
+                )));
+            }
+            (None, Some((lon_col, ..))) => {
+                return Err(ServerError::Validation(format!(
+                    "table `{table_key}` geo_group `{group}` has `longitude` column `{}` without a paired `latitude` column",
+                    lon_col.column
+                )));
+            }
+            (None, None) => {}
+        }
+    }
+
+    Ok(())
+}
+
 fn validate_table_event_timestamps(
     table: &crate::models::PolicyTableRule,
     table_key: &str,
@@ -5188,11 +5513,13 @@ pub fn validate_transform_params(
         CustomCategorical,
         SequentialInteger,
         RandomNumber,
+        RandomTimestamp,
         Template,
         Algebraic,
         CrossTableSum,
         Continuous,
         EventTimestamps,
+        Geo,
     }
 
     let allowed_group = match action {
@@ -5216,11 +5543,13 @@ pub fn validate_transform_params(
         ColumnAction::CustomCategorical => Some(ParamGroup::CustomCategorical),
         ColumnAction::SequentialInteger => Some(ParamGroup::SequentialInteger),
         ColumnAction::RandomNumber => Some(ParamGroup::RandomNumber),
+        ColumnAction::RandomTimestamp => Some(ParamGroup::RandomTimestamp),
         ColumnAction::Template => Some(ParamGroup::Template),
         ColumnAction::Algebraic => Some(ParamGroup::Algebraic),
         ColumnAction::CrossTableSum => Some(ParamGroup::CrossTableSum),
         ColumnAction::Continuous => Some(ParamGroup::Continuous),
         ColumnAction::EventTimestamps => Some(ParamGroup::EventTimestamps),
+        ColumnAction::Geo => Some(ParamGroup::Geo),
     };
 
     let link_group_disallowed = params.link_group.is_some()
@@ -5228,13 +5557,21 @@ pub fn validate_transform_params(
             allowed_group,
             Some(ParamGroup::Fake | ParamGroup::Continuous)
         );
-    let fake_field = match (params.kind.is_some(), link_group_disallowed) {
-        (true, true) => Some("kind/link_group"),
-        (true, false) => Some("kind"),
-        (false, true) => Some("link_group"),
-        (false, false) => None,
+    let fake_field = match (
+        params.kind.is_some(),
+        link_group_disallowed,
+        params.email_domain.is_some(),
+    ) {
+        (true, true, true) => Some("kind/link_group/email_domain"),
+        (true, true, false) => Some("kind/link_group"),
+        (true, false, true) => Some("kind/email_domain"),
+        (true, false, false) => Some("kind"),
+        (false, true, true) => Some("link_group/email_domain"),
+        (false, true, false) => Some("link_group"),
+        (false, false, true) => Some("email_domain"),
+        (false, false, false) => None,
     };
-    let set_groups: [(ParamGroup, Option<&'static str>); 21] = [
+    let set_groups: [(ParamGroup, Option<&'static str>); 23] = [
         (
             ParamGroup::Redact,
             (params.mask_char.is_some() || params.keep_last.is_some())
@@ -5356,6 +5693,19 @@ pub fn validate_transform_params(
             (params.sequence_group.is_some() || params.sequence_order.is_some())
                 .then_some("sequence_group/sequence_order"),
         ),
+        (
+            ParamGroup::Geo,
+            (params.role.is_some()
+                || params.geo_group.is_some()
+                || params.grid_size_km.is_some()
+                || params.min_cell_count.is_some())
+            .then_some("role/geo_group/grid_size_km/min_cell_count"),
+        ),
+        (
+            ParamGroup::RandomTimestamp,
+            (params.start_timestamp.is_some() || params.end_timestamp.is_some())
+                .then_some("start_timestamp/end_timestamp"),
+        ),
     ];
 
     let wrong_field = match allowed_group {
@@ -5395,8 +5745,10 @@ pub fn validate_transform_params(
                             | ParamGroup::Categorical
                             | ParamGroup::CustomCategorical
                             | ParamGroup::RandomNumber
+                            | ParamGroup::RandomTimestamp
                             | ParamGroup::Continuous
                             | ParamGroup::EventTimestamps
+                            | ParamGroup::Geo
                     ))
                 .then_some("consistent")
             })
@@ -5409,10 +5761,12 @@ pub fn validate_transform_params(
                             | ParamGroup::Categorical
                             | ParamGroup::CustomCategorical
                             | ParamGroup::RandomNumber
+                            | ParamGroup::RandomTimestamp
                             | ParamGroup::DateShift
                             | ParamGroup::Fake
                             | ParamGroup::Continuous
                             | ParamGroup::EventTimestamps
+                            | ParamGroup::Geo
                     ))
                 .then_some("consistent_with")
             })
@@ -5424,11 +5778,13 @@ pub fn validate_transform_params(
                             | ParamGroup::Constant
                             | ParamGroup::SequentialInteger
                             | ParamGroup::RandomNumber
+                            | ParamGroup::RandomTimestamp
                             | ParamGroup::Template
                             | ParamGroup::Continuous
                             | ParamGroup::Algebraic
                             | ParamGroup::CrossTableSum
                             | ParamGroup::EventTimestamps
+                            | ParamGroup::Geo
                     ))
                 .then_some("preserve_nulls")
             }),
@@ -5461,6 +5817,22 @@ pub fn validate_transform_params(
                 "{target_desc} `random_number` requires `min` ({}) to be strictly less than `max` ({})",
                 min.get(),
                 max.get()
+            )));
+        }
+    }
+
+    if action == ColumnAction::RandomTimestamp {
+        let (Some(start_ts), Some(end_ts)) = (
+            params.start_timestamp.as_deref(),
+            params.end_timestamp.as_deref(),
+        ) else {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `random_timestamp` requires both `start_timestamp` and `end_timestamp` bounds"
+            )));
+        };
+        if let Err(reason) = unbak_policy::parse_temporal_bounds_any(start_ts, end_ts) {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `random_timestamp` {reason}"
             )));
         }
     }
@@ -5546,8 +5918,10 @@ pub fn validate_transform_params(
                 | ColumnAction::Categorical
                 | ColumnAction::CustomCategorical
                 | ColumnAction::RandomNumber
+                | ColumnAction::RandomTimestamp
                 | ColumnAction::Continuous
                 | ColumnAction::EventTimestamps
+                | ColumnAction::Geo
         ) && params.consistent != Some(true)
         {
             return Err(ServerError::Validation(format!(
@@ -5561,6 +5935,17 @@ pub fn validate_transform_params(
         && let Err(reason) = unbak_policy::validate_link_group(raw_group)
     {
         return Err(ServerError::Validation(format!("{target_desc} {reason}")));
+    }
+
+    if let Some(raw_domain) = params.email_domain.as_deref() {
+        if !matches!(params.kind, Some(FakeKind::Email | FakeKind::UniqueEmail)) {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `email_domain` requires `fake` kind `email` or `unique_email`"
+            )));
+        }
+        if let Err(reason) = unbak_policy::validate_email_domain(raw_domain) {
+            return Err(ServerError::Validation(format!("{target_desc} {reason}")));
+        }
     }
 
     match (params.sequence_group.as_deref(), params.sequence_order) {
@@ -5588,6 +5973,42 @@ pub fn validate_transform_params(
             )));
         }
         (None, None) => {}
+    }
+
+    if action == ColumnAction::Geo {
+        if params.role.is_none() {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `geo` requires `role` (`latitude` or `longitude`)"
+            )));
+        }
+        let Some(raw_group) = params.geo_group.as_deref() else {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `geo` requires `geo_group`"
+            )));
+        };
+        if let Err(reason) = unbak_policy::validate_geo_group(raw_group) {
+            return Err(ServerError::Validation(format!("{target_desc} {reason}")));
+        }
+        if let Some(grid_size) = params.grid_size_km {
+            let v = grid_size.get();
+            if !(unbak_policy::MIN_GEO_GRID_SIZE_KM..=unbak_policy::MAX_GEO_GRID_SIZE_KM)
+                .contains(&v)
+            {
+                return Err(ServerError::Validation(format!(
+                    "{target_desc} `geo` `grid_size_km` must be between {} and {} km (got {v})",
+                    unbak_policy::MIN_GEO_GRID_SIZE_KM,
+                    unbak_policy::MAX_GEO_GRID_SIZE_KM
+                )));
+            }
+        }
+        if let Some(min_count) = params.min_cell_count
+            && !(1..=unbak_policy::MAX_GEO_MIN_CELL_COUNT).contains(&min_count)
+        {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `geo` `min_cell_count` must be between 1 and {} (got {min_count})",
+                unbak_policy::MAX_GEO_MIN_CELL_COUNT
+            )));
+        }
     }
 
     if let Some(target_type) = params.target_type.as_ref()
@@ -5895,6 +6316,10 @@ fn validate_composite_leaf_rule(
         return Err(ServerError::Validation(format!(
             "{sub_desc} `random_number` requires `transform_params.min` and `transform_params.max` with min < max"
         )));
+    } else if action == ColumnAction::RandomTimestamp {
+        return Err(ServerError::Validation(format!(
+            "{sub_desc} `random_timestamp` requires `transform_params.start_timestamp` and `transform_params.end_timestamp` with start_timestamp < end_timestamp"
+        )));
     } else if require_find_and_replace_params && action == ColumnAction::FindAndReplace {
         return Err(ServerError::Validation(format!(
             "{sub_desc} `find_and_replace` requires non-empty `transform_params.find`"
@@ -6091,11 +6516,13 @@ const fn semi_structured_leaf_action(
         ColumnAction::CustomCategorical => SemiStructuredLeafAction::CustomCategorical,
         ColumnAction::SequentialInteger => SemiStructuredLeafAction::SequentialInteger,
         ColumnAction::RandomNumber => SemiStructuredLeafAction::RandomNumber,
+        ColumnAction::RandomTimestamp => SemiStructuredLeafAction::RandomTimestamp,
         ColumnAction::Template | ColumnAction::Algebraic | ColumnAction::CrossTableSum => {
             SemiStructuredLeafAction::Template
         }
         ColumnAction::Continuous => SemiStructuredLeafAction::Continuous,
         ColumnAction::EventTimestamps => SemiStructuredLeafAction::EventTimestamps,
+        ColumnAction::Geo => SemiStructuredLeafAction::Geo,
     }
 }
 
@@ -6252,6 +6679,15 @@ fn map_semi_structured_validation_error(
         } => {
             format!(
                 "{target_desc} path_rules[{index}] cannot use `event_timestamps` inside `{}`",
+                outer_format.rule_label()
+            )
+        }
+        SemiStructuredValidationError::NestedGeoForbidden {
+            outer_format,
+            index,
+        } => {
+            format!(
+                "{target_desc} path_rules[{index}] cannot use `geo` inside `{}`",
                 outer_format.rule_label()
             )
         }
@@ -8475,6 +8911,8 @@ pub const BUILTIN_PRESET_STANDARD_TOKEN_ID: Uuid = Uuid::from_u128(0x305);
 pub const BUILTIN_PRESET_FAKE_FULL_NAME_ID: Uuid = Uuid::from_u128(0x306);
 /// Deterministic UUID for built-in preset `Synthetic Email`.
 pub const BUILTIN_PRESET_FAKE_EMAIL_ID: Uuid = Uuid::from_u128(0x307);
+/// Deterministic UUID for built-in preset `Synthetic Unique Email`.
+pub const BUILTIN_PRESET_FAKE_UNIQUE_EMAIL_ID: Uuid = Uuid::from_u128(0x308);
 
 /// Maximum number of persisted custom workspace transform presets allowed per server instance.
 pub const MAX_CUSTOM_TRANSFORM_PRESETS: usize = 128;
@@ -8496,12 +8934,13 @@ const BUILTIN_TRANSFORM_PRESET_NAMES: &[&str] = &[
     "Standard Token",
     "Synthetic Full Name",
     "Synthetic Email",
+    "Synthetic Unique Email",
 ];
 
 /// Returns `true` if `preset_id` refers to one of the read-only built-in transform presets.
 #[must_use]
 pub const fn is_builtin_transform_preset_id(preset_id: Uuid) -> bool {
-    matches!(preset_id.as_u128(), 0x301..=0x307)
+    matches!(preset_id.as_u128(), 0x301..=0x308)
 }
 
 /// Returns `true` if `name` collides with a reserved read-only built-in transform preset name.
@@ -8513,7 +8952,7 @@ pub fn is_builtin_transform_preset_name(name: &str) -> bool {
         .any(|reserved| trimmed.eq_ignore_ascii_case(reserved))
 }
 
-const KEY_NAME_SUPPORTED_ACTIONS_DESC: &str = "`tokenize`, `fake`, `date_shift`, and `character_scramble`, `noise`, `categorical`, `custom_categorical`, or `random_number` with `consistent: true`";
+const KEY_NAME_SUPPORTED_ACTIONS_DESC: &str = "`tokenize`, `fake`, `date_shift`, and `character_scramble`, `noise`, `categorical`, `custom_categorical`, `random_number`, or `random_timestamp` with `consistent: true`";
 
 fn unsupported_key_name_error(target_desc: &str, action: ColumnAction) -> ServerError {
     ServerError::Validation(format!(
@@ -8539,8 +8978,10 @@ pub const fn action_supports_key_name_with_params(
         | ColumnAction::Categorical
         | ColumnAction::CustomCategorical
         | ColumnAction::RandomNumber
+        | ColumnAction::RandomTimestamp
         | ColumnAction::Continuous
-        | ColumnAction::EventTimestamps => match params {
+        | ColumnAction::EventTimestamps
+        | ColumnAction::Geo => match params {
             Some(p) => matches!(p.consistent, Some(true)),
             None => false,
         },
@@ -8675,6 +9116,24 @@ pub fn builtin_transform_presets() -> Vec<TransformPresetRecord> {
             created_at: epoch,
             updated_at: epoch,
         },
+        TransformPresetRecord {
+            id: BUILTIN_PRESET_FAKE_UNIQUE_EMAIL_ID,
+            name: "Synthetic Unique Email".to_owned(),
+            description:
+                "Deterministic UUID-based synthetic email generator safe for UNIQUE columns."
+                    .to_owned(),
+            action: ColumnAction::Fake,
+            key_name: None,
+            transform_params: Some(TransformParams {
+                kind: Some(FakeKind::UniqueEmail),
+                ..TransformParams::default()
+            }),
+            built_in: true,
+            created_by: None,
+            updated_by: None,
+            created_at: epoch,
+            updated_at: epoch,
+        },
     ]
 }
 
@@ -8737,8 +9196,10 @@ pub fn action_supports_consistent_with(
         | ColumnAction::Categorical
         | ColumnAction::CustomCategorical
         | ColumnAction::RandomNumber
+        | ColumnAction::RandomTimestamp
         | ColumnAction::Continuous
-        | ColumnAction::EventTimestamps => params.is_some_and(|p| p.consistent == Some(true)),
+        | ColumnAction::EventTimestamps
+        | ColumnAction::Geo => params.is_some_and(|p| p.consistent == Some(true)),
         _ => false,
     }
 }
@@ -8969,6 +9430,10 @@ pub fn validate_custom_transform_preset(
     } else if action == ColumnAction::RandomNumber {
         return Err(ServerError::Validation(
             "transform preset action `random_number` requires `transform_params.min` and `transform_params.max` with min < max".to_owned(),
+        ));
+    } else if action == ColumnAction::RandomTimestamp {
+        return Err(ServerError::Validation(
+            "transform preset action `random_timestamp` requires `transform_params.start_timestamp` and `transform_params.end_timestamp` with start_timestamp < end_timestamp".to_owned(),
         ));
     } else if action == ColumnAction::Template {
         return Err(ServerError::Validation(
@@ -11853,6 +12318,7 @@ mod tests {
             format_preserving: Some(true),
             kind: Some(FakeKind::FirstName),
             link_group: Some("person".to_owned()),
+            email_domain: None,
             max_days: Some(30),
             generalize_over_89: Some(true),
             mode: Some(GeneralizeMode::YearOnly),
@@ -11908,6 +12374,12 @@ mod tests {
             default_rule: None,
             sequence_group: None,
             sequence_order: None,
+            role: None,
+            geo_group: None,
+            grid_size_km: None,
+            min_cell_count: None,
+            start_timestamp: None,
+            end_timestamp: None,
         };
 
         // For JsonMask, peel off each preceding disallowed group in exact precedence order.
@@ -12475,8 +12947,40 @@ mod tests {
                 ColumnAction::Categorical,
                 ColumnAction::Continuous,
                 ColumnAction::EventTimestamps,
+                ColumnAction::Geo,
             ]
         );
+
+        // Parameter-aware lower-env guardrails for `geo`:
+        // min_cell_count >= 15 allowed on phi.direct / free_text_possible_phi; < 15 forbidden;
+        // always forbidden on secret.
+        let safe_geo = TransformParams {
+            role: Some(unbak_policy::GeoRole::Latitude),
+            geo_group: Some("patient_home".to_owned()),
+            min_cell_count: Some(15),
+            ..Default::default()
+        };
+        let weak_geo = TransformParams {
+            role: Some(unbak_policy::GeoRole::Latitude),
+            geo_group: Some("patient_home".to_owned()),
+            min_cell_count: Some(14),
+            ..Default::default()
+        };
+        assert!(!is_lower_env_action_forbidden_with_params(
+            ClassificationLabel::PhiDirect,
+            ColumnAction::Geo,
+            Some(&safe_geo)
+        ));
+        assert!(is_lower_env_action_forbidden_with_params(
+            ClassificationLabel::PhiDirect,
+            ColumnAction::Geo,
+            Some(&weak_geo)
+        ));
+        assert!(is_lower_env_action_forbidden_with_params(
+            ClassificationLabel::Secret,
+            ColumnAction::Geo,
+            Some(&safe_geo)
+        ));
 
         // Parameter-aware lower-env guardrails for `categorical`:
         // blocked without DP or with weak DP bounds; allowed with DP enabled,
@@ -13492,5 +13996,109 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn validate_transform_params_handles_unique_email_and_email_domain() {
+        // Valid UniqueEmail with custom domain
+        let ok_unique = TransformParams {
+            kind: Some(FakeKind::UniqueEmail),
+            email_domain: Some("qa.example.test".to_owned()),
+            ..TransformParams::default()
+        };
+        assert!(
+            validate_transform_params(
+                ColumnAction::Fake,
+                &ok_unique,
+                None,
+                None,
+                "column `users.email`"
+            )
+            .is_ok()
+        );
+
+        // Valid Email with custom domain
+        let ok_email = TransformParams {
+            kind: Some(FakeKind::Email),
+            email_domain: Some("QA.Example.Test".to_owned()),
+            ..TransformParams::default()
+        };
+        assert!(
+            validate_transform_params(
+                ColumnAction::Fake,
+                &ok_email,
+                None,
+                None,
+                "column `users.email`"
+            )
+            .is_ok()
+        );
+
+        // Reject email_domain on non-fake action
+        let bad_action = TransformParams {
+            email_domain: Some("qa.example.test".to_owned()),
+            ..TransformParams::default()
+        };
+        assert!(
+            validate_transform_params(
+                ColumnAction::Redact,
+                &bad_action,
+                None,
+                None,
+                "column `users.email`"
+            )
+            .is_err()
+        );
+
+        // Reject email_domain on non-email FakeKind
+        let bad_kind = TransformParams {
+            kind: Some(FakeKind::FirstName),
+            email_domain: Some("qa.example.test".to_owned()),
+            ..TransformParams::default()
+        };
+        assert!(
+            validate_transform_params(
+                ColumnAction::Fake,
+                &bad_kind,
+                None,
+                None,
+                "column `users.first_name`"
+            )
+            .is_err()
+        );
+
+        // Reject invalid hostname
+        let bad_domain = TransformParams {
+            kind: Some(FakeKind::UniqueEmail),
+            email_domain: Some("not a domain@test".to_owned()),
+            ..TransformParams::default()
+        };
+        assert!(
+            validate_transform_params(
+                ColumnAction::Fake,
+                &bad_domain,
+                None,
+                None,
+                "column `users.email`"
+            )
+            .is_err()
+        );
+
+        // Built-in Synthetic Unique Email preset is present
+        let presets = builtin_transform_presets();
+        let unique_preset = presets
+            .iter()
+            .find(|p| p.id == BUILTIN_PRESET_FAKE_UNIQUE_EMAIL_ID)
+            .expect("Synthetic Unique Email built-in preset");
+        assert_eq!(unique_preset.name, "Synthetic Unique Email");
+        assert_eq!(unique_preset.action, ColumnAction::Fake);
+        assert_eq!(
+            unique_preset.transform_params.as_ref().and_then(|p| p.kind),
+            Some(FakeKind::UniqueEmail)
+        );
+        assert!(is_builtin_transform_preset_id(
+            BUILTIN_PRESET_FAKE_UNIQUE_EMAIL_ID
+        ));
+        assert!(is_builtin_transform_preset_name("Synthetic Unique Email"));
     }
 }

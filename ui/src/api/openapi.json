@@ -1215,6 +1215,9 @@
           "drift_policy": {
             "$ref": "#/components/schemas/DriftPolicy"
           },
+          "include_destination_metadata_columns": {
+            "type": "boolean"
+          },
           "name": {
             "type": "string"
           },
@@ -1355,11 +1358,13 @@
           "custom_categorical",
           "sequential_integer",
           "random_number",
+          "random_timestamp",
           "template",
           "algebraic",
           "cross_table_sum",
           "continuous",
-          "event_timestamps"
+          "event_timestamps",
+          "geo"
         ],
         "type": "string"
       },
@@ -2406,6 +2411,9 @@
           "drift_policy": {
             "$ref": "#/components/schemas/DriftPolicy"
           },
+          "include_destination_metadata_columns": {
+            "type": "boolean"
+          },
           "max_concurrent_partitions": {
             "maximum": 1000,
             "minimum": 1,
@@ -2622,6 +2630,12 @@
               "null"
             ]
           },
+          "external_ref": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "kek_id": {
             "type": [
               "string",
@@ -2643,6 +2657,9 @@
           },
           "purpose": {
             "type": "string"
+          },
+          "storage_backend": {
+            "$ref": "#/components/schemas/SecretStorageBackend"
           },
           "wrapped_dek_hex": {
             "type": [
@@ -3525,6 +3542,35 @@
         ],
         "type": "object"
       },
+      "ExternalBackendHealth": {
+        "properties": {
+          "backend": {
+            "$ref": "#/components/schemas/SecretStorageBackend"
+          },
+          "configured": {
+            "type": "boolean"
+          },
+          "healthy": {
+            "type": "boolean"
+          },
+          "label": {
+            "type": "string"
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "backend",
+          "label",
+          "configured",
+          "healthy"
+        ],
+        "type": "object"
+      },
       "FailDiscoveryJobRequest": {
         "properties": {
           "error_detail": {
@@ -3612,6 +3658,7 @@
           "last_name",
           "full_name",
           "email",
+          "unique_email",
           "phone",
           "address",
           "mrn",
@@ -3667,6 +3714,78 @@
             "type": "object"
           }
         ]
+      },
+      "GeoPreviewRow": {
+        "properties": {
+          "cell_status": {
+            "type": "string"
+          },
+          "geo_group": {
+            "type": "string"
+          },
+          "is_fallback": {
+            "type": "boolean"
+          },
+          "lat_column": {
+            "type": "string"
+          },
+          "lon_column": {
+            "type": "string"
+          },
+          "masked_lat": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "masked_lon": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "original_lat": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "original_lon": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_cell_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "target_cell_count": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "geo_group",
+          "lat_column",
+          "lon_column",
+          "original_lat",
+          "original_lon",
+          "masked_lat",
+          "masked_lon",
+          "source_cell_count",
+          "target_cell_count",
+          "is_fallback",
+          "cell_status"
+        ],
+        "type": "object"
+      },
+      "GeoRole": {
+        "enum": [
+          "latitude",
+          "longitude"
+        ],
+        "type": "string"
       },
       "GovernanceReadiness": {
         "properties": {
@@ -3977,10 +4096,17 @@
         "properties": {
           "active_kek_id": {
             "type": "string"
+          },
+          "external_backends": {
+            "items": {
+              "$ref": "#/components/schemas/ExternalBackendHealth"
+            },
+            "type": "array"
           }
         },
         "required": [
-          "active_kek_id"
+          "active_kek_id",
+          "external_backends"
         ],
         "type": "object"
       },
@@ -4733,6 +4859,110 @@
         ],
         "type": "string"
       },
+      "OidcAdminConfigResponse": {
+        "properties": {
+          "client_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cookie_secure": {
+            "type": "boolean"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "groups_claim": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "issuer_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider_label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "redirect_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "require_sso_auth": {
+            "type": "boolean"
+          },
+          "role_mapping": {
+            "additionalProperties": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "type": "object"
+          },
+          "scopes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "session_ttl_hours": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "enabled",
+          "scopes",
+          "role_mapping",
+          "require_sso_auth",
+          "cookie_secure",
+          "session_ttl_hours"
+        ],
+        "type": "object"
+      },
+      "OidcExchangeRequest": {
+        "properties": {
+          "code": {
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "OidcStatusResponse": {
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "provider_label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "require_sso_auth": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled",
+          "require_sso_auth"
+        ],
+        "type": "object"
+      },
       "OutOfSubsetTableMode": {
         "enum": [
           "full",
@@ -4902,7 +5132,8 @@
           "audit:read",
           "users:manage",
           "roles:manage",
-          "notifications:manage"
+          "notifications:manage",
+          "system:settings_manage"
         ],
         "type": "string"
       },
@@ -5047,6 +5278,9 @@
           "id": {
             "format": "uuid",
             "type": "string"
+          },
+          "include_destination_metadata_columns": {
+            "type": "boolean"
           },
           "last_scheduled_at": {
             "format": "date-time",
@@ -5291,6 +5525,9 @@
           "failure_warning_window_hours": {
             "minimum": 1,
             "type": "integer"
+          },
+          "include_destination_metadata_columns": {
+            "type": "boolean"
           },
           "max_concurrent_partitions": {
             "maximum": 1000,
@@ -6438,6 +6675,12 @@
           "columns": {
             "items": {
               "$ref": "#/components/schemas/ColumnPreviewResult"
+            },
+            "type": "array"
+          },
+          "geo_previews": {
+            "items": {
+              "$ref": "#/components/schemas/GeoPreviewRow"
             },
             "type": "array"
           },
@@ -8910,6 +9153,9 @@
             "format": "uuid",
             "type": "string"
           },
+          "include_destination_metadata_columns": {
+            "type": "boolean"
+          },
           "key_versions": {
             "additionalProperties": {
               "type": "integer"
@@ -9406,6 +9652,113 @@
         ],
         "type": "string"
       },
+      "RuntimeEnvironmentSettingCategory": {
+        "enum": [
+          "network",
+          "security",
+          "audit"
+        ],
+        "type": "string"
+      },
+      "RuntimeEnvironmentSettingEntry": {
+        "properties": {
+          "category": {
+            "$ref": "#/components/schemas/RuntimeEnvironmentSettingCategory"
+          },
+          "default_value": {},
+          "description": {
+            "type": "string"
+          },
+          "dev_only": {
+            "type": "boolean"
+          },
+          "effective_value": {},
+          "key": {
+            "type": "string"
+          },
+          "reload_mode": {
+            "$ref": "#/components/schemas/RuntimeEnvironmentSettingReloadMode"
+          },
+          "source": {
+            "$ref": "#/components/schemas/RuntimeEnvironmentSettingSource"
+          },
+          "startup_value": {},
+          "unit": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updated_by": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "value_type": {
+            "$ref": "#/components/schemas/RuntimeEnvironmentSettingValueType"
+          }
+        },
+        "required": [
+          "key",
+          "category",
+          "description",
+          "value_type",
+          "effective_value",
+          "default_value",
+          "startup_value",
+          "source",
+          "reload_mode",
+          "dev_only"
+        ],
+        "type": "object"
+      },
+      "RuntimeEnvironmentSettingReloadMode": {
+        "enum": [
+          "live",
+          "restart_only"
+        ],
+        "type": "string"
+      },
+      "RuntimeEnvironmentSettingSource": {
+        "enum": [
+          "default",
+          "startup",
+          "override"
+        ],
+        "type": "string"
+      },
+      "RuntimeEnvironmentSettingValueType": {
+        "enum": [
+          "string",
+          "boolean",
+          "integer",
+          "string_list"
+        ],
+        "type": "string"
+      },
+      "RuntimeEnvironmentSettingsResponse": {
+        "properties": {
+          "settings": {
+            "items": {
+              "$ref": "#/components/schemas/RuntimeEnvironmentSettingEntry"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "settings"
+        ],
+        "type": "object"
+      },
       "SchemaChange": {
         "properties": {
           "affected_policies": {
@@ -9611,6 +9964,12 @@
               "null"
             ]
           },
+          "external_ref": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "id": {
             "format": "uuid",
             "type": "string"
@@ -9631,6 +9990,9 @@
               "null"
             ]
           },
+          "storage_backend": {
+            "$ref": "#/components/schemas/SecretStorageBackend"
+          },
           "used_by": {
             "items": {
               "$ref": "#/components/schemas/SecretUsageRef"
@@ -9648,11 +10010,22 @@
           "purpose",
           "kek_id",
           "algorithm",
+          "storage_backend",
           "version",
           "created_at",
           "used_by"
         ],
         "type": "object"
+      },
+      "SecretStorageBackend": {
+        "enum": [
+          "internal_envelope",
+          "aws_secrets_manager",
+          "gcp_secret_manager",
+          "azure_key_vault",
+          "hashicorp_vault"
+        ],
+        "type": "string"
       },
       "SecretUsageRef": {
         "properties": {
@@ -9757,6 +10130,55 @@
         },
         "required": [
           "watermark_value"
+        ],
+        "type": "object"
+      },
+      "SignupRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "display_name": {
+            "type": "string"
+          },
+          "email": {
+            "format": "email",
+            "type": "string"
+          },
+          "password": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "writeOnly": true
+          },
+          "pqc_encrypted_password": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PqcEncryptedEnvelope"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "username": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "display_name",
+          "email",
+          "username"
+        ],
+        "type": "object"
+      },
+      "SignupStatusResponse": {
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled"
         ],
         "type": "object"
       },
@@ -10822,6 +11244,21 @@
               "null"
             ]
           },
+          "email_domain": {
+            "maxLength": 253,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "end_timestamp": {
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "epsilon": {
             "maximum": 10.0,
             "minimum": 0.1,
@@ -10861,6 +11298,22 @@
           "generalize_over_89": {
             "type": [
               "boolean",
+              "null"
+            ]
+          },
+          "geo_group": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "grid_size_km": {
+            "maximum": 1000.0,
+            "minimum": 0.01,
+            "type": [
+              "number",
               "null"
             ]
           },
@@ -10943,6 +11396,14 @@
           "min": {
             "type": [
               "number",
+              "null"
+            ]
+          },
+          "min_cell_count": {
+            "maximum": 100000,
+            "minimum": 1,
+            "type": [
+              "integer",
               "null"
             ]
           },
@@ -11121,6 +11582,16 @@
               "null"
             ]
           },
+          "role": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GeoRole"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "scale": {
             "exclusiveMinimum": 0,
             "type": [
@@ -11148,6 +11619,13 @@
             "format": "int64",
             "type": [
               "integer",
+              "null"
+            ]
+          },
+          "start_timestamp": {
+            "minLength": 1,
+            "type": [
+              "string",
               "null"
             ]
           },
@@ -11641,6 +12119,9 @@
           "drift_policy": {
             "$ref": "#/components/schemas/DriftPolicy"
           },
+          "include_destination_metadata_columns": {
+            "type": "boolean"
+          },
           "max_concurrent_partitions": {
             "maximum": 1000,
             "minimum": 1,
@@ -11947,8 +12428,23 @@
         },
         "type": "object"
       },
+      "UpdateRuntimeEnvironmentSettingRequest": {
+        "properties": {
+          "value": {}
+        },
+        "required": [
+          "value"
+        ],
+        "type": "object"
+      },
       "UpdateSecretRequest": {
         "properties": {
+          "external_ref": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "kek_id": {
             "type": [
               "string",
@@ -11973,6 +12469,16 @@
           },
           "reason": {
             "type": "string"
+          },
+          "storage_backend": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SecretStorageBackend"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -12100,6 +12606,28 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "UpdateWorkspaceSignupSettingsRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "allowed_domains": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "default_role": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled",
+          "default_role"
+        ],
         "type": "object"
       },
       "UpdateWorkspaceSmtpSettingsRequest": {
@@ -12387,6 +12915,55 @@
         ],
         "type": "object"
       },
+      "ValidateExternalSecretRefRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "external_ref": {
+            "type": "string"
+          },
+          "storage_backend": {
+            "$ref": "#/components/schemas/SecretStorageBackend"
+          }
+        },
+        "required": [
+          "storage_backend",
+          "external_ref"
+        ],
+        "type": "object"
+      },
+      "ValidateExternalSecretRefResponse": {
+        "properties": {
+          "hint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "readable": {
+            "type": "boolean"
+          },
+          "storage_backend": {
+            "$ref": "#/components/schemas/SecretStorageBackend"
+          },
+          "syntax_valid": {
+            "type": "boolean"
+          },
+          "valid": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "valid",
+          "syntax_valid",
+          "readable",
+          "storage_backend",
+          "message"
+        ],
+        "type": "object"
+      },
       "ValidateInvitationResponse": {
         "properties": {
           "display_name": {
@@ -12617,6 +13194,35 @@
         "required": [
           "counts",
           "pipelines"
+        ],
+        "type": "object"
+      },
+      "WorkspaceSignupSettings": {
+        "properties": {
+          "allowed_domains": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "default_role": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "enabled",
+          "allowed_domains",
+          "default_role"
         ],
         "type": "object"
       },
@@ -13812,6 +14418,348 @@
         ]
       }
     },
+    "/api/auth/oidc/authorize": {
+      "get": {
+        "operationId": "oidcAuthorize",
+        "parameters": [
+          {
+            "description": "Optional safe relative console path to restore after callback exchange",
+            "in": "query",
+            "name": "return_to",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "302": {
+            "description": "Redirect to OIDC identity provider authorization endpoint"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "OIDC SSO is not enabled"
+          }
+        },
+        "security": [],
+        "summary": "Redirect the browser to the configured OIDC identity provider with PKCE (S256), state, nonce, and a browser-bound CSRF cookie",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/auth/oidc/callback": {
+      "get": {
+        "operationId": "oidcCallback",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "code",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "error",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "error_description",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "302": {
+            "description": "Redirect to /auth/oidc/callback with a short-lived single-use exchange code"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Invalid state, nonce, cookie, PKCE verifier, ID token signature, or unmapped groups"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "OIDC SSO is not enabled"
+          }
+        },
+        "security": [],
+        "summary": "Validate OIDC callback state/nonce/PKCE, verify ID token against issuer JWKS, sync RBAC roles, mint an ML-DSA-65 session, and redirect with a single-use exchange code",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/auth/oidc/config": {
+      "get": {
+        "operationId": "getOidcAdminConfig",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OidcAdminConfigResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Return read-only active OIDC SSO deployment configuration (issuer URL, callback URI, enforcement state, and group-to-role mappings; never exposes client secrets; requires users:manage)",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/auth/oidc/exchange": {
+      "post": {
+        "operationId": "oidcExchange",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OidcExchangeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LoginResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "summary": "Exchange a short-lived single-use OIDC callback code for a LoginResponse containing the ML-DSA-65 bearer token",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/auth/oidc/status": {
+      "get": {
+        "operationId": "getOidcStatus",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OidcStatusResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "summary": "Return public OIDC SSO capability flags (enabled state, provider label, and SSO-only enforcement)",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
     "/api/auth/password-reset/request": {
       "post": {
         "operationId": "requestPasswordReset",
@@ -14315,6 +15263,174 @@
           }
         ],
         "summary": "Revoke a single active interactive session owned by the authenticated user without affecting other sessions or personal API tokens, and record an auth.session_revoked audit event",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/auth/signup": {
+      "post": {
+        "operationId": "signup",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SignupRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LoginResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Authentication concurrency limit reached; retry shortly"
+          }
+        },
+        "summary": "Self-register a new account with an allowed corporate email domain and ML-KEM-768 encrypted password",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/auth/signup/status": {
+      "get": {
+        "operationId": "getSignupStatus",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignupStatusResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "summary": "Check whether opt-in self-service account registration is enabled",
         "tags": [
           "auth"
         ]
@@ -17085,7 +18201,96 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Get active KEK metadata (keys:read or keys:manage; never exposes key bytes)",
+        "summary": "Get active KEK metadata and configured external secret backend health (keys:read or keys:manage; never exposes credentials)",
+        "tags": [
+          "keys"
+        ]
+      }
+    },
+    "/api/keys/validate-external-ref": {
+      "post": {
+        "operationId": "validateExternalSecretRef",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ValidateExternalSecretRefRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ValidateExternalSecretRefResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Validate external secret reference syntax and read access before saving (keys:manage; never exposes plaintext)",
         "tags": [
           "keys"
         ]
@@ -25177,6 +26382,172 @@
         ]
       }
     },
+    "/api/settings/signup": {
+      "get": {
+        "operationId": "getWorkspaceSignupSettings",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceSignupSettings"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Fetch workspace self-service signup policy (users:manage)",
+        "tags": [
+          "users"
+        ]
+      },
+      "put": {
+        "operationId": "updateWorkspaceSignupSettings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateWorkspaceSignupSettingsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceSignupSettings"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Update workspace self-service signup policy and allowed email domains (users:manage)",
+        "tags": [
+          "users"
+        ]
+      }
+    },
     "/api/sinks": {
       "get": {
         "operationId": "listSinks",
@@ -26070,6 +27441,293 @@
         "summary": "List paginated, server-filtered classification suggestions (catalog:read; masked samples require samples:view_masked)",
         "tags": [
           "classification"
+        ]
+      }
+    },
+    "/api/system/settings": {
+      "get": {
+        "operationId": "listSystemSettings",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimeEnvironmentSettingsResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List effective live-reloadable and restart-only runtime environment settings with provenance and reload metadata",
+        "tags": [
+          "system"
+        ]
+      }
+    },
+    "/api/system/settings/{key}": {
+      "delete": {
+        "operationId": "resetSystemSetting",
+        "parameters": [
+          {
+            "description": "Canonical runtime environment setting key (e.g. public_url, probe_allow_private_networks)",
+            "in": "path",
+            "name": "key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimeEnvironmentSettingEntry"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error (setting is restart-only)"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Delete a live runtime environment setting override and restore the startup flag or built-in default immediately (system:settings_manage)",
+        "tags": [
+          "system"
+        ]
+      },
+      "put": {
+        "operationId": "updateSystemSetting",
+        "parameters": [
+          {
+            "description": "Canonical runtime environment setting key (e.g. public_url, probe_allow_private_networks)",
+            "in": "path",
+            "name": "key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateRuntimeEnvironmentSettingRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimeEnvironmentSettingEntry"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error (malformed value, out-of-range limit, or restart-only setting)"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Save a validated live override for a reloadable runtime environment setting without restarting (system:settings_manage)",
+        "tags": [
+          "system"
         ]
       }
     },

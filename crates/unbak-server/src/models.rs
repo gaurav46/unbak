@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 pub use unbak_classify::{ColumnRule, ColumnTypeClass, RulePack};
 pub use unbak_core::DestinationNamespaceMode;
-pub use unbak_keys::PqcEncryptedEnvelope;
+pub use unbak_keys::{ExternalBackendHealth, PqcEncryptedEnvelope, SecretStorageBackend};
 pub use unbak_policy::{
     CustomCategoryValue, FakeKind, FiniteF64, GeneralizeMode, IncrementalReplicationMethod,
     IncrementalWriteStrategy, NoMatchFallback, NoiseMode, NullReferenceBehavior,
@@ -80,11 +80,14 @@ pub enum Permission {
     /// Create, edit, test, toggle, and delete outbound Slack and webhook alert channels and inspect deliveries.
     #[serde(rename = "notifications:manage")]
     NotificationsManage,
+    /// Override and reset live runtime environment settings without restarting the control plane (high-risk).
+    #[serde(rename = "system:settings_manage")]
+    SystemSettingsManage,
 }
 
 impl Permission {
-    /// All 19 control-plane permissions in canonical display order.
-    pub const ALL: [Self; 19] = [
+    /// All 20 control-plane permissions in canonical display order.
+    pub const ALL: [Self; 20] = [
         Self::CatalogRead,
         Self::ConnectionsManage,
         Self::DocsWrite,
@@ -104,6 +107,7 @@ impl Permission {
         Self::UsersManage,
         Self::RolesManage,
         Self::NotificationsManage,
+        Self::SystemSettingsManage,
     ];
 
     /// Canonical colon-namespaced permission identifier persisted in PostgreSQL and OpenAPI.
@@ -128,6 +132,7 @@ impl Permission {
             Self::UsersManage => "users:manage",
             Self::RolesManage => "roles:manage",
             Self::NotificationsManage => "notifications:manage",
+            Self::SystemSettingsManage => "system:settings_manage",
         }
     }
 
@@ -147,7 +152,7 @@ impl Permission {
             Self::KeysRead | Self::KeysManage | Self::AuditRead | Self::NotificationsManage => {
                 "Keys & Audit"
             }
-            Self::UsersManage | Self::RolesManage => "Administration",
+            Self::UsersManage | Self::RolesManage | Self::SystemSettingsManage => "Administration",
         }
     }
 
@@ -173,6 +178,7 @@ impl Permission {
             Self::UsersManage => "Manage Users & Sessions",
             Self::RolesManage => "Manage Roles & Permissions",
             Self::NotificationsManage => "Manage Alert Channels",
+            Self::SystemSettingsManage => "Manage System Settings",
         }
     }
 
@@ -232,6 +238,9 @@ impl Permission {
             Self::NotificationsManage => {
                 "Create, edit, test, toggle, and delete outbound Slack and HTTPS webhook alert channels and inspect delivery logs."
             }
+            Self::SystemSettingsManage => {
+                "Override and reset live runtime environment settings without restarting the control plane."
+            }
         }
     }
 
@@ -245,6 +254,7 @@ impl Permission {
                 | Self::KeysManage
                 | Self::UsersManage
                 | Self::RolesManage
+                | Self::SystemSettingsManage
         )
     }
 
@@ -431,6 +441,7 @@ impl Role {
                 Permission::UsersManage,
                 Permission::RolesManage,
                 Permission::NotificationsManage,
+                Permission::SystemSettingsManage,
             ],
         }
     }
@@ -1055,6 +1066,90 @@ pub struct ConfirmPasswordResetResponse {
     pub revoked_sessions: u32,
 }
 
+/// Workspace-level self-service registration policy returned by `GET /api/settings/signup` and
+/// `PUT /api/settings/signup`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceSignupSettings {
+    /// Whether self-service account registration is enabled on the sign-in screen.
+    pub enabled: bool,
+    /// Normalized lowercase email domains permitted to self-register (exact domain match).
+    pub allowed_domains: Vec<String>,
+    /// Non-high-risk RBAC role slug automatically assigned to self-registered accounts.
+    pub default_role: String,
+    /// Timestamp of the last policy update, or `None` if still at initial defaults.
+    pub updated_at: Option<Timestamp>,
+}
+
+impl Default for WorkspaceSignupSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            allowed_domains: Vec::new(),
+            default_role: Role::Viewer.as_str().to_owned(),
+            updated_at: None,
+        }
+    }
+}
+
+/// Admin request body for `PUT /api/settings/signup`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateWorkspaceSignupSettingsRequest {
+    /// Whether self-service account registration should be enabled.
+    pub enabled: bool,
+    /// Allowed corporate email domains (normalized lowercase, exact domain match).
+    #[serde(default)]
+    pub allowed_domains: Vec<String>,
+    /// Default non-high-risk RBAC role slug assigned to newly registered accounts.
+    pub default_role: String,
+}
+
+/// Public response returned by `GET /api/auth/signup/status`.
+///
+/// Intentionally omits `allowed_domains` and `default_role` so unauthenticated callers cannot
+/// enumerate internal workspace policies.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SignupStatusResponse {
+    /// Whether self-service registration is currently enabled.
+    pub enabled: bool,
+}
+
+/// Public request body for `POST /api/auth/signup`.
+///
+/// Accepts either `pqc_encrypted_password` (ML-KEM-768 + AES-256-GCM) or plaintext `password`
+/// over TLS. Custom [`fmt::Debug`] redacts all credential fields.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignupRequest {
+    /// Full display name for the new account.
+    pub display_name: String,
+    /// Work email address (must match an allowed domain in the workspace signup policy).
+    pub email: String,
+    /// Desired local login username (`^[A-Za-z0-9._-]{2,64}$`).
+    pub username: String,
+    /// Optional plaintext password over TLS (redacted in logs).
+    #[serde(default)]
+    pub password: Option<String>,
+    /// Optional FIPS 203 `ML-KEM-768 + AES-256-GCM` encapsulated password envelope.
+    #[serde(default)]
+    pub pqc_encrypted_password: Option<PqcEncryptedEnvelope>,
+}
+
+impl fmt::Debug for SignupRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SignupRequest")
+            .field("display_name", &self.display_name)
+            .field("email", &self.email)
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .field(
+                "pqc_encrypted_password",
+                &self.pqc_encrypted_password.as_ref().map(|e| &e.key_id),
+            )
+            .finish()
+    }
+}
+
 /// Request body for `POST /api/users/{id}/reset-password` (Admin-only).
 ///
 /// Custom [`fmt::Debug`] redacts all credential fields.
@@ -1193,6 +1288,85 @@ pub struct AuditVerifyResponse {
     pub algorithm: String,
     /// Optional safe diagnostic detail if verification failed.
     pub error: Option<String>,
+}
+
+/// Public OIDC SSO capability flags returned by `GET /api/auth/oidc/status`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OidcStatusResponse {
+    /// Whether OIDC SSO is enabled for this deployment.
+    pub enabled: bool,
+    /// Human-readable identity provider label derived from the issuer URL (e.g. `"Okta"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_label: Option<String>,
+    /// Whether local password console sign-in is disabled (`UNBAK_OIDC_REQUIRE_SSO_AUTH=true`).
+    pub require_sso_auth: bool,
+}
+
+/// Read-only OIDC SSO deployment configuration returned by `GET /api/auth/oidc/config`
+/// (`users:manage`). Never exposes `UNBAK_OIDC_CLIENT_SECRET`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OidcAdminConfigResponse {
+    /// Whether OIDC SSO is enabled for this deployment.
+    pub enabled: bool,
+    /// Human-readable identity provider label derived from the issuer URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_label: Option<String>,
+    /// Active OpenID Connect discovery issuer URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer_url: Option<String>,
+    /// Active OAuth 2.0 / OIDC client identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    /// Registered OIDC callback redirect URI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_url: Option<String>,
+    /// Requested OIDC scopes.
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    /// ID token claim containing IdP group names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups_claim: Option<String>,
+    /// Active mapping from canonical Unbak RBAC role slugs to IdP group names.
+    #[serde(default)]
+    pub role_mapping: BTreeMap<String, Vec<String>>,
+    /// Whether local password console login is disabled (`UNBAK_OIDC_REQUIRE_SSO_AUTH=true`).
+    pub require_sso_auth: bool,
+    /// Whether the OIDC transaction cookie sets the `Secure` attribute.
+    pub cookie_secure: bool,
+    /// Session TTL in hours for minted `ML-DSA-65` bearer tokens.
+    pub session_ttl_hours: u64,
+}
+
+/// Request body for `POST /api/auth/oidc/exchange`.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct OidcExchangeRequest {
+    /// Short-lived single-use exchange code issued by `GET /api/auth/oidc/callback`.
+    pub code: String,
+}
+
+impl fmt::Debug for OidcExchangeRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OidcExchangeRequest")
+            .field("code", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Verified OIDC user identity and synced RBAC roles used to resolve or provision a user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OidcUserUpsert {
+    /// Normalized OIDC issuer URL.
+    pub issuer: String,
+    /// Subject (`sub`) claim from the verified ID token.
+    pub subject: String,
+    /// Optional preferred username claim.
+    pub preferred_username: Option<String>,
+    /// Display name derived from ID token claims.
+    pub display_name: String,
+    /// Optional email claim.
+    pub email: Option<String>,
+    /// Canonical Unbak RBAC role slugs mapped from IdP groups.
+    pub roles: Vec<String>,
 }
 
 /// Login request body for `POST /api/auth/login`.
@@ -1493,10 +1667,16 @@ pub struct SecretRef {
     pub name: String,
     /// Purpose tag (for example `"tokenization"`, `"date_shift"`, `"connection_credential"`).
     pub purpose: String,
-    /// Key-encryption-key identifier that wrapped this secret's DEK.
+    /// Key-encryption-key identifier that wrapped this secret's DEK (empty for external secret references).
     pub kek_id: String,
-    /// Envelope algorithm (for example `"AES-256-GCM"`).
+    /// Envelope algorithm (for example `"AES-256-GCM"`, or `"EXTERNAL"` for external secret references).
     pub algorithm: String,
+    /// Storage backend where secret material resides (`internal_envelope` by default).
+    #[serde(default)]
+    pub storage_backend: SecretStorageBackend,
+    /// Non-sensitive external secret reference pointer (ARN, GCP resource name, Azure URL, or Vault path).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_ref: Option<String>,
     /// Monotonic key version (`>= 1`).
     pub version: u32,
     /// Creator user ID.
@@ -1510,14 +1690,46 @@ pub struct SecretRef {
     pub used_by: Vec<SecretUsageRef>,
 }
 
-/// Non-sensitive KEK metadata returned by `GET /api/keys/metadata` (ADR 0008).
+/// Non-sensitive KEK and external secret backend metadata returned by `GET /api/keys/metadata` (ADR 0008).
 ///
-/// Exposes only the active KEK identifier so clients can prefill or inspect the default KEK
-/// without ever exposing raw key material.
+/// Exposes only the active KEK identifier and external secret store health status so clients can
+/// prefill defaults or check configured backends without ever exposing raw key material.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct KeyMetadataResponse {
     /// Identifier of the server's currently active external KEK.
     pub active_kek_id: String,
+    /// Non-sensitive configuration and health status for supported external secret store backends.
+    #[serde(default)]
+    pub external_backends: Vec<ExternalBackendHealth>,
+}
+
+/// Request body for `POST /api/keys/validate-external-ref` to validate reference syntax and read
+/// access before saving an external secret reference.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ValidateExternalSecretRefRequest {
+    /// Target external secret store backend.
+    pub storage_backend: SecretStorageBackend,
+    /// Provider-specific external secret reference pointer (ARN, GCP resource name, Azure URL, or Vault path).
+    pub external_ref: String,
+}
+
+/// Non-sensitive response returned by `POST /api/keys/validate-external-ref`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ValidateExternalSecretRefResponse {
+    /// `true` only when both reference syntax and read access succeeded.
+    pub valid: bool,
+    /// `true` when the reference matches the target provider's syntax rules.
+    pub syntax_valid: bool,
+    /// `true` when the configured external backend confirmed read access (plaintext immediately zeroized).
+    pub readable: bool,
+    /// Target external secret store backend.
+    pub storage_backend: SecretStorageBackend,
+    /// Redacted status or diagnostic message (never contains secret plaintext).
+    pub message: String,
+    /// Optional actionable remediation hint for permissions or path format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
 }
 
 /// Request body for `POST /api/keys` to register an envelope-encrypted key or secret.
@@ -1534,6 +1746,12 @@ pub struct CreateSecretRequest {
     /// When omitted, `null`, or blank, defaults to the server's active KEK ID.
     #[serde(default)]
     pub kek_id: Option<String>,
+    /// Target storage backend (`internal_envelope` by default, or an external secret store).
+    #[serde(default)]
+    pub storage_backend: SecretStorageBackend,
+    /// External secret reference pointer required when `storage_backend` is not `internal_envelope`.
+    #[serde(default)]
+    pub external_ref: Option<String>,
     /// Optional hex-encoded ciphertext (when uploading an encrypted secret; omitted to generate a key).
     #[serde(default)]
     pub ciphertext_hex: Option<String>,
@@ -1555,6 +1773,8 @@ impl fmt::Debug for CreateSecretRequest {
             .field("name", &self.name)
             .field("purpose", &self.purpose)
             .field("kek_id", &self.kek_id)
+            .field("storage_backend", &self.storage_backend)
+            .field("external_ref", &self.external_ref)
             .field("ciphertext_hex", &"<redacted>")
             .field("wrapped_dek_hex", &"<redacted>")
             .field(
@@ -1576,6 +1796,12 @@ pub struct UpdateSecretRequest {
     /// Optional target KEK identifier used to wrap the DEK.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kek_id: Option<String>,
+    /// Optional updated external secret storage backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_backend: Option<SecretStorageBackend>,
+    /// Optional updated external secret reference pointer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_ref: Option<String>,
     /// Optional FIPS 203 `ML-KEM-768 + AES-256-GCM` encapsulated replacement credential sealed in
     /// the browser against `GET /api/crypto/pqc-keys` (`credential_kem`) using a single-use
     /// challenge from `POST /api/crypto/pqc-challenge` with AAD
@@ -1593,6 +1819,8 @@ impl fmt::Debug for UpdateSecretRequest {
         f.debug_struct("UpdateSecretRequest")
             .field("name", &self.name)
             .field("kek_id", &self.kek_id)
+            .field("storage_backend", &self.storage_backend)
+            .field("external_ref", &self.external_ref)
             .field(
                 "pqc_encrypted_secret",
                 &self.pqc_encrypted_secret.as_ref().map(|e| &e.key_id),
@@ -2700,6 +2928,8 @@ pub enum ColumnAction {
     SequentialInteger,
     /// Data-free bounded uniform random number generator (`min`, `max`, optional keyed consistency).
     RandomNumber,
+    /// Data-free bounded uniform random timestamp generator (`start_timestamp`, `end_timestamp`, optional keyed consistency).
+    RandomTimestamp,
     /// DAG-ordered Liquid-subset text template generator referencing already-transformed sibling columns.
     Template,
     /// Checked Arrow-native arithmetic formula referencing already-transformed numeric sibling columns.
@@ -2710,11 +2940,13 @@ pub enum ColumnAction {
     Continuous,
     /// Two-pass empirical temporal generator with optional linked sequences and sibling-column partitioning.
     EventTimestamps,
+    /// Two-pass density-aware geographic coordinate generator over paired `(lat, lon)` columns.
+    Geo,
 }
 
 impl ColumnAction {
     /// Exhaustive, canonical ordering of all [`ColumnAction`] variants.
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 29] = [
         Self::Keep,
         Self::Drop,
         Self::Null,
@@ -2737,11 +2969,13 @@ impl ColumnAction {
         Self::CustomCategorical,
         Self::SequentialInteger,
         Self::RandomNumber,
+        Self::RandomTimestamp,
         Self::Template,
         Self::Algebraic,
         Self::CrossTableSum,
         Self::Continuous,
         Self::EventTimestamps,
+        Self::Geo,
     ];
 
     /// Canonical snake_case wire representation.
@@ -2769,11 +3003,13 @@ impl ColumnAction {
             Self::CustomCategorical => "custom_categorical",
             Self::SequentialInteger => "sequential_integer",
             Self::RandomNumber => "random_number",
+            Self::RandomTimestamp => "random_timestamp",
             Self::Template => "template",
             Self::Algebraic => "algebraic",
             Self::CrossTableSum => "cross_table_sum",
             Self::Continuous => "continuous",
             Self::EventTimestamps => "event_timestamps",
+            Self::Geo => "geo",
         }
     }
 }
@@ -2972,6 +3208,10 @@ pub struct TransformParams {
     /// Optional intra-table column link group name for `fake` so correlated columns share an entity seed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_group: Option<String>,
+    /// Optional custom DNS email domain for `fake` with `kind: "email"` or `"unique_email"`
+    /// (defaults to `synthetic.invalid` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email_domain: Option<String>,
     /// Maximum absolute shift in days for `date_shift` (`>= 1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_days: Option<u16>,
@@ -3126,6 +3366,24 @@ pub struct TransformParams {
     /// 1-based chronological stage position within `sequence_group` for `event_timestamps`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sequence_order: Option<u16>,
+    /// Coordinate role (`latitude` or `longitude`) for `geo`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<unbak_policy::GeoRole>,
+    /// Intra-table coordinate pair group name linking one `latitude` and one `longitude` column for `geo`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geo_group: Option<String>,
+    /// Spatial grid cell size in kilometers for `geo` (default: `4.9`, range: `0.01..=1000.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid_size_km: Option<FiniteF64>,
+    /// Minimum observed row count required for a grid cell to qualify in `geo` (default: `15`, range: `1..=100_000`; `>= 15` on `phi.direct` / `free_text_possible_phi` in `lower-env`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_cell_count: Option<usize>,
+    /// Inclusive lower bound ISO 8601 date, time, or timestamp literal for `random_timestamp`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_timestamp: Option<String>,
+    /// Exclusive upper bound ISO 8601 date, time, or timestamp literal for `random_timestamp`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_timestamp: Option<String>,
 }
 
 impl TransformParams {
@@ -3188,6 +3446,12 @@ impl TransformParams {
             && self.default_rule.is_none()
             && self.sequence_group.is_none()
             && self.sequence_order.is_none()
+            && self.role.is_none()
+            && self.geo_group.is_none()
+            && self.grid_size_km.is_none()
+            && self.min_cell_count.is_none()
+            && self.start_timestamp.is_none()
+            && self.end_timestamp.is_none()
     }
 }
 
@@ -4427,6 +4691,53 @@ impl fmt::Debug for PreviewRow {
     }
 }
 
+/// Paired geographic coordinate preview row returned for `geo` rules.
+///
+/// Custom [`fmt::Debug`] redacts coordinate values so sample data never leaks to logs.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GeoPreviewRow {
+    /// Coordinate pair group name.
+    pub geo_group: String,
+    /// Latitude column name.
+    pub lat_column: String,
+    /// Longitude column name.
+    pub lon_column: String,
+    /// Original latitude value formatted as string (`None` for SQL `NULL`).
+    pub original_lat: Option<String>,
+    /// Original longitude value formatted as string (`None` for SQL `NULL`).
+    pub original_lon: Option<String>,
+    /// Masked latitude value formatted as string (`None` for SQL `NULL`).
+    pub masked_lat: Option<String>,
+    /// Masked longitude value formatted as string (`None` for SQL `NULL`).
+    pub masked_lon: Option<String>,
+    /// Observed row count in the source coordinate's own grid cell.
+    pub source_cell_count: usize,
+    /// Observed row count in the qualifying target grid cell used for resampling.
+    pub target_cell_count: usize,
+    /// `true` when the source cell fell below `min_cell_count` and fell back to the nearest qualifying cell.
+    pub is_fallback: bool,
+    /// Human-readable cell density status label (e.g. `"Qualifying cell (142 rows)"` or `"Nearest grid fallback (4 rows → 38 rows)"`).
+    pub cell_status: String,
+}
+
+impl fmt::Debug for GeoPreviewRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GeoPreviewRow")
+            .field("geo_group", &self.geo_group)
+            .field("lat_column", &self.lat_column)
+            .field("lon_column", &self.lon_column)
+            .field("original_lat", &"<redacted>")
+            .field("original_lon", &"<redacted>")
+            .field("masked_lat", &"<redacted>")
+            .field("masked_lon", &"<redacted>")
+            .field("source_cell_count", &self.source_cell_count)
+            .field("target_cell_count", &self.target_cell_count)
+            .field("is_fallback", &self.is_fallback)
+            .field("cell_status", &self.cell_status)
+            .finish()
+    }
+}
+
 /// Response returned by `POST /api/policies/{id}/preview`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PolicyPreviewResponse {
@@ -4449,6 +4760,9 @@ pub struct PolicyPreviewResponse {
     pub rows: Vec<PreviewRow>,
     /// Preview results for each evaluated column.
     pub columns: Vec<ColumnPreviewResult>,
+    /// Paired geographic coordinate preview rows with spatial cell density status for `geo` rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub geo_previews: Vec<GeoPreviewRow>,
     /// Hash-chained audit entry ID recorded when `use_unmasked` accessed stored unmasked samples.
     pub audit_entry_id: Option<Uuid>,
 }
@@ -5426,6 +5740,9 @@ pub struct Pipeline {
     /// Optional prefix prepended to every destination table name written by this pipeline.
     #[serde(default)]
     pub destination_table_prefix: Option<String>,
+    /// Whether to append `_unbak_run_id` and `_unbak_extracted_at` metadata columns to destination tables.
+    #[serde(default)]
+    pub include_destination_metadata_columns: bool,
     /// Workspace-managed tags assigned to this pipeline.
     #[serde(default)]
     pub tags: Vec<PipelineTag>,
@@ -5511,6 +5828,9 @@ pub struct CreatePipelineRequest {
     /// Optional destination table name prefix.
     #[serde(default)]
     pub destination_table_prefix: Option<String>,
+    /// Whether to append `_unbak_run_id` and `_unbak_extracted_at` metadata columns to destination tables.
+    #[serde(default)]
+    pub include_destination_metadata_columns: bool,
     /// Optional workspace tag IDs to assign to this pipeline (max 10).
     #[serde(default)]
     pub tag_ids: Vec<Uuid>,
@@ -5628,6 +5948,9 @@ pub struct UpdatePipelineRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub destination_table_prefix: Option<Option<String>>,
+    /// Optional updated flag controlling whether `_unbak_run_id` and `_unbak_extracted_at` are appended (omitted leaves unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_destination_metadata_columns: Option<bool>,
     /// Optional updated list of workspace tag IDs assigned to this pipeline (omitted leaves unchanged; max 10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag_ids: Option<Vec<Uuid>>,
@@ -5763,6 +6086,9 @@ pub struct PipelineExportConfig {
     /// Optional destination table name prefix.
     #[serde(default)]
     pub destination_table_prefix: Option<String>,
+    /// Whether to append `_unbak_run_id` and `_unbak_extracted_at` metadata columns to destination tables.
+    #[serde(default)]
+    pub include_destination_metadata_columns: bool,
     /// Workspace tag IDs assigned to the pipeline.
     #[serde(default)]
     pub tag_ids: Vec<Uuid>,
@@ -6157,6 +6483,9 @@ pub struct ClonePipelineRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub destination_table_prefix: Option<Option<String>>,
+    /// Optional override controlling whether `_unbak_run_id` and `_unbak_extracted_at` are appended (omitted inherits source).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_destination_metadata_columns: Option<bool>,
     /// Optional workspace tag IDs override (omitted inherits source pipeline tags; max 10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag_ids: Option<Vec<Uuid>>,
@@ -6535,6 +6864,9 @@ pub struct Run {
     /// Destination table prefix snapshotted from the pipeline at run start.
     #[serde(default)]
     pub destination_table_prefix: Option<String>,
+    /// Whether destination metadata columns (`_unbak_run_id`, `_unbak_extracted_at`) were enabled at run start.
+    #[serde(default)]
+    pub include_destination_metadata_columns: bool,
     /// Resolved per-table destination namespaces and table names snapshotted at run start
     /// so historical audit trails remain accurate even if the pipeline is edited later.
     #[serde(default)]
@@ -7656,8 +7988,22 @@ pub struct LeaseProbeJobRequest {
     pub lease_ttl_secs: Option<i64>,
 }
 
+/// Non-sensitive external secret pointer delivered to `unbak-worker` inside a [`LeasedProbeJob`]
+/// so the worker resolves credentials directly from the external secret store into zeroizing memory.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExternalSecretLeaseRef {
+    /// Logical secret ID.
+    pub secret_id: Uuid,
+    /// Secret purpose tag enforced by the worker before resolution.
+    pub purpose: String,
+    /// External secret store backend.
+    pub storage_backend: SecretStorageBackend,
+    /// External secret reference pointer (ARN, GCP resource name, Azure URL, or Vault path).
+    pub external_ref: String,
+}
+
 /// A leased probe job paired with its non-secret target specification and optional KEK-wrapped
-/// secret envelope (never plaintext; ADR 0008).
+/// secret envelope or external secret reference pointer (never plaintext; ADR 0008).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LeasedProbeJob {
     /// Leased probe job metadata.
@@ -7668,15 +8014,25 @@ pub struct LeasedProbeJob {
     /// Workers unwrap this envelope into zeroizing `SecretBytes` and drop it immediately after use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrapped_secret: Option<unbak_keys::WrappedSecret>,
+    /// Optional external secret reference pointer required for this probe job.
+    /// Workers resolve this pointer directly from the external secret store into zeroizing `SecretBytes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_secret: Option<ExternalSecretLeaseRef>,
     /// Optional KEK-wrapped SSH tunnel credential envelope required when SSH tunneling is enabled.
     /// Workers unwrap this envelope into zeroizing `SecretBytes` and drop it immediately after use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrapped_ssh_tunnel_secret: Option<unbak_keys::WrappedSecret>,
+    /// Optional external secret reference pointer for SSH tunnel credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_ssh_tunnel_secret: Option<ExternalSecretLeaseRef>,
     /// Optional KEK-wrapped TLS client certificate and private key payload (`tls_client_cert`
     /// purpose) for PostgreSQL mTLS probes. Workers unwrap into zeroizing `SecretBytes` and drop
     /// immediately after building the per-probe TLS client configuration (ADR 0008).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrapped_tls_secret: Option<unbak_keys::WrappedSecret>,
+    /// Optional external secret reference pointer for PostgreSQL mTLS client certificates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_tls_secret: Option<ExternalSecretLeaseRef>,
 }
 
 /// Response returned by `POST /api/worker/probes/lease`.
@@ -8583,6 +8939,175 @@ pub struct UsageExportResult {
     pub to: Timestamp,
 }
 
+/// Functional category for grouping runtime environment settings in the API and System UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeEnvironmentSettingCategory {
+    /// Network endpoints, timeouts, and worker/control-plane probe settings.
+    Network,
+    /// Security boundaries, CORS allow-list, and local backup path guardrails.
+    Security,
+    /// Audit and usage export payload limits.
+    Audit,
+}
+
+/// Effective value provenance for a runtime environment setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeEnvironmentSettingSource {
+    /// Built-in compiled default value.
+    Default,
+    /// Explicitly configured at server startup via CLI flag or environment variable.
+    Startup,
+    /// Overridden live via `PUT /api/system/settings/{key}`.
+    Override,
+}
+
+/// Whether a setting can be updated live without restarting `unbak-server`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeEnvironmentSettingReloadMode {
+    /// Takes effect immediately on subsequent requests without restart.
+    Live,
+    /// Bound at startup (listener or middleware layer); requires a server restart to change.
+    RestartOnly,
+}
+
+/// Primitive JSON value type for a runtime environment setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeEnvironmentSettingValueType {
+    /// UTF-8 string (or `null` when optional and unset).
+    String,
+    /// Strict JSON boolean.
+    Boolean,
+    /// Positive integer (bytes or seconds).
+    Integer,
+    /// Array of UTF-8 strings (e.g. `cors_origins`).
+    StringList,
+}
+
+/// Shared live-reloadable operational settings snapshot held behind an `RwLock` on `AppState`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeEnvironmentSettings {
+    /// Canonical public console origin used for transactional email links (invitations, password resets).
+    pub public_url: Option<String>,
+    /// Allow control-plane pre-flight checks and outbound webhooks to target private networks.
+    pub probe_allow_private_networks: bool,
+    /// DEV-ONLY: allow control-plane pre-flight checks and outbound webhooks to target loopback addresses.
+    pub probe_allow_loopback: bool,
+    /// Maximum serialized payload size (bytes) returned by `GET /api/audit/export`.
+    pub audit_export_max_bytes: usize,
+    /// Maximum serialized payload size (bytes) returned by `GET /api/usage/export`.
+    pub usage_export_max_bytes: usize,
+    /// Bounded long-poll duration waiting for a worker to finish a dispatched probe job.
+    pub probe_long_poll_timeout: std::time::Duration,
+}
+
+/// Immutable startup configuration baseline captured when `unbak-server` starts.
+///
+/// Used to compute `Default` vs `Startup` provenance, restore startup values on override reset,
+/// and expose restart-only parameters transparently in `GET /api/system/settings`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeEnvironmentStartupConfig {
+    /// Startup `public_url` value (from `--public-url` or `UNBAK_PUBLIC_URL`), if configured.
+    pub public_url: Option<String>,
+    /// Startup value for `probe_allow_private_networks`.
+    pub probe_allow_private_networks: bool,
+    /// Whether `probe_allow_private_networks` was explicitly configured at startup.
+    pub probe_allow_private_networks_from_startup: bool,
+    /// Startup value for `probe_allow_loopback`.
+    pub probe_allow_loopback: bool,
+    /// Whether `probe_allow_loopback` was explicitly configured at startup.
+    pub probe_allow_loopback_from_startup: bool,
+    /// Startup value for `audit_export_max_bytes`.
+    pub audit_export_max_bytes: usize,
+    /// Whether `audit_export_max_bytes` was explicitly configured at startup.
+    pub audit_export_max_bytes_from_startup: bool,
+    /// Startup value for `usage_export_max_bytes`.
+    pub usage_export_max_bytes: usize,
+    /// Whether `usage_export_max_bytes` was explicitly configured at startup.
+    pub usage_export_max_bytes_from_startup: bool,
+    /// Startup value for `probe_long_poll_timeout`.
+    pub probe_long_poll_timeout: std::time::Duration,
+    /// Whether `probe_long_poll_timeout` was explicitly configured at startup.
+    pub probe_long_poll_timeout_from_startup: bool,
+    /// Read-only startup socket address (`--bind`).
+    pub bind: String,
+    /// Whether `--bind` was explicitly configured (always shown as startup in the catalog).
+    pub bind_from_startup: bool,
+    /// Read-only startup CORS origin allow-list (`--cors-origin`).
+    pub cors_origins: Vec<String>,
+    /// Read-only startup local backup directory guardrail (`--allowed-backup-dir`).
+    pub allowed_backup_dir: Option<String>,
+    /// Read-only startup HTTP request timeout in seconds.
+    pub request_timeout_secs: u64,
+    /// Read-only startup login/PQC request timeout in seconds.
+    pub login_request_timeout_secs: u64,
+}
+
+/// Persisted live override record stored in `MetadataStore`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RuntimeEnvironmentSettingOverride {
+    /// Canonical setting key (for example `"public_url"`).
+    pub key: String,
+    /// Validated override value.
+    pub value: serde_json::Value,
+    /// Timestamp when this override was last written.
+    pub updated_at: Timestamp,
+    /// Actor user ID that last updated this override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_by: Option<Uuid>,
+}
+
+/// Single effective runtime environment setting returned by `/api/system/settings`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RuntimeEnvironmentSettingEntry {
+    /// Canonical setting key.
+    pub key: String,
+    /// Functional grouping category.
+    pub category: RuntimeEnvironmentSettingCategory,
+    /// Human-readable operational description.
+    pub description: String,
+    /// Value primitive type.
+    pub value_type: RuntimeEnvironmentSettingValueType,
+    /// Current effective value active in the server.
+    pub effective_value: serde_json::Value,
+    /// Built-in default value when neither startup nor override is set.
+    pub default_value: serde_json::Value,
+    /// Startup baseline value (either built-in default or CLI/env value).
+    pub startup_value: serde_json::Value,
+    /// Provenance of `effective_value` (`default`, `startup`, or `override`).
+    pub source: RuntimeEnvironmentSettingSource,
+    /// Whether this setting can be changed live or requires a restart.
+    pub reload_mode: RuntimeEnvironmentSettingReloadMode,
+    /// Whether this setting is flagged as development-only (requires confirmation before enabling).
+    pub dev_only: bool,
+    /// Optional unit hint for numeric values (`"bytes"` or `"seconds"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    /// Timestamp when an active live override was last updated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<Timestamp>,
+    /// User ID that applied the active live override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_by: Option<Uuid>,
+}
+
+/// Response body returned by `GET /api/system/settings`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RuntimeEnvironmentSettingsResponse {
+    /// Ordered catalog of live-reloadable and restart-only runtime environment settings.
+    pub settings: Vec<RuntimeEnvironmentSettingEntry>,
+}
+
+/// Request body accepted by `PUT /api/system/settings/{key}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateRuntimeEnvironmentSettingRequest {
+    /// New value for the target live-reloadable setting.
+    pub value: serde_json::Value,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8602,8 +9127,8 @@ mod tests {
             assert!(!role.default_permissions().is_empty());
         }
 
-        // All 19 permissions serialize with colon namespace and expose rich metadata.
-        assert_eq!(Permission::ALL.len(), 19);
+        // All 20 permissions serialize with colon namespace and expose rich metadata.
+        assert_eq!(Permission::ALL.len(), 20);
         for perm in Permission::ALL {
             let info = perm.info();
             assert_eq!(info.permission, perm);
@@ -8617,6 +9142,7 @@ mod tests {
         assert!(Permission::RolesManage.is_high_risk());
         assert!(Permission::SamplesUnmask.is_high_risk());
         assert!(Permission::RunsDiagnosticLogs.is_high_risk());
+        assert!(Permission::SystemSettingsManage.is_high_risk());
         assert!(!Permission::CatalogRead.is_high_risk());
 
         for (label, expected) in [
@@ -8689,6 +9215,8 @@ mod tests {
         assert!(!resp_dbg.contains("unbak_pqt_CANARY_999"));
 
         let secret_req = CreateSecretRequest {
+            storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+            external_ref: None,
             name: "k1".to_owned(),
             purpose: "tokenization".to_owned(),
             kek_id: Some("kek-1".to_owned()),
@@ -8843,11 +9371,13 @@ mod tests {
                 ColumnAction::CustomCategorical => 19,
                 ColumnAction::SequentialInteger => 20,
                 ColumnAction::RandomNumber => 21,
-                ColumnAction::Template => 22,
-                ColumnAction::Algebraic => 23,
-                ColumnAction::CrossTableSum => 24,
-                ColumnAction::Continuous => 25,
-                ColumnAction::EventTimestamps => 26,
+                ColumnAction::RandomTimestamp => 22,
+                ColumnAction::Template => 23,
+                ColumnAction::Algebraic => 24,
+                ColumnAction::CrossTableSum => 25,
+                ColumnAction::Continuous => 26,
+                ColumnAction::EventTimestamps => 27,
+                ColumnAction::Geo => 28,
             }
         }
 

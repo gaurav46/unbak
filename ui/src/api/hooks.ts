@@ -77,6 +77,7 @@ import type {
   RunLogMode,
   RunLogsResponse,
   RunStatus,
+  RuntimeEnvironmentSettingsResponse,
   SchemaChangeSeverity,
   SchemaChangeStatus,
   SourceSnapshot,
@@ -96,11 +97,14 @@ import type {
   UpdatePipelineTagRequest,
   UpdatePolicyRequest,
   UpdateRoleRequest,
+  UpdateRuntimeEnvironmentSettingRequest,
   UpdateSecretRequest,
   UpdateSinkRequest,
   UpdateTransformPresetRequest,
   UpdateUserRequest,
+  UpdateWorkspaceSignupSettingsRequest,
   UpdateWorkspaceSmtpSettingsRequest,
+  ValidateExternalSecretRefRequest,
 } from './types';
 
 // ---------------------------------------------------------------------------------------------
@@ -108,6 +112,59 @@ import type {
 // ---------------------------------------------------------------------------------------------
 
 export { useSystemStatus, useSystemWorkers } from './shellHooks';
+
+export function useSystemSettings(options?: { enabled?: boolean }) {
+  return useQuery({
+    queryKey: ['system', 'settings'],
+    enabled: options?.enabled ?? true,
+    queryFn: ({ signal }) => apiCall('get', '/system/settings', { signal }),
+  });
+}
+
+export function useUpdateSystemSetting() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ key, body }: { key: string; body: UpdateRuntimeEnvironmentSettingRequest }) =>
+      apiCall('put', '/system/settings/{key}', { path: { key }, body }),
+    onSuccess: (updatedEntry) => {
+      queryClient.setQueryData<RuntimeEnvironmentSettingsResponse | undefined>(
+        ['system', 'settings'],
+        (prev) =>
+          prev
+            ? {
+                settings: prev.settings.map((entry) =>
+                  entry.key === updatedEntry.key ? updatedEntry : entry,
+                ),
+              }
+            : prev,
+      );
+      void queryClient.invalidateQueries({ queryKey: ['system', 'settings'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useResetSystemSetting() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (key: string) => apiCall('delete', '/system/settings/{key}', { path: { key } }),
+    onSuccess: (updatedEntry) => {
+      queryClient.setQueryData<RuntimeEnvironmentSettingsResponse | undefined>(
+        ['system', 'settings'],
+        (prev) =>
+          prev
+            ? {
+                settings: prev.settings.map((entry) =>
+                  entry.key === updatedEntry.key ? updatedEntry : entry,
+                ),
+              }
+            : prev,
+      );
+      void queryClient.invalidateQueries({ queryKey: ['system', 'settings'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
 
 // ---------------------------------------------------------------------------------------------
 // Connections, sinks and snapshots
@@ -2382,6 +2439,13 @@ export function useKeyMetadata(enabled = true) {
   });
 }
 
+export function useValidateExternalSecretRef() {
+  return useMutation({
+    mutationFn: (body: ValidateExternalSecretRefRequest) =>
+      apiCall('post', '/keys/validate-external-ref', { body }),
+  });
+}
+
 function invalidateKeyQueries(queryClient: QueryClient) {
   void queryClient.invalidateQueries({ queryKey: ['keys'] });
   void queryClient.invalidateQueries({ queryKey: ['connections', 'credential-keys'] });
@@ -2906,6 +2970,28 @@ export function useRevokeApiToken() {
   });
 }
 
+export function useWorkspaceSignupSettings(enabled = true) {
+  return useQuery({
+    queryKey: ['settings', 'signup'],
+    enabled,
+    queryFn: ({ signal }) => apiCall('get', '/settings/signup', { signal }),
+  });
+}
+
+export function useUpdateWorkspaceSignupSettings() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: UpdateWorkspaceSignupSettingsRequest) =>
+      apiCall('put', '/settings/signup', { body }),
+    onSuccess: (updated) => {
+      queryClient.setQueryData(['settings', 'signup'], updated);
+      void queryClient.invalidateQueries({ queryKey: ['settings', 'signup'] });
+      void queryClient.invalidateQueries({ queryKey: ['auth', 'signup', 'status'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
 // ---------------------------------------------------------------------------------------------
 // Outbound notifications (SMTP relay, webhook, Slack, & email channels + recent deliveries)
 // ---------------------------------------------------------------------------------------------
@@ -3027,6 +3113,17 @@ export function useNotificationDeliveries(
           ...(params?.channel_id ? { channel_id: params.channel_id } : {}),
           ...(params?.limit ? { limit: params.limit } : {}),
         },
+        signal,
+      }),
+  });
+}
+
+export function useOidcAdminConfig(enabled = true) {
+  return useQuery({
+    queryKey: ['auth', 'oidc', 'config'],
+    enabled,
+    queryFn: ({ signal }) =>
+      apiCall('get', '/auth/oidc/config', {
         signal,
       }),
   });

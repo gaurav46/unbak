@@ -20,9 +20,9 @@ use unbak_server::models::{Role, SmtpTlsMode, SystemStatusResponse};
 use unbak_server::notifications::{NotificationDispatcherConfig, spawn_notification_dispatcher};
 use unbak_server::{
     AppState, DEFAULT_SCHEDULER_TICK_INTERVAL, DEFAULT_WORKER_SWEEP_INTERVAL, EventHub,
-    InMemoryStore, MetadataStore, NewUser, ProbePolicy, ServerMetrics, build_metrics_router,
-    build_router, dummy_password_hash_async, normalize_console_origin, secret_string,
-    spawn_scheduler, spawn_worker_fleet_sweeper,
+    InMemoryStore, MetadataStore, NewUser, OidcConfig, OidcEnvInput, OidcRuntime, ProbePolicy,
+    ServerMetrics, build_metrics_router, build_router, dummy_password_hash_async,
+    normalize_console_origin, secret_string, spawn_scheduler, spawn_worker_fleet_sweeper,
 };
 
 /// Default timeout for reading HTTP/1 request headers before closing stalled connections.
@@ -153,6 +153,23 @@ struct ServerArgs {
     /// discovered snapshot, 4 catalog tables, and 5 masked classification suggestions) at startup.
     #[arg(long, default_value_t = false)]
     seed_sample_dataset: bool,
+
+    /// Enable opt-in self-service account registration on the sign-in screen (default: false).
+    /// Requires at least one `--signup-allowed-domain` (or `UNBAK_SIGNUP_ALLOWED_EMAIL_DOMAINS`).
+    /// Falls back to `UNBAK_SIGNUP_ENABLED` when omitted.
+    #[arg(long, default_value_t = false)]
+    signup_enabled: bool,
+
+    /// Allowed corporate email domain for self-service signup (repeatable, e.g.
+    /// `--signup-allowed-domain acme.com`). Falls back to `UNBAK_SIGNUP_ALLOWED_EMAIL_DOMAINS`
+    /// (comma-separated) when omitted.
+    #[arg(long = "signup-allowed-domain")]
+    signup_allowed_domains: Vec<String>,
+
+    /// Default non-high-risk RBAC role slug assigned to self-registered users (default: `viewer`).
+    /// Falls back to `UNBAK_SIGNUP_DEFAULT_ROLE` when omitted.
+    #[arg(long)]
+    signup_default_role: Option<String>,
 }
 
 async fn bootstrap_account(
@@ -161,7 +178,7 @@ async fn bootstrap_account(
     display_name: &str,
     pw_path: &std::path::Path,
     roles: Vec<Role>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<uuid::Uuid> {
     if username.trim().is_empty() {
         anyhow::bail!("bootstrap username for {display_name} must not be empty or whitespace-only");
     }
@@ -180,7 +197,7 @@ async fn bootstrap_account(
     }
     let trimmed = secret_string(trimmed_pw);
     let password_hash = store.argon2_limiter().hash_password_async(trimmed).await?;
-    store
+    let profile = store
         .create_user(NewUser {
             username: username.to_owned(),
             display_name: display_name.to_owned(),
@@ -188,7 +205,7 @@ async fn bootstrap_account(
             roles,
         })
         .await?;
-    Ok(())
+    Ok(profile.id)
 }
 
 struct BuiltApp {
@@ -207,7 +224,11 @@ struct StorageEnvPresence {
     database_url_set: bool,
     db_max_connections_set: bool,
     public_url: Option<std::ffi::OsString>,
+    oidc: OidcEnvInput,
     metrics_bind: Option<std::ffi::OsString>,
+    signup_enabled: Option<std::ffi::OsString>,
+    signup_allowed_domains: Option<std::ffi::OsString>,
+    signup_default_role: Option<std::ffi::OsString>,
 }
 
 impl StorageEnvPresence {
@@ -216,7 +237,25 @@ impl StorageEnvPresence {
             database_url_set: env_var_is_non_empty("DATABASE_URL"),
             db_max_connections_set: env_var_is_non_empty("UNBAK_DB_MAX_CONNECTIONS"),
             public_url: std::env::var_os("UNBAK_PUBLIC_URL"),
+            oidc: OidcEnvInput {
+                enabled: std::env::var_os("UNBAK_OIDC_ENABLED"),
+                issuer_url: std::env::var_os("UNBAK_OIDC_ISSUER_URL"),
+                client_id: std::env::var_os("UNBAK_OIDC_CLIENT_ID"),
+                client_secret: std::env::var_os("UNBAK_OIDC_CLIENT_SECRET"),
+                redirect_url: std::env::var_os("UNBAK_OIDC_REDIRECT_URL"),
+                scopes: std::env::var_os("UNBAK_OIDC_SCOPES"),
+                groups_claim: std::env::var_os("UNBAK_OIDC_GROUPS_CLAIM"),
+                role_mapping_json: std::env::var_os("UNBAK_OIDC_ROLE_MAPPING_JSON"),
+                cookie_secure: std::env::var_os("UNBAK_OIDC_COOKIE_SECURE"),
+                legacy_cookie_secure: std::env::var_os("UNBAK_COOKIE_SECURE"),
+                session_ttl_hours: std::env::var_os("UNBAK_OIDC_SESSION_TTL_HOURS"),
+                legacy_session_ttl_hours: std::env::var_os("UNBAK_SESSION_TTL_HOURS"),
+                require_sso_auth: std::env::var_os("UNBAK_OIDC_REQUIRE_SSO_AUTH"),
+            },
             metrics_bind: std::env::var_os("UNBAK_METRICS_BIND"),
+            signup_enabled: std::env::var_os("UNBAK_SIGNUP_ENABLED"),
+            signup_allowed_domains: std::env::var_os("UNBAK_SIGNUP_ALLOWED_EMAIL_DOMAINS"),
+            signup_default_role: std::env::var_os("UNBAK_SIGNUP_DEFAULT_ROLE"),
         }
     }
 }
@@ -257,6 +296,97 @@ fn resolve_startup_metrics_bind(
     }
 
     Ok(resolved)
+}
+
+struct ResolvedStartupSignupConfig {
+    enabled: bool,
+    allowed_domains: Vec<String>,
+    default_role: Option<String>,
+}
+
+fn parse_env_bool(name: &str, raw_os: &std::ffi::OsStr) -> anyhow::Result<Option<bool>> {
+    let raw = raw_os
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("invalid {name}: value must be valid UTF-8"))?
+        .trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    match raw.to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => Ok(Some(true)),
+        "false" | "0" | "no" => Ok(Some(false)),
+        _ => anyhow::bail!("invalid {name}: expected true/false (or 1/0, yes/no)"),
+    }
+}
+
+fn resolve_startup_signup_config(
+    args: &ServerArgs,
+    env_presence: &StorageEnvPresence,
+) -> anyhow::Result<Option<ResolvedStartupSignupConfig>> {
+    let env_enabled = match env_presence.signup_enabled.as_deref() {
+        Some(val) => parse_env_bool("UNBAK_SIGNUP_ENABLED", val)?,
+        None => None,
+    };
+    let env_domains: Option<Vec<String>> = match env_presence.signup_allowed_domains.as_deref() {
+        Some(val) => {
+            let raw = val.to_str().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "invalid UNBAK_SIGNUP_ALLOWED_EMAIL_DOMAINS: value must be valid UTF-8"
+                )
+            })?;
+            let parsed: Vec<String> = raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            if parsed.is_empty() {
+                None
+            } else {
+                Some(parsed)
+            }
+        }
+        None => None,
+    };
+    let env_default_role: Option<String> = match env_presence.signup_default_role.as_deref() {
+        Some(val) => {
+            let raw = val.to_str().ok_or_else(|| {
+                anyhow::anyhow!("invalid UNBAK_SIGNUP_DEFAULT_ROLE: value must be valid UTF-8")
+            })?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        None => None,
+    };
+
+    let any_configured = args.signup_enabled
+        || !args.signup_allowed_domains.is_empty()
+        || args.signup_default_role.is_some()
+        || env_enabled.is_some()
+        || env_domains.is_some()
+        || env_default_role.is_some();
+
+    if !any_configured {
+        return Ok(None);
+    }
+
+    let enabled = args.signup_enabled || env_enabled.unwrap_or(false);
+    let allowed_domains = if !args.signup_allowed_domains.is_empty() {
+        args.signup_allowed_domains.clone()
+    } else {
+        env_domains.unwrap_or_default()
+    };
+    let default_role = args.signup_default_role.clone().or(env_default_role);
+
+    Ok(Some(ResolvedStartupSignupConfig {
+        enabled,
+        allowed_domains,
+        default_role,
+    }))
 }
 
 fn resolve_startup_public_url(
@@ -349,6 +479,23 @@ where
         args.public_url.as_deref(),
         env_presence.public_url.as_deref(),
     )?;
+    let oidc_runtime = match OidcConfig::from_env_input(&env_presence.oidc)
+        .map_err(|err| anyhow::anyhow!("invalid OIDC configuration: {err}"))?
+    {
+        Some(cfg) => {
+            tracing::info!(
+                issuer = %cfg.issuer_url,
+                provider = %cfg.provider_label,
+                require_sso_auth = cfg.require_sso_auth,
+                session_ttl_hours = cfg.session_ttl_hours,
+                "configured OIDC SSO authentication"
+            );
+            Some(Arc::new(OidcRuntime::new(cfg).map_err(|err| {
+                anyhow::anyhow!("failed to initialize OIDC runtime: {err}")
+            })?))
+        }
+        None => None,
+    };
     let resolved_metrics_bind = resolve_startup_metrics_bind(
         args.bind,
         args.metrics_bind,
@@ -421,7 +568,7 @@ where
         args.bootstrap_worker_password_file.as_ref(),
     ) {
         (Some(username), Some(pw_path)) => {
-            bootstrap_account(
+            let worker_id = bootstrap_account(
                 &store,
                 username,
                 "Bootstrap Worker",
@@ -429,6 +576,7 @@ where
                 vec![Role::Operator],
             )
             .await?;
+            store.mark_service_account(worker_id).await?;
             bootstrapped_users += 1;
             tracing::info!(username = %username, "bootstrapped local operator worker user");
         }
@@ -499,6 +647,23 @@ where
         }
     }
 
+    if let Some(signup_cfg) = resolve_startup_signup_config(args, &env_presence)? {
+        let settings = store
+            .configure_startup_signup_settings(
+                signup_cfg.enabled,
+                signup_cfg.allowed_domains,
+                signup_cfg.default_role.as_deref(),
+            )
+            .await
+            .context("failed to configure startup self-service signup policy")?;
+        tracing::info!(
+            enabled = settings.enabled,
+            allowed_domains_count = settings.allowed_domains.len(),
+            default_role = %settings.default_role,
+            "configured startup workspace self-service signup policy"
+        );
+    }
+
     if args.seed_sample_dataset {
         let seeded = store
             .seed_sample_dataset(None)
@@ -531,6 +696,8 @@ where
     let mut app_state = AppState::new(Arc::clone(&store_dyn))
         .with_argon2_limiter(argon2_limiter)
         .with_events(events.clone())
+        .with_startup_bind(args.bind.to_string())
+        .with_allowed_backup_dir(args.allowed_backup_dir.clone())
         .with_allowed_origins(args.cors_origins.clone())
         .with_probe_policy(probe_policy)
         .with_storage_status(SystemStatusResponse::in_memory(
@@ -539,6 +706,9 @@ where
         .with_metrics(metrics.clone());
     if let Some(ref public_url) = resolved_public_url {
         app_state = app_state.with_public_url(public_url.clone());
+    }
+    if let Some(oidc) = oidc_runtime {
+        app_state = app_state.with_oidc(oidc);
     }
     let router = build_router(app_state);
 
@@ -928,6 +1098,9 @@ mod tests {
             smtp_username: None,
             smtp_password_file: None,
             seed_sample_dataset: false,
+            signup_enabled: false,
+            signup_allowed_domains: Vec::new(),
+            signup_default_role: None,
         };
 
         let cases = [
@@ -1623,7 +1796,7 @@ mod tests {
                 database_url_set: true,
                 db_max_connections_set: true,
                 public_url: None,
-                metrics_bind: None,
+                ..StorageEnvPresence::default()
             },
         )
         .with_subscriber(subscriber)
@@ -2456,5 +2629,95 @@ mod tests {
             .await
             .expect("join metrics")
             .expect("metrics clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn startup_signup_config_supports_cli_flags_env_fallback_and_rejects_high_risk_roles() {
+        // 1. CLI flags configure enabled signup with normalized domains and viewer default role.
+        let cli_args = ServerArgs::try_parse_from([
+            "unbak-server",
+            "--bind",
+            "127.0.0.1:0",
+            "--signup-enabled",
+            "--signup-allowed-domain",
+            "ACME.COM",
+            "--signup-allowed-domain",
+            "subsidiary.io",
+            "--signup-default-role",
+            "viewer",
+        ])
+        .expect("parse signup cli args");
+        let built = build_app_components_with_store_init_and_env(
+            &cli_args,
+            CancellationToken::new(),
+            || Ok(InMemoryStore::new()),
+            StorageEnvPresence::default(),
+        )
+        .await
+        .expect("build app with cli signup config");
+        let settings = built
+            .store
+            .get_signup_settings()
+            .await
+            .expect("get signup settings");
+        assert!(settings.enabled);
+        assert_eq!(settings.allowed_domains, vec!["acme.com", "subsidiary.io"]);
+        assert_eq!(settings.default_role, "viewer");
+
+        // 2. Environment variables configure signup when CLI flags are omitted.
+        let bare_args = ServerArgs::try_parse_from(["unbak-server", "--bind", "127.0.0.1:0"])
+            .expect("parse bare args");
+        let env_built = build_app_components_with_store_init_and_env(
+            &bare_args,
+            CancellationToken::new(),
+            || Ok(InMemoryStore::new()),
+            StorageEnvPresence {
+                signup_enabled: Some(std::ffi::OsString::from("true")),
+                signup_allowed_domains: Some(std::ffi::OsString::from(
+                    "corp.example.com, acme.com",
+                )),
+                signup_default_role: Some(std::ffi::OsString::from("viewer")),
+                ..StorageEnvPresence::default()
+            },
+        )
+        .await
+        .expect("build app with env signup config");
+        let env_settings = env_built
+            .store
+            .get_signup_settings()
+            .await
+            .expect("get env signup settings");
+        assert!(env_settings.enabled);
+        assert_eq!(
+            env_settings.allowed_domains,
+            vec!["corp.example.com", "acme.com"]
+        );
+        assert_eq!(env_settings.default_role, "viewer");
+
+        // 3. Non-viewer default roles (admin, data_steward) are rejected at startup.
+        for disallowed_role in ["admin", "data_steward"] {
+            let bad_role_args = ServerArgs::try_parse_from([
+                "unbak-server",
+                "--bind",
+                "127.0.0.1:0",
+                "--signup-enabled",
+                "--signup-allowed-domain",
+                "acme.com",
+                "--signup-default-role",
+                disallowed_role,
+            ])
+            .expect("parse bad role args");
+            assert!(
+                build_app_components_with_store_init_and_env(
+                    &bad_role_args,
+                    CancellationToken::new(),
+                    || Ok(InMemoryStore::new()),
+                    StorageEnvPresence::default(),
+                )
+                .await
+                .is_err(),
+                "expected {disallowed_role} to be rejected as unverified signup default role"
+            );
+        }
     }
 }

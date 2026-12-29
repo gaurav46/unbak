@@ -29,6 +29,8 @@ import {
   NOISE_MODES,
   PARSE_ERROR_FALLBACKS,
   SIMPLE_CAST_TYPES,
+  isEmailFakeKind,
+  validateEmailDomain,
   validateLinkGroupName,
   validateSequenceGroupName,
 } from './transformParams';
@@ -56,15 +58,21 @@ export const POLICY_COLUMN_ACTIONS: readonly ColumnAction[] = [
   'custom_categorical',
   'sequential_integer',
   'random_number',
+  'random_timestamp',
   'template',
   'algebraic',
   'cross_table_sum',
   'continuous',
   'event_timestamps',
+  'geo',
 ];
 
 export const POLICY_ROW_OVERRIDE_ACTIONS: readonly ColumnAction[] = POLICY_COLUMN_ACTIONS.filter(
-  (action) => action !== 'drop' && action !== 'cross_table_sum' && action !== 'event_timestamps',
+  (action) =>
+    action !== 'drop' &&
+    action !== 'cross_table_sum' &&
+    action !== 'event_timestamps' &&
+    action !== 'geo',
 );
 
 export const POLICY_CLASSIFICATION_LABELS: readonly ClassificationLabel[] = [
@@ -100,6 +108,11 @@ const ALLOWED_TRANSFORM_PARAM_KEYS: ReadonlySet<string> = new Set([
   'format_preserving',
   'kind',
   'link_group',
+  'role',
+  'geo_group',
+  'grid_size_km',
+  'min_cell_count',
+  'email_domain',
   'max_days',
   'generalize_over_89',
   'mode',
@@ -119,6 +132,8 @@ const ALLOWED_TRANSFORM_PARAM_KEYS: ReadonlySet<string> = new Set([
   'scale',
   'min',
   'max',
+  'start_timestamp',
+  'end_timestamp',
   'value',
   'preserve_nulls',
   'values',
@@ -309,6 +324,28 @@ function validateTransformParams(
       };
     }
     params.link_group = raw.link_group.trim();
+  }
+  if (raw.email_domain !== undefined && raw.email_domain !== null) {
+    if (typeof raw.email_domain !== 'string') {
+      return {
+        ok: false,
+        error: `Invalid transform_params.email_domain for ${context}: expected a string.`,
+      };
+    }
+    if (!isEmailFakeKind(params.kind)) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.email_domain for ${context}: email_domain is only valid for fake kind "email" or "unique_email".`,
+      };
+    }
+    const domainErr = validateEmailDomain(raw.email_domain);
+    if (domainErr) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.email_domain for ${context}: ${domainErr}`,
+      };
+    }
+    params.email_domain = raw.email_domain.trim().toLowerCase();
   }
   if (raw.max_days !== undefined && raw.max_days !== null) {
     if (typeof raw.max_days !== 'number' || !Number.isInteger(raw.max_days) || raw.max_days < 0) {
@@ -1106,6 +1143,24 @@ function validateTransformParams(
       };
     }
     params.sequence_order = raw.sequence_order;
+  }
+  if (raw.start_timestamp !== undefined && raw.start_timestamp !== null) {
+    if (typeof raw.start_timestamp !== 'string' || raw.start_timestamp.trim().length === 0) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.start_timestamp for ${context}: expected a non-empty ISO 8601 date, time, or timestamp string.`,
+      };
+    }
+    params.start_timestamp = raw.start_timestamp.trim();
+  }
+  if (raw.end_timestamp !== undefined && raw.end_timestamp !== null) {
+    if (typeof raw.end_timestamp !== 'string' || raw.end_timestamp.trim().length === 0) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.end_timestamp for ${context}: expected a non-empty ISO 8601 date, time, or timestamp string.`,
+      };
+    }
+    params.end_timestamp = raw.end_timestamp.trim();
   }
   return { ok: true, value: Object.keys(params).length > 0 ? params : null };
 }

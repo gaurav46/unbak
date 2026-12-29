@@ -24,27 +24,42 @@ import type {
   TransformParams,
 } from '../api/types';
 import {
+  DEFAULT_FAKE_EMAIL_DOMAIN,
   defaultCustomCategories,
   FAKE_KINDS,
   formatFakeKind,
+  isEmailFakeKind,
+  MAX_EMAIL_DOMAIN_LEN,
   SIMPLE_CAST_TYPES,
+  validateEmailDomain,
   validateFindAndReplaceParams,
+  validateRandomTimestampBounds,
   validateSequenceGroupName,
 } from '../lib/transformParams';
+import { TriangleExclamationPoint } from 'lucide-react';
 import {
   DEFAULT_CATEGORICAL_DP_EPSILON,
   DEFAULT_CATEGORICAL_DP_MIN_CATEGORY_COUNT,
+  DEFAULT_CONTINUOUS_DP_EPSILON,
+  DEFAULT_CONTINUOUS_DP_MIN_PARTITION_SIZE,
   getEventTimestampsPartitionColumnBlockReason,
   MAX_CATEGORICAL_DP_EPSILON,
   MAX_CATEGORICAL_DP_MIN_CATEGORY_COUNT,
+  MAX_CONTINUOUS_DP_EPSILON,
+  MAX_CONTINUOUS_DP_MIN_PARTITION_SIZE,
   MAX_LOWER_ENV_CATEGORICAL_DP_EPSILON,
+  MAX_LOWER_ENV_CONTINUOUS_DP_EPSILON,
   MIN_CATEGORICAL_DP_EPSILON,
   MIN_CATEGORICAL_DP_MIN_CATEGORY_COUNT,
+  MIN_CONTINUOUS_DP_EPSILON,
+  MIN_CONTINUOUS_DP_MIN_PARTITION_SIZE,
   MIN_LOWER_ENV_CATEGORICAL_DP_MIN_CATEGORY_COUNT,
+  MIN_LOWER_ENV_CONTINUOUS_DP_MIN_PARTITION_SIZE,
 } from '../lib/lowerEnvGuardrails';
 import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import {
   Checkbox,
+  ClearableTextInput,
   FieldError,
   FormField,
   Select,
@@ -318,6 +333,8 @@ export interface LeafTransformParamsEditorProps {
   extraFakeContent?: ReactNode;
   /** Optional extra content rendered inside the `continuous` section (e.g., top-level link group controls). */
   extraContinuousContent?: ReactNode;
+  /** Reports invalid live numeric drafts for `continuous` transforms (e.g. non-finite or unparseable values that are not yet committed to `params`). */
+  onContinuousDraftErrorChange?: (error: string | null) => void;
   /** Optional ref populated with a flush callback that resolves & clears pending numeric drafts. */
   flushRef?: RefObject<(() => TransformParams | null) | null>;
   /** All columns in the current table (including hidden/catalog columns) for `consistent_with` and `partition_by` selection. */
@@ -343,6 +360,7 @@ interface ConsistentWithSelectorProps {
     | 'continuous'
     | 'custom_categorical'
     | 'random_number'
+    | 'random_timestamp'
     | 'date_shift'
     | 'fake'
     | 'event_timestamps';
@@ -378,13 +396,15 @@ function ConsistentWithSelector({
         ? 'deterministic continuous samples'
         : action === 'random_number'
           ? 'deterministic random numbers'
-          : action === 'date_shift'
-            ? 'deterministic date shift'
-            : action === 'fake'
-              ? 'deterministic fake values'
-              : action === 'event_timestamps'
-                ? 'deterministic event timestamps'
-                : 'deterministic output';
+          : action === 'random_timestamp'
+            ? 'deterministic random timestamps'
+            : action === 'date_shift'
+              ? 'deterministic date shift'
+              : action === 'fake'
+                ? 'deterministic fake values'
+                : action === 'event_timestamps'
+                  ? 'deterministic event timestamps'
+                  : 'deterministic output';
 
   return (
     <div
@@ -638,6 +658,8 @@ interface FlushLeafTransformDraftsInput {
   seqStepDraft: NumericDraft | null;
   randMinDraft: NumericDraft | null;
   randMaxDraft: NumericDraft | null;
+  randTsStartDraft: NumericDraft | null;
+  randTsEndDraft: NumericDraft | null;
   sequenceGroupDraft: NumericDraft | null;
   sequenceOrderDraft: NumericDraft | null;
 }
@@ -683,6 +705,8 @@ function computeFlushedLeafTransformParams({
   seqStepDraft,
   randMinDraft,
   randMaxDraft,
+  randTsStartDraft,
+  randTsEndDraft,
   sequenceGroupDraft,
   sequenceOrderDraft,
 }: FlushLeafTransformDraftsInput): TransformParams | null {
@@ -860,6 +884,21 @@ function computeFlushedLeafTransformParams({
     }
   }
 
+  if (action === 'random_timestamp') {
+    if (randTsStartDraft && randTsStartDraft.source === fullDraftSourceKey) {
+      const trimmed = randTsStartDraft.value.trim();
+      if (trimmed.length > 0 && trimmed !== params?.start_timestamp) {
+        nextParams = { ...nextParams, start_timestamp: trimmed };
+      }
+    }
+    if (randTsEndDraft && randTsEndDraft.source === fullDraftSourceKey) {
+      const trimmed = randTsEndDraft.value.trim();
+      if (trimmed.length > 0 && trimmed !== params?.end_timestamp) {
+        nextParams = { ...nextParams, end_timestamp: trimmed };
+      }
+    }
+  }
+
   if (
     (action === 'categorical' || action === 'continuous' || action === 'event_timestamps') &&
     maxPartitionsDraft &&
@@ -951,7 +990,7 @@ function computeFlushedLeafTransformParams({
         nextParams = clearOptionalParam(nextParams, 'epsilon');
       } else {
         const parsed = parseFiniteNumberDraft(trimmed);
-        if (parsed !== null && parsed >= 0.1 && parsed <= 10.0 && parsed !== params?.epsilon) {
+        if (parsed !== null && parsed !== params?.epsilon) {
           nextParams = { ...nextParams, epsilon: parsed };
         }
       }
@@ -965,13 +1004,8 @@ function computeFlushedLeafTransformParams({
       if (!trimmed) {
         nextParams = clearOptionalParam(nextParams, 'min_partition_size');
       } else {
-        const parsed = parseIntegerDraft(trimmed);
-        if (
-          parsed !== null &&
-          parsed >= 2 &&
-          parsed <= 10000 &&
-          parsed !== params?.min_partition_size
-        ) {
+        const parsed = parseFiniteNumberDraft(trimmed);
+        if (parsed !== null && parsed !== params?.min_partition_size) {
           nextParams = { ...nextParams, min_partition_size: parsed };
         }
       }
@@ -1015,6 +1049,7 @@ export function LeafTransformParamsEditor({
   onChange,
   extraFakeContent,
   extraContinuousContent,
+  onContinuousDraftErrorChange,
   flushRef,
   tableColumns = [],
   currentColumnName,
@@ -1045,13 +1080,18 @@ export function LeafTransformParamsEditor({
   const [seqStepDraft, setSeqStepDraft] = useState<NumericDraft | null>(null);
   const [randMinDraft, setRandMinDraft] = useState<NumericDraft | null>(null);
   const [randMaxDraft, setRandMaxDraft] = useState<NumericDraft | null>(null);
+  const [randTsStartDraft, setRandTsStartDraft] = useState<NumericDraft | null>(null);
+  const [randTsEndDraft, setRandTsEndDraft] = useState<NumericDraft | null>(null);
   const [sequenceGroupDraft, setSequenceGroupDraft] = useState<NumericDraft | null>(null);
   const [sequenceOrderDraft, setSequenceOrderDraft] = useState<NumericDraft | null>(null);
+  const [emailDomainDraft, setEmailDomainDraft] = useState<NumericDraft | null>(null);
   const editorIdPrefix = useId();
+  const emailDomainInputId = useId();
   const noiseModeLabelId = useId();
   const noiseBoundsErrorId = useId();
   const seqErrorId = useId();
   const randBoundsErrorId = useId();
+  const randTsBoundsErrorId = useId();
   const noiseModeRadioRefs = useRef<Map<NoiseMode, HTMLButtonElement>>(new Map());
   const firstCategoryValueInputRef = useRef<HTMLInputElement | null>(null);
   const addCategoryValueBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -1176,6 +1216,35 @@ export function LeafTransformParamsEditor({
       : params?.max !== undefined && params?.max !== null
         ? String(params.max)
         : '';
+  const continuousLiveDraftError = (() => {
+    if (action !== 'continuous') return null;
+    const dpEnabled = Boolean(params?.differential_privacy);
+    const trimmedEpsilon = displayedContinuousEpsilon.trim();
+    if (dpEnabled && trimmedEpsilon !== '' && parseFiniteNumberDraft(trimmedEpsilon) === null) {
+      return `Epsilon must be a finite number between ${MIN_CONTINUOUS_DP_EPSILON} and ${MAX_CONTINUOUS_DP_EPSILON}.`;
+    }
+    const trimmedMinPart = displayedContinuousMinPartitionSize.trim();
+    if (dpEnabled && trimmedMinPart !== '' && parseIntegerDraft(trimmedMinPart) === null) {
+      return `Min partition size must be a whole number between ${MIN_CONTINUOUS_DP_MIN_PARTITION_SIZE} and ${MAX_CONTINUOUS_DP_MIN_PARTITION_SIZE}.`;
+    }
+    const trimmedMin = displayedContinuousMin.trim();
+    if (trimmedMin !== '' && parseFiniteNumberDraft(trimmedMin) === null) {
+      return 'Min bound must be a finite number.';
+    }
+    const trimmedMax = displayedContinuousMax.trim();
+    if (trimmedMax !== '' && parseFiniteNumberDraft(trimmedMax) === null) {
+      return 'Max bound must be a finite number.';
+    }
+    return null;
+  })();
+  useEffect(() => {
+    onContinuousDraftErrorChange?.(continuousLiveDraftError);
+  }, [onContinuousDraftErrorChange, continuousLiveDraftError]);
+  useEffect(() => {
+    return () => {
+      onContinuousDraftErrorChange?.(null);
+    };
+  }, [onContinuousDraftErrorChange]);
   const displayedDpEpsilon =
     dpEpsilonDraft && dpEpsilonDraft.source === fullDraftSourceKey
       ? dpEpsilonDraft.value
@@ -1216,6 +1285,14 @@ export function LeafTransformParamsEditor({
       : params?.max !== undefined && params?.max !== null
         ? String(params.max)
         : '';
+  const displayedRandTsStart =
+    randTsStartDraft && randTsStartDraft.source === fullDraftSourceKey
+      ? randTsStartDraft.value
+      : (params?.start_timestamp ?? '');
+  const displayedRandTsEnd =
+    randTsEndDraft && randTsEndDraft.source === fullDraftSourceKey
+      ? randTsEndDraft.value
+      : (params?.end_timestamp ?? '');
   const displayedSequenceGroup =
     sequenceGroupDraft && sequenceGroupDraft.source === fullDraftSourceKey
       ? sequenceGroupDraft.value
@@ -1262,6 +1339,8 @@ export function LeafTransformParamsEditor({
         seqStepDraft,
         randMinDraft,
         randMaxDraft,
+        randTsStartDraft,
+        randTsEndDraft,
         sequenceGroupDraft,
         sequenceOrderDraft,
       });
@@ -1288,6 +1367,8 @@ export function LeafTransformParamsEditor({
       setSeqStepDraft(null);
       setRandMinDraft(null);
       setRandMaxDraft(null);
+      setRandTsStartDraft(null);
+      setRandTsEndDraft(null);
       setSequenceGroupDraft(null);
       setSequenceOrderDraft(null);
 
@@ -1322,6 +1403,8 @@ export function LeafTransformParamsEditor({
     seqStepDraft,
     randMinDraft,
     randMaxDraft,
+    randTsStartDraft,
+    randTsEndDraft,
     maxPartitionsDraft,
     continuousEpsilonDraft,
     continuousMinPartitionSizeDraft,
@@ -1484,6 +1567,23 @@ export function LeafTransformParamsEditor({
   }
 
   if (action === 'fake') {
+    const showEmailDomain = isEmailFakeKind(params?.kind);
+    const activeInvalidEmailDomain =
+      emailDomainDraft !== null && emailDomainDraft.source === fullDraftSourceKey
+        ? emailDomainDraft.value
+        : null;
+    const emailDomainInputValue = activeInvalidEmailDomain ?? params?.email_domain ?? '';
+    const emailDomainError =
+      activeInvalidEmailDomain !== null
+        ? validateEmailDomain(activeInvalidEmailDomain)
+        : params?.email_domain
+          ? validateEmailDomain(params.email_domain)
+          : null;
+    const emailDomainHelperText =
+      params?.kind === 'unique_email'
+        ? `Generates deterministic UUID usernames safe for UNIQUE constraints. Leave blank for ${DEFAULT_FAKE_EMAIL_DOMAIN}.`
+        : `Leave blank for ${DEFAULT_FAKE_EMAIL_DOMAIN}.`;
+
     return (
       <div className="space-y-3">
         <div className="space-y-1.5">
@@ -1494,14 +1594,26 @@ export function LeafTransformParamsEditor({
               value={params?.kind ?? ''}
               onChange={(e) => {
                 const nextKind = e.target.value ? (e.target.value as FakeKind) : undefined;
-                if (compact && !nextKind && !params?.link_group) {
+                const nextEmailDomain = isEmailFakeKind(nextKind)
+                  ? params?.email_domain
+                  : undefined;
+                if (!isEmailFakeKind(nextKind)) {
+                  setEmailDomainDraft(null);
+                }
+                if (compact && !nextKind && !params?.link_group && !nextEmailDomain) {
                   onChange(null);
                   return;
                 }
-                onChange({
+                const next: TransformParams = {
                   ...params,
                   kind: nextKind,
-                });
+                };
+                if (nextEmailDomain) {
+                  next.email_domain = nextEmailDomain;
+                } else {
+                  delete next.email_domain;
+                }
+                onChange(next);
               }}
               className={selectClass}
             >
@@ -1516,6 +1628,62 @@ export function LeafTransformParamsEditor({
             </Select>
           </label>
         </div>
+        {showEmailDomain && (
+          <div className="space-y-1.5">
+            <FormField
+              id={emailDomainInputId}
+              label="Email domain"
+              error={emailDomainError}
+              hint={!emailDomainError ? emailDomainHelperText : undefined}
+              className="space-y-1"
+            >
+              {(controlProps) => (
+                <ClearableTextInput
+                  {...controlProps}
+                  disabled={!editable}
+                  value={emailDomainInputValue}
+                  maxLength={MAX_EMAIL_DOMAIN_LEN}
+                  placeholder={DEFAULT_FAKE_EMAIL_DOMAIN}
+                  clearLabel="Clear email domain"
+                  clearButtonContent="Clear"
+                  containerClassName="mt-1"
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    const trimmed = raw.trim();
+                    if (!trimmed) {
+                      setEmailDomainDraft(null);
+                      const next: TransformParams = { ...params };
+                      delete next.email_domain;
+                      onChange(next);
+                      return;
+                    }
+                    if (validateEmailDomain(trimmed) === null) {
+                      setEmailDomainDraft(null);
+                      onChange({ ...params, email_domain: trimmed.toLowerCase() });
+                    } else {
+                      setEmailDomainDraft({
+                        source: fullDraftSourceKey,
+                        value: raw,
+                      });
+                    }
+                  }}
+                  onClear={() => {
+                    setEmailDomainDraft(null);
+                    const next: TransformParams = { ...params };
+                    delete next.email_domain;
+                    onChange(next);
+                  }}
+                  className={
+                    compact
+                      ? 'rounded-md px-2 py-1 font-mono text-xs'
+                      : 'rounded-md px-2.5 py-1.5 font-mono text-xs'
+                  }
+                  clearButtonClassName="rounded-md"
+                />
+              )}
+            </FormField>
+          </div>
+        )}
         {extraFakeContent}
         <ConsistentWithField
           action="fake"
@@ -2714,6 +2882,7 @@ export function LeafTransformParamsEditor({
             selectClassName={selectClass}
             showOptionalBadge
             helperText="Resamples within each unique tuple of sibling Keep, Categorical, or hidden columns."
+            errorTestId="categorical-partition-by-error"
             onAddColumn={handleAddPartitionColumn}
             onRemoveColumn={handleRemovePartitionColumn}
           />
@@ -2810,22 +2979,33 @@ export function LeafTransformParamsEditor({
 
     const trimmedEpsilon = displayedContinuousEpsilon.trim();
     const parsedEpsilon = parseFiniteNumberDraft(displayedContinuousEpsilon);
-    const epsilonError =
-      dpEnabled &&
-      trimmedEpsilon !== '' &&
-      (parsedEpsilon === null || parsedEpsilon < 0.1 || parsedEpsilon > 10.0)
-        ? 'Epsilon must be a finite number between 0.1 and 10.'
-        : null;
+    const epsilonError = !dpEnabled
+      ? null
+      : trimmedEpsilon !== '' &&
+          (parsedEpsilon === null ||
+            parsedEpsilon < MIN_CONTINUOUS_DP_EPSILON ||
+            parsedEpsilon > MAX_CONTINUOUS_DP_EPSILON)
+        ? `Epsilon must be a finite number between ${MIN_CONTINUOUS_DP_EPSILON} and ${MAX_CONTINUOUS_DP_EPSILON}.`
+        : isLowerEnvPhiDirect &&
+            (parsedEpsilon ?? DEFAULT_CONTINUOUS_DP_EPSILON) > MAX_LOWER_ENV_CONTINUOUS_DP_EPSILON
+          ? `Lower-env PHI requires epsilon <= ${MAX_LOWER_ENV_CONTINUOUS_DP_EPSILON}.`
+          : null;
     const epsilonErrorId = `${editorIdPrefix}-continuous-epsilon-error`;
 
     const trimmedMinPartSize = displayedContinuousMinPartitionSize.trim();
     const parsedMinPartSize = parseIntegerDraft(displayedContinuousMinPartitionSize);
-    const minPartSizeError =
-      dpEnabled &&
-      trimmedMinPartSize !== '' &&
-      (parsedMinPartSize === null || parsedMinPartSize < 2 || parsedMinPartSize > 10000)
-        ? 'Min partition size must be a whole number between 2 and 10000.'
-        : null;
+    const minPartSizeError = !dpEnabled
+      ? null
+      : trimmedMinPartSize !== '' &&
+          (parsedMinPartSize === null ||
+            parsedMinPartSize < MIN_CONTINUOUS_DP_MIN_PARTITION_SIZE ||
+            parsedMinPartSize > MAX_CONTINUOUS_DP_MIN_PARTITION_SIZE)
+        ? `Min partition size must be a whole number between ${MIN_CONTINUOUS_DP_MIN_PARTITION_SIZE} and ${MAX_CONTINUOUS_DP_MIN_PARTITION_SIZE}.`
+        : isLowerEnvPhiDirect &&
+            (parsedMinPartSize ?? DEFAULT_CONTINUOUS_DP_MIN_PARTITION_SIZE) <
+              MIN_LOWER_ENV_CONTINUOUS_DP_MIN_PARTITION_SIZE
+          ? `Lower-env PHI requires min partition size >= ${MIN_LOWER_ENV_CONTINUOUS_DP_MIN_PARTITION_SIZE}.`
+          : null;
     const minPartSizeErrorId = `${editorIdPrefix}-continuous-min-part-size-error`;
 
     const trimmedMin = displayedContinuousMin.trim();
@@ -2847,12 +3027,22 @@ export function LeafTransformParamsEditor({
       boundsError = 'Min bound must be strictly less than max bound.';
     } else if (dpEnabled && (trimmedMin === '' || trimmedMax === '')) {
       boundsError = 'Differential privacy requires finite min clip and max clip bounds.';
+    } else if (
+      dpEnabled &&
+      parsedMin !== null &&
+      parsedMax !== null &&
+      (!Number.isFinite(parsedMax - parsedMin) ||
+        !Number.isFinite((parsedMax - parsedMin) * (parsedMax - parsedMin)))
+    ) {
+      boundsError = 'Clip bound span (max - min) overflows finite DP sensitivity.';
     }
     const boundsErrorId = `${editorIdPrefix}-continuous-bounds-error`;
     const dpSwitchId = `${editorIdPrefix}-continuous-dp-switch`;
 
     const handleToggleDp = () => {
       if (!editable) return;
+      setContinuousEpsilonDraft(null);
+      setContinuousMinPartitionSizeDraft(null);
       if (dpEnabled) {
         const next: TransformParams = { ...params };
         delete next.differential_privacy;
@@ -2863,8 +3053,9 @@ export function LeafTransformParamsEditor({
         onChange({
           ...params,
           differential_privacy: true,
-          epsilon: params?.epsilon ?? 1.0,
-          min_partition_size: params?.min_partition_size ?? 25,
+          epsilon: params?.epsilon ?? DEFAULT_CONTINUOUS_DP_EPSILON,
+          min_partition_size:
+            params?.min_partition_size ?? DEFAULT_CONTINUOUS_DP_MIN_PARTITION_SIZE,
         });
       }
     };
@@ -2893,6 +3084,7 @@ export function LeafTransformParamsEditor({
               selectId={`${editorIdPrefix}-continuous-partition-by-add`}
               labelClassName={labelClass}
               selectClassName={selectClass}
+              errorTestId="continuous-partition-by-error"
               onAddColumn={handleAddPartitionColumn}
               onRemoveColumn={handleRemovePartitionColumn}
             />
@@ -2926,6 +3118,20 @@ export function LeafTransformParamsEditor({
             />
           </div>
 
+          {isLowerEnvPhiDirect && (
+            <div className="flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50/90 px-2.5 py-2 text-[11px] leading-snug text-amber-950">
+              <TriangleExclamationPoint
+                className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
+                aria-hidden="true"
+              />
+              <p>
+                Lower-env PHI guardrail: requires epsilon &lt;={' '}
+                {MAX_LOWER_ENV_CONTINUOUS_DP_EPSILON.toFixed(1)}, min partition size &gt;={' '}
+                {MIN_LOWER_ENV_CONTINUOUS_DP_MIN_PARTITION_SIZE}, and finite min/max clip bounds.
+              </p>
+            </div>
+          )}
+
           {dpEnabled && (
             <div className={compact ? 'space-y-2' : 'grid grid-cols-1 gap-3 sm:grid-cols-2'}>
               <div>
@@ -2937,9 +3143,13 @@ export function LeafTransformParamsEditor({
                     aria-describedby={epsilonError ? epsilonErrorId : undefined}
                     type="number"
                     step="any"
-                    min={0.1}
-                    max={10}
-                    placeholder="1.0"
+                    min={MIN_CONTINUOUS_DP_EPSILON}
+                    max={
+                      isLowerEnvPhiDirect
+                        ? MAX_LOWER_ENV_CONTINUOUS_DP_EPSILON
+                        : MAX_CONTINUOUS_DP_EPSILON
+                    }
+                    placeholder={DEFAULT_CONTINUOUS_DP_EPSILON.toFixed(1)}
                     value={displayedContinuousEpsilon}
                     onChange={(e) => {
                       const raw = e.target.value;
@@ -2952,7 +3162,7 @@ export function LeafTransformParamsEditor({
                         return;
                       }
                       const parsed = parseFiniteNumberDraft(trimmed);
-                      if (parsed !== null && parsed >= 0.1 && parsed <= 10.0) {
+                      if (parsed !== null) {
                         onChange({ ...params, epsilon: parsed });
                       }
                     }}
@@ -2963,7 +3173,7 @@ export function LeafTransformParamsEditor({
                         return;
                       }
                       const parsed = parseFiniteNumberDraft(trimmed);
-                      if (parsed !== null && parsed >= 0.1 && parsed <= 10.0) {
+                      if (parsed !== null) {
                         setContinuousEpsilonDraft(null);
                         if (parsed !== params?.epsilon) {
                           onChange({ ...params, epsilon: parsed });
@@ -2992,9 +3202,13 @@ export function LeafTransformParamsEditor({
                     invalid={Boolean(minPartSizeError)}
                     aria-describedby={minPartSizeError ? minPartSizeErrorId : undefined}
                     type="number"
-                    min={2}
-                    max={10000}
-                    placeholder="25"
+                    min={
+                      isLowerEnvPhiDirect
+                        ? MIN_LOWER_ENV_CONTINUOUS_DP_MIN_PARTITION_SIZE
+                        : MIN_CONTINUOUS_DP_MIN_PARTITION_SIZE
+                    }
+                    max={MAX_CONTINUOUS_DP_MIN_PARTITION_SIZE}
+                    placeholder={String(DEFAULT_CONTINUOUS_DP_MIN_PARTITION_SIZE)}
                     value={displayedContinuousMinPartitionSize}
                     onChange={(e) => {
                       const raw = e.target.value;
@@ -3009,8 +3223,8 @@ export function LeafTransformParamsEditor({
                         onChange(Object.keys(next).length > 0 ? next : null);
                         return;
                       }
-                      const parsed = parseIntegerDraft(trimmed);
-                      if (parsed !== null && parsed >= 2 && parsed <= 10000) {
+                      const parsed = parseFiniteNumberDraft(trimmed);
+                      if (parsed !== null) {
                         onChange({ ...params, min_partition_size: parsed });
                       }
                     }}
@@ -3020,8 +3234,8 @@ export function LeafTransformParamsEditor({
                         setContinuousMinPartitionSizeDraft(null);
                         return;
                       }
-                      const parsed = parseIntegerDraft(trimmed);
-                      if (parsed !== null && parsed >= 2 && parsed <= 10000) {
+                      const parsed = parseFiniteNumberDraft(trimmed);
+                      if (parsed !== null) {
                         setContinuousMinPartitionSizeDraft(null);
                         if (parsed !== params?.min_partition_size) {
                           onChange({ ...params, min_partition_size: parsed });
@@ -3698,6 +3912,123 @@ export function LeafTransformParamsEditor({
         )}
         <ConsistentControlSection
           action="random_number"
+          params={params}
+          compact={compact}
+          compactLabel="Consistent (keyed)"
+          fullLabel="Consistent output (keyed)"
+          tableColumns={tableColumns}
+          currentColumnName={currentColumnName}
+          editable={editable}
+          onChange={onChange}
+        />
+        <PreserveNullsCheckbox
+          params={params}
+          compact={compact}
+          editable={editable}
+          onChange={onChange}
+        />
+      </div>
+    );
+  }
+
+  if (action === 'random_timestamp') {
+    const boundsError = validateRandomTimestampBounds(displayedRandTsStart, displayedRandTsEnd);
+    const tsInputClass = compact
+      ? 'mt-1 w-full rounded-md bg-white px-1.5 py-1 text-[11px] font-mono'
+      : 'mt-1 w-full rounded-md px-2 py-1.5 text-[11px] font-mono';
+
+    return (
+      <div className={compact ? 'space-y-2' : 'space-y-3'}>
+        {!compact && (
+          <div className="flex items-start gap-2 rounded-lg border border-emerald-200/80 bg-emerald-50/60 px-3 py-2 text-xs text-emerald-900">
+            <span aria-hidden="true" className="mt-0.5 text-emerald-600">
+              ✓
+            </span>
+            <span>Data-free generator permitted on sensitive lower-env columns.</span>
+          </div>
+        )}
+        <div className="space-y-1">
+          <div className="grid grid-cols-2 gap-2">
+            <label className={labelClass}>
+              Start (inclusive)
+              <TextInput
+                disabled={!editable}
+                invalid={Boolean(boundsError)}
+                aria-describedby={boundsError ? randTsBoundsErrorId : undefined}
+                type="text"
+                placeholder="2024-01-01T00:00:00Z"
+                value={displayedRandTsStart}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setRandTsStartDraft({ source: fullDraftSourceKey, value: raw });
+                  const trimmed = raw.trim();
+                  if (trimmed.length > 0 && trimmed !== params?.start_timestamp) {
+                    onChange({
+                      ...params,
+                      start_timestamp: trimmed,
+                    });
+                  }
+                }}
+                onBlur={() => {
+                  const trimmed = displayedRandTsStart.trim();
+                  if (trimmed.length > 0) {
+                    setRandTsStartDraft(null);
+                    if (trimmed !== params?.start_timestamp) {
+                      onChange({
+                        ...params,
+                        start_timestamp: trimmed,
+                      });
+                    }
+                  }
+                }}
+                className={tsInputClass}
+              />
+            </label>
+            <label className={labelClass}>
+              End (exclusive)
+              <TextInput
+                disabled={!editable}
+                invalid={Boolean(boundsError)}
+                aria-describedby={boundsError ? randTsBoundsErrorId : undefined}
+                type="text"
+                placeholder="2026-01-01T00:00:00Z"
+                value={displayedRandTsEnd}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setRandTsEndDraft({ source: fullDraftSourceKey, value: raw });
+                  const trimmed = raw.trim();
+                  if (trimmed.length > 0 && trimmed !== params?.end_timestamp) {
+                    onChange({
+                      ...params,
+                      end_timestamp: trimmed,
+                    });
+                  }
+                }}
+                onBlur={() => {
+                  const trimmed = displayedRandTsEnd.trim();
+                  if (trimmed.length > 0) {
+                    setRandTsEndDraft(null);
+                    if (trimmed !== params?.end_timestamp) {
+                      onChange({
+                        ...params,
+                        end_timestamp: trimmed,
+                      });
+                    }
+                  }
+                }}
+                className={tsInputClass}
+              />
+            </label>
+          </div>
+          <FieldError id={randTsBoundsErrorId} error={boundsError} live="polite" />
+        </div>
+        {!compact && (
+          <p className="text-[11px] text-slate-500 leading-snug">
+            Auto-adapts to Date, Time, or Timestamp column precision.
+          </p>
+        )}
+        <ConsistentControlSection
+          action="random_timestamp"
           params={params}
           compact={compact}
           compactLabel="Consistent (keyed)"

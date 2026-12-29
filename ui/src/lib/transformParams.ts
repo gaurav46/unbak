@@ -22,11 +22,60 @@ import type {
 } from '../api/types';
 
 export const MAX_LINK_GROUP_LEN = 64;
+export const MAX_EMAIL_DOMAIN_LEN = 253;
+export const DEFAULT_FAKE_EMAIL_DOMAIN = 'synthetic.invalid';
 
 const LINK_GROUP_PATTERN = /^[A-Za-z0-9_-]+$/;
+const EMAIL_DOMAIN_LABEL_PATTERN = /^[a-z0-9-]+$/;
+const EMAIL_DOMAIN_TLD_PATTERN = /^[a-z]{2,}$/;
 
 /**
- * Validate a `fake` transform `link_group` name.
+ * Return `true` when the given fake kind supports a custom `email_domain`.
+ */
+export function isEmailFakeKind(kind: FakeKind | null | undefined): boolean {
+  return kind === 'email' || kind === 'unique_email';
+}
+
+/**
+ * Validate a `fake` transform `email_domain` DNS hostname.
+ * Returns `null` when valid, or an actionable error message when invalid.
+ */
+export function validateEmailDomain(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return 'Email domain must be non-empty.';
+  }
+  if (trimmed.length > MAX_EMAIL_DOMAIN_LEN) {
+    return `Email domain must be at most ${MAX_EMAIL_DOMAIN_LEN} characters.`;
+  }
+  if (/[^\x20-\x7e]/.test(trimmed)) {
+    return 'Email domain must be a valid ASCII DNS hostname.';
+  }
+  const normalized = trimmed.toLowerCase();
+  const labels = normalized.split('.');
+  for (const label of labels) {
+    if (!label) {
+      return 'Email domain must not contain empty labels.';
+    }
+    if (label.length > 63) {
+      return 'Email domain labels must be at most 63 characters.';
+    }
+    if (label.startsWith('-') || label.endsWith('-')) {
+      return 'Email domain labels must not start or end with a hyphen.';
+    }
+    if (!EMAIL_DOMAIN_LABEL_PATTERN.test(label)) {
+      return 'Email domain may only contain ASCII letters, digits, hyphens, and dots.';
+    }
+  }
+  const lastLabel = labels.at(-1) ?? '';
+  if (labels.length < 2 || !EMAIL_DOMAIN_TLD_PATTERN.test(lastLabel)) {
+    return 'Email domain must be a valid DNS hostname with a top-level domain (e.g. qa.example.test).';
+  }
+  return null;
+}
+
+/**
+ * Validate a `fake` or `continuous` transform `link_group` name.
  * Returns `null` when valid, or an actionable error message when invalid.
  */
 export function validateLinkGroupName(raw: string): string | null {
@@ -41,6 +90,218 @@ export function validateLinkGroupName(raw: string): string | null {
     return 'Link group may only contain ASCII letters, numbers, underscores, and hyphens.';
   }
   return null;
+}
+
+export const DEFAULT_GEO_GRID_SIZE_KM = 4.9;
+export const MIN_GEO_GRID_SIZE_KM = 0.01;
+export const MAX_GEO_GRID_SIZE_KM = 1000;
+export const DEFAULT_GEO_MIN_CELL_COUNT = 15;
+export const MIN_LOWER_ENV_GEO_CELL_COUNT = 15;
+export const MAX_GEO_MIN_CELL_COUNT = 100_000;
+
+/**
+ * Validate a `geo` `geo_group` name.
+ * Returns `null` when valid, or an actionable error message when invalid.
+ */
+export function validateGeoGroupName(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return 'Geo group must be non-empty.';
+  }
+  if (trimmed.length > MAX_LINK_GROUP_LEN) {
+    return `Geo group must be at most ${MAX_LINK_GROUP_LEN} characters.`;
+  }
+  if (!LINK_GROUP_PATTERN.test(trimmed)) {
+    return 'Geo group may only contain ASCII letters, numbers, underscores, and hyphens.';
+  }
+  return null;
+}
+
+export type ContinuousLinkGroupMismatchField =
+  | 'partition_by'
+  | 'differential_privacy'
+  | 'epsilon'
+  | 'min_partition_size'
+  | 'consistent'
+  | 'key_name'
+  | 'consistent_with';
+
+export interface LinkGroupCrossActionCollision {
+  linkGroup: string;
+  fakeColumns: string[];
+  continuousColumns: string[];
+  message: string;
+}
+
+export interface ContinuousLinkGroupMismatch {
+  linkGroup: string;
+  column: string;
+  otherColumn: string;
+  mismatchedFields: ContinuousLinkGroupMismatchField[];
+}
+
+export interface TableLinkGroupConflictEntry {
+  crossActionCollision: LinkGroupCrossActionCollision | null;
+  continuousMismatches: ContinuousLinkGroupMismatch[];
+}
+
+export interface TableLinkGroupConflictResult {
+  crossActionCollisions: LinkGroupCrossActionCollision[];
+  continuousMismatches: ContinuousLinkGroupMismatch[];
+  byLinkGroup: Record<string, TableLinkGroupConflictEntry>;
+}
+
+interface NormalizedContinuousLinkSettings {
+  partitionBy: string[];
+  differentialPrivacy: boolean;
+  epsilon: number | null;
+  minPartitionSize: number | null;
+  consistent: boolean;
+  keyName: string | null;
+  consistentWith: string | null;
+}
+
+function normalizeContinuousLinkSettings(col: PolicyColumnRule): NormalizedContinuousLinkSettings {
+  const params = col.transform_params;
+  const partitionBy = (params?.partition_by ?? [])
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  return {
+    partitionBy,
+    differentialPrivacy: params?.differential_privacy === true,
+    epsilon: params?.epsilon ?? null,
+    minPartitionSize: params?.min_partition_size ?? null,
+    consistent: params?.consistent === true,
+    keyName: col.key_name?.trim() || null,
+    consistentWith: params?.consistent_with?.trim() || null,
+  };
+}
+
+function stringArraysEqual(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function diffContinuousLinkSettings(
+  a: NormalizedContinuousLinkSettings,
+  b: NormalizedContinuousLinkSettings,
+): ContinuousLinkGroupMismatchField[] {
+  const mismatched: ContinuousLinkGroupMismatchField[] = [];
+  if (!stringArraysEqual(a.partitionBy, b.partitionBy)) {
+    mismatched.push('partition_by');
+  }
+  if (a.differentialPrivacy !== b.differentialPrivacy) {
+    mismatched.push('differential_privacy');
+  }
+  if (a.epsilon !== b.epsilon) {
+    mismatched.push('epsilon');
+  }
+  if (a.minPartitionSize !== b.minPartitionSize) {
+    mismatched.push('min_partition_size');
+  }
+  if (a.consistent !== b.consistent) {
+    mismatched.push('consistent');
+  }
+  if (a.keyName !== b.keyName) {
+    mismatched.push('key_name');
+  }
+  if (a.consistentWith !== b.consistentWith) {
+    mismatched.push('consistent_with');
+  }
+  return mismatched;
+}
+
+/**
+ * Validate cross-column `link_group` conflicts within a single table rule.
+ * Mirrors `register_continuous_link_group` in `crates/unbak-policy/src/compiler.rs`
+ * and policy save validation in `crates/unbak-server/src/store.rs`:
+ * - detects cross-action collisions (`fake` mixed with `continuous`) as hard errors,
+ * - detects `continuous` parameter mismatches (`partition_by`, `differential_privacy`,
+ *   `epsilon`, `min_partition_size`, `consistent`, `key_name`, `consistent_with`)
+ *   between linked `continuous` columns (UI-side pre-check; `compiler.rs` also
+ *   enforces `entity_type` parity, bit-exact `f64::to_bits()` epsilon equality,
+ *   and conditional DP comparison when DP is enabled).
+ */
+export function validateTableLinkGroupConflicts(
+  columns: readonly PolicyColumnRule[],
+): TableLinkGroupConflictResult {
+  const grouped = new Map<string, { fake: PolicyColumnRule[]; continuous: PolicyColumnRule[] }>();
+
+  for (const col of columns) {
+    if (col.action !== 'fake' && col.action !== 'continuous') continue;
+    const group = col.transform_params?.link_group?.trim();
+    if (!group) continue;
+    let bucket = grouped.get(group);
+    if (!bucket) {
+      bucket = { fake: [], continuous: [] };
+      grouped.set(group, bucket);
+    }
+    if (col.action === 'fake') {
+      bucket.fake.push(col);
+    } else {
+      bucket.continuous.push(col);
+    }
+  }
+
+  const crossActionCollisions: LinkGroupCrossActionCollision[] = [];
+  const continuousMismatches: ContinuousLinkGroupMismatch[] = [];
+  const byLinkGroup: Record<string, TableLinkGroupConflictEntry> = {};
+
+  for (const [linkGroup, bucket] of grouped.entries()) {
+    let crossActionCollision: LinkGroupCrossActionCollision | null = null;
+    if (bucket.fake.length > 0 && bucket.continuous.length > 0) {
+      const fakeColumns = bucket.fake.map((c) => c.column);
+      const continuousColumns = bucket.continuous.map((c) => c.column);
+      crossActionCollision = {
+        linkGroup,
+        fakeColumns,
+        continuousColumns,
+        message: `Link group "${linkGroup}" cannot mix fake (${fakeColumns.join(', ')}) and continuous (${continuousColumns.join(', ')}) columns.`,
+      };
+      crossActionCollisions.push(crossActionCollision);
+    }
+
+    const groupMismatches: ContinuousLinkGroupMismatch[] = [];
+    if (bucket.continuous.length > 1) {
+      const normalized = bucket.continuous.map((col) => ({
+        column: col.column,
+        settings: normalizeContinuousLinkSettings(col),
+      }));
+      for (let i = 0; i < normalized.length; i += 1) {
+        const left = normalized[i]!;
+        for (let j = i + 1; j < normalized.length; j += 1) {
+          const right = normalized[j]!;
+          const mismatchedFields = diffContinuousLinkSettings(left.settings, right.settings);
+          if (mismatchedFields.length > 0) {
+            const entry: ContinuousLinkGroupMismatch = {
+              linkGroup,
+              column: left.column,
+              otherColumn: right.column,
+              mismatchedFields,
+            };
+            groupMismatches.push(entry);
+            continuousMismatches.push(entry);
+          }
+        }
+      }
+    }
+
+    if (crossActionCollision !== null || groupMismatches.length > 0) {
+      byLinkGroup[linkGroup] = {
+        crossActionCollision,
+        continuousMismatches: groupMismatches,
+      };
+    }
+  }
+
+  return {
+    crossActionCollisions,
+    continuousMismatches,
+    byLinkGroup,
+  };
 }
 
 /**
@@ -78,6 +339,7 @@ export const LEAF_COLUMN_ACTIONS: readonly ColumnAction[] = [
   'custom_categorical',
   'sequential_integer',
   'random_number',
+  'random_timestamp',
 ];
 
 /**
@@ -129,6 +391,8 @@ export function formatColumnActionLabel(action: ColumnAction): string {
       return 'Sequential integer';
     case 'random_number':
       return 'Random number';
+    case 'random_timestamp':
+      return 'Random timestamp';
     case 'template':
       return 'Template';
     case 'algebraic':
@@ -139,6 +403,8 @@ export function formatColumnActionLabel(action: ColumnAction): string {
       return 'Continuous';
     case 'event_timestamps':
       return 'Event Timestamps';
+    case 'geo':
+      return 'Geo';
     default: {
       const _exhaustive: never = action;
       return _exhaustive;
@@ -216,7 +482,8 @@ export function isLowerEnvLeafActionBlocked(
       action === 'noise' ||
       action === 'find_and_replace' ||
       action === 'categorical' ||
-      action === 'event_timestamps'
+      action === 'event_timestamps' ||
+      action === 'geo'
     );
   }
   if (label === 'phi.direct' || label === 'free_text_possible_phi') {
@@ -227,7 +494,8 @@ export function isLowerEnvLeafActionBlocked(
       action === 'noise' ||
       action === 'find_and_replace' ||
       action === 'categorical' ||
-      action === 'event_timestamps'
+      action === 'event_timestamps' ||
+      action === 'geo'
     );
   }
   return false;
@@ -738,6 +1006,140 @@ export function getFindAndReplaceValidationError(
   return null;
 }
 
+/** Maximum number of `csv_mask` `index_rules` entries (mirrors `MAX_CSV_INDEX_RULES`). */
+export const MAX_CSV_INDEX_RULES = 64;
+
+/** Exclusive upper bound for `csv_mask` field indices (`0..1023`, mirrors `MAX_CSV_FIELD_INDEX`). */
+export const MAX_CSV_FIELD_INDEX = 1024;
+
+export interface CsvMaskValidationResult {
+  delimiterError: string | null;
+  quoteError: string | null;
+  rulesError: string | null;
+  indexErrors: Record<number, string>;
+  firstInvalidIndexPos: number | null;
+  firstError: string | null;
+  valid: boolean;
+}
+
+function isCsvControlCharacter(ch: string): boolean {
+  return /^\p{Cc}$/u.test(ch);
+}
+
+/**
+ * Validate a `csv_mask` delimiter string matching `validate_csv_mask_params` in
+ * `crates/unbak-server/src/store.rs` and `validate_csv_mask_config` in
+ * `crates/unbak-policy/src/semi_structured.rs`:
+ * - requires exactly one Unicode scalar value,
+ * - allows tab (`\t`),
+ * - rejects all other control characters, carriage returns (`\r`), and newlines (`\n`).
+ */
+export function validateCsvDelimiter(delimiter: string): string | null {
+  const chars = [...delimiter];
+  if (chars.length !== 1) {
+    return 'Must be a single non-control character (or tab).';
+  }
+  const ch = chars[0]!;
+  if (ch !== '\t' && (isCsvControlCharacter(ch) || ch === '\r' || ch === '\n')) {
+    return 'Must be a single non-control character (or tab).';
+  }
+  return null;
+}
+
+/**
+ * Validate a `csv_mask` quote character string matching `validate_csv_mask_params` in
+ * `crates/unbak-server/src/store.rs` and `validate_csv_mask_config` in
+ * `crates/unbak-policy/src/semi_structured.rs`:
+ * - allows empty string (`""`) to disable CSV quoting,
+ * - otherwise requires exactly one non-control Unicode scalar value (rejecting `\t`, `\r`, `\n`,
+ *   and all other control characters),
+ * - rejects a quote character equal to `delimiter`.
+ */
+export function validateCsvQuoteChar(quoteChar: string, delimiter: string): string | null {
+  if (quoteChar === '') {
+    return null;
+  }
+  const chars = [...quoteChar];
+  if (chars.length !== 1) {
+    return 'Must be a single non-control character.';
+  }
+  const ch = chars[0]!;
+  if (isCsvControlCharacter(ch) || ch === '\r' || ch === '\n') {
+    return 'Must be a single non-control character.';
+  }
+  if (ch === delimiter) {
+    return 'Quote character must differ from delimiter.';
+  }
+  return null;
+}
+
+/**
+ * Validate `csv_mask` transform parameters matching server checks in
+ * `crates/unbak-server/src/store.rs:validate_csv_mask_params` and
+ * `crates/unbak-policy/src/semi_structured.rs`:
+ * - delimiter & quote character rules (including rejecting control chars and quote == delimiter),
+ * - non-empty rule coverage (`index_rules` non-empty or `default_rule` set) and max rule count,
+ * - field index integer bounds (`0..1023`), plus UI-only duplicate field index detection
+ *   (the Rust backend applies rules in order / last-write rather than rejecting duplicates).
+ */
+export function validateCsvMaskParams(params?: TransformParams | null): CsvMaskValidationResult {
+  const delimiter =
+    params?.delimiter === undefined || params?.delimiter === null ? ',' : params.delimiter;
+  const quoteChar =
+    params?.quote_char === undefined || params?.quote_char === null ? '"' : params.quote_char;
+
+  const delimiterError = validateCsvDelimiter(delimiter);
+  const quoteError = validateCsvQuoteChar(quoteChar, delimiter);
+
+  const indexRules = params?.index_rules ?? [];
+  const hasDefaultRule = Boolean(params?.default_rule);
+
+  let rulesError: string | null = null;
+  if (indexRules.length === 0 && !hasDefaultRule) {
+    rulesError = 'Add at least one field index rule or set a default rule.';
+  } else if (indexRules.length > MAX_CSV_INDEX_RULES) {
+    rulesError = `CSV mask supports at most ${MAX_CSV_INDEX_RULES} field index rules.`;
+  }
+
+  const indexCounts = new Map<number, number>();
+  for (const rule of indexRules) {
+    if (Number.isInteger(rule.index) && rule.index >= 0 && rule.index < MAX_CSV_FIELD_INDEX) {
+      indexCounts.set(rule.index, (indexCounts.get(rule.index) ?? 0) + 1);
+    }
+  }
+
+  const indexErrors: Record<number, string> = {};
+  let firstInvalidIndexPos: number | null = null;
+  for (let idx = 0; idx < indexRules.length; idx += 1) {
+    const rule = indexRules[idx]!;
+    if (!Number.isInteger(rule.index) || rule.index < 0 || rule.index >= MAX_CSV_FIELD_INDEX) {
+      indexErrors[idx] = `Field index must be an integer between 0 and ${MAX_CSV_FIELD_INDEX - 1}.`;
+      if (firstInvalidIndexPos === null) {
+        firstInvalidIndexPos = idx;
+      }
+    } else if ((indexCounts.get(rule.index) ?? 0) > 1) {
+      indexErrors[idx] = `Duplicate field index ${rule.index}.`;
+      if (firstInvalidIndexPos === null) {
+        firstInvalidIndexPos = idx;
+      }
+    }
+  }
+
+  const firstIndexError =
+    firstInvalidIndexPos !== null ? (indexErrors[firstInvalidIndexPos] ?? null) : null;
+  const firstError = delimiterError ?? quoteError ?? firstIndexError ?? rulesError;
+
+  return {
+    delimiterError,
+    quoteError,
+    rulesError,
+    indexErrors,
+    firstInvalidIndexPos,
+    firstError,
+    valid: firstError === null,
+  };
+}
+
 /**
  * Compile a Rust `regex` pattern into a JS `RegExp` for client-side live preview
  * highlighting, translating Rust inline flags and appending `extraFlags` (e.g. `'gd'`).
@@ -897,6 +1299,7 @@ export const FAKE_KINDS: readonly FakeKind[] = [
   'last_name',
   'full_name',
   'email',
+  'unique_email',
   'phone',
   'address',
   'mrn',
@@ -947,8 +1350,10 @@ export function actionSupportsKeyName(
     action === 'categorical' ||
     action === 'custom_categorical' ||
     action === 'random_number' ||
+    action === 'random_timestamp' ||
     action === 'continuous' ||
-    action === 'event_timestamps'
+    action === 'event_timestamps' ||
+    action === 'geo'
   ) {
     return params?.consistent === true;
   }
@@ -965,6 +1370,8 @@ export function formatFakeKind(kind: FakeKind): string {
       return 'Full name';
     case 'email':
       return 'Email';
+    case 'unique_email':
+      return 'Unique email';
     case 'phone':
       return 'Phone';
     case 'address':
@@ -1048,7 +1455,8 @@ function sanitizeCompositeLeafAction(leaf: RegexCaptureGroupParam): RegexCapture
     leaf.action === 'categorical' ||
     leaf.action === 'continuous' ||
     leaf.action === 'template' ||
-    leaf.action === 'event_timestamps'
+    leaf.action === 'event_timestamps' ||
+    leaf.action === 'geo'
       ? 'null'
       : leaf.action;
   const subParams = sanitizeTransformParamsForAction(leafAction, leaf.transform_params);
@@ -1091,6 +1499,16 @@ export function sanitizeTransformParamsForAction(
     case 'fake':
       if (params.kind !== undefined && params.kind !== null) {
         clean.kind = params.kind;
+      }
+      if (
+        isEmailFakeKind(params.kind) &&
+        params.email_domain !== undefined &&
+        params.email_domain !== null
+      ) {
+        const trimmedDomain = params.email_domain.trim().toLowerCase();
+        if (trimmedDomain.length > 0) {
+          clean.email_domain = trimmedDomain;
+        }
       }
       if (params.link_group !== undefined && params.link_group !== null) {
         const trimmedGroup = params.link_group.trim();
@@ -1384,6 +1802,36 @@ export function sanitizeTransformParamsForAction(
       }
       break;
     }
+    case 'geo': {
+      if (params.role === 'latitude' || params.role === 'longitude') {
+        clean.role = params.role;
+      }
+      if (params.geo_group !== undefined && params.geo_group !== null) {
+        const trimmedGroup = params.geo_group.trim();
+        if (trimmedGroup.length > 0) {
+          clean.geo_group = trimmedGroup;
+        }
+      }
+      if (
+        params.grid_size_km !== undefined &&
+        params.grid_size_km !== null &&
+        Number.isFinite(params.grid_size_km)
+      ) {
+        clean.grid_size_km = params.grid_size_km;
+      }
+      if (
+        params.min_cell_count !== undefined &&
+        params.min_cell_count !== null &&
+        Number.isInteger(params.min_cell_count)
+      ) {
+        clean.min_cell_count = params.min_cell_count;
+      }
+      copyConsistentParams(clean, params, { requireConsistentFlag: true });
+      if (params.preserve_nulls !== undefined && params.preserve_nulls !== null) {
+        clean.preserve_nulls = params.preserve_nulls;
+      }
+      break;
+    }
     case 'sequential_integer':
       if (params.start !== undefined && params.start !== null) {
         clean.start = params.start;
@@ -1401,6 +1849,36 @@ export function sanitizeTransformParamsForAction(
       }
       if (params.max !== undefined && params.max !== null) {
         clean.max = params.max;
+      }
+      if (params.consistent !== undefined && params.consistent !== null) {
+        clean.consistent = params.consistent;
+      }
+      if (
+        params.consistent === true &&
+        params.consistent_with !== undefined &&
+        params.consistent_with !== null
+      ) {
+        const trimmedRef = params.consistent_with.trim();
+        if (trimmedRef.length > 0) {
+          clean.consistent_with = trimmedRef;
+        }
+      }
+      if (params.preserve_nulls !== undefined && params.preserve_nulls !== null) {
+        clean.preserve_nulls = params.preserve_nulls;
+      }
+      break;
+    case 'random_timestamp':
+      if (params.start_timestamp !== undefined && params.start_timestamp !== null) {
+        const trimmed = params.start_timestamp.trim();
+        if (trimmed.length > 0) {
+          clean.start_timestamp = trimmed;
+        }
+      }
+      if (params.end_timestamp !== undefined && params.end_timestamp !== null) {
+        const trimmed = params.end_timestamp.trim();
+        if (trimmed.length > 0) {
+          clean.end_timestamp = trimmed;
+        }
       }
       if (params.consistent !== undefined && params.consistent !== null) {
         clean.consistent = params.consistent;
@@ -1444,8 +1922,10 @@ export function actionSupportsConsistentWith(
     case 'categorical':
     case 'custom_categorical':
     case 'random_number':
+    case 'random_timestamp':
     case 'continuous':
     case 'event_timestamps':
+    case 'geo':
       return params?.consistent === true;
     default:
       return false;
@@ -1743,6 +2223,17 @@ export function seedTransformParamsForAction(
       ...(sanitized?.consistent_with ? { consistent_with: sanitized.consistent_with } : {}),
     };
   }
+  if (action === 'random_timestamp' && (!sanitized?.start_timestamp || !sanitized?.end_timestamp)) {
+    return {
+      start_timestamp: sanitized?.start_timestamp ?? '2024-01-01T00:00:00Z',
+      end_timestamp: sanitized?.end_timestamp ?? '2026-01-01T00:00:00Z',
+      preserve_nulls: sanitized?.preserve_nulls ?? true,
+      ...(sanitized?.consistent !== undefined && sanitized.consistent !== null
+        ? { consistent: sanitized.consistent }
+        : {}),
+      ...(sanitized?.consistent_with ? { consistent_with: sanitized.consistent_with } : {}),
+    };
+  }
   if (
     action === 'categorical' &&
     context?.environment === 'lower-env' &&
@@ -1846,12 +2337,16 @@ export function summarizeColumnParams(
     }
     case 'fake': {
       const kindLabel = params?.kind ? formatFakeKind(params.kind) : 'Auto';
+      const emailDomain = params?.email_domain?.trim().toLowerCase() || null;
       const linkGroup = params?.link_group?.trim() || null;
       const parts: string[] = [];
       if (col.key_name) {
         parts.push(col.key_name);
       }
       parts.push(kindLabel);
+      if (emailDomain && isEmailFakeKind(params?.kind)) {
+        parts.push(emailDomain);
+      }
       if (linkGroup) {
         parts.push(linkGroup);
       }
@@ -2065,6 +2560,22 @@ export function summarizeColumnParams(
       }
       return parts.join(' · ');
     }
+    case 'random_timestamp': {
+      const start = params?.start_timestamp ?? '2024-01-01T00:00:00Z';
+      const end = params?.end_timestamp ?? '2026-01-01T00:00:00Z';
+      const rangePart = params?.consistent ? `${start} .. ${end}, keyed` : `${start} .. ${end}`;
+      const parts: string[] = [rangePart];
+      if (params?.consistent && col.key_name) {
+        parts.push(col.key_name);
+      }
+      if (params?.consistent && consistentWith) {
+        parts.push(`keyed by ${consistentWith}`);
+      }
+      if (params?.preserve_nulls === false) {
+        parts.push('overwrite nulls');
+      }
+      return parts.join(' · ');
+    }
     case 'template': {
       const tpl = params?.template ?? '';
       const snippet = tpl.length > 36 ? `${tpl.slice(0, 35)}…` : tpl || 'Template';
@@ -2125,6 +2636,25 @@ export function summarizeColumnParams(
       }
       return parts.join(' · ');
     }
+    case 'geo': {
+      const parts: string[] = [];
+      const roleLabel =
+        params?.role === 'latitude' ? 'Lat' : params?.role === 'longitude' ? 'Lon' : 'Unlinked';
+      const group = params?.geo_group?.trim();
+      parts.push(group ? `${roleLabel} (${group})` : roleLabel);
+      const gridKm = params?.grid_size_km ?? DEFAULT_GEO_GRID_SIZE_KM;
+      const minCell = params?.min_cell_count ?? DEFAULT_GEO_MIN_CELL_COUNT;
+      parts.push(`${gridKm} km · min ${minCell}`);
+      if (params?.consistent && consistentWith) {
+        parts.push(`keyed by ${consistentWith}`);
+      } else if (params?.consistent) {
+        parts.push('consistent');
+      }
+      if (params?.preserve_nulls === false) {
+        parts.push('overwrite nulls');
+      }
+      return parts.join(' · ');
+    }
     case 'keep':
     case 'drop':
     case 'null':
@@ -2174,6 +2704,10 @@ const TRANSFORM_PARAM_DIFF_FORMATTERS: TransformParamDiffFormatterMap = {
   keep_last: (value) => `keep_last=${value}`,
   format_preserving: (value) => `fpe=${value}`,
   kind: (value) => `kind=${value}`,
+  email_domain: (value) => {
+    const trimmed = value.trim().toLowerCase();
+    return trimmed ? `email_domain=${trimmed}` : null;
+  },
   link_group: (value) => {
     const trimmed = value.trim();
     return trimmed ? `link_group=${trimmed}` : null;
@@ -2226,6 +2760,14 @@ const TRANSFORM_PARAM_DIFF_FORMATTERS: TransformParamDiffFormatterMap = {
   scale: (value) => `scale=${value}`,
   min: (value) => `min=${value}`,
   max: (value) => `max=${value}`,
+  start_timestamp: (value) => {
+    const trimmed = value.trim();
+    return trimmed ? `start_timestamp=${trimmed}` : null;
+  },
+  end_timestamp: (value) => {
+    const trimmed = value.trim();
+    return trimmed ? `end_timestamp=${trimmed}` : null;
+  },
   value: (value) => `value=${JSON.stringify(value)}`,
   preserve_nulls: (value) => `preserve_nulls=${value}`,
   values: (value) =>
@@ -2267,6 +2809,13 @@ const TRANSFORM_PARAM_DIFF_FORMATTERS: TransformParamDiffFormatterMap = {
     value.length > 0 ? `parent_key_columns=[${value.join(', ')}]` : null,
   foreign_key_name: (value) => `foreign_key_name=${value}`,
   on_empty_group: (value) => `on_empty_group=${value}`,
+  role: (value) => `role=${value}`,
+  geo_group: (value) => {
+    const trimmed = value.trim();
+    return trimmed ? `geo_group=${trimmed}` : null;
+  },
+  grid_size_km: (value) => `grid_size_km=${value}`,
+  min_cell_count: (value) => `min_cell_count=${value}`,
 };
 
 const TRANSFORM_PARAM_DIFF_FORMATTER_KEYS = Object.keys(TRANSFORM_PARAM_DIFF_FORMATTERS) as Array<
@@ -2356,4 +2905,129 @@ export function formatRowOverrideSummary(override: RowColumnOverride): string {
     return override.action;
   }
   return `${override.action} (${details.join(', ')})`;
+}
+
+export interface ParsedTemporalLiteral {
+  kind: 'date' | 'time' | 'timestamp';
+  /** Epoch days for `date`, nanoseconds since midnight for `time`, or UTC epoch nanoseconds for `timestamp`. */
+  value: bigint;
+}
+
+const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const ISO_TIME_RE = /^(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?$/;
+const ISO_TIMESTAMP_RE =
+  /^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(?:([Zz])|([+-])(\d{2}):(\d{2}))?$/;
+
+function parseGregorianDateDays(year: number, month: number, day: number): bigint | null {
+  if (month < 1 || month > 12 || day < 1 || day > 31) {
+    return null;
+  }
+  const check = new Date(0);
+  check.setUTCHours(0, 0, 0, 0);
+  check.setUTCFullYear(year, month - 1, day);
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return BigInt(Math.floor(check.getTime() / 86_400_000));
+}
+
+function parseTimeOfDayNanos(
+  hour: number,
+  minute: number,
+  second: number,
+  frac: string | undefined,
+): bigint | null {
+  if (hour > 23 || minute > 59 || second > 59) {
+    return null;
+  }
+  const nanosFrac = frac ? BigInt(frac.padEnd(9, '0')) : 0n;
+  return (
+    (BigInt(hour) * 3600n + BigInt(minute) * 60n + BigInt(second)) * 1_000_000_000n + nanosFrac
+  );
+}
+
+/**
+ * Parse an ISO 8601 date (`YYYY-MM-DD`), time (`HH:MM:SS[.fff]`), or timestamp
+ * (`YYYY-MM-DDTHH:MM:SS[.fff][Z|±HH:MM]`) literal for client-side `random_timestamp` validation.
+ */
+export function parseTemporalLiteral(raw: string): ParsedTemporalLiteral | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  const dateMatch = ISO_DATE_RE.exec(trimmed);
+  if (dateMatch) {
+    const days = parseGregorianDateDays(
+      Number(dateMatch[1]),
+      Number(dateMatch[2]),
+      Number(dateMatch[3]),
+    );
+    return days === null ? null : { kind: 'date', value: days };
+  }
+
+  const timeMatch = ISO_TIME_RE.exec(trimmed);
+  if (timeMatch) {
+    const nanos = parseTimeOfDayNanos(
+      Number(timeMatch[1]),
+      Number(timeMatch[2]),
+      Number(timeMatch[3]),
+      timeMatch[4],
+    );
+    return nanos === null ? null : { kind: 'time', value: nanos };
+  }
+
+  const tsMatch = ISO_TIMESTAMP_RE.exec(trimmed);
+  if (tsMatch) {
+    const days = parseGregorianDateDays(Number(tsMatch[1]), Number(tsMatch[2]), Number(tsMatch[3]));
+    const todNanos = parseTimeOfDayNanos(
+      Number(tsMatch[4]),
+      Number(tsMatch[5]),
+      Number(tsMatch[6]),
+      tsMatch[7],
+    );
+    if (days === null || todNanos === null) {
+      return null;
+    }
+    let offsetNanos = 0n;
+    if (tsMatch[9] && tsMatch[10] && tsMatch[11]) {
+      const offHours = Number(tsMatch[10]);
+      const offMins = Number(tsMatch[11]);
+      if (offHours > 23 || offMins > 59) {
+        return null;
+      }
+      const sign = tsMatch[9] === '+' ? 1n : -1n;
+      offsetNanos = sign * (BigInt(offHours) * 3600n + BigInt(offMins) * 60n) * 1_000_000_000n;
+    }
+    return {
+      kind: 'timestamp',
+      value: days * 86_400_000_000_000n + todNanos - offsetNanos,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Validate `random_timestamp` `[start_timestamp, end_timestamp)` bounds.
+ * Returns a human-readable error message or `null` when valid.
+ */
+export function validateRandomTimestampBounds(startRaw: string, endRaw: string): string | null {
+  const start = parseTemporalLiteral(startRaw);
+  if (!start) {
+    return 'Start (inclusive) must be a valid ISO 8601 date, time, or timestamp.';
+  }
+  const end = parseTemporalLiteral(endRaw);
+  if (!end) {
+    return 'End (exclusive) must be a valid ISO 8601 date, time, or timestamp.';
+  }
+  if (start.kind !== end.kind) {
+    return 'Start (inclusive) and End (exclusive) must use the same temporal format (both dates, both times, or both timestamps).';
+  }
+  if (start.value >= end.value) {
+    return 'Start (inclusive) must be strictly earlier than End (exclusive).';
+  }
+  return null;
 }

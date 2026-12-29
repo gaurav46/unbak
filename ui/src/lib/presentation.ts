@@ -46,11 +46,13 @@ const COLUMN_ACTION_LABELS: Record<ColumnAction, string> = {
   custom_categorical: 'Custom Categorical',
   sequential_integer: 'Sequential Integer',
   random_number: 'Random Number',
+  random_timestamp: 'Random Timestamp',
   template: 'Template',
   algebraic: 'Algebraic',
   cross_table_sum: 'Cross-Table Sum',
   continuous: 'Continuous',
   event_timestamps: 'Event Timestamps',
+  geo: 'Geo',
 };
 
 const TABLE_MODE_LABELS: Record<TableMode, string> = {

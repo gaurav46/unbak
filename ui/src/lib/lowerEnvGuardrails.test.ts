@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import type { ClassificationLabel, ColumnAction } from '../api/types';
 import {
+  DEFAULT_CONTINUOUS_DP_EPSILON,
+  DEFAULT_CONTINUOUS_DP_MIN_PARTITION_SIZE,
   formatLowerEnvBlockedHint,
+  getContinuousTransformValidationError,
   getEventTimestampsPartitionColumnBlockReason,
   getLowerEnvForbiddenActionReason,
   getLowerEnvForbiddenActions,
@@ -11,6 +14,12 @@ import {
   isCategoricalDpLowerEnvSafe,
   isLowerEnvActionForbidden,
   isLowerEnvActionForbiddenWithParams,
+  MAX_CONTINUOUS_DP_EPSILON,
+  MAX_CONTINUOUS_DP_MIN_PARTITION_SIZE,
+  MAX_LOWER_ENV_CONTINUOUS_DP_EPSILON,
+  MIN_CONTINUOUS_DP_EPSILON,
+  MIN_CONTINUOUS_DP_MIN_PARTITION_SIZE,
+  MIN_LOWER_ENV_CONTINUOUS_DP_MIN_PARTITION_SIZE,
 } from './lowerEnvGuardrails';
 import { POLICY_COLUMN_ACTIONS } from './policyJson';
 
@@ -42,11 +51,13 @@ const EXHAUSTIVE_COLUMN_ACTIONS: Record<ColumnAction, true> = {
   custom_categorical: true,
   sequential_integer: true,
   random_number: true,
+  random_timestamp: true,
   template: true,
   algebraic: true,
   cross_table_sum: true,
   continuous: true,
   event_timestamps: true,
+  geo: true,
 };
 
 describe('lowerEnvGuardrails', () => {
@@ -99,6 +110,14 @@ describe('lowerEnvGuardrails', () => {
           dp_min_category_count: 15,
         }),
       ).toBe(false);
+      expect(isLowerEnvActionForbidden('lower-env', label, 'random_timestamp')).toBe(false);
+      expect(
+        isLowerEnvActionForbiddenWithParams('lower-env', label, 'random_timestamp', {
+          start_timestamp: '2024-01-01T00:00:00Z',
+          end_timestamp: '2026-01-01T00:00:00Z',
+          preserve_nulls: true,
+        }),
+      ).toBe(false);
     }
 
     expect(isCategoricalDpLowerEnvSafe({ differential_privacy: true })).toBe(true);
@@ -109,9 +128,38 @@ describe('lowerEnvGuardrails', () => {
         dp_min_category_count: 15,
       }),
     ).toBe(true);
+
+    // Geo requires min_cell_count >= 15 on phi.direct and free_text_possible_phi in lower-env.
+    for (const label of ['phi.direct', 'free_text_possible_phi'] as const) {
+      expect(isLowerEnvActionForbiddenWithParams('lower-env', label, 'geo', null)).toBe(false);
+      expect(
+        isLowerEnvActionForbiddenWithParams('lower-env', label, 'geo', {
+          role: 'latitude',
+          geo_group: 'patient_home',
+          grid_size_km: 10,
+          min_cell_count: 14,
+        }),
+      ).toBe(true);
+      expect(
+        isLowerEnvActionForbiddenWithParams('lower-env', label, 'geo', {
+          role: 'latitude',
+          geo_group: 'patient_home',
+          grid_size_km: 10,
+          min_cell_count: 15,
+        }),
+      ).toBe(false);
+    }
+    expect(
+      isLowerEnvActionForbiddenWithParams('lower-env', 'secret', 'geo', {
+        role: 'latitude',
+        geo_group: 'patient_home',
+        grid_size_km: 10,
+        min_cell_count: 50,
+      }),
+    ).toBe(true);
   });
 
-  it('forbids keep, redact, generalize, cast, find_and_replace, noise, categorical, continuous, and event_timestamps for secret in lower-env', () => {
+  it('forbids keep, redact, generalize, cast, find_and_replace, noise, categorical, continuous, event_timestamps, and geo for secret in lower-env', () => {
     expect(getLowerEnvForbiddenActions('lower-env', 'secret')).toEqual([
       'keep',
       'redact',
@@ -122,6 +170,7 @@ describe('lowerEnvGuardrails', () => {
       'categorical',
       'continuous',
       'event_timestamps',
+      'geo',
     ]);
   });
 
@@ -177,6 +226,7 @@ describe('lowerEnvGuardrails', () => {
       'categorical',
       'continuous',
       'event_timestamps',
+      'geo',
     ]);
     expect(getUnionLowerEnvForbiddenActions('prod-analytics', ['phi.direct', 'secret'])).toEqual(
       [],
@@ -530,6 +580,175 @@ describe('lowerEnvGuardrails', () => {
           }
         }
       }
+    });
+  });
+
+  describe('getContinuousTransformValidationError', () => {
+    it('exports continuous DP constants matching backend model bounds', () => {
+      expect(DEFAULT_CONTINUOUS_DP_EPSILON).toBe(1.0);
+      expect(MIN_CONTINUOUS_DP_EPSILON).toBe(0.1);
+      expect(MAX_CONTINUOUS_DP_EPSILON).toBe(10.0);
+      expect(MAX_LOWER_ENV_CONTINUOUS_DP_EPSILON).toBe(2.0);
+      expect(DEFAULT_CONTINUOUS_DP_MIN_PARTITION_SIZE).toBe(25);
+      expect(MIN_CONTINUOUS_DP_MIN_PARTITION_SIZE).toBe(2);
+      expect(MAX_CONTINUOUS_DP_MIN_PARTITION_SIZE).toBe(10_000);
+      expect(MIN_LOWER_ENV_CONTINUOUS_DP_MIN_PARTITION_SIZE).toBe(25);
+    });
+
+    it('returns null for non-continuous actions regardless of params', () => {
+      expect(
+        getContinuousTransformValidationError('categorical', {
+          differential_privacy: true,
+          epsilon: 999,
+        }),
+      ).toBeNull();
+    });
+
+    it('validates clip bounds and stray DP params when differential privacy is disabled', () => {
+      expect(getContinuousTransformValidationError('continuous', null)).toBeNull();
+      expect(getContinuousTransformValidationError('continuous', { min: 0, max: 100 })).toBeNull();
+      expect(getContinuousTransformValidationError('continuous', { min: 100, max: 100 })).toMatch(
+        /strictly less than max/i,
+      );
+      expect(getContinuousTransformValidationError('continuous', { min: 200, max: 100 })).toMatch(
+        /strictly less than max/i,
+      );
+      expect(
+        getContinuousTransformValidationError('continuous', { min: Number.NaN, max: 100 }),
+      ).toMatch(/min bound must be a finite number/i);
+      expect(
+        getContinuousTransformValidationError('continuous', {
+          min: 0,
+          max: Number.POSITIVE_INFINITY,
+        }),
+      ).toMatch(/max bound must be a finite number/i);
+      expect(getContinuousTransformValidationError('continuous', { epsilon: 1.0 })).toMatch(
+        /only be set when differential privacy is enabled/i,
+      );
+      expect(
+        getContinuousTransformValidationError('continuous', { min_partition_size: 25 }),
+      ).toMatch(/only be set when differential privacy is enabled/i);
+    });
+
+    it('validates general continuous DP bounds, required clip bounds, and span overflow', () => {
+      expect(
+        getContinuousTransformValidationError('continuous', {
+          differential_privacy: true,
+        }),
+      ).toMatch(/requires finite min clip and max clip bounds/i);
+      expect(
+        getContinuousTransformValidationError('continuous', {
+          differential_privacy: true,
+          min: 0,
+        }),
+      ).toMatch(/requires finite min clip and max clip bounds/i);
+      expect(
+        getContinuousTransformValidationError('continuous', {
+          differential_privacy: true,
+          min: -1e200,
+          max: 1e200,
+        }),
+      ).toMatch(/overflows finite DP sensitivity/i);
+      expect(
+        getContinuousTransformValidationError('continuous', {
+          differential_privacy: true,
+          min: 0,
+          max: 100,
+          epsilon: 0.05,
+        }),
+      ).toMatch(/between 0\.1 and 10/i);
+      expect(
+        getContinuousTransformValidationError('continuous', {
+          differential_privacy: true,
+          min: 0,
+          max: 100,
+          epsilon: 10.5,
+        }),
+      ).toMatch(/between 0\.1 and 10/i);
+      expect(
+        getContinuousTransformValidationError('continuous', {
+          differential_privacy: true,
+          min: 0,
+          max: 100,
+          min_partition_size: 1,
+        }),
+      ).toMatch(/whole number between 2 and 10000/i);
+      expect(
+        getContinuousTransformValidationError('continuous', {
+          differential_privacy: true,
+          min: 0,
+          max: 100,
+          min_partition_size: 10_001,
+        }),
+      ).toMatch(/whole number between 2 and 10000/i);
+      expect(
+        getContinuousTransformValidationError('continuous', {
+          differential_privacy: true,
+          min: 0,
+          max: 100,
+          min_partition_size: 10.5,
+        }),
+      ).toMatch(/whole number between 2 and 10000/i);
+
+      // General bounds allow epsilon = 5 and min_partition_size = 10 when not lower-env PHI.
+      expect(
+        getContinuousTransformValidationError('continuous', {
+          differential_privacy: true,
+          min: 0,
+          max: 100,
+          epsilon: 5,
+          min_partition_size: 10,
+        }),
+      ).toBeNull();
+    });
+
+    it('enforces stricter lower-env PHI limits when isLowerEnvPhiDirect is true', () => {
+      expect(
+        getContinuousTransformValidationError(
+          'continuous',
+          { min: 0, max: 100 },
+          { isLowerEnvPhiDirect: true },
+        ),
+      ).toMatch(/lower-env phi requires differential privacy/i);
+      expect(
+        getContinuousTransformValidationError(
+          'continuous',
+          {
+            differential_privacy: true,
+            min: 0,
+            max: 100,
+            epsilon: 5,
+            min_partition_size: 25,
+          },
+          { isLowerEnvPhiDirect: true },
+        ),
+      ).toMatch(/lower-env phi requires epsilon <= 2/i);
+      expect(
+        getContinuousTransformValidationError(
+          'continuous',
+          {
+            differential_privacy: true,
+            min: 0,
+            max: 100,
+            epsilon: 2.0,
+            min_partition_size: 10,
+          },
+          { isLowerEnvPhiDirect: true },
+        ),
+      ).toMatch(/lower-env phi requires min partition size >= 25/i);
+      expect(
+        getContinuousTransformValidationError(
+          'continuous',
+          {
+            differential_privacy: true,
+            min: 30_000,
+            max: 400_000,
+            epsilon: 2.0,
+            min_partition_size: 25,
+          },
+          { isLowerEnvPhiDirect: true },
+        ),
+      ).toBeNull();
     });
   });
 });

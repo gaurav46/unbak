@@ -5,7 +5,7 @@
 //! never open source database connections, and cap sample evaluation at [`MAX_PREVIEW_SAMPLES`].
 
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use arrow_array::{
@@ -18,23 +18,24 @@ use sha2::{Digest, Sha256};
 use unbak_core::{ColumnMeta, SecretBytes, Sensitive, TableId, TableMeta, Zeroizing};
 use unbak_deid::{
     CategoricalDpConfig, CategoricalDpStats, CategoricalProfiler, ContinuousProfiler,
-    ContinuousProfilerConfig, DEFAULT_REFERENCE_DATE_DAYS, DeidError, MICROS_PER_DAY,
+    ContinuousProfilerConfig, DEFAULT_REFERENCE_DATE_DAYS, DeidError, GeoProfiler, MICROS_PER_DAY,
     SemiStructuredFormat, cast_array, categorical_array, categorical_array_partitioned,
     character_scramble_array, civil_from_days, constant_array, continuous_arrays_partitioned,
     custom_categorical_array, date_shift_array, days_from_civil, evaluate_template_row,
-    event_timestamps_sequence_arrays, fake_array_with_link_group, generalize_array, mask_csv_array,
-    mask_semi_structured_array, noise_array, null_array, random_number_array, redact_array,
-    regex_mask_array, sequential_integer_array, tokenize_array,
+    event_timestamps_sequence_arrays, fake_array_with_options, generalize_array, geo_pair_arrays,
+    mask_csv_array, mask_semi_structured_array, noise_array, null_array, random_number_array,
+    random_timestamp_array, redact_array, regex_mask_array, sequential_integer_array,
+    tokenize_array,
 };
 use unbak_keys::derive_hybrid_kek;
 use unbak_policy::{
     ColumnPolicy, ColumnRule, CsvIndexMaskRule, DEFAULT_CATEGORICAL_DP_EPSILON,
     DEFAULT_CATEGORICAL_DP_MIN_CATEGORY_COUNT, DEFAULT_CONTINUOUS_EPSILON,
-    DEFAULT_CONTINUOUS_MIN_PARTITION_SIZE, DEFAULT_MAX_CATEGORICAL_DISTINCT,
-    DEFAULT_MAX_CATEGORICAL_PARTITIONS, EntityBinding, EntityType, EnvironmentTag, FakeKind,
-    FiniteF64, GeneralizeMode, NoMatchFallback, NoiseMode, ParseErrorFallback, ParsedConstant,
-    PathMaskRule, PolicyCompiler, PolicySpec, PolicyState, RegexMaskRule, RowPredicate, RowRule,
-    TablePolicy, parse_constant_literal,
+    DEFAULT_CONTINUOUS_MIN_PARTITION_SIZE, DEFAULT_GEO_GRID_SIZE_KM, DEFAULT_GEO_MIN_CELL_COUNT,
+    DEFAULT_MAX_CATEGORICAL_DISTINCT, DEFAULT_MAX_CATEGORICAL_PARTITIONS, EntityBinding,
+    EntityType, EnvironmentTag, FakeKind, FiniteF64, GeneralizeMode, GeoRole, NoMatchFallback,
+    NoiseMode, ParseErrorFallback, ParsedConstant, PathMaskRule, PolicyCompiler, PolicySpec,
+    PolicyState, RegexMaskRule, RowPredicate, RowRule, TablePolicy, parse_constant_literal,
 };
 use unbak_types::LogicalType;
 use uuid::Uuid;
@@ -43,7 +44,7 @@ use crate::error::{Result, ServerError};
 use crate::models::{
     CatalogColumnDto, CategoricalDpPreviewSummary, CategoricalPartitionPreviewSummary,
     ClassificationLabel, ColumnAction, ColumnPreviewResult, ContinuousCorrelationSummary,
-    ContinuousDistributionPreviewSummary, CsvDefaultRuleParam, CsvIndexRuleParam,
+    ContinuousDistributionPreviewSummary, CsvDefaultRuleParam, CsvIndexRuleParam, GeoPreviewRow,
     MAX_PREVIEW_COLUMNS, MAX_PREVIEW_IDENTIFIER_BYTES, MAX_PREVIEW_REASON_BYTES,
     MAX_PREVIEW_ROW_FILTER_BYTES, MAX_PREVIEW_ROWS, MAX_PREVIEW_SAMPLES, PathRuleParam,
     PolicyColumnRule, PolicyEnvironment, PolicyPreviewRequest, PolicyPreviewResponse,
@@ -302,6 +303,10 @@ fn derive_sub_rule_preview_keys<'a>(
                 ..
             }
             | ColumnRule::RandomNumber {
+                key_ref: Some(key_ref),
+                ..
+            }
+            | ColumnRule::RandomTimestamp {
                 key_ref: Some(key_ref),
                 ..
             } => Some(key_ref.as_str()),
@@ -723,15 +728,17 @@ pub fn execute_policy_preview(
                 .map(str::trim)
                 .is_some_and(|s| !s.is_empty())
     });
+    let has_geo_target = target_columns.iter().any(|c| c.action == ColumnAction::Geo);
 
     // Preserve legacy single-column behavior when `req.column` is set, no `row_filter` is active,
     // no `partition_by` sibling columns are required, no row-aligned `table_rows` are cached,
-    // per-column `column_samples` are available, and no target column uses `template` or a linked
-    // `event_timestamps` sequence group.
+    // per-column `column_samples` are available, and no target column uses `template`, `geo`, or a
+    // linked `event_timestamps` sequence group.
     if let Some(filter_col) = req.column.as_deref()
         && !target_has_partition_by
         && !has_template_target
         && !has_event_sequence_target
+        && !has_geo_target
         && row_filter_trimmed.is_none()
         && ctx.table_rows.as_ref().is_none_or(|t| t.rows().is_empty())
         && ctx.column_samples.contains_key(filter_col)
@@ -783,6 +790,7 @@ pub fn execute_policy_preview(
             matched_rows: row_count,
             rows,
             columns: results,
+            geo_previews: Vec::new(),
             audit_entry_id: ctx.audit_entry_id,
         });
     }
@@ -963,6 +971,20 @@ fn execute_row_aligned_preview(
         &row_entity_keys,
         req.row_rule_index,
     )?;
+    let (mut precomputed_geo_cols, geo_previews) = precompute_geo_groups(
+        ctx,
+        table_rule,
+        table_ref,
+        &eval_columns,
+        matched_rows,
+        &filtered_rows,
+        &source_col_index,
+        &row_entity_keys,
+        req.row_rule_index,
+    )?;
+    #[cfg(test)]
+    reset_continuous_group_compute_count();
+    let mut continuous_group_cache = ContinuousLinkGroupCache::default();
     let mut evaluated_outputs: BTreeMap<String, Vec<Option<String>>> = BTreeMap::new();
     let mut results_by_col: BTreeMap<String, ColumnPreviewResult> = BTreeMap::new();
 
@@ -987,6 +1009,59 @@ fn execute_row_aligned_preview(
 
         // Gather raw optional cell inputs for this column across all filtered rows.
         let col_idx_opt = source_col_index.get(col_rule.column.as_str()).copied();
+
+        if let Some(precomputed) = precomputed_geo_cols.remove(&col_rule.column) {
+            resolved.warnings.extend(precomputed.warnings);
+            let raw_opt_inputs = precomputed.raw_inputs;
+            let cell_outputs = precomputed.outputs;
+
+            evaluated_outputs.insert(col_rule.column.clone(), cell_outputs.clone());
+
+            let mut col_samples = Vec::with_capacity(matched_rows);
+            for (r, preview_row) in preview_rows.iter_mut().enumerate().take(matched_rows) {
+                let input_opt = raw_opt_inputs.get(r).cloned().flatten();
+                let output_opt = cell_outputs.get(r).cloned().flatten();
+                preview_row.cells.insert(
+                    col_rule.column.clone(),
+                    PreviewRowCell {
+                        input: input_opt.clone(),
+                        output: output_opt.clone(),
+                        overridden: false,
+                        dropped: false,
+                    },
+                );
+                col_samples.push(PreviewSamplePair {
+                    input: input_opt.unwrap_or_else(|| "NULL".to_owned()),
+                    output: output_opt,
+                });
+            }
+
+            if target_col_set.contains(col_rule.column.as_str()) {
+                let col_sample_source = if ctx.table_rows.is_some() && col_idx_opt.is_some() {
+                    sample_source
+                } else {
+                    PreviewSampleSource::Synthetic
+                };
+                results_by_col.insert(
+                    col_rule.column.clone(),
+                    ColumnPreviewResult {
+                        column: col_rule.column.clone(),
+                        action: resolved.action,
+                        classification: resolved.effective_classification,
+                        logical_type: resolved.raw_logical_type.to_owned(),
+                        key_name: resolved.key_name,
+                        sample_source: col_sample_source,
+                        samples: col_samples,
+                        dropped: false,
+                        warnings: resolved.warnings,
+                        partition_summary: None,
+                        dp_summary: None,
+                        continuous_summary: None,
+                    },
+                );
+            }
+            continue;
+        }
 
         if let Some(precomputed) = precomputed_event_sequences.remove(&col_rule.column) {
             resolved.warnings.extend(precomputed.warnings);
@@ -1367,27 +1442,33 @@ fn execute_row_aligned_preview(
                 ..
             } = &resolved.rule
             {
-                let (pairs, summary) = apply_continuous_preview(
-                    ctx.policy_id,
+                let params = ContinuousPreviewParams {
+                    policy_id: ctx.policy_id,
                     table_ref,
-                    &col_rule.column,
-                    &resolved.logical_type,
-                    &resolved.entity_type,
-                    link_group.as_deref(),
+                    column: &col_rule.column,
+                    logical_type: &resolved.logical_type,
+                    entity_type: &resolved.entity_type,
+                    link_group: link_group.as_deref(),
                     partition_by,
-                    *max_partitions,
-                    (*min, *max),
-                    *differential_privacy,
-                    *epsilon,
-                    *min_partition_size,
-                    key_ref.as_deref(),
-                    *preserve_nulls,
+                    max_partitions: *max_partitions,
+                    bounds: (*min, *max),
+                    differential_privacy: *differential_privacy,
+                    epsilon: *epsilon,
+                    min_partition_size: *min_partition_size,
+                    key_ref: key_ref.as_deref(),
+                    preserve_nulls: *preserve_nulls,
                     table_rule,
-                    &base_inputs,
-                    &base_entity_keys,
-                    &base_row_positions,
-                    &filtered_rows,
-                    &source_col_index,
+                    catalog_columns: &ctx.catalog_columns,
+                    row_rule_index: req.row_rule_index,
+                    inputs: &base_inputs,
+                    entity_keys: &base_entity_keys,
+                    row_positions: &base_row_positions,
+                    filtered_rows: &filtered_rows,
+                    source_col_index: &source_col_index,
+                };
+                let (pairs, summary) = apply_continuous_preview(
+                    &params,
+                    &mut continuous_group_cache,
                     &mut resolved.warnings,
                 )?;
                 continuous_summary = summary;
@@ -1487,8 +1568,327 @@ fn execute_row_aligned_preview(
         matched_rows,
         rows: preview_rows,
         columns: column_results,
+        geo_previews,
         audit_entry_id: ctx.audit_entry_id,
     })
+}
+
+struct PrecomputedGeoCol {
+    raw_inputs: Vec<Option<String>>,
+    outputs: Vec<Option<String>>,
+    warnings: Vec<String>,
+}
+
+/// Synthesize realistic clustered + sparse `(lat, lon)` coordinate pairs for previewing `geo`
+/// rules when cached table samples are unavailable.
+///
+/// Guarantees at least one dense qualifying cell (`>= min_cell_count` rows in San Francisco)
+/// plus a secondary dense cluster (Oakland) and a sparse rural outlier (~14 km south) so the
+/// preview demonstrates both in-cell resampling and nearest-grid fallback.
+fn synthesize_geo_preview_pairs(min_cell_count: usize) -> (Vec<Option<f64>>, Vec<Option<f64>>) {
+    const MAX_SYNTHETIC_CLUSTER: usize = 256;
+    let effective_min = min_cell_count.clamp(15, MAX_SYNTHETIC_CLUSTER);
+    let dense_sf = effective_min + 5;
+    let dense_oak = effective_min + 3;
+    let mut lats = Vec::with_capacity(dense_sf + dense_oak + 5);
+    let mut lons = Vec::with_capacity(dense_sf + dense_oak + 5);
+
+    // Put a representative mix in the first rows so preview rows immediately show both dense and sparse.
+    // Row 0: Dense SF point
+    lats.push(Some(37.7749));
+    lons.push(Some(-122.4194));
+    // Row 1: Sparse rural outlier (~14 km south of SF)
+    lats.push(Some(37.6512));
+    lons.push(Some(-122.4705));
+    // Row 2: Dense Oakland point
+    lats.push(Some(37.8044));
+    lons.push(Some(-122.2712));
+    // Row 3: Second dense SF point
+    lats.push(Some(37.7792));
+    lons.push(Some(-122.4148));
+    // Row 4: Paired NULL example
+    lats.push(None);
+    lons.push(Some(-122.4194));
+
+    for i in 0..dense_sf {
+        #[expect(clippy::cast_precision_loss)]
+        let offset = ((i % 20) as f64) * 0.0002;
+        lats.push(Some(37.7740 + offset));
+        lons.push(Some(-122.4200 + offset));
+    }
+    for i in 0..dense_oak {
+        #[expect(clippy::cast_precision_loss)]
+        let offset = ((i % 20) as f64) * 0.0002;
+        lats.push(Some(37.8035 + offset));
+        lons.push(Some(-122.2720 + offset));
+    }
+
+    (lats, lons)
+}
+
+#[expect(clippy::too_many_arguments, clippy::too_many_lines)]
+fn precompute_geo_groups(
+    ctx: &PolicyPreviewContext,
+    table_rule: &PolicyTableRule,
+    table_ref: &str,
+    eval_columns: &[&PolicyColumnRule],
+    matched_rows: usize,
+    filtered_rows: &[&Vec<Option<String>>],
+    source_col_index: &BTreeMap<&str, usize>,
+    row_entity_keys: &[Option<Sensitive<String>>],
+    row_rule_index: Option<usize>,
+) -> Result<(BTreeMap<String, PrecomputedGeoCol>, Vec<GeoPreviewRow>)> {
+    let mut result = BTreeMap::new();
+    let mut geo_previews = Vec::new();
+    if matched_rows == 0 {
+        return Ok((result, geo_previews));
+    }
+
+    let mut active_groups: BTreeSet<String> = BTreeSet::new();
+    for col in eval_columns {
+        if col.action == ColumnAction::Geo
+            && let Some(group) = col
+                .transform_params
+                .as_ref()
+                .and_then(|p| p.geo_group.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            active_groups.insert(group.to_owned());
+        }
+    }
+
+    for group_name in active_groups {
+        let mut lat_col_rule: Option<&PolicyColumnRule> = None;
+        let mut lon_col_rule: Option<&PolicyColumnRule> = None;
+        for col in &table_rule.columns {
+            if col.action != ColumnAction::Geo {
+                continue;
+            }
+            let Some(params) = col.transform_params.as_ref() else {
+                continue;
+            };
+            if params.geo_group.as_deref().map(str::trim) != Some(group_name.as_str()) {
+                continue;
+            }
+            match params.role {
+                Some(GeoRole::Latitude) => lat_col_rule = Some(col),
+                Some(GeoRole::Longitude) => lon_col_rule = Some(col),
+                None => {}
+            }
+        }
+
+        let (Some(lat_col), Some(lon_col)) = (lat_col_rule, lon_col_rule) else {
+            continue;
+        };
+
+        let lat_resolved =
+            resolve_preview_column(ctx, table_rule, table_ref, lat_col, row_rule_index);
+        let (grid_size_km, min_cell_count, consistent, key_ref, preserve_nulls) =
+            match &lat_resolved.rule {
+                ColumnRule::Geo {
+                    grid_size_km,
+                    min_cell_count,
+                    consistent,
+                    key_ref,
+                    preserve_nulls,
+                    ..
+                } => (
+                    grid_size_km.get(),
+                    *min_cell_count,
+                    *consistent,
+                    key_ref.clone(),
+                    *preserve_nulls,
+                ),
+                _ => (
+                    DEFAULT_GEO_GRID_SIZE_KM,
+                    DEFAULT_GEO_MIN_CELL_COUNT,
+                    false,
+                    None,
+                    true,
+                ),
+            };
+
+        let lat_ci = source_col_index.get(lat_col.column.as_str()).copied();
+        let lon_ci = source_col_index.get(lon_col.column.as_str()).copied();
+
+        let cached_pairs = if ctx.table_rows.is_some()
+            && let (Some(lci), Some(nci)) = (lat_ci, lon_ci)
+        {
+            let lats: Vec<Option<f64>> = (0..matched_rows)
+                .map(|r| {
+                    filtered_rows[r]
+                        .get(lci)
+                        .and_then(|v| v.as_deref())
+                        .and_then(|s| s.trim().parse::<f64>().ok())
+                })
+                .collect();
+            let lons: Vec<Option<f64>> = (0..matched_rows)
+                .map(|r| {
+                    filtered_rows[r]
+                        .get(nci)
+                        .and_then(|v| v.as_deref())
+                        .and_then(|s| s.trim().parse::<f64>().ok())
+                })
+                .collect();
+            let has_numeric_pair = lats
+                .iter()
+                .zip(lons.iter())
+                .any(|(la, lo)| la.is_some() && lo.is_some());
+            has_numeric_pair.then_some((lats, lons))
+        } else {
+            None
+        };
+
+        let use_cached = cached_pairs.is_some();
+        let (profile_lats, profile_lons, display_len) = if let Some((lats, lons)) = cached_pairs {
+            (lats, lons, matched_rows)
+        } else {
+            let (lats, lons) = synthesize_geo_preview_pairs(min_cell_count);
+            let disp = matched_rows.min(lats.len());
+            (lats, lons, disp)
+        };
+
+        let lat_arr = Float64Array::from(profile_lats.clone());
+        let lon_arr = Float64Array::from(profile_lons.clone());
+
+        let mut profiler = GeoProfiler::new(group_name.clone(), grid_size_km, min_cell_count);
+        let mut group_warnings = Vec::new();
+        if let Err(err) =
+            profiler.observe_pair_arrays(&lat_col.column, &lat_arr, &lon_col.column, &lon_arr)
+        {
+            group_warnings.push(format!("preview geo profiling failed: {err}"));
+        }
+        let profile = profiler.finish();
+
+        let key = if consistent {
+            derive_optional_preview_key(ctx.policy_id, table_ref, &group_name, key_ref.as_deref())?
+        } else {
+            None
+        };
+        let entity_keys_vec: Vec<Option<String>> = (0..profile_lats.len())
+            .map(|i| {
+                row_entity_keys
+                    .get(i)
+                    .and_then(|opt| opt.as_ref().map(|s| s.expose_secret().to_owned()))
+                    .or_else(|| Some(format!("preview-geo-{i}")))
+            })
+            .collect();
+        let entity_keys_arr = StringArray::from(entity_keys_vec);
+
+        let (out_lat_opt, out_lon_opt) = match geo_pair_arrays(
+            &lat_col.column,
+            &lat_arr,
+            &lon_col.column,
+            &lon_arr,
+            &profile,
+            preserve_nulls,
+            consistent,
+            Some(&lat_resolved.entity_type),
+            key.as_ref(),
+            Some(&entity_keys_arr),
+        ) {
+            Ok((out_lat, out_lon)) => {
+                let lat_f = out_lat.as_any().downcast_ref::<Float64Array>().cloned();
+                let lon_f = out_lon.as_any().downcast_ref::<Float64Array>().cloned();
+                (lat_f, lon_f)
+            }
+            Err(err) => {
+                group_warnings.push(format!("preview geo failed: {err}"));
+                (None, None)
+            }
+        };
+
+        let fmt_coord = |v: Option<f64>| v.map(|x| format!("{x:.6}"));
+        let mut lat_raw_inputs = Vec::with_capacity(matched_rows);
+        let mut lon_raw_inputs = Vec::with_capacity(matched_rows);
+        let mut lat_outputs = Vec::with_capacity(matched_rows);
+        let mut lon_outputs = Vec::with_capacity(matched_rows);
+
+        for r in 0..matched_rows {
+            let idx = if use_cached {
+                r
+            } else {
+                r % display_len.max(1)
+            };
+            let in_lat = profile_lats.get(idx).copied().flatten();
+            let in_lon = profile_lons.get(idx).copied().flatten();
+            let o_lat = out_lat_opt
+                .as_ref()
+                .and_then(|a| (!a.is_null(idx)).then(|| a.value(idx)));
+            let o_lon = out_lon_opt
+                .as_ref()
+                .and_then(|a| (!a.is_null(idx)).then(|| a.value(idx)));
+
+            lat_raw_inputs.push(fmt_coord(in_lat));
+            lon_raw_inputs.push(fmt_coord(in_lon));
+            lat_outputs.push(fmt_coord(o_lat));
+            lon_outputs.push(fmt_coord(o_lon));
+
+            if r < MAX_PREVIEW_SAMPLES {
+                let (source_cell_count, target_cell_count, is_fallback, cell_status) =
+                    match (in_lat, in_lon) {
+                        (Some(lat), Some(lon)) => match profile.resolve_point(lat, lon) {
+                            Ok(res) if res.is_fallback => (
+                                res.source_cell_count,
+                                res.target_cell_count,
+                                true,
+                                format!(
+                                    "Nearest grid fallback ({} rows → {} rows)",
+                                    res.source_cell_count, res.target_cell_count
+                                ),
+                            ),
+                            Ok(res) => (
+                                res.source_cell_count,
+                                res.target_cell_count,
+                                false,
+                                format!("Qualifying cell ({} rows)", res.target_cell_count),
+                            ),
+                            Err(_) => (
+                                0,
+                                0,
+                                true,
+                                format!("No qualifying cell (< {min_cell_count} rows)"),
+                            ),
+                        },
+                        _ => (0, 0, false, "Null preserved".to_owned()),
+                    };
+
+                geo_previews.push(GeoPreviewRow {
+                    geo_group: group_name.clone(),
+                    lat_column: lat_col.column.clone(),
+                    lon_column: lon_col.column.clone(),
+                    original_lat: fmt_coord(in_lat),
+                    original_lon: fmt_coord(in_lon),
+                    masked_lat: fmt_coord(o_lat),
+                    masked_lon: fmt_coord(o_lon),
+                    source_cell_count: usize::try_from(source_cell_count).unwrap_or(usize::MAX),
+                    target_cell_count: usize::try_from(target_cell_count).unwrap_or(usize::MAX),
+                    is_fallback,
+                    cell_status,
+                });
+            }
+        }
+
+        result.insert(
+            lat_col.column.clone(),
+            PrecomputedGeoCol {
+                raw_inputs: lat_raw_inputs,
+                outputs: lat_outputs,
+                warnings: group_warnings.clone(),
+            },
+        );
+        result.insert(
+            lon_col.column.clone(),
+            PrecomputedGeoCol {
+                raw_inputs: lon_raw_inputs,
+                outputs: lon_outputs,
+                warnings: group_warnings,
+            },
+        );
+    }
+
+    Ok((result, geo_previews))
 }
 
 struct PrecomputedEventTimestampCol {
@@ -2069,49 +2469,104 @@ fn apply_categorical_preview(
     }
 }
 
-#[expect(clippy::too_many_arguments)]
-fn apply_continuous_preview(
+#[cfg(test)]
+thread_local! {
+    static LAST_CONTINUOUS_GROUP_COMPUTATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_continuous_group_compute_count() {
+    LAST_CONTINUOUS_GROUP_COMPUTATIONS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+fn record_continuous_group_compute() {
+    LAST_CONTINUOUS_GROUP_COMPUTATIONS.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(test)]
+fn last_continuous_group_computations() -> usize {
+    LAST_CONTINUOUS_GROUP_COMPUTATIONS.with(std::cell::Cell::get)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ContinuousLinkGroupCacheKey {
+    link_group: String,
+    partition_by: Vec<String>,
+    max_partitions: Option<usize>,
+    differential_privacy: bool,
+    epsilon: Option<FiniteF64>,
+    min_partition_size: Option<usize>,
+    key_ref: Option<String>,
+    entity_type: EntityType,
+    base_row_positions: Vec<usize>,
+}
+
+struct CachedContinuousSummaryBase {
+    observed_partitions: usize,
+    max_partitions: usize,
+    suppressed_partitions: usize,
+    differential_privacy: bool,
+    epsilon: Option<FiniteF64>,
+    correlations: Vec<ContinuousCorrelationSummary>,
+    fitted_means: Vec<Option<FiniteF64>>,
+    fitted_std_devs: Vec<Option<FiniteF64>>,
+}
+
+struct CachedContinuousLinkGroup {
+    columns: Vec<String>,
+    outputs: Option<Vec<ArrayRef>>,
+    summary_base: Option<CachedContinuousSummaryBase>,
+    warnings: Vec<String>,
+}
+
+const MAX_CONTINUOUS_LINK_GROUP_CACHE_ENTRIES: usize = 64;
+
+#[derive(Default)]
+struct ContinuousLinkGroupCache {
+    entries: HashMap<ContinuousLinkGroupCacheKey, CachedContinuousLinkGroup>,
+}
+
+struct ContinuousPreviewParams<'a> {
     policy_id: Uuid,
-    table_ref: &str,
-    column: &str,
-    logical_type: &LogicalType,
-    entity_type: &EntityType,
-    link_group: Option<&str>,
-    partition_by: &[String],
+    table_ref: &'a str,
+    column: &'a str,
+    logical_type: &'a LogicalType,
+    entity_type: &'a EntityType,
+    link_group: Option<&'a str>,
+    partition_by: &'a [String],
     max_partitions: Option<usize>,
     bounds: (Option<FiniteF64>, Option<FiniteF64>),
     differential_privacy: bool,
     epsilon: Option<FiniteF64>,
     min_partition_size: Option<usize>,
-    key_ref: Option<&str>,
+    key_ref: Option<&'a str>,
     preserve_nulls: bool,
-    table_rule: &PolicyTableRule,
-    inputs: &[String],
-    entity_keys: &[Option<Sensitive<String>>],
+    table_rule: &'a PolicyTableRule,
+    catalog_columns: &'a BTreeMap<String, CatalogColumnDto>,
+    row_rule_index: Option<usize>,
+    inputs: &'a [String],
+    entity_keys: &'a [Option<Sensitive<String>>],
+    row_positions: &'a [usize],
+    filtered_rows: &'a [&'a Vec<Option<String>>],
+    source_col_index: &'a BTreeMap<&'a str, usize>,
+}
+
+struct ContinuousGroupInputs {
+    columns: Vec<String>,
+    bounds: Vec<(Option<f64>, Option<f64>)>,
+    preserve_nulls: Vec<bool>,
+    arrays: Vec<ArrayRef>,
+}
+
+fn build_continuous_partition_arrays(
+    partition_by: &[String],
     row_positions: &[usize],
     filtered_rows: &[&Vec<Option<String>>],
     source_col_index: &BTreeMap<&str, usize>,
-    warnings: &mut Vec<String>,
-) -> Result<(
-    Vec<PreviewSamplePair>,
-    Option<ContinuousDistributionPreviewSummary>,
-)> {
-    let group_label = link_group
-        .map(str::trim)
-        .filter(|g| !g.is_empty())
-        .unwrap_or(column);
-
-    let key = match key_ref {
-        Some(kr) => Some(derive_ephemeral_preview_key(
-            policy_id,
-            table_ref,
-            group_label,
-            kr,
-        )?),
-        None => None,
-    };
-
+) -> (Vec<ArrayRef>, Vec<String>) {
     let mut partition_arrays: Vec<ArrayRef> = Vec::with_capacity(partition_by.len());
+    let mut warnings = Vec::new();
     for part_col in partition_by {
         let Some(&ci) = source_col_index.get(part_col.as_str()) else {
             warnings.push(format!(
@@ -2130,81 +2585,285 @@ fn apply_continuous_preview(
             .collect();
         partition_arrays.push(Arc::new(StringArray::from(values)));
     }
-    let partition_refs: Vec<&dyn Array> = partition_arrays.iter().map(Arc::as_ref).collect();
+    (partition_arrays, warnings)
+}
 
-    // Collect this column plus any linked siblings in the same link_group for joint correlation.
-    let mut group_columns: Vec<String> = vec![column.to_owned()];
-    let mut group_bounds: Vec<(Option<f64>, Option<f64>)> =
-        vec![(bounds.0.map(FiniteF64::get), bounds.1.map(FiniteF64::get))];
-    let mut group_preserve_nulls: Vec<bool> = vec![preserve_nulls];
-    let mut group_arrays: Vec<ArrayRef> = vec![build_typed_array_best_effort(inputs, logical_type)];
+fn parse_nullable_f64_array(
+    filtered_rows: &[&Vec<Option<String>>],
+    row_positions: &[usize],
+    ci: usize,
+) -> ArrayRef {
+    let vals: Vec<Option<f64>> = row_positions
+        .iter()
+        .map(|&r| {
+            filtered_rows[r]
+                .get(ci)
+                .and_then(|opt| opt.as_deref())
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+        })
+        .collect();
+    Arc::new(Float64Array::from(vals))
+}
 
-    if let Some(group_name) = link_group.map(str::trim).filter(|g| !g.is_empty()) {
-        for sibling in &table_rule.columns {
-            if sibling.column == column || sibling.action != ColumnAction::Continuous {
-                continue;
-            }
-            let sib_group = sibling
-                .transform_params
-                .as_ref()
-                .and_then(|p| p.link_group.as_deref())
-                .map(str::trim);
-            if sib_group != Some(group_name) {
-                continue;
-            }
-            if let Some(&ci) = source_col_index.get(sibling.column.as_str()) {
-                let sib_vals: Vec<Option<f64>> = row_positions
-                    .iter()
-                    .map(|&r| {
-                        filtered_rows[r]
-                            .get(ci)
-                            .and_then(|opt| opt.as_deref())
-                            .and_then(|s| s.trim().parse::<f64>().ok())
+fn parse_nullable_int_array<T: std::str::FromStr>(
+    filtered_rows: &[&Vec<Option<String>>],
+    row_positions: &[usize],
+    ci: usize,
+) -> Option<Vec<Option<T>>> {
+    row_positions
+        .iter()
+        .map(
+            |&r| match filtered_rows[r].get(ci).and_then(Option::as_deref) {
+                None => Some(None),
+                Some(s) => s.trim().parse::<T>().ok().map(Some),
+            },
+        )
+        .collect()
+}
+
+fn build_nullable_numeric_array_for_continuous(
+    filtered_rows: &[&Vec<Option<String>>],
+    row_positions: &[usize],
+    ci: usize,
+    logical_type: &LogicalType,
+) -> ArrayRef {
+    match logical_type {
+        LogicalType::Int64 => parse_nullable_int_array::<i64>(filtered_rows, row_positions, ci)
+            .map_or_else(
+                || parse_nullable_f64_array(filtered_rows, row_positions, ci),
+                |vals| Arc::new(Int64Array::from(vals)),
+            ),
+        LogicalType::Int32 => parse_nullable_int_array::<i32>(filtered_rows, row_positions, ci)
+            .map_or_else(
+                || parse_nullable_f64_array(filtered_rows, row_positions, ci),
+                |vals| Arc::new(Int32Array::from(vals)),
+            ),
+        LogicalType::Int16 => parse_nullable_int_array::<i16>(filtered_rows, row_positions, ci)
+            .map_or_else(
+                || parse_nullable_f64_array(filtered_rows, row_positions, ci),
+                |vals| Arc::new(Int16Array::from(vals)),
+            ),
+        LogicalType::Int8 => parse_nullable_int_array::<i8>(filtered_rows, row_positions, ci)
+            .map_or_else(
+                || parse_nullable_f64_array(filtered_rows, row_positions, ci),
+                |vals| Arc::new(Int8Array::from(vals)),
+            ),
+        LogicalType::UInt8 => parse_nullable_int_array::<u8>(filtered_rows, row_positions, ci)
+            .map_or_else(
+                || parse_nullable_f64_array(filtered_rows, row_positions, ci),
+                |vals| Arc::new(UInt8Array::from(vals)),
+            ),
+        LogicalType::Float32 => {
+            let parsed: Option<Vec<Option<f32>>> = row_positions
+                .iter()
+                .map(
+                    |&r| match filtered_rows[r].get(ci).and_then(Option::as_deref) {
+                        None => Some(None),
+                        Some(s) => s
+                            .trim()
+                            .parse::<f32>()
+                            .ok()
                             .filter(|v| v.is_finite())
-                    })
-                    .collect();
-                group_columns.push(sibling.column.clone());
-                let sib_bounds = (
-                    sibling
-                        .transform_params
-                        .as_ref()
-                        .and_then(|p| p.min)
-                        .map(FiniteF64::get),
-                    sibling
-                        .transform_params
-                        .as_ref()
-                        .and_then(|p| p.max)
-                        .map(FiniteF64::get),
-                );
-                group_bounds.push(sib_bounds);
-                group_preserve_nulls.push(
-                    sibling
-                        .transform_params
-                        .as_ref()
-                        .and_then(|p| p.preserve_nulls)
-                        .unwrap_or(true),
-                );
-                group_arrays.push(Arc::new(Float64Array::from(sib_vals)));
-            }
+                            .map(Some),
+                    },
+                )
+                .collect();
+            parsed.map_or_else(
+                || parse_nullable_f64_array(filtered_rows, row_positions, ci),
+                |vals| Arc::new(Float32Array::from(vals)),
+            )
+        }
+        LogicalType::Decimal { precision, scale } => {
+            let parsed: Option<Vec<Option<i128>>> = row_positions
+                .iter()
+                .map(
+                    |&r| match filtered_rows[r].get(ci).and_then(Option::as_deref) {
+                        None => Some(None),
+                        Some(s) => match parse_constant_literal(logical_type, s.trim()) {
+                            Ok(ParsedConstant::Decimal128 { value, .. }) => Some(Some(value)),
+                            _ => None,
+                        },
+                    },
+                )
+                .collect();
+            parsed
+                .and_then(|vals| {
+                    Decimal128Array::from(vals)
+                        .with_precision_and_scale(*precision, *scale)
+                        .ok()
+                })
+                .map_or_else(
+                    || parse_nullable_f64_array(filtered_rows, row_positions, ci),
+                    |arr| Arc::new(arr),
+                )
+        }
+        _ => parse_nullable_f64_array(filtered_rows, row_positions, ci),
+    }
+}
+
+fn collect_continuous_group_inputs(
+    params: &ContinuousPreviewParams<'_>,
+    normalized_group: Option<&str>,
+) -> ContinuousGroupInputs {
+    let build_trigger_array = || {
+        params.source_col_index.get(params.column).map_or_else(
+            || build_typed_array_best_effort(params.inputs, params.logical_type),
+            |&ci| {
+                build_nullable_numeric_array_for_continuous(
+                    params.filtered_rows,
+                    params.row_positions,
+                    ci,
+                    params.logical_type,
+                )
+            },
+        )
+    };
+    let Some(group_name) = normalized_group else {
+        return ContinuousGroupInputs {
+            columns: vec![params.column.to_owned()],
+            bounds: vec![(
+                params.bounds.0.map(FiniteF64::get),
+                params.bounds.1.map(FiniteF64::get),
+            )],
+            preserve_nulls: vec![params.preserve_nulls],
+            arrays: vec![build_trigger_array()],
+        };
+    };
+
+    let mut columns = Vec::new();
+    let mut bounds = Vec::new();
+    let mut preserve_nulls = Vec::new();
+    let mut arrays = Vec::new();
+    let mut included_current = false;
+
+    for col in &params.table_rule.columns {
+        if col.column == params.column {
+            included_current = true;
+            columns.push(params.column.to_owned());
+            bounds.push((
+                params.bounds.0.map(FiniteF64::get),
+                params.bounds.1.map(FiniteF64::get),
+            ));
+            preserve_nulls.push(params.preserve_nulls);
+            arrays.push(build_trigger_array());
+            continue;
+        }
+        let active_override = params
+            .row_rule_index
+            .and_then(|idx| params.table_rule.rows.get(idx))
+            .and_then(|rr| rr.column_overrides.get(&col.column));
+        let eff_action = active_override.map_or(col.action, RowColumnOverride::action);
+        if eff_action != ColumnAction::Continuous {
+            continue;
+        }
+        let eff_params = active_override
+            .map(RowColumnOverride::transform_params)
+            .unwrap_or(col.transform_params.as_ref());
+        let sib_group = eff_params
+            .and_then(|p| p.link_group.as_deref())
+            .map(str::trim);
+        if sib_group != Some(group_name) {
+            continue;
+        }
+        if let Some(&ci) = params.source_col_index.get(col.column.as_str()) {
+            let sib_logical_type = params
+                .catalog_columns
+                .get(&col.column)
+                .map(|c| parse_logical_type(&c.logical_type).0)
+                .unwrap_or(LogicalType::Utf8);
+            columns.push(col.column.clone());
+            bounds.push((
+                eff_params.and_then(|p| p.min).map(FiniteF64::get),
+                eff_params.and_then(|p| p.max).map(FiniteF64::get),
+            ));
+            preserve_nulls.push(eff_params.and_then(|p| p.preserve_nulls).unwrap_or(true));
+            arrays.push(build_nullable_numeric_array_for_continuous(
+                params.filtered_rows,
+                params.row_positions,
+                ci,
+                &sib_logical_type,
+            ));
         }
     }
 
-    let effective_max_partitions = max_partitions.unwrap_or(DEFAULT_MAX_CATEGORICAL_PARTITIONS);
-    let effective_epsilon = epsilon.map_or(DEFAULT_CONTINUOUS_EPSILON, FiniteF64::get);
-    let effective_min_partition =
-        min_partition_size.unwrap_or(DEFAULT_CONTINUOUS_MIN_PARTITION_SIZE);
+    if !included_current {
+        columns.insert(0, params.column.to_owned());
+        bounds.insert(
+            0,
+            (
+                params.bounds.0.map(FiniteF64::get),
+                params.bounds.1.map(FiniteF64::get),
+            ),
+        );
+        preserve_nulls.insert(0, params.preserve_nulls);
+        arrays.insert(
+            0,
+            build_typed_array_best_effort(params.inputs, params.logical_type),
+        );
+    }
+
+    ContinuousGroupInputs {
+        columns,
+        bounds,
+        preserve_nulls,
+        arrays,
+    }
+}
+
+fn compute_continuous_group(
+    params: &ContinuousPreviewParams<'_>,
+    normalized_group: Option<&str>,
+) -> Result<CachedContinuousLinkGroup> {
+    #[cfg(test)]
+    record_continuous_group_compute();
+
+    let group_label = normalized_group.unwrap_or(params.column);
+    let key = match params.key_ref {
+        Some(kr) => Some(derive_ephemeral_preview_key(
+            params.policy_id,
+            params.table_ref,
+            group_label,
+            kr,
+        )?),
+        None => None,
+    };
+
+    let (partition_arrays, mut warnings) = build_continuous_partition_arrays(
+        params.partition_by,
+        params.row_positions,
+        params.filtered_rows,
+        params.source_col_index,
+    );
+    let partition_refs: Vec<&dyn Array> = partition_arrays.iter().map(Arc::as_ref).collect();
+    let group_inputs = collect_continuous_group_inputs(params, normalized_group);
+
+    let effective_max_partitions = params
+        .max_partitions
+        .unwrap_or(DEFAULT_MAX_CATEGORICAL_PARTITIONS);
+    let effective_epsilon = params
+        .epsilon
+        .map_or(DEFAULT_CONTINUOUS_EPSILON, FiniteF64::get);
+    let effective_min_partition = params
+        .min_partition_size
+        .unwrap_or(DEFAULT_CONTINUOUS_MIN_PARTITION_SIZE);
     let mut profiler = ContinuousProfiler::new(ContinuousProfilerConfig {
-        columns: group_columns,
-        bounds: group_bounds.clone(),
+        columns: group_inputs.columns.clone(),
+        bounds: group_inputs.bounds.clone(),
         max_partitions: effective_max_partitions,
-        differential_privacy,
+        differential_privacy: params.differential_privacy,
         epsilon: effective_epsilon,
         min_partition_size: effective_min_partition,
     });
-    let array_refs: Vec<&dyn Array> = group_arrays.iter().map(Arc::as_ref).collect();
+    let array_refs: Vec<&dyn Array> = group_inputs.arrays.iter().map(Arc::as_ref).collect();
     if let Err(err) = profiler.observe_arrays_with_partitions(&array_refs, &partition_refs) {
         warnings.push(format!("preview continuous profiling failed: {err}"));
-        return Ok((pair_inputs_with_null_outputs(inputs), None));
+        return Ok(CachedContinuousLinkGroup {
+            columns: group_inputs.columns,
+            outputs: None,
+            summary_base: None,
+            warnings,
+        });
     }
     let profile = match profiler.finish() {
         Ok(p) => p,
@@ -2212,16 +2871,16 @@ fn apply_continuous_preview(
             warnings.push(format!(
                 "preview continuous profile finalization failed: {err}"
             ));
-            return Ok((pair_inputs_with_null_outputs(inputs), None));
+            return Ok(CachedContinuousLinkGroup {
+                columns: group_inputs.columns,
+                outputs: None,
+                summary_base: None,
+                warnings,
+            });
         }
     };
     let stats = profile.stats();
-    let col_idx = profile
-        .columns()
-        .iter()
-        .position(|c| c == column)
-        .unwrap_or(0);
-    let (mean, std_dev, correlations) = if differential_privacy {
+    let (fitted_means, fitted_std_devs, correlations) = if params.differential_privacy {
         let correlations: Vec<ContinuousCorrelationSummary> = stats
             .correlations
             .iter()
@@ -2233,62 +2892,156 @@ fn apply_continuous_preview(
                 })
             })
             .collect();
-        (
-            stats
-                .fitted_means
-                .get(col_idx)
-                .copied()
-                .flatten()
-                .and_then(FiniteF64::new),
-            stats
-                .fitted_std_devs
-                .get(col_idx)
-                .copied()
-                .flatten()
-                .and_then(FiniteF64::new),
-            correlations,
-        )
+        let means = stats
+            .fitted_means
+            .iter()
+            .map(|m| m.and_then(FiniteF64::new))
+            .collect();
+        let std_devs = stats
+            .fitted_std_devs
+            .iter()
+            .map(|s| s.and_then(FiniteF64::new))
+            .collect();
+        (means, std_devs, correlations)
     } else {
-        (None, None, Vec::new())
+        (Vec::new(), Vec::new(), Vec::new())
     };
-    let summary = ContinuousDistributionPreviewSummary {
+    let summary_base = CachedContinuousSummaryBase {
         observed_partitions: stats.observed_partitions,
         max_partitions: effective_max_partitions,
         suppressed_partitions: stats.suppressed_partitions,
-        mean,
-        std_dev,
-        differential_privacy,
-        epsilon: differential_privacy.then(|| {
-            epsilon.unwrap_or_else(|| {
+        differential_privacy: params.differential_privacy,
+        epsilon: params.differential_privacy.then(|| {
+            params.epsilon.unwrap_or_else(|| {
                 FiniteF64::new(DEFAULT_CONTINUOUS_EPSILON).unwrap_or_else(|| unreachable!())
             })
         }),
         correlations,
+        fitted_means,
+        fitted_std_devs,
     };
 
-    match continuous_arrays_partitioned(
+    let outputs = match continuous_arrays_partitioned(
         group_label,
         &array_refs,
         &profile,
         &partition_refs,
-        &group_bounds,
-        &group_preserve_nulls,
-        entity_type,
-        Some(entity_keys),
+        &group_inputs.bounds,
+        &group_inputs.preserve_nulls,
+        params.entity_type,
+        Some(params.entity_keys),
         key.as_ref(),
     ) {
-        Ok(outs) => {
-            let out_arr = outs.get(col_idx).unwrap_or(&outs[0]);
-            Ok((
-                pair_inputs_and_outputs(inputs, out_arr.as_ref()),
-                Some(summary),
-            ))
-        }
+        Ok(outs) => Some(outs),
         Err(err) => {
             warnings.push(format!("preview continuous failed: {err}"));
-            Ok((pair_inputs_with_null_outputs(inputs), Some(summary)))
+            None
         }
+    };
+
+    Ok(CachedContinuousLinkGroup {
+        columns: profile.columns().to_vec(),
+        outputs,
+        summary_base: Some(summary_base),
+        warnings,
+    })
+}
+
+fn extract_continuous_column_result(
+    entry: &CachedContinuousLinkGroup,
+    column: &str,
+    inputs: &[String],
+    warnings: &mut Vec<String>,
+) -> (
+    Vec<PreviewSamplePair>,
+    Option<ContinuousDistributionPreviewSummary>,
+) {
+    warnings.extend(entry.warnings.iter().cloned());
+    let col_idx = entry.columns.iter().position(|c| c == column).unwrap_or(0);
+    let summary = entry.summary_base.as_ref().map(|base| {
+        let (mean, std_dev) = if base.differential_privacy {
+            (
+                base.fitted_means.get(col_idx).copied().flatten(),
+                base.fitted_std_devs.get(col_idx).copied().flatten(),
+            )
+        } else {
+            (None, None)
+        };
+        ContinuousDistributionPreviewSummary {
+            observed_partitions: base.observed_partitions,
+            max_partitions: base.max_partitions,
+            suppressed_partitions: base.suppressed_partitions,
+            mean,
+            std_dev,
+            differential_privacy: base.differential_privacy,
+            epsilon: base.epsilon,
+            correlations: base.correlations.clone(),
+        }
+    });
+    let pairs = match entry.outputs.as_ref() {
+        Some(outs) => {
+            let out_arr = outs.get(col_idx).unwrap_or(&outs[0]);
+            pair_inputs_and_outputs(inputs, out_arr.as_ref())
+        }
+        None => pair_inputs_with_null_outputs(inputs),
+    };
+    (pairs, summary)
+}
+
+fn apply_continuous_preview(
+    params: &ContinuousPreviewParams<'_>,
+    cache: &mut ContinuousLinkGroupCache,
+    warnings: &mut Vec<String>,
+) -> Result<(
+    Vec<PreviewSamplePair>,
+    Option<ContinuousDistributionPreviewSummary>,
+)> {
+    let normalized_group = params.link_group.map(str::trim).filter(|g| !g.is_empty());
+
+    let Some(group_name) =
+        normalized_group.filter(|_| params.source_col_index.contains_key(params.column))
+    else {
+        let entry = compute_continuous_group(params, normalized_group)?;
+        return Ok(extract_continuous_column_result(
+            &entry,
+            params.column,
+            params.inputs,
+            warnings,
+        ));
+    };
+
+    let cache_key = ContinuousLinkGroupCacheKey {
+        link_group: group_name.to_owned(),
+        partition_by: params.partition_by.to_vec(),
+        max_partitions: params.max_partitions,
+        differential_privacy: params.differential_privacy,
+        epsilon: params.epsilon,
+        min_partition_size: params.min_partition_size,
+        key_ref: params.key_ref.map(str::to_owned),
+        entity_type: params.entity_type.clone(),
+        base_row_positions: params.row_positions.to_vec(),
+    };
+
+    if !cache.entries.contains_key(&cache_key) {
+        let computed = compute_continuous_group(params, Some(group_name))?;
+        if cache.entries.len() >= MAX_CONTINUOUS_LINK_GROUP_CACHE_ENTRIES {
+            return Ok(extract_continuous_column_result(
+                &computed,
+                params.column,
+                params.inputs,
+                warnings,
+            ));
+        }
+        cache.entries.insert(cache_key.clone(), computed);
     }
+
+    let entry = &cache.entries[&cache_key];
+    Ok(extract_continuous_column_result(
+        entry,
+        params.column,
+        params.inputs,
+        warnings,
+    ))
 }
 
 /// Compute the transitive sibling closure for `target_columns` and return them in deterministic
@@ -3003,8 +3756,10 @@ fn effective_key_name_for_parts(
         | ColumnAction::Categorical
         | ColumnAction::CustomCategorical
         | ColumnAction::RandomNumber
+        | ColumnAction::RandomTimestamp
         | ColumnAction::Continuous
-        | ColumnAction::EventTimestamps => params.and_then(|p| p.consistent).unwrap_or(false),
+        | ColumnAction::EventTimestamps
+        | ColumnAction::Geo => params.and_then(|p| p.consistent).unwrap_or(false),
         _ => false,
     };
     if keyed {
@@ -3205,6 +3960,11 @@ fn to_policy_scalar_rule(
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
             consistent_with,
+            email_domain: params
+                .and_then(|p| p.email_domain.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase),
         },
         ColumnAction::DateShift => ColumnRule::DateShift {
             key_ref,
@@ -3312,6 +4072,21 @@ fn to_policy_scalar_rule(
                 consistent_with: if consistent { consistent_with } else { None },
             }
         }
+        ColumnAction::RandomTimestamp => {
+            let consistent = params.and_then(|p| p.consistent).unwrap_or(false);
+            ColumnRule::RandomTimestamp {
+                start_timestamp: params
+                    .and_then(|p| p.start_timestamp.clone())
+                    .unwrap_or_else(|| "2024-01-01T00:00:00Z".to_owned()),
+                end_timestamp: params
+                    .and_then(|p| p.end_timestamp.clone())
+                    .unwrap_or_else(|| "2026-01-01T00:00:00Z".to_owned()),
+                consistent,
+                key_ref: consistent.then_some(key_ref),
+                preserve_nulls: params.and_then(|p| p.preserve_nulls).unwrap_or(true),
+                consistent_with: if consistent { consistent_with } else { None },
+            }
+        }
         ColumnAction::Template => ColumnRule::Template {
             template: params.and_then(|p| p.template.clone()).unwrap_or_default(),
             preserve_nulls: params.and_then(|p| p.preserve_nulls).unwrap_or(true),
@@ -3406,6 +4181,28 @@ fn to_policy_scalar_rule(
                 sequence_order: params.and_then(|p| p.sequence_order),
                 partition_by,
                 max_partitions: params.and_then(|p| p.max_partitions),
+                consistent,
+                key_ref: consistent.then_some(key_ref),
+                consistent_with: if consistent { consistent_with } else { None },
+                preserve_nulls: params.and_then(|p| p.preserve_nulls).unwrap_or(true),
+            }
+        }
+        ColumnAction::Geo => {
+            let consistent = params.and_then(|p| p.consistent).unwrap_or(false);
+            ColumnRule::Geo {
+                role: params.and_then(|p| p.role).unwrap_or(GeoRole::Latitude),
+                geo_group: params
+                    .and_then(|p| p.geo_group.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("geo_group")
+                    .to_owned(),
+                grid_size_km: params.and_then(|p| p.grid_size_km).unwrap_or_else(|| {
+                    FiniteF64::new(DEFAULT_GEO_GRID_SIZE_KM).unwrap_or_else(|| unreachable!())
+                }),
+                min_cell_count: params
+                    .and_then(|p| p.min_cell_count)
+                    .unwrap_or(DEFAULT_GEO_MIN_CELL_COUNT),
                 consistent,
                 key_ref: consistent.then_some(key_ref),
                 consistent_with: if consistent { consistent_with } else { None },
@@ -4114,7 +4911,10 @@ fn apply_preview_transform_with_entity_keys(
             Ok(pair_inputs_and_outputs(inputs, out.as_ref()))
         }
         ColumnRule::Fake {
-            kind, link_group, ..
+            kind,
+            link_group,
+            email_domain,
+            ..
         } => {
             let key_name = effective_key_name.unwrap_or(DEFAULT_PREVIEW_KEY_NAME);
             let key_scope = link_group.as_deref().map(|g| format!("link_group:{g}"));
@@ -4125,13 +4925,14 @@ fn apply_preview_transform_with_entity_keys(
                 key_name,
             )?;
             let arr: ArrayRef = Arc::new(StringArray::from(inputs.to_vec()));
-            let out = fake_array_with_link_group(
+            let out = fake_array_with_options(
                 column,
                 arr.as_ref(),
                 *kind,
                 entity_type,
                 entity_keys,
                 link_group.as_deref(),
+                email_domain.as_deref(),
                 &key,
             )
             .map_err(|e| {
@@ -4619,6 +5420,34 @@ fn apply_preview_transform_with_entity_keys(
                 }
             }
         }
+        ColumnRule::RandomTimestamp {
+            start_timestamp,
+            end_timestamp,
+            consistent: _,
+            key_ref,
+            preserve_nulls,
+            ..
+        } => {
+            let key =
+                derive_optional_preview_key(policy_id, table_ref, column, key_ref.as_deref())?;
+            let arr = build_typed_array_best_effort(inputs, logical_type);
+            match random_timestamp_array(
+                column,
+                arr.as_ref(),
+                start_timestamp,
+                end_timestamp,
+                *preserve_nulls,
+                entity_type,
+                key.as_ref(),
+                None,
+            ) {
+                Ok(out) => Ok(pair_inputs_and_outputs(inputs, out.as_ref())),
+                Err(err) => {
+                    warnings.push(format!("preview random_timestamp failed: {err}"));
+                    Ok(pair_inputs_with_null_outputs(inputs))
+                }
+            }
+        }
         ColumnRule::Template { .. } => {
             warnings.push("template preview requires row-aligned table evaluation".to_owned());
             Ok(inputs
@@ -4651,6 +5480,13 @@ fn apply_preview_transform_with_entity_keys(
                     output: None,
                 })
                 .collect())
+        }
+        ColumnRule::Geo { .. } => {
+            warnings.push(
+                "preview `geo` requires paired latitude and longitude columns in the same table"
+                    .to_owned(),
+            );
+            Ok(pair_inputs_with_null_outputs(inputs))
         }
         ColumnRule::EventTimestamps {
             key_ref,
@@ -8743,6 +9579,7 @@ mod tests {
                 kind: FakeKind::FullName,
                 link_group: None,
                 consistent_with: None,
+                email_domain: None,
             },
             ColumnRule::DateShift {
                 key_ref: "key_date".to_owned(),
@@ -9048,6 +9885,117 @@ mod tests {
         assert_eq!(
             v0, v2,
             "consistent=true preview must repeat identical output for identical input"
+        );
+    }
+
+    #[test]
+    fn preview_random_timestamp_stateless() {
+        use crate::models::TableMode;
+
+        let policy_id = Uuid::new_v4();
+        let table_rule = PolicyTableRule {
+            schema_name: "public".to_owned(),
+            table_name: "encounters".to_owned(),
+            mode: TableMode::DeIdentify,
+            incremental: None,
+            entity_type: None,
+            entity_key_column: None,
+            columns: vec![PolicyColumnRule {
+                column: "admitted_at".to_owned(),
+                action: ColumnAction::RandomTimestamp,
+                classification: Some(ClassificationLabel::PhiDirect),
+                key_name: Some("clinical-staging-hmac".to_owned()),
+                entity_type: None,
+                comment: None,
+                transform_params: Some(TransformParams {
+                    start_timestamp: Some("2024-01-01T00:00:00Z".to_owned()),
+                    end_timestamp: Some("2026-01-01T00:00:00Z".to_owned()),
+                    consistent: Some(true),
+                    preserve_nulls: Some(true),
+                    ..Default::default()
+                }),
+                preset_id: None,
+                fk_override: false,
+            }],
+            rows: vec![],
+        };
+
+        let mut catalog_columns = BTreeMap::new();
+        catalog_columns.insert(
+            "admitted_at".to_owned(),
+            CatalogColumnDto {
+                id: Uuid::new_v4(),
+                ordinal: 0,
+                name: "admitted_at".to_owned(),
+                native_type: "timestamptz".to_owned(),
+                logical_type: "timestamp[us]".to_owned(),
+                nullable: true,
+                is_primary_key: false,
+                unsupported_reason: None,
+                classification_label: Some("phi.direct".to_owned()),
+                description: None,
+            },
+        );
+
+        let mut column_samples = BTreeMap::new();
+        column_samples.insert(
+            "admitted_at".to_owned(),
+            ColumnCachedSamples {
+                source: PreviewSampleSource::Synthetic,
+                values: Sensitive::new(Zeroizing::new(vec![
+                    "2025-07-14T09:18:42Z".to_owned(),
+                    "2025-11-02T16:44:10Z".to_owned(),
+                    "2025-07-14T09:18:42Z".to_owned(),
+                ])),
+            },
+        );
+
+        let ctx = PolicyPreviewContext {
+            policy_id,
+            environment: PolicyEnvironment::LowerEnv,
+            snapshot_id: None,
+            audit_entry_id: None,
+            catalog_columns,
+            catalog_classifications: BTreeMap::new(),
+            column_samples,
+            table_rows: None,
+        };
+
+        let req = PolicyPreviewRequest {
+            table_rule,
+            column: None,
+            row_rule_index: None,
+            row_filter: None,
+            snapshot_id: None,
+            use_unmasked: false,
+            reason: None,
+        };
+
+        let resp = execute_policy_preview(&req, &ctx).expect("preview must succeed");
+        let ts_col = resp
+            .columns
+            .iter()
+            .find(|c| c.column == "admitted_at")
+            .expect("admitted_at preview");
+        assert!(
+            ts_col.warnings.is_empty(),
+            "unexpected warnings: {:?}",
+            ts_col.warnings
+        );
+        let o0 = ts_col.samples[0].output.as_deref().unwrap();
+        let o1 = ts_col.samples[1].output.as_deref().unwrap();
+        let o2 = ts_col.samples[2].output.as_deref().unwrap();
+        assert!(
+            o0.starts_with("2024-") || o0.starts_with("2025-"),
+            "output {o0} outside [2024, 2026)"
+        );
+        assert!(
+            o1.starts_with("2024-") || o1.starts_with("2025-"),
+            "output {o1} outside [2024, 2026)"
+        );
+        assert_eq!(
+            o0, o2,
+            "consistent=true preview must repeat identical timestamp for identical input"
         );
     }
 
@@ -9760,5 +10708,578 @@ mod tests {
             "expected all-suppressed warning, got {:?}",
             col.warnings
         );
+    }
+
+    #[test]
+    fn preview_geo_paired_columns_returns_qualifying_and_fallback_rows() {
+        let ctx = sample_context(PolicyEnvironment::LowerEnv);
+        let req = PolicyPreviewRequest {
+            snapshot_id: None,
+            table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                entity_type: Some("patient".to_owned()),
+                entity_key_column: None,
+                columns: vec![
+                    PolicyColumnRule {
+                        column: "home_lat".to_owned(),
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        action: ColumnAction::Geo,
+                        entity_type: None,
+                        key_name: Some("geo-hmac-v1".to_owned()),
+                        transform_params: Some(TransformParams {
+                            role: Some(GeoRole::Latitude),
+                            geo_group: Some("patient_home".to_owned()),
+                            grid_size_km: Some(FiniteF64::new(4.9).expect("finite")),
+                            min_cell_count: Some(15),
+                            consistent: Some(true),
+                            preserve_nulls: Some(true),
+                            ..Default::default()
+                        }),
+                        preset_id: None,
+                        comment: None,
+                        fk_override: false,
+                    },
+                    PolicyColumnRule {
+                        column: "home_lon".to_owned(),
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        action: ColumnAction::Geo,
+                        entity_type: None,
+                        key_name: Some("geo-hmac-v1".to_owned()),
+                        transform_params: Some(TransformParams {
+                            role: Some(GeoRole::Longitude),
+                            geo_group: Some("patient_home".to_owned()),
+                            grid_size_km: Some(FiniteF64::new(4.9).expect("finite")),
+                            min_cell_count: Some(15),
+                            consistent: Some(true),
+                            preserve_nulls: Some(true),
+                            ..Default::default()
+                        }),
+                        preset_id: None,
+                        comment: None,
+                        fk_override: false,
+                    },
+                ],
+                rows: Vec::new(),
+            },
+            column: Some("home_lat".to_owned()),
+            row_rule_index: None,
+            row_filter: None,
+            use_unmasked: false,
+            reason: None,
+        };
+
+        let resp1 = execute_policy_preview(&req, &ctx).expect("geo preview 1 succeeds");
+        let resp2 = execute_policy_preview(&req, &ctx).expect("geo preview 2 succeeds");
+        assert_eq!(resp1.geo_previews, resp2.geo_previews);
+        assert!(!resp1.geo_previews.is_empty());
+        assert!(
+            resp1
+                .geo_previews
+                .iter()
+                .any(|r| !r.is_fallback && r.cell_status.starts_with("Qualifying cell")),
+            "expected qualifying cell row, got {:?}",
+            resp1.geo_previews
+        );
+        assert!(
+            resp1
+                .geo_previews
+                .iter()
+                .any(|r| r.is_fallback && r.cell_status.starts_with("Nearest grid fallback")),
+            "expected fallback row, got {:?}",
+            resp1.geo_previews
+        );
+    }
+
+    fn make_catalog_col(
+        name: &str,
+        ordinal: u32,
+        native_type: &str,
+        logical_type: &str,
+        label: &str,
+    ) -> CatalogColumnDto {
+        CatalogColumnDto {
+            id: Uuid::new_v4(),
+            name: name.to_owned(),
+            ordinal,
+            native_type: native_type.to_owned(),
+            logical_type: logical_type.to_owned(),
+            nullable: ordinal > 0,
+            is_primary_key: false,
+            unsupported_reason: None,
+            classification_label: Some(label.to_owned()),
+            description: None,
+        }
+    }
+
+    fn build_linked_continuous_preview_fixture(
+        num_cols: usize,
+        num_rows: usize,
+        link_group: &str,
+        partition_by: Vec<String>,
+        key_name: Option<&str>,
+        differential_privacy: bool,
+    ) -> (PolicyPreviewContext, PolicyPreviewRequest) {
+        let mut ctx = sample_context(PolicyEnvironment::LowerEnv);
+        let mut col_names = vec!["department".to_owned()];
+        for c in 0..num_cols {
+            col_names.push(format!("metric_{c}"));
+        }
+
+        let mut rows = Vec::with_capacity(num_rows);
+        for i in 0..num_rows {
+            let base = 50_000.0 + ((i % 4) as f64) * 15_000.0 + ((i % 20) as f64) * 500.0;
+            let mut row = Vec::with_capacity(col_names.len());
+            row.push(Some(format!("dept_{}", i % 4)));
+            for c in 0..num_cols {
+                let val = base * (1.0 + (c as f64) * 0.1) + ((i * (c + 1)) % 17) as f64 * 25.0;
+                let cell = if c == 1 {
+                    format!("{}", val.round() as i64)
+                } else {
+                    format!("{val:.2}")
+                };
+                row.push(Some(cell));
+            }
+            rows.push(row);
+        }
+
+        ctx.table_rows = Some(TableCachedRows::from_shared(
+            PreviewSampleSource::CatalogUnmasked,
+            Arc::new(StoredTableSampleRows {
+                columns: col_names,
+                rows: Sensitive::new(Zeroizing::new(rows)),
+            }),
+        ));
+
+        let mut catalog = BTreeMap::from([(
+            "department".to_owned(),
+            make_catalog_col("department", 0, "varchar(64)", "utf8", "public"),
+        )]);
+        let mut rule_cols = vec![PolicyColumnRule {
+            column: "department".to_owned(),
+            classification: Some(ClassificationLabel::Public),
+            action: ColumnAction::Keep,
+            key_name: None,
+            entity_type: None,
+            transform_params: None,
+            preset_id: None,
+            comment: None,
+            fk_override: false,
+        }];
+        for c in 0..num_cols {
+            let name = format!("metric_{c}");
+            let (native, logical) = if c == 1 {
+                ("bigint", "int64")
+            } else {
+                ("float8", "float64")
+            };
+            catalog.insert(
+                name.clone(),
+                make_catalog_col(&name, (c + 1) as u32, native, logical, "confidential"),
+            );
+            rule_cols.push(PolicyColumnRule {
+                column: name,
+                classification: Some(ClassificationLabel::Confidential),
+                action: ColumnAction::Continuous,
+                key_name: key_name.map(str::to_owned),
+                entity_type: None,
+                transform_params: Some(TransformParams {
+                    link_group: Some(link_group.to_owned()),
+                    partition_by: Some(partition_by.clone()),
+                    max_partitions: Some(16),
+                    min: Some(FiniteF64::new(0.0).expect("min")),
+                    max: Some(FiniteF64::new(500_000.0).expect("max")),
+                    differential_privacy: Some(differential_privacy),
+                    epsilon: differential_privacy.then(|| FiniteF64::new(2.0).expect("epsilon")),
+                    min_partition_size: differential_privacy.then_some(2),
+                    preserve_nulls: Some(true),
+                    ..Default::default()
+                }),
+                preset_id: None,
+                comment: None,
+                fk_override: false,
+            });
+        }
+        ctx.catalog_columns = catalog;
+
+        let req = PolicyPreviewRequest {
+            snapshot_id: None,
+            table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
+                schema_name: "hr".to_owned(),
+                table_name: "compensation".to_owned(),
+                entity_key_column: None,
+                entity_type: None,
+                columns: rule_cols,
+                rows: Vec::new(),
+            },
+            column: None,
+            row_rule_index: None,
+            row_filter: None,
+            use_unmasked: true,
+            reason: Some("continuous link-group cache test".to_owned()),
+        };
+
+        (ctx, req)
+    }
+
+    #[test]
+    fn continuous_link_group_preview_caches_single_pass_profile_and_outputs() {
+        let (ctx, req) = build_linked_continuous_preview_fixture(
+            4,
+            120,
+            "comp_bundle",
+            vec!["department".to_owned(), "missing_part_col".to_owned()],
+            Some("comp_key"),
+            true,
+        );
+
+        let resp = execute_policy_preview(&req, &ctx).expect("linked continuous preview succeeds");
+        assert_eq!(
+            last_continuous_group_computations(),
+            1,
+            "4-column continuous link_group must profile and transform once"
+        );
+
+        let metric_cols: Vec<&ColumnPreviewResult> = resp
+            .columns
+            .iter()
+            .filter(|c| c.column.starts_with("metric_"))
+            .collect();
+        assert_eq!(metric_cols.len(), 4);
+
+        let first_summary = metric_cols[0]
+            .continuous_summary
+            .as_ref()
+            .expect("summary present");
+        assert_eq!(first_summary.correlations.len(), 6);
+        let expected_missing_warning = "preview partition column `missing_part_col` is not available in cached sample rows; using synthetic partition values";
+
+        for col in &metric_cols {
+            let summary = col
+                .continuous_summary
+                .as_ref()
+                .expect("every linked column gets a summary");
+            assert_eq!(
+                summary.observed_partitions,
+                first_summary.observed_partitions
+            );
+            assert_eq!(
+                summary.suppressed_partitions,
+                first_summary.suppressed_partitions
+            );
+            assert_eq!(summary.correlations, first_summary.correlations);
+            assert!(summary.mean.is_some());
+            assert!(summary.std_dev.is_some());
+            assert_eq!(
+                col.warnings
+                    .iter()
+                    .filter(|w| w.as_str() == expected_missing_warning)
+                    .count(),
+                1,
+                "column {} must receive missing partition warning once: {:?}",
+                col.column,
+                col.warnings
+            );
+        }
+
+        // Verify int64 sibling preserved integer Arrow output formatting.
+        let int_col = metric_cols
+            .iter()
+            .find(|c| c.column == "metric_1")
+            .expect("metric_1 present");
+        for sample in &int_col.samples {
+            if let Some(out) = sample.output.as_deref() {
+                assert!(
+                    out.parse::<i64>().is_ok(),
+                    "int64 sibling output should format as i64, got {out}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn continuous_link_group_cache_isolates_unlinked_null_mismatch_and_param_overrides() {
+        let (mut ctx, mut req) = build_linked_continuous_preview_fixture(
+            4,
+            60,
+            "comp_bundle",
+            vec!["department".to_owned()],
+            Some("comp_key"),
+            false,
+        );
+
+        // Inject a null in metric_2 row 0 (different base_row_positions) and append an unlinked column.
+        let orig = ctx.table_rows.as_ref().expect("table_rows");
+        let mut rows: Vec<Vec<Option<String>>> = orig.data.rows.expose_secret().to_vec();
+        rows[0][3] = None; // index 3 = metric_2
+        for (i, r) in rows.iter_mut().enumerate() {
+            r.push(Some(format!("{:.2}", 1_000.0 + i as f64 * 10.0)));
+        }
+        let mut col_names = orig.data.columns.clone();
+        col_names.push("standalone_metric".to_owned());
+        ctx.table_rows = Some(TableCachedRows::from_shared(
+            PreviewSampleSource::CatalogUnmasked,
+            Arc::new(StoredTableSampleRows {
+                columns: col_names,
+                rows: Sensitive::new(Zeroizing::new(rows)),
+            }),
+        ));
+        ctx.catalog_columns.insert(
+            "standalone_metric".to_owned(),
+            make_catalog_col("standalone_metric", 5, "float8", "float64", "confidential"),
+        );
+
+        // Give metric_3 a different max_partitions so its cache key differs.
+        req.table_rule.columns[4]
+            .transform_params
+            .as_mut()
+            .expect("params")
+            .max_partitions = Some(8);
+        req.table_rule.columns.push(PolicyColumnRule {
+            column: "standalone_metric".to_owned(),
+            classification: Some(ClassificationLabel::Confidential),
+            action: ColumnAction::Continuous,
+            key_name: Some("standalone_key".to_owned()),
+            entity_type: None,
+            transform_params: Some(TransformParams {
+                link_group: None,
+                partition_by: Some(vec!["department".to_owned()]),
+                max_partitions: Some(16),
+                min: Some(FiniteF64::new(0.0).expect("min")),
+                max: Some(FiniteF64::new(50_000.0).expect("max")),
+                differential_privacy: Some(false),
+                preserve_nulls: Some(true),
+                ..Default::default()
+            }),
+            preset_id: None,
+            comment: None,
+            fk_override: false,
+        });
+
+        let resp = execute_policy_preview(&req, &ctx).expect("isolated preview succeeds");
+        // Expected computations:
+        // 1: metric_0 + metric_1 (shared cache entry)
+        // 2: metric_2 (different base_row_positions due to null at row 0)
+        // 3: metric_3 (different max_partitions = 8)
+        // 4: standalone_metric (unlinked -> bypasses cache)
+        assert_eq!(last_continuous_group_computations(), 4);
+        assert!(
+            resp.rows[0].cells["metric_2"].output.is_none(),
+            "null row in metric_2 must stay aligned as None"
+        );
+        assert!(
+            resp.rows[0].cells["metric_0"].output.is_some(),
+            "non-null row in metric_0 must remain populated"
+        );
+    }
+
+    struct LinkedContinuousBenchInputs<'a> {
+        ctx: &'a PolicyPreviewContext,
+        table_rule: &'a PolicyTableRule,
+        col_inputs: &'a [(String, LogicalType, Vec<String>)],
+        filtered_rows: &'a [&'a Vec<Option<String>>],
+        source_col_index: &'a BTreeMap<&'a str, usize>,
+        row_positions: &'a [usize],
+        entity_keys: &'a [Option<Sensitive<String>>],
+    }
+
+    fn run_linked_continuous_bench_pass(
+        bench: &LinkedContinuousBenchInputs<'_>,
+        use_shared_cache: bool,
+    ) -> Vec<Vec<Option<String>>> {
+        let partition_by = vec!["department".to_owned()];
+        let entity_type = EntityType::Patient;
+        let bounds = (
+            Some(FiniteF64::new(0.0).expect("min")),
+            Some(FiniteF64::new(500_000.0).expect("max")),
+        );
+        let mut shared_cache = ContinuousLinkGroupCache::default();
+        let mut out = Vec::with_capacity(bench.col_inputs.len());
+        for (name, lt, vals) in bench.col_inputs {
+            let mut warnings = Vec::new();
+            let params = ContinuousPreviewParams {
+                policy_id: bench.ctx.policy_id,
+                table_ref: "hr.compensation",
+                column: name,
+                logical_type: lt,
+                entity_type: &entity_type,
+                link_group: Some("bench_group"),
+                partition_by: &partition_by,
+                max_partitions: Some(16),
+                bounds,
+                differential_privacy: false,
+                epsilon: None,
+                min_partition_size: None,
+                key_ref: Some("bench_key"),
+                preserve_nulls: true,
+                table_rule: bench.table_rule,
+                catalog_columns: &bench.ctx.catalog_columns,
+                row_rule_index: None,
+                inputs: vals,
+                entity_keys: bench.entity_keys,
+                row_positions: bench.row_positions,
+                filtered_rows: bench.filtered_rows,
+                source_col_index: bench.source_col_index,
+            };
+            let mut ephemeral_cache = ContinuousLinkGroupCache::default();
+            let cache = if use_shared_cache {
+                &mut shared_cache
+            } else {
+                &mut ephemeral_cache
+            };
+            let (pairs, _) =
+                apply_continuous_preview(&params, cache, &mut warnings).expect("preview ok");
+            assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+            out.push(pairs.into_iter().map(|p| p.output).collect());
+        }
+        out
+    }
+
+    #[test]
+    fn continuous_link_group_preview_cache_matches_uncached_single_pass() {
+        const NUM_COLS: usize = 8;
+        const NUM_ROWS: usize = 256;
+
+        let (ctx, req) = build_linked_continuous_preview_fixture(
+            NUM_COLS,
+            NUM_ROWS,
+            "bench_group",
+            vec!["department".to_owned()],
+            Some("bench_key"),
+            false,
+        );
+
+        let table_rows = ctx.table_rows.as_ref().expect("table_rows");
+        let raw_rows = table_rows.data.rows.expose_secret();
+        let filtered_rows: Vec<&Vec<Option<String>>> = raw_rows.iter().collect();
+        let source_col_index: BTreeMap<&str, usize> = table_rows
+            .data
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(idx, name)| (name.as_str(), idx))
+            .collect();
+        let row_positions: Vec<usize> = (0..NUM_ROWS).collect();
+        let entity_keys: Vec<Option<Sensitive<String>>> = (0..NUM_ROWS)
+            .map(|r| Some(Sensitive::new(format!("ent-{r}"))))
+            .collect();
+        let col_inputs: Vec<(String, LogicalType, Vec<String>)> = (0..NUM_COLS)
+            .map(|c| {
+                let name = format!("metric_{c}");
+                let ci = source_col_index[name.as_str()];
+                let lt = if c == 1 {
+                    LogicalType::Int64
+                } else {
+                    LogicalType::Float64
+                };
+                let vals = filtered_rows
+                    .iter()
+                    .map(|r| r[ci].clone().expect("non-null"))
+                    .collect();
+                (name, lt, vals)
+            })
+            .collect();
+
+        let bench = LinkedContinuousBenchInputs {
+            ctx: &ctx,
+            table_rule: &req.table_rule,
+            col_inputs: &col_inputs,
+            filtered_rows: &filtered_rows,
+            source_col_index: &source_col_index,
+            row_positions: &row_positions,
+            entity_keys: &entity_keys,
+        };
+
+        // Verify exact output parity and computation counts first.
+        reset_continuous_group_compute_count();
+        let uncached_out = run_linked_continuous_bench_pass(&bench, false);
+        assert_eq!(last_continuous_group_computations(), NUM_COLS);
+
+        reset_continuous_group_compute_count();
+        let cached_out = run_linked_continuous_bench_pass(&bench, true);
+        assert_eq!(last_continuous_group_computations(), 1);
+        assert_eq!(
+            cached_out, uncached_out,
+            "cached and uncached linked continuous outputs must match identically"
+        );
+
+        // Also verify end-to-end execute_policy_preview uses single-pass caching.
+        let e2e = execute_policy_preview(&req, &ctx).expect("e2e preview succeeds");
+        assert_eq!(last_continuous_group_computations(), 1);
+        assert_eq!(e2e.columns.len(), NUM_COLS + 1);
+    }
+
+    #[test]
+    fn preview_unique_email_and_custom_email_domain() {
+        let ctx = sample_context(PolicyEnvironment::LowerEnv);
+        let run_preview = |kind: FakeKind, email_domain: Option<&str>| {
+            let req = PolicyPreviewRequest {
+                snapshot_id: None,
+                table_rule: PolicyTableRule {
+                    mode: crate::models::TableMode::DeIdentify,
+                    incremental: None,
+                    schema_name: "dbo".to_owned(),
+                    table_name: "patients".to_owned(),
+                    entity_type: Some("patient".to_owned()),
+                    entity_key_column: None,
+                    columns: vec![PolicyColumnRule {
+                        column: "email".to_owned(),
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        action: ColumnAction::Fake,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: Some(TransformParams {
+                            kind: Some(kind),
+                            email_domain: email_domain.map(str::to_owned),
+                            ..Default::default()
+                        }),
+                        preset_id: None,
+                        comment: None,
+                        fk_override: false,
+                    }],
+                    rows: Vec::new(),
+                },
+                column: Some("email".to_owned()),
+                row_rule_index: None,
+                row_filter: None,
+                use_unmasked: false,
+                reason: None,
+            };
+            execute_policy_preview(&req, &ctx)
+                .expect("preview succeeds")
+                .columns
+                .into_iter()
+                .find(|c| c.column == "email")
+                .expect("email column")
+        };
+
+        let default_unique = run_preview(FakeKind::UniqueEmail, None);
+        let custom_unique = run_preview(FakeKind::UniqueEmail, Some("QA.Example.Test"));
+        assert!(!default_unique.samples.is_empty());
+        assert_eq!(default_unique.samples.len(), custom_unique.samples.len());
+        for (def_s, cust_s) in default_unique
+            .samples
+            .iter()
+            .zip(custom_unique.samples.iter())
+        {
+            let def_out = def_s.output.as_deref().expect("output");
+            let cust_out = cust_s.output.as_deref().expect("output");
+            let (def_local, def_dom) = def_out.split_once('@').expect("at sign");
+            let (cust_local, cust_dom) = cust_out.split_once('@').expect("at sign");
+            assert_eq!(def_dom, "synthetic.invalid");
+            assert_eq!(cust_dom, "qa.example.test");
+            assert_eq!(def_local, cust_local);
+            assert_eq!(def_local.len(), 36);
+        }
+
+        let custom_email = run_preview(FakeKind::Email, Some("qa.example.test"));
+        for sample in &custom_email.samples {
+            let out = sample.output.as_deref().expect("output");
+            assert!(out.ends_with("@qa.example.test"), "got {out}");
+        }
     }
 }

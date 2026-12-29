@@ -54,6 +54,66 @@ kek:
   defaultMode: 288
 
 # ------------------------------------------------------------------------------
+# Optional External Secret Store Backends (AWS, GCP, Azure, HashiCorp Vault)
+# ------------------------------------------------------------------------------
+# Allows connector credentials to remain in an external secret manager while
+# Unbak stores only reference pointers (ARN, resource path, or Vault KV path).
+# Internal AES-256-GCM envelope storage (`UNBAK_KEK_FILE`, ADR 0008) remains
+# required for tokenization / de-identification keys and existing deployments.
+# All backends are disabled by default so existing UNBAK_KEK_FILE-only releases
+# require zero changes.
+externalSecretStores:
+  awsSecretsManager:
+    enabled: false
+    # AWS region for Secrets Manager API calls (exported as UNBAK_AWS_SECRETS_REGION).
+    region: ""
+    # Optional custom endpoint URL (e.g. VPC endpoint or local test mock).
+    endpoint: ""
+    # Optional EKS IAM Role ARN attached to server & worker ServiceAccounts
+    # (`eks.amazonaws.com/role-arn`).
+    awsRoleArn: ""
+
+  gcpSecretManager:
+    enabled: false
+    # Optional custom API endpoint URL.
+    endpoint: ""
+    # Optional GKE Workload Identity service account email
+    # (`iam.gke.io/gcp-service-account`).
+    gcpServiceAccount: ""
+    # Optional mounted bearer token file path (exported as UNBAK_GCP_SECRETS_TOKEN_FILE).
+    tokenFile: ""
+
+  azureKeyVault:
+    enabled: false
+    # Default Key Vault base URL (e.g. "https://my-vault.vault.azure.net").
+    vaultUrl: ""
+    # Optional Azure Workload Identity client ID
+    # (`azure.workload.identity/client-id` + pod label `azure.workload.identity/use: "true"`).
+    azureClientId: ""
+    # Optional mounted bearer token file path (exported as UNBAK_AZURE_KEYVAULT_TOKEN_FILE).
+    tokenFile: ""
+
+  hashicorpVault:
+    enabled: false
+    # Vault server address (e.g. "https://vault.security.svc:8200", exported as UNBAK_VAULT_ADDR).
+    addr: ""
+    # Optional Vault Enterprise namespace (exported as UNBAK_VAULT_NAMESPACE).
+    namespace: ""
+    # KV secrets engine version: 2 (default) or 1.
+    kvVersion: 2
+    # Kubernetes Auth role name (exported as UNBAK_VAULT_K8S_ROLE) when using
+    # projected ServiceAccount JWT auth (requires automountServiceAccountToken: true).
+    kubernetesRole: ""
+    # Vault Kubernetes auth mount path (default "kubernetes", exported as UNBAK_VAULT_K8S_MOUNT).
+    kubernetesMount: "kubernetes"
+    # Optional pre-created Kubernetes Secret holding a Vault token file
+    # (mounted read-only and exported as UNBAK_VAULT_TOKEN_FILE).
+    existingTokenSecretName: ""
+    tokenSecretKey: "token"
+    tokenMountPath: "/run/secrets/unbak/vault/token"
+    defaultMode: 288
+
+# ------------------------------------------------------------------------------
 # External Postgres metadata DB (ADR 0003 & ADR 0004)
 # ------------------------------------------------------------------------------
 # Holds catalog, policies, approvals, append-only audit log, envelope-encrypted
@@ -423,12 +483,12 @@ worker:
   topologySpreadConstraints: []
 
 # ------------------------------------------------------------------------------
-# OIDC Authentication & Group-to-Role Mapping (P2)
+# OIDC Authentication & Group-to-Role Mapping
 # ------------------------------------------------------------------------------
-# Current runtime note: unbak-server currently ignores UNBAK_OIDC_* environment
-# variables until the OIDC milestone ships.
 oidc:
   enabled: false
+  # When true, local console password login is disabled (worker service accounts remain permitted).
+  requireSsoAuth: false
   # OpenID Connect discovery issuer URL (e.g. https://idp.example.com).
   issuerUrl: ""
   clientId: ""
@@ -466,7 +526,8 @@ sinks:
     # Scope credentials read-only to the backup bucket/prefix and write-only to
     # the Iceberg warehouse prefix (07-security.md).
     workloadIdentity:
-      # AWS EKS IRSA: sets eks.amazonaws.com/role-arn
+      # AWS EKS IRSA: sets eks.amazonaws.com/role-arn (note: external secret store currently
+      # reads static/STS env vars AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY/AWS_SESSION_TOKEN)
       awsRoleArn: ""
       # GKE Workload Identity: sets iam.gke.io/gcp-service-account
       gcpServiceAccount: ""

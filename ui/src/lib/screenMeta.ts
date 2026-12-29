@@ -136,7 +136,7 @@ export const NAV_SCREEN_META: readonly NavScreenMeta[] = [
     group: 'administration',
     label: 'System Status',
     shortLabel: 'System',
-    description: 'Control plane health, storage mode, and live worker fleet',
+    description: 'Control plane health, worker fleet, and runtime environment settings',
   },
 ] as const;
 

@@ -225,6 +225,57 @@ fn build_paths() -> Value {
         "/api/system/workers",
         json!({ "get": op("listSystemWorkers", "system", "List passively tracked unbak-worker instances with health state, uptime, and active lease metadata", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("WorkerStatus") })) }),
     );
+    let setting_key_param = path_param(
+        "key",
+        "string",
+        "Canonical runtime environment setting key (e.g. public_url, probe_allow_private_networks)",
+    );
+    add(
+        "/api/system/settings",
+        json!({
+            "get": op(
+                "listSystemSettings",
+                "system",
+                "List effective live-reloadable and restart-only runtime environment settings with provenance and reload metadata",
+                true,
+                json!([]),
+                None,
+                "200",
+                ref_schema("RuntimeEnvironmentSettingsResponse"),
+            )
+        }),
+    );
+    add(
+        "/api/system/settings/{key}",
+        json!({
+            "put": with_400_response(
+                op(
+                    "updateSystemSetting",
+                    "system",
+                    "Save a validated live override for a reloadable runtime environment setting without restarting (system:settings_manage)",
+                    true,
+                    json!([setting_key_param.clone()]),
+                    Some(req_body("UpdateRuntimeEnvironmentSettingRequest")),
+                    "200",
+                    ref_schema("RuntimeEnvironmentSettingEntry"),
+                ),
+                "Validation error (malformed value, out-of-range limit, or restart-only setting)",
+            ),
+            "delete": with_400_response(
+                op(
+                    "resetSystemSetting",
+                    "system",
+                    "Delete a live runtime environment setting override and restore the startup flag or built-in default immediately (system:settings_manage)",
+                    true,
+                    json!([setting_key_param]),
+                    None,
+                    "200",
+                    ref_schema("RuntimeEnvironmentSettingEntry"),
+                ),
+                "Validation error (setting is restart-only)",
+            ),
+        }),
+    );
     add(
         "/api/events/ws",
         json!({
@@ -346,6 +397,97 @@ fn build_paths() -> Value {
         );
     }
     add("/api/auth/login", json!({ "post": login_op }));
+    add(
+        "/api/auth/oidc/status",
+        json!({
+            "get": op(
+                "getOidcStatus",
+                "auth",
+                "Return public OIDC SSO capability flags (enabled state, provider label, and SSO-only enforcement)",
+                false,
+                json!([]),
+                None,
+                "200",
+                ref_schema("OidcStatusResponse")
+            )
+        }),
+    );
+    add(
+        "/api/auth/oidc/authorize",
+        json!({
+            "get": {
+                "operationId": "oidcAuthorize",
+                "tags": ["auth"],
+                "summary": "Redirect the browser to the configured OIDC identity provider with PKCE (S256), state, nonce, and a browser-bound CSRF cookie",
+                "security": [],
+                "parameters": [
+                    {
+                        "name": "return_to",
+                        "in": "query",
+                        "required": false,
+                        "schema": { "type": "string" },
+                        "description": "Optional safe relative console path to restore after callback exchange"
+                    }
+                ],
+                "responses": {
+                    "302": { "description": "Redirect to OIDC identity provider authorization endpoint" },
+                    "404": { "description": "OIDC SSO is not enabled", "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } } }
+                }
+            }
+        }),
+    );
+    add(
+        "/api/auth/oidc/callback",
+        json!({
+            "get": {
+                "operationId": "oidcCallback",
+                "tags": ["auth"],
+                "summary": "Validate OIDC callback state/nonce/PKCE, verify ID token against issuer JWKS, sync RBAC roles, mint an ML-DSA-65 session, and redirect with a single-use exchange code",
+                "security": [],
+                "parameters": [
+                    { "name": "code", "in": "query", "required": false, "schema": { "type": "string" } },
+                    { "name": "state", "in": "query", "required": false, "schema": { "type": "string" } },
+                    { "name": "error", "in": "query", "required": false, "schema": { "type": "string" } },
+                    { "name": "error_description", "in": "query", "required": false, "schema": { "type": "string" } }
+                ],
+                "responses": {
+                    "302": { "description": "Redirect to /auth/oidc/callback with a short-lived single-use exchange code" },
+                    "401": { "description": "Invalid state, nonce, cookie, PKCE verifier, ID token signature, or unmapped groups", "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } } },
+                    "404": { "description": "OIDC SSO is not enabled", "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } } }
+                }
+            }
+        }),
+    );
+    add(
+        "/api/auth/oidc/exchange",
+        json!({
+            "post": op(
+                "oidcExchange",
+                "auth",
+                "Exchange a short-lived single-use OIDC callback code for a LoginResponse containing the ML-DSA-65 bearer token",
+                false,
+                json!([]),
+                Some(req_body("OidcExchangeRequest")),
+                "200",
+                ref_schema("LoginResponse")
+            )
+        }),
+    );
+    add(
+        "/api/auth/oidc/config",
+        json!({
+            "get": op(
+                "getOidcAdminConfig",
+                "auth",
+                "Return read-only active OIDC SSO deployment configuration (issuer URL, callback URI, enforcement state, and group-to-role mappings; never exposes client secrets; requires users:manage)",
+                true,
+                json!([]),
+                None,
+                "200",
+                ref_schema("OidcAdminConfigResponse")
+            )
+        }),
+    );
     add(
         "/api/auth/me",
         json!({ "get": op("getMe", "auth", "Return current authenticated user profile, assigned roles, and effective permissions", true, json!([]), None, "200", ref_schema("UserProfile")) }),
@@ -473,6 +615,21 @@ fn build_paths() -> Value {
         "/api/invitations/{token}/accept",
         json!({
             "post": op("acceptUserInvitation", "auth", "Redeem a single-use invitation token with a user-chosen password (ML-KEM-768 or TLS) and sign in", false, json!([token_param.clone()]), Some(req_body("AcceptInvitationRequest")), "200", ref_schema("LoginResponse"))
+        }),
+    );
+    add(
+        "/api/auth/signup/status",
+        json!({
+            "get": op("getSignupStatus", "auth", "Check whether opt-in self-service account registration is enabled", false, json!([]), None, "200", ref_schema("SignupStatusResponse"))
+        }),
+    );
+    add(
+        "/api/auth/signup",
+        json!({
+            "post": with_429_response(
+                op("signup", "auth", "Self-register a new account with an allowed corporate email domain and ML-KEM-768 encrypted password", false, json!([]), Some(req_body("SignupRequest")), "201", ref_schema("LoginResponse")),
+                "Authentication concurrency limit reached; retry shortly",
+            )
         }),
     );
     add(
@@ -2101,7 +2258,13 @@ fn build_paths() -> Value {
     add(
         "/api/keys/metadata",
         json!({
-            "get": op("getKeyMetadata", "keys", "Get active KEK metadata (keys:read or keys:manage; never exposes key bytes)", true, json!([]), None, "200", ref_schema("KeyMetadataResponse"))
+            "get": op("getKeyMetadata", "keys", "Get active KEK metadata and configured external secret backend health (keys:read or keys:manage; never exposes credentials)", true, json!([]), None, "200", ref_schema("KeyMetadataResponse"))
+        }),
+    );
+    add(
+        "/api/keys/validate-external-ref",
+        json!({
+            "post": op("validateExternalSecretRef", "keys", "Validate external secret reference syntax and read access before saving (keys:manage; never exposes plaintext)", true, json!([]), Some(req_body("ValidateExternalSecretRefRequest")), "200", ref_schema("ValidateExternalSecretRefResponse"))
         }),
     );
     add(
@@ -2424,6 +2587,13 @@ fn build_paths() -> Value {
         }),
     );
     add(
+        "/api/settings/signup",
+        json!({
+            "get": op("getWorkspaceSignupSettings", "users", "Fetch workspace self-service signup policy (users:manage)", true, json!([]), None, "200", ref_schema("WorkspaceSignupSettings")),
+            "put": op("updateWorkspaceSignupSettings", "users", "Update workspace self-service signup policy and allowed email domains (users:manage)", true, json!([]), Some(req_body("UpdateWorkspaceSignupSettingsRequest")), "200", ref_schema("WorkspaceSignupSettings"))
+        }),
+    );
+    add(
         "/api/notifications/smtp",
         json!({
             "get": op(
@@ -2649,6 +2819,10 @@ fn insert_pipeline_core_properties(props: &mut serde_json::Map<String, Value>) {
                 "destination_table_prefix",
                 json!({ "type": ["string", "null"] }),
             ),
+            (
+                "include_destination_metadata_columns",
+                json!({ "type": "boolean" }),
+            ),
         ],
     );
     insert_pipeline_schedule_properties(props);
@@ -2864,8 +3038,81 @@ fn build_schemas() -> Value {
                 "audit:read",
                 "users:manage",
                 "roles:manage",
-                "notifications:manage"
+                "notifications:manage",
+                "system:settings_manage"
             ]
+        }),
+    );
+    add(
+        "RuntimeEnvironmentSettingCategory",
+        json!({ "type": "string", "enum": ["network", "security", "audit"] }),
+    );
+    add(
+        "RuntimeEnvironmentSettingSource",
+        json!({ "type": "string", "enum": ["default", "startup", "override"] }),
+    );
+    add(
+        "RuntimeEnvironmentSettingReloadMode",
+        json!({ "type": "string", "enum": ["live", "restart_only"] }),
+    );
+    add(
+        "RuntimeEnvironmentSettingValueType",
+        json!({ "type": "string", "enum": ["string", "boolean", "integer", "string_list"] }),
+    );
+    add(
+        "RuntimeEnvironmentSettingEntry",
+        json!({
+            "type": "object",
+            "required": [
+                "key",
+                "category",
+                "description",
+                "value_type",
+                "effective_value",
+                "default_value",
+                "startup_value",
+                "source",
+                "reload_mode",
+                "dev_only"
+            ],
+            "properties": {
+                "key": { "type": "string" },
+                "category": ref_schema("RuntimeEnvironmentSettingCategory"),
+                "description": { "type": "string" },
+                "value_type": ref_schema("RuntimeEnvironmentSettingValueType"),
+                "effective_value": {},
+                "default_value": {},
+                "startup_value": {},
+                "source": ref_schema("RuntimeEnvironmentSettingSource"),
+                "reload_mode": ref_schema("RuntimeEnvironmentSettingReloadMode"),
+                "dev_only": { "type": "boolean" },
+                "unit": { "type": ["string", "null"] },
+                "updated_at": { "type": ["string", "null"], "format": "date-time" },
+                "updated_by": { "type": ["string", "null"], "format": "uuid" }
+            }
+        }),
+    );
+    add(
+        "RuntimeEnvironmentSettingsResponse",
+        json!({
+            "type": "object",
+            "required": ["settings"],
+            "properties": {
+                "settings": {
+                    "type": "array",
+                    "items": ref_schema("RuntimeEnvironmentSettingEntry")
+                }
+            }
+        }),
+    );
+    add(
+        "UpdateRuntimeEnvironmentSettingRequest",
+        json!({
+            "type": "object",
+            "required": ["value"],
+            "properties": {
+                "value": {}
+            }
         }),
     );
     add(
@@ -3207,6 +3454,57 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "SignupStatusResponse",
+        json!({
+            "type": "object",
+            "required": ["enabled"],
+            "properties": {
+                "enabled": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
+        "SignupRequest",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["display_name", "email", "username"],
+            "properties": {
+                "display_name": { "type": "string" },
+                "email": { "type": "string", "format": "email" },
+                "username": { "type": "string" },
+                "password": { "type": ["string", "null"], "writeOnly": true },
+                "pqc_encrypted_password": { "oneOf": [ref_schema("PqcEncryptedEnvelope"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "WorkspaceSignupSettings",
+        json!({
+            "type": "object",
+            "required": ["enabled", "allowed_domains", "default_role"],
+            "properties": {
+                "enabled": { "type": "boolean" },
+                "allowed_domains": { "type": "array", "items": { "type": "string" } },
+                "default_role": { "type": "string" },
+                "updated_at": { "type": ["string", "null"], "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "UpdateWorkspaceSignupSettingsRequest",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["enabled", "default_role"],
+            "properties": {
+                "enabled": { "type": "boolean" },
+                "allowed_domains": { "type": "array", "items": { "type": "string" } },
+                "default_role": { "type": "string" }
+            }
+        }),
+    );
+    add(
         "PasswordResetStatusResponse",
         json!({
             "type": "object",
@@ -3332,6 +3630,54 @@ fn build_schemas() -> Value {
                 "pqc_transport": { "type": "string" },
                 "token_signature_algorithm": { "type": "string" },
                 "user": ref_schema("UserProfile")
+            }
+        }),
+    );
+    add(
+        "OidcStatusResponse",
+        json!({
+            "type": "object",
+            "required": ["enabled", "require_sso_auth"],
+            "properties": {
+                "enabled": { "type": "boolean" },
+                "provider_label": { "type": ["string", "null"] },
+                "require_sso_auth": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
+        "OidcAdminConfigResponse",
+        json!({
+            "type": "object",
+            "required": ["enabled", "scopes", "role_mapping", "require_sso_auth", "cookie_secure", "session_ttl_hours"],
+            "properties": {
+                "enabled": { "type": "boolean" },
+                "provider_label": { "type": ["string", "null"] },
+                "issuer_url": { "type": ["string", "null"] },
+                "client_id": { "type": ["string", "null"] },
+                "redirect_url": { "type": ["string", "null"] },
+                "scopes": { "type": "array", "items": { "type": "string" } },
+                "groups_claim": { "type": ["string", "null"] },
+                "role_mapping": {
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                    }
+                },
+                "require_sso_auth": { "type": "boolean" },
+                "cookie_secure": { "type": "boolean" },
+                "session_ttl_hours": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    );
+    add(
+        "OidcExchangeRequest",
+        json!({
+            "type": "object",
+            "required": ["code"],
+            "properties": {
+                "code": { "type": "string", "minLength": 1 }
             }
         }),
     );
@@ -3495,16 +3841,72 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "SecretStorageBackend",
+        json!({
+            "type": "string",
+            "enum": [
+                "internal_envelope",
+                "aws_secrets_manager",
+                "gcp_secret_manager",
+                "azure_key_vault",
+                "hashicorp_vault"
+            ]
+        }),
+    );
+    add(
+        "ExternalBackendHealth",
+        json!({
+            "type": "object",
+            "required": ["backend", "label", "configured", "healthy"],
+            "properties": {
+                "backend": ref_schema("SecretStorageBackend"),
+                "label": { "type": "string" },
+                "configured": { "type": "boolean" },
+                "healthy": { "type": "boolean" },
+                "message": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "ValidateExternalSecretRefRequest",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["storage_backend", "external_ref"],
+            "properties": {
+                "storage_backend": ref_schema("SecretStorageBackend"),
+                "external_ref": { "type": "string" }
+            }
+        }),
+    );
+    add(
+        "ValidateExternalSecretRefResponse",
+        json!({
+            "type": "object",
+            "required": ["valid", "syntax_valid", "readable", "storage_backend", "message"],
+            "properties": {
+                "valid": { "type": "boolean" },
+                "syntax_valid": { "type": "boolean" },
+                "readable": { "type": "boolean" },
+                "storage_backend": ref_schema("SecretStorageBackend"),
+                "message": { "type": "string" },
+                "hint": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
         "SecretRef",
         json!({
             "type": "object",
-            "required": ["id", "name", "purpose", "kek_id", "algorithm", "version", "created_at", "used_by"],
+            "required": ["id", "name", "purpose", "kek_id", "algorithm", "storage_backend", "version", "created_at", "used_by"],
             "properties": {
                 "id": { "type": "string", "format": "uuid" },
                 "name": { "type": "string" },
                 "purpose": { "type": "string" },
                 "kek_id": { "type": "string" },
                 "algorithm": { "type": "string" },
+                "storage_backend": ref_schema("SecretStorageBackend"),
+                "external_ref": { "type": ["string", "null"] },
                 "version": { "type": "integer", "minimum": 1 },
                 "created_by": { "type": ["string", "null"], "format": "uuid" },
                 "created_at": { "type": "string", "format": "date-time" },
@@ -3517,9 +3919,10 @@ fn build_schemas() -> Value {
         "KeyMetadataResponse",
         json!({
             "type": "object",
-            "required": ["active_kek_id"],
+            "required": ["active_kek_id", "external_backends"],
             "properties": {
-                "active_kek_id": { "type": "string" }
+                "active_kek_id": { "type": "string" },
+                "external_backends": { "type": "array", "items": ref_schema("ExternalBackendHealth") }
             }
         }),
     );
@@ -3532,6 +3935,8 @@ fn build_schemas() -> Value {
                 "name": { "type": "string" },
                 "purpose": { "type": "string" },
                 "kek_id": { "type": ["string", "null"] },
+                "storage_backend": ref_schema("SecretStorageBackend"),
+                "external_ref": { "type": ["string", "null"] },
                 "ciphertext_hex": { "type": ["string", "null"] },
                 "wrapped_dek_hex": { "type": ["string", "null"] },
                 "pqc_encrypted_secret": { "oneOf": [ref_schema("PqcEncryptedEnvelope"), { "type": "null" }] }
@@ -3546,6 +3951,8 @@ fn build_schemas() -> Value {
             "properties": {
                 "name": { "type": ["string", "null"] },
                 "kek_id": { "type": ["string", "null"] },
+                "storage_backend": { "oneOf": [ref_schema("SecretStorageBackend"), { "type": "null" }] },
+                "external_ref": { "type": ["string", "null"] },
                 "pqc_encrypted_secret": { "oneOf": [ref_schema("PqcEncryptedEnvelope"), { "type": "null" }] },
                 "reason": { "type": "string" }
             }
@@ -4267,7 +4674,11 @@ fn build_schemas() -> Value {
     );
     add(
         "ColumnAction",
-        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "html_mask", "csv_mask", "character_scramble", "regex_mask", "find_and_replace", "noise", "constant", "categorical", "custom_categorical", "sequential_integer", "random_number", "template", "algebraic", "cross_table_sum", "continuous", "event_timestamps"] }),
+        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "html_mask", "csv_mask", "character_scramble", "regex_mask", "find_and_replace", "noise", "constant", "categorical", "custom_categorical", "sequential_integer", "random_number", "random_timestamp", "template", "algebraic", "cross_table_sum", "continuous", "event_timestamps", "geo"] }),
+    );
+    add(
+        "GeoRole",
+        json!({ "type": "string", "enum": ["latitude", "longitude"] }),
     );
     add(
         "NoiseMode",
@@ -4360,6 +4771,7 @@ fn build_schemas() -> Value {
                 "last_name",
                 "full_name",
                 "email",
+                "unique_email",
                 "phone",
                 "address",
                 "mrn",
@@ -4519,6 +4931,8 @@ fn build_schemas() -> Value {
             "scale": { "type": ["number", "null"], "exclusiveMinimum": 0 },
             "min": { "type": ["number", "null"] },
             "max": { "type": ["number", "null"] },
+            "start_timestamp": { "type": ["string", "null"], "minLength": 1 },
+            "end_timestamp": { "type": ["string", "null"], "minLength": 1 },
             "value": { "type": ["string", "null"] },
             "preserve_nulls": { "type": ["boolean", "null"] },
             "values": {
@@ -4553,6 +4967,10 @@ fn build_schemas() -> Value {
         .get_mut("properties")
         .and_then(Value::as_object_mut)
     {
+        props.insert(
+            "email_domain".to_owned(),
+            json!({ "type": ["string", "null"], "minLength": 1, "maxLength": 253 }),
+        );
         props.insert(
             "find".to_owned(),
             json!({ "type": ["string", "null"], "minLength": 1, "maxLength": 4096 }),
@@ -4660,6 +5078,22 @@ fn build_schemas() -> Value {
         props.insert(
             "sequence_order".to_owned(),
             json!({ "type": ["integer", "null"], "minimum": 1, "maximum": 65535 }),
+        );
+        props.insert(
+            "role".to_owned(),
+            json!({ "anyOf": [ref_schema("GeoRole"), { "type": "null" }] }),
+        );
+        props.insert(
+            "geo_group".to_owned(),
+            json!({ "type": ["string", "null"], "minLength": 1, "maxLength": 64 }),
+        );
+        props.insert(
+            "grid_size_km".to_owned(),
+            json!({ "type": ["number", "null"], "minimum": 0.01, "maximum": 1000.0 }),
+        );
+        props.insert(
+            "min_cell_count".to_owned(),
+            json!({ "type": ["integer", "null"], "minimum": 1, "maximum": 100000 }),
         );
     }
     if let Some(props) = transform_params_schema
@@ -5545,6 +5979,38 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "GeoPreviewRow",
+        json!({
+            "type": "object",
+            "required": [
+                "geo_group",
+                "lat_column",
+                "lon_column",
+                "original_lat",
+                "original_lon",
+                "masked_lat",
+                "masked_lon",
+                "source_cell_count",
+                "target_cell_count",
+                "is_fallback",
+                "cell_status"
+            ],
+            "properties": {
+                "geo_group": { "type": "string" },
+                "lat_column": { "type": "string" },
+                "lon_column": { "type": "string" },
+                "original_lat": { "type": ["string", "null"] },
+                "original_lon": { "type": ["string", "null"] },
+                "masked_lat": { "type": ["string", "null"] },
+                "masked_lon": { "type": ["string", "null"] },
+                "source_cell_count": { "type": "integer", "minimum": 0 },
+                "target_cell_count": { "type": "integer", "minimum": 0 },
+                "is_fallback": { "type": "boolean" },
+                "cell_status": { "type": "string" }
+            }
+        }),
+    );
+    add(
         "PolicyPreviewResponse",
         json!({
             "type": "object",
@@ -5570,6 +6036,7 @@ fn build_schemas() -> Value {
                 "matched_rows": { "type": "integer", "minimum": 0 },
                 "rows": { "type": "array", "items": ref_schema("PreviewRow") },
                 "columns": { "type": "array", "items": ref_schema("ColumnPreviewResult") },
+                "geo_previews": { "type": "array", "items": ref_schema("GeoPreviewRow") },
                 "audit_entry_id": { "type": ["string", "null"], "format": "uuid" }
             }
         }),
@@ -7084,6 +7551,10 @@ fn build_schemas() -> Value {
         .get_mut("properties")
         .and_then(Value::as_object_mut)
     {
+        props.insert(
+            "include_destination_metadata_columns".to_owned(),
+            json!({ "type": "boolean" }),
+        );
         props.insert(
             "diagnostic_logging".to_owned(),
             json!({ "type": "boolean" }),

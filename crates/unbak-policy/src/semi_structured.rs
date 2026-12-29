@@ -100,6 +100,8 @@ pub enum SemiStructuredLeafAction {
     SequentialInteger,
     /// Data-free bounded uniform random number generator (`random_number`).
     RandomNumber,
+    /// Data-free bounded uniform random timestamp generator (`random_timestamp`).
+    RandomTimestamp,
     /// Two-pass `continuous` multivariate numeric synthesis (forbidden inside a semi-structured mask).
     Continuous,
     /// Cross-column `template` composition (forbidden as a semi-structured leaf action).
@@ -110,6 +112,8 @@ pub enum SemiStructuredLeafAction {
     CrossTableSum,
     /// Two-pass `event_timestamps` synthesizer (forbidden inside a semi-structured mask).
     EventTimestamps,
+    /// Two-pass `geo` coordinate synthesizer (forbidden inside a semi-structured mask).
+    Geo,
 }
 
 impl SemiStructuredLeafAction {
@@ -139,11 +143,13 @@ impl SemiStructuredLeafAction {
             Self::CustomCategorical => "custom_categorical",
             Self::SequentialInteger => "sequential_integer",
             Self::RandomNumber => "random_number",
+            Self::RandomTimestamp => "random_timestamp",
             Self::Continuous => "continuous",
             Self::Template => "template",
             Self::Algebraic => "algebraic",
             Self::CrossTableSum => "cross_table_sum",
             Self::EventTimestamps => "event_timestamps",
+            Self::Geo => "geo",
         }
     }
 
@@ -188,11 +194,13 @@ impl From<&ColumnRule> for SemiStructuredLeafAction {
             ColumnRule::CustomCategorical { .. } => Self::CustomCategorical,
             ColumnRule::SequentialInteger { .. } => Self::SequentialInteger,
             ColumnRule::RandomNumber { .. } => Self::RandomNumber,
+            ColumnRule::RandomTimestamp { .. } => Self::RandomTimestamp,
             ColumnRule::Continuous { .. } => Self::Continuous,
             ColumnRule::Template { .. } => Self::Template,
             ColumnRule::Algebraic { .. } => Self::Algebraic,
             ColumnRule::CrossTableSum { .. } => Self::CrossTableSum,
             ColumnRule::EventTimestamps { .. } => Self::EventTimestamps,
+            ColumnRule::Geo { .. } => Self::Geo,
         }
     }
 }
@@ -263,6 +271,13 @@ pub enum SemiStructuredValidationError {
     /// A path sub-rule attempted to use two-pass `event_timestamps` inside a semi-structured mask.
     NestedEventTimestampsForbidden {
         /// Outer semi-structured format (`Json` or `Xml`).
+        outer_format: SemiStructuredFormat,
+        /// Zero-based index into `path_rules`.
+        index: usize,
+    },
+    /// A path sub-rule attempted to use two-pass `geo` inside a semi-structured mask.
+    NestedGeoForbidden {
+        /// Outer semi-structured format (`Json`, `Xml`, `Html`, or `Csv`).
         outer_format: SemiStructuredFormat,
         /// Zero-based index into `path_rules`.
         index: usize,
@@ -407,6 +422,16 @@ impl fmt::Display for SemiStructuredValidationError {
                 write!(
                     f,
                     "cannot use `event_timestamps` inside `{}` at path_rules[{index}]",
+                    outer_format.rule_label()
+                )
+            }
+            Self::NestedGeoForbidden {
+                outer_format,
+                index,
+            } => {
+                write!(
+                    f,
+                    "cannot use `geo` inside `{}` at path_rules[{index}]",
                     outer_format.rule_label()
                 )
             }
@@ -600,6 +625,12 @@ pub const fn validate_semi_structured_leaf_nesting(
                 index,
             },
         );
+    }
+    if matches!(action, SemiStructuredLeafAction::Geo) {
+        return Err(SemiStructuredValidationError::NestedGeoForbidden {
+            outer_format: format,
+            index,
+        });
     }
 
     Ok(())

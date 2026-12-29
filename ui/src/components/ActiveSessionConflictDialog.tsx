@@ -26,8 +26,18 @@ export function ActiveSessionConflictDialog({
   const shouldRestoreFocusRef = useRef(true);
   const announce = useLiveAnnounce();
 
-  const linkPhrase = routeKind === 'invite' ? 'account invitation link' : 'password reset link';
-  const calloutTitle = routeKind === 'invite' ? 'Account invitation link' : 'Password reset link';
+  const linkPhrase =
+    routeKind === 'invite'
+      ? 'account invitation link'
+      : routeKind === 'oidc-callback'
+        ? 'single sign-on callback'
+        : 'password reset link';
+  const calloutTitle =
+    routeKind === 'invite'
+      ? 'Account invitation link'
+      : routeKind === 'oidc-callback'
+        ? 'Single sign-on callback'
+        : 'Password reset link';
 
   useEffect(() => {
     if (!open) return;

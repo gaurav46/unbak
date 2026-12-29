@@ -172,6 +172,158 @@ pub fn validate_link_group(raw: &str) -> std::result::Result<String, &'static st
     Ok(trimmed.to_owned())
 }
 
+/// Default grid cell size in kilometers for [`ColumnRule::Geo`] (4.9 x 4.9 km global grid).
+pub const DEFAULT_GEO_GRID_SIZE_KM: f64 = 4.9;
+
+/// Minimum allowed grid cell size in kilometers for [`ColumnRule::Geo`].
+pub const MIN_GEO_GRID_SIZE_KM: f64 = 0.01;
+
+/// Maximum allowed grid cell size in kilometers for [`ColumnRule::Geo`].
+pub const MAX_GEO_GRID_SIZE_KM: f64 = 1_000.0;
+
+/// Default minimum observed non-null coordinate pairs per cell for [`ColumnRule::Geo`].
+pub const DEFAULT_GEO_MIN_CELL_COUNT: usize = 15;
+
+/// Minimum required `min_cell_count` for [`ColumnRule::Geo`] on `phi.direct` and
+/// `free_text_possible_phi` columns in `lower-env`.
+pub const MIN_LOWER_ENV_GEO_CELL_COUNT: usize = 15;
+
+/// Hard upper bound for `min_cell_count` on [`ColumnRule::Geo`].
+pub const MAX_GEO_MIN_CELL_COUNT: usize = 100_000;
+
+/// Coordinate axis role for a paired [`ColumnRule::Geo`] column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GeoRole {
+    /// Latitude coordinate in degrees `[-90.0, 90.0]`.
+    Latitude,
+    /// Longitude coordinate in degrees `[-180.0, 180.0]`.
+    Longitude,
+}
+
+impl GeoRole {
+    /// Canonical `snake_case` wire representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Latitude => "latitude",
+            Self::Longitude => "longitude",
+        }
+    }
+
+    /// Return the paired counterpart role (`Latitude` ↔ `Longitude`).
+    #[must_use]
+    pub const fn opposite(self) -> Self {
+        match self {
+            Self::Latitude => Self::Longitude,
+            Self::Longitude => Self::Latitude,
+        }
+    }
+}
+
+/// Validate and normalize a [`ColumnRule::Geo`] `geo_group` identifier.
+///
+/// # Errors
+/// Returns a static error reason if the trimmed name is empty, longer than
+/// [`MAX_LINK_GROUP_LEN`], or contains disallowed characters.
+pub fn validate_geo_group(raw: &str) -> std::result::Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("`geo` geo_group must be non-empty");
+    }
+    if trimmed.len() > MAX_LINK_GROUP_LEN {
+        return Err("`geo` geo_group must be at most 64 characters");
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(
+            "`geo` geo_group must contain only ASCII alphanumeric, underscore, or hyphen characters",
+        );
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Returns `true` when a [`ColumnRule::Geo`] configuration meets `lower-env` density guardrails
+/// for `phi.direct` / `free_text_possible_phi` columns (`min_cell_count >= 15`).
+#[must_use]
+pub const fn is_lower_env_geo_allowed(min_cell_count: usize) -> bool {
+    min_cell_count >= MIN_LOWER_ENV_GEO_CELL_COUNT
+}
+
+fn default_geo_grid_size_km() -> FiniteF64 {
+    FiniteF64(DEFAULT_GEO_GRID_SIZE_KM)
+}
+
+const fn default_geo_min_cell_count() -> usize {
+    DEFAULT_GEO_MIN_CELL_COUNT
+}
+
+/// Default RFC 2606 domain used by [`FakeKind::Email`] and [`FakeKind::UniqueEmail`] when
+/// `email_domain` is omitted.
+pub const DEFAULT_FAKE_EMAIL_DOMAIN: &str = "synthetic.invalid";
+
+/// Maximum length in bytes/characters for a [`ColumnRule::Fake`] `email_domain` hostname.
+pub const MAX_EMAIL_DOMAIN_LEN: usize = 253;
+
+/// Validate and normalize a [`ColumnRule::Fake`] `email_domain` DNS hostname.
+///
+/// Domain names are trimmed and lowercased to ASCII, must be between 1 and
+/// [`MAX_EMAIL_DOMAIN_LEN`] characters, must contain at least two dot-separated non-empty labels
+/// (each 1..=63 ASCII `[a-z0-9-]` characters without leading or trailing hyphens), and must end
+/// with an alphabetic TLD label of at least 2 characters.
+///
+/// # Errors
+/// Returns a static error reason string when the hostname is empty, exceeds
+/// [`MAX_EMAIL_DOMAIN_LEN`], contains disallowed characters (such as spaces or `@`), or has
+/// invalid DNS labels.
+pub fn validate_email_domain(raw: &str) -> std::result::Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("`fake` email_domain must be non-empty");
+    }
+    if trimmed.len() > MAX_EMAIL_DOMAIN_LEN {
+        return Err("`fake` email_domain must be at most 253 characters");
+    }
+    if !trimmed.is_ascii() {
+        return Err("`fake` email_domain must be a valid ASCII DNS hostname");
+    }
+    let normalized = trimmed.to_ascii_lowercase();
+    let mut label_count = 0_usize;
+    let mut last_label = "";
+    for label in normalized.split('.') {
+        if label.is_empty() {
+            return Err("`fake` email_domain must not contain empty labels");
+        }
+        if label.len() > 63 {
+            return Err("`fake` email_domain labels must be at most 63 characters");
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return Err("`fake` email_domain labels must not start or end with a hyphen");
+        }
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(
+                "`fake` email_domain must contain only ASCII letters, digits, hyphens, and dots",
+            );
+        }
+        label_count += 1;
+        last_label = label;
+    }
+    if label_count < 2
+        || last_label.len() < 2
+        || !last_label.bytes().all(|b| b.is_ascii_lowercase())
+    {
+        return Err(
+            "`fake` email_domain must be a valid DNS hostname with a top-level domain (e.g. `qa.example.test`)",
+        );
+    }
+    Ok(normalized)
+}
+
 /// Default number of bounded histogram bins per partition and stage during
 /// [`ColumnRule::EventTimestamps`] Pass 1 profiling.
 pub const DEFAULT_EVENT_TIMESTAMP_BINS: usize = 64;
@@ -524,8 +676,11 @@ pub enum FakeKind {
     LastName,
     /// Synthetic full name (`"{first} {last}"`).
     FullName,
-    /// Synthetic RFC 2606 `@synthetic.invalid` email address.
+    /// Synthetic RFC 2606 `@synthetic.invalid` (or custom-domain) email address.
     Email,
+    /// Synthetic deterministic RFC 4122 v4 UUID email address (`{uuid}@{domain}`) safe for
+    /// `UNIQUE` constraints.
+    UniqueEmail,
     /// Synthetic NANP 555-01xx phone number.
     Phone,
     /// Synthetic street address.
@@ -556,6 +711,14 @@ pub enum FakeKind {
     Zip,
     /// Synthetic ISO 3166-1 country name.
     Country,
+}
+
+impl FakeKind {
+    /// Returns `true` when this [`FakeKind`] accepts an optional `email_domain` override.
+    #[must_use]
+    pub const fn supports_email_domain(self) -> bool {
+        matches!(self, Self::Email | Self::UniqueEmail)
+    }
 }
 
 /// Generalization strategy for [`ColumnRule::Generalize`].
@@ -951,6 +1114,10 @@ pub enum ColumnRule {
         /// deterministic seeding.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         consistent_with: Option<String>,
+        /// Optional custom DNS domain for [`FakeKind::Email`] and [`FakeKind::UniqueEmail`]
+        /// (defaults to `synthetic.invalid` when omitted).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        email_domain: Option<String>,
     },
     /// Per-entity deterministic date/timestamp shift preserving exact intervals (`b - a`).
     DateShift {
@@ -1195,6 +1362,34 @@ pub enum ColumnRule {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         consistent_with: Option<String>,
     },
+    /// Data-free bounded uniform random timestamp generator emitting values in
+    /// `[start_timestamp, end_timestamp)` that auto-adapts to the column's temporal Arrow type
+    /// (`Date32`, `Time64Nanosecond`, `TimestampMicrosecond`, and `TimestampNanosecond`).
+    ///
+    /// Permitted on `phi.direct`, `free_text_possible_phi`, and `secret` columns in `lower-env`.
+    RandomTimestamp {
+        /// Inclusive lower bound formatted as an ISO 8601 date, time, or timestamp literal
+        /// matching the column's temporal type (must be strictly less than `end_timestamp`).
+        start_timestamp: String,
+        /// Exclusive upper bound formatted as an ISO 8601 date, time, or timestamp literal
+        /// matching the column's temporal type (must be strictly greater than `start_timestamp`).
+        end_timestamp: String,
+        /// Derive deterministic values via HMAC-SHA256 using `key_ref` when `true` (default: `false`).
+        #[serde(default)]
+        consistent: bool,
+        /// Logical key identifier resolved via [`unbak_core::KeyProvider`]; required when
+        /// `consistent` is `true`, omitted when `consistent` is `false`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_ref: Option<String>,
+        /// Preserve existing `NULL` values when `true` (default: `true`); generate bounded values
+        /// for `NULL` rows when `false`.
+        #[serde(default = "default_true")]
+        preserve_nulls: bool,
+        /// Optional reference column in the same table used to seed deterministic output when
+        /// `consistent` is `true`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        consistent_with: Option<String>,
+    },
     /// Two-pass partitioned multivariate Gaussian distribution fitting and synthesis for numeric
     /// columns (`Int8`, `Int16`, `Int32`, `Int64`, `UInt8`, `Float32`, `Float64`, and `Decimal128`),
     /// with optional cross-column `link_group` covariance preservation and Differential Privacy.
@@ -1343,6 +1538,46 @@ pub enum ColumnRule {
         consistent_with: Option<String>,
         /// Preserve existing `NULL` values when `true` (default: `true`); synthesize timestamps
         /// for `NULL` rows when `false`.
+        #[serde(default = "default_true")]
+        preserve_nulls: bool,
+    },
+    /// Two-pass density-aware geographic coordinate generator linking a paired `latitude` and
+    /// `longitude` column via `geo_group`.
+    ///
+    /// Pass 1 counts non-null `(lat, lon)` pairs per `grid_size_km` x `grid_size_km` global grid
+    /// cell under a bounded [`unbak_core::ByteBudget`]. Pass 2 resamples each coordinate pair
+    /// uniformly within its own cell when `count >= min_cell_count`, or from the nearest
+    /// qualifying cell when sparse.
+    ///
+    /// Forbidden on `secret` columns in `lower-env`, and requires `min_cell_count >= 15` on
+    /// `phi.direct` and `free_text_possible_phi` columns in `lower-env`.
+    Geo {
+        /// Coordinate axis role (`latitude` or `longitude`).
+        role: GeoRole,
+        /// Shared group identifier linking exactly one `latitude` and one `longitude` column in
+        /// the same table.
+        geo_group: String,
+        /// Grid cell width and height in kilometers (default: `4.9`).
+        #[serde(default = "default_geo_grid_size_km")]
+        grid_size_km: FiniteF64,
+        /// Minimum observed non-null coordinate pairs required for a cell to qualify
+        /// (default: `15`).
+        #[serde(default = "default_geo_min_cell_count")]
+        min_cell_count: usize,
+        /// Derive deterministic resampled coordinates via HMAC-SHA256 using `key_ref` when `true`
+        /// (default: `false`).
+        #[serde(default)]
+        consistent: bool,
+        /// Logical key identifier resolved via [`unbak_core::KeyProvider`]; required when
+        /// `consistent` is `true`, omitted when `consistent` is `false`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_ref: Option<String>,
+        /// Optional reference column in the same table used to seed deterministic resampling when
+        /// `consistent` is `true`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        consistent_with: Option<String>,
+        /// Preserve `NULL` on both paired columns when either input coordinate is `NULL`
+        /// (default: `true`).
         #[serde(default = "default_true")]
         preserve_nulls: bool,
     },

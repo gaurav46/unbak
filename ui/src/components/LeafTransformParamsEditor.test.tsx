@@ -307,42 +307,51 @@ describe('LeafTransformParamsEditor', () => {
     });
   });
 
-  describe('preserve_nulls checkbox for noise, constant, sequential_integer, and random_number', () => {
-    it.each(['noise', 'constant', 'sequential_integer', 'random_number'] as const)(
-      'defaults to checked and toggles preserve_nulls for %s',
-      async (action) => {
-        const user = userEvent.setup();
-        const { onChange, rerender } = renderEditor({ action, params: null });
+  describe('preserve_nulls checkbox for noise, constant, sequential_integer, random_number, and random_timestamp', () => {
+    it.each([
+      'noise',
+      'constant',
+      'sequential_integer',
+      'random_number',
+      'random_timestamp',
+    ] as const)('defaults to checked and toggles preserve_nulls for %s', async (action) => {
+      const user = userEvent.setup();
+      const { onChange, rerender } = renderEditor({ action, params: null });
 
-        const checkbox = screen.getByLabelText('Preserve NULL values');
-        expect(checkbox).toBeChecked();
+      const checkbox = screen.getByLabelText('Preserve NULL values');
+      expect(checkbox).toBeChecked();
 
-        await user.click(checkbox);
-        expect(onChange).toHaveBeenLastCalledWith({ preserve_nulls: false });
+      await user.click(checkbox);
+      expect(onChange).toHaveBeenLastCalledWith({ preserve_nulls: false });
 
-        rerender(
-          <LeafTransformParamsEditor
-            action={action}
-            params={{ preserve_nulls: false }}
-            editable
-            maxKeepLast={4}
-            draftSourceKey="test-draft"
-            compact
-            tableColumns={SAMPLE_COLUMNS}
-            currentColumnName="target_col"
-            onChange={onChange}
-          />,
-        );
+      rerender(
+        <LeafTransformParamsEditor
+          action={action}
+          params={{ preserve_nulls: false }}
+          editable
+          maxKeepLast={4}
+          draftSourceKey="test-draft"
+          compact
+          tableColumns={SAMPLE_COLUMNS}
+          currentColumnName="target_col"
+          onChange={onChange}
+        />,
+      );
 
-        const compactCheckbox = screen.getByLabelText('Preserve NULL values');
-        expect(compactCheckbox).not.toBeChecked();
+      const compactCheckbox = screen.getByLabelText('Preserve NULL values');
+      expect(compactCheckbox).not.toBeChecked();
 
-        await user.click(compactCheckbox);
-        expect(onChange).toHaveBeenLastCalledWith({ preserve_nulls: true });
-      },
-    );
+      await user.click(compactCheckbox);
+      expect(onChange).toHaveBeenLastCalledWith({ preserve_nulls: true });
+    });
 
-    it.each(['noise', 'constant', 'sequential_integer', 'random_number'] as const)(
+    it.each([
+      'noise',
+      'constant',
+      'sequential_integer',
+      'random_number',
+      'random_timestamp',
+    ] as const)(
       'disables Preserve NULL values checkbox when editable is false for %s',
       (action) => {
         renderEditor({ action, editable: false });
@@ -420,6 +429,67 @@ describe('LeafTransformParamsEditor', () => {
       expect(onChange).toHaveBeenLastCalledWith({
         min: 0,
         max: 100,
+        consistent: true,
+        consistent_with: 'patient_id',
+        preserve_nulls: true,
+      });
+    });
+
+    it('edits random_timestamp bounds, validates start < end, and toggles consistent_with', async () => {
+      const user = userEvent.setup();
+      const { onChange, rerender } = renderEditor({
+        action: 'random_timestamp',
+        params: {
+          start_timestamp: '2024-01-01T00:00:00Z',
+          end_timestamp: '2026-01-01T00:00:00Z',
+          preserve_nulls: true,
+        },
+      });
+
+      expect(
+        screen.getByText('Data-free generator permitted on sensitive lower-env columns.'),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText('Auto-adapts to Date, Time, or Timestamp column precision.'),
+      ).toBeInTheDocument();
+
+      const startInput = screen.getByLabelText('Start (inclusive)');
+      await user.clear(startInput);
+      await user.type(startInput, '2027-01-01T00:00:00Z');
+      expect(
+        screen.getByText('Start (inclusive) must be strictly earlier than End (exclusive).'),
+      ).toBeInTheDocument();
+
+      await user.click(screen.getByLabelText('Consistent output (keyed)'));
+      expect(onChange).toHaveBeenLastCalledWith({
+        start_timestamp: '2024-01-01T00:00:00Z',
+        end_timestamp: '2026-01-01T00:00:00Z',
+        preserve_nulls: true,
+        consistent: true,
+      });
+
+      rerender(
+        <LeafTransformParamsEditor
+          action="random_timestamp"
+          params={{
+            start_timestamp: '2024-01-01T00:00:00Z',
+            end_timestamp: '2026-01-01T00:00:00Z',
+            consistent: true,
+            preserve_nulls: true,
+          }}
+          editable
+          maxKeepLast={4}
+          draftSourceKey="test-draft"
+          tableColumns={SAMPLE_COLUMNS}
+          currentColumnName="target_col"
+          onChange={onChange}
+        />,
+      );
+
+      await user.selectOptions(screen.getByLabelText('Consistent with'), 'patient_id');
+      expect(onChange).toHaveBeenLastCalledWith({
+        start_timestamp: '2024-01-01T00:00:00Z',
+        end_timestamp: '2026-01-01T00:00:00Z',
         consistent: true,
         consistent_with: 'patient_id',
         preserve_nulls: true,
@@ -807,6 +877,103 @@ describe('LeafTransformParamsEditor', () => {
       expect(previewCard).toHaveTextContent('1 partition suppressed below min partition size.');
       expect(previewCard).toHaveTextContent('No raw source rows shown.');
     });
+
+    it('enforces lower-env PHI inline alerts, input bounds, and guardrail notice for continuous DP', async () => {
+      const user = userEvent.setup();
+
+      function ContinuousLowerEnvHarness() {
+        const [params, setParams] = useState<TransformParams | null>({
+          differential_privacy: true,
+          epsilon: 1.0,
+          min_partition_size: 25,
+        });
+        return (
+          <LeafTransformParamsEditor
+            action="continuous"
+            params={params}
+            editable
+            maxKeepLast={4}
+            isLowerEnvPhiDirect
+            draftSourceKey="cont-lower-env-test"
+            onChange={setParams}
+          />
+        );
+      }
+
+      render(<ContinuousLowerEnvHarness />);
+
+      expect(
+        screen.getByText(
+          /lower-env phi guardrail: requires epsilon <= 2\.0, min partition size >= 25, and finite min\/max clip bounds\./i,
+        ),
+      ).toBeInTheDocument();
+
+      const epsilonInput = screen.getByLabelText(/^epsilon$/i);
+      const minPartInput = screen.getByLabelText(/^min partition size$/i);
+      const minClipInput = screen.getByLabelText(/^min clip$/i);
+      const maxClipInput = screen.getByLabelText(/^max clip$/i);
+
+      expect(epsilonInput).toHaveAttribute('max', '2');
+      expect(minPartInput).toHaveAttribute('min', '25');
+
+      // Enter epsilon = 5 and min_partition_size = 10 -> lower-env inline alerts appear.
+      await user.clear(epsilonInput);
+      await user.type(epsilonInput, '5');
+      await user.clear(minPartInput);
+      await user.type(minPartInput, '10');
+
+      const alerts = screen.getAllByRole('alert');
+      expect(
+        alerts.some((el) => /lower-env phi requires epsilon <= 2\./i.test(el.textContent ?? '')),
+      ).toBe(true);
+      expect(
+        alerts.some((el) =>
+          /lower-env phi requires min partition size >= 25\./i.test(el.textContent ?? ''),
+        ),
+      ).toBe(true);
+      expect(
+        alerts.some((el) =>
+          /differential privacy requires finite min clip and max clip bounds\./i.test(
+            el.textContent ?? '',
+          ),
+        ),
+      ).toBe(true);
+
+      // Fix all three fields -> all inline alerts clear.
+      await user.clear(epsilonInput);
+      await user.type(epsilonInput, '2');
+      await user.clear(minPartInput);
+      await user.type(minPartInput, '25');
+      await user.type(minClipInput, '30000');
+      await user.type(maxClipInput, '400000');
+
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    });
+
+    it('keeps general continuous DP bounds when isLowerEnvPhiDirect is false', () => {
+      render(
+        <LeafTransformParamsEditor
+          action="continuous"
+          params={{
+            differential_privacy: true,
+            epsilon: 5,
+            min_partition_size: 10,
+            min: 0,
+            max: 100,
+          }}
+          editable
+          maxKeepLast={8}
+          isLowerEnvPhiDirect={false}
+          draftSourceKey="cont-general-test"
+          onChange={vi.fn()}
+        />,
+      );
+
+      expect(screen.queryByText(/lower-env phi guardrail/i)).not.toBeInTheDocument();
+      expect(screen.getByLabelText(/^epsilon$/i)).toHaveAttribute('max', '10');
+      expect(screen.getByLabelText(/^min partition size$/i)).toHaveAttribute('min', '2');
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    });
   });
 
   describe('find_and_replace editor', () => {
@@ -979,6 +1146,7 @@ describe('LeafTransformParamsEditor', () => {
         purpose: 'tokenization',
         algorithm: 'hmac-sha256',
         kek_id: 'kek-1',
+        storage_backend: 'internal_envelope',
         version: 1,
         created_at: '2026-01-01T00:00:00Z',
         used_by: [],
@@ -1521,5 +1689,142 @@ describe('LeafTransformParamsEditor', () => {
       expect(screen.queryByTestId('event-timestamps-partition-by-error')).not.toBeInTheDocument();
       expect(within(list).getAllByRole('listitem')).toHaveLength(1);
     });
+  });
+
+  describe('fake unique_email and email_domain editor', () => {
+    it('shows Email domain for unique_email and email, validates inline, clears via button, and strips on kind change', async () => {
+      const user = userEvent.setup();
+      const onChange = vi.fn();
+
+      function FakeEmailHarness() {
+        const [params, setParams] = useState<TransformParams | null>(null);
+        return (
+          <LeafTransformParamsEditor
+            action="fake"
+            params={params}
+            editable
+            maxKeepLast={4}
+            draftSourceKey="fake-email-domain-test"
+            tableColumns={SAMPLE_COLUMNS}
+            currentColumnName="target_col"
+            onChange={(next) => {
+              onChange(next);
+              setParams(next);
+            }}
+          />
+        );
+      }
+
+      render(<FakeEmailHarness />);
+
+      const kindSelect = screen.getByLabelText(/^synthetic kind$/i);
+      expect(within(kindSelect).getByRole('option', { name: 'Unique email' })).toBeInTheDocument();
+      expect(screen.queryByLabelText(/^email domain$/i)).not.toBeInTheDocument();
+
+      await user.selectOptions(kindSelect, 'unique_email');
+      expect(onChange).toHaveBeenLastCalledWith({ kind: 'unique_email' });
+
+      const domainInput = screen.getByLabelText(/^email domain$/i);
+      expect(domainInput).toHaveAttribute('placeholder', 'synthetic.invalid');
+
+      await user.type(domainInput, 'qa.example.test');
+      expect(onChange).toHaveBeenLastCalledWith({
+        kind: 'unique_email',
+        email_domain: 'qa.example.test',
+      });
+      expect(domainInput).toHaveValue('qa.example.test');
+
+      const clearBtn = screen.getByRole('button', { name: /clear email domain/i });
+      await user.click(clearBtn);
+      expect(onChange).toHaveBeenLastCalledWith({ kind: 'unique_email' });
+      expect(screen.getByLabelText(/^email domain$/i)).toHaveValue('');
+
+      await user.type(screen.getByLabelText(/^email domain$/i), 'bad domain');
+      expect(screen.getByRole('alert')).toHaveTextContent(/valid|domain|hostname/i);
+
+      await user.clear(screen.getByLabelText(/^email domain$/i));
+      await user.type(screen.getByLabelText(/^email domain$/i), 'qa.example.test');
+      await user.selectOptions(screen.getByLabelText(/^synthetic kind$/i), 'email');
+      expect(onChange).toHaveBeenLastCalledWith({
+        kind: 'email',
+        email_domain: 'qa.example.test',
+      });
+      expect(screen.getByLabelText(/^email domain$/i)).toHaveValue('qa.example.test');
+
+      await user.selectOptions(screen.getByLabelText(/^synthetic kind$/i), 'full_name');
+      expect(onChange).toHaveBeenLastCalledWith({ kind: 'full_name' });
+      expect(screen.queryByLabelText(/^email domain$/i)).not.toBeInTheDocument();
+    });
+  });
+
+  it('flags invalid continuous partition_by chips inline while keeping hidden columns valid and clears alert on removal', async () => {
+    const user = userEvent.setup();
+    const columns: readonly TableColumnOption[] = [
+      { name: 'salary', dataType: 'decimal(12,2)', action: 'continuous' },
+      { name: 'department', dataType: 'utf8', action: 'keep' },
+      { name: 'hidden_region', dataType: 'utf8' },
+      { name: 'dropped_col', dataType: 'utf8', action: 'drop' },
+      { name: 'fake_col', dataType: 'utf8', action: 'fake' },
+    ];
+
+    function ControlledHarness() {
+      const [params, setParams] = useState<TransformParams | null>({
+        partition_by: [
+          'department',
+          'hidden_region',
+          'salary',
+          'ghost_col',
+          'dropped_col',
+          'fake_col',
+        ],
+      });
+      return (
+        <LeafTransformParamsEditor
+          action="continuous"
+          params={params}
+          editable
+          maxKeepLast={4}
+          draftSourceKey="cont-invalid-chips"
+          tableColumns={columns}
+          currentColumnName="salary"
+          onChange={setParams}
+        />
+      );
+    }
+
+    render(<ControlledHarness />);
+
+    const list = screen.getByRole('list', { name: 'Selected partition columns' });
+    const items = within(list).getAllByRole('listitem');
+    expect(items).toHaveLength(6);
+
+    expect(items[0]).not.toHaveAttribute('data-invalid');
+    expect(items[0]?.className).toContain('border-indigo-200');
+    expect(items[1]).not.toHaveAttribute('data-invalid');
+    expect(items[1]?.className).toContain('border-indigo-200');
+
+    for (const invalidItem of items.slice(2)) {
+      expect(invalidItem).toHaveAttribute('data-invalid', 'true');
+      expect(invalidItem.className).toContain('border-rose-300');
+    }
+
+    const addSelect = screen.getByRole('combobox', { name: 'Partition by' });
+    expect(addSelect).toHaveAttribute('aria-invalid', 'true');
+
+    const alert = screen.getByTestId('continuous-partition-by-error');
+    expect(alert).toHaveAttribute('role', 'alert');
+    expect(alert).toHaveTextContent(/salary.*cannot partition itself/i);
+    expect(alert).toHaveTextContent(/ghost_col.*unknown or not listed/i);
+    expect(alert).toHaveTextContent(/dropped_col.*dropped/i);
+    expect(alert).toHaveTextContent(/fake_col.*uses fake/i);
+
+    await user.click(screen.getByRole('button', { name: 'Remove partition column salary' }));
+    await user.click(screen.getByRole('button', { name: 'Remove partition column ghost_col' }));
+    await user.click(screen.getByRole('button', { name: 'Remove partition column dropped_col' }));
+    await user.click(screen.getByRole('button', { name: 'Remove partition column fake_col' }));
+
+    expect(screen.queryByTestId('continuous-partition-by-error')).not.toBeInTheDocument();
+    expect(addSelect).not.toHaveAttribute('aria-invalid');
+    expect(within(list).getAllByRole('listitem')).toHaveLength(2);
   });
 });
