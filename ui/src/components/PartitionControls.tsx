@@ -152,7 +152,11 @@ export function removePartitionColumnParams(
   selectedPartitionBy: readonly string[],
   columnName: string,
 ): TransformParams | null {
-  const remaining = selectedPartitionBy.filter((col) => col !== columnName);
+  const removeIdx = selectedPartitionBy.indexOf(columnName);
+  const remaining =
+    removeIdx === -1
+      ? [...selectedPartitionBy]
+      : [...selectedPartitionBy.slice(0, removeIdx), ...selectedPartitionBy.slice(removeIdx + 1)];
   const next: TransformParams = { ...params };
   if (remaining.length > 0) {
     next.partition_by = remaining;

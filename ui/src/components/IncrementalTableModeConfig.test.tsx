@@ -323,7 +323,19 @@ describe('IncrementalTableModeConfig validation ARIA associations and live annou
       table_name: 'Notes',
       mode: 'incremental',
       incremental: { watermark_column: '', write_strategy: 'upsert', lookback_seconds: 300 },
-      columns: [],
+      columns: [
+        {
+          column: 'note_text',
+          action: 'keep',
+          classification: 'public',
+          key_name: null,
+          entity_type: null,
+          transform_params: null,
+          preset_id: null,
+          comment: null,
+          fk_override: false,
+        },
+      ],
       rows: [],
     };
 
@@ -534,7 +546,19 @@ describe('IncrementalTableModeConfig validation ARIA associations and live annou
       table_name: 'patients',
       mode: 'incremental',
       incremental: defaultIncrementalConfig(catalog),
-      columns: [],
+      columns: [
+        {
+          column: 'patient_id',
+          action: 'keep',
+          classification: 'public',
+          key_name: null,
+          entity_type: null,
+          transform_params: null,
+          preset_id: null,
+          comment: null,
+          fk_override: false,
+        },
+      ],
       rows: [],
     };
 
@@ -619,7 +643,19 @@ describe('IncrementalTableModeConfig validation ARIA associations and live annou
         write_strategy: 'upsert',
         lookback_seconds: 300,
       },
-      columns: [],
+      columns: [
+        {
+          column: 'patient_id',
+          action: 'keep',
+          classification: 'public',
+          key_name: null,
+          entity_type: null,
+          transform_params: null,
+          preset_id: null,
+          comment: null,
+          fk_override: false,
+        },
+      ],
       rows: [],
     };
 

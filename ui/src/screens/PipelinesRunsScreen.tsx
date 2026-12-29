@@ -12780,14 +12780,15 @@ const JobLogPanel = memo(function JobLogPanel({
       ),
     [allEntries],
   );
-  const nextCursor = activeAppendedPages
+  const hasFreshAppendedPages =
+    activeAppendedPages !== null && activeAppendedPages.baseData === data;
+  const nextCursor = hasFreshAppendedPages
     ? activeAppendedPages.nextCursor
     : (data?.next_cursor ?? null);
   const effectiveCursor = nextCursor ?? lastLoadedSeq;
-  const totalMatching =
-    activeAppendedPages && activeAppendedPages.baseData === data
-      ? activeAppendedPages.totalMatching
-      : (data?.total_matching ?? 0);
+  const totalMatching = hasFreshAppendedPages
+    ? activeAppendedPages.totalMatching
+    : (data?.total_matching ?? 0);
   const hasKnownMoreLogs = nextCursor !== null || totalMatching > allEntries.length;
   const showPaginationFooter = effectiveCursor !== null && (hasKnownMoreLogs || runIsActive);
 

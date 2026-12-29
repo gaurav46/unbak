@@ -317,10 +317,10 @@ export function evaluateIncrementalWatermarkValidation(
 
   const primaryKey = catalog?.primary_key ?? [];
   const hasPrimaryKey = primaryKey.length > 0;
-  const droppedColumnNames = new Set(
-    rule.columns.filter((c) => c.action === 'drop').map((c) => c.column),
+  const includedColumnNames = new Set(
+    rule.columns.filter((c) => c.action !== 'drop').map((c) => c.column),
   );
-  const droppedPrimaryKeyColumns = primaryKey.filter((pk) => droppedColumnNames.has(pk));
+  const droppedPrimaryKeyColumns = primaryKey.filter((pk) => !includedColumnNames.has(pk));
   const hasUsablePrimaryKey = hasPrimaryKey && droppedPrimaryKeyColumns.length === 0;
 
   const isMissingPrimaryKeyForUpsert = writeStrategy === 'upsert' && !hasUsablePrimaryKey;

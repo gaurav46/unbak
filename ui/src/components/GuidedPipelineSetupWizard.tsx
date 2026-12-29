@@ -1714,7 +1714,9 @@ export function GuidedPipelineSetupWizard({
 
             <AsyncSection
               isLoading={connectionsQuery.isLoading}
-              error={connectionsQuery.isError ? connectionsQuery.error : null}
+              error={
+                connectionsQuery.isError && connections.length === 0 ? connectionsQuery.error : null
+              }
               isEmpty={connections.length === 0}
               onRetry={() => void connectionsQuery.refetch()}
               isRetrying={connectionsQuery.isFetching}
@@ -1840,7 +1842,9 @@ export function GuidedPipelineSetupWizard({
 
                 <AsyncSection
                   isLoading={snapshotsQuery.isLoading}
-                  error={snapshotsQuery.isError ? snapshotsQuery.error : null}
+                  error={
+                    snapshotsQuery.isError && snapshots.length === 0 ? snapshotsQuery.error : null
+                  }
                   isEmpty={snapshots.length === 0}
                   onRetry={() => void snapshotsQuery.refetch()}
                   isRetrying={snapshotsQuery.isFetching}
@@ -1982,7 +1986,7 @@ export function GuidedPipelineSetupWizard({
 
             <AsyncSection
               isLoading={sinksQuery.isLoading}
-              error={sinksQuery.isError ? sinksQuery.error : null}
+              error={sinksQuery.isError && sinks.length === 0 ? sinksQuery.error : null}
               isEmpty={sinks.length === 0}
               onRetry={() => void sinksQuery.refetch()}
               isRetrying={sinksQuery.isFetching}
@@ -2099,7 +2103,11 @@ export function GuidedPipelineSetupWizard({
               <div className="space-y-3">
                 <AsyncSection
                   isLoading={policiesQuery.isLoading}
-                  error={policiesQuery.isError ? policiesQuery.error : null}
+                  error={
+                    policiesQuery.isError && matchingPolicies.length === 0
+                      ? policiesQuery.error
+                      : null
+                  }
                   isEmpty={matchingPolicies.length === 0}
                   onRetry={() => void policiesQuery.refetch()}
                   isRetrying={policiesQuery.isFetching}
