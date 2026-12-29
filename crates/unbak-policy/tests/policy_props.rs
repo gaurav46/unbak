@@ -292,6 +292,7 @@ fn policy_spec_round_trips_json() {
                         kind: FakeKind::FirstName,
                         link_group: None,
                         consistent_with: None,
+                        email_domain: None,
                     },
                 ),
                 ColumnPolicy::new(
@@ -590,6 +591,7 @@ fn conditional_null_propagates_nullability_and_3vl_coalesce_and_entity_binding_c
                     kind: FakeKind::FirstName,
                     link_group: None,
                     consistent_with: None,
+                    email_domain: None,
                 },
             )],
             row_rules: vec![

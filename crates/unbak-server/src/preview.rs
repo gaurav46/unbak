@@ -22,7 +22,7 @@ use unbak_deid::{
     SemiStructuredFormat, cast_array, categorical_array, categorical_array_partitioned,
     character_scramble_array, civil_from_days, constant_array, continuous_arrays_partitioned,
     custom_categorical_array, date_shift_array, days_from_civil, evaluate_template_row,
-    event_timestamps_sequence_arrays, fake_array_with_link_group, generalize_array, mask_csv_array,
+    event_timestamps_sequence_arrays, fake_array_with_options, generalize_array, mask_csv_array,
     mask_semi_structured_array, noise_array, null_array, random_number_array, redact_array,
     regex_mask_array, sequential_integer_array, tokenize_array,
 };
@@ -3560,6 +3560,11 @@ fn to_policy_scalar_rule(
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
             consistent_with,
+            email_domain: params
+                .and_then(|p| p.email_domain.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase),
         },
         ColumnAction::DateShift => ColumnRule::DateShift {
             key_ref,
@@ -4469,7 +4474,10 @@ fn apply_preview_transform_with_entity_keys(
             Ok(pair_inputs_and_outputs(inputs, out.as_ref()))
         }
         ColumnRule::Fake {
-            kind, link_group, ..
+            kind,
+            link_group,
+            email_domain,
+            ..
         } => {
             let key_name = effective_key_name.unwrap_or(DEFAULT_PREVIEW_KEY_NAME);
             let key_scope = link_group.as_deref().map(|g| format!("link_group:{g}"));
@@ -4480,13 +4488,14 @@ fn apply_preview_transform_with_entity_keys(
                 key_name,
             )?;
             let arr: ArrayRef = Arc::new(StringArray::from(inputs.to_vec()));
-            let out = fake_array_with_link_group(
+            let out = fake_array_with_options(
                 column,
                 arr.as_ref(),
                 *kind,
                 entity_type,
                 entity_keys,
                 link_group.as_deref(),
+                email_domain.as_deref(),
                 &key,
             )
             .map_err(|e| {
@@ -9098,6 +9107,7 @@ mod tests {
                 kind: FakeKind::FullName,
                 link_group: None,
                 consistent_with: None,
+                email_domain: None,
             },
             ColumnRule::DateShift {
                 key_ref: "key_date".to_owned(),
@@ -10535,5 +10545,75 @@ mod tests {
         let e2e = execute_policy_preview(&req, &ctx).expect("e2e preview succeeds");
         assert_eq!(last_continuous_group_computations(), 1);
         assert_eq!(e2e.columns.len(), NUM_COLS + 1);
+    }
+
+    #[test]
+    fn preview_unique_email_and_custom_email_domain() {
+        let ctx = sample_context(PolicyEnvironment::LowerEnv);
+        let run_preview = |kind: FakeKind, email_domain: Option<&str>| {
+            let req = PolicyPreviewRequest {
+                snapshot_id: None,
+                table_rule: PolicyTableRule {
+                    mode: crate::models::TableMode::DeIdentify,
+                    incremental: None,
+                    schema_name: "dbo".to_owned(),
+                    table_name: "patients".to_owned(),
+                    entity_type: Some("patient".to_owned()),
+                    entity_key_column: None,
+                    columns: vec![PolicyColumnRule {
+                        column: "email".to_owned(),
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        action: ColumnAction::Fake,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: Some(TransformParams {
+                            kind: Some(kind),
+                            email_domain: email_domain.map(str::to_owned),
+                            ..Default::default()
+                        }),
+                        preset_id: None,
+                        comment: None,
+                        fk_override: false,
+                    }],
+                    rows: Vec::new(),
+                },
+                column: Some("email".to_owned()),
+                row_rule_index: None,
+                row_filter: None,
+                use_unmasked: false,
+                reason: None,
+            };
+            execute_policy_preview(&req, &ctx)
+                .expect("preview succeeds")
+                .columns
+                .into_iter()
+                .find(|c| c.column == "email")
+                .expect("email column")
+        };
+
+        let default_unique = run_preview(FakeKind::UniqueEmail, None);
+        let custom_unique = run_preview(FakeKind::UniqueEmail, Some("QA.Example.Test"));
+        assert!(!default_unique.samples.is_empty());
+        assert_eq!(default_unique.samples.len(), custom_unique.samples.len());
+        for (def_s, cust_s) in default_unique
+            .samples
+            .iter()
+            .zip(custom_unique.samples.iter())
+        {
+            let def_out = def_s.output.as_deref().expect("output");
+            let cust_out = cust_s.output.as_deref().expect("output");
+            let (def_local, def_dom) = def_out.split_once('@').expect("at sign");
+            let (cust_local, cust_dom) = cust_out.split_once('@').expect("at sign");
+            assert_eq!(def_dom, "synthetic.invalid");
+            assert_eq!(cust_dom, "qa.example.test");
+            assert_eq!(def_local, cust_local);
+            assert_eq!(def_local.len(), 36);
+        }
+
+        let custom_email = run_preview(FakeKind::Email, Some("qa.example.test"));
+        for sample in &custom_email.samples {
+            let out = sample.output.as_deref().expect("output");
+            assert!(out.ends_with("@qa.example.test"), "got {out}");
+        }
     }
 }

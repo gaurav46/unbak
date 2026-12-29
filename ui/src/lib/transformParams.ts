@@ -22,8 +22,57 @@ import type {
 } from '../api/types';
 
 export const MAX_LINK_GROUP_LEN = 64;
+export const MAX_EMAIL_DOMAIN_LEN = 253;
+export const DEFAULT_FAKE_EMAIL_DOMAIN = 'synthetic.invalid';
 
 const LINK_GROUP_PATTERN = /^[A-Za-z0-9_-]+$/;
+const EMAIL_DOMAIN_LABEL_PATTERN = /^[a-z0-9-]+$/;
+const EMAIL_DOMAIN_TLD_PATTERN = /^[a-z]{2,}$/;
+
+/**
+ * Return `true` when the given fake kind supports a custom `email_domain`.
+ */
+export function isEmailFakeKind(kind: FakeKind | null | undefined): boolean {
+  return kind === 'email' || kind === 'unique_email';
+}
+
+/**
+ * Validate a `fake` transform `email_domain` DNS hostname.
+ * Returns `null` when valid, or an actionable error message when invalid.
+ */
+export function validateEmailDomain(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return 'Email domain must be non-empty.';
+  }
+  if (trimmed.length > MAX_EMAIL_DOMAIN_LEN) {
+    return `Email domain must be at most ${MAX_EMAIL_DOMAIN_LEN} characters.`;
+  }
+  if (/[^\x20-\x7e]/.test(trimmed)) {
+    return 'Email domain must be a valid ASCII DNS hostname.';
+  }
+  const normalized = trimmed.toLowerCase();
+  const labels = normalized.split('.');
+  for (const label of labels) {
+    if (!label) {
+      return 'Email domain must not contain empty labels.';
+    }
+    if (label.length > 63) {
+      return 'Email domain labels must be at most 63 characters.';
+    }
+    if (label.startsWith('-') || label.endsWith('-')) {
+      return 'Email domain labels must not start or end with a hyphen.';
+    }
+    if (!EMAIL_DOMAIN_LABEL_PATTERN.test(label)) {
+      return 'Email domain may only contain ASCII letters, digits, hyphens, and dots.';
+    }
+  }
+  const lastLabel = labels.at(-1) ?? '';
+  if (labels.length < 2 || !EMAIL_DOMAIN_TLD_PATTERN.test(lastLabel)) {
+    return 'Email domain must be a valid DNS hostname with a top-level domain (e.g. qa.example.test).';
+  }
+  return null;
+}
 
 /**
  * Validate a `fake` transform `link_group` name.
@@ -897,6 +946,7 @@ export const FAKE_KINDS: readonly FakeKind[] = [
   'last_name',
   'full_name',
   'email',
+  'unique_email',
   'phone',
   'address',
   'mrn',
@@ -965,6 +1015,8 @@ export function formatFakeKind(kind: FakeKind): string {
       return 'Full name';
     case 'email':
       return 'Email';
+    case 'unique_email':
+      return 'Unique email';
     case 'phone':
       return 'Phone';
     case 'address':
@@ -1091,6 +1143,16 @@ export function sanitizeTransformParamsForAction(
     case 'fake':
       if (params.kind !== undefined && params.kind !== null) {
         clean.kind = params.kind;
+      }
+      if (
+        isEmailFakeKind(params.kind) &&
+        params.email_domain !== undefined &&
+        params.email_domain !== null
+      ) {
+        const trimmedDomain = params.email_domain.trim().toLowerCase();
+        if (trimmedDomain.length > 0) {
+          clean.email_domain = trimmedDomain;
+        }
       }
       if (params.link_group !== undefined && params.link_group !== null) {
         const trimmedGroup = params.link_group.trim();
@@ -1846,12 +1908,16 @@ export function summarizeColumnParams(
     }
     case 'fake': {
       const kindLabel = params?.kind ? formatFakeKind(params.kind) : 'Auto';
+      const emailDomain = params?.email_domain?.trim().toLowerCase() || null;
       const linkGroup = params?.link_group?.trim() || null;
       const parts: string[] = [];
       if (col.key_name) {
         parts.push(col.key_name);
       }
       parts.push(kindLabel);
+      if (emailDomain && isEmailFakeKind(params?.kind)) {
+        parts.push(emailDomain);
+      }
       if (linkGroup) {
         parts.push(linkGroup);
       }
@@ -2174,6 +2240,10 @@ const TRANSFORM_PARAM_DIFF_FORMATTERS: TransformParamDiffFormatterMap = {
   keep_last: (value) => `keep_last=${value}`,
   format_preserving: (value) => `fpe=${value}`,
   kind: (value) => `kind=${value}`,
+  email_domain: (value) => {
+    const trimmed = value.trim().toLowerCase();
+    return trimmed ? `email_domain=${trimmed}` : null;
+  },
   link_group: (value) => {
     const trimmed = value.trim();
     return trimmed ? `link_group=${trimmed}` : null;

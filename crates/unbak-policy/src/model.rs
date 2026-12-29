@@ -172,6 +172,70 @@ pub fn validate_link_group(raw: &str) -> std::result::Result<String, &'static st
     Ok(trimmed.to_owned())
 }
 
+/// Default RFC 2606 domain used by [`FakeKind::Email`] and [`FakeKind::UniqueEmail`] when
+/// `email_domain` is omitted.
+pub const DEFAULT_FAKE_EMAIL_DOMAIN: &str = "synthetic.invalid";
+
+/// Maximum length in bytes/characters for a [`ColumnRule::Fake`] `email_domain` hostname.
+pub const MAX_EMAIL_DOMAIN_LEN: usize = 253;
+
+/// Validate and normalize a [`ColumnRule::Fake`] `email_domain` DNS hostname.
+///
+/// Domain names are trimmed and lowercased to ASCII, must be between 1 and
+/// [`MAX_EMAIL_DOMAIN_LEN`] characters, must contain at least two dot-separated non-empty labels
+/// (each 1..=63 ASCII `[a-z0-9-]` characters without leading or trailing hyphens), and must end
+/// with an alphabetic TLD label of at least 2 characters.
+///
+/// # Errors
+/// Returns a static error reason string when the hostname is empty, exceeds
+/// [`MAX_EMAIL_DOMAIN_LEN`], contains disallowed characters (such as spaces or `@`), or has
+/// invalid DNS labels.
+pub fn validate_email_domain(raw: &str) -> std::result::Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("`fake` email_domain must be non-empty");
+    }
+    if trimmed.len() > MAX_EMAIL_DOMAIN_LEN {
+        return Err("`fake` email_domain must be at most 253 characters");
+    }
+    if !trimmed.is_ascii() {
+        return Err("`fake` email_domain must be a valid ASCII DNS hostname");
+    }
+    let normalized = trimmed.to_ascii_lowercase();
+    let mut label_count = 0_usize;
+    let mut last_label = "";
+    for label in normalized.split('.') {
+        if label.is_empty() {
+            return Err("`fake` email_domain must not contain empty labels");
+        }
+        if label.len() > 63 {
+            return Err("`fake` email_domain labels must be at most 63 characters");
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return Err("`fake` email_domain labels must not start or end with a hyphen");
+        }
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(
+                "`fake` email_domain must contain only ASCII letters, digits, hyphens, and dots",
+            );
+        }
+        label_count += 1;
+        last_label = label;
+    }
+    if label_count < 2
+        || last_label.len() < 2
+        || !last_label.bytes().all(|b| b.is_ascii_lowercase())
+    {
+        return Err(
+            "`fake` email_domain must be a valid DNS hostname with a top-level domain (e.g. `qa.example.test`)",
+        );
+    }
+    Ok(normalized)
+}
+
 /// Default number of bounded histogram bins per partition and stage during
 /// [`ColumnRule::EventTimestamps`] Pass 1 profiling.
 pub const DEFAULT_EVENT_TIMESTAMP_BINS: usize = 64;
@@ -524,8 +588,11 @@ pub enum FakeKind {
     LastName,
     /// Synthetic full name (`"{first} {last}"`).
     FullName,
-    /// Synthetic RFC 2606 `@synthetic.invalid` email address.
+    /// Synthetic RFC 2606 `@synthetic.invalid` (or custom-domain) email address.
     Email,
+    /// Synthetic deterministic RFC 4122 v4 UUID email address (`{uuid}@{domain}`) safe for
+    /// `UNIQUE` constraints.
+    UniqueEmail,
     /// Synthetic NANP 555-01xx phone number.
     Phone,
     /// Synthetic street address.
@@ -556,6 +623,14 @@ pub enum FakeKind {
     Zip,
     /// Synthetic ISO 3166-1 country name.
     Country,
+}
+
+impl FakeKind {
+    /// Returns `true` when this [`FakeKind`] accepts an optional `email_domain` override.
+    #[must_use]
+    pub const fn supports_email_domain(self) -> bool {
+        matches!(self, Self::Email | Self::UniqueEmail)
+    }
 }
 
 /// Generalization strategy for [`ColumnRule::Generalize`].
@@ -951,6 +1026,10 @@ pub enum ColumnRule {
         /// deterministic seeding.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         consistent_with: Option<String>,
+        /// Optional custom DNS domain for [`FakeKind::Email`] and [`FakeKind::UniqueEmail`]
+        /// (defaults to `synthetic.invalid` when omitted).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        email_domain: Option<String>,
     },
     /// Per-entity deterministic date/timestamp shift preserving exact intervals (`b - a`).
     DateShift {

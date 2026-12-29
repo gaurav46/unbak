@@ -13,12 +13,12 @@ use crate::algebraic::CompiledAlgebraicExpr;
 use crate::error::{PolicyError, Result};
 use crate::model::{
     AlgebraicNullPolicy, ClassificationLabel, ColumnRule, CsvIndexMaskRule, DivisionByZeroBehavior,
-    EmptyGroupFallback, EntityBinding, EntityType, EnvironmentTag, GeneralizeMode,
+    EmptyGroupFallback, EntityBinding, EntityType, EnvironmentTag, FakeKind, GeneralizeMode,
     IncrementalReplicationMethod, IncrementalTableConfig, IncrementalWriteStrategy,
     NoMatchFallback, NullReferenceBehavior, ParseErrorFallback, PathMaskRule, PolicySpec,
     PolicyState, RegexMaskRule, RowRule, TableMode, TablePolicy, WalDeleteMode,
-    validate_continuous_dp_params, validate_custom_categories, validate_link_group,
-    validate_max_categories, validate_max_partitions, validate_sequence_group,
+    validate_continuous_dp_params, validate_custom_categories, validate_email_domain,
+    validate_link_group, validate_max_categories, validate_max_partitions, validate_sequence_group,
 };
 use crate::predicate::RowPredicate;
 use crate::regex_mask::{
@@ -874,11 +874,21 @@ fn register_helpers_and_rewrite_rule(
     }
 
     match rule {
-        ColumnRule::Fake { key_ref, kind, .. } => ColumnRule::Fake {
+        ColumnRule::Fake {
+            key_ref,
+            kind,
+            email_domain,
+            ..
+        } => ColumnRule::Fake {
             key_ref: key_ref.clone(),
             kind: *kind,
             link_group,
             consistent_with: consistency_key_column.map(str::to_owned),
+            email_domain: email_domain
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase),
         },
         ColumnRule::Categorical {
             consistent,
@@ -2100,15 +2110,18 @@ fn validate_column_rule(
         }
         ColumnRule::Fake {
             key_ref,
+            kind,
             link_group,
             consistent_with,
-            ..
+            email_domain,
         } => validate_fake(
             table_name,
             col_meta,
             key_ref,
+            *kind,
             link_group.as_deref(),
             consistent_with.as_deref(),
+            email_domain.as_deref(),
             entity_override,
             default_entity,
             entity_keys,
@@ -3172,8 +3185,10 @@ fn validate_fake(
     table_name: &str,
     col_meta: &ColumnMeta,
     key_ref: &str,
+    kind: FakeKind,
     link_group: Option<&str>,
     consistent_with: Option<&str>,
+    email_domain: Option<&str>,
     entity_override: Option<&EntityType>,
     default_entity: Option<EntityType>,
     entity_keys: &BTreeMap<EntityType, String>,
@@ -3188,6 +3203,22 @@ fn validate_fake(
         required_key_refs,
     )?;
     require_utf8(table_name, col_meta, "fake")?;
+    if let Some(raw_domain) = email_domain {
+        if !kind.supports_email_domain() {
+            return Err(PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: col_meta.name.clone(),
+                reason:
+                    "`fake` email_domain is only supported for `email` and `unique_email` kinds"
+                        .to_owned(),
+            });
+        }
+        validate_email_domain(raw_domain).map_err(|reason| PolicyError::InvalidRule {
+            table: table_name.to_owned(),
+            column: col_meta.name.clone(),
+            reason: reason.to_owned(),
+        })?;
+    }
     let normalized_group = match link_group {
         Some(raw) => Some(
             validate_link_group(raw).map_err(|reason| PolicyError::InvalidRule {
@@ -3312,7 +3343,9 @@ fn validate_composite_leaf_rule(
         }
         ColumnRule::Fake {
             key_ref,
+            kind,
             consistent_with,
+            email_domain,
             ..
         } => {
             if consistent_with.is_some() {
@@ -3323,6 +3356,22 @@ fn validate_composite_leaf_rule(
                         "`fake` at {location} cannot specify `consistent_with` inside a composite rule"
                     ),
                 });
+            }
+            if let Some(raw_domain) = email_domain.as_deref() {
+                if !kind.supports_email_domain() {
+                    return Err(PolicyError::InvalidRule {
+                        table: table_name.to_owned(),
+                        column: col_name.to_owned(),
+                        reason: format!(
+                            "`fake` at {location} email_domain is only supported for `email` and `unique_email` kinds"
+                        ),
+                    });
+                }
+                validate_email_domain(raw_domain).map_err(|reason| PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_name.to_owned(),
+                    reason: format!("{reason} at {location}"),
+                })?;
             }
             require_key_ref(table_name, col_name, "fake", key_ref, required_key_refs)?;
             let (effective, key_col) = resolve_entity_key(
@@ -5119,6 +5168,7 @@ mod semi_structured_tests {
                     kind: FakeKind::FullName,
                     link_group: None,
                     consistent_with: Some("account_id".to_owned()),
+                    email_domain: None,
                 },
             ),
         ]);

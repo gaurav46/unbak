@@ -2972,6 +2972,10 @@ pub struct TransformParams {
     /// Optional intra-table column link group name for `fake` so correlated columns share an entity seed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_group: Option<String>,
+    /// Optional custom DNS email domain for `fake` with `kind: "email"` or `"unique_email"`
+    /// (defaults to `synthetic.invalid` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email_domain: Option<String>,
     /// Maximum absolute shift in days for `date_shift` (`>= 1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_days: Option<u16>,

@@ -24,10 +24,14 @@ import type {
   TransformParams,
 } from '../api/types';
 import {
+  DEFAULT_FAKE_EMAIL_DOMAIN,
   defaultCustomCategories,
   FAKE_KINDS,
   formatFakeKind,
+  isEmailFakeKind,
+  MAX_EMAIL_DOMAIN_LEN,
   SIMPLE_CAST_TYPES,
+  validateEmailDomain,
   validateFindAndReplaceParams,
   validateSequenceGroupName,
 } from '../lib/transformParams';
@@ -45,6 +49,7 @@ import {
 import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import {
   Checkbox,
+  ClearableTextInput,
   FieldError,
   FormField,
   Select,
@@ -1047,7 +1052,9 @@ export function LeafTransformParamsEditor({
   const [randMaxDraft, setRandMaxDraft] = useState<NumericDraft | null>(null);
   const [sequenceGroupDraft, setSequenceGroupDraft] = useState<NumericDraft | null>(null);
   const [sequenceOrderDraft, setSequenceOrderDraft] = useState<NumericDraft | null>(null);
+  const [emailDomainDraft, setEmailDomainDraft] = useState<NumericDraft | null>(null);
   const editorIdPrefix = useId();
+  const emailDomainInputId = useId();
   const noiseModeLabelId = useId();
   const noiseBoundsErrorId = useId();
   const seqErrorId = useId();
@@ -1484,6 +1491,23 @@ export function LeafTransformParamsEditor({
   }
 
   if (action === 'fake') {
+    const showEmailDomain = isEmailFakeKind(params?.kind);
+    const activeInvalidEmailDomain =
+      emailDomainDraft !== null && emailDomainDraft.source === fullDraftSourceKey
+        ? emailDomainDraft.value
+        : null;
+    const emailDomainInputValue = activeInvalidEmailDomain ?? params?.email_domain ?? '';
+    const emailDomainError =
+      activeInvalidEmailDomain !== null
+        ? validateEmailDomain(activeInvalidEmailDomain)
+        : params?.email_domain
+          ? validateEmailDomain(params.email_domain)
+          : null;
+    const emailDomainHelperText =
+      params?.kind === 'unique_email'
+        ? `Generates deterministic UUID usernames safe for UNIQUE constraints. Leave blank for ${DEFAULT_FAKE_EMAIL_DOMAIN}.`
+        : `Leave blank for ${DEFAULT_FAKE_EMAIL_DOMAIN}.`;
+
     return (
       <div className="space-y-3">
         <div className="space-y-1.5">
@@ -1494,14 +1518,26 @@ export function LeafTransformParamsEditor({
               value={params?.kind ?? ''}
               onChange={(e) => {
                 const nextKind = e.target.value ? (e.target.value as FakeKind) : undefined;
-                if (compact && !nextKind && !params?.link_group) {
+                const nextEmailDomain = isEmailFakeKind(nextKind)
+                  ? params?.email_domain
+                  : undefined;
+                if (!isEmailFakeKind(nextKind)) {
+                  setEmailDomainDraft(null);
+                }
+                if (compact && !nextKind && !params?.link_group && !nextEmailDomain) {
                   onChange(null);
                   return;
                 }
-                onChange({
+                const next: TransformParams = {
                   ...params,
                   kind: nextKind,
-                });
+                };
+                if (nextEmailDomain) {
+                  next.email_domain = nextEmailDomain;
+                } else {
+                  delete next.email_domain;
+                }
+                onChange(next);
               }}
               className={selectClass}
             >
@@ -1516,6 +1552,62 @@ export function LeafTransformParamsEditor({
             </Select>
           </label>
         </div>
+        {showEmailDomain && (
+          <div className="space-y-1.5">
+            <FormField
+              id={emailDomainInputId}
+              label="Email domain"
+              error={emailDomainError}
+              hint={!emailDomainError ? emailDomainHelperText : undefined}
+              className="space-y-1"
+            >
+              {(controlProps) => (
+                <ClearableTextInput
+                  {...controlProps}
+                  disabled={!editable}
+                  value={emailDomainInputValue}
+                  maxLength={MAX_EMAIL_DOMAIN_LEN}
+                  placeholder={DEFAULT_FAKE_EMAIL_DOMAIN}
+                  clearLabel="Clear email domain"
+                  clearButtonContent="Clear"
+                  containerClassName="mt-1"
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    const trimmed = raw.trim();
+                    if (!trimmed) {
+                      setEmailDomainDraft(null);
+                      const next: TransformParams = { ...params };
+                      delete next.email_domain;
+                      onChange(next);
+                      return;
+                    }
+                    if (validateEmailDomain(trimmed) === null) {
+                      setEmailDomainDraft(null);
+                      onChange({ ...params, email_domain: trimmed.toLowerCase() });
+                    } else {
+                      setEmailDomainDraft({
+                        source: fullDraftSourceKey,
+                        value: raw,
+                      });
+                    }
+                  }}
+                  onClear={() => {
+                    setEmailDomainDraft(null);
+                    const next: TransformParams = { ...params };
+                    delete next.email_domain;
+                    onChange(next);
+                  }}
+                  className={
+                    compact
+                      ? 'rounded-md px-2 py-1 font-mono text-xs'
+                      : 'rounded-md px-2.5 py-1.5 font-mono text-xs'
+                  }
+                  clearButtonClassName="rounded-md"
+                />
+              )}
+            </FormField>
+          </div>
+        )}
         {extraFakeContent}
         <ConsistentWithField
           action="fake"

@@ -4,6 +4,7 @@
  * backups.
  */
 import { parseTemplate } from '../lib/templateParser';
+import { validateEmailDomain } from '../lib/transformParams';
 import type {
   ApprovalRecord,
   AuditEntry,
@@ -1544,6 +1545,7 @@ export function validateTransformParams(
   const hasRedact = params.mask_char !== undefined || params.keep_last !== undefined;
   const hasTokenize = params.format_preserving !== undefined;
   const hasFakeKind = params.kind !== undefined;
+  const hasEmailDomain = params.email_domain !== undefined && params.email_domain !== null;
   const hasLinkGroup = params.link_group !== undefined;
   const hasDateShift = params.max_days !== undefined || params.generalize_over_89 !== undefined;
   const hasGeneralize = params.mode !== undefined;
@@ -1592,6 +1594,18 @@ export function validateTransformParams(
   }
   if (hasFakeKind && action !== 'fake') {
     return `${context}: fake parameter (\`kind\`) is only valid for action \`fake\`, not \`${action}\``;
+  }
+  if (hasEmailDomain && action !== 'fake') {
+    return `${context}: fake parameter (\`email_domain\`) is only valid for action \`fake\`, not \`${action}\``;
+  }
+  if (hasEmailDomain && params.kind !== 'email' && params.kind !== 'unique_email') {
+    return `${context}: \`email_domain\` requires \`fake\` kind \`email\` or \`unique_email\``;
+  }
+  if (hasEmailDomain && params.email_domain !== null && params.email_domain !== undefined) {
+    const emailDomainErr = validateEmailDomain(params.email_domain);
+    if (emailDomainErr) {
+      return `${context}: invalid \`email_domain\`: ${emailDomainErr}`;
+    }
   }
   if (hasLinkGroup && action !== 'fake' && action !== 'continuous') {
     return `${context}: \`link_group\` parameter is only valid for \`fake\` or \`continuous\`, not \`${action}\``;
@@ -2381,6 +2395,19 @@ function initialTransformPresets(): TransformPresetRecord[] {
       action: 'fake',
       key_name: null,
       transform_params: { kind: 'email' },
+      built_in: true,
+      created_by: null,
+      updated_by: null,
+      created_at: builtinTimestamp,
+      updated_at: builtinTimestamp,
+    },
+    {
+      id: '00000000-0000-0000-0000-000000000308',
+      name: 'Synthetic Unique Email',
+      description: 'Deterministic UUID-based synthetic email generator safe for UNIQUE columns.',
+      action: 'fake',
+      key_name: null,
+      transform_params: { kind: 'unique_email' },
       built_in: true,
       created_by: null,
       updated_by: null,
