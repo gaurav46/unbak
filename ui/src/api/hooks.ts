@@ -77,6 +77,7 @@ import type {
   RunLogMode,
   RunLogsResponse,
   RunStatus,
+  RuntimeEnvironmentSettingsResponse,
   SchemaChangeSeverity,
   SchemaChangeStatus,
   SourceSnapshot,
@@ -96,6 +97,7 @@ import type {
   UpdatePipelineTagRequest,
   UpdatePolicyRequest,
   UpdateRoleRequest,
+  UpdateRuntimeEnvironmentSettingRequest,
   UpdateSecretRequest,
   UpdateSinkRequest,
   UpdateTransformPresetRequest,
@@ -109,6 +111,59 @@ import type {
 // ---------------------------------------------------------------------------------------------
 
 export { useSystemStatus, useSystemWorkers } from './shellHooks';
+
+export function useSystemSettings(options?: { enabled?: boolean }) {
+  return useQuery({
+    queryKey: ['system', 'settings'],
+    enabled: options?.enabled ?? true,
+    queryFn: ({ signal }) => apiCall('get', '/system/settings', { signal }),
+  });
+}
+
+export function useUpdateSystemSetting() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ key, body }: { key: string; body: UpdateRuntimeEnvironmentSettingRequest }) =>
+      apiCall('put', '/system/settings/{key}', { path: { key }, body }),
+    onSuccess: (updatedEntry) => {
+      queryClient.setQueryData<RuntimeEnvironmentSettingsResponse | undefined>(
+        ['system', 'settings'],
+        (prev) =>
+          prev
+            ? {
+                settings: prev.settings.map((entry) =>
+                  entry.key === updatedEntry.key ? updatedEntry : entry,
+                ),
+              }
+            : prev,
+      );
+      void queryClient.invalidateQueries({ queryKey: ['system', 'settings'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useResetSystemSetting() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (key: string) => apiCall('delete', '/system/settings/{key}', { path: { key } }),
+    onSuccess: (updatedEntry) => {
+      queryClient.setQueryData<RuntimeEnvironmentSettingsResponse | undefined>(
+        ['system', 'settings'],
+        (prev) =>
+          prev
+            ? {
+                settings: prev.settings.map((entry) =>
+                  entry.key === updatedEntry.key ? updatedEntry : entry,
+                ),
+              }
+            : prev,
+      );
+      void queryClient.invalidateQueries({ queryKey: ['system', 'settings'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
 
 // ---------------------------------------------------------------------------------------------
 // Connections, sinks and snapshots

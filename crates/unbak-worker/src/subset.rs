@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
-use arrow_array::builder::BooleanBuilder;
+use arrow_array::builder::{BooleanBuilder, StringBuilder};
 use arrow_array::{
     Array, BinaryArray, BooleanArray, Date32Array, Date64Array, Decimal128Array,
     FixedSizeBinaryArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
@@ -29,9 +29,10 @@ use sha2::{Digest, Sha256};
 use tokio::task::{JoinError, JoinSet};
 use tokio_util::sync::CancellationToken;
 use unbak_core::{
-    BudgetPermit, ByteBudget, CommitInfo, Ctx, DestinationNamingConfig, Error, Partition,
-    PartitionWrite, Selection, Sink, Source, StageHandle, TableId, TargetSchema, Transform,
-    WriteMode, validate_destination_naming_config,
+    BudgetPermit, ByteBudget, CommitInfo, Ctx, DESTINATION_METADATA_COLUMNS,
+    DestinationNamingConfig, Error, Partition, PartitionWrite, Selection, Sink, Source,
+    StageHandle, TableId, TargetSchema, Transform, WriteMode, append_destination_metadata_fields,
+    validate_destination_naming_config,
 };
 use unbak_policy::{
     AggregateId, BoundPredicate, CompiledPolicyPlan, CompiledTablePlan, ForeignKeyFilter,
@@ -3050,6 +3051,61 @@ struct WavePartitionTask {
     partition: Partition,
 }
 
+/// Appends opt-in provenance metadata columns (`_unbak_run_id` and `_unbak_extracted_at`)
+/// to every Arrow [`RecordBatch`] emitted for a table.
+#[derive(Debug, Clone)]
+pub struct DestinationMetadataTransform {
+    run_id: String,
+    extracted_at_micros: i64,
+}
+
+impl DestinationMetadataTransform {
+    /// Create a transform that appends constant `_unbak_run_id` and UTC `_unbak_extracted_at`
+    /// (microseconds since the Unix epoch) columns to each batch.
+    #[must_use]
+    pub fn new(run_id: impl Into<String>, extracted_at_micros: i64) -> Self {
+        Self {
+            run_id: run_id.into(),
+            extracted_at_micros,
+        }
+    }
+}
+
+impl Transform for DestinationMetadataTransform {
+    fn name(&self) -> &'static str {
+        "destination_metadata"
+    }
+
+    fn output_schema(&self, input: &SchemaRef) -> unbak_core::Result<SchemaRef> {
+        append_destination_metadata_fields(input)
+    }
+
+    fn apply(&self, batch: RecordBatch) -> unbak_core::Result<RecordBatch> {
+        let output_schema = self.output_schema(&batch.schema())?;
+        let num_rows = batch.num_rows();
+        let run_id_bytes = num_rows
+            .checked_mul(self.run_id.len())
+            .ok_or_else(|| Error::data("destination_metadata", "run_id byte length overflow"))?;
+        let mut run_id_builder = StringBuilder::with_capacity(num_rows, run_id_bytes);
+        for _ in 0..num_rows {
+            run_id_builder.append_value(&self.run_id);
+        }
+        let run_id_array: Arc<dyn Array> = Arc::new(run_id_builder.finish());
+        let extracted_at_array: Arc<dyn Array> = Arc::new(TimestampMicrosecondArray::from_value(
+            self.extracted_at_micros,
+            num_rows,
+        ));
+
+        let mut columns = Vec::with_capacity(batch.num_columns().saturating_add(2));
+        columns.extend_from_slice(batch.columns());
+        columns.push(run_id_array);
+        columns.push(extracted_at_array);
+
+        RecordBatch::try_new(output_schema, columns)
+            .map_err(|err| Error::data("destination_metadata", err.to_string()))
+    }
+}
+
 #[expect(clippy::too_many_arguments)]
 async fn validate_wave_steps(
     plan: &CompiledPolicyPlan,
@@ -3058,6 +3114,7 @@ async fn validate_wave_steps(
     key_store: &Arc<KeptKeyStore>,
     aggregate_store: &Arc<AggregateStore>,
     destination_naming: Option<&DestinationNamingConfig>,
+    destination_metadata: Option<(&str, i64)>,
     clear_only: bool,
     selected_tables: Option<&std::collections::HashSet<TableId>>,
     watermark_context: Option<(Uuid, &Arc<dyn WatermarkStore>)>,
@@ -3078,9 +3135,22 @@ async fn validate_wave_steps(
                 step.table
             ))
         })?;
-        let output_schema = table_plan
+        let base_output_schema = table_plan
             .output_schema()
             .map_err(|err| WorkerError::Core(Error::data("output_schema", err.to_string())))?;
+        let output_schema = if destination_metadata.is_some() {
+            for reserved in DESTINATION_METADATA_COLUMNS {
+                if base_output_schema.index_of(reserved).is_ok() {
+                    return Err(WorkerError::InvalidConfig(format!(
+                        "table `{}` already exports reserved destination metadata column `{reserved}`",
+                        step.table
+                    )));
+                }
+            }
+            append_destination_metadata_fields(&base_output_schema).map_err(WorkerError::Core)?
+        } else {
+            base_output_schema
+        };
         let target_schema = TargetSchema {
             table: step.table.clone(),
             arrow_schema: output_schema,
@@ -3243,6 +3313,13 @@ async fn validate_wave_steps(
             )));
         } else if let Some(extra) = table_transforms.get(&step.table) {
             chain.extend(extra.iter().cloned());
+        }
+
+        if let Some((run_id, extracted_at_micros)) = destination_metadata {
+            chain.push(Arc::new(DestinationMetadataTransform::new(
+                run_id,
+                extracted_at_micros,
+            )));
         }
 
         verify_transform_chain_strips_hidden_columns(
@@ -3960,6 +4037,48 @@ impl WorkerRunner {
             &[],
             None,
             false,
+            false,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Execute a compiled multi-table [`CompiledPolicyPlan`] with optional destination naming
+    /// overrides and opt-in destination metadata columns (`_unbak_run_id`, `_unbak_extracted_at`).
+    ///
+    /// # Errors
+    /// Returns [`WorkerError`] on configuration, metadata column collision, source, transform,
+    /// spill, or sink failure.
+    #[expect(clippy::too_many_arguments)]
+    pub async fn run_policy_plan_with_destination_metadata(
+        ctx: &Ctx,
+        worker_count: usize,
+        per_worker_budget_bytes: usize,
+        kept_key_memory_budget_bytes: usize,
+        source: Arc<dyn Source>,
+        sink: Arc<dyn Sink>,
+        plan: &CompiledPolicyPlan,
+        write_mode: WriteMode,
+        table_transforms: &BTreeMap<TableId, Vec<Arc<dyn Transform>>>,
+        post_job_scripts: &[PostJobScriptSpec],
+        destination_naming: Option<&DestinationNamingConfig>,
+        include_destination_metadata_columns: bool,
+    ) -> Result<MultiTableExecutionReport> {
+        Self::run_policy_plan_inner(
+            ctx,
+            worker_count,
+            per_worker_budget_bytes,
+            kept_key_memory_budget_bytes,
+            source,
+            sink,
+            plan,
+            write_mode,
+            table_transforms,
+            post_job_scripts,
+            destination_naming,
+            include_destination_metadata_columns,
+            false,
             None,
             None,
         )
@@ -4005,6 +4124,7 @@ impl WorkerRunner {
             &[],
             None,
             false,
+            false,
             None,
             Some((pipeline_id, watermark_store)),
         )
@@ -4048,6 +4168,7 @@ impl WorkerRunner {
             table_transforms,
             post_job_scripts,
             destination_naming,
+            false,
             true,
             selected_tables,
             None,
@@ -4068,6 +4189,7 @@ impl WorkerRunner {
         table_transforms: &BTreeMap<TableId, Vec<Arc<dyn Transform>>>,
         post_job_scripts: &[PostJobScriptSpec],
         destination_naming: Option<&DestinationNamingConfig>,
+        include_destination_metadata_columns: bool,
         clear_only: bool,
         selected_tables: Option<&std::collections::HashSet<TableId>>,
         watermark_context: Option<(Uuid, Arc<dyn WatermarkStore>)>,
@@ -4080,6 +4202,13 @@ impl WorkerRunner {
         if let Some(naming) = destination_naming {
             validate_destination_naming_config(naming).map_err(WorkerError::Core)?;
         }
+
+        let destination_metadata = include_destination_metadata_columns.then(|| {
+            (
+                ctx.run_id().as_str(),
+                jiff::Timestamp::now().as_microsecond(),
+            )
+        });
 
         let key_store = Arc::new(KeptKeyStore::in_temp_dir(kept_key_memory_budget_bytes)?);
         let aggregate_store = Arc::new(AggregateStore::in_temp_dir(kept_key_memory_budget_bytes)?);
@@ -4106,6 +4235,7 @@ impl WorkerRunner {
                 &key_store,
                 &aggregate_store,
                 destination_naming,
+                destination_metadata,
                 clear_only,
                 selected_tables,
                 watermark_context.as_ref().map(|(pid, store)| (*pid, store)),
@@ -7606,5 +7736,228 @@ mod tests {
         .expect("transform error must not hang")
         .expect_err("transform error must propagate");
         assert_eq!(err.failure_origin(), crate::error::FailureOrigin::Policy);
+    }
+
+    #[test]
+    fn destination_metadata_transform_appends_constant_run_id_and_utc_timestamp() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("label", DataType::Utf8, true),
+        ]));
+        let extracted_at_us: i64 = 1_766_956_800_123_456;
+        let transform = DestinationMetadataTransform::new("run-abc-123", extracted_at_us);
+        assert_eq!(transform.name(), "destination_metadata");
+
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![10, 20, 30])),
+                Arc::new(StringArray::from(vec![Some("a"), None, Some("c")])),
+            ],
+        )
+        .expect("input batch");
+
+        let out = transform.apply(batch).expect("apply metadata transform");
+        assert_eq!(out.num_rows(), 3);
+        assert_eq!(out.num_columns(), 4);
+        assert_eq!(out.schema().field(2).name(), "_unbak_run_id");
+        assert_eq!(out.schema().field(3).name(), "_unbak_extracted_at");
+
+        let run_ids = out
+            .column(2)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("_unbak_run_id StringArray");
+        for row in 0..3 {
+            assert_eq!(run_ids.value(row), "run-abc-123");
+        }
+
+        let timestamps = out
+            .column(3)
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .expect("_unbak_extracted_at TimestampMicrosecondArray");
+        for row in 0..3 {
+            assert_eq!(timestamps.value(row), extracted_at_us);
+        }
+
+        // Empty batch should preserve schema with zero-length metadata arrays.
+        let empty = RecordBatch::new_empty(schema);
+        let out_empty = transform.apply(empty).expect("apply on empty batch");
+        assert_eq!(out_empty.num_rows(), 0);
+        assert_eq!(out_empty.num_columns(), 4);
+        assert_eq!(out_empty.schema().field(2).name(), "_unbak_run_id");
+        assert_eq!(out_empty.schema().field(3).name(), "_unbak_extracted_at");
+    }
+
+    fn make_simple_compiled_plan(
+        table: TableId,
+        columns: Vec<(&str, LogicalType)>,
+    ) -> CompiledPolicyPlan {
+        let output_columns: Vec<CompiledColumnPlan> = columns
+            .iter()
+            .map(|(name, logical_type)| CompiledColumnPlan {
+                name: (*name).to_owned(),
+                source_type: logical_type.clone(),
+                output_type: logical_type.clone(),
+                nullable: false,
+                classification: ClassificationLabel::Public,
+                rule: ColumnRule::Keep,
+                entity_type: None,
+                entity_key_column: None,
+                link_group: None,
+                consistency_key_column: None,
+            })
+            .collect();
+        let evaluation_order: Vec<usize> = (0..output_columns.len()).collect();
+        let col_names: Vec<String> = columns.iter().map(|(name, _)| (*name).to_owned()).collect();
+        let selection = Selection {
+            table: table.clone(),
+            projection: Projection::new(col_names).expect("projection"),
+            row_predicate: None,
+        };
+        let table_plan = CompiledTablePlan {
+            policy_id: "pol-meta-test".to_owned(),
+            policy_version: 1,
+            environment: EnvironmentTag::LowerEnv,
+            table: table.clone(),
+            mode: TableMode::DeIdentify,
+            selection,
+            output_columns,
+            evaluation_order,
+            hidden_columns: Vec::new(),
+            exclude_predicates: Vec::new(),
+            conditional_rules: Vec::new(),
+            entity_binding: None,
+            required_key_refs: BTreeSet::new(),
+            primary_key: vec![columns[0].0.to_owned()],
+            incremental: None,
+            watermark_column_type: None,
+        };
+        let mut tables = BTreeMap::new();
+        tables.insert(table.clone(), table_plan);
+        CompiledPolicyPlan {
+            policy_id: "pol-meta-test".to_owned(),
+            policy_version: 1,
+            environment: EnvironmentTag::LowerEnv,
+            tables,
+            waves: vec![unbak_policy::ExecutionWave {
+                index: 0,
+                tables: vec![unbak_policy::TableExecutionStep {
+                    table,
+                    mode: TableMode::DeIdentify,
+                    role: SubsetTableRole::Full,
+                    key_scan_only: false,
+                    emit_key_sets: Vec::new(),
+                    emit_aggregates: Vec::new(),
+                    import_aggregates: Vec::new(),
+                }],
+            }],
+            fk_inheritance: BTreeMap::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn validate_wave_steps_destination_metadata_toggle_and_collision_rejection() {
+        let table = TableId::new("dbo", "invoices");
+        let plan = make_simple_compiled_plan(
+            table.clone(),
+            vec![("id", LogicalType::Int64), ("amount", LogicalType::Int64)],
+        );
+        let key_store = Arc::new(KeptKeyStore::in_temp_dir(1024 * 1024).expect("key store"));
+        let agg_store = Arc::new(AggregateStore::in_temp_dir(1024 * 1024).expect("agg store"));
+        let transforms = BTreeMap::new();
+
+        // 1. Default off: schema stays unchanged and no DestinationMetadataTransform is pushed.
+        let steps_off = validate_wave_steps(
+            &plan,
+            &plan.waves[0],
+            &transforms,
+            &key_store,
+            &agg_store,
+            None,
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("validate off");
+        assert_eq!(steps_off.len(), 1);
+        match &steps_off[0] {
+            ValidatedWaveStep::DeIdentify {
+                target_schema,
+                transforms,
+                ..
+            } => {
+                assert_eq!(target_schema.arrow_schema.fields().len(), 2);
+                assert!(transforms.is_empty());
+            }
+            _ => panic!("expected DeIdentify step"),
+        }
+
+        // 2. Opt-in enabled: schema gains _unbak_run_id and _unbak_extracted_at, and transform chain emits them.
+        let extracted_at_us = 1_766_956_800_000_000;
+        let steps_on = validate_wave_steps(
+            &plan,
+            &plan.waves[0],
+            &transforms,
+            &key_store,
+            &agg_store,
+            None,
+            Some(("run-meta-01", extracted_at_us)),
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("validate on");
+        assert_eq!(steps_on.len(), 1);
+        match &steps_on[0] {
+            ValidatedWaveStep::DeIdentify {
+                target_schema,
+                transforms,
+                ..
+            } => {
+                assert_eq!(target_schema.arrow_schema.fields().len(), 4);
+                assert_eq!(target_schema.arrow_schema.field(2).name(), "_unbak_run_id");
+                assert_eq!(
+                    target_schema.arrow_schema.field(3).name(),
+                    "_unbak_extracted_at"
+                );
+                assert_eq!(transforms.len(), 1);
+                assert_eq!(transforms[0].name(), "destination_metadata");
+            }
+            _ => panic!("expected DeIdentify step"),
+        }
+
+        // 3. Collision rejection: source table already exporting _unbak_run_id or _unbak_extracted_at
+        //    must fail with WorkerError::InvalidConfig.
+        for reserved in DESTINATION_METADATA_COLUMNS {
+            let colliding_plan = make_simple_compiled_plan(
+                table.clone(),
+                vec![("id", LogicalType::Int64), (reserved, LogicalType::Utf8)],
+            );
+            let res = validate_wave_steps(
+                &colliding_plan,
+                &colliding_plan.waves[0],
+                &transforms,
+                &key_store,
+                &agg_store,
+                None,
+                Some(("run-meta-02", extracted_at_us)),
+                false,
+                None,
+                None,
+            )
+            .await;
+            let Err(err) = res else {
+                panic!("colliding column `{reserved}` must be rejected");
+            };
+            assert!(
+                matches!(err, WorkerError::InvalidConfig(ref msg) if msg.contains(reserved)),
+                "expected InvalidConfig mentioning `{reserved}`, got {err:?}"
+            );
+        }
     }
 }

@@ -119,10 +119,10 @@ use crate::models::{
     RevokeApiTokenResponse, RevokeSessionResponse, RevokeSessionsResponse, Role, RoleRecord,
     RotatePqcKeysRequest, RotateSecretRequest, RowColumnOverride, RulePack, Run,
     RunDestinationTarget, RunListResponse, RunLogEntry, RunLogLevel, RunLogMode, RunLogsResponse,
-    RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
-    SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary, SecretRef, SecretUsageRef,
-    SeedSampleDatasetResponse, SetTableWatermarkRequest, SinkPolicyTablesEntry, SinkRecord,
-    SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TableMode,
+    RunPartition, RunStatus, RuntimeEnvironmentSettingOverride, ScheduledTickOutcome, SchemaChange,
+    SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary, SecretRef,
+    SecretUsageRef, SeedSampleDatasetResponse, SetTableWatermarkRequest, SinkPolicyTablesEntry,
+    SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TableMode,
     TableSyncStatus, TableUsageRollup, TableWatermark, TableWatermarkListResponse, TargetMode,
     TimeoutWatchdogOutcome, TransformParams, TransformPresetExportBundle,
     TransformPresetOccurrence, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest,
@@ -4143,6 +4143,7 @@ struct StoreInner {
     compliance_reports: BTreeMap<Uuid, ComplianceReport>,
     notification_channels: BTreeMap<Uuid, NotificationChannel>,
     smtp_settings: WorkspaceSmtpSettings,
+    runtime_setting_overrides: BTreeMap<String, RuntimeEnvironmentSettingOverride>,
 }
 
 #[derive(Debug, Default)]
@@ -4617,6 +4618,7 @@ impl StoreInner {
             compliance_reports: BTreeMap::new(),
             notification_channels: BTreeMap::new(),
             smtp_settings: WorkspaceSmtpSettings::default(),
+            runtime_setting_overrides: BTreeMap::new(),
         }
     }
 
@@ -6793,6 +6795,7 @@ impl StoreInner {
             destination_namespace_mode: Some(pipeline.destination_namespace_mode),
             destination_namespace_format: pipeline.destination_namespace_format.clone(),
             destination_table_prefix: pipeline.destination_table_prefix.clone(),
+            include_destination_metadata_columns: pipeline.include_destination_metadata_columns,
             destination_targets: destination_targets.clone(),
             selected_tables: selected_tables.clone(),
             policy_tables_total: Some(policy_tables_total),
@@ -6813,6 +6816,7 @@ impl StoreInner {
             "destination_namespace_mode": pipeline.destination_namespace_mode.as_str(),
             "destination_namespace_format": pipeline.destination_namespace_format,
             "destination_table_prefix": pipeline.destination_table_prefix,
+            "include_destination_metadata_columns": pipeline.include_destination_metadata_columns,
             "destination_targets": destination_targets,
             "selected_tables": selected_tables,
             "policy_tables_total": policy_tables_total,
@@ -7064,6 +7068,8 @@ impl StoreInner {
             destination_namespace_mode: Some(pipeline_snapshot.destination_namespace_mode),
             destination_namespace_format: pipeline_snapshot.destination_namespace_format.clone(),
             destination_table_prefix: pipeline_snapshot.destination_table_prefix.clone(),
+            include_destination_metadata_columns: pipeline_snapshot
+                .include_destination_metadata_columns,
             destination_targets,
             selected_tables: None,
             policy_tables_total: Some(policy_tables_total),
@@ -11589,6 +11595,7 @@ impl InMemoryStore {
                 destination_namespace_mode: DestinationNamespaceMode::DestinationDefined,
                 destination_namespace_format: None,
                 destination_table_prefix: None,
+                include_destination_metadata_columns: false,
                 tags: Vec::new(),
                 created_by: actor_id,
                 created_at: now,
@@ -11648,6 +11655,7 @@ impl InMemoryStore {
             destination_namespace_mode: None,
             destination_namespace_format: None,
             destination_table_prefix: None,
+            include_destination_metadata_columns: false,
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
@@ -22978,6 +22986,7 @@ impl MetadataStore for InMemoryStore {
         let req_destination_namespace_mode = req.destination_namespace_mode;
         let req_destination_namespace_format = &req.destination_namespace_format;
         let req_destination_table_prefix = &req.destination_table_prefix;
+        let req_include_destination_metadata_columns = req.include_destination_metadata_columns;
         let req_tag_ids = &req.tag_ids;
         let post_job_scripts_ref = &post_job_scripts_input;
         let schedules_ref = &schedules;
@@ -23139,6 +23148,8 @@ impl MetadataStore for InMemoryStore {
                             destination_namespace_mode: naming.namespace_mode,
                             destination_namespace_format: naming.namespace_format,
                             destination_table_prefix: naming.table_prefix,
+                            include_destination_metadata_columns:
+                                req_include_destination_metadata_columns,
                             post_job_scripts,
                             tags: resolved_tags,
                             created_by: actor.id(),
@@ -23178,6 +23189,7 @@ impl MetadataStore for InMemoryStore {
                                 "destination_namespace_mode": pipeline.destination_namespace_mode.as_str(),
                                 "destination_namespace_format": pipeline.destination_namespace_format,
                                 "destination_table_prefix": pipeline.destination_table_prefix,
+                                "include_destination_metadata_columns": pipeline.include_destination_metadata_columns,
                                 "post_job_script_count": pipeline.post_job_scripts.len(),
                             }),
                             ..Default::default()
@@ -23259,6 +23271,7 @@ impl MetadataStore for InMemoryStore {
         let req_destination_namespace_mode = req.destination_namespace_mode;
         let req_destination_namespace_format = &req.destination_namespace_format;
         let req_destination_table_prefix = &req.destination_table_prefix;
+        let req_include_destination_metadata_columns = req.include_destination_metadata_columns;
         let req_tag_ids = &req.tag_ids;
 
         self.run_pipeline_mutation_with_precompute(
@@ -23537,6 +23550,9 @@ impl MetadataStore for InMemoryStore {
                         destination_namespace_mode: naming.namespace_mode,
                         destination_namespace_format: naming.namespace_format,
                         destination_table_prefix: naming.table_prefix,
+                        include_destination_metadata_columns:
+                            req_include_destination_metadata_columns
+                                .unwrap_or(source.include_destination_metadata_columns),
                         tags: resolved_tags,
                         created_by: actor.id(),
                         created_at: now,
@@ -23568,6 +23584,7 @@ impl MetadataStore for InMemoryStore {
                             "destination_namespace_mode": pipeline.destination_namespace_mode.as_str(),
                             "destination_namespace_format": pipeline.destination_namespace_format,
                             "destination_table_prefix": pipeline.destination_table_prefix,
+                            "include_destination_metadata_columns": pipeline.include_destination_metadata_columns,
                         }),
                         ..Default::default()
                     };
@@ -23622,6 +23639,7 @@ impl MetadataStore for InMemoryStore {
         let req_destination_namespace_mode = req.destination_namespace_mode;
         let req_destination_namespace_format = req.destination_namespace_format;
         let req_destination_table_prefix = req.destination_table_prefix;
+        let req_include_destination_metadata_columns = req.include_destination_metadata_columns;
         let req_tag_ids = req.tag_ids;
 
         let now = Timestamp::now();
@@ -24083,6 +24101,9 @@ impl MetadataStore for InMemoryStore {
                             destination_namespace_mode: ready.naming.namespace_mode,
                             destination_namespace_format: ready.naming.namespace_format,
                             destination_table_prefix: ready.naming.table_prefix,
+                            include_destination_metadata_columns:
+                                req_include_destination_metadata_columns
+                                    .unwrap_or(existing.include_destination_metadata_columns),
                             post_job_scripts: next_post_job_scripts,
                             tags: next_tags,
                             created_by: existing.created_by,
@@ -24123,6 +24144,7 @@ impl MetadataStore for InMemoryStore {
                                 "run_timeout_secs": updated.run_timeout_secs,
                                 "partition_timeout_secs": updated.partition_timeout_secs,
                                 "memory_limit_bytes": updated.memory_limit_bytes,
+                                "include_destination_metadata_columns": updated.include_destination_metadata_columns,
                                 "post_job_script_count": updated.post_job_scripts.len(),
                             }),
                             ..Default::default()
@@ -24227,6 +24249,7 @@ impl MetadataStore for InMemoryStore {
                 destination_namespace_mode: pipeline.destination_namespace_mode,
                 destination_namespace_format: pipeline.destination_namespace_format.clone(),
                 destination_table_prefix: pipeline.destination_table_prefix.clone(),
+                include_destination_metadata_columns: pipeline.include_destination_metadata_columns,
                 tag_ids,
             },
             references: PipelineExportReferences {
@@ -24420,6 +24443,7 @@ impl MetadataStore for InMemoryStore {
         let cfg_destination_namespace_mode = cfg.destination_namespace_mode;
         let cfg_destination_namespace_format = &cfg.destination_namespace_format;
         let cfg_destination_table_prefix = &cfg.destination_table_prefix;
+        let cfg_include_destination_metadata_columns = cfg.include_destination_metadata_columns;
         let post_job_scripts_ref = &post_job_scripts_input;
         let next_name_ref = &next_name;
         let next_tag_ids_ref = &next_tag_ids;
@@ -24682,6 +24706,8 @@ impl MetadataStore for InMemoryStore {
                                     destination_namespace_mode: naming.namespace_mode,
                                     destination_namespace_format: naming.namespace_format,
                                     destination_table_prefix: naming.table_prefix,
+                                    include_destination_metadata_columns:
+                                        cfg_include_destination_metadata_columns,
                                     tags: resolved_tags,
                                     created_by: prev.created_by,
                                     created_at: prev.created_at,
@@ -24742,6 +24768,8 @@ impl MetadataStore for InMemoryStore {
                                     destination_namespace_mode: naming.namespace_mode,
                                     destination_namespace_format: naming.namespace_format,
                                     destination_table_prefix: naming.table_prefix,
+                                    include_destination_metadata_columns:
+                                        cfg_include_destination_metadata_columns,
                                     tags: resolved_tags,
                                     created_by: actor.id(),
                                     created_at: now,
@@ -27133,6 +27161,7 @@ impl MetadataStore for InMemoryStore {
                                 ctx.pipeline.destination_namespace_mode,
                                 ctx.pipeline.destination_namespace_format.clone(),
                                 ctx.pipeline.destination_table_prefix.clone(),
+                                ctx.pipeline.include_destination_metadata_columns,
                                 destination_targets,
                                 policy_tables_total,
                             ))
@@ -27149,6 +27178,7 @@ impl MetadataStore for InMemoryStore {
                         destination_namespace_mode,
                         destination_namespace_format,
                         destination_table_prefix,
+                        include_destination_metadata_columns,
                         destination_targets,
                         policy_tables_total,
                     )) = commit_meta
@@ -27226,6 +27256,7 @@ impl MetadataStore for InMemoryStore {
                         destination_namespace_mode: Some(destination_namespace_mode),
                         destination_namespace_format: destination_namespace_format.clone(),
                         destination_table_prefix: destination_table_prefix.clone(),
+                        include_destination_metadata_columns,
                         destination_targets: destination_targets.clone(),
                         selected_tables: validated_selected_tables.clone(),
                         policy_tables_total: Some(policy_tables_total),
@@ -27246,6 +27277,7 @@ impl MetadataStore for InMemoryStore {
                         "destination_namespace_mode": destination_namespace_mode.as_str(),
                         "destination_namespace_format": destination_namespace_format,
                         "destination_table_prefix": destination_table_prefix,
+                        "include_destination_metadata_columns": include_destination_metadata_columns,
                         "destination_targets": destination_targets,
                         "selected_tables": validated_selected_tables,
                         "policy_tables_total": policy_tables_total,
@@ -32317,6 +32349,76 @@ impl MetadataStore for InMemoryStore {
         .await
     }
 
+    async fn list_runtime_setting_overrides(
+        &self,
+    ) -> Result<BTreeMap<String, RuntimeEnvironmentSettingOverride>> {
+        let guard = self.read()?;
+        Ok(guard.runtime_setting_overrides.clone())
+    }
+
+    async fn upsert_runtime_setting_override(
+        &self,
+        actor: &AuthUser,
+        key: &str,
+        value: serde_json::Value,
+    ) -> Result<RuntimeEnvironmentSettingOverride> {
+        let key_owned = key.to_owned();
+        self.audited_write(|guard| {
+            let previous_override = guard
+                .runtime_setting_overrides
+                .get(&key_owned)
+                .map(|entry| entry.value.clone());
+            let record = RuntimeEnvironmentSettingOverride {
+                key: key_owned.clone(),
+                value: value.clone(),
+                updated_at: Timestamp::now(),
+                updated_by: Some(actor.id()),
+            };
+            guard
+                .runtime_setting_overrides
+                .insert(key_owned.clone(), record.clone());
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "system.settings.override".to_owned(),
+                resource_kind: "runtime_setting".to_owned(),
+                resource_id: key_owned,
+                metadata: json!({
+                    "key": record.key,
+                    "value": record.value,
+                    "previous_override": previous_override,
+                }),
+                ..Default::default()
+            };
+            Ok((record, audit_event))
+        })
+        .await
+    }
+
+    async fn delete_runtime_setting_override(&self, actor: &AuthUser, key: &str) -> Result<bool> {
+        let key_owned = key.to_owned();
+        self.audited_write(|guard| {
+            let removed = guard.runtime_setting_overrides.remove(&key_owned);
+            let had_override = removed.is_some();
+            let previous_override = removed.map(|entry| entry.value);
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "system.settings.reset".to_owned(),
+                resource_kind: "runtime_setting".to_owned(),
+                resource_id: key_owned,
+                metadata: json!({
+                    "key": key,
+                    "had_override": had_override,
+                    "previous_override": previous_override,
+                }),
+                ..Default::default()
+            };
+            Ok((had_override, audit_event))
+        })
+        .await
+    }
+
     async fn validate_smtp_secret_binding(
         &self,
         actor: &AuthUser,
@@ -33775,6 +33877,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -36208,6 +36311,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -36293,6 +36397,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -37427,6 +37532,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -38692,6 +38798,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -39686,6 +39793,7 @@ mod tests {
             destination_namespace_mode: None,
             destination_namespace_format: None,
             destination_table_prefix: None,
+            include_destination_metadata_columns: false,
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
@@ -40081,6 +40189,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -40295,6 +40404,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -40399,6 +40509,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -40555,6 +40666,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -43164,6 +43276,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -46685,6 +46798,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -47922,6 +48036,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -53411,6 +53526,7 @@ mod tests {
             destination_namespace_mode: None,
             destination_namespace_format: None,
             destination_table_prefix: None,
+            include_destination_metadata_columns: false,
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
@@ -53937,6 +54053,7 @@ mod tests {
             destination_namespace_mode: None,
             destination_namespace_format: None,
             destination_table_prefix: None,
+            include_destination_metadata_columns: false,
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
@@ -54515,6 +54632,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -54560,6 +54678,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: None,
                     tag_ids: None,
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -54659,6 +54778,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: None,
                     tag_ids: None,
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -54870,6 +54990,7 @@ mod tests {
                         destination_namespace_mode: None,
                         destination_namespace_format: None,
                         destination_table_prefix: None,
+                        include_destination_metadata_columns: false,
                         post_job_scripts: vec![PostJobScriptInput {
                             id: None,
                             name: "Bad Script".to_owned(),
@@ -54921,6 +55042,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     post_job_scripts: Vec::new(),
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
@@ -55883,6 +56005,7 @@ mod tests {
                         destination_namespace_mode: None,
                         destination_namespace_format: None,
                         destination_table_prefix: None,
+                        include_destination_metadata_columns: false,
                         tag_ids: Vec::new(),
                         max_concurrent_partitions: None,
                         run_timeout_secs: None,
@@ -56012,6 +56135,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -56234,6 +56358,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -56267,6 +56392,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -56765,6 +56891,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -56852,6 +56979,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -57553,6 +57681,7 @@ mod tests {
             destination_namespace_mode: None,
             destination_namespace_format: None,
             destination_table_prefix: None,
+            include_destination_metadata_columns: false,
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
@@ -57820,6 +57949,7 @@ mod tests {
             destination_namespace_mode: None,
             destination_namespace_format: None,
             destination_table_prefix: None,
+            include_destination_metadata_columns: false,
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
@@ -58116,6 +58246,7 @@ mod tests {
                 destination_namespace_mode: None,
                 destination_namespace_format: None,
                 destination_table_prefix: None,
+                include_destination_metadata_columns: false,
                 destination_targets: Vec::new(),
                 selected_tables: None,
                 policy_tables_total: None,
@@ -58258,6 +58389,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     post_job_scripts: vec![PostJobScriptInput {
                         id: None,
                         name: "Post-job check".to_owned(),
@@ -58618,6 +58750,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     post_job_scripts: Vec::new(),
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
@@ -58798,6 +58931,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -59002,6 +59136,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -59174,6 +59309,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -59409,6 +59545,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -59692,6 +59829,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -59901,6 +60039,7 @@ mod tests {
                 destination_namespace_mode: None,
                 destination_namespace_format: None,
                 destination_table_prefix: None,
+                include_destination_metadata_columns: false,
                 destination_targets: Vec::new(),
                 selected_tables: None,
                 policy_tables_total: None,
@@ -59985,6 +60124,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -60517,6 +60657,7 @@ mod tests {
             destination_namespace_mode: None,
             destination_namespace_format: None,
             destination_table_prefix: None,
+            include_destination_metadata_columns: false,
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
@@ -61060,6 +61201,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -61126,6 +61268,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: None,
                     tag_ids: None,
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -61383,6 +61526,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: Some(60),
@@ -61636,6 +61780,7 @@ mod tests {
             destination_namespace_mode: None,
             destination_namespace_format: None,
             destination_table_prefix: None,
+            include_destination_metadata_columns: false,
             tag_ids: Vec::new(),
             max_concurrent_partitions: None,
             run_timeout_secs: None,
@@ -61973,6 +62118,7 @@ mod tests {
             destination_namespace_mode: None,
             destination_namespace_format: None,
             destination_table_prefix: None,
+            include_destination_metadata_columns: false,
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
@@ -62409,6 +62555,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -62566,6 +62713,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -63813,6 +63961,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -64613,6 +64762,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -65031,6 +65181,7 @@ mod tests {
             destination_namespace_mode: None,
             destination_namespace_format: None,
             destination_table_prefix: None,
+            include_destination_metadata_columns: false,
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
@@ -65583,6 +65734,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -65747,6 +65899,7 @@ mod tests {
                 destination_namespace_mode: None,
                 destination_namespace_format: None,
                 destination_table_prefix: None,
+                include_destination_metadata_columns: false,
                 tag_ids: Vec::new(),
                 max_concurrent_partitions: None,
                 run_timeout_secs: None,
@@ -65901,6 +66054,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -66690,7 +66844,7 @@ mod tests {
             .find(|e| e.resource_id == run.id.to_string())
             .expect("clear audit entry");
         let obj = entry.metadata.as_object().expect("metadata object");
-        assert_eq!(obj.len(), 10);
+        assert_eq!(obj.len(), 11);
         assert_eq!(obj.get("clear_only"), Some(&json!(true)));
         assert_eq!(obj.get("pipeline_id"), Some(&json!(pipeline.id)));
         assert_eq!(
@@ -66703,6 +66857,7 @@ mod tests {
             "destination_namespace_mode",
             "destination_namespace_format",
             "destination_table_prefix",
+            "include_destination_metadata_columns",
             "destination_targets",
             "selected_tables",
         ] {
@@ -67239,6 +67394,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -67933,6 +68089,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -68878,6 +69035,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -69040,6 +69198,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: vec![tag.id],
                 },
             )
@@ -69402,6 +69561,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -69751,6 +69911,7 @@ mod tests {
                         destination_namespace_mode: None,
                         destination_namespace_format: None,
                         destination_table_prefix: None,
+                        include_destination_metadata_columns: false,
                         tag_ids: Vec::new(),
                         max_concurrent_partitions: None,
                         run_timeout_secs: None,
@@ -70012,6 +70173,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -70180,6 +70342,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                 },
             )
@@ -71199,6 +71362,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     post_job_scripts: mk_post_job_script_inputs(
                         "create",
                         MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
@@ -71254,6 +71418,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: None,
                     post_job_scripts: Some(mk_post_job_script_inputs(
                         "replace",
                         MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
@@ -71485,6 +71650,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     post_job_scripts: mk_post_job_script_inputs(
                         "init-a",
                         MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
@@ -71521,6 +71687,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     post_job_scripts: Vec::new(),
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
@@ -71561,6 +71728,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: None,
                     post_job_scripts: Some(mk_post_job_script_inputs(
                         "updated-a",
                         MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
@@ -71673,6 +71841,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     post_job_scripts: mk_post_job_script_inputs(
                         "before-cancel",
                         MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
@@ -71709,6 +71878,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     post_job_scripts: Vec::new(),
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
@@ -71772,6 +71942,7 @@ mod tests {
                         destination_namespace_mode: None,
                         destination_namespace_format: None,
                         destination_table_prefix: None,
+                        include_destination_metadata_columns: None,
                         post_job_scripts: Some(mk_post_job_script_inputs(
                             "after-cancel",
                             MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
@@ -71900,6 +72071,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     post_job_scripts: mk_post_job_script_inputs(
                         "bench-init",
                         MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
@@ -71936,6 +72108,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     post_job_scripts: Vec::new(),
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
@@ -72015,6 +72188,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: None,
                     post_job_scripts: Some(mk_post_job_script_inputs(
                         "bench-replaced",
                         MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
@@ -72189,6 +72363,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                 },
             )
@@ -72223,6 +72398,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                 },
             )
@@ -72340,6 +72516,7 @@ mod tests {
                         destination_namespace_mode: None,
                         destination_namespace_format: None,
                         destination_table_prefix: Some("v1_".to_owned()),
+                        include_destination_metadata_columns: false,
                         tag_ids: Vec::new(),
                     },
                 )
@@ -72428,6 +72605,7 @@ mod tests {
                             "Europe/London",
                         )]),
                         destination_table_prefix: Some(Some("cl_".to_owned())),
+                        include_destination_metadata_columns: None,
                         ..Default::default()
                     },
                 )
@@ -72499,6 +72677,7 @@ mod tests {
                         )]),
                         post_job_scripts: Some(vec![mk_clickhouse_script_input("opt", "ch_alpha")]),
                         destination_table_prefix: Some(Some("up_".to_owned())),
+                        include_destination_metadata_columns: None,
                         ..Default::default()
                     },
                 )
@@ -72729,6 +72908,7 @@ mod tests {
                         destination_namespace_mode: None,
                         destination_namespace_format: None,
                         destination_table_prefix: None,
+                        include_destination_metadata_columns: false,
                         tag_ids: Vec::new(),
                     },
                 )
@@ -73105,6 +73285,7 @@ mod tests {
                 base_id,
                 UpdatePipelineRequest {
                     destination_table_prefix: Some(Some("raced_".to_owned())),
+                    include_destination_metadata_columns: None,
                     ..Default::default()
                 },
             )
@@ -74652,6 +74833,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -75122,6 +75304,7 @@ mod tests {
                 destination_namespace_mode: None,
                 destination_namespace_format: None,
                 destination_table_prefix: None,
+                include_destination_metadata_columns: false,
                 destination_targets: Vec::new(),
                 selected_tables: None,
                 policy_tables_total: None,
@@ -75281,6 +75464,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
