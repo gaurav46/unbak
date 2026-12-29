@@ -924,7 +924,7 @@ function ImportPipelineModalBody({
               </QueryBackedSelect>
               {showEmptyCompatiblePoliciesHint && bundle && (
                 <p id={policyHintId} className="text-[11px] text-slate-600">
-                  No active policies match the selected connection, sink, and target mode (
+                  No approved policies match the selected connection, sink, and target mode (
                   {bundle.pipeline.target_mode}).
                 </p>
               )}
@@ -1629,7 +1629,7 @@ export function ImportPipelineModal({
                 effectiveSinkId,
               ));
           if (policyBecameIncompatible) {
-            setPolicyOverride(null);
+            setPolicyOverride('');
             setPolicyVersionOverride(null);
           }
           setFieldErrors((prev) => ({
@@ -1655,7 +1655,7 @@ export function ImportPipelineModal({
                 value,
               ));
           if (policyBecameIncompatible) {
-            setPolicyOverride(null);
+            setPolicyOverride('');
             setPolicyVersionOverride(null);
           }
           setFieldErrors((prev) => ({

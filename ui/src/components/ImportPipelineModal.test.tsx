@@ -968,13 +968,100 @@ describe('ImportPipelineModal policy binding compatibility', () => {
       /selected policy cleared because it is incompatible/i,
     );
 
-    // Restore CONN_CLINICAL and explicitly select POLICY_CLINICAL, then change sink to SINK_ICEBERG.
+    // Restoring CONN_CLINICAL on round-trip keeps the policy cleared instead of auto-re-selecting the bundle default.
     await user.selectOptions(connectionSelect, CONN_CLINICAL);
     await waitFor(() => expect(policySelect.options.length).toBeGreaterThan(1));
+    expect(policySelect.value).toBe('');
+    expect(versionSelect).toBeDisabled();
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      /target binding updated\. select missing target bindings\./i,
+    );
+
+    // Explicitly re-select POLICY_CLINICAL, then change sink to SINK_ICEBERG.
     await user.selectOptions(policySelect, POLICY_CLINICAL);
     await waitFor(() => expect(versionSelect.value).toBe('2'));
 
     await user.selectOptions(sinkSelect, SINK_ICEBERG);
+    expect(policySelect.value).toBe('');
+    expect(versionSelect).toBeDisabled();
+    expect(within(modal).getByText(/select missing target bindings/i)).toBeInTheDocument();
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      /selected policy cleared because it is incompatible/i,
+    );
+  });
+
+  it('does not auto-re-select the bundle default policy when an endpoint switch clears an incompatible override', async () => {
+    const user = userEvent.setup();
+    const policyClaimsRaw = '00000000-0000-4000-8000-000000000555';
+    server.use(
+      http.get(`${API_BASE}/policies`, () =>
+        HttpResponse.json([
+          {
+            id: POLICY_CLINICAL,
+            name: 'Lower-Env Clinical De-ID',
+            connection_id: CONN_CLINICAL,
+            sink_id: SINK_CLICKHOUSE,
+            target_mode: 'raw',
+            archived_at: null,
+            created_at: '2026-01-01T00:00:00Z',
+            updated_at: '2026-01-01T00:00:00Z',
+          },
+          {
+            id: policyClaimsRaw,
+            name: 'Claims Raw Policy',
+            connection_id: CONN_CLAIMS,
+            sink_id: SINK_CLICKHOUSE,
+            target_mode: 'raw',
+            archived_at: null,
+            created_at: '2026-01-01T00:00:00Z',
+            updated_at: '2026-01-01T00:00:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/policies/${policyClaimsRaw}/versions`, () =>
+        HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8000-000000000556',
+            policy_id: policyClaimsRaw,
+            version: 1,
+            state: 'approved',
+            created_at: '2026-01-01T00:00:00Z',
+          },
+        ]),
+      ),
+    );
+
+    // Bundle default policy (POLICY_CLINICAL) matches CONN_CLINICAL + SINK_CLICKHOUSE,
+    // while the bundle starts on CONN_CLAIMS + SINK_CLICKHOUSE.
+    const crossConnBundle = {
+      export_version: '1',
+      pipeline: {
+        name: 'claims-to-clinical-switch',
+        connection_id: CONN_CLAIMS,
+        sink_id: SINK_CLICKHOUSE,
+        policy_id: POLICY_CLINICAL,
+        policy_version: 2,
+        target_mode: 'raw',
+        drift_policy: 'block_breaking',
+      },
+    };
+
+    const modal = await openAndPasteBundle(user, crossConnBundle);
+    const connectionSelect = within(modal).getByLabelText<HTMLSelectElement>(/source connection/i);
+    const policySelect = within(modal).getByLabelText<HTMLSelectElement>(/approved policy$/i);
+    const versionSelect =
+      within(modal).getByLabelText<HTMLSelectElement>(/approved policy version/i);
+
+    await waitFor(() => {
+      expect(Array.from(policySelect.options).map((o) => o.value)).toContain(policyClaimsRaw);
+    });
+    await user.selectOptions(policySelect, policyClaimsRaw);
+    await waitFor(() => expect(versionSelect.value).toBe('1'));
+
+    // Switching connection to CONN_CLINICAL invalidates policyClaimsRaw.
+    // Even though bundle.pipeline.policy_id (POLICY_CLINICAL) is compatible with CONN_CLINICAL,
+    // the policy must remain cleared so the "Selected policy cleared..." announcement stays accurate.
+    await user.selectOptions(connectionSelect, CONN_CLINICAL);
     expect(policySelect.value).toBe('');
     expect(versionSelect).toBeDisabled();
     expect(within(modal).getByText(/select missing target bindings/i)).toBeInTheDocument();
@@ -1012,7 +1099,7 @@ describe('ImportPipelineModal policy binding compatibility', () => {
     await waitFor(() => {
       expect(
         within(modal).getByText(
-          /no active policies match the selected connection, sink, and target mode \(raw\)/i,
+          /no approved policies match the selected connection, sink, and target mode \(raw\)/i,
         ),
       ).toBeInTheDocument();
     });
@@ -1021,7 +1108,7 @@ describe('ImportPipelineModal policy binding compatibility', () => {
     const describedByIds = (policySelect.getAttribute('aria-describedby') ?? '').split(/\s+/);
     expect(
       describedByIds.some((id) =>
-        /no active policies match.*target mode \(raw\)/i.test(
+        /no approved policies match.*target mode \(raw\)/i.test(
           document.getElementById(id)?.textContent ?? '',
         ),
       ),
