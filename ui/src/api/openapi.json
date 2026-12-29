@@ -1358,6 +1358,7 @@
           "custom_categorical",
           "sequential_integer",
           "random_number",
+          "random_timestamp",
           "template",
           "algebraic",
           "cross_table_sum",
@@ -2628,6 +2629,12 @@
               "null"
             ]
           },
+          "external_ref": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "kek_id": {
             "type": [
               "string",
@@ -2649,6 +2656,9 @@
           },
           "purpose": {
             "type": "string"
+          },
+          "storage_backend": {
+            "$ref": "#/components/schemas/SecretStorageBackend"
           },
           "wrapped_dek_hex": {
             "type": [
@@ -3531,6 +3541,35 @@
         ],
         "type": "object"
       },
+      "ExternalBackendHealth": {
+        "properties": {
+          "backend": {
+            "$ref": "#/components/schemas/SecretStorageBackend"
+          },
+          "configured": {
+            "type": "boolean"
+          },
+          "healthy": {
+            "type": "boolean"
+          },
+          "label": {
+            "type": "string"
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "backend",
+          "label",
+          "configured",
+          "healthy"
+        ],
+        "type": "object"
+      },
       "FailDiscoveryJobRequest": {
         "properties": {
           "error_detail": {
@@ -3618,6 +3657,7 @@
           "last_name",
           "full_name",
           "email",
+          "unique_email",
           "phone",
           "address",
           "mrn",
@@ -3983,10 +4023,17 @@
         "properties": {
           "active_kek_id": {
             "type": "string"
+          },
+          "external_backends": {
+            "items": {
+              "$ref": "#/components/schemas/ExternalBackendHealth"
+            },
+            "type": "array"
           }
         },
         "required": [
-          "active_kek_id"
+          "active_kek_id",
+          "external_backends"
         ],
         "type": "object"
       },
@@ -9626,6 +9673,12 @@
               "null"
             ]
           },
+          "external_ref": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "id": {
             "format": "uuid",
             "type": "string"
@@ -9646,6 +9699,9 @@
               "null"
             ]
           },
+          "storage_backend": {
+            "$ref": "#/components/schemas/SecretStorageBackend"
+          },
           "used_by": {
             "items": {
               "$ref": "#/components/schemas/SecretUsageRef"
@@ -9663,11 +9719,22 @@
           "purpose",
           "kek_id",
           "algorithm",
+          "storage_backend",
           "version",
           "created_at",
           "used_by"
         ],
         "type": "object"
+      },
+      "SecretStorageBackend": {
+        "enum": [
+          "internal_envelope",
+          "aws_secrets_manager",
+          "gcp_secret_manager",
+          "azure_key_vault",
+          "hashicorp_vault"
+        ],
+        "type": "string"
       },
       "SecretUsageRef": {
         "properties": {
@@ -10837,6 +10904,21 @@
               "null"
             ]
           },
+          "email_domain": {
+            "maxLength": 253,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "end_timestamp": {
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "epsilon": {
             "maximum": 10.0,
             "minimum": 0.1,
@@ -11163,6 +11245,13 @@
             "format": "int64",
             "type": [
               "integer",
+              "null"
+            ]
+          },
+          "start_timestamp": {
+            "minLength": 1,
+            "type": [
+              "string",
               "null"
             ]
           },
@@ -11967,6 +12056,12 @@
       },
       "UpdateSecretRequest": {
         "properties": {
+          "external_ref": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "kek_id": {
             "type": [
               "string",
@@ -11991,6 +12086,16 @@
           },
           "reason": {
             "type": "string"
+          },
+          "storage_backend": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SecretStorageBackend"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -12402,6 +12507,55 @@
           "active",
           "active_sessions",
           "created_at"
+        ],
+        "type": "object"
+      },
+      "ValidateExternalSecretRefRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "external_ref": {
+            "type": "string"
+          },
+          "storage_backend": {
+            "$ref": "#/components/schemas/SecretStorageBackend"
+          }
+        },
+        "required": [
+          "storage_backend",
+          "external_ref"
+        ],
+        "type": "object"
+      },
+      "ValidateExternalSecretRefResponse": {
+        "properties": {
+          "hint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "readable": {
+            "type": "boolean"
+          },
+          "storage_backend": {
+            "$ref": "#/components/schemas/SecretStorageBackend"
+          },
+          "syntax_valid": {
+            "type": "boolean"
+          },
+          "valid": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "valid",
+          "syntax_valid",
+          "readable",
+          "storage_backend",
+          "message"
         ],
         "type": "object"
       },
@@ -17103,7 +17257,96 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Get active KEK metadata (keys:read or keys:manage; never exposes key bytes)",
+        "summary": "Get active KEK metadata and configured external secret backend health (keys:read or keys:manage; never exposes credentials)",
+        "tags": [
+          "keys"
+        ]
+      }
+    },
+    "/api/keys/validate-external-ref": {
+      "post": {
+        "operationId": "validateExternalSecretRef",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ValidateExternalSecretRefRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ValidateExternalSecretRefResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Validate external secret reference syntax and read access before saving (keys:manage; never exposes plaintext)",
         "tags": [
           "keys"
         ]

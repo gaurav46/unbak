@@ -3386,6 +3386,8 @@ mod tests {
             .create_secret(
                 &admin,
                 CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
                     name: "webhook-hmac-signing".to_owned(),
                     purpose: "webhook_signing".to_owned(),
                     kek_id: Some("default-kek".to_owned()),
@@ -4930,6 +4932,8 @@ mod tests {
             .create_secret(
                 &admin,
                 CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
                     name: "pg-conn-secret".to_owned(),
                     purpose: "connection_credential".to_owned(),
                     kek_id: Some("default-kek".to_owned()),
@@ -4944,6 +4948,8 @@ mod tests {
             .create_secret(
                 &admin,
                 CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
                     name: "tokenization-hmac-secret".to_owned(),
                     purpose: "tokenization".to_owned(),
                     kek_id: Some("default-kek".to_owned()),
@@ -4996,6 +5002,8 @@ mod tests {
             .create_secret(
                 &admin,
                 CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
                     name: "legacy-misconfigured-conn-secret".to_owned(),
                     purpose: "connection_credential".to_owned(),
                     kek_id: Some("default-kek".to_owned()),
@@ -5724,6 +5732,8 @@ mod tests {
             .create_secret(
                 &admin,
                 CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
                     name: "prod-smtp-pass".to_owned(),
                     purpose: "smtp_credential".to_owned(),
                     kek_id: Some("default-kek".to_owned()),
@@ -6781,6 +6791,8 @@ mod tests {
             .create_secret(
                 &admin,
                 CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
                     name: "draft-smtp-pass".to_owned(),
                     purpose: "smtp_credential".to_owned(),
                     kek_id: Some("default-kek".to_owned()),
@@ -7401,6 +7413,8 @@ mod tests {
             .create_secret(
                 &admin,
                 CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
                     name: "pd-auth-token".to_owned(),
                     purpose: "webhook_signing".to_owned(),
                     kek_id: None,
@@ -8492,6 +8506,8 @@ mod tests {
             .create_secret(
                 admin,
                 CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
                     name: name.to_owned(),
                     purpose: "webhook_signing".to_owned(),
                     kek_id: None,
