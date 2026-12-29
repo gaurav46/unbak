@@ -131,8 +131,9 @@ use crate::models::{
     UpdateWorkspaceSignupSettingsRequest, UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest,
     UsageExportResult, UsageExportRow, UsageSummaryResponse, UserInvitation, UserProfile,
     ValidateInvitationResponse, ValidatePasswordResetResponse, WorkerActivityKind,
-    WorkerFleetStatus, WorkerFleetSummary, WorkerFleetTransition, WorkerHealthStatus, WorkerStatus,
-    WorkspacePipelineHealthSummaryResponse, WorkspaceSignupSettings, WorkspaceSmtpSettings,
+    WorkerFleetStatus, WorkerFleetSummary, WorkerFleetTransition, WorkerHealthStatus,
+    WorkerMemoryTelemetry, WorkerStatus, WorkspacePipelineHealthSummaryResponse,
+    WorkspaceSignupSettings, WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
 use crate::privacy::{is_sensitive_label, resolve_recommended_action};
@@ -298,6 +299,23 @@ fn canonicalize_watermark_value(raw: &str, logical_type: &LogicalType) -> Result
             "column type `{other}` is not supported for incremental watermarks"
         ))),
     }
+}
+
+fn extract_postgres_wal_identifiers(conn: &Connection) -> (Option<String>, Option<String>) {
+    if conn.kind != "postgres" {
+        return (None, None);
+    }
+    let Some(obj) = conn.config.as_object() else {
+        return (None, None);
+    };
+    let read_opt = |key: &str| -> Option<String> {
+        obj.get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    (read_opt("replication_slot"), read_opt("publication_name"))
 }
 
 struct ResolvedWatermarkTarget {
@@ -619,6 +637,20 @@ fn validate_ssh_tunnel_secret_reference(
         stored,
         &check,
     )
+}
+
+fn validate_sink_object_store_url(kind: &str, object_store_url: Option<&str>) -> Result<()> {
+    if let Some(url) = object_store_url {
+        validate_object_store_url(url)?;
+    }
+    if kind.trim().eq_ignore_ascii_case("iceberg")
+        && object_store_url.map(str::trim).unwrap_or("").is_empty()
+    {
+        return Err(ServerError::Validation(
+            "Apache Iceberg sink requires a non-empty `object_store_url`".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_connector_ssh_tunnel_fields(
@@ -9984,6 +10016,8 @@ struct TrackedWorker {
     last_seen_at: Timestamp,
     activity_kind: WorkerActivityKind,
     active_job_id: Option<String>,
+    default_memory_limit_bytes: Option<u64>,
+    effective_memory_ceiling_bytes: Option<u64>,
     last_announced_status: WorkerHealthStatus,
 }
 
@@ -10023,6 +10057,7 @@ impl WorkerRegistry {
         raw_worker_id: &str,
         activity_kind: WorkerActivityKind,
         active_job_id: Option<String>,
+        memory_telemetry: WorkerMemoryTelemetry,
         now: Timestamp,
     ) -> Option<WorkerFleetTransition> {
         let trimmed = raw_worker_id.trim();
@@ -10030,6 +10065,12 @@ impl WorkerRegistry {
             return None;
         }
         let worker_id: String = trimmed.chars().take(MAX_TRACKED_WORKER_ID_CHARS).collect();
+        let reported_default = memory_telemetry
+            .default_memory_limit_bytes
+            .filter(|&v| v > 0);
+        let reported_ceiling = memory_telemetry
+            .effective_memory_ceiling_bytes
+            .filter(|&v| v > 0);
         self.evict_expired(now);
 
         if let Some(existing) = self.workers.get_mut(&worker_id) {
@@ -10041,6 +10082,15 @@ impl WorkerRegistry {
 
             if was_offline {
                 existing.first_seen_at = now;
+                existing.default_memory_limit_bytes = reported_default;
+                existing.effective_memory_ceiling_bytes = reported_ceiling;
+            } else {
+                if let Some(val) = reported_default {
+                    existing.default_memory_limit_bytes = Some(val);
+                }
+                if let Some(val) = reported_ceiling {
+                    existing.effective_memory_ceiling_bytes = Some(val);
+                }
             }
             existing.last_seen_at = now;
             existing.activity_kind = activity_kind;
@@ -10071,6 +10121,8 @@ impl WorkerRegistry {
                 last_seen_at: now,
                 activity_kind,
                 active_job_id,
+                default_memory_limit_bytes: reported_default,
+                effective_memory_ceiling_bytes: reported_ceiling,
                 last_announced_status: WorkerHealthStatus::Online,
             },
         );
@@ -10094,6 +10146,8 @@ impl WorkerRegistry {
                         });
                         worker.activity_kind = WorkerActivityKind::Idle;
                         worker.active_job_id = None;
+                        worker.default_memory_limit_bytes = None;
+                        worker.effective_memory_ceiling_bytes = None;
                     }
                     WorkerHealthStatus::Online => {}
                 }
@@ -10170,6 +10224,8 @@ impl WorkerRegistry {
                     uptime_secs,
                     activity_kind,
                     active_job_id,
+                    default_memory_limit_bytes: w.default_memory_limit_bytes,
+                    effective_memory_ceiling_bytes: w.effective_memory_ceiling_bytes,
                 }
             })
             .collect();
@@ -17090,9 +17146,7 @@ impl MetadataStore for InMemoryStore {
             ));
         }
         reject_credential_keys_in_config(&req.config)?;
-        if let Some(ref url) = req.object_store_url {
-            validate_object_store_url(url)?;
-        }
+        validate_sink_object_store_url(&req.kind, req.object_store_url.as_deref())?;
         self.audited_write(|guard| {
             if guard.sinks.values().any(|s| s.name == req.name) {
                 return Err(ServerError::Conflict(format!(
@@ -17198,6 +17252,7 @@ impl MetadataStore for InMemoryStore {
                 Some(opt) => opt,
                 None => existing.object_store_url.clone(),
             };
+            validate_sink_object_store_url(&next_kind, next_object_store_url.as_deref())?;
             let next_config = req.config.unwrap_or_else(|| existing.config.clone());
             let next_secret_id = match req.secret_id {
                 Some(opt) => opt,
@@ -19044,18 +19099,25 @@ impl MetadataStore for InMemoryStore {
         Ok(outcomes)
     }
 
-    async fn record_worker_activity(
+    async fn record_worker_activity_with_telemetry(
         &self,
         worker_id: &str,
         activity_kind: WorkerActivityKind,
         active_job_id: Option<String>,
+        memory_telemetry: WorkerMemoryTelemetry,
         now: Timestamp,
     ) -> Result<Option<WorkerFleetTransition>> {
         let mut guard = self
             .worker_registry
             .write()
             .map_err(|_| ServerError::Internal("worker registry lock poisoned".to_owned()))?;
-        Ok(guard.record_activity(worker_id, activity_kind, active_job_id, now))
+        Ok(guard.record_activity(
+            worker_id,
+            activity_kind,
+            active_job_id,
+            memory_telemetry,
+            now,
+        ))
     }
 
     async fn worker_fleet_summary(&self, now: Timestamp) -> Result<WorkerFleetSummary> {
@@ -26346,12 +26408,24 @@ impl MetadataStore for InMemoryStore {
             ));
         }
         let mut guard = self.write()?;
-        if !guard.pipelines.contains_key(&pipeline_id) {
+        let Some(pipeline) = guard.pipelines.get(&pipeline_id) else {
             return Err(ServerError::NotFound {
                 resource: "pipeline",
                 id: pipeline_id.to_string(),
             });
-        }
+        };
+        let connection_id = pipeline.connection_id;
+        let (conn_slot, conn_pub) = guard
+            .connections
+            .get(&connection_id)
+            .map(extract_postgres_wal_identifiers)
+            .unwrap_or((None, None));
+        let key = (pipeline_id, schema_name.to_owned(), table_name.to_owned());
+        let existing = guard.pipeline_table_watermarks.get(&key);
+        let replication_slot =
+            conn_slot.or_else(|| existing.and_then(|w| w.replication_slot.clone()));
+        let publication_name =
+            conn_pub.or_else(|| existing.and_then(|w| w.publication_name.clone()));
         let is_wal_lsn = watermark_type.eq_ignore_ascii_case("pg_wal_lsn");
         let wm = TableWatermark {
             pipeline_id,
@@ -26372,13 +26446,10 @@ impl MetadataStore for InMemoryStore {
             }),
             committed_lsn: is_wal_lsn.then(|| watermark_value.to_owned()),
             slot_lag_bytes: None,
-            replication_slot: None,
-            publication_name: None,
+            replication_slot,
+            publication_name,
         };
-        guard.pipeline_table_watermarks.insert(
-            (pipeline_id, schema_name.to_owned(), table_name.to_owned()),
-            wm.clone(),
-        );
+        guard.pipeline_table_watermarks.insert(key, wm.clone());
         Ok(wm)
     }
 
@@ -26496,6 +26567,17 @@ impl MetadataStore for InMemoryStore {
             let canonical_value = canonicalize_watermark_value(&raw_value, &logical_type)?;
 
             let key = (pipeline_id, schema_owned.clone(), table_owned.clone());
+            let (conn_slot, conn_pub) = guard
+                .pipelines
+                .get(&pipeline_id)
+                .and_then(|pipeline| guard.connections.get(&pipeline.connection_id))
+                .map(extract_postgres_wal_identifiers)
+                .unwrap_or((None, None));
+            let existing = guard.pipeline_table_watermarks.get(&key);
+            let replication_slot =
+                conn_slot.or_else(|| existing.and_then(|w| w.replication_slot.clone()));
+            let publication_name =
+                conn_pub.or_else(|| existing.and_then(|w| w.publication_name.clone()));
             let wm = TableWatermark {
                 pipeline_id,
                 schema_name: schema_owned.clone(),
@@ -26511,8 +26593,8 @@ impl MetadataStore for InMemoryStore {
                 replication_method: Some(unbak_policy::IncrementalReplicationMethod::Watermark),
                 committed_lsn: None,
                 slot_lag_bytes: None,
-                replication_slot: None,
-                publication_name: None,
+                replication_slot,
+                publication_name,
             };
             guard.pipeline_table_watermarks.insert(key, wm.clone());
 
@@ -33441,6 +33523,8 @@ mod tests {
                     worker_id: "worker-a".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(10),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
@@ -33457,6 +33541,8 @@ mod tests {
                     worker_id: "worker-b".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(10),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0 + SignedDuration::from_secs(5),
             )
@@ -33471,6 +33557,8 @@ mod tests {
                     worker_id: "worker-b".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(30),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0 + SignedDuration::from_secs(11),
             )
@@ -37161,6 +37249,8 @@ mod tests {
                     worker_id: "worker-1".to_owned(),
                     run_id: Some(single_run.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
@@ -37216,6 +37306,8 @@ mod tests {
                         worker_id: "worker-1".to_owned(),
                         run_id: Some(large_run.id),
                         lease_ttl_secs: Some(60),
+                        default_memory_limit_bytes: None,
+                        effective_memory_ceiling_bytes: None,
                     },
                     t0,
                 )
@@ -37382,6 +37474,8 @@ mod tests {
                         worker_id: "worker-1".to_owned(),
                         run_id: Some(run.id),
                         lease_ttl_secs: Some(60),
+                        default_memory_limit_bytes: None,
+                        effective_memory_ceiling_bytes: None,
                     },
                     t0,
                 )
@@ -37606,6 +37700,8 @@ mod tests {
                     worker_id: "worker-b".to_owned(),
                     run_id: Some(run_b.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
@@ -37646,6 +37742,8 @@ mod tests {
                         worker_id: "worker-all".to_owned(),
                         run_id: None,
                         lease_ttl_secs: Some(60),
+                        default_memory_limit_bytes: None,
+                        effective_memory_ceiling_bytes: None,
                     },
                     t_due,
                 )
@@ -37662,6 +37760,8 @@ mod tests {
                         worker_id: "worker-all".to_owned(),
                         run_id: None,
                         lease_ttl_secs: Some(60),
+                        default_memory_limit_bytes: None,
+                        effective_memory_ceiling_bytes: None,
                     },
                     t_due,
                 )
@@ -37714,6 +37814,8 @@ mod tests {
                     worker_id: "worker-1".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(10),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
@@ -37726,6 +37828,8 @@ mod tests {
                     worker_id: "worker-2".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(10),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
@@ -37742,6 +37846,8 @@ mod tests {
                     worker_id: "worker-3".to_owned(),
                     run_id: None,
                     lease_ttl_secs: Some(10),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t1,
             )
@@ -37776,6 +37882,8 @@ mod tests {
                     worker_id: "worker-4".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(10),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t1,
             )
@@ -37818,6 +37926,8 @@ mod tests {
                         worker_id: "worker-5".to_owned(),
                         run_id: Some(run.id),
                         lease_ttl_secs: Some(10),
+                        default_memory_limit_bytes: None,
+                        effective_memory_ceiling_bytes: None,
                     },
                     t_reclaim,
                 )
@@ -37879,6 +37989,8 @@ mod tests {
                     worker_id: "worker-6".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t3,
             )
@@ -37916,6 +38028,8 @@ mod tests {
                     worker_id: "w1".to_owned(),
                     run_id: Some(run1.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
@@ -37928,6 +38042,8 @@ mod tests {
                     worker_id: "w2".to_owned(),
                     run_id: Some(run1.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
@@ -37966,6 +38082,8 @@ mod tests {
                     worker_id: "w3".to_owned(),
                     run_id: Some(run1.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 next_attempt_at,
             )
@@ -38051,6 +38169,8 @@ mod tests {
                         worker_id: "w4".to_owned(),
                         run_id: None,
                         lease_ttl_secs: Some(60),
+                        default_memory_limit_bytes: None,
+                        effective_memory_ceiling_bytes: None,
                     },
                     t0 + SignedDuration::from_secs(120),
                 )
@@ -38081,6 +38201,8 @@ mod tests {
                     worker_id: "w1".to_owned(),
                     run_id: Some(run2.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
@@ -38111,6 +38233,8 @@ mod tests {
                     worker_id: "w2".to_owned(),
                     run_id: Some(run2.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
@@ -38157,6 +38281,8 @@ mod tests {
                         worker_id: "w3".to_owned(),
                         run_id: None,
                         lease_ttl_secs: Some(60),
+                        default_memory_limit_bytes: None,
+                        effective_memory_ceiling_bytes: None,
                     },
                     t0 + SignedDuration::from_secs(120),
                 )
@@ -38194,6 +38320,8 @@ mod tests {
                         worker_id: "worker-seed".to_owned(),
                         run_id: Some(sample_run.id),
                         lease_ttl_secs: Some(60),
+                        default_memory_limit_bytes: None,
+                        effective_memory_ceiling_bytes: None,
                     },
                     t0,
                 )
@@ -38339,6 +38467,8 @@ mod tests {
                         worker_id: "worker-idle".to_owned(),
                         run_id: None,
                         lease_ttl_secs: Some(60),
+                        default_memory_limit_bytes: None,
+                        effective_memory_ceiling_bytes: None,
                     },
                     t0,
                 )
@@ -39184,6 +39314,8 @@ mod tests {
                     worker_id: "worker-counts".to_owned(),
                     run_id: Some(started.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 Timestamp::now(),
             )
@@ -39498,6 +39630,8 @@ mod tests {
                         worker_id: "worker-test".to_owned(),
                         run_id: Some(started_a.id),
                         lease_ttl_secs: Some(60),
+                        default_memory_limit_bytes: None,
+                        effective_memory_ceiling_bytes: None,
                     },
                     t0,
                 )
@@ -41267,6 +41401,8 @@ mod tests {
                         worker_id: "idle-worker".to_owned(),
                         run_id,
                         lease_ttl_secs: Some(60),
+                        default_memory_limit_bytes: None,
+                        effective_memory_ceiling_bytes: None,
                     },
                     now,
                 )
@@ -41303,6 +41439,8 @@ mod tests {
                     worker_id: "worker-1".to_owned(),
                     run_id: Some(run1.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
@@ -41336,6 +41474,8 @@ mod tests {
                     worker_id: "worker-2".to_owned(),
                     run_id: Some(run2.id),
                     lease_ttl_secs: Some(120),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
@@ -41355,6 +41495,8 @@ mod tests {
                     worker_id: "worker-3".to_owned(),
                     run_id: Some(run1.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t1,
             )
@@ -41390,6 +41532,8 @@ mod tests {
                         worker_id: "worker-4".to_owned(),
                         run_id: Some(run1.id),
                         lease_ttl_secs: Some(60),
+                        default_memory_limit_bytes: None,
+                        effective_memory_ceiling_bytes: None,
                     },
                     t_cur,
                 )
@@ -42840,6 +42984,8 @@ mod tests {
                     worker_id: "worker-1".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
@@ -42879,6 +43025,8 @@ mod tests {
                     worker_id: "worker-2".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
@@ -42925,6 +43073,8 @@ mod tests {
                         worker_id: "worker-3".to_owned(),
                         run_id: Some(run.id),
                         lease_ttl_secs: Some(60),
+                        default_memory_limit_bytes: None,
+                        effective_memory_ceiling_bytes: None,
                     },
                     t0,
                 )
@@ -42982,6 +43132,8 @@ mod tests {
                     worker_id: "worker-recovery".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
@@ -43109,6 +43261,8 @@ mod tests {
                     worker_id: "w1".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
@@ -43192,6 +43346,8 @@ mod tests {
                     worker_id: "w2".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
@@ -43301,6 +43457,8 @@ mod tests {
                     worker_id: "w1".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
@@ -43313,6 +43471,8 @@ mod tests {
                     worker_id: "w2".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
@@ -43361,6 +43521,8 @@ mod tests {
                     worker_id: "w3".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
@@ -43427,6 +43589,8 @@ mod tests {
                     worker_id: "w4".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
@@ -43579,6 +43743,8 @@ mod tests {
                     worker_id: "w1".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(30),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
@@ -43593,6 +43759,8 @@ mod tests {
                     worker_id: "w2".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(300),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
@@ -43605,6 +43773,8 @@ mod tests {
                     worker_id: "w3".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(300),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
@@ -43635,6 +43805,8 @@ mod tests {
                     worker_id: "w1-reclaim".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(300),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0 + SignedDuration::from_secs(60),
             )
@@ -43729,6 +43901,8 @@ mod tests {
                     worker_id: "w4".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(300),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0 + SignedDuration::from_secs(80),
             )
@@ -43771,6 +43945,8 @@ mod tests {
                     worker_id: "w5".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(300),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0 + SignedDuration::from_secs(85),
             )
@@ -43855,6 +44031,8 @@ mod tests {
                     worker_id: "w-final".to_owned(),
                     run_id: None,
                     lease_ttl_secs: Some(30),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
@@ -43881,6 +44059,8 @@ mod tests {
                     worker_id: "w-second".to_owned(),
                     run_id: None,
                     lease_ttl_secs: Some(30),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0 + SignedDuration::from_secs(10),
             )
@@ -43959,6 +44139,8 @@ mod tests {
                     worker_id: "w-crash".to_owned(),
                     run_id: None,
                     lease_ttl_secs: Some(30),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
@@ -43993,6 +44175,8 @@ mod tests {
                     worker_id: "w-next".to_owned(),
                     run_id: None,
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t_at_expiry,
             )
@@ -44072,6 +44256,8 @@ mod tests {
                     worker_id: "w-cap".to_owned(),
                     run_id: Some(run_cap.id),
                     lease_ttl_secs: Some(300),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
@@ -44097,6 +44283,8 @@ mod tests {
                         worker_id: format!("w-ord-{i}"),
                         run_id: None,
                         lease_ttl_secs: Some(300),
+                        default_memory_limit_bytes: None,
+                        effective_memory_ceiling_bytes: None,
                     },
                     t0,
                 )
@@ -44116,6 +44304,8 @@ mod tests {
                     worker_id: "w-idle".to_owned(),
                     run_id: None,
                     lease_ttl_secs: Some(300),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
@@ -44158,6 +44348,8 @@ mod tests {
                         worker_id: format!("w-{idx}"),
                         run_id: Some(run.id),
                         lease_ttl_secs: Some(if idx == 3 { 15 } else { 300 }),
+                        default_memory_limit_bytes: None,
+                        effective_memory_ceiling_bytes: None,
                     },
                     t0,
                 )
@@ -44221,6 +44413,8 @@ mod tests {
                     worker_id: "w-3-reclaim".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(300),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0 + SignedDuration::from_secs(20),
             )
@@ -44272,6 +44466,8 @@ mod tests {
                     worker_id: "w-2b".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(300),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0 + SignedDuration::from_secs(35),
             )
@@ -44318,6 +44514,8 @@ mod tests {
                     worker_id: "w-2c".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(300),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0 + SignedDuration::from_secs(40),
             )
@@ -44407,6 +44605,8 @@ mod tests {
                         worker_id: format!("w-{idx}"),
                         run_id: Some(run.id),
                         lease_ttl_secs: Some(300),
+                        default_memory_limit_bytes: None,
+                        effective_memory_ceiling_bytes: None,
                     },
                     t0,
                 )
@@ -44542,6 +44742,8 @@ mod tests {
                     worker_id: "w1".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
@@ -44554,6 +44756,8 @@ mod tests {
                     worker_id: "w2".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
@@ -44598,6 +44802,8 @@ mod tests {
                     worker_id: "w3".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
@@ -44657,6 +44863,8 @@ mod tests {
                     worker_id: "w4".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
@@ -44750,6 +44958,8 @@ mod tests {
                         worker_id: format!("w-a-{idx}"),
                         run_id: Some(run_a.id),
                         lease_ttl_secs: Some(60),
+                        default_memory_limit_bytes: None,
+                        effective_memory_ceiling_bytes: None,
                     },
                     t0,
                 )
@@ -44789,6 +44999,8 @@ mod tests {
                     worker_id: "w-b-0".to_owned(),
                     run_id: Some(run_b.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
@@ -44988,6 +45200,8 @@ mod tests {
                     worker_id: "w-1".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 now,
             )
@@ -45028,6 +45242,8 @@ mod tests {
                     worker_id: "w-2".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 now,
             )
@@ -46273,6 +46489,8 @@ mod tests {
                     worker_id: "hb-worker".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(3600),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 Timestamp::now(),
             )
@@ -50650,6 +50868,8 @@ mod tests {
                     worker_id: "worker-logs".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 now,
             )
@@ -50700,6 +50920,8 @@ mod tests {
                     worker_id: "worker-other".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 now,
             )
@@ -51070,6 +51292,8 @@ mod tests {
                     worker_id: "worker-a".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 now,
             )
@@ -51082,6 +51306,8 @@ mod tests {
                     worker_id: "worker-b".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 now,
             )
@@ -52869,6 +53095,8 @@ mod tests {
                     worker_id: "worker-idx-1".to_owned(),
                     run_id: Some(run1.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
@@ -52982,6 +53210,8 @@ mod tests {
                     worker_id: "worker-fail-0".to_owned(),
                     run_id: Some(run3.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
@@ -53052,6 +53282,8 @@ mod tests {
                     worker_id: "worker-r1-0".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
@@ -53116,6 +53348,8 @@ mod tests {
                     worker_id: "worker-r2-0".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0 + SignedDuration::from_secs(10),
             )
@@ -53538,6 +53772,8 @@ mod tests {
                     worker_id: "w-1".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t_lease_0,
             )
@@ -53581,6 +53817,8 @@ mod tests {
                     worker_id: "w-2".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t_lease_1,
             )
@@ -53618,6 +53856,8 @@ mod tests {
                     worker_id: "w-2".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t_re_lease_1,
             )
@@ -53677,6 +53917,8 @@ mod tests {
                     worker_id: "w-3".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t_retry_lease_1,
             )
@@ -53927,6 +54169,8 @@ mod tests {
                     worker_id: "worker-pj".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 Timestamp::now(),
             )
@@ -54357,6 +54601,8 @@ mod tests {
                         worker_id: "idle-worker".to_owned(),
                         run_id,
                         lease_ttl_secs: Some(60),
+                        default_memory_limit_bytes: None,
+                        effective_memory_ceiling_bytes: None,
                     },
                     now,
                 )
@@ -54421,6 +54667,8 @@ mod tests {
                         worker_id: format!("worker-{attempt}"),
                         run_id: Some(run.id),
                         lease_ttl_secs: Some(60),
+                        default_memory_limit_bytes: None,
+                        effective_memory_ceiling_bytes: None,
                     },
                     now,
                 )
@@ -54487,6 +54735,8 @@ mod tests {
                     worker_id: "worker-4".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 now,
             )
@@ -54597,6 +54847,8 @@ mod tests {
                     worker_id: "w1".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
@@ -54644,6 +54896,8 @@ mod tests {
                     worker_id: "w2".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
@@ -57782,6 +58036,8 @@ mod tests {
                     worker_id: "w-calib".to_owned(),
                     run_id: Some(run_a.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 Timestamp::now(),
             )
@@ -57887,6 +58143,8 @@ mod tests {
                     worker_id: "w-calib".to_owned(),
                     run_id: Some(run_b.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 Timestamp::now(),
             )
@@ -60832,6 +61090,8 @@ mod tests {
                     worker_id: "parity-worker".to_owned(),
                     lease_ttl_secs: Some(60),
                     run_id: Some(started_run_id),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 now,
             )
@@ -62552,7 +62812,7 @@ mod tests {
                     name: "sink-arc-preview".to_owned(),
                     kind: "iceberg".to_owned(),
                     config: json!({"warehouse_root": "/tmp/warehouse"}),
-                    object_store_url: None,
+                    object_store_url: Some("file:///tmp/warehouse".to_owned()),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
                 },
@@ -63456,6 +63716,8 @@ mod tests {
                     worker_id: "worker-a".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
@@ -63508,6 +63770,8 @@ mod tests {
                     worker_id: "worker-b".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t2,
             )
@@ -66862,6 +67126,8 @@ mod tests {
                     worker_id: "prop-hb-worker".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(3600),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 Timestamp::now(),
             )
@@ -68679,6 +68945,8 @@ mod tests {
                     worker_id: "worker-sample-tag-0".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
@@ -69815,6 +70083,8 @@ mod tests {
                     worker_id: format!("{prefix}-hb-worker"),
                     lease_ttl_secs: Some(3600),
                     run_id: Some(run.id),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 Timestamp::now(),
             )
@@ -69864,6 +70134,8 @@ mod tests {
                     worker_id: lease_worker_id.to_owned(),
                     run_id: Some(run_id),
                     lease_ttl_secs: Some(3600),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 Timestamp::now(),
             )
@@ -70736,6 +71008,8 @@ mod tests {
                     worker_id: worker_id.to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 Timestamp::now(),
             )
@@ -71873,6 +72147,8 @@ mod tests {
                     worker_id: format!("{prefix}-hb-worker"),
                     lease_ttl_secs: Some(3600),
                     run_id: Some(run.id),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 Timestamp::now(),
             )
@@ -72961,6 +73237,8 @@ mod tests {
             worker_id: worker_id.to_owned(),
             run_id: Some(run_id),
             lease_ttl_secs: Some(ttl),
+            default_memory_limit_bytes: None,
+            effective_memory_ceiling_bytes: None,
         }
     }
 
@@ -74998,6 +75276,150 @@ mod tests {
                 .expect("release wait");
             handle.await.expect("join").expect("query ok");
         }
+    }
+
+    #[tokio::test]
+    async fn create_sink_requires_non_empty_object_store_url_for_iceberg() {
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "iceberg_create_admin", vec![Role::Admin]).await;
+
+        for (kind, object_store_url) in [
+            ("iceberg", None),
+            ("  ICEBERG ", None),
+            ("iceberg", Some("   ".to_owned())),
+        ] {
+            let err = store
+                .create_sink(
+                    &admin,
+                    CreateSinkRequest {
+                        name: format!("bad-iceberg-{kind}"),
+                        kind: kind.to_owned(),
+                        config: json!({"namespace": "claims_lake"}),
+                        object_store_url,
+                        secret_id: None,
+                        ssh_tunnel_secret_id: None,
+                    },
+                )
+                .await
+                .expect_err("iceberg sink without object_store_url must fail");
+            assert!(
+                matches!(err, ServerError::Validation(_)),
+                "expected Validation error for kind={kind:?}, got {err:?}"
+            );
+        }
+
+        // Non-Iceberg sinks keep object_store_url optional.
+        let ch_sink = store
+            .create_sink(
+                &admin,
+                CreateSinkRequest {
+                    name: "ch-no-object-store".to_owned(),
+                    kind: "clickhouse".to_owned(),
+                    config: json!({"endpoint": "https://ch.example.com:8443", "database": "analytics"}),
+                    object_store_url: None,
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("clickhouse sink without object_store_url should succeed");
+        assert!(ch_sink.object_store_url.is_none());
+    }
+
+    #[tokio::test]
+    async fn update_sink_requires_non_empty_object_store_url_for_iceberg() {
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "iceberg_update_admin", vec![Role::Admin]).await;
+
+        let ch_sink = store
+            .create_sink(
+                &admin,
+                CreateSinkRequest {
+                    name: "ch-to-iceberg".to_owned(),
+                    kind: "clickhouse".to_owned(),
+                    config: json!({"endpoint": "https://ch.example.com:8443", "database": "analytics"}),
+                    object_store_url: None,
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("clickhouse sink should succeed");
+
+        let switch_err = store
+            .update_sink(
+                &admin,
+                ch_sink.id,
+                UpdateSinkRequest {
+                    name: None,
+                    kind: Some("  Iceberg ".to_owned()),
+                    object_store_url: None,
+                    config: None,
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect_err("switching sink to iceberg without object_store_url must fail");
+        assert!(
+            matches!(switch_err, ServerError::Validation(_)),
+            "expected Validation error, got {switch_err:?}"
+        );
+
+        let ice_sink = store
+            .create_sink(
+                &admin,
+                CreateSinkRequest {
+                    name: "valid-iceberg".to_owned(),
+                    kind: "iceberg".to_owned(),
+                    config: json!({"namespace": "claims_lake"}),
+                    object_store_url: Some("s3://synthetic-warehouse/iceberg/".to_owned()),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("valid iceberg sink should succeed");
+
+        let renamed = store
+            .update_sink(
+                &admin,
+                ice_sink.id,
+                UpdateSinkRequest {
+                    name: Some("valid-iceberg-renamed".to_owned()),
+                    kind: None,
+                    object_store_url: None,
+                    config: None,
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("metadata-only update keeping object_store_url should succeed");
+        assert_eq!(
+            renamed.object_store_url.as_deref(),
+            Some("s3://synthetic-warehouse/iceberg/")
+        );
+
+        let clear_err = store
+            .update_sink(
+                &admin,
+                ice_sink.id,
+                UpdateSinkRequest {
+                    name: None,
+                    kind: None,
+                    object_store_url: Some(None),
+                    config: None,
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect_err("clearing object_store_url on iceberg sink must fail");
+        assert!(
+            matches!(clear_err, ServerError::Validation(_)),
+            "expected Validation error when clearing object_store_url, got {clear_err:?}"
+        );
     }
 }
 

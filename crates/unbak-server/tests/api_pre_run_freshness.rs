@@ -185,6 +185,7 @@ async fn setup_fixture() -> Fixture {
         Some(json!({
             "name": "lake-sink",
             "kind": "iceberg",
+            "object_store_url": "s3://bucket/warehouse",
             "config": { "warehouse": "s3://bucket/warehouse" }
         })),
     )

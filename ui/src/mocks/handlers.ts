@@ -656,6 +656,8 @@ function createDefaultMockWorkers(): WorkerStatus[] {
       uptime_secs: 4 * 3600 + 18 * 60,
       activity_kind: 'discovery',
       active_job_id: 'disc-prod-postgres',
+      default_memory_limit_bytes: 64 * 1024 * 1024,
+      effective_memory_ceiling_bytes: 64 * 1024 * 1024,
     },
     {
       worker_id: 'worker-prod-east-2',
@@ -665,6 +667,8 @@ function createDefaultMockWorkers(): WorkerStatus[] {
       uptime_secs: 4 * 3600 + 12 * 60,
       activity_kind: 'idle',
       active_job_id: null,
+      default_memory_limit_bytes: 64 * 1024 * 1024,
+      effective_memory_ceiling_bytes: 64 * 1024 * 1024,
     },
   ];
 }
@@ -1697,13 +1701,36 @@ function runMockConnectionProbe(
           hint: null,
           latency_ms: 42,
         });
-        steps.push({
-          name: 'Read Access',
-          status: 'pass',
-          message: 'Verified SELECT 1 and schema visibility on PostgreSQL',
-          hint: null,
-          latency_ms: 14,
-        });
+        const walSlot = typeof cfg.replication_slot === 'string' ? cfg.replication_slot.trim() : '';
+        const walPub = typeof cfg.publication_name === 'string' ? cfg.publication_name.trim() : '';
+        const hasWalConfig = walSlot.length > 0 && walPub.length > 0;
+        if (hasWalConfig && !/^[a-z0-9_]{1,63}$/.test(walSlot)) {
+          steps.push({
+            name: 'Read Access',
+            status: 'fatal',
+            message: 'Invalid PostgreSQL `replication_slot` identifier',
+            hint: 'Use a valid PostgreSQL replication slot name (`[a-z0-9_]{1,63}`).',
+            latency_ms: 14,
+          });
+        } else if (hasWalConfig && !/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(walPub)) {
+          steps.push({
+            name: 'Read Access',
+            status: 'fatal',
+            message: 'Invalid PostgreSQL `publication_name` identifier',
+            hint: 'Use a valid PostgreSQL identifier (`[A-Za-z_][A-Za-z0-9_]{0,62}`).',
+            latency_ms: 14,
+          });
+        } else {
+          steps.push({
+            name: 'Read Access',
+            status: 'pass',
+            message: hasWalConfig
+              ? 'Verified `SELECT 1`, schema visibility, and logical replication (`wal_level = logical`, `REPLICATION` privilege, publication)'
+              : 'Verified SELECT 1 and schema visibility on PostgreSQL',
+            hint: null,
+            latency_ms: 14,
+          });
+        }
       }
     } else if (kind === 'mssql-bak') {
       const uri = typeof cfg.uri === 'string' ? cfg.uri.trim() : '';
@@ -13480,7 +13507,7 @@ export const handlers: HttpHandler[] = [
     const diagnosticExpired =
       diagnosticEnabled && Number.isFinite(expiresMs) && expiresMs <= Date.now();
     const buf = ensureMockRunLogs(run, mode);
-    if (mode === 'diagnostic') {
+    if (mode === 'diagnostic' && diagnosticEnabled && !diagnosticExpired) {
       await appendMockAuditEntry(state, {
         actor_id: caller.id,
         actor_role: primaryRoleOf(caller),
@@ -15347,8 +15374,9 @@ function mockTransformSamples(
       }
       case 'csv_mask': {
         const delimiter = params?.delimiter ?? ',';
-        const quoteChar = params?.quote_char === undefined ? '"' : (params.quote_char ?? '');
-        const preserveQuotes = params?.preserve_quotes ?? false;
+        const quoteChar =
+          params?.quote_char === undefined || params?.quote_char === null ? '"' : params.quote_char;
+        const preserveQuotes = params?.preserve_quotes ?? true;
         const fallback = params?.on_parse_error ?? 'null';
 
         const parsedFields: { value: string; quoted: boolean }[] = [];

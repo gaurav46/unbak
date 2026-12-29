@@ -82,8 +82,8 @@ use crate::models::{
     UsageExportResult, UsageSummaryResponse, UserInvitation, UserProfile,
     ValidateInvitationResponse, ValidatePasswordResetResponse, WebhookCustomHeader,
     WebhookPayloadProperty, WorkerActivityKind, WorkerFleetSummary, WorkerFleetTransition,
-    WorkerStatus, WorkspacePipelineHealthSummaryResponse, WorkspaceSignupSettings,
-    WorkspaceSmtpSettings,
+    WorkerMemoryTelemetry, WorkerStatus, WorkspacePipelineHealthSummaryResponse,
+    WorkspaceSignupSettings, WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
 
@@ -2828,6 +2828,27 @@ pub trait MetadataStore: Send + Sync {
         worker_id: &str,
         activity_kind: WorkerActivityKind,
         active_job_id: Option<String>,
+        now: Timestamp,
+    ) -> Result<Option<WorkerFleetTransition>> {
+        self.record_worker_activity_with_telemetry(
+            worker_id,
+            activity_kind,
+            active_job_id,
+            WorkerMemoryTelemetry::default(),
+            now,
+        )
+        .await
+    }
+
+    /// Passively record an authenticated worker poll or heartbeat along with optional worker
+    /// memory telemetry at `now`, returning a [`WorkerFleetTransition`] only when the worker
+    /// joined or recovered from `stale`/`offline`.
+    async fn record_worker_activity_with_telemetry(
+        &self,
+        worker_id: &str,
+        activity_kind: WorkerActivityKind,
+        active_job_id: Option<String>,
+        memory_telemetry: WorkerMemoryTelemetry,
         now: Timestamp,
     ) -> Result<Option<WorkerFleetTransition>>;
 

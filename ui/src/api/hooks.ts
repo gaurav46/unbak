@@ -2308,7 +2308,7 @@ export function useRunLogs(
         signal,
       }),
     refetchInterval:
-      connectionState === 'connected'
+      isDiagnostic || connectionState === 'connected'
         ? false
         : isActiveRun
           ? import.meta.env.MODE === 'test'
@@ -2756,10 +2756,62 @@ function compactUsageQuery(filters?: UsageQueryFilters): UsageQueryFilters | und
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-export function useUsageSummary(filters?: UsageQueryFilters, options?: { enabled?: boolean }) {
+function extractUsageQueryKeyScope(queryKey: readonly unknown[] | undefined): {
+  from?: string;
+  to?: string;
+  pipeline_id?: string;
+  connection_id?: string;
+  sink_id?: string;
+  include_non_committed: boolean;
+} {
+  const raw = queryKey?.[2];
+  if (typeof raw !== 'object' || raw === null) {
+    return { include_non_committed: false };
+  }
+  const from = 'from' in raw && typeof raw.from === 'string' ? raw.from : undefined;
+  const to = 'to' in raw && typeof raw.to === 'string' ? raw.to : undefined;
+  const pipeline_id =
+    'pipeline_id' in raw && typeof raw.pipeline_id === 'string' ? raw.pipeline_id : undefined;
+  const connection_id =
+    'connection_id' in raw && typeof raw.connection_id === 'string' ? raw.connection_id : undefined;
+  const sink_id = 'sink_id' in raw && typeof raw.sink_id === 'string' ? raw.sink_id : undefined;
+  const include_non_committed =
+    'include_non_committed' in raw && raw.include_non_committed === true;
+  return { from, to, pipeline_id, connection_id, sink_id, include_non_committed };
+}
+
+type UsageSummaryApiResponse = Awaited<ReturnType<typeof apiCall<'/usage/summary', 'get'>>>;
+
+export function useUsageSummary(
+  filters?: UsageQueryFilters,
+  options?: { enabled?: boolean; placeholderScope?: string },
+) {
   const compact = compactUsageQuery(filters);
+  const placeholderScope = options?.placeholderScope;
   return useQuery({
     queryKey: ['usage', 'summary', compact ?? {}],
+    meta: placeholderScope ? { usagePlaceholderScope: placeholderScope } : undefined,
+    placeholderData: (previousData: UsageSummaryApiResponse | undefined, previousQuery) => {
+      if (!previousData) {
+        return undefined;
+      }
+      if (placeholderScope !== undefined) {
+        const prevScope =
+          typeof previousQuery?.meta?.usagePlaceholderScope === 'string'
+            ? previousQuery.meta.usagePlaceholderScope
+            : undefined;
+        return prevScope === placeholderScope ? previousData : undefined;
+      }
+      const prev = extractUsageQueryKeyScope(previousQuery?.queryKey);
+      const sameScope =
+        prev.from === compact?.from &&
+        prev.to === compact?.to &&
+        prev.pipeline_id === compact?.pipeline_id &&
+        prev.connection_id === compact?.connection_id &&
+        prev.sink_id === compact?.sink_id &&
+        prev.include_non_committed === Boolean(compact?.include_non_committed);
+      return sameScope ? previousData : undefined;
+    },
     queryFn: ({ signal }) =>
       apiCall('get', '/usage/summary', {
         query: compact,

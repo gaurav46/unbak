@@ -63,10 +63,39 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Prepend rustup shims to PATH
+        run: |
+          set -euo pipefail
+          cargo_bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+          if [ ! -d "$cargo_bin" ]; then
+            echo "::error::Expected rustup/Cargo bin directory does not exist: $cargo_bin"
+            exit 1
+          fi
+          echo "$cargo_bin" >> "$GITHUB_PATH"
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: 1.100.1
           components: rustfmt, clippy
+      - name: Verify active rustc version
+        run: |
+          set -euo pipefail
+          expected="$(awk -F'"' '
+            /^\[toolchain\][[:space:]]*$/ { in_tc=1; next }
+            /^\[/ { in_tc=0 }
+            in_tc && /^[[:space:]]*channel[[:space:]]*=/ { print $2; exit }
+          ' rust-toolchain.toml)"
+          if [ -z "$expected" ]; then
+            echo "::error::Failed to read [toolchain].channel from rust-toolchain.toml"
+            exit 1
+          fi
+          actual="$(rustc --version)"
+          if [[ "$actual" != "rustc ${expected}" && "$actual" != "rustc ${expected} "* ]]; then
+            echo "::error::Active rustc version does not match rust-toolchain.toml (${expected})"
+            echo "which rustc: $(which rustc || true)"
+            echo "rustc --version: ${actual}"
+            exit 1
+          fi
+          echo "Active rustc matches rust-toolchain.toml (${expected}): ${actual} ($(which rustc || true))"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: needs.detect.outputs.use_self_hosted != 'true'
         with:
