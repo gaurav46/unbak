@@ -64,10 +64,15 @@ export const POLICY_COLUMN_ACTIONS: readonly ColumnAction[] = [
   'cross_table_sum',
   'continuous',
   'event_timestamps',
+  'geo',
 ];
 
 export const POLICY_ROW_OVERRIDE_ACTIONS: readonly ColumnAction[] = POLICY_COLUMN_ACTIONS.filter(
-  (action) => action !== 'drop' && action !== 'cross_table_sum' && action !== 'event_timestamps',
+  (action) =>
+    action !== 'drop' &&
+    action !== 'cross_table_sum' &&
+    action !== 'event_timestamps' &&
+    action !== 'geo',
 );
 
 export const POLICY_CLASSIFICATION_LABELS: readonly ClassificationLabel[] = [
@@ -103,6 +108,10 @@ const ALLOWED_TRANSFORM_PARAM_KEYS: ReadonlySet<string> = new Set([
   'format_preserving',
   'kind',
   'link_group',
+  'role',
+  'geo_group',
+  'grid_size_km',
+  'min_cell_count',
   'email_domain',
   'max_days',
   'generalize_over_89',

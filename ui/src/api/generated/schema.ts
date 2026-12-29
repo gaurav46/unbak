@@ -2863,7 +2863,7 @@ export interface components {
             target_mode?: components["schemas"]["TargetMode"] | null;
         };
         /** @enum {string} */
-        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask" | "html_mask" | "csv_mask" | "character_scramble" | "regex_mask" | "find_and_replace" | "noise" | "constant" | "categorical" | "custom_categorical" | "sequential_integer" | "random_number" | "random_timestamp" | "template" | "algebraic" | "cross_table_sum" | "continuous" | "event_timestamps";
+        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask" | "html_mask" | "csv_mask" | "character_scramble" | "regex_mask" | "find_and_replace" | "noise" | "constant" | "categorical" | "custom_categorical" | "sequential_integer" | "random_number" | "random_timestamp" | "template" | "algebraic" | "cross_table_sum" | "continuous" | "event_timestamps" | "geo";
         ColumnFkInheritanceDto: {
             conflict_reason?: string | null;
             constraint_name: string;
@@ -3402,6 +3402,21 @@ export interface components {
             /** Format: int64 */
             bucket: number;
         };
+        GeoPreviewRow: {
+            cell_status: string;
+            geo_group: string;
+            is_fallback: boolean;
+            lat_column: string;
+            lon_column: string;
+            masked_lat: string | null;
+            masked_lon: string | null;
+            original_lat: string | null;
+            original_lon: string | null;
+            source_cell_count: number;
+            target_cell_count: number;
+        };
+        /** @enum {string} */
+        GeoRole: "latitude" | "longitude";
         GovernanceReadiness: {
             has_approver: boolean;
             has_connections: boolean;
@@ -4049,6 +4064,7 @@ export interface components {
             /** Format: uuid */
             audit_entry_id: string | null;
             columns: components["schemas"]["ColumnPreviewResult"][];
+            geo_previews?: components["schemas"]["GeoPreviewRow"][];
             matched_rows: number;
             /** Format: uuid */
             policy_id: string;
@@ -5117,6 +5133,8 @@ export interface components {
             foreign_key_name?: string | null;
             format_preserving?: boolean | null;
             generalize_over_89?: boolean | null;
+            geo_group?: string | null;
+            grid_size_km?: number | null;
             index_rules?: components["schemas"]["CsvIndexRuleParam"][] | null;
             keep_last?: number | null;
             kind?: components["schemas"]["FakeKind"] | null;
@@ -5127,6 +5145,7 @@ export interface components {
             max_days?: number | null;
             max_partitions?: number | null;
             min?: number | null;
+            min_cell_count?: number | null;
             min_partition_size?: number | null;
             mode?: components["schemas"]["GeneralizeMode"] | null;
             noise_mode?: components["schemas"]["NoiseMode"] | null;
@@ -5145,6 +5164,7 @@ export interface components {
             regex_rules?: components["schemas"]["RegexRuleParam"][] | null;
             replace?: string | null;
             replace_all?: boolean | null;
+            role?: components["schemas"]["GeoRole"] | null;
             scale?: number | null;
             sequence_group?: string | null;
             sequence_order?: number | null;

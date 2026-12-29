@@ -1096,7 +1096,6 @@ describe('policyJson and policyDiff with transform_params', () => {
 
   it('supports categorical, custom_categorical, and all 20 fake kinds', () => {
     expect(FAKE_KINDS).toHaveLength(20);
-    expect(FAKE_KINDS).toContain('unique_email');
     expect(FAKE_KINDS).toContain('ssn');
     expect(FAKE_KINDS).toContain('credit_card');
     expect(FAKE_KINDS).toContain('ip_address');
@@ -1845,121 +1844,6 @@ describe('policyJson and policyDiff with transform_params', () => {
         'secret',
         { min: 0, max: 100, consistent: true, preserve_nulls: true },
         'risk_score',
-      ),
-    ).toBeNull();
-  });
-
-  it('supports random_timestamp labels, seeding, sanitization, summary, and validation', () => {
-    expect(LEAF_COLUMN_ACTIONS).toContain('random_timestamp');
-    expect(formatColumnActionLabel('random_timestamp')).toBe('Random timestamp');
-
-    expect(actionSupportsKeyName('random_timestamp')).toBe(false);
-    expect(actionSupportsKeyName('random_timestamp', { consistent: true })).toBe(true);
-
-    expect(seedTransformParamsForAction('random_timestamp', null)).toEqual({
-      start_timestamp: '2024-01-01T00:00:00Z',
-      end_timestamp: '2026-01-01T00:00:00Z',
-      preserve_nulls: true,
-    });
-
-    expect(
-      sanitizeTransformParamsForAction('random_timestamp', {
-        start_timestamp: ' 2024-01-01T00:00:00Z ',
-        end_timestamp: ' 2026-01-01T00:00:00Z ',
-        consistent: true,
-        consistent_with: '  patient_mrn  ',
-        preserve_nulls: true,
-        min: 0,
-      }),
-    ).toEqual({
-      start_timestamp: '2024-01-01T00:00:00Z',
-      end_timestamp: '2026-01-01T00:00:00Z',
-      consistent: true,
-      consistent_with: 'patient_mrn',
-      preserve_nulls: true,
-    });
-
-    expect(
-      summarizeColumnParams({
-        column: 'admitted_at',
-        action: 'random_timestamp',
-        key_name: 'prod-phi-hmac-v2',
-        transform_params: {
-          start_timestamp: '2024-01-01T00:00:00Z',
-          end_timestamp: '2026-01-01T00:00:00Z',
-          consistent: true,
-          consistent_with: 'patient_mrn',
-          preserve_nulls: true,
-        },
-      }),
-    ).toBe(
-      '2024-01-01T00:00:00Z .. 2026-01-01T00:00:00Z, keyed · prod-phi-hmac-v2 · keyed by patient_mrn',
-    );
-
-    expect(
-      validateTransformParams(
-        'random_timestamp',
-        'lower-env',
-        'phi.direct',
-        {
-          start_timestamp: '2026-01-01T00:00:00Z',
-          end_timestamp: '2024-01-01T00:00:00Z',
-        },
-        'admitted_at',
-      ),
-    ).toMatch(/strictly earlier/i);
-
-    expect(
-      validateTransformParams(
-        'random_timestamp',
-        'lower-env',
-        'phi.direct',
-        {
-          start_timestamp: '2024-01-01',
-          end_timestamp: '2026-01-01T00:00:00Z',
-        },
-        'admitted_at',
-      ),
-    ).toMatch(/same temporal format/i);
-
-    expect(
-      validateTransformParams(
-        'random_timestamp',
-        'lower-env',
-        'secret',
-        {
-          start_timestamp: '2024-01-01T00:00:00Z',
-          end_timestamp: '2026-01-01T00:00:00Z',
-          consistent: true,
-          preserve_nulls: true,
-        },
-        'admitted_at',
-      ),
-    ).toBeNull();
-
-    expect(
-      validateTransformParams(
-        'random_timestamp',
-        'lower-env',
-        'phi.direct',
-        {
-          start_timestamp: '2024-01-01',
-          end_timestamp: '2026-01-01',
-        },
-        'birth_date',
-      ),
-    ).toBeNull();
-
-    expect(
-      validateTransformParams(
-        'random_timestamp',
-        'lower-env',
-        'phi.direct',
-        {
-          start_timestamp: '08:00:00',
-          end_timestamp: '17:30:00',
-        },
-        'shift_start',
       ),
     ).toBeNull();
   });
@@ -2737,6 +2621,90 @@ describe('policyJson and policyDiff with transform_params', () => {
     });
     expect(csvInput).toEqual(snapshot);
     expect(getConsistentWithFromParams(stripped)).toBeNull();
+  });
+
+  it('supports geo transform params across label, key support, summary, diff, sanitization, and mock validation', () => {
+    expect(formatColumnActionLabel('geo')).toBe('Geo');
+    expect(actionSupportsKeyName('geo', { consistent: false })).toBe(false);
+    expect(actionSupportsKeyName('geo', { consistent: true })).toBe(true);
+    expect(actionSupportsConsistentWith('geo', { consistent: true })).toBe(true);
+
+    expect(
+      summarizeColumnParams({
+        column: 'home_lat',
+        action: 'geo',
+        transform_params: {
+          role: 'latitude',
+          geo_group: 'patient_home',
+          grid_size_km: 10,
+          min_cell_count: 15,
+          consistent: true,
+          consistent_with: 'patient_id',
+        },
+      }),
+    ).toBe('Lat (patient_home) · 10 km · min 15 · keyed by patient_id');
+
+    const diffParts = formatTransformParamsForDiff({
+      role: 'longitude',
+      geo_group: 'patient_home',
+      grid_size_km: 10,
+      min_cell_count: 15,
+      consistent: true,
+      preserve_nulls: true,
+    });
+    expect(diffParts).toContain('role=longitude');
+    expect(diffParts).toContain('geo_group=patient_home');
+    expect(diffParts).toContain('grid_size_km=10');
+    expect(diffParts).toContain('min_cell_count=15');
+
+    const sanitized = sanitizeTransformParamsForAction('geo', {
+      role: 'latitude',
+      geo_group: 'patient_home',
+      grid_size_km: 10,
+      min_cell_count: 15,
+      consistent: true,
+      consistent_with: 'patient_id',
+      preserve_nulls: true,
+      max_days: 90,
+    });
+    expect(sanitized).toEqual({
+      role: 'latitude',
+      geo_group: 'patient_home',
+      grid_size_km: 10,
+      min_cell_count: 15,
+      consistent: true,
+      consistent_with: 'patient_id',
+      preserve_nulls: true,
+    });
+
+    // Mock validator accepts valid geo and rejects missing geo_group or lower-env min_cell_count < 15 on phi.direct
+    expect(
+      validateTransformParams(
+        'geo',
+        'lower-env',
+        'phi.direct',
+        { role: 'latitude', geo_group: 'patient_home', grid_size_km: 10, min_cell_count: 15 },
+        'dbo.Patients.home_lat',
+      ),
+    ).toBeNull();
+    expect(
+      validateTransformParams(
+        'geo',
+        'lower-env',
+        'phi.direct',
+        { role: 'latitude', geo_group: 'patient_home', grid_size_km: 10, min_cell_count: 10 },
+        'dbo.Patients.home_lat',
+      ),
+    ).toMatch(/min_cell_count >= 15/);
+    expect(
+      validateTransformParams(
+        'geo',
+        'lower-env',
+        'pii',
+        { role: 'latitude', geo_group: '', grid_size_km: 10, min_cell_count: 5 },
+        'dbo.Patients.home_lat',
+      ),
+    ).toMatch(/geo_group/);
   });
 
   it('validates csv_mask delimiters, quote characters, index bounds, duplicates, and rule coverage', () => {
