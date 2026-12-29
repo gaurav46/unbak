@@ -136,6 +136,9 @@ async fn spawn_counting_tcp_forwarder(
 fn make_postgres_tls_lease(port: u16) -> LeasedProbeJob {
     let now = jiff::Timestamp::now();
     LeasedProbeJob {
+        external_secret: None,
+        external_ssh_tunnel_secret: None,
+        external_tls_secret: None,
         job: ProbeJob {
             id: Uuid::new_v4(),
             target_kind: ProbeJobTargetKind::Connection,
@@ -175,6 +178,9 @@ fn make_postgres_tls_lease(port: u16) -> LeasedProbeJob {
 fn make_clickhouse_lease(url: &str) -> LeasedProbeJob {
     let now = jiff::Timestamp::now();
     LeasedProbeJob {
+        external_secret: None,
+        external_ssh_tunnel_secret: None,
+        external_tls_secret: None,
         job: ProbeJob {
             id: Uuid::new_v4(),
             target_kind: ProbeJobTargetKind::Sink,

@@ -375,6 +375,7 @@ describe('KeysSecretsScreen', () => {
           name: 'patient-token-key',
           purpose: 'tokenization',
           kek_id: 'kek-2027-q1',
+          storage_backend: 'internal_envelope',
           algorithm: 'AES-256-GCM',
           version: 2,
           created_by: 'u-admin',
@@ -943,6 +944,7 @@ describe('KeysSecretsScreen', () => {
         name: 'prod-pii-token-key',
         purpose: 'tokenization',
         kek_id: 'kek-alpha-2026',
+        storage_backend: 'internal_envelope',
         algorithm: 'AES-256-GCM',
         version: 3,
         created_by: 'u-admin',
@@ -961,6 +963,7 @@ describe('KeysSecretsScreen', () => {
         name: 'staging-date-shift',
         purpose: 'date_shift',
         kek_id: 'kek-beta-2026',
+        storage_backend: 'internal_envelope',
         algorithm: 'AES-256-GCM',
         version: 1,
         created_by: 'u-admin',
@@ -973,6 +976,7 @@ describe('KeysSecretsScreen', () => {
         name: 'webhook-alert-secret',
         purpose: 'webhook_signing',
         kek_id: 'kek-alpha-2026',
+        storage_backend: 'internal_envelope',
         algorithm: 'AES-256-GCM',
         version: 1,
         created_by: 'u-admin',
@@ -1144,6 +1148,7 @@ describe('KeysSecretsScreen', () => {
         name: 'multi-ref-secret',
         purpose: 'connection_credential',
         kek_id: 'kek-primary-2026',
+        storage_backend: 'internal_envelope',
         algorithm: 'AES-256-GCM',
         version: 2,
         created_by: 'u-admin',
@@ -1353,6 +1358,7 @@ describe('KeysSecretsScreen', () => {
             name: 'prod-bastion-ssh-key',
             purpose: 'ssh_tunnel_credential',
             kek_id: 'kek-primary-2026',
+            storage_backend: 'internal_envelope',
             algorithm: 'AES-256-GCM',
             version: 2,
             created_by: '00000000-0000-4000-8001-000000000005',
@@ -1565,6 +1571,7 @@ describe('KeysSecretsScreen', () => {
       name: 'live-sync-token-key',
       purpose: 'tokenization',
       kek_id: 'kek-2025-q4',
+      storage_backend: 'internal_envelope',
       algorithm: 'AES-256-GCM',
       version: 3,
       created_by: 'u-admin',
@@ -1807,6 +1814,7 @@ describe('KeysSecretsScreen', () => {
       name: 'guard-test-secret',
       purpose: 'tokenization',
       kek_id: 'kek-primary-2026',
+      storage_backend: 'internal_envelope',
       algorithm: 'AES-256-GCM',
       version: 1,
       created_by: 'u-admin',
@@ -1894,6 +1902,7 @@ describe('KeysSecretsScreen', () => {
           return HttpResponse.json({
             ...UNREFERENCED_SECRET,
             kek_id: 'kek-2026-q4',
+            storage_backend: 'internal_envelope',
             version: 2,
             rotated_at: new Date().toISOString(),
           });
@@ -1949,6 +1958,7 @@ describe('KeysSecretsScreen', () => {
               name: 'workspace-smtp-pass',
               purpose: 'smtp_credential',
               kek_id: 'kek-primary-2026',
+              storage_backend: 'internal_envelope',
               algorithm: 'AES-256-GCM',
               version: 3,
               created_by: '00000000-0000-4000-8001-000000000005',
@@ -1967,6 +1977,7 @@ describe('KeysSecretsScreen', () => {
               name: 'custom-kms-token',
               purpose: 'custom_kms_token',
               kek_id: 'kek-primary-2026',
+              storage_backend: 'internal_envelope',
               algorithm: 'AES-256-GCM',
               version: 1,
               created_by: '00000000-0000-4000-8001-000000000005',
@@ -2026,6 +2037,69 @@ describe('KeysSecretsScreen', () => {
         within(deleteDialog).getByText(/current version v3 · purpose: smtp relay credential/i),
       ).toBeInTheDocument();
       await user.click(within(deleteDialog).getByRole('button', { name: /close/i }));
+    });
+  });
+
+  describe('external secret store rows and filtering', () => {
+    it('displays Backend badge, truncated external ref, backend filter, and disables Rotate for external secrets', async () => {
+      const user = userEvent.setup();
+      const externalSecret: SecretRef = {
+        id: '00000000-0000-4000-8014-000000000901',
+        name: 'prod-pg-aws-secret',
+        purpose: 'connection_credential',
+        kek_id: 'external:aws_secrets_manager',
+        storage_backend: 'aws_secrets_manager',
+        external_ref:
+          'arn:aws:secretsmanager:us-east-1:123456789012:secret:unbak/prod/postgres-AbCdEf',
+        algorithm: 'external-ref',
+        version: 1,
+        created_by: 'u-admin',
+        created_at: '2026-04-10T00:00:00Z',
+        rotated_at: null,
+        used_by: [],
+      };
+      const internalSecret: SecretRef = {
+        id: '00000000-0000-4000-8014-000000000902',
+        name: 'internal-token-key',
+        purpose: 'tokenization',
+        kek_id: 'kek-primary-2026',
+        storage_backend: 'internal_envelope',
+        external_ref: null,
+        algorithm: 'AES-256-GCM',
+        version: 1,
+        created_by: 'u-admin',
+        created_at: '2026-04-10T00:00:00Z',
+        rotated_at: null,
+        used_by: [],
+      };
+
+      server.use(
+        http.get(`${API_BASE}/keys`, () => HttpResponse.json([externalSecret, internalSecret])),
+      );
+
+      renderAppAs('casey.admin', 'keys');
+      expect(await screen.findByText('prod-pg-aws-secret')).toBeInTheDocument();
+      expect(screen.getByText('internal-token-key')).toBeInTheDocument();
+
+      const externalRow = screen.getByText('prod-pg-aws-secret').closest('tr');
+      expect(externalRow).not.toBeNull();
+      expect(within(externalRow!).getByText('AWS Secrets Manager')).toBeInTheDocument();
+      expect(
+        within(externalRow!).getByRole('button', { name: /rotate key prod-pg-aws-secret/i }),
+      ).toHaveAttribute('aria-disabled', 'true');
+
+      const internalRow = screen.getByText('internal-token-key').closest('tr');
+      expect(internalRow).not.toBeNull();
+      expect(within(internalRow!).getByText('Internal Envelope')).toBeInTheDocument();
+      expect(
+        within(internalRow!).getByRole('button', { name: /rotate key internal-token-key/i }),
+      ).toBeEnabled();
+
+      // Filter by backend.
+      const backendSelect = screen.getByLabelText(/filter by backend/i);
+      await user.selectOptions(backendSelect, 'aws_secrets_manager');
+      expect(screen.getByText('prod-pg-aws-secret')).toBeInTheDocument();
+      expect(screen.queryByText('internal-token-key')).not.toBeInTheDocument();
     });
   });
 });
