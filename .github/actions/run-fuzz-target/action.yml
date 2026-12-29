@@ -25,7 +25,7 @@ runs:
         toolchain: nightly-2026-12-24
     - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
       with:
-        tool: cargo-fuzz
+        tool: cargo-fuzz@0.13.2
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
         workspaces: fuzz

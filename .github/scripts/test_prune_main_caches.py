@@ -270,6 +270,106 @@ class PruneMainCachesTest(unittest.TestCase):
         self.assertIn("would delete: id=2 key=v0-rust-integration-full-Linux-x64-2", output)
         self.assertNotIn("would delete: id=3", output)
 
+    def test_retains_newest_two_nightly_benchmarks_entries_and_keeps_other_refs(self) -> None:
+        raw = [
+            _make_cache(1, "v0-rust-nightly-benchmarks-Linux-x64-1111", "2026-12-22T04:00:00Z"),
+            _make_cache(2, "v0-rust-nightly-benchmarks-Linux-x64-2222", "2026-12-23T04:00:00Z"),
+            _make_cache(3, "v0-rust-nightly-benchmarks-Linux-x64-3333", "2026-12-24T04:00:00Z"),
+            _make_cache(4, "v0-rust-nightly-benchmarks-Linux-x64-4444", "2026-12-25T04:00:00Z"),
+            _make_cache(
+                5,
+                "v0-rust-nightly-benchmarks-Linux-x64-pr-entry",
+                "2026-12-20T04:00:00Z",
+                ref="refs/pull/42/merge",
+            ),
+        ]
+        entries = prune_main_caches.parse_cache_entries(raw)
+        plan = prune_main_caches.plan_prune(entries)
+
+        self.assertEqual({e.id for e in plan.keep}, {3, 4, 5})
+        self.assertEqual({e.id for e in plan.delete}, {1, 2})
+
+    def test_is_protected_cache_key_exempts_only_nightly_for_nightly_benchmarks(self) -> None:
+        self.assertFalse(
+            prune_main_caches.is_protected_cache_key(
+                "v0-rust-nightly-benchmarks-Linux-x64-0c0b627b-6fabc7a0"
+            )
+        )
+        self.assertTrue(prune_main_caches.is_protected_cache_key("v0-rust-nightly-Linux-bbb"))
+        self.assertTrue(
+            prune_main_caches.is_protected_cache_key(
+                "v0-rust-integration-full-nightly-Linux-x64-1"
+            )
+        )
+        self.assertTrue(
+            prune_main_caches.is_protected_cache_key(
+                "v0-rust-nightly-benchmarks-playwright-Linux-x64-1"
+            )
+        )
+        self.assertTrue(
+            prune_main_caches.is_protected_cache_key(
+                "v0-rust-nightly-benchmarks-node-cache-1"
+            )
+        )
+        self.assertTrue(
+            prune_main_caches.is_protected_cache_key(
+                "v0-rust-nightly-benchmarks-unbak-testdata-p0-1"
+            )
+        )
+
+        # Combined protected tokens still prevent deletion in plan_prune().
+        raw = [
+            _make_cache(1, "v0-rust-nightly-benchmarks-playwright-1", "2026-12-22T04:00:00Z"),
+            _make_cache(2, "v0-rust-nightly-benchmarks-playwright-2", "2026-12-23T04:00:00Z"),
+            _make_cache(3, "v0-rust-nightly-benchmarks-playwright-3", "2026-12-24T04:00:00Z"),
+        ]
+        plan = prune_main_caches.plan_prune(prune_main_caches.parse_cache_entries(raw))
+        self.assertEqual({e.id for e in plan.keep}, {1, 2, 3})
+        self.assertEqual(plan.delete, [])
+
+    def test_nightly_benchmarks_keep_validation_and_cli_override(self) -> None:
+        raw = [
+            _make_cache(1, "v0-rust-nightly-benchmarks-Linux-x64-1", "2026-12-23T04:00:00Z"),
+            _make_cache(2, "v0-rust-nightly-benchmarks-Linux-x64-2", "2026-12-24T04:00:00Z"),
+            _make_cache(3, "v0-rust-nightly-benchmarks-Linux-x64-3", "2026-12-25T04:00:00Z"),
+        ]
+        entries = prune_main_caches.parse_cache_entries(raw)
+        with self.assertRaisesRegex(ValueError, "nightly_benchmarks_keep must be >= 1"):
+            prune_main_caches.plan_prune(entries, nightly_benchmarks_keep=0)
+
+        def fake_fetch(url: str, _token: str, _timeout: int) -> dict[str, Any]:
+            if "/actions/caches?" in url:
+                return {"total_count": len(raw), "actions_caches": raw}
+            raise AssertionError(f"unexpected GET {url}")
+
+        def fake_delete(_url: str, _token: str, _timeout: int) -> int:
+            return 204
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            rc_invalid = prune_main_caches.main(
+                ["--dry-run", "--nightly-benchmarks-keep", "0"],
+                env={"GITHUB_REPOSITORY": "gaurav46/unbak", "GITHUB_TOKEN": "tok"},
+                fetcher=fake_fetch,
+                deleter=fake_delete,
+            )
+        self.assertEqual(rc_invalid, 1)
+        self.assertIn("nightly_benchmarks_keep must be >= 1", stderr.getvalue())
+
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            rc_override = prune_main_caches.main(
+                ["--dry-run", "--nightly-benchmarks-keep", "1"],
+                env={"GITHUB_REPOSITORY": "gaurav46/unbak", "GITHUB_TOKEN": "tok"},
+                fetcher=fake_fetch,
+                deleter=fake_delete,
+            )
+        output = stdout.getvalue()
+        self.assertEqual(rc_override, 0)
+        self.assertIn("would delete: id=1 key=v0-rust-nightly-benchmarks-Linux-x64-1", output)
+        self.assertIn("would delete: id=2 key=v0-rust-nightly-benchmarks-Linux-x64-2", output)
+        self.assertNotIn("would delete: id=3", output)
+
     def test_dry_run_issues_zero_delete_requests(self) -> None:
         delete_calls: list[str] = []
 
