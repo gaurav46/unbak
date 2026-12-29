@@ -1296,26 +1296,34 @@ describe('PolicyColumnGrid FK row heights and formatted inherited action labels'
     );
     expect(balInput).toHaveAttribute('aria-invalid', 'true');
 
-    // Inline identifier format and reserved `_unbak_` prefix feedback renders before save.
+    // Inline identifier format and reserved `_unbak_` prefix feedback renders before save,
+    // links aria-describedby to the inline alert, and expands the virtualized row height.
+    const grid = screen.getByTestId('output-name-grid');
     fireEvent.change(balInput, { target: { value: '1bad-name' } });
-    expect(screen.getByTestId('output-name-conflict-dbo.Patients-AcctBalAmt')).toHaveTextContent(
+    const formatAlert = screen.getByTestId('output-name-conflict-dbo.Patients-AcctBalAmt');
+    expect(formatAlert).toHaveTextContent(
       'Use ASCII letters, digits, or _ (start with letter or _)',
     );
     expect(balInput).toHaveAttribute('aria-invalid', 'true');
+    expect(formatAlert.id).toBeTruthy();
+    expect(balInput).toHaveAttribute('aria-describedby', formatAlert.id);
+    expect((grid.querySelector('[data-index="1"]') as HTMLElement).style.height).toBe('72px');
 
     fireEvent.change(balInput, { target: { value: '_UNBAK_run_id' } });
-    expect(screen.getByTestId('output-name-conflict-dbo.Patients-AcctBalAmt')).toHaveTextContent(
-      'Cannot start with reserved prefix _unbak_',
-    );
+    const reservedAlert = screen.getByTestId('output-name-conflict-dbo.Patients-AcctBalAmt');
+    expect(reservedAlert).toHaveTextContent('Cannot start with reserved prefix _unbak_');
     expect(balInput).toHaveAttribute('aria-invalid', 'true');
+    expect(balInput).toHaveAttribute('aria-describedby', reservedAlert.id);
 
-    // Clicking the inline reset button clears the alias back to undefined and clears the alert.
+    // Clicking the inline reset button clears the alias back to undefined, clears the alert, and restores row height.
     await user.click(screen.getByRole('button', { name: 'Reset output name for AcctBalAmt' }));
     expect(patchSpy).toHaveBeenCalledWith('dbo.Patients', 'AcctBalAmt', {
       output_name: undefined,
     });
     expect(screen.queryByTestId('output-name-conflict-dbo.Patients-PatID')).toBeNull();
     expect(screen.queryByTestId('output-name-conflict-dbo.Patients-AcctBalAmt')).toBeNull();
+    expect(balInput).not.toHaveAttribute('aria-describedby');
+    expect((grid.querySelector('[data-index="1"]') as HTMLElement).style.height).toBe('56px');
     expect(balInput.value).toBe('');
 
     // Entering the source column name normalizes output_name to undefined.

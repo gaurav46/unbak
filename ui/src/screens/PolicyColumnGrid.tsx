@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -442,6 +443,7 @@ function OutputNameCell({
   const propValue = normalizedProp && normalizedProp !== sourceName ? normalizedProp : '';
   const [draft, setDraft] = useState(propValue);
   const [focused, setFocused] = useState(false);
+  const errorId = useId();
 
   const displayedValue = focused ? draft : propValue;
   const trimmedDisplayed = displayedValue.trim();
@@ -471,6 +473,7 @@ function OutputNameCell({
           disabled={!editable}
           aria-label={`Output name for ${ariaLabelName}`}
           aria-invalid={errorMessage ? true : undefined}
+          aria-describedby={errorMessage ? errorId : undefined}
           title={errorMessage ?? (!editable ? readOnlyTitle : undefined)}
           onFocus={() => {
             setDraft(propValue);
@@ -489,14 +492,14 @@ function OutputNameCell({
           }}
           className={`w-full h-7 rounded-md border pl-2 ${
             editable && isRenamed ? 'pr-6' : 'pr-2'
-          } font-mono text-[11px] transition-colors focus:outline-hidden focus:ring-2 ${
+          } font-mono text-[11px] placeholder:text-placeholder placeholder:opacity-100 transition-colors focus:outline-hidden focus:ring-2 ${
             errorMessage
-              ? 'border-rose-400 bg-rose-50/70 text-rose-950 focus:border-rose-500 focus:ring-rose-500/25'
+              ? 'border-rose-600 bg-rose-50/70 text-rose-950 focus:border-rose-600 focus:ring-rose-500/25'
               : !editable
-                ? 'border-slate-200 bg-slate-50 text-slate-600 placeholder:text-slate-400 cursor-not-allowed'
+                ? 'border-slate-200 bg-slate-50 text-slate-600 cursor-not-allowed'
                 : isRenamed
-                  ? 'border-indigo-300 bg-indigo-50/40 text-slate-900 focus:border-indigo-500 focus:ring-indigo-500/25'
-                  : 'border-slate-300 bg-white text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:ring-indigo-500/25'
+                  ? 'border-indigo-600 bg-indigo-50/40 text-on-surface focus:border-indigo-600 focus:ring-indigo-500/25'
+                  : 'border-outline bg-white text-on-surface focus:border-indigo-500 focus:ring-indigo-500/25'
           }`}
         />
         {editable && isRenamed && (
@@ -516,6 +519,7 @@ function OutputNameCell({
       </div>
       {errorMessage && (
         <span
+          id={errorId}
           role="alert"
           data-testid={`output-name-conflict-${tableKey}-${sourceName}`}
           className="inline-flex items-center gap-1 text-[10px] font-medium leading-tight text-rose-700 truncate"
@@ -894,8 +898,15 @@ export function PolicyColumnGrid({
       if (!col) continue;
       const fkInheritance = getRowFkInheritance ? getRowFkInheritance(i) : row?.fkInheritance;
       const fkStatus = fkInheritance?.status;
+      const hasFormatError = Boolean(
+        col.action !== 'drop' &&
+        col.output_name &&
+        validateOutputColumnNameFormat(col.output_name.trim()),
+      );
       const hasConflict = Boolean(
-        row?.outputNameConflict || (row && visibleDuplicateOutputNames.has(row.rowKey)),
+        hasFormatError ||
+        row?.outputNameConflict ||
+        (row && visibleDuplicateOutputNames.has(row.rowKey)),
       );
       const height = computePolicyColumnRowHeight(
         estimateRowHeight,

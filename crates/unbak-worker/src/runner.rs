@@ -987,6 +987,9 @@ impl WorkerRunner {
             schema
                 .fields()
                 .iter()
+                .filter(|field| {
+                    !unbak_core::DESTINATION_METADATA_COLUMNS.contains(&field.name().as_str())
+                })
                 .map(|field| {
                     let dest_col = field.name().clone();
                     let source_col = field
@@ -3755,7 +3758,7 @@ mod tests {
                 _input: &arrow_schema::SchemaRef,
             ) -> unbak_core::Result<arrow_schema::SchemaRef> {
                 use std::collections::HashMap;
-                Ok(Arc::new(Schema::new(vec![
+                let base_schema = Arc::new(Schema::new(vec![
                     Field::new("patient_id", DataType::Int64, false).with_metadata(HashMap::from(
                         [(
                             unbak_types::SOURCE_COLUMN_METADATA_KEY.to_owned(),
@@ -3768,14 +3771,25 @@ mod tests {
                             "PatMRN".to_owned(),
                         )],
                     )),
-                ])))
+                ]));
+                unbak_core::append_destination_metadata_fields(&base_schema)
             }
 
             fn apply(&self, batch: RecordBatch) -> unbak_core::Result<RecordBatch> {
                 let out_schema = self.output_schema(&batch.schema())?;
+                let rows = batch.num_rows();
+                let run_id_col = Arc::new(StringArray::from(vec!["run-lineage"; rows]));
+                let extracted_at_col = Arc::new(arrow_array::TimestampMicrosecondArray::from(
+                    vec![1_700_000_000_000_000; rows],
+                ));
                 RecordBatch::try_new(
                     out_schema,
-                    vec![batch.column(0).clone(), batch.column(1).clone()],
+                    vec![
+                        batch.column(0).clone(),
+                        batch.column(1).clone(),
+                        run_id_col,
+                        extracted_at_col,
+                    ],
                 )
                 .map_err(|e| unbak_core::Error::data("rename_apply", e.to_string()))
             }
