@@ -526,8 +526,8 @@ impl<'a> WireReader<'a> {
     fn read_tuple_spans(&mut self, out: &mut Vec<TupleColSpan>) -> PgResult<()> {
         out.clear();
         let ncols = self.read_tuple_column_count()?;
-        if out.capacity() < ncols {
-            out.reserve(ncols.saturating_sub(out.len()));
+        if out.capacity() < ncols.min(64) {
+            out.reserve(ncols.min(64).saturating_sub(out.len()));
         }
         for _ in 0..ncols {
             let kind = self.read_u8()?;

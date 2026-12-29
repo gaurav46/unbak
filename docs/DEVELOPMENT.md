@@ -502,6 +502,7 @@ cargo bench -p source-mssql-bak --bench selective_windowed_backpressure
 cargo bench -p source-mssql-bak --bench multi_partition_range_read
 cargo bench -p source-postgres --bench pgcopy_stream_decode
 cargo bench -p source-postgres --bench spawn_blocking_decode
+cargo bench -p source-postgres --bench wal_cdc_decode
 cargo bench -p sink-clickhouse --bench coalescing_throughput
 cargo bench -p sink-iceberg --bench distributed_commit_throughput
 cargo bench -p sink-iceberg --bench partition_writer_throughput
@@ -522,6 +523,7 @@ cargo bench -p unbak-server --bench audit_verify_contention
 cargo bench -p unbak-server --bench commit_run_contention
 cargo bench -p unbak-server --bench complete_discovery_contention
 cargo bench -p unbak-server --bench complete_partition_contention
+cargo bench -p unbak-server --bench diagnostic_run_logs_latency
 cargo bench -p unbak-server --bench lease_partition_contention
 cargo bench -p unbak-server --bench list_runs_latency
 cargo bench -p unbak-server --bench notification_burst_isolation

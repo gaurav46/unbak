@@ -648,15 +648,31 @@ impl AggregateStore {
         entries: &[(KeyDigest, AggregateAccum)],
         permit: Option<BudgetPermit>,
     ) -> unbak_core::Result<()> {
+        struct ActiveSpillGuard<'a> {
+            store: &'a AggregateStore,
+            bucket_id: Option<&'a AggregateId>,
+        }
+        impl Drop for ActiveSpillGuard<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut guard) = self.store.inner.lock() {
+                    if let Some(bucket_id) = self.bucket_id
+                        && let Some(AggregateBucketState::Sealed { spilling, .. }) =
+                            guard.buckets.get_mut(bucket_id)
+                    {
+                        *spilling = false;
+                    }
+                    guard.active_spills = guard.active_spills.saturating_sub(1);
+                    self.store.spill_done.notify_all();
+                }
+            }
+        }
+        let _spill_guard = ActiveSpillGuard {
+            store: self,
+            bucket_id: None,
+        };
         let write_result = write_sorted_spill_file(path, entries);
         // Drop permit after spill write completes (or fails), freeing ByteBudget headroom.
         drop(permit);
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| Error::bug("aggregate store lock poisoned"))?;
-        guard.active_spills = guard.active_spills.saturating_sub(1);
-        self.spill_done.notify_all();
         write_result
     }
 
@@ -666,6 +682,32 @@ impl AggregateStore {
         spill_path: PathBuf,
         sealed_ref: Arc<SealedAggregate>,
     ) -> unbak_core::Result<()> {
+        struct ActiveSpillGuard<'a> {
+            store: &'a AggregateStore,
+            bucket_id: &'a AggregateId,
+            active: bool,
+        }
+        impl Drop for ActiveSpillGuard<'_> {
+            fn drop(&mut self) {
+                if !self.active {
+                    return;
+                }
+                if let Ok(mut guard) = self.store.inner.lock() {
+                    if let Some(AggregateBucketState::Sealed { spilling, .. }) =
+                        guard.buckets.get_mut(self.bucket_id)
+                    {
+                        *spilling = false;
+                    }
+                    guard.active_spills = guard.active_spills.saturating_sub(1);
+                    self.store.spill_done.notify_all();
+                }
+            }
+        }
+        let mut spill_guard = ActiveSpillGuard {
+            store: self,
+            bucket_id,
+            active: true,
+        };
         let spill_result: unbak_core::Result<(PositionalFile, u64, Vec<KeyDigest>)> =
             match sealed_ref.as_ref() {
                 SealedAggregate::InMemory { entries } => {
@@ -677,11 +719,21 @@ impl AggregateStore {
                     } else {
                         match PositionalFile::open_read_only(&spill_path) {
                             Ok(file) => {
-                                let fence_keys: Vec<KeyDigest> = entries
-                                    .iter()
-                                    .step_by(ENTRIES_PER_PAGE)
-                                    .map(|(digest, _)| *digest)
-                                    .collect();
+                                let page_count = entries.len().div_ceil(ENTRIES_PER_PAGE);
+                                let projected_index_bytes =
+                                    page_count.saturating_mul(std::mem::size_of::<KeyDigest>());
+                                let max_index_bytes =
+                                    self.budget.capacity().saturating_sub(AGGREGATE_ENTRY_BYTES);
+                                let fence_keys: Vec<KeyDigest> =
+                                    if projected_index_bytes <= max_index_bytes {
+                                        entries
+                                            .iter()
+                                            .step_by(ENTRIES_PER_PAGE)
+                                            .map(|(digest, _)| *digest)
+                                            .collect()
+                                    } else {
+                                        Vec::new()
+                                    };
                                 Ok((file, count, fence_keys))
                             }
                             Err(err) => {
@@ -703,6 +755,7 @@ impl AggregateStore {
             .inner
             .lock()
             .map_err(|_| Error::bug("aggregate store lock poisoned"))?;
+        spill_guard.active = false;
 
         match spill_result {
             Ok((file, count, fence_keys)) => {
