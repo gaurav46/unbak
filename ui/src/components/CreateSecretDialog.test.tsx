@@ -1577,7 +1577,9 @@ describe('CreateSecretDialog active KEK discovery and secret preservation', () =
 
       // Test Reference verifies against POST /api/keys/validate-external-ref.
       await user.click(within(dialog).getByRole('button', { name: /test reference/i }));
-      expect(await within(dialog).findByText(/reference verified and reachable/i)).toBeInTheDocument();
+      expect(
+        await within(dialog).findByText(/reference verified and reachable/i),
+      ).toBeInTheDocument();
       expect(capturedValidateBodies).toHaveLength(1);
       expect(capturedValidateBodies[0]).toEqual({
         storage_backend: 'aws_secrets_manager',

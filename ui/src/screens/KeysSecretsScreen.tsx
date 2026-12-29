@@ -263,10 +263,7 @@ export function KeysSecretsScreen({
 
   const normalizedSearch = searchQuery.trim().toLowerCase();
   const hasActiveFilters =
-    normalizedSearch.length > 0 ||
-    purposeFilter !== 'all' ||
-    backendFilter !== 'all' ||
-    unusedOnly;
+    normalizedSearch.length > 0 || purposeFilter !== 'all' || backendFilter !== 'all' || unusedOnly;
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const armFilterClearFocus = useDismissFocusRestore({

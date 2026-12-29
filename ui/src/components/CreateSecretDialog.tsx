@@ -615,7 +615,10 @@ export function CreateSecretDialog({
               }`}
             >
               {validationResult.valid ? (
-                <CircleCheck className="h-4 w-4 shrink-0 text-emerald-600 mt-0.5" aria-hidden="true" />
+                <CircleCheck
+                  className="h-4 w-4 shrink-0 text-emerald-600 mt-0.5"
+                  aria-hidden="true"
+                />
               ) : (
                 <TriangleExclamationPoint
                   className="h-4 w-4 shrink-0 text-amber-600 mt-0.5"

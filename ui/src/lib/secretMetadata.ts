@@ -415,9 +415,7 @@ export function getSecretBackendBadgeClass(
   return SECRET_BACKEND_BY_VALUE.get(backend)?.badgeClass ?? DEFAULT_BADGE_CLASS;
 }
 
-export function getSecretBackendMetadata(
-  backend: SecretStorageBackend,
-): SecretBackendMetadata {
+export function getSecretBackendMetadata(backend: SecretStorageBackend): SecretBackendMetadata {
   return SECRET_BACKEND_BY_VALUE.get(backend) ?? INTERNAL_ENVELOPE_BACKEND;
 }
 
