@@ -96,7 +96,7 @@ use crate::models::{
     MAX_RETRY_MAX_DELAY_SECS, MAX_SCHEDULE_LABEL_LEN, MAX_TAGS_PER_PIPELINE,
     MIN_PRE_RUN_FRESHNESS_LIMIT_SECS, MIN_RETRY_BACKOFF_MULTIPLIER, MIN_RETRY_INITIAL_DELAY_SECS,
     MIN_RETRY_MAX_ATTEMPTS, NotificationChannel, NotificationChannelKind, NotificationDelivery,
-    PASSWORD_RESET_EXPIRY_SECS, PIPELINE_EXPORT_VERSION, PartitionAttemptInterval,
+    OidcUserUpsert, PASSWORD_RESET_EXPIRY_SECS, PIPELINE_EXPORT_VERSION, PartitionAttemptInterval,
     PartitionAttemptOutcome, PartitionStatus, Permission, PermissionEffect, PermissionOverride,
     Pipeline, PipelineExport, PipelineExportConfig, PipelineExportReferences, PipelineExportTagRef,
     PipelineFailureAlert, PipelineHealthCounts, PipelineHealthItem, PipelineHealthRunOutcome,
@@ -130,12 +130,13 @@ use crate::models::{
     UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
     UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
     UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
-    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UsageExportResult, UsageExportRow,
-    UsageSummaryResponse, UserInvitation, UserProfile, ValidateExternalSecretRefRequest,
-    ValidateExternalSecretRefResponse, ValidateInvitationResponse, ValidatePasswordResetResponse,
-    WorkerActivityKind, WorkerFleetStatus, WorkerFleetSummary, WorkerFleetTransition,
-    WorkerHealthStatus, WorkerMemoryTelemetry, WorkerStatus,
-    WorkspacePipelineHealthSummaryResponse, WorkspaceSmtpSettings,
+    UpdateWorkspaceSignupSettingsRequest, UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest,
+    UsageExportResult, UsageExportRow, UsageSummaryResponse, UserInvitation, UserProfile,
+    ValidateExternalSecretRefRequest, ValidateExternalSecretRefResponse,
+    ValidateInvitationResponse, ValidatePasswordResetResponse, WorkerActivityKind,
+    WorkerFleetStatus, WorkerFleetSummary, WorkerFleetTransition, WorkerHealthStatus,
+    WorkerMemoryTelemetry, WorkerStatus, WorkspacePipelineHealthSummaryResponse,
+    WorkspaceSignupSettings, WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
 use crate::privacy::{is_sensitive_label, resolve_recommended_action};
@@ -154,11 +155,12 @@ use crate::store::{
     DEFAULT_RUN_LOGS_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT, DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT,
     DIAGNOSTIC_RUN_LOG_TTL_HOURS, MAX_ACTIVE_API_TOKENS_PER_USER, MAX_AUDIT_EXPORT_LIMIT,
     MAX_AUDIT_PAGE_LIMIT, MAX_CLASSIFICATIONS_PAGE_LIMIT, MAX_CUSTOM_RULE_PACKS,
-    MAX_CUSTOM_TRANSFORM_PRESETS, MAX_NOTIFICATION_CHANNELS, MAX_NOTIFICATION_DELIVERIES,
-    MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES, MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES,
-    MAX_PIPELINE_SYNC_SUMMARY_LIMIT, MAX_PIPELINE_TIMELINE_LIMIT,
-    MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER, MAX_RUN_LOG_BATCH_BYTES, MAX_RUN_LOG_BATCH_ENTRIES,
-    MAX_RUN_LOG_BYTES_PER_RUN, MAX_RUN_LOGS_PAGE_LIMIT, MAX_RUN_LOGS_PER_RUN, MAX_RUNS_PAGE_LIMIT,
+    MAX_CUSTOM_TRANSFORM_PRESETS, MAX_DISPLAY_NAME_LEN, MAX_NOTIFICATION_CHANNELS,
+    MAX_NOTIFICATION_DELIVERIES, MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES,
+    MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES, MAX_PIPELINE_SYNC_SUMMARY_LIMIT,
+    MAX_PIPELINE_TIMELINE_LIMIT, MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER,
+    MAX_RUN_LOG_BATCH_BYTES, MAX_RUN_LOG_BATCH_ENTRIES, MAX_RUN_LOG_BYTES_PER_RUN,
+    MAX_RUN_LOGS_PAGE_LIMIT, MAX_RUN_LOGS_PER_RUN, MAX_RUNS_PAGE_LIMIT,
     MAX_SCHEMA_CHANGES_PAGE_LIMIT, MAX_TRACKED_WORKERS, MAX_TRANSFORM_PRESET_NAME_LEN,
     MAX_USAGE_EXPORT_LIMIT, MetadataStore, NewUser, NormalizedUsageQueryParams,
     NotificationRoutingSnapshot, NotificationRoutingSubscription, PasswordChangeRevocations,
@@ -169,12 +171,13 @@ use crate::store::{
     WORKER_ONLINE_THRESHOLD_SECS, WORKER_STALE_THRESHOLD_SECS,
     allowed_credential_secret_purposes_for_target, apply_preset_params_preserving_consistent_with,
     builtin_classification_rule_packs, builtin_transform_presets, compute_schema_drift,
-    connector_supports_ssh_tunnel, extract_secret_target_binding, extract_tls_client_secret_id,
-    forbidden_actions_for_column, format_schema_drift_warning, has_full_admin_permissions,
-    hash_policy_definition, is_allowed_credential_secret_purpose_for_target,
-    is_allowed_smtp_secret_purpose, is_allowed_ssh_tunnel_secret_purpose,
-    is_allowed_tls_client_secret_purpose, is_allowed_webhook_secret_purpose,
-    is_builtin_rule_pack_id, is_builtin_transform_preset_id, is_builtin_transform_preset_name,
+    connector_supports_ssh_tunnel, email_domain, extract_secret_target_binding,
+    extract_tls_client_secret_id, forbidden_actions_for_column, format_schema_drift_warning,
+    has_full_admin_permissions, hash_policy_definition,
+    is_allowed_credential_secret_purpose_for_target, is_allowed_smtp_secret_purpose,
+    is_allowed_ssh_tunnel_secret_purpose, is_allowed_tls_client_secret_purpose,
+    is_allowed_webhook_secret_purpose, is_builtin_rule_pack_id, is_builtin_transform_preset_id,
+    is_builtin_transform_preset_name, is_high_risk_signup_role,
     is_selectable_connector_secret_purpose, is_server_generated_secret_purpose,
     parse_ssh_tunnel_config, policy_definition_references_change, reject_credential_keys_in_config,
     render_duckdb_views_sql, sanitize_client_ip, sanitize_error_detail,
@@ -187,8 +190,8 @@ use crate::store::{
     validate_notification_payload_properties, validate_notification_pipeline_ids,
     validate_notification_webhook_url, validate_object_store_url, validate_password_strength,
     validate_policy_definition_with_lookup, validate_role_slug,
-    validate_rule_pack_preset_references, validate_smtp_host, validate_smtp_port,
-    validate_smtp_username, validate_username,
+    validate_rule_pack_preset_references, validate_signup_allowed_domains, validate_smtp_host,
+    validate_smtp_port, validate_smtp_username, validate_username,
 };
 
 type TransformPresetConfigSnapshot = (ColumnAction, Option<String>, Option<TransformParams>);
@@ -2408,6 +2411,64 @@ fn sanitize_discovery_error_detail(raw: &str) -> String {
     }
 }
 
+fn derive_unique_oidc_username(
+    state: &StoreInner,
+    preferred_username: Option<&str>,
+    email: Option<&str>,
+    issuer: &str,
+    subject: &str,
+) -> String {
+    let raw_candidate = preferred_username
+        .or_else(|| email.and_then(|e| e.split('@').next()))
+        .unwrap_or(subject);
+    let mut sanitized: String = raw_candidate
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    while sanitized.len() > 56 {
+        sanitized.pop();
+    }
+    if sanitized.len() < 2 {
+        let mut hasher = Sha256::new();
+        hasher.update(issuer.as_bytes());
+        hasher.update(b":");
+        hasher.update(subject.as_bytes());
+        let digest = hex::encode(hasher.finalize());
+        sanitized = format!("sso_{}", &digest[..12]);
+    }
+
+    let exists = |candidate: &str| {
+        state
+            .users
+            .values()
+            .any(|u| u.username.eq_ignore_ascii_case(candidate))
+    };
+    if !exists(&sanitized) {
+        return sanitized;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(issuer.as_bytes());
+    hasher.update(b":");
+    hasher.update(subject.as_bytes());
+    let suffix = hex::encode(hasher.finalize());
+    let base = if sanitized.len() > 54 {
+        &sanitized[..54]
+    } else {
+        sanitized.as_str()
+    };
+    let with_hash = format!("{base}_{}", &suffix[..8]);
+    if !exists(&with_hash) {
+        return with_hash;
+    }
+    format!("sso_{}", Uuid::new_v4().simple())
+}
+
 struct StoredUser {
     id: Uuid,
     username: String,
@@ -2418,6 +2479,8 @@ struct StoredUser {
     active: bool,
     created_at: Timestamp,
     password_hash: ZeroizingSecret,
+    oidc_subject: Option<(String, String)>,
+    is_service_account: bool,
 }
 
 const INVITE_TOKEN_PREFIX: &str = "unbak_inv_";
@@ -4057,6 +4120,7 @@ struct StoreInner {
     role_ids_by_name: HashMap<String, Uuid>,
     users: BTreeMap<Uuid, StoredUser>,
     users_by_role: HashMap<String, HashSet<Uuid>>,
+    users_by_oidc_subject: HashMap<(String, String), Uuid>,
     user_invitations: BTreeMap<Uuid, StoredUserInvitation>,
     password_resets: BTreeMap<Uuid, StoredPasswordReset>,
     tokens_by_hash: HashMap<TokenHashKey, StoredToken>,
@@ -4144,6 +4208,7 @@ struct StoreInner {
     notification_channels: BTreeMap<Uuid, NotificationChannel>,
     smtp_settings: WorkspaceSmtpSettings,
     runtime_setting_overrides: BTreeMap<String, RuntimeEnvironmentSettingOverride>,
+    signup_settings: WorkspaceSignupSettings,
 }
 
 #[derive(Debug, Default)]
@@ -4532,6 +4597,7 @@ impl StoreInner {
             role_ids_by_name,
             users: BTreeMap::new(),
             users_by_role: HashMap::new(),
+            users_by_oidc_subject: HashMap::new(),
             user_invitations: BTreeMap::new(),
             password_resets: BTreeMap::new(),
             tokens_by_hash: HashMap::new(),
@@ -4619,6 +4685,7 @@ impl StoreInner {
             notification_channels: BTreeMap::new(),
             smtp_settings: WorkspaceSmtpSettings::default(),
             runtime_setting_overrides: BTreeMap::new(),
+            signup_settings: WorkspaceSignupSettings::default(),
         }
     }
 
@@ -4918,12 +4985,18 @@ impl StoreInner {
 
     fn insert_user(&mut self, user: StoredUser) {
         self.index_user_roles(user.id, &user.roles);
+        if let Some(ref key) = user.oidc_subject {
+            self.users_by_oidc_subject.insert(key.clone(), user.id);
+        }
         self.users.insert(user.id, user);
     }
 
     fn remove_user(&mut self, user_id: Uuid) -> Option<StoredUser> {
         let removed = self.users.remove(&user_id)?;
         self.unindex_user_roles(user_id, &removed.roles);
+        if let Some(ref key) = removed.oidc_subject {
+            self.users_by_oidc_subject.remove(key);
+        }
         Some(removed)
     }
 
@@ -10795,6 +10868,59 @@ impl InMemoryStore {
             updated_at: Some(now),
         };
         guard.smtp_settings = settings.clone();
+        Ok(settings)
+    }
+
+    /// Configure the workspace self-service signup policy during server startup (CLI flags /
+    /// environment variables). Validates allowed domains and enforces the read-only `viewer`
+    /// default role while self-service signup does not require email verification.
+    ///
+    /// # Errors
+    /// Returns [`ServerError::Validation`] if any domain is invalid, if `enabled` is `true` with
+    /// an empty domain allowlist, or if `default_role` does not exist or is not `viewer`.
+    pub async fn configure_startup_signup_settings(
+        &self,
+        enabled: bool,
+        allowed_domains: Vec<String>,
+        default_role: Option<&str>,
+    ) -> Result<WorkspaceSignupSettings> {
+        let normalized_domains = validate_signup_allowed_domains(&allowed_domains)?;
+        if enabled && normalized_domains.is_empty() {
+            return Err(ServerError::Validation(
+                "at least one allowed email domain is required when self-service signup is enabled"
+                    .to_owned(),
+            ));
+        }
+        let requested_role = default_role
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(Role::Viewer.as_str())
+            .to_owned();
+
+        let mut guard = self.write()?;
+        let role_record = guard
+            .roles
+            .values()
+            .find(|r| r.name == requested_role)
+            .ok_or_else(|| {
+                ServerError::Validation(format!(
+                    "default signup role `{requested_role}` does not exist"
+                ))
+            })?;
+        if is_high_risk_signup_role(&role_record.name, &role_record.permissions)
+            || role_record.name != Role::Viewer.as_str()
+        {
+            return Err(ServerError::Validation(format!(
+                "role `{requested_role}` cannot be used as the default self-service signup role; only read-only `viewer` is permitted without email verification"
+            )));
+        }
+        let settings = WorkspaceSignupSettings {
+            enabled,
+            allowed_domains: normalized_domains,
+            default_role: role_record.name.clone(),
+            updated_at: Some(Timestamp::now()),
+        };
+        guard.signup_settings = settings.clone();
         Ok(settings)
     }
 
@@ -16785,10 +16911,93 @@ impl MetadataStore for InMemoryStore {
             active: true,
             created_at: Timestamp::now(),
             password_hash: secret_string(user.password_hash),
+            oidc_subject: None,
+            is_service_account: false,
         };
         let profile = guard.user_profile(&stored);
         guard.insert_user(stored);
         Ok(profile)
+    }
+
+    async fn upsert_oidc_user(&self, input: OidcUserUpsert) -> Result<UserProfile> {
+        let mut guard = self.write()?;
+        let validated_roles = guard.validate_roles_exist(&input.roles)?;
+        let key = (input.issuer.clone(), input.subject.clone());
+
+        if let Some(&existing_id) = guard.users_by_oidc_subject.get(&key) {
+            let old_roles = {
+                let existing = guard.users.get_mut(&existing_id).ok_or_else(|| {
+                    ServerError::Internal("OIDC user index out of sync with user table".to_owned())
+                })?;
+                if !existing.active {
+                    return Err(ServerError::Unauthorized(
+                        "user account is deactivated".to_owned(),
+                    ));
+                }
+                let prev = existing.roles.clone();
+                existing.roles = validated_roles;
+                if !input.display_name.trim().is_empty() {
+                    existing.display_name = input.display_name.trim().to_owned();
+                }
+                if let Some(ref email) = input.email {
+                    existing.email = Some(email.trim().to_owned());
+                }
+                prev
+            };
+            guard.reindex_user_roles(existing_id, &old_roles);
+            let updated = guard.users.get(&existing_id).ok_or_else(|| {
+                ServerError::Internal("OIDC user vanished during role sync".to_owned())
+            })?;
+            return Ok(guard.user_profile(updated));
+        }
+
+        let username = derive_unique_oidc_username(
+            &guard,
+            input.preferred_username.as_deref(),
+            input.email.as_deref(),
+            &input.issuer,
+            &input.subject,
+        );
+        // Generate an unmatchable non-PHC sentinel so local Argon2id password login can never succeed
+        // for an OIDC-provisioned account.
+        let unmatchable_hash = format!("oidc-only:{}", Uuid::new_v4());
+        let stored = StoredUser {
+            id: Uuid::new_v4(),
+            username,
+            display_name: input.display_name.trim().to_owned(),
+            email: input.email.map(|e| e.trim().to_owned()),
+            roles: validated_roles,
+            permission_overrides: Vec::new(),
+            active: true,
+            created_at: Timestamp::now(),
+            password_hash: secret_string(unmatchable_hash),
+            oidc_subject: Some(key),
+            is_service_account: false,
+        };
+        let profile = guard.user_profile(&stored);
+        guard.insert_user(stored);
+        Ok(profile)
+    }
+
+    async fn mark_service_account(&self, user_id: Uuid) -> Result<()> {
+        let mut guard = self.write()?;
+        let user = guard
+            .users
+            .get_mut(&user_id)
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "user",
+                id: user_id.to_string(),
+            })?;
+        user.is_service_account = true;
+        Ok(())
+    }
+
+    async fn is_service_account_username(&self, username: &str) -> Result<bool> {
+        let guard = self.read()?;
+        Ok(guard
+            .users
+            .values()
+            .any(|u| u.username == username && u.active && u.is_service_account))
     }
 
     async fn authenticate_password(
@@ -30435,6 +30644,8 @@ impl MetadataStore for InMemoryStore {
                 active: true,
                 created_at: Timestamp::now(),
                 password_hash: secret_string(password_hash),
+                oidc_subject: None,
+                is_service_account: false,
             };
             let profile = guard.user_profile(&stored);
             let high_risk = profile.permissions.iter().any(|p| p.is_high_risk());
@@ -30817,6 +31028,8 @@ impl MetadataStore for InMemoryStore {
                     active: true,
                     created_at: now,
                     password_hash: secret_string(password_hash),
+                    oidc_subject: None,
+                    is_service_account: false,
                 };
                 let profile = guard.user_profile(&stored);
                 let high_risk = profile.permissions.iter().any(|p| p.is_high_risk());
@@ -31656,6 +31869,13 @@ impl MetadataStore for InMemoryStore {
                     newly_granted_high_risk = next_perms
                         .iter()
                         .any(|p| p.is_high_risk() && !prev_perms.contains(p));
+                    if role_name == guard.signup_settings.default_role
+                        && is_high_risk_signup_role(&role_name, &next_perms)
+                    {
+                        return Err(ServerError::Conflict(format!(
+                            "role `{role_name}` is configured as the default self-service signup role and cannot be granted high-risk permissions; select a different default signup role first"
+                        )));
+                    }
 
                     if let Some(role) = guard.roles.get_mut(&role_id) {
                         role.permissions = next_perms;
@@ -31726,6 +31946,11 @@ impl MetadataStore for InMemoryStore {
                 if built_in {
                     return Err(ServerError::Conflict(format!(
                         "built-in role `{role_name}` cannot be deleted"
+                    )));
+                }
+                if role_name == guard.signup_settings.default_role {
+                    return Err(ServerError::Conflict(format!(
+                        "role `{role_name}` is configured as the default self-service signup role; select a different default signup role before deleting"
                     )));
                 }
 
@@ -32265,6 +32490,213 @@ impl MetadataStore for InMemoryStore {
                 .await
                 .map_err(map_key_error),
         }
+    }
+
+    async fn get_signup_settings(&self) -> Result<WorkspaceSignupSettings> {
+        let guard = self.read()?;
+        Ok(guard.signup_settings.clone())
+    }
+
+    async fn update_signup_settings(
+        &self,
+        actor: &AuthUser,
+        req: UpdateWorkspaceSignupSettingsRequest,
+    ) -> Result<WorkspaceSignupSettings> {
+        let normalized_domains = validate_signup_allowed_domains(&req.allowed_domains)?;
+        if req.enabled && normalized_domains.is_empty() {
+            return Err(ServerError::Validation(
+                "at least one allowed email domain is required when self-service signup is enabled"
+                    .to_owned(),
+            ));
+        }
+        let requested_role = req.default_role.trim().to_owned();
+        if requested_role.is_empty() {
+            return Err(ServerError::Validation(
+                "default_role must be non-empty".to_owned(),
+            ));
+        }
+
+        self.audited_write(|guard| {
+            let _ = guard.actor_effective_state(actor, Permission::UsersManage)?;
+            let role_record = guard
+                .roles
+                .values()
+                .find(|r| r.name == requested_role)
+                .ok_or_else(|| {
+                    ServerError::Validation(format!(
+                        "default signup role `{requested_role}` does not exist"
+                    ))
+                })?;
+            if is_high_risk_signup_role(&role_record.name, &role_record.permissions)
+                || role_record.name != Role::Viewer.as_str()
+            {
+                return Err(ServerError::Validation(format!(
+                    "role `{requested_role}` cannot be assigned as the default self-service signup role; only read-only `viewer` is permitted without email verification"
+                )));
+            }
+            let now = Timestamp::now();
+            let updated = WorkspaceSignupSettings {
+                enabled: req.enabled,
+                allowed_domains: normalized_domains,
+                default_role: role_record.name.clone(),
+                updated_at: Some(now),
+            };
+            guard.signup_settings = updated.clone();
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "settings.signup.update".to_owned(),
+                resource_kind: "signup_settings".to_owned(),
+                resource_id: "workspace".to_owned(),
+                metadata: json!({
+                    "enabled": updated.enabled,
+                    "allowed_domains": updated.allowed_domains,
+                    "default_role": updated.default_role,
+                }),
+                ..Default::default()
+            };
+            Ok((updated, audit_event))
+        })
+        .await
+    }
+
+    async fn signup_user(
+        &self,
+        username: String,
+        display_name: String,
+        email: String,
+        password_hash: String,
+        pqc_transport: &str,
+        device: &str,
+    ) -> Result<LoginResponse> {
+        let trimmed_user = username.trim().to_owned();
+        validate_username(&trimmed_user)?;
+        let trimmed_display = display_name.trim().to_owned();
+        if trimmed_display.is_empty() {
+            return Err(ServerError::Validation(
+                "display_name must be non-empty".to_owned(),
+            ));
+        }
+        if trimmed_display.len() > MAX_DISPLAY_NAME_LEN {
+            return Err(ServerError::Validation(format!(
+                "display_name must be at most {MAX_DISPLAY_NAME_LEN} bytes"
+            )));
+        }
+        let normalized_email = validate_email_address(&email, "email")?;
+        let domain = email_domain(&normalized_email).ok_or_else(|| {
+            ServerError::Validation("email must include a valid domain".to_owned())
+        })?;
+        let now = Timestamp::now();
+
+        let profile = self
+            .audited_write(|guard| {
+                if !guard.signup_settings.enabled {
+                    return Err(ServerError::Forbidden(
+                        "Self-service registration is currently disabled. Contact a workspace administrator for an invitation."
+                            .to_owned(),
+                    ));
+                }
+                if !guard
+                    .signup_settings
+                    .allowed_domains
+                    .iter()
+                    .any(|allowed| allowed == &domain)
+                {
+                    return Err(ServerError::Forbidden(
+                        "Self-service registration could not be completed for the supplied details. Contact a workspace administrator for an invitation."
+                            .to_owned(),
+                    ));
+                }
+                let default_role_name = guard.signup_settings.default_role.clone();
+                let role_record = guard
+                    .roles
+                    .values()
+                    .find(|r| r.name == default_role_name)
+                    .ok_or_else(|| {
+                        ServerError::Internal(
+                            "configured default signup role no longer exists".to_owned(),
+                        )
+                    })?;
+                if is_high_risk_signup_role(&role_record.name, &role_record.permissions)
+                    || role_record.name != Role::Viewer.as_str()
+                {
+                    return Err(ServerError::Forbidden(
+                        "Self-service registration is unavailable because the configured default role is not permitted."
+                            .to_owned(),
+                    ));
+                }
+                if guard.users.values().any(|u| {
+                    u.username.eq_ignore_ascii_case(&trimmed_user)
+                        || u.email
+                            .as_deref()
+                            .is_some_and(|e| e.eq_ignore_ascii_case(&normalized_email))
+                }) {
+                    return Err(ServerError::Forbidden(
+                        "Self-service registration could not be completed for the supplied details. Contact a workspace administrator for an invitation."
+                            .to_owned(),
+                    ));
+                }
+
+                let user_id = Uuid::new_v4();
+                let stored = StoredUser {
+                    id: user_id,
+                    username: trimmed_user.clone(),
+                    display_name: trimmed_display.clone(),
+                    email: Some(normalized_email.clone()),
+                    roles: vec![default_role_name.clone()],
+                    permission_overrides: Vec::new(),
+                    active: true,
+                    created_at: now,
+                    password_hash: secret_string(password_hash),
+                    oidc_subject: None,
+                    is_service_account: false,
+                };
+                let profile = guard.user_profile(&stored);
+                guard.insert_user(stored);
+
+                let audit_event = AuditEvent {
+                    actor_id: Some(user_id),
+                    actor_role: default_role_name,
+                    action: "user.signup".to_owned(),
+                    resource_kind: "user".to_owned(),
+                    resource_id: user_id.to_string(),
+                    metadata: json!({
+                        "user_id": user_id,
+                        "username": profile.username,
+                        "email_domain": domain,
+                        "roles": profile.roles,
+                        "transport_crypto": pqc_transport,
+                        "high_risk": false,
+                    }),
+                    ..Default::default()
+                };
+                Ok((profile, audit_event))
+            })
+            .await?;
+
+        let expires_at = now
+            .checked_add(SignedDuration::from_hours(8))
+            .map_err(|_| ServerError::Internal("session expiry timestamp overflow".to_owned()))?;
+        let token = self
+            .mint_pqc_session_token_with_metadata(
+                profile.id,
+                "self-signup",
+                expires_at,
+                SessionClientMetadata {
+                    user_agent: Some(device.to_owned()),
+                    client_ip: None,
+                },
+            )
+            .await?;
+
+        Ok(LoginResponse {
+            access_token: token.expose_secret().as_str().to_owned(),
+            token_type: "Bearer".to_owned(),
+            expires_at,
+            pqc_transport: pqc_transport.to_owned(),
+            token_signature_algorithm: PQC_SIG_ALGORITHM.to_owned(),
+            user: profile,
+        })
     }
 
     async fn get_smtp_settings(&self) -> Result<WorkspaceSmtpSettings> {
@@ -65661,6 +66093,8 @@ mod tests {
                         permission_overrides: Vec::new(),
                         active: true,
                         created_at: base_ts,
+                        oidc_subject: None,
+                        is_service_account: false,
                     },
                 );
             }

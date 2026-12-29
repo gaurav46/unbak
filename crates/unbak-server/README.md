@@ -172,7 +172,7 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     challenges are immediately invalidated.
   - `POST /api/auth/login`, `POST /api/auth/change-password`,
     `POST /api/invitations/{token}/accept`, `POST /api/auth/password-reset/{token}/confirm`,
-    `POST /api/users`, `POST /api/users/{id}/reset-password`,
+    `POST /api/auth/signup`, `POST /api/users`, `POST /api/users/{id}/reset-password`,
     `POST /api/keys` (`pqc_encrypted_secret`), and
     `PATCH /api/keys/{id}` (`pqc_encrypted_secret`) require `PqcEncryptedEnvelope.challenge` and
     bind it into AAD as `<op>:<principal>:<challenge>` (`auth.login:<username>:<challenge>`,
@@ -180,6 +180,7 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     `auth.change-password.new:<user_id>:<challenge>`,
     `auth.invite.accept:<invitation_id>:<challenge>`,
     `auth.password-reset.confirm:<reset_id>:<challenge>`,
+    `auth.signup:<username>:<challenge>`,
     `users.create:<username>:<challenge>`,
     `users.reset-password:<user_id>:<challenge>`, `keys.create:<name>:<purpose>:<challenge>`,
     `keys.update:<secret_id>:<purpose>:<challenge>`). Each

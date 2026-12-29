@@ -46,6 +46,14 @@ const PasswordResetScreen = lazyWithRetry(
   { id: 'password-reset' },
 );
 
+const OidcCallbackScreen = lazyWithRetry(
+  () =>
+    import('./screens/OidcCallbackScreen').then((m) => ({
+      default: m.OidcCallbackScreen,
+    })),
+  { id: 'oidc-callback' },
+);
+
 export interface AppProps {
   initialScreen?: ScreenId;
   /** Pre-authenticated session (tests only); without it the login screen is shown. */
@@ -92,7 +100,7 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
     resolveInitialRoute(defaultScreen),
   );
   const [publicRoute, setPublicRoute] = useState<PublicAuthRoute>(() =>
-    parsePublicAuthRoute(window.location.pathname),
+    parsePublicAuthRoute(window.location.pathname, window.location.search),
   );
   const [preservePublicRouteOnSignOut, setPreservePublicRouteOnSignOut] = useState(false);
   const [focusSignInHeading, setFocusSignInHeading] = useState(false);
@@ -104,7 +112,10 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
 
   useEffect(() => {
     const onPopState = () => {
-      const nextPublicRoute = parsePublicAuthRoute(window.location.pathname);
+      const nextPublicRoute = parsePublicAuthRoute(
+        window.location.pathname,
+        window.location.search,
+      );
       if (nextPublicRoute !== null) {
         setFocusSignInHeading(false);
       }
@@ -227,7 +238,9 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
       ? 'Activate account'
       : publicRoute?.kind === 'password-reset'
         ? 'Reset password'
-        : 'Sign in';
+        : publicRoute?.kind === 'oidc-callback'
+          ? 'Single Sign-On'
+          : 'Sign in';
   const currentView = user ? activeNav.label : publicViewLabel;
   const prevViewRef = useRef<string | null>(null);
   const prevAuthenticatedRef = useRef<boolean>(Boolean(user));
@@ -241,7 +254,9 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
             ? 'Signed out. Activate your unbak account'
             : publicRoute?.kind === 'password-reset'
               ? 'Signed out. Reset your password'
-              : 'Signed out. Sign in to unbak',
+              : publicRoute?.kind === 'oidc-callback'
+                ? 'Signed out. Completing Single Sign-On'
+                : 'Signed out. Sign in to unbak',
         );
       } else {
         announce(`Navigated to ${publicViewLabel}`);
@@ -258,7 +273,12 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
   }, [nextUserId]);
 
   const publicRouteKind = publicRoute?.kind ?? null;
-  const publicRouteToken = publicRoute?.token ?? null;
+  const publicRouteKey =
+    publicRoute === null
+      ? null
+      : publicRoute.kind === 'oidc-callback'
+        ? `${publicRoute.code ?? ''}:${publicRoute.error ?? ''}`
+        : publicRoute.token;
   useEffect(() => {
     return () => {
       if (nextUserId === null) {
@@ -266,12 +286,14 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
           InviteActivationScreen.resetIfFailed();
         } else if (publicRouteKind === 'password-reset') {
           PasswordResetScreen.resetIfFailed();
+        } else if (publicRouteKind === 'oidc-callback') {
+          OidcCallbackScreen.resetIfFailed();
         } else {
           LoginScreen.resetIfFailed();
         }
       }
     };
-  }, [publicRouteKind, publicRouteToken, nextUserId]);
+  }, [publicRouteKind, publicRouteKey, nextUserId]);
 
   if (!user) {
     if (publicRoute?.kind === 'invite') {
@@ -308,6 +330,29 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
         >
           <Suspense fallback={<ScreenLoadingFallback />}>
             <PasswordResetScreen token={publicRoute.token} onBackToSignIn={handleBackToSignIn} />
+          </Suspense>
+        </ErrorBoundary>
+      );
+    }
+    if (publicRoute?.kind === 'oidc-callback') {
+      return (
+        <ErrorBoundary
+          key={`oidc-callback:${publicRoute.code ?? ''}:${publicRoute.error ?? ''}`}
+          fullScreen
+          title="Unable to complete Single Sign-On."
+          description="This screen could not be loaded. Click Try again to retry."
+          onReset={() => {
+            OidcCallbackScreen.reset();
+          }}
+        >
+          <Suspense fallback={<ScreenLoadingFallback />}>
+            <OidcCallbackScreen
+              code={publicRoute.code}
+              returnTo={publicRoute.returnTo}
+              error={publicRoute.error}
+              onBackToSignIn={handleBackToSignIn}
+              onExchanged={handleInviteActivated}
+            />
           </Suspense>
         </ErrorBoundary>
       );

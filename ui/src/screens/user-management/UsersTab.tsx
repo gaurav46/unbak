@@ -78,6 +78,7 @@ import {
 } from '../../lib/dirtyGuard';
 import { formatTimestamp } from '../../lib/format';
 import { InviteUserForm, PendingInvitationsCard, type FreshInviteLink } from './InvitationsSection';
+import { SignupSettingsCard } from './SignupSettingsCard';
 import { validateEmailAddress, validateUsername } from './rbacValidation';
 import {
   ConcurrentUpdateBanner,
@@ -873,6 +874,13 @@ export function UsersTab({
           onResend={handleResendInvitation}
           onRevoke={handleRevokeInvitation}
           fallbackFocusRef={feedbackRef}
+        />
+
+        <SignupSettingsCard
+          roles={roles}
+          rolesLoading={rolesQuery.isLoading}
+          rolesError={rolesQuery.error}
+          permissions={permissions}
         />
 
         {/* Users List */}

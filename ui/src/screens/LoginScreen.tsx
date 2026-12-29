@@ -9,14 +9,22 @@ import {
 import {
   ArrowLeft,
   CircleCheck,
+  KeyRound,
   LoaderCircle,
   LogIn,
   Mail,
   Shield,
   TriangleExclamationPoint,
+  UserPlus,
 } from 'lucide-react';
-import { errorMessage } from '../api/client';
-import { usePasswordResetStatus, useRequestPasswordReset } from '../api/publicAuthHooks';
+import { buildApiUrl, errorMessage } from '../api/client';
+import {
+  useOidcStatus,
+  usePasswordResetStatus,
+  useRequestPasswordReset,
+  useSignup,
+  useSignupStatus,
+} from '../api/publicAuthHooks';
 import {
   ActionButton,
   FormErrorSummary,
@@ -35,11 +43,26 @@ import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { ThemeSwitcher } from '../components/ThemeSwitcher';
 import { useSession } from '../context/SessionContext';
 import { getUserPolicyDraftSummary, subscribePolicyDrafts } from '../lib/policyDraftStorage';
+import { serializeRoute } from '../lib/router';
 import { getScreenMeta, type ScreenId } from '../lib/screenMeta';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 import { MOCK_LOGIN_HINT } from '../mocks/loginHint';
+import { validateEmailAddress, validateUsername } from './user-management/rbacValidation';
 
 type ResetFeedback = { kind: 'accepted'; message: string } | { kind: 'rejected'; message: string };
+
+interface SignupFieldErrors {
+  displayName?: string;
+  email?: string;
+  username?: string;
+  password?: string;
+  confirmPassword?: string;
+}
+
+function deriveUsernameFromEmail(email: string): string {
+  const local = email.split('@')[0]?.trim().toLowerCase() ?? '';
+  return local.replace(/[^a-z0-9._-]/g, '').slice(0, 64);
+}
 
 export interface LoginScreenProps {
   /** Preserved destination screen to return to when the expired user signs back in. */
@@ -52,9 +75,14 @@ export function LoginScreen({
   preservedScreen = null,
   focusHeadingOnMount = false,
 }: LoginScreenProps) {
-  useDocumentTitle('Sign in');
-  const { login, sessionEndedReason, sessionEndKind, lastSignedInUserId, lastSignedInUsername } =
-    useSession();
+  const {
+    login,
+    activateSession,
+    sessionEndedReason,
+    sessionEndKind,
+    lastSignedInUserId,
+    lastSignedInUsername,
+  } = useSession();
   const isInvoluntaryExpiry = sessionEndKind === 'involuntary' && sessionEndedReason !== null;
   const expiredUsername = isInvoluntaryExpiry ? (lastSignedInUsername ?? '') : '';
   const [username, setUsername] = useState(expiredUsername);
@@ -63,21 +91,70 @@ export function LoginScreen({
   const [fieldErrors, setFieldErrors] = useState<{ username?: string; password?: string }>({});
   const [error, setError] = useState<string | null>(null);
   const [forgotPasswordOpen, setForgotPasswordOpen] = useState(false);
+  const [signupOpen, setSignupOpen] = useState(false);
   const [resetIdentifier, setResetIdentifier] = useState('');
   const [resetFieldError, setResetFieldError] = useState<string | undefined>(undefined);
   const [resetSubmitError, setResetSubmitError] = useState<string | null>(null);
   const [resetFeedback, setResetFeedback] = useState<ResetFeedback | null>(null);
+
+  const [signupDisplayName, setSignupDisplayName] = useState('');
+  const [signupEmail, setSignupEmail] = useState('');
+  const [signupUsername, setSignupUsername] = useState('');
+  const [signupUsernameTouched, setSignupUsernameTouched] = useState(false);
+  const [signupPassword, setSignupPassword] = useState('');
+  const [signupConfirmPassword, setSignupConfirmPassword] = useState('');
+  const [signupFieldErrors, setSignupFieldErrors] = useState<SignupFieldErrors>({});
+  const [signupSubmitError, setSignupSubmitError] = useState<string | null>(null);
+  const [signupPending, setSignupPending] = useState(false);
+
+  useDocumentTitle(signupOpen ? 'Create account' : 'Sign in');
+
   const mainRef = useRef<HTMLElement | null>(null);
   const headingRef = useRef<HTMLHeadingElement | null>(null);
   const usernameInputRef = useRef<HTMLInputElement | null>(null);
   const passwordInputRef = useRef<HTMLInputElement | null>(null);
+  const signupDisplayNameRef = useRef<HTMLInputElement | null>(null);
+  const createAccountButtonRef = useRef<HTMLButtonElement | null>(null);
   const resetHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const forgotPasswordButtonRef = useRef<HTMLButtonElement | null>(null);
   const prevForgotPasswordOpenRef = useRef(forgotPasswordOpen);
+  const prevSignupOpenRef = useRef(signupOpen);
 
-  const pqcStatus = usePqcKeyStatus({ onRecovered: () => setError(null) });
+  const pqcStatus = usePqcKeyStatus({
+    onRecovered: () => {
+      setError(null);
+      setSignupSubmitError(null);
+    },
+  });
+  const oidcStatusQuery = useOidcStatus();
+  const signupStatusQuery = useSignupStatus();
+  const signupMutation = useSignup();
   const resetStatusQuery = usePasswordResetStatus(forgotPasswordOpen);
   const requestPasswordReset = useRequestPasswordReset();
+
+  const oidcStatus = oidcStatusQuery.data;
+  const oidcEnabled = oidcStatus?.enabled ?? false;
+  const requireSsoAuth = Boolean(oidcEnabled && oidcStatus?.require_sso_auth);
+  const signupEnabled = !requireSsoAuth && signupStatusQuery.data?.enabled === true;
+  const ssoProviderLabel = oidcStatus?.provider_label?.trim() || null;
+  const ssoButtonLabel = ssoProviderLabel
+    ? `Sign in with SSO (${ssoProviderLabel})`
+    : 'Sign in with SSO';
+
+  const handleSsoSignIn = () => {
+    const preservedPath =
+      isInvoluntaryExpiry && preservedScreen
+        ? serializeRoute({ screen: preservedScreen, params: {} })
+        : window.location.pathname !== '/' && !window.location.pathname.startsWith('/auth/')
+          ? `${window.location.pathname}${window.location.search}`
+          : undefined;
+    const authorizeUrl = buildApiUrl(
+      '/auth/oidc/authorize',
+      undefined,
+      preservedPath ? { return_to: preservedPath } : undefined,
+    );
+    window.location.assign(authorizeUrl);
+  };
 
   const getDraftSnapshot = useCallback(
     () => (isInvoluntaryExpiry ? getUserPolicyDraftSummary(lastSignedInUserId) : ''),
@@ -113,6 +190,16 @@ export function LoginScreen({
     }
   }, [forgotPasswordOpen]);
 
+  useEffect(() => {
+    const wasOpen = prevSignupOpenRef.current;
+    prevSignupOpenRef.current = signupOpen;
+    if (!wasOpen && signupOpen) {
+      signupDisplayNameRef.current?.focus();
+    } else if (wasOpen && !signupOpen) {
+      createAccountButtonRef.current?.focus();
+    }
+  }, [signupOpen]);
+
   const canSubmit =
     pqcStatus.webCryptoAvailable && Boolean(pqcStatus.kemKey) && !pqcStatus.isOffline;
 
@@ -140,6 +227,74 @@ export function LoginScreen({
     } catch (err) {
       setError(errorMessage(err, 'Sign-in failed.'));
       setPending(false);
+      if (isServerDisconnectError(err)) {
+        await pqcStatus.refetchAfterDisconnect(err);
+      }
+    }
+  };
+
+  const handleSignupSubmit = async (event: SubmitEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const trimmedName = signupDisplayName.trim();
+    const trimmedEmail = signupEmail.trim();
+    const trimmedUser = signupUsername.trim();
+    const nextErrors: SignupFieldErrors = {};
+
+    if (!trimmedName) {
+      nextErrors.displayName = 'Full name is required.';
+    } else if (trimmedName.length > 128) {
+      nextErrors.displayName = 'Full name must be at most 128 characters.';
+    }
+    const emailErr = validateEmailAddress(trimmedEmail, { required: true });
+    if (emailErr) {
+      nextErrors.email = emailErr;
+    }
+    const userErr = validateUsername(trimmedUser);
+    if (userErr) {
+      nextErrors.username = userErr;
+    }
+    if (!signupPassword) {
+      nextErrors.password = 'Password is required.';
+    } else if (signupPassword.length < 8 || signupPassword.length > 256) {
+      nextErrors.password = 'Password must be between 8 and 256 characters.';
+    }
+    if (!signupConfirmPassword) {
+      nextErrors.confirmPassword = 'Confirm your password.';
+    } else if (signupPassword !== signupConfirmPassword) {
+      nextErrors.confirmPassword = 'Passwords do not match.';
+    }
+
+    if (Object.keys(nextErrors).length > 0) {
+      setSignupFieldErrors(nextErrors);
+      setSignupSubmitError(null);
+      if (nextErrors.displayName) focusFieldById('signup-display-name');
+      else if (nextErrors.email) focusFieldById('signup-email');
+      else if (nextErrors.username) focusFieldById('signup-username');
+      else if (nextErrors.password) focusFieldById('signup-password');
+      else if (nextErrors.confirmPassword) focusFieldById('signup-confirm-password');
+      return;
+    }
+    if (!canSubmit) return;
+
+    setSignupFieldErrors({});
+    setSignupSubmitError(null);
+    setSignupPending(true);
+    try {
+      const { sealChallengedPassword } = await import('../lib/pqcChallenge');
+      const pqcEncryptedPassword = await sealChallengedPassword({
+        aadPrefix: `auth.signup:${trimmedUser}`,
+        plaintext: signupPassword,
+      });
+      const response = await signupMutation.mutateAsync({
+        display_name: trimmedName,
+        email: trimmedEmail,
+        username: trimmedUser,
+        pqc_encrypted_password: pqcEncryptedPassword,
+      });
+      activateSession(response);
+    } catch (err) {
+      setSignupSubmitError(errorMessage(err, 'Account registration failed.'));
+      setSignupPending(false);
       if (isServerDisconnectError(err)) {
         await pqcStatus.refetchAfterDisconnect(err);
       }
@@ -182,7 +337,7 @@ export function LoginScreen({
       <div className="absolute right-4 top-4">
         <ThemeSwitcher />
       </div>
-      <div className="w-full max-w-sm space-y-4">
+      <div className={`w-full space-y-4 ${signupOpen ? 'max-w-md' : 'max-w-sm'}`}>
         <div className="flex items-center gap-3">
           <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-primary-container text-on-primary-container">
             <Shield className="h-5 w-5" aria-hidden="true" />
@@ -195,29 +350,37 @@ export function LoginScreen({
               tabIndex={-1}
               className="focus-ring-visible rounded-sm"
             >
-              Sign in to unbak
+              {signupOpen ? 'Create your unbak account' : 'Sign in to unbak'}
             </Heading>
             <p className="text-xs text-slate-500">Governance console</p>
           </div>
         </div>
 
         <PqcKeyStatusBanner
-          ariaLabel="Sign-in security status"
+          ariaLabel={signupOpen ? 'Registration security status' : 'Sign-in security status'}
           webCryptoAvailable={pqcStatus.webCryptoAvailable}
           isError={pqcStatus.isOffline}
           error={pqcStatus.offlineError}
           isRetrying={pqcStatus.isRetrying}
           onRetry={() => void pqcStatus.handleRetry()}
           kemKey={pqcStatus.kemKey}
-          readyLabel="Encrypted sign-in active"
-          loadingLabel="Preparing encrypted sign-in…"
+          readyLabel={signupOpen ? 'Encrypted registration active' : 'Encrypted sign-in active'}
+          loadingLabel={
+            signupOpen ? 'Preparing encrypted registration…' : 'Preparing encrypted sign-in…'
+          }
           showSecurityDetails
           detailsId="login-security-details"
-          retryReturnFocusRef={expiredUsername ? passwordInputRef : usernameInputRef}
+          retryReturnFocusRef={
+            signupOpen
+              ? signupDisplayNameRef
+              : expiredUsername
+                ? passwordInputRef
+                : usernameInputRef
+          }
           retryFallbackRef={mainRef}
         />
 
-        {sessionEndedReason && (
+        {sessionEndedReason && !signupOpen && (
           <section
             role="status"
             aria-live="polite"
@@ -248,7 +411,7 @@ export function LoginScreen({
           </section>
         )}
 
-        {forgotPasswordOpen ? (
+        {forgotPasswordOpen && !requireSsoAuth ? (
           <section
             aria-label="Reset password"
             className="rounded-xl border border-outline bg-white p-6 space-y-4"
@@ -384,45 +547,31 @@ export function LoginScreen({
               <span>Back to sign in</span>
             </button>
           </section>
-        ) : (
+        ) : signupOpen ? (
           <form
             noValidate
-            onSubmit={(e) => void handleSubmit(e)}
-            aria-label="Sign in"
+            onSubmit={(e) => void handleSignupSubmit(e)}
+            aria-label="Create account"
             className="rounded-xl border border-slate-200 bg-white p-6 space-y-4"
           >
-            <FormField id="login-username" label="Username" error={fieldErrors.username}>
+            <FormField
+              id="signup-display-name"
+              label="Full name"
+              error={signupFieldErrors.displayName}
+            >
               {(controlProps) => (
                 <TextInput
                   {...controlProps}
-                  ref={usernameInputRef}
+                  ref={signupDisplayNameRef}
                   type="text"
-                  autoComplete="username"
+                  autoComplete="name"
                   required
-                  value={username}
+                  placeholder="Maya Lin"
+                  value={signupDisplayName}
                   onChange={(e) => {
-                    setUsername(e.target.value);
-                    if (fieldErrors.username) {
-                      setFieldErrors((prev) => ({ ...prev, username: undefined }));
-                    }
-                  }}
-                  className="mt-1 w-full rounded-md px-3 py-2.5 text-sm"
-                />
-              )}
-            </FormField>
-            <FormField id="login-password" label="Password" error={fieldErrors.password}>
-              {(controlProps) => (
-                <TextInput
-                  {...controlProps}
-                  ref={passwordInputRef}
-                  type="password"
-                  autoComplete="current-password"
-                  required
-                  value={password}
-                  onChange={(e) => {
-                    setPassword(e.target.value);
-                    if (fieldErrors.password) {
-                      setFieldErrors((prev) => ({ ...prev, password: undefined }));
+                    setSignupDisplayName(e.target.value);
+                    if (signupFieldErrors.displayName) {
+                      setSignupFieldErrors((prev) => ({ ...prev, displayName: undefined }));
                     }
                   }}
                   className="mt-1 w-full rounded-md px-3 py-2.5 text-sm"
@@ -430,41 +579,266 @@ export function LoginScreen({
               )}
             </FormField>
 
-            <FormErrorSummary error={error} />
+            <FormField
+              id="signup-email"
+              label="Work email"
+              hint="Allowed corporate domains only"
+              error={signupFieldErrors.email}
+            >
+              {(controlProps) => (
+                <TextInput
+                  {...controlProps}
+                  type="email"
+                  autoComplete="email"
+                  required
+                  placeholder="maya.lin@acme.com"
+                  value={signupEmail}
+                  onChange={(e) => {
+                    const nextEmail = e.target.value;
+                    setSignupEmail(nextEmail);
+                    if (!signupUsernameTouched) {
+                      setSignupUsername(deriveUsernameFromEmail(nextEmail));
+                    }
+                    if (signupFieldErrors.email) {
+                      setSignupFieldErrors((prev) => ({ ...prev, email: undefined }));
+                    }
+                  }}
+                  className="mt-1 w-full rounded-md px-3 py-2.5 text-sm"
+                />
+              )}
+            </FormField>
+
+            <FormField id="signup-username" label="Username" error={signupFieldErrors.username}>
+              {(controlProps) => (
+                <TextInput
+                  {...controlProps}
+                  type="text"
+                  autoComplete="username"
+                  required
+                  placeholder="maya.lin"
+                  value={signupUsername}
+                  onChange={(e) => {
+                    setSignupUsername(e.target.value);
+                    setSignupUsernameTouched(true);
+                    if (signupFieldErrors.username) {
+                      setSignupFieldErrors((prev) => ({ ...prev, username: undefined }));
+                    }
+                  }}
+                  className="mt-1 w-full rounded-md px-3 py-2.5 font-mono text-sm"
+                />
+              )}
+            </FormField>
+
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <FormField id="signup-password" label="Password" error={signupFieldErrors.password}>
+                {(controlProps) => (
+                  <TextInput
+                    {...controlProps}
+                    type="password"
+                    autoComplete="new-password"
+                    required
+                    value={signupPassword}
+                    onChange={(e) => {
+                      setSignupPassword(e.target.value);
+                      if (signupFieldErrors.password) {
+                        setSignupFieldErrors((prev) => ({ ...prev, password: undefined }));
+                      }
+                    }}
+                    className="mt-1 w-full rounded-md px-3 py-2.5 text-sm"
+                  />
+                )}
+              </FormField>
+
+              <FormField
+                id="signup-confirm-password"
+                label="Confirm password"
+                error={signupFieldErrors.confirmPassword}
+              >
+                {(controlProps) => (
+                  <TextInput
+                    {...controlProps}
+                    type="password"
+                    autoComplete="new-password"
+                    required
+                    value={signupConfirmPassword}
+                    onChange={(e) => {
+                      setSignupConfirmPassword(e.target.value);
+                      if (signupFieldErrors.confirmPassword) {
+                        setSignupFieldErrors((prev) => ({ ...prev, confirmPassword: undefined }));
+                      }
+                    }}
+                    className="mt-1 w-full rounded-md px-3 py-2.5 text-sm"
+                  />
+                )}
+              </FormField>
+            </div>
+
+            <FormErrorSummary error={signupSubmitError} />
 
             <ActionButton
               type="submit"
               tone="primary"
-              pending={pending}
-              pendingLabel="Signing in…"
+              pending={signupPending}
+              pendingLabel="Creating account…"
               disabled={!canSubmit}
-              icon={<LogIn className="h-4 w-4" aria-hidden="true" />}
+              icon={<UserPlus className="h-4 w-4" aria-hidden="true" />}
               size="lg"
               className="w-full"
             >
-              Sign in
+              Create account &amp; sign in
             </ActionButton>
 
             <div className="flex justify-center pt-1">
               <button
-                ref={forgotPasswordButtonRef}
                 type="button"
                 onClick={() => {
-                  setForgotPasswordOpen(true);
-                  setResetIdentifier(username.trim());
-                  setResetFeedback(null);
-                  setResetSubmitError(null);
-                  setResetFieldError(undefined);
+                  setSignupOpen(false);
+                  setSignupFieldErrors({});
+                  setSignupSubmitError(null);
                 }}
-                className="focus-ring-visible rounded-md px-2 py-1 text-xs font-medium text-indigo-700 hover:underline"
+                className="focus-ring-visible inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium text-indigo-700 hover:underline"
               >
-                Forgot password?
+                <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Back to sign in</span>
               </button>
             </div>
           </form>
+        ) : (
+          <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
+            {oidcEnabled && (
+              <div className="space-y-2">
+                <ActionButton
+                  type="button"
+                  tone="primary"
+                  onClick={handleSsoSignIn}
+                  icon={<KeyRound className="h-4 w-4" aria-hidden="true" />}
+                  size="lg"
+                  className="w-full"
+                >
+                  {ssoButtonLabel}
+                </ActionButton>
+                <p className="text-center text-xs text-slate-500">
+                  Uses your corporate identity provider and MFA
+                </p>
+              </div>
+            )}
+
+            {requireSsoAuth ? (
+              <p className="border-t border-slate-200 pt-3 text-center text-xs text-slate-500">
+                Local password sign-in is disabled by your workspace SSO policy.
+              </p>
+            ) : (
+              <>
+                {oidcEnabled && (
+                  <div className="relative flex items-center py-1" aria-hidden="true">
+                    <div className="grow border-t border-slate-200" />
+                    <span className="mx-3 shrink-0 text-xs text-slate-500">
+                      or sign in with local credentials
+                    </span>
+                    <div className="grow border-t border-slate-200" />
+                  </div>
+                )}
+
+                <form
+                  noValidate
+                  onSubmit={(e) => void handleSubmit(e)}
+                  aria-label="Sign in"
+                  className="space-y-4"
+                >
+                  <FormField id="login-username" label="Username" error={fieldErrors.username}>
+                    {(controlProps) => (
+                      <TextInput
+                        {...controlProps}
+                        ref={usernameInputRef}
+                        type="text"
+                        autoComplete="username"
+                        required
+                        value={username}
+                        onChange={(e) => {
+                          setUsername(e.target.value);
+                          if (fieldErrors.username) {
+                            setFieldErrors((prev) => ({ ...prev, username: undefined }));
+                          }
+                        }}
+                        className="mt-1 w-full rounded-md px-3 py-2.5 text-sm"
+                      />
+                    )}
+                  </FormField>
+                  <FormField id="login-password" label="Password" error={fieldErrors.password}>
+                    {(controlProps) => (
+                      <TextInput
+                        {...controlProps}
+                        ref={passwordInputRef}
+                        type="password"
+                        autoComplete="current-password"
+                        required
+                        value={password}
+                        onChange={(e) => {
+                          setPassword(e.target.value);
+                          if (fieldErrors.password) {
+                            setFieldErrors((prev) => ({ ...prev, password: undefined }));
+                          }
+                        }}
+                        className="mt-1 w-full rounded-md px-3 py-2.5 text-sm"
+                      />
+                    )}
+                  </FormField>
+
+                  <FormErrorSummary error={error} />
+
+                  <ActionButton
+                    type="submit"
+                    tone={oidcEnabled ? 'outlined' : 'primary'}
+                    pending={pending}
+                    pendingLabel="Signing in…"
+                    disabled={!canSubmit}
+                    icon={<LogIn className="h-4 w-4" aria-hidden="true" />}
+                    size="lg"
+                    className="w-full"
+                  >
+                    Sign in
+                  </ActionButton>
+
+                  <div className="flex flex-wrap items-center justify-center gap-4 pt-1">
+                    {signupEnabled && (
+                      <button
+                        ref={createAccountButtonRef}
+                        type="button"
+                        onClick={() => {
+                          setSignupOpen(true);
+                          setForgotPasswordOpen(false);
+                          setError(null);
+                          setSignupFieldErrors({});
+                          setSignupSubmitError(null);
+                        }}
+                        className="focus-ring-visible rounded-md px-2 py-1 text-xs font-medium text-indigo-700 hover:underline"
+                      >
+                        Create account
+                      </button>
+                    )}
+                    <button
+                      ref={forgotPasswordButtonRef}
+                      type="button"
+                      onClick={() => {
+                        setForgotPasswordOpen(true);
+                        setSignupOpen(false);
+                        setResetIdentifier(username.trim());
+                        setResetFeedback(null);
+                        setResetSubmitError(null);
+                        setResetFieldError(undefined);
+                      }}
+                      className="focus-ring-visible rounded-md px-2 py-1 text-xs font-medium text-indigo-700 hover:underline"
+                    >
+                      Forgot password?
+                    </button>
+                  </div>
+                </form>
+              </>
+            )}
+          </div>
         )}
 
-        {MOCK_LOGIN_HINT && (
+        {MOCK_LOGIN_HINT && !signupOpen && (
           <p className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-600">
             {MOCK_LOGIN_HINT}
           </p>

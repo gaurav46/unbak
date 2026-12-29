@@ -1744,6 +1744,7 @@ async fn preview_schema_changes_for_draft_authoritative_rules_and_apply_parity()
             ColumnAction::Categorical,
             ColumnAction::Continuous,
             ColumnAction::EventTimestamps,
+            ColumnAction::Geo,
         ]
     );
 

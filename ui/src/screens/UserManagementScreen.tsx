@@ -7,6 +7,7 @@ import { Tabs, type TabItem } from '../components/Tabs';
 import { useCurrentUser, useSession } from '../context/SessionContext';
 import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
 import type { AccessTab } from '../lib/router';
+import { OidcStatusCard } from './user-management/OidcStatusCard';
 import { RolesTab } from './user-management/RolesTab';
 import { UsersTab } from './user-management/UsersTab';
 
@@ -107,15 +108,18 @@ export function UserManagementScreen({
               renderPanel={(tabId) => {
                 if (tabId === 'users' && canManageUsers) {
                   return (
-                    <UsersTab
-                      currentUserId={currentUser.id}
-                      callerPermissions={currentUser.permissions}
-                      permissions={permissions}
-                      selectedUserId={selectedUserId}
-                      onSelectUser={onSelectUser}
-                      onRegisterDirtyGuard={onRegisterDirtyGuard}
-                      onRequestNavigation={onRequestNavigation}
-                    />
+                    <div className="space-y-5">
+                      <UsersTab
+                        currentUserId={currentUser.id}
+                        callerPermissions={currentUser.permissions}
+                        permissions={permissions}
+                        selectedUserId={selectedUserId}
+                        onSelectUser={onSelectUser}
+                        onRegisterDirtyGuard={onRegisterDirtyGuard}
+                        onRequestNavigation={onRequestNavigation}
+                      />
+                      <OidcStatusCard />
+                    </div>
                   );
                 }
                 if (tabId === 'roles' && canManageRoles) {

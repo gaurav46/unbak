@@ -59,13 +59,32 @@ export interface AppRoute {
 }
 
 export type PublicAuthRoute =
-  { kind: 'invite'; token: string } | { kind: 'password-reset'; token: string } | null;
+  | { kind: 'invite'; token: string }
+  | { kind: 'password-reset'; token: string }
+  | { kind: 'oidc-callback'; code: string | null; returnTo: string | null; error: string | null }
+  | null;
+
+function sanitizeRelativeReturnTo(raw: string | null): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > 512 ||
+    !trimmed.startsWith('/') ||
+    trimmed.startsWith('//') ||
+    trimmed.includes('\\') ||
+    hasControlChars(trimmed)
+  ) {
+    return null;
+  }
+  return trimmed;
+}
 
 /**
- * Parse a public unauthenticated auth pathname (`/invite/:token` or `/reset-password/:token`).
- * Returns `null` for all workspace and root paths.
+ * Parse a public unauthenticated auth pathname (`/invite/:token`, `/reset-password/:token`,
+ * or `/auth/oidc/callback`). Returns `null` for all workspace and root paths.
  */
-export function parsePublicAuthRoute(pathname: string): PublicAuthRoute {
+export function parsePublicAuthRoute(pathname: string, search = ''): PublicAuthRoute {
   const inviteMatch = /^\/invite\/([^/]+)\/?$/.exec(pathname);
   if (inviteMatch?.[1]) {
     try {
@@ -81,6 +100,13 @@ export function parsePublicAuthRoute(pathname: string): PublicAuthRoute {
     } catch {
       return { kind: 'password-reset', token: resetMatch[1] };
     }
+  }
+  if (/^\/auth\/oidc\/callback\/?$/.test(pathname)) {
+    const params = new URLSearchParams(search);
+    const code = params.get('code')?.trim() || null;
+    const returnTo = sanitizeRelativeReturnTo(params.get('return_to'));
+    const error = params.get('error')?.trim() || null;
+    return { kind: 'oidc-callback', code, returnTo, error };
   }
   return null;
 }

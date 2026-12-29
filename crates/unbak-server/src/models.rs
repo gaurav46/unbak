@@ -1066,6 +1066,90 @@ pub struct ConfirmPasswordResetResponse {
     pub revoked_sessions: u32,
 }
 
+/// Workspace-level self-service registration policy returned by `GET /api/settings/signup` and
+/// `PUT /api/settings/signup`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceSignupSettings {
+    /// Whether self-service account registration is enabled on the sign-in screen.
+    pub enabled: bool,
+    /// Normalized lowercase email domains permitted to self-register (exact domain match).
+    pub allowed_domains: Vec<String>,
+    /// Non-high-risk RBAC role slug automatically assigned to self-registered accounts.
+    pub default_role: String,
+    /// Timestamp of the last policy update, or `None` if still at initial defaults.
+    pub updated_at: Option<Timestamp>,
+}
+
+impl Default for WorkspaceSignupSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            allowed_domains: Vec::new(),
+            default_role: Role::Viewer.as_str().to_owned(),
+            updated_at: None,
+        }
+    }
+}
+
+/// Admin request body for `PUT /api/settings/signup`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateWorkspaceSignupSettingsRequest {
+    /// Whether self-service account registration should be enabled.
+    pub enabled: bool,
+    /// Allowed corporate email domains (normalized lowercase, exact domain match).
+    #[serde(default)]
+    pub allowed_domains: Vec<String>,
+    /// Default non-high-risk RBAC role slug assigned to newly registered accounts.
+    pub default_role: String,
+}
+
+/// Public response returned by `GET /api/auth/signup/status`.
+///
+/// Intentionally omits `allowed_domains` and `default_role` so unauthenticated callers cannot
+/// enumerate internal workspace policies.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SignupStatusResponse {
+    /// Whether self-service registration is currently enabled.
+    pub enabled: bool,
+}
+
+/// Public request body for `POST /api/auth/signup`.
+///
+/// Accepts either `pqc_encrypted_password` (ML-KEM-768 + AES-256-GCM) or plaintext `password`
+/// over TLS. Custom [`fmt::Debug`] redacts all credential fields.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignupRequest {
+    /// Full display name for the new account.
+    pub display_name: String,
+    /// Work email address (must match an allowed domain in the workspace signup policy).
+    pub email: String,
+    /// Desired local login username (`^[A-Za-z0-9._-]{2,64}$`).
+    pub username: String,
+    /// Optional plaintext password over TLS (redacted in logs).
+    #[serde(default)]
+    pub password: Option<String>,
+    /// Optional FIPS 203 `ML-KEM-768 + AES-256-GCM` encapsulated password envelope.
+    #[serde(default)]
+    pub pqc_encrypted_password: Option<PqcEncryptedEnvelope>,
+}
+
+impl fmt::Debug for SignupRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SignupRequest")
+            .field("display_name", &self.display_name)
+            .field("email", &self.email)
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .field(
+                "pqc_encrypted_password",
+                &self.pqc_encrypted_password.as_ref().map(|e| &e.key_id),
+            )
+            .finish()
+    }
+}
+
 /// Request body for `POST /api/users/{id}/reset-password` (Admin-only).
 ///
 /// Custom [`fmt::Debug`] redacts all credential fields.
@@ -1204,6 +1288,85 @@ pub struct AuditVerifyResponse {
     pub algorithm: String,
     /// Optional safe diagnostic detail if verification failed.
     pub error: Option<String>,
+}
+
+/// Public OIDC SSO capability flags returned by `GET /api/auth/oidc/status`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OidcStatusResponse {
+    /// Whether OIDC SSO is enabled for this deployment.
+    pub enabled: bool,
+    /// Human-readable identity provider label derived from the issuer URL (e.g. `"Okta"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_label: Option<String>,
+    /// Whether local password console sign-in is disabled (`UNBAK_OIDC_REQUIRE_SSO_AUTH=true`).
+    pub require_sso_auth: bool,
+}
+
+/// Read-only OIDC SSO deployment configuration returned by `GET /api/auth/oidc/config`
+/// (`users:manage`). Never exposes `UNBAK_OIDC_CLIENT_SECRET`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OidcAdminConfigResponse {
+    /// Whether OIDC SSO is enabled for this deployment.
+    pub enabled: bool,
+    /// Human-readable identity provider label derived from the issuer URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_label: Option<String>,
+    /// Active OpenID Connect discovery issuer URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer_url: Option<String>,
+    /// Active OAuth 2.0 / OIDC client identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    /// Registered OIDC callback redirect URI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_url: Option<String>,
+    /// Requested OIDC scopes.
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    /// ID token claim containing IdP group names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups_claim: Option<String>,
+    /// Active mapping from canonical Unbak RBAC role slugs to IdP group names.
+    #[serde(default)]
+    pub role_mapping: BTreeMap<String, Vec<String>>,
+    /// Whether local password console login is disabled (`UNBAK_OIDC_REQUIRE_SSO_AUTH=true`).
+    pub require_sso_auth: bool,
+    /// Whether the OIDC transaction cookie sets the `Secure` attribute.
+    pub cookie_secure: bool,
+    /// Session TTL in hours for minted `ML-DSA-65` bearer tokens.
+    pub session_ttl_hours: u64,
+}
+
+/// Request body for `POST /api/auth/oidc/exchange`.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct OidcExchangeRequest {
+    /// Short-lived single-use exchange code issued by `GET /api/auth/oidc/callback`.
+    pub code: String,
+}
+
+impl fmt::Debug for OidcExchangeRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OidcExchangeRequest")
+            .field("code", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Verified OIDC user identity and synced RBAC roles used to resolve or provision a user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OidcUserUpsert {
+    /// Normalized OIDC issuer URL.
+    pub issuer: String,
+    /// Subject (`sub`) claim from the verified ID token.
+    pub subject: String,
+    /// Optional preferred username claim.
+    pub preferred_username: Option<String>,
+    /// Display name derived from ID token claims.
+    pub display_name: String,
+    /// Optional email claim.
+    pub email: Option<String>,
+    /// Canonical Unbak RBAC role slugs mapped from IdP groups.
+    pub roles: Vec<String>,
 }
 
 /// Login request body for `POST /api/auth/login`.
@@ -2777,11 +2940,13 @@ pub enum ColumnAction {
     Continuous,
     /// Two-pass empirical temporal generator with optional linked sequences and sibling-column partitioning.
     EventTimestamps,
+    /// Two-pass density-aware geographic coordinate generator over paired `(lat, lon)` columns.
+    Geo,
 }
 
 impl ColumnAction {
     /// Exhaustive, canonical ordering of all [`ColumnAction`] variants.
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 29] = [
         Self::Keep,
         Self::Drop,
         Self::Null,
@@ -2810,6 +2975,7 @@ impl ColumnAction {
         Self::CrossTableSum,
         Self::Continuous,
         Self::EventTimestamps,
+        Self::Geo,
     ];
 
     /// Canonical snake_case wire representation.
@@ -2843,6 +3009,7 @@ impl ColumnAction {
             Self::CrossTableSum => "cross_table_sum",
             Self::Continuous => "continuous",
             Self::EventTimestamps => "event_timestamps",
+            Self::Geo => "geo",
         }
     }
 }
@@ -3199,6 +3366,18 @@ pub struct TransformParams {
     /// 1-based chronological stage position within `sequence_group` for `event_timestamps`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sequence_order: Option<u16>,
+    /// Coordinate role (`latitude` or `longitude`) for `geo`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<unbak_policy::GeoRole>,
+    /// Intra-table coordinate pair group name linking one `latitude` and one `longitude` column for `geo`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geo_group: Option<String>,
+    /// Spatial grid cell size in kilometers for `geo` (default: `4.9`, range: `0.01..=1000.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid_size_km: Option<FiniteF64>,
+    /// Minimum observed row count required for a grid cell to qualify in `geo` (default: `15`, range: `1..=100_000`; `>= 15` on `phi.direct` / `free_text_possible_phi` in `lower-env`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_cell_count: Option<usize>,
     /// Inclusive lower bound ISO 8601 date, time, or timestamp literal for `random_timestamp`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_timestamp: Option<String>,
@@ -3267,6 +3446,10 @@ impl TransformParams {
             && self.default_rule.is_none()
             && self.sequence_group.is_none()
             && self.sequence_order.is_none()
+            && self.role.is_none()
+            && self.geo_group.is_none()
+            && self.grid_size_km.is_none()
+            && self.min_cell_count.is_none()
             && self.start_timestamp.is_none()
             && self.end_timestamp.is_none()
     }
@@ -4508,6 +4691,53 @@ impl fmt::Debug for PreviewRow {
     }
 }
 
+/// Paired geographic coordinate preview row returned for `geo` rules.
+///
+/// Custom [`fmt::Debug`] redacts coordinate values so sample data never leaks to logs.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GeoPreviewRow {
+    /// Coordinate pair group name.
+    pub geo_group: String,
+    /// Latitude column name.
+    pub lat_column: String,
+    /// Longitude column name.
+    pub lon_column: String,
+    /// Original latitude value formatted as string (`None` for SQL `NULL`).
+    pub original_lat: Option<String>,
+    /// Original longitude value formatted as string (`None` for SQL `NULL`).
+    pub original_lon: Option<String>,
+    /// Masked latitude value formatted as string (`None` for SQL `NULL`).
+    pub masked_lat: Option<String>,
+    /// Masked longitude value formatted as string (`None` for SQL `NULL`).
+    pub masked_lon: Option<String>,
+    /// Observed row count in the source coordinate's own grid cell.
+    pub source_cell_count: usize,
+    /// Observed row count in the qualifying target grid cell used for resampling.
+    pub target_cell_count: usize,
+    /// `true` when the source cell fell below `min_cell_count` and fell back to the nearest qualifying cell.
+    pub is_fallback: bool,
+    /// Human-readable cell density status label (e.g. `"Qualifying cell (142 rows)"` or `"Nearest grid fallback (4 rows → 38 rows)"`).
+    pub cell_status: String,
+}
+
+impl fmt::Debug for GeoPreviewRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GeoPreviewRow")
+            .field("geo_group", &self.geo_group)
+            .field("lat_column", &self.lat_column)
+            .field("lon_column", &self.lon_column)
+            .field("original_lat", &"<redacted>")
+            .field("original_lon", &"<redacted>")
+            .field("masked_lat", &"<redacted>")
+            .field("masked_lon", &"<redacted>")
+            .field("source_cell_count", &self.source_cell_count)
+            .field("target_cell_count", &self.target_cell_count)
+            .field("is_fallback", &self.is_fallback)
+            .field("cell_status", &self.cell_status)
+            .finish()
+    }
+}
+
 /// Response returned by `POST /api/policies/{id}/preview`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PolicyPreviewResponse {
@@ -4530,6 +4760,9 @@ pub struct PolicyPreviewResponse {
     pub rows: Vec<PreviewRow>,
     /// Preview results for each evaluated column.
     pub columns: Vec<ColumnPreviewResult>,
+    /// Paired geographic coordinate preview rows with spatial cell density status for `geo` rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub geo_previews: Vec<GeoPreviewRow>,
     /// Hash-chained audit entry ID recorded when `use_unmasked` accessed stored unmasked samples.
     pub audit_entry_id: Option<Uuid>,
 }
@@ -9144,6 +9377,7 @@ mod tests {
                 ColumnAction::CrossTableSum => 25,
                 ColumnAction::Continuous => 26,
                 ColumnAction::EventTimestamps => 27,
+                ColumnAction::Geo => 28,
             }
         }
 

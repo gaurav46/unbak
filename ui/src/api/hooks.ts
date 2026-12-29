@@ -102,6 +102,7 @@ import type {
   UpdateSinkRequest,
   UpdateTransformPresetRequest,
   UpdateUserRequest,
+  UpdateWorkspaceSignupSettingsRequest,
   UpdateWorkspaceSmtpSettingsRequest,
   ValidateExternalSecretRefRequest,
 } from './types';
@@ -2969,6 +2970,28 @@ export function useRevokeApiToken() {
   });
 }
 
+export function useWorkspaceSignupSettings(enabled = true) {
+  return useQuery({
+    queryKey: ['settings', 'signup'],
+    enabled,
+    queryFn: ({ signal }) => apiCall('get', '/settings/signup', { signal }),
+  });
+}
+
+export function useUpdateWorkspaceSignupSettings() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: UpdateWorkspaceSignupSettingsRequest) =>
+      apiCall('put', '/settings/signup', { body }),
+    onSuccess: (updated) => {
+      queryClient.setQueryData(['settings', 'signup'], updated);
+      void queryClient.invalidateQueries({ queryKey: ['settings', 'signup'] });
+      void queryClient.invalidateQueries({ queryKey: ['auth', 'signup', 'status'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
 // ---------------------------------------------------------------------------------------------
 // Outbound notifications (SMTP relay, webhook, Slack, & email channels + recent deliveries)
 // ---------------------------------------------------------------------------------------------
@@ -3090,6 +3113,17 @@ export function useNotificationDeliveries(
           ...(params?.channel_id ? { channel_id: params.channel_id } : {}),
           ...(params?.limit ? { limit: params.limit } : {}),
         },
+        signal,
+      }),
+  });
+}
+
+export function useOidcAdminConfig(enabled = true) {
+  return useQuery({
+    queryKey: ['auth', 'oidc', 'config'],
+    enabled,
+    queryFn: ({ signal }) =>
+      apiCall('get', '/auth/oidc/config', {
         signal,
       }),
   });
