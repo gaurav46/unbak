@@ -1,11 +1,12 @@
 import { useState } from 'react';
 import { describe, expect, it, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import {
   addPartitionColumnParams,
   computePartitionCapMetrics,
   filterEligiblePartitionColumns,
+  getDefaultPartitionColumnBlockReason,
   MAX_PARTITIONS_PLACEHOLDER,
   MaxPartitionsField,
   PartitionByField,
@@ -27,6 +28,70 @@ const SAMPLE_COLUMNS: readonly PartitionColumnOption[] = [
 ];
 
 describe('PartitionControls helpers', () => {
+  describe('getDefaultPartitionColumnBlockReason', () => {
+    it('allows sibling keep, categorical, and hidden (undefined action) columns', () => {
+      expect(
+        getDefaultPartitionColumnBlockReason({
+          columnName: 'department',
+          column: { name: 'department', action: 'keep' },
+          currentColumnName: 'target_col',
+        }),
+      ).toBeNull();
+      expect(
+        getDefaultPartitionColumnBlockReason({
+          columnName: 'age_band',
+          column: { name: 'age_band', action: 'categorical' },
+          currentColumnName: 'target_col',
+        }),
+      ).toBeNull();
+      expect(
+        getDefaultPartitionColumnBlockReason({
+          columnName: ' hidden_region ',
+          column: { name: 'hidden_region' },
+          currentColumnName: 'target_col',
+        }),
+      ).toBeNull();
+    });
+
+    it('blocks empty names, self-references, unknown columns, drop, and ineligible actions', () => {
+      expect(
+        getDefaultPartitionColumnBlockReason({
+          columnName: '   ',
+          column: undefined,
+          currentColumnName: 'target_col',
+        }),
+      ).toMatch(/cannot be empty/i);
+      expect(
+        getDefaultPartitionColumnBlockReason({
+          columnName: 'target_col',
+          column: { name: 'target_col', action: 'categorical' },
+          currentColumnName: 'target_col',
+        }),
+      ).toMatch(/cannot partition itself/i);
+      expect(
+        getDefaultPartitionColumnBlockReason({
+          columnName: 'ghost_col',
+          column: undefined,
+          currentColumnName: 'target_col',
+        }),
+      ).toMatch(/unknown or not listed/i);
+      expect(
+        getDefaultPartitionColumnBlockReason({
+          columnName: 'dropped_col',
+          column: { name: 'dropped_col', action: 'drop' },
+          currentColumnName: 'target_col',
+        }),
+      ).toMatch(/is dropped/i);
+      expect(
+        getDefaultPartitionColumnBlockReason({
+          columnName: 'fake_col',
+          column: { name: 'fake_col', action: 'fake' },
+          currentColumnName: 'target_col',
+        }),
+      ).toMatch(/uses fake; partition_by requires keep, categorical, or a hidden column/i);
+    });
+  });
+
   describe('filterEligiblePartitionColumns', () => {
     it('keeps sibling keep, categorical, and hidden columns while excluding self, selected, and other actions', () => {
       const eligible = filterEligiblePartitionColumns(SAMPLE_COLUMNS, 'target_col', ['department']);
@@ -223,6 +288,97 @@ describe('PartitionByField', () => {
 
     expect(screen.queryByLabelText('Remove partition column department')).toBeNull();
     expect(screen.getByLabelText('Partition by')).toBeDisabled();
+  });
+
+  it('validates selected partition columns by default, keeps hidden columns valid, handles duplicates/whitespace, and clears alert on removal', async () => {
+    const user = userEvent.setup();
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const columns: readonly PartitionColumnOption[] = [
+      { name: 'target_col', dataType: 'utf8', action: 'categorical' },
+      { name: 'department', dataType: 'utf8', action: 'keep' },
+      { name: 'hidden_region', dataType: 'utf8' },
+      { name: 'dropped_col', dataType: 'utf8', action: 'drop' },
+      { name: 'fake_col', dataType: 'utf8', action: 'fake' },
+    ];
+
+    function Harness() {
+      const [selected, setSelected] = useState<string[]>([
+        ' department ',
+        'hidden_region',
+        'department',
+        'target_col',
+        'ghost_col',
+        'dropped_col',
+        'fake_col',
+      ]);
+      return (
+        <PartitionByField
+          selectedColumns={selected}
+          tableColumns={columns}
+          currentColumnName="target_col"
+          editable
+          selectId="default-validation-select"
+          errorTestId="default-partition-error"
+          labelClassName="block text-xs"
+          selectClassName="w-full"
+          onAddColumn={(col) => setSelected((prev) => [...prev, col])}
+          onRemoveColumn={(col) => setSelected((prev) => prev.filter((item) => item !== col))}
+        />
+      );
+    }
+
+    try {
+      render(<Harness />);
+
+      // No React duplicate-key warnings even with duplicate/whitespace-padded entries.
+      expect(consoleErrorSpy).not.toHaveBeenCalled();
+
+      const list = screen.getByRole('list', { name: 'Selected partition columns' });
+      const items = within(list).getAllByRole('listitem');
+      expect(items).toHaveLength(7);
+
+      // Whitespace-padded valid keep column and hidden column remain valid (indigo).
+      expect(items[0]).not.toHaveAttribute('data-invalid');
+      expect(items[0]?.className).toContain('border-indigo-200');
+      expect(items[1]).not.toHaveAttribute('data-invalid');
+      expect(items[1]?.className).toContain('border-indigo-200');
+
+      // Duplicate, self-reference, unknown, dropped, and fake columns are flagged invalid (rose).
+      for (const invalidItem of items.slice(2)) {
+        expect(invalidItem).toHaveAttribute('data-invalid', 'true');
+        expect(invalidItem.className).toContain('border-rose-300');
+      }
+
+      const select = screen.getByLabelText('Partition by');
+      expect(select).toHaveAttribute('aria-invalid', 'true');
+      expect(select).toHaveAttribute('aria-describedby', 'default-validation-select-error');
+      // Already-selected whitespace-padded `department` is excluded from the add dropdown.
+      expect(
+        Array.from(select.querySelectorAll('option')).map((opt) => opt.getAttribute('value')),
+      ).toEqual(['']);
+
+      const alert = screen.getByTestId('default-partition-error');
+      expect(alert).toHaveAttribute('role', 'alert');
+      expect(alert).toHaveTextContent(/department.*duplicated/i);
+      expect(alert).toHaveTextContent(/target_col.*cannot partition itself/i);
+      expect(alert).toHaveTextContent(/ghost_col.*unknown or not listed/i);
+      expect(alert).toHaveTextContent(/dropped_col.*dropped/i);
+      expect(alert).toHaveTextContent(/fake_col.*uses fake/i);
+
+      // Remove all invalid chips; valid chips remain and alert/aria-invalid clear.
+      await user.click(within(items[2]!).getByRole('button'));
+      await user.click(screen.getByRole('button', { name: 'Remove partition column target_col' }));
+      await user.click(screen.getByRole('button', { name: 'Remove partition column ghost_col' }));
+      await user.click(screen.getByRole('button', { name: 'Remove partition column dropped_col' }));
+      await user.click(screen.getByRole('button', { name: 'Remove partition column fake_col' }));
+
+      expect(screen.queryByTestId('default-partition-error')).not.toBeInTheDocument();
+      expect(select).not.toHaveAttribute('aria-invalid');
+      expect(select).not.toHaveAttribute('aria-describedby');
+      expect(within(list).getAllByRole('listitem')).toHaveLength(2);
+    } finally {
+      consoleErrorSpy.mockRestore();
+    }
   });
 });
 

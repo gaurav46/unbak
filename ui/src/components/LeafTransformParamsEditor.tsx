@@ -2882,6 +2882,7 @@ export function LeafTransformParamsEditor({
             selectClassName={selectClass}
             showOptionalBadge
             helperText="Resamples within each unique tuple of sibling Keep, Categorical, or hidden columns."
+            errorTestId="categorical-partition-by-error"
             onAddColumn={handleAddPartitionColumn}
             onRemoveColumn={handleRemovePartitionColumn}
           />
@@ -3083,6 +3084,7 @@ export function LeafTransformParamsEditor({
               selectId={`${editorIdPrefix}-continuous-partition-by-add`}
               labelClassName={labelClass}
               selectClassName={selectClass}
+              errorTestId="continuous-partition-by-error"
               onAddColumn={handleAddPartitionColumn}
               onRemoveColumn={handleRemovePartitionColumn}
             />
