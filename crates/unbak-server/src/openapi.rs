@@ -2152,7 +2152,13 @@ fn build_paths() -> Value {
     add(
         "/api/keys/metadata",
         json!({
-            "get": op("getKeyMetadata", "keys", "Get active KEK metadata (keys:read or keys:manage; never exposes key bytes)", true, json!([]), None, "200", ref_schema("KeyMetadataResponse"))
+            "get": op("getKeyMetadata", "keys", "Get active KEK metadata and configured external secret backend health (keys:read or keys:manage; never exposes credentials)", true, json!([]), None, "200", ref_schema("KeyMetadataResponse"))
+        }),
+    );
+    add(
+        "/api/keys/validate-external-ref",
+        json!({
+            "post": op("validateExternalSecretRef", "keys", "Validate external secret reference syntax and read access before saving (keys:manage; never exposes plaintext)", true, json!([]), Some(req_body("ValidateExternalSecretRefRequest")), "200", ref_schema("ValidateExternalSecretRefResponse"))
         }),
     );
     add(
@@ -3623,16 +3629,72 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "SecretStorageBackend",
+        json!({
+            "type": "string",
+            "enum": [
+                "internal_envelope",
+                "aws_secrets_manager",
+                "gcp_secret_manager",
+                "azure_key_vault",
+                "hashicorp_vault"
+            ]
+        }),
+    );
+    add(
+        "ExternalBackendHealth",
+        json!({
+            "type": "object",
+            "required": ["backend", "label", "configured", "healthy"],
+            "properties": {
+                "backend": ref_schema("SecretStorageBackend"),
+                "label": { "type": "string" },
+                "configured": { "type": "boolean" },
+                "healthy": { "type": "boolean" },
+                "message": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "ValidateExternalSecretRefRequest",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["storage_backend", "external_ref"],
+            "properties": {
+                "storage_backend": ref_schema("SecretStorageBackend"),
+                "external_ref": { "type": "string" }
+            }
+        }),
+    );
+    add(
+        "ValidateExternalSecretRefResponse",
+        json!({
+            "type": "object",
+            "required": ["valid", "syntax_valid", "readable", "storage_backend", "message"],
+            "properties": {
+                "valid": { "type": "boolean" },
+                "syntax_valid": { "type": "boolean" },
+                "readable": { "type": "boolean" },
+                "storage_backend": ref_schema("SecretStorageBackend"),
+                "message": { "type": "string" },
+                "hint": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
         "SecretRef",
         json!({
             "type": "object",
-            "required": ["id", "name", "purpose", "kek_id", "algorithm", "version", "created_at", "used_by"],
+            "required": ["id", "name", "purpose", "kek_id", "algorithm", "storage_backend", "version", "created_at", "used_by"],
             "properties": {
                 "id": { "type": "string", "format": "uuid" },
                 "name": { "type": "string" },
                 "purpose": { "type": "string" },
                 "kek_id": { "type": "string" },
                 "algorithm": { "type": "string" },
+                "storage_backend": ref_schema("SecretStorageBackend"),
+                "external_ref": { "type": ["string", "null"] },
                 "version": { "type": "integer", "minimum": 1 },
                 "created_by": { "type": ["string", "null"], "format": "uuid" },
                 "created_at": { "type": "string", "format": "date-time" },
@@ -3645,9 +3707,10 @@ fn build_schemas() -> Value {
         "KeyMetadataResponse",
         json!({
             "type": "object",
-            "required": ["active_kek_id"],
+            "required": ["active_kek_id", "external_backends"],
             "properties": {
-                "active_kek_id": { "type": "string" }
+                "active_kek_id": { "type": "string" },
+                "external_backends": { "type": "array", "items": ref_schema("ExternalBackendHealth") }
             }
         }),
     );
@@ -3660,6 +3723,8 @@ fn build_schemas() -> Value {
                 "name": { "type": "string" },
                 "purpose": { "type": "string" },
                 "kek_id": { "type": ["string", "null"] },
+                "storage_backend": ref_schema("SecretStorageBackend"),
+                "external_ref": { "type": ["string", "null"] },
                 "ciphertext_hex": { "type": ["string", "null"] },
                 "wrapped_dek_hex": { "type": ["string", "null"] },
                 "pqc_encrypted_secret": { "oneOf": [ref_schema("PqcEncryptedEnvelope"), { "type": "null" }] }
@@ -3674,6 +3739,8 @@ fn build_schemas() -> Value {
             "properties": {
                 "name": { "type": ["string", "null"] },
                 "kek_id": { "type": ["string", "null"] },
+                "storage_backend": { "oneOf": [ref_schema("SecretStorageBackend"), { "type": "null" }] },
+                "external_ref": { "type": ["string", "null"] },
                 "pqc_encrypted_secret": { "oneOf": [ref_schema("PqcEncryptedEnvelope"), { "type": "null" }] },
                 "reason": { "type": "string" }
             }
