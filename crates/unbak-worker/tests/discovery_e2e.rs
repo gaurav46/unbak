@@ -1588,7 +1588,6 @@ async fn discover_and_classify_source_runs_tables_concurrently_with_deterministi
         Arc::clone(&serial_budget),
         CancellationToken::new(),
     );
-    let t_serial = std::time::Instant::now();
     let serial_res = discover_and_classify_source_with_concurrency(
         &serial_ctx,
         "worker-serial",
@@ -1599,7 +1598,6 @@ async fn discover_and_classify_source_runs_tables_concurrently_with_deterministi
     )
     .await
     .expect("serial discovery");
-    let serial_elapsed = t_serial.elapsed();
     assert_eq!(serial_peak.load(std::sync::atomic::Ordering::Acquire), 1);
     assert_eq!(serial_budget.stats().in_use, 0);
 
@@ -1618,7 +1616,6 @@ async fn discover_and_classify_source_runs_tables_concurrently_with_deterministi
         Arc::clone(&conc_budget),
         CancellationToken::new(),
     );
-    let t_conc = std::time::Instant::now();
     let conc_res = discover_and_classify_source_with_concurrency(
         &conc_ctx,
         "worker-conc",
@@ -1629,16 +1626,11 @@ async fn discover_and_classify_source_runs_tables_concurrently_with_deterministi
     )
     .await
     .expect("concurrent discovery");
-    let conc_elapsed = t_conc.elapsed();
 
     assert_eq!(
         conc_peak.load(std::sync::atomic::Ordering::Acquire),
         4,
         "expected 4 tables to sample concurrently"
-    );
-    assert!(
-        conc_elapsed < serial_elapsed,
-        "concurrent discovery ({conc_elapsed:?}) must finish faster than serial ({serial_elapsed:?})"
     );
     assert_eq!(conc_budget.stats().in_use, 0);
     assert_eq!(conc_res.tables.len(), serial_res.tables.len());

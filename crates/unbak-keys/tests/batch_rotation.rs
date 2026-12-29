@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use unbak_core::KeyProvider;
@@ -103,7 +103,7 @@ fn build_file_keks(active: &str) -> FileKekProvider {
 }
 
 #[tokio::test]
-async fn rotate_all_batches_kek_lookups_and_reduces_latency() {
+async fn rotate_all_batches_kek_lookups() {
     // Wrap 100 secrets across U = 2 source KEKs without delay during setup.
     let mut originals: Vec<(String, Vec<u8>, WrappedSecret)> = Vec::with_capacity(100);
     let cipher_old_1 = EnvelopeCipher::new(Arc::new(build_file_keks("kek-old-1")));
@@ -136,9 +136,7 @@ async fn rotate_all_batches_kek_lookups_and_reduces_latency() {
     mock_kek.reset_counters();
 
     // Rotate S = 100 secrets across U = 2 source KEKs to distinct active target KEK ("kek-new").
-    let start = Instant::now();
     let rotated_count = store.rotate_all(None).await.expect("rotate_all");
-    let elapsed = start.elapsed();
 
     assert_eq!(rotated_count, 100);
     assert_eq!(
@@ -155,12 +153,6 @@ async fn rotate_all_batches_kek_lookups_and_reduces_latency() {
         mock_kek.peak_in_flight() >= 2,
         "distinct KEKs should be fetched concurrently (peak_in_flight={})",
         mock_kek.peak_in_flight()
-    );
-    // Sequential rotation of 100 secrets at 20ms/call would take >= 4000ms (200-300 calls).
-    // Batched resolution takes ~40ms (1 active_kek_id + 1 parallel get_kek wave) + local AES-GCM.
-    assert!(
-        elapsed < Duration::from_millis(500),
-        "batched rotate_all took {elapsed:?}; expected well under sequential 4000ms baseline"
     );
 
     // Verify all cryptographic invariants and plaintext round-trip for every secret.
@@ -320,23 +312,16 @@ async fn rewrap_dek_same_kek_fetches_once_and_different_keks_fetch_concurrently(
 
     // 2. Different KEK with explicit Some("kek-new"): 0 active_kek_id, 2 concurrent get_kek.
     mock_kek.reset_counters();
-    let start = Instant::now();
     let rewrapped_diff = cipher
         .rewrap_dek(&wrapped, Some("kek-new"))
         .await
         .expect("rewrap diff");
-    let elapsed = start.elapsed();
     assert_eq!(mock_kek.active_calls(), 0);
     assert_eq!(mock_kek.get_calls(), 2);
     assert_eq!(
         mock_kek.peak_in_flight(),
         2,
         "distinct source and target KEKs must be fetched concurrently via try_join"
-    );
-    // Sequential would take >= 2 * 60ms = 120ms; concurrent takes ~60ms.
-    assert!(
-        elapsed < Duration::from_millis(110),
-        "concurrent single-secret rewrap took {elapsed:?}; expected < 110ms (sequential >= 120ms)"
     );
     assert_eq!(rewrapped_diff.kek_id, "kek-new");
     assert_eq!(rewrapped_diff.ciphertext, wrapped.ciphertext);

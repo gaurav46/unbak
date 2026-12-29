@@ -1374,7 +1374,7 @@ async fn websocket_role_events_target_only_assigned_users_and_skip_metadata_or_d
 }
 
 #[tokio::test]
-async fn benchmark_ws_revalidation_and_role_update_burst_1024_connections() {
+async fn ws_revalidation_and_role_update_burst_1024_connections_uses_hash_lookups() {
     use jiff::{SignedDuration, Timestamp};
 
     const TOTAL_CONNECTIONS: usize = 1024;

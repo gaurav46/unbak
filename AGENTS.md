@@ -144,9 +144,11 @@ Before tagging a `v*` release, verify all manifests match the target version (`p
 python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v
 ```
 
-### Integration smoke, commits & PR titles
+### Integration smoke, benchmarks, commits & PR titles
 
 - Docker-backed tests are `#[ignore]` and named `smoke_*` when quick:
   `cargo test -p sink-clickhouse -p unbak-testkit -p unbak-worker --all-features --locked -- --ignored smoke_`
+- Performance benchmarks and wall-clock p95/speedup/relative-timing assertions belong in `crates/<crate>/benches/` as `[[bench]]` targets (`harness = false`), not in `#[test]` / `#[tokio::test]` or `#[ignore]` tests (enforced by `python3 .github/scripts/check_ignored_tests.py` and executed in release mode by Nightly `benchmarks`):
+  `cargo bench --workspace --benches --all-features --locked`
 - PR titles must follow [Conventional Commits](https://www.conventionalcommits.org/) (checked by CI).
 - Sign off every commit (`git commit -s`, DCO).
