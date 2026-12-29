@@ -43,6 +43,31 @@ export function validateLinkGroupName(raw: string): string | null {
   return null;
 }
 
+export const DEFAULT_GEO_GRID_SIZE_KM = 4.9;
+export const MIN_GEO_GRID_SIZE_KM = 0.01;
+export const MAX_GEO_GRID_SIZE_KM = 1000;
+export const DEFAULT_GEO_MIN_CELL_COUNT = 15;
+export const MIN_LOWER_ENV_GEO_CELL_COUNT = 15;
+export const MAX_GEO_MIN_CELL_COUNT = 100_000;
+
+/**
+ * Validate a `geo` `geo_group` name.
+ * Returns `null` when valid, or an actionable error message when invalid.
+ */
+export function validateGeoGroupName(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return 'Geo group must be non-empty.';
+  }
+  if (trimmed.length > MAX_LINK_GROUP_LEN) {
+    return `Geo group must be at most ${MAX_LINK_GROUP_LEN} characters.`;
+  }
+  if (!LINK_GROUP_PATTERN.test(trimmed)) {
+    return 'Geo group may only contain ASCII letters, numbers, underscores, and hyphens.';
+  }
+  return null;
+}
+
 /**
  * Validate an `event_timestamps` `sequence_group` name.
  * Returns `null` when valid, or an actionable error message when invalid.
@@ -139,6 +164,8 @@ export function formatColumnActionLabel(action: ColumnAction): string {
       return 'Continuous';
     case 'event_timestamps':
       return 'Event Timestamps';
+    case 'geo':
+      return 'Geo';
     default: {
       const _exhaustive: never = action;
       return _exhaustive;
@@ -216,7 +243,8 @@ export function isLowerEnvLeafActionBlocked(
       action === 'noise' ||
       action === 'find_and_replace' ||
       action === 'categorical' ||
-      action === 'event_timestamps'
+      action === 'event_timestamps' ||
+      action === 'geo'
     );
   }
   if (label === 'phi.direct' || label === 'free_text_possible_phi') {
@@ -227,7 +255,8 @@ export function isLowerEnvLeafActionBlocked(
       action === 'noise' ||
       action === 'find_and_replace' ||
       action === 'categorical' ||
-      action === 'event_timestamps'
+      action === 'event_timestamps' ||
+      action === 'geo'
     );
   }
   return false;
@@ -948,7 +977,8 @@ export function actionSupportsKeyName(
     action === 'custom_categorical' ||
     action === 'random_number' ||
     action === 'continuous' ||
-    action === 'event_timestamps'
+    action === 'event_timestamps' ||
+    action === 'geo'
   ) {
     return params?.consistent === true;
   }
@@ -1048,7 +1078,8 @@ function sanitizeCompositeLeafAction(leaf: RegexCaptureGroupParam): RegexCapture
     leaf.action === 'categorical' ||
     leaf.action === 'continuous' ||
     leaf.action === 'template' ||
-    leaf.action === 'event_timestamps'
+    leaf.action === 'event_timestamps' ||
+    leaf.action === 'geo'
       ? 'null'
       : leaf.action;
   const subParams = sanitizeTransformParamsForAction(leafAction, leaf.transform_params);
@@ -1384,6 +1415,36 @@ export function sanitizeTransformParamsForAction(
       }
       break;
     }
+    case 'geo': {
+      if (params.role === 'latitude' || params.role === 'longitude') {
+        clean.role = params.role;
+      }
+      if (params.geo_group !== undefined && params.geo_group !== null) {
+        const trimmedGroup = params.geo_group.trim();
+        if (trimmedGroup.length > 0) {
+          clean.geo_group = trimmedGroup;
+        }
+      }
+      if (
+        params.grid_size_km !== undefined &&
+        params.grid_size_km !== null &&
+        Number.isFinite(params.grid_size_km)
+      ) {
+        clean.grid_size_km = params.grid_size_km;
+      }
+      if (
+        params.min_cell_count !== undefined &&
+        params.min_cell_count !== null &&
+        Number.isInteger(params.min_cell_count)
+      ) {
+        clean.min_cell_count = params.min_cell_count;
+      }
+      copyConsistentParams(clean, params, { requireConsistentFlag: true });
+      if (params.preserve_nulls !== undefined && params.preserve_nulls !== null) {
+        clean.preserve_nulls = params.preserve_nulls;
+      }
+      break;
+    }
     case 'sequential_integer':
       if (params.start !== undefined && params.start !== null) {
         clean.start = params.start;
@@ -1446,6 +1507,7 @@ export function actionSupportsConsistentWith(
     case 'random_number':
     case 'continuous':
     case 'event_timestamps':
+    case 'geo':
       return params?.consistent === true;
     default:
       return false;
@@ -2125,6 +2187,25 @@ export function summarizeColumnParams(
       }
       return parts.join(' · ');
     }
+    case 'geo': {
+      const parts: string[] = [];
+      const roleLabel =
+        params?.role === 'latitude' ? 'Lat' : params?.role === 'longitude' ? 'Lon' : 'Unlinked';
+      const group = params?.geo_group?.trim();
+      parts.push(group ? `${roleLabel} (${group})` : roleLabel);
+      const gridKm = params?.grid_size_km ?? DEFAULT_GEO_GRID_SIZE_KM;
+      const minCell = params?.min_cell_count ?? DEFAULT_GEO_MIN_CELL_COUNT;
+      parts.push(`${gridKm} km · min ${minCell}`);
+      if (params?.consistent && consistentWith) {
+        parts.push(`keyed by ${consistentWith}`);
+      } else if (params?.consistent) {
+        parts.push('consistent');
+      }
+      if (params?.preserve_nulls === false) {
+        parts.push('overwrite nulls');
+      }
+      return parts.join(' · ');
+    }
     case 'keep':
     case 'drop':
     case 'null':
@@ -2267,6 +2348,13 @@ const TRANSFORM_PARAM_DIFF_FORMATTERS: TransformParamDiffFormatterMap = {
     value.length > 0 ? `parent_key_columns=[${value.join(', ')}]` : null,
   foreign_key_name: (value) => `foreign_key_name=${value}`,
   on_empty_group: (value) => `on_empty_group=${value}`,
+  role: (value) => `role=${value}`,
+  geo_group: (value) => {
+    const trimmed = value.trim();
+    return trimmed ? `geo_group=${trimmed}` : null;
+  },
+  grid_size_km: (value) => `grid_size_km=${value}`,
+  min_cell_count: (value) => `min_cell_count=${value}`,
 };
 
 const TRANSFORM_PARAM_DIFF_FORMATTER_KEYS = Object.keys(TRANSFORM_PARAM_DIFF_FORMATTERS) as Array<

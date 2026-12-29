@@ -47,6 +47,7 @@ const EXHAUSTIVE_COLUMN_ACTIONS: Record<ColumnAction, true> = {
   cross_table_sum: true,
   continuous: true,
   event_timestamps: true,
+  geo: true,
 };
 
 describe('lowerEnvGuardrails', () => {
@@ -109,9 +110,38 @@ describe('lowerEnvGuardrails', () => {
         dp_min_category_count: 15,
       }),
     ).toBe(true);
+
+    // Geo requires min_cell_count >= 15 on phi.direct and free_text_possible_phi in lower-env.
+    for (const label of ['phi.direct', 'free_text_possible_phi'] as const) {
+      expect(isLowerEnvActionForbiddenWithParams('lower-env', label, 'geo', null)).toBe(false);
+      expect(
+        isLowerEnvActionForbiddenWithParams('lower-env', label, 'geo', {
+          role: 'latitude',
+          geo_group: 'patient_home',
+          grid_size_km: 10,
+          min_cell_count: 14,
+        }),
+      ).toBe(true);
+      expect(
+        isLowerEnvActionForbiddenWithParams('lower-env', label, 'geo', {
+          role: 'latitude',
+          geo_group: 'patient_home',
+          grid_size_km: 10,
+          min_cell_count: 15,
+        }),
+      ).toBe(false);
+    }
+    expect(
+      isLowerEnvActionForbiddenWithParams('lower-env', 'secret', 'geo', {
+        role: 'latitude',
+        geo_group: 'patient_home',
+        grid_size_km: 10,
+        min_cell_count: 50,
+      }),
+    ).toBe(true);
   });
 
-  it('forbids keep, redact, generalize, cast, find_and_replace, noise, categorical, continuous, and event_timestamps for secret in lower-env', () => {
+  it('forbids keep, redact, generalize, cast, find_and_replace, noise, categorical, continuous, event_timestamps, and geo for secret in lower-env', () => {
     expect(getLowerEnvForbiddenActions('lower-env', 'secret')).toEqual([
       'keep',
       'redact',
@@ -122,6 +152,7 @@ describe('lowerEnvGuardrails', () => {
       'categorical',
       'continuous',
       'event_timestamps',
+      'geo',
     ]);
   });
 
@@ -177,6 +208,7 @@ describe('lowerEnvGuardrails', () => {
       'categorical',
       'continuous',
       'event_timestamps',
+      'geo',
     ]);
     expect(getUnionLowerEnvForbiddenActions('prod-analytics', ['phi.direct', 'secret'])).toEqual(
       [],

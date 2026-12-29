@@ -4267,7 +4267,11 @@ fn build_schemas() -> Value {
     );
     add(
         "ColumnAction",
-        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "html_mask", "csv_mask", "character_scramble", "regex_mask", "find_and_replace", "noise", "constant", "categorical", "custom_categorical", "sequential_integer", "random_number", "template", "algebraic", "cross_table_sum", "continuous", "event_timestamps"] }),
+        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "html_mask", "csv_mask", "character_scramble", "regex_mask", "find_and_replace", "noise", "constant", "categorical", "custom_categorical", "sequential_integer", "random_number", "template", "algebraic", "cross_table_sum", "continuous", "event_timestamps", "geo"] }),
+    );
+    add(
+        "GeoRole",
+        json!({ "type": "string", "enum": ["latitude", "longitude"] }),
     );
     add(
         "NoiseMode",
@@ -4660,6 +4664,22 @@ fn build_schemas() -> Value {
         props.insert(
             "sequence_order".to_owned(),
             json!({ "type": ["integer", "null"], "minimum": 1, "maximum": 65535 }),
+        );
+        props.insert(
+            "role".to_owned(),
+            json!({ "anyOf": [ref_schema("GeoRole"), { "type": "null" }] }),
+        );
+        props.insert(
+            "geo_group".to_owned(),
+            json!({ "type": ["string", "null"], "minLength": 1, "maxLength": 64 }),
+        );
+        props.insert(
+            "grid_size_km".to_owned(),
+            json!({ "type": ["number", "null"], "minimum": 0.01, "maximum": 1000.0 }),
+        );
+        props.insert(
+            "min_cell_count".to_owned(),
+            json!({ "type": ["integer", "null"], "minimum": 1, "maximum": 100000 }),
         );
     }
     if let Some(props) = transform_params_schema
@@ -5545,6 +5565,38 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "GeoPreviewRow",
+        json!({
+            "type": "object",
+            "required": [
+                "geo_group",
+                "lat_column",
+                "lon_column",
+                "original_lat",
+                "original_lon",
+                "masked_lat",
+                "masked_lon",
+                "source_cell_count",
+                "target_cell_count",
+                "is_fallback",
+                "cell_status"
+            ],
+            "properties": {
+                "geo_group": { "type": "string" },
+                "lat_column": { "type": "string" },
+                "lon_column": { "type": "string" },
+                "original_lat": { "type": ["string", "null"] },
+                "original_lon": { "type": ["string", "null"] },
+                "masked_lat": { "type": ["string", "null"] },
+                "masked_lon": { "type": ["string", "null"] },
+                "source_cell_count": { "type": "integer", "minimum": 0 },
+                "target_cell_count": { "type": "integer", "minimum": 0 },
+                "is_fallback": { "type": "boolean" },
+                "cell_status": { "type": "string" }
+            }
+        }),
+    );
+    add(
         "PolicyPreviewResponse",
         json!({
             "type": "object",
@@ -5570,6 +5622,7 @@ fn build_schemas() -> Value {
                 "matched_rows": { "type": "integer", "minimum": 0 },
                 "rows": { "type": "array", "items": ref_schema("PreviewRow") },
                 "columns": { "type": "array", "items": ref_schema("ColumnPreviewResult") },
+                "geo_previews": { "type": "array", "items": ref_schema("GeoPreviewRow") },
                 "audit_entry_id": { "type": ["string", "null"], "format": "uuid" }
             }
         }),
