@@ -638,16 +638,17 @@ export function DataUsageScreen({
     fallbackRef: pipelineSelectRef,
   });
 
-  const armClearFiltersFocus = useDismissFocusRestore({
-    isVisible: activeChips.length > 0,
-    returnFocusRef: pipelineSelectRef,
-  });
-
   const debouncedSearchQuery = useDebouncedValue(searchQuery, {
     flushImmediately: (value) => value.length === 0,
   });
   const trimmedSearch = debouncedSearchQuery.trim();
   const activeSearch = trimmedSearch.toLowerCase();
+  const hasActiveFilters = Boolean(activeSearch || activePipelineId || connectionId || sinkId);
+
+  const armClearFiltersFocus = useDismissFocusRestore({
+    isVisible: hasActiveFilters,
+    returnFocusRef: pipelineSelectRef,
+  });
 
   const sortedPipelines = useMemo<readonly PipelineUsageRollup[]>(() => {
     if (breakdownMode !== 'pipeline') {
@@ -916,8 +917,6 @@ export function DataUsageScreen({
       />
     );
   }
-
-  const hasActiveFilters = Boolean(activeSearch || activePipelineId || connectionId || sinkId);
 
   const activeRetryingUsageError =
     retryingUsageError?.scope === usageQueryScope && !usageQuery.isSuccess

@@ -667,6 +667,74 @@ describe('DataUsageScreen', () => {
     });
   });
 
+  it('restores keyboard focus to the pipeline selector when clearing a search-only empty state via Enter', async () => {
+    const user = userEvent.setup();
+    server.use(http.get(`${API_BASE}/usage/summary`, () => HttpResponse.json(SAMPLE_SUMMARY)));
+
+    renderStandaloneUsage({});
+
+    await screen.findByTestId('usage-table-body');
+    expect(screen.queryByTestId('usage-active-filters-strip')).not.toBeInTheDocument();
+
+    const searchInput = screen.getByTestId('usage-search-input');
+    await user.type(searchInput, 'zzzzzz');
+
+    expect(await screen.findByText('No matching usage records')).toBeVisible();
+    expect(screen.queryByTestId('usage-active-filters-strip')).not.toBeInTheDocument();
+
+    const clearBtn = screen.getByRole('button', { name: 'Clear filters' });
+    clearBtn.focus();
+    expect(clearBtn).toHaveFocus();
+
+    await user.keyboard('{Enter}');
+
+    expect(await screen.findByTestId('usage-table-body')).toBeVisible();
+    expect(searchInput).toHaveValue('');
+    expect(screen.getByTestId('usage-pipeline-filter')).toHaveFocus();
+  });
+
+  it('restores keyboard focus to the pipeline selector when clearing a matched-pipeline empty state via Enter', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/usage/summary`, ({ request }) => {
+        const url = new URL(request.url);
+        if (url.searchParams.get('pipeline_id') === 'pipe-empty') {
+          return HttpResponse.json(EMPTY_SUMMARY);
+        }
+        return HttpResponse.json(SAMPLE_SUMMARY);
+      }),
+      http.get(`${API_BASE}/pipelines`, () =>
+        HttpResponse.json([
+          { id: 'pipe-empty', name: 'empty-pipeline' },
+          { id: 'pipe-1', name: 'prod-orders-nightly' },
+        ]),
+      ),
+    );
+
+    window.history.replaceState(null, '', '/usage?pipelineId=pipe-empty');
+    renderAppAs('casey.admin');
+
+    expect(await screen.findByText('No matching usage records')).toBeVisible();
+    const pipelineSelect = screen.getByTestId('usage-pipeline-filter');
+    await waitFor(() => {
+      expect(pipelineSelect).toHaveValue('pipe-empty');
+    });
+    expect(screen.queryByTestId('usage-active-filters-strip')).not.toBeInTheDocument();
+
+    const clearBtn = screen.getByRole('button', { name: 'Clear filters' });
+    clearBtn.focus();
+    expect(clearBtn).toHaveFocus();
+
+    await user.keyboard('{Enter}');
+
+    await waitFor(() => {
+      expect(window.location.search).toBe('');
+      expect(pipelineSelect).toHaveValue('');
+      expect(screen.getByTestId('usage-metric-total-runs')).toHaveTextContent('15');
+    });
+    expect(pipelineSelect).toHaveFocus();
+  });
+
   it('advances preset window timestamp on Refresh, preset switch, and Retry, and shares anchor with CSV export', async () => {
     const user = userEvent.setup();
     const downloadSpy = vi.spyOn(exportLib, 'triggerBlobDownload').mockImplementation(() => {});
