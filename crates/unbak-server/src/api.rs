@@ -7,9 +7,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, MatchedPath, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
@@ -33,6 +34,7 @@ use crate::error::{ApiJson, ApiPath, ApiQuery, OptionalApiJson, Result, ServerEr
 use crate::events::{
     EventHub, EventSeverity, RealtimeEventDraft, RealtimeEventKind, ws_events_handler,
 };
+use crate::metrics::{ServerMetrics, UNMATCHED_PATH_LABEL};
 use crate::models::{
     AbortRunRequest, AcceptInvitationRequest, ActiveSessionSummary, ApiTokenSummary,
     ApplySchemaChangesToDraftRequest, ApplySchemaChangesToDraftResponse, ApprovalDecisionRequest,
@@ -234,6 +236,8 @@ pub struct AppState {
     /// Immutable startup configuration baseline captured at process launch.
     pub startup_settings: Arc<RuntimeEnvironmentStartupConfig>,
     runtime_settings_write_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Prometheus metrics registry updated by HTTP middleware and scraped via `GET /metrics`.
+    pub metrics: ServerMetrics,
     #[cfg(test)]
     audit_export_blocking_gate: TestBarrierGate,
     #[cfg(test)]
@@ -304,6 +308,7 @@ impl AppState {
                 login_request_timeout_secs: DEFAULT_LOGIN_REQUEST_TIMEOUT.as_secs(),
             }),
             runtime_settings_write_lock: Arc::new(tokio::sync::Mutex::new(())),
+            metrics: ServerMetrics::new(),
             #[cfg(test)]
             audit_export_blocking_gate: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
@@ -433,6 +438,14 @@ impl AppState {
     #[must_use]
     pub fn with_storage_status(mut self, storage_status: SystemStatusResponse) -> Self {
         self.storage_status = storage_status;
+        self
+    }
+
+    /// Attach an existing [`ServerMetrics`] registry so the control-plane API router and the
+    /// dedicated `/metrics` scrape listener share the same counters and histograms.
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: ServerMetrics) -> Self {
+        self.metrics = metrics;
         self
     }
 
@@ -1123,6 +1136,8 @@ pub fn build_router(mut state: AppState) -> Router {
             state.request_timeout,
         ));
 
+    let metrics = state.metrics.clone();
+
     Router::new()
         .merge(login_route)
         .merge(auth_tokens_route)
@@ -1134,9 +1149,26 @@ pub fn build_router(mut state: AppState) -> Router {
         .merge(pqc_challenge_route)
         .merge(http_routes)
         .merge(ws_routes)
+        .layer(middleware::from_fn_with_state(metrics, record_http_metrics))
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+async fn record_http_metrics(
+    State(metrics): State<ServerMetrics>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let method = req.method().as_str().to_owned();
+    let path = req.extensions().get::<MatchedPath>().map_or_else(
+        || UNMATCHED_PATH_LABEL.to_owned(),
+        |mp| mp.as_str().to_owned(),
+    );
+    let start = Instant::now();
+    let response = next.run(req).await;
+    metrics.record_http_request(&method, &path, response.status().as_u16(), start.elapsed());
+    response
 }
 
 async fn resolve_credential_password(
