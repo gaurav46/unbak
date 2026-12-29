@@ -438,10 +438,13 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   eligibility on transient failures, along with `started_at` (first lease timestamp) and
   `finished_at` (completion or terminal failure timestamp) for per-partition execution timing.
   - `POST /api/worker/work/lease` (`runs:execute`) accepts `LeaseWorkRequest` (`worker_id`,
-    optional `run_id`, optional `lease_ttl_secs`) and returns tagged `LeasedWork` in strict
+    optional `run_id`, optional `lease_ttl_secs`, optional `default_memory_limit_bytes`, and
+    optional `effective_memory_ceiling_bytes`) and returns tagged `LeasedWork` in strict
     priority order (`probe` > `discovery` > `partition` > `none`), allowing workers to acquire
     probes, discovery jobs, or run partitions in a single poll. Legacy `POST /api/worker/lease`
-    remains available as a partition-lease fallback for rolling upgrades.
+    (`LeasePartitionRequest`, carrying the same optional `default_memory_limit_bytes` and
+    `effective_memory_ceiling_bytes` telemetry fields) remains available as a partition-lease
+    fallback for rolling upgrades.
   - `GET /api/runs` (`catalog:read`) lists persisted runs ordered by `started_at DESC, id DESC` with
     optional `pipeline_id`, `status`, `q` (case-insensitive run UUID substring search with optional
     leading `run-` prefix stripping), and inclusive UTC `from`/`to` (`started_at`) filters,
@@ -481,9 +484,13 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     storing credential-scrubbed payloads under 24-hour TTL AES-256-GCM envelope encryption with the
     workspace KEK) require `runs:diagnostic_logs` both to enable `diagnostic_logging` on
     `POST /api/pipelines/{id}/runs` and to read or download with `mode=diagnostic` on
-    `GET /api/runs/{id}/logs` and `GET /api/runs/{id}/logs/download`; diagnostic log access records
-    `run.diagnostic_logs.view` (returning `Cache-Control: no-store`) and
-    `run.diagnostic_logs.download` audit events.
+    `GET /api/runs/{id}/logs` and `GET /api/runs/{id}/logs/download`; `GET /api/runs/{id}/logs`
+    with `mode=diagnostic` always returns `Cache-Control: no-store` and records the
+    `run.diagnostic_logs.view` audit event only when `diagnostic_enabled` is `true` and
+    `diagnostic_expired` is `false`, while diagnostic log downloads record
+    `run.diagnostic_logs.download`. Diagnostic log ingestion and cursor-sliced page reads
+    (`DiagnosticLogQueryPlan::ReadyPage`) offload batch envelope encryption and decryption
+    (`WrapBatch::wrap_all` and `UnwrapBatch::unwrap_all`) to `tokio::task::spawn_blocking`.
   - `RunPartition.error_detail` is sanitized and bounded on persistence via
     [`store::sanitize_error_detail`] (stripping control characters, scrubbing URI userinfo,
     `Bearer`/`Basic` tokens, `unbak_tok_`/`unbak_pqt_` tokens, and credential key-value pairs, and
@@ -523,7 +530,9 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
 - **Connection & sink CRUD and worker-dispatched test probes:**
   - `PATCH /api/connections/{id}`, `DELETE /api/connections/{id}`, `PATCH /api/sinks/{id}`, and
     `DELETE /api/sinks/{id}` (`connections:manage`) support double-option `null` clearing for
-    optional fields (`secret_id`, `object_store_url`), trim stored `name`/`kind`, enforce ADR 0008
+    optional fields (`secret_id`, `object_store_url`) — except that Apache Iceberg sinks require a
+    non-empty `object_store_url` on both `POST /api/sinks` and `PATCH /api/sinks/{id}` — trim
+    stored `name`/`kind`, enforce ADR 0008
     inline-credential rejection, and emit audit entries (`connection.update`, `connection.delete`,
     `sink.update`, `sink.delete`) and realtime events (`connection_updated`, `connection_deleted`,
     `sink_updated`, `sink_deleted`). `GET /api/sinks/{id}/policy-tables` (`catalog:read`) returns a
@@ -650,7 +659,7 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
 - **Health, runtime system status, worker fleet tracking & startup storage warnings:**
   - `GET /healthz` is unauthenticated and returns `HealthResponse` (`{ status, version, storage_mode }`, with `storage_mode: "in_memory"`), intentionally omitting environment configuration flags.
   - `GET /api/system/status` requires `AuthUser` (returning HTTP `401 Unauthorized` when unauthenticated and allowing any authenticated role, including `viewer`) and returns `SystemStatusResponse` (`{ storage_mode, ephemeral, ignored_database_url, active_workers_count, stale_workers_count, fleet_status, last_worker_seen_at }`).
-  - `GET /api/system/workers` requires `AuthUser` (returning HTTP `401 Unauthorized` when unauthenticated and allowing any authenticated role, including `viewer`) and returns `Vec<WorkerStatus>` listing passively tracked `unbak-worker` instances with health status, activity, uptime, and last-seen timestamps.
+  - `GET /api/system/workers` requires `AuthUser` (returning HTTP `401 Unauthorized` when unauthenticated and allowing any authenticated role, including `viewer`) and returns `Vec<WorkerStatus>` listing passively tracked `unbak-worker` instances with health status, activity, uptime, last-seen timestamps, and optional memory limit telemetry (`default_memory_limit_bytes`, `effective_memory_ceiling_bytes`).
   - `GET /api/governance/readiness` (`catalog:read`) returns lightweight O(1) `GovernanceReadiness` flags (`{ has_connections, has_snapshots, has_approver }`, where `has_approver` is `true` when at least one active user holds `policies:approve`) for the governance workflow bar without loading full connection or snapshot lists.
   - On startup, `log_in_memory_storage_warnings` (`crates/unbak-server/src/main.rs`) emits a `WARN` log noting that `unbak-server` runs with ephemeral `InMemoryStore` (state resets on restart) and emits a second `WARN` log listing `ignored_env_vars` whenever `DATABASE_URL` or `UNBAK_DB_MAX_CONNECTIONS` is set to a non-empty value.
 - **OpenAPI 3.1:** served at `GET /api/openapi.json` and exported to `docs/api/openapi.json` so

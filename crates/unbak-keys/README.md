@@ -12,6 +12,12 @@ Envelope-encrypted key/secret management and NIST post-quantum cryptography for 
   - Encrypts plaintext under the DEK with length-prefixed `(secret_id, purpose)` AAD.
   - Wraps the DEK under the active KEK with length-prefixed AAD.
   - Supports key rotation via `rewrap_dek` without decrypting or modifying secret ciphertext.
+  - Supports batch envelope operations via `prepare_wrap_batch` / `WrapBatch::wrap_all`,
+    `wrap_secrets`, `prepare_unwrap_batch` / `UnwrapBatch::unwrap_all`, and `unwrap_secrets`
+    (re-exported at the crate root alongside `WrapBatch` and `UnwrapBatch`): these amortize KEK
+    fetches and `AES-256-GCM` key schedule expansion across items, zeroize raw KEK material
+    immediately after expansion, and allow `WrapBatch::wrap_all` and `UnwrapBatch::unwrap_all` to
+    run inside `tokio::task::spawn_blocking`.
 - Provides pure-Rust NIST post-quantum primitives in [`pqc.rs`](src/pqc.rs):
   - **NIST FIPS 203 (`ML-KEM-768`)** (`MlKem768Keypair`, `PqcEncryptedEnvelope`, `decapsulate_open`; plus `encapsulate_seal` and `encapsulate_seal_deterministic` behind the `test-support` Cargo feature) with `HKDF-SHA256 + AES-256-GCM` for quantum-resistant browser-to-server credential encapsulation and hybrid KEK derivation.
   - **NIST FIPS 204 (`ML-DSA-65`)** (`MlDsa65Keypair`, `MlDsa65VerifyingKey`) with explicit domain contexts for signing control-plane bearer tokens and append-only audit log entries.

@@ -714,10 +714,27 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Get active KEK metadata (keys:read or keys:manage; never exposes key bytes) */
+        /** Get active KEK metadata and configured external secret backend health (keys:read or keys:manage; never exposes credentials) */
         get: operations["getKeyMetadata"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/keys/validate-external-ref": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Validate external secret reference syntax and read access before saving (keys:manage; never exposes plaintext) */
+        post: operations["validateExternalSecretRef"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2862,7 +2879,7 @@ export interface components {
             target_mode?: components["schemas"]["TargetMode"] | null;
         };
         /** @enum {string} */
-        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask" | "html_mask" | "csv_mask" | "character_scramble" | "regex_mask" | "find_and_replace" | "noise" | "constant" | "categorical" | "custom_categorical" | "sequential_integer" | "random_number" | "template" | "algebraic" | "cross_table_sum" | "continuous" | "event_timestamps";
+        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask" | "html_mask" | "csv_mask" | "character_scramble" | "regex_mask" | "find_and_replace" | "noise" | "constant" | "categorical" | "custom_categorical" | "sequential_integer" | "random_number" | "random_timestamp" | "template" | "algebraic" | "cross_table_sum" | "continuous" | "event_timestamps";
         ColumnFkInheritanceDto: {
             conflict_reason?: string | null;
             constraint_name: string;
@@ -3148,10 +3165,12 @@ export interface components {
         };
         CreateSecretRequest: {
             ciphertext_hex?: string | null;
+            external_ref?: string | null;
             kek_id?: string | null;
             name: string;
             pqc_encrypted_secret?: components["schemas"]["PqcEncryptedEnvelope"] | null;
             purpose: string;
+            storage_backend?: components["schemas"]["SecretStorageBackend"];
             wrapped_dek_hex?: string | null;
         };
         CreateSinkRequest: {
@@ -3364,6 +3383,13 @@ export interface components {
             name: string;
             transform_params?: components["schemas"]["TransformParams"] | null;
         };
+        ExternalBackendHealth: {
+            backend: components["schemas"]["SecretStorageBackend"];
+            configured: boolean;
+            healthy: boolean;
+            label: string;
+            message?: string | null;
+        };
         FailDiscoveryJobRequest: {
             error_detail: string;
             worker_id: string;
@@ -3384,7 +3410,7 @@ export interface components {
             worker_id: string;
         };
         /** @enum {string} */
-        FakeKind: "first_name" | "last_name" | "full_name" | "email" | "phone" | "address" | "mrn" | "city" | "company" | "ssn" | "credit_card" | "ip_address" | "url" | "hostname" | "mac_address" | "uuid" | "state" | "zip" | "country";
+        FakeKind: "first_name" | "last_name" | "full_name" | "email" | "unique_email" | "phone" | "address" | "mrn" | "city" | "company" | "ssn" | "credit_card" | "ip_address" | "url" | "hostname" | "mac_address" | "uuid" | "state" | "zip" | "country";
         /** @enum {string} */
         FkInheritanceStatus: "inherited" | "overridden" | "conflict";
         GeneralizeMode: ("zip3_safe_harbor" | "year_only" | "month_only" | "day_only" | "hour_only" | "minute_only" | "second_only") | {
@@ -3463,6 +3489,7 @@ export interface components {
         InvitationStatus: "pending" | "redeemed" | "revoked" | "expired";
         KeyMetadataResponse: {
             active_kek_id: string;
+            external_backends: components["schemas"]["ExternalBackendHealth"][];
         };
         LeaseDiscoveryJobRequest: {
             lease_ttl_secs?: number | null;
@@ -4777,6 +4804,7 @@ export interface components {
             created_at: string;
             /** Format: uuid */
             created_by?: string | null;
+            external_ref?: string | null;
             /** Format: uuid */
             id: string;
             kek_id: string;
@@ -4784,9 +4812,12 @@ export interface components {
             purpose: string;
             /** Format: date-time */
             rotated_at?: string | null;
+            storage_backend: components["schemas"]["SecretStorageBackend"];
             used_by: components["schemas"]["SecretUsageRef"][];
             version: number;
         };
+        /** @enum {string} */
+        SecretStorageBackend: "internal_envelope" | "aws_secrets_manager" | "gcp_secret_manager" | "azure_key_vault" | "hashicorp_vault";
         SecretUsageRef: {
             /** Format: uuid */
             resource_id: string;
@@ -5073,6 +5104,8 @@ export interface components {
             differential_privacy?: boolean | null;
             dp_epsilon?: number | null;
             dp_min_category_count?: number | null;
+            email_domain?: string | null;
+            end_timestamp?: string | null;
             epsilon?: number | null;
             expression?: string | null;
             find?: string | null;
@@ -5112,6 +5145,7 @@ export interface components {
             sequence_order?: number | null;
             /** Format: int64 */
             start?: number | null;
+            start_timestamp?: string | null;
             /** Format: int64 */
             step?: number | null;
             target_type?: components["schemas"]["LogicalTypeParam"] | null;
@@ -5279,10 +5313,12 @@ export interface components {
             permissions?: components["schemas"]["Permission"][] | null;
         };
         UpdateSecretRequest: {
+            external_ref?: string | null;
             kek_id?: string | null;
             name?: string | null;
             pqc_encrypted_secret?: components["schemas"]["PqcEncryptedEnvelope"] | null;
             reason: string;
+            storage_backend?: components["schemas"]["SecretStorageBackend"] | null;
         };
         UpdateSinkRequest: {
             config?: unknown;
@@ -5387,6 +5423,18 @@ export interface components {
             permissions: components["schemas"]["Permission"][];
             roles: string[];
             username: string;
+        };
+        ValidateExternalSecretRefRequest: {
+            external_ref: string;
+            storage_backend: components["schemas"]["SecretStorageBackend"];
+        };
+        ValidateExternalSecretRefResponse: {
+            hint?: string | null;
+            message: string;
+            readable: boolean;
+            storage_backend: components["schemas"]["SecretStorageBackend"];
+            syntax_valid: boolean;
+            valid: boolean;
         };
         ValidateInvitationResponse: {
             display_name: string;
@@ -9153,6 +9201,82 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["KeyMetadataResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    validateExternalSecretRef: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ValidateExternalSecretRefRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ValidateExternalSecretRefResponse"];
                 };
             };
             /** @description Unauthorized */
