@@ -1871,6 +1871,43 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     </div>
   );
 
+  const linkGroupField =
+    effectiveRule.action === 'fake' || effectiveRule.action === 'continuous' ? (
+      <LinkGroupField
+        id={linkGroupInputId}
+        datalistId={linkGroupDatalistId}
+        action={effectiveRule.action}
+        value={linkGroupInputValue}
+        activeLinkGroup={activeLinkGroup}
+        existingLinkGroups={existingLinkGroups}
+        error={linkGroupError}
+        disabled={!editable}
+        siblings={siblingLinkedColumns}
+        tableLabel={`${tableRule.schema_name}.${tableRule.table_name}`}
+        onChange={(raw) => {
+          const trimmed = raw.trim();
+          if (!trimmed) {
+            clearInvalidLinkGroupDraft();
+            updateParams({ ...params, link_group: undefined });
+            return;
+          }
+          if (validateLinkGroupName(trimmed) === null) {
+            clearInvalidLinkGroupDraft();
+            updateParams({ ...params, link_group: trimmed });
+          } else {
+            setInvalidLinkGroupDraft({
+              source: draftSourceKey,
+              value: raw,
+            });
+          }
+        }}
+        onClear={() => {
+          clearInvalidLinkGroupDraft();
+          updateParams({ ...params, link_group: undefined });
+        }}
+      />
+    ) : undefined;
+
   const renderWrapper = (footerContent: ReactNode, content: ReactNode) => {
     if (docked) {
       return (
@@ -3013,75 +3050,9 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
             (docked ? dockedPreviewColumnResult : previewColumnResult)?.continuous_summary ?? null
           }
           extraContinuousContent={
-            <LinkGroupField
-              id={linkGroupInputId}
-              datalistId={linkGroupDatalistId}
-              action="continuous"
-              value={linkGroupInputValue}
-              activeLinkGroup={activeLinkGroup}
-              existingLinkGroups={existingLinkGroups}
-              error={linkGroupError}
-              disabled={!editable}
-              siblings={siblingLinkedColumns}
-              tableLabel={`${tableRule.schema_name}.${tableRule.table_name}`}
-              onChange={(raw) => {
-                const trimmed = raw.trim();
-                if (!trimmed) {
-                  clearInvalidLinkGroupDraft();
-                  updateParams({ ...params, link_group: undefined });
-                  return;
-                }
-                if (validateLinkGroupName(trimmed) === null) {
-                  clearInvalidLinkGroupDraft();
-                  updateParams({ ...params, link_group: trimmed });
-                } else {
-                  setInvalidLinkGroupDraft({
-                    source: draftSourceKey,
-                    value: raw,
-                  });
-                }
-              }}
-              onClear={() => {
-                clearInvalidLinkGroupDraft();
-                updateParams({ ...params, link_group: undefined });
-              }}
-            />
+            effectiveRule.action === 'continuous' ? linkGroupField : undefined
           }
-          extraFakeContent={
-            <LinkGroupField
-              id={linkGroupInputId}
-              datalistId={linkGroupDatalistId}
-              action="fake"
-              value={linkGroupInputValue}
-              activeLinkGroup={activeLinkGroup}
-              existingLinkGroups={existingLinkGroups}
-              error={linkGroupError}
-              disabled={!editable}
-              siblings={siblingLinkedColumns}
-              tableLabel={`${tableRule.schema_name}.${tableRule.table_name}`}
-              onChange={(raw) => {
-                const trimmed = raw.trim();
-                if (!trimmed) {
-                  clearInvalidLinkGroupDraft();
-                  updateParams({ ...params, link_group: undefined });
-                  return;
-                }
-                if (validateLinkGroupName(trimmed) === null) {
-                  clearInvalidLinkGroupDraft();
-                  updateParams({ ...params, link_group: trimmed });
-                } else {
-                  setInvalidLinkGroupDraft({
-                    source: draftSourceKey,
-                    value: raw,
-                  });
-                }
-              }}
-              onClear={() => {
-                clearInvalidLinkGroupDraft();
-                updateParams({ ...params, link_group: undefined });
-              }}
-            />
-          }
+          extraFakeContent={effectiveRule.action === 'fake' ? linkGroupField : undefined}
         />
       )}
 

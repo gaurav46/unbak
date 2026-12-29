@@ -50,6 +50,7 @@ export type ContinuousLinkGroupMismatchField =
   | 'min_partition_size'
   | 'consistent'
   | 'key_name'
+  | 'entity_type'
   | 'consistent_with';
 
 export interface LinkGroupCrossActionCollision {
@@ -84,6 +85,7 @@ interface NormalizedContinuousLinkSettings {
   minPartitionSize: number | null;
   consistent: boolean;
   keyName: string | null;
+  entityType: string | null;
   consistentWith: string | null;
 }
 
@@ -99,6 +101,7 @@ function normalizeContinuousLinkSettings(col: PolicyColumnRule): NormalizedConti
     minPartitionSize: params?.min_partition_size ?? null,
     consistent: params?.consistent === true,
     keyName: col.key_name?.trim() || null,
+    entityType: col.entity_type?.trim() || null,
     consistentWith: params?.consistent_with?.trim() || null,
   };
 }
@@ -122,7 +125,8 @@ function diffContinuousLinkSettings(
   if (a.differentialPrivacy !== b.differentialPrivacy) {
     mismatched.push('differential_privacy');
   }
-  if (a.epsilon !== b.epsilon) {
+  // Match IEEE-754 bit equality (`f64::to_bits()`) used by both `store.rs` and `compiler.rs`.
+  if (!Object.is(a.epsilon, b.epsilon)) {
     mismatched.push('epsilon');
   }
   if (a.minPartitionSize !== b.minPartitionSize) {
@@ -134,6 +138,9 @@ function diffContinuousLinkSettings(
   if (a.keyName !== b.keyName) {
     mismatched.push('key_name');
   }
+  if (a.entityType !== b.entityType) {
+    mismatched.push('entity_type');
+  }
   if (a.consistentWith !== b.consistentWith) {
     mismatched.push('consistent_with');
   }
@@ -142,12 +149,18 @@ function diffContinuousLinkSettings(
 
 /**
  * Validate cross-column `link_group` conflicts within a single table rule.
- * Mirrors `register_continuous_link_group` in `crates/unbak-policy/src/compiler.rs`
- * and policy save validation in `crates/unbak-server/src/store.rs`:
+ * Enforces the stricter union of `register_continuous_link_group` in
+ * `crates/unbak-policy/src/compiler.rs` and policy save validation in
+ * `crates/unbak-server/src/store.rs`:
  * - detects cross-action collisions (`fake` mixed with `continuous`) as hard errors,
  * - detects `continuous` parameter mismatches (`partition_by`, `differential_privacy`,
- *   `epsilon`, `min_partition_size`, `consistent`, `key_name`, `consistent_with`)
- *   between linked `continuous` columns.
+ *   `epsilon`, `min_partition_size`, `consistent`, `key_name`, `entity_type`,
+ *   `consistent_with`) between linked `continuous` columns:
+ *   - `entity_type` is checked to match compile-time validation in `compiler.rs`,
+ *   - `epsilon` uses `Object.is` bit-level equality to match `f64::to_bits()`,
+ *   - `epsilon` and `min_partition_size` are compared unconditionally even when
+ *     `differential_privacy` is `false` to match save-time validation in `store.rs`
+ *     (stricter than `compiler.rs`, which gates them on `differential_privacy`).
  */
 export function validateTableLinkGroupConflicts(
   columns: readonly PolicyColumnRule[],

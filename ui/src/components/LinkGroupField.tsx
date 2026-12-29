@@ -39,6 +39,10 @@ export function LinkGroupField({
   const isContinuous = action === 'continuous';
   const showSiblings = !error && Boolean(activeLinkGroup) && siblings.length > 0;
 
+  const mismatchedSiblingCount = isContinuous
+    ? siblings.filter((sibling) => (sibling.mismatchedFields?.length ?? 0) > 0).length
+    : 0;
+
   const uniqueMismatchedFields = isContinuous
     ? Array.from(
         new Set(
@@ -109,8 +113,9 @@ export function LinkGroupField({
           </div>
           {uniqueMismatchedFields.length > 0 && (
             <p className="text-[11px] text-amber-800">
-              Settings differ from linked continuous {siblings.length === 1 ? 'column' : 'columns'}{' '}
-              ({uniqueMismatchedFields.join(', ')}). Align these settings across linked columns
+              Settings differ from linked continuous{' '}
+              {mismatchedSiblingCount === 1 ? 'column' : 'columns'} (
+              {uniqueMismatchedFields.join(', ')}). Align these settings across linked columns
               before saving the policy.
             </p>
           )}

@@ -7390,5 +7390,7 @@ describe('TransformPresetDrawer', () => {
     expect(equityBadge).toHaveTextContent(/consistent/i);
     expect(equityBadge).toHaveTextContent(/key_name/i);
     expect(equityBadge).toHaveTextContent(/consistent_with/i);
+    // Only 1 of the 2 linked siblings (`equity`) differs, so copy must stay singular.
+    expect(siblings).toHaveTextContent(/Settings differ from linked continuous column \(/i);
   });
 });

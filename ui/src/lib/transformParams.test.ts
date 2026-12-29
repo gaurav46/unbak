@@ -295,6 +295,7 @@ describe('transformParams helpers', () => {
         column: 'salary',
         action: 'continuous',
         key_name: 'key_a',
+        entity_type: 'employee',
         transform_params: {
           link_group: 'comp_pair',
           partition_by: ['dept', 'region'],
@@ -309,6 +310,7 @@ describe('transformParams helpers', () => {
         column: 'bonus',
         action: 'continuous',
         key_name: 'key_b',
+        entity_type: 'contractor',
         transform_params: {
           link_group: 'comp_pair',
           partition_by: ['region', 'dept'],
@@ -335,10 +337,62 @@ describe('transformParams helpers', () => {
           'min_partition_size',
           'consistent',
           'key_name',
+          'entity_type',
           'consistent_with',
         ],
       },
     ]);
+  });
+
+  it('validateTableLinkGroupConflicts enforces epsilon bit equality and compares DP params even when differential_privacy is false', () => {
+    const columns: PolicyColumnRule[] = [
+      {
+        column: 'salary',
+        action: 'continuous',
+        entity_type: ' employee ',
+        transform_params: {
+          link_group: 'dp_off_pair',
+          differential_privacy: false,
+          epsilon: -0,
+          min_partition_size: 10,
+        },
+      },
+      {
+        column: 'bonus',
+        action: 'continuous',
+        entity_type: 'employee',
+        transform_params: {
+          link_group: 'dp_off_pair',
+          differential_privacy: false,
+          epsilon: 0,
+          min_partition_size: 20,
+        },
+      },
+    ];
+
+    const result = validateTableLinkGroupConflicts(columns);
+    expect(result.continuousMismatches).toEqual([
+      {
+        linkGroup: 'dp_off_pair',
+        column: 'salary',
+        otherColumn: 'bonus',
+        mismatchedFields: ['epsilon', 'min_partition_size'],
+      },
+    ]);
+
+    const nanPair: PolicyColumnRule[] = [
+      {
+        column: 'a',
+        action: 'continuous',
+        transform_params: { link_group: 'nan_pair', epsilon: Number.NaN },
+      },
+      {
+        column: 'b',
+        action: 'continuous',
+        transform_params: { link_group: 'nan_pair', epsilon: Number.NaN },
+      },
+    ];
+    expect(validateTableLinkGroupConflicts(nanPair).continuousMismatches).toEqual([]);
   });
 
   it('validateTableLinkGroupConflicts compares all continuous pairs in 3-column groups', () => {
