@@ -3888,6 +3888,18 @@ fn cast_column(src_arr: &ArrayRef, target_type: &LogicalType) -> Result<ArrayRef
     cast_array(src_arr.as_ref(), target_type)
 }
 
+impl DeidTransform {
+    /// Return `(source_column, output_column)` lineage pairs for every emitted output column.
+    #[must_use]
+    pub fn column_lineage_mapping(&self) -> Vec<(String, String)> {
+        self.plan
+            .output_columns
+            .iter()
+            .map(|col| (col.name.clone(), col.output_name.clone()))
+            .collect()
+    }
+}
+
 impl Transform for DeidTransform {
     fn name(&self) -> &'static str {
         "deid"
@@ -4753,6 +4765,7 @@ mod tests {
                 },
                 output_columns: vec![CompiledColumnPlan {
                     name: "doc".to_owned(),
+                    output_name: "doc".to_owned(),
                     source_type: LogicalType::Utf8,
                     output_type: LogicalType::Utf8,
                     nullable: true,
@@ -5725,6 +5738,7 @@ mod tests {
                         entity_key_column: &str,
                         link_group: Option<&str>| CompiledColumnPlan {
             name: name.to_owned(),
+            output_name: name.to_owned(),
             source_type: LogicalType::Utf8,
             output_type: LogicalType::Utf8,
             nullable: false,
@@ -6445,6 +6459,7 @@ mod tests {
             },
             output_columns: vec![CompiledColumnPlan {
                 name: "invoice_id".to_owned(),
+                output_name: "invoice_id".to_owned(),
                 source_type: LogicalType::Utf8,
                 output_type: LogicalType::Utf8,
                 nullable: false,
@@ -10638,6 +10653,119 @@ email_domain: None,
                 format!("{band}-{}", out_dept.value(row))
             );
         }
+    }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn output_name_renames_output_batch_schema_and_reports_lineage_mapping() {
+        let meta = TableMeta {
+            id: TableId::new("dbo", "Patients"),
+            columns: vec![
+                col_meta(0, "PatID", LogicalType::Int64, false),
+                col_meta(1, "DOB_Dt", LogicalType::Date32, true),
+                col_meta(2, "Status", LogicalType::Utf8, true),
+            ],
+            primary_key: vec!["PatID".to_owned()],
+            foreign_keys: Vec::new(),
+            estimated_rows: Some(2),
+            estimated_bytes: None,
+        };
+        let spec = PolicySpec {
+            id: "pol-deid-alias".to_owned(),
+            version: 1,
+            environment: EnvironmentTag::LowerEnv,
+            state: PolicyState::Approved,
+            subsetting: None,
+            virtual_foreign_keys: Vec::new(),
+            tables: vec![TablePolicy {
+                table: meta.id.clone(),
+                mode: unbak_policy::TableMode::DeIdentify,
+                columns: vec![
+                    ColumnPolicy::new("PatID", ColumnRule::Keep).with_output_name("patient_id"),
+                    ColumnPolicy::new(
+                        "DOB_Dt",
+                        ColumnRule::DateShift {
+                            key_ref: "k-shift".to_owned(),
+                            max_days: 30,
+                            generalize_over_89: false,
+                            entity_type: None,
+                            consistent_with: None,
+                        },
+                    )
+                    .with_output_name("birth_date"),
+                ],
+                row_rules: vec![RowRule::ExcludeWhen(
+                    RowPredicate::parse("Status = 'deleted'").expect("predicate"),
+                )],
+                entity_binding: Some(EntityBinding {
+                    table: meta.id.clone(),
+                    primary_entity: EntityType::Patient,
+                    key_column: "PatID".to_owned(),
+                    link_entity: None,
+                }),
+                extra_entity_keys: BTreeMap::new(),
+                incremental: None,
+            }],
+        };
+        let cls = BTreeMap::from([
+            ("PatID".to_owned(), ClassificationLabel::Public),
+            ("DOB_Dt".to_owned(), ClassificationLabel::PhiQuasi),
+        ]);
+        let plan = PolicyCompiler::compile(&spec, &meta, &cls).expect("compile");
+        assert_eq!(plan.hidden_columns, vec!["Status".to_owned()]);
+
+        let transform = DeidTransform::from_plan(plan, &test_keys().await)
+            .await
+            .expect("transform");
+
+        // Lineage mapping emits only non-hidden output columns with their aliases.
+        assert_eq!(
+            transform.column_lineage_mapping(),
+            vec![
+                ("PatID".to_owned(), "patient_id".to_owned()),
+                ("DOB_Dt".to_owned(), "birth_date".to_owned()),
+            ]
+        );
+
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("PatID", DataType::Int64, false),
+                Field::new("DOB_Dt", DataType::Date32, true),
+                Field::new("Status", DataType::Utf8, true),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![101, 102])),
+                Arc::new(Date32Array::from(vec![Some(10_000), Some(10_500)])),
+                Arc::new(StringArray::from(vec![Some("active"), Some("deleted")])),
+            ],
+        )
+        .expect("batch");
+
+        let out = transform.apply(batch).expect("apply");
+        assert_eq!(out.num_rows(), 1);
+        let out_schema = out.schema();
+        let out_fields: Vec<&str> = out_schema
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(out_fields, vec!["patient_id", "birth_date"]);
+        assert_eq!(
+            out_schema
+                .field(0)
+                .metadata()
+                .get(unbak_types::SOURCE_COLUMN_METADATA_KEY)
+                .map(String::as_str),
+            Some("PatID")
+        );
+        assert_eq!(
+            out_schema
+                .field(1)
+                .metadata()
+                .get(unbak_types::SOURCE_COLUMN_METADATA_KEY)
+                .map(String::as_str),
+            Some("DOB_Dt")
+        );
     }
 
     #[tokio::test]

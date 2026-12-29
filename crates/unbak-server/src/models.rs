@@ -3758,6 +3758,9 @@ const fn is_false(value: &bool) -> bool {
 pub struct PolicyColumnRule {
     /// Source column name.
     pub column: String,
+    /// Optional destination column name alias emitted in output schemas and column lineage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_name: Option<String>,
     /// Classification label asserted for this column (validated against catalog classifications).
     pub classification: Option<ClassificationLabel>,
     /// Transformation action.

@@ -297,6 +297,7 @@ fn compile_subset_plan(
                 extra_entity_keys: BTreeMap::new(),
                 columns: vec![ColumnPolicy {
                     name: stub_col,
+                    output_name: None,
                     rule: ColumnRule::Keep,
                     entity_override: None,
                     comment: None,
@@ -322,6 +323,7 @@ fn compile_subset_plan(
             extra_entity_keys: BTreeMap::new(),
             columns: vec![ColumnPolicy {
                 name: valid_col_name,
+                output_name: None,
                 rule: ColumnRule::Keep,
                 entity_override: None,
                 comment: None,
@@ -900,6 +902,7 @@ mod tests {
             incremental: None,
             columns: vec![PolicyColumnRule {
                 column: col.to_owned(),
+                output_name: None,
                 action: ColumnAction::Keep,
                 classification: None,
                 entity_type: None,

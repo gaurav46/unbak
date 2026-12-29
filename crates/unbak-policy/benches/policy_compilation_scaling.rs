@@ -55,6 +55,7 @@ fn build_synthetic_catalog(
         let mut col_policies = vec![
             ColumnPolicy {
                 name: "id".to_owned(),
+                output_name: None,
                 rule: ColumnRule::Keep,
                 entity_override: None,
                 comment: None,
@@ -62,6 +63,7 @@ fn build_synthetic_catalog(
             },
             ColumnPolicy {
                 name: "label".to_owned(),
+                output_name: None,
                 rule: ColumnRule::Keep,
                 entity_override: None,
                 comment: None,
@@ -83,6 +85,7 @@ fn build_synthetic_catalog(
             });
             col_policies.push(ColumnPolicy {
                 name: "parent_id".to_owned(),
+                output_name: None,
                 rule: ColumnRule::Keep,
                 entity_override: None,
                 comment: None,
@@ -167,6 +170,7 @@ fn build_wide_high_edge_catalog(
         columns.push(col("id", 0, LogicalType::Int64, true));
         col_policies.push(ColumnPolicy {
             name: "id".to_owned(),
+            output_name: None,
             rule: ColumnRule::Keep,
             entity_override: None,
             comment: None,
@@ -179,6 +183,7 @@ fn build_wide_high_edge_catalog(
             columns.push(col(&cname, 1 + fk_i, LogicalType::Int64, false));
             col_policies.push(ColumnPolicy {
                 name: cname.clone(),
+                output_name: None,
                 rule: ColumnRule::Keep,
                 entity_override: None,
                 comment: None,
@@ -196,6 +201,7 @@ fn build_wide_high_edge_catalog(
             ));
             col_policies.push(ColumnPolicy {
                 name: cname.clone(),
+                output_name: None,
                 rule: ColumnRule::Keep,
                 entity_override: None,
                 comment: None,
@@ -209,6 +215,7 @@ fn build_wide_high_edge_catalog(
             columns.push(col(&cname, c, LogicalType::Utf8, false));
             col_policies.push(ColumnPolicy {
                 name: cname.clone(),
+                output_name: None,
                 rule: ColumnRule::Keep,
                 entity_override: None,
                 comment: None,

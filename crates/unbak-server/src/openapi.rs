@@ -5406,6 +5406,10 @@ fn build_schemas() -> Value {
             "required": ["column", "action"],
             "properties": {
                 "column": { "type": "string" },
+                "output_name": {
+                    "type": ["string", "null"],
+                    "maxLength": unbak_policy::MAX_OUTPUT_COLUMN_NAME_LEN
+                },
                 "classification": { "anyOf": [ref_schema("ClassificationLabel"), { "type": "null" }] },
                 "action": ref_schema("ColumnAction"),
                 "entity_type": { "type": ["string", "null"] },

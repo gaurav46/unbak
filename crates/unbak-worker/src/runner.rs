@@ -212,8 +212,9 @@ fn run_blocking_transform_worker(
     parent_cancel: &CancellationToken,
     tx: &mpsc::Sender<unbak_core::Result<BudgetedBatch>>,
     tracker: &CheckpointTracker,
-) -> Result<PartitionStats> {
+) -> Result<(PartitionStats, Option<arrow_schema::SchemaRef>)> {
     let mut stats = PartitionStats::default();
+    let mut observed_output_schema: Option<arrow_schema::SchemaRef> = None;
 
     loop {
         let item = match handle.block_on(recv_cancellable(&mut raw_rx, worker_cancel)) {
@@ -260,6 +261,10 @@ fn run_blocking_transform_worker(
         // FIFO hold-and-wait deadlocks on a shared ByteBudget.
         drop(raw_permit);
 
+        if observed_output_schema.is_none() {
+            observed_output_schema = Some(current.schema());
+        }
+
         let batch_bytes = current.get_array_memory_size().max(1);
         stats.peak_batch_bytes = stats.peak_batch_bytes.max(batch_bytes);
         let permit = match handle.block_on(budget.acquire_cancellable(batch_bytes, worker_cancel)) {
@@ -297,7 +302,7 @@ fn run_blocking_transform_worker(
         }
     }
 
-    Ok(stats)
+    Ok((stats, observed_output_schema))
 }
 
 fn spawn_transformed_producer(
@@ -308,7 +313,7 @@ fn spawn_transformed_producer(
     tx: mpsc::Sender<unbak_core::Result<BudgetedBatch>>,
     channel_capacity: usize,
     tracker: Arc<CheckpointTracker>,
-) -> CancelAndAbortOnDrop<Result<PartitionStats>> {
+) -> CancelAndAbortOnDrop<Result<(PartitionStats, Option<arrow_schema::SchemaRef>)>> {
     let worker_cancel = cancel.child_token();
     let worker_cancel_for_guard = worker_cancel.clone();
 
@@ -932,7 +937,7 @@ impl WorkerRunner {
                     }
                 }
                 drop(tx);
-                Ok(stats)
+                Ok((stats, None))
             }));
             tokio::join!(producer_handle, sink_fut)
         } else {
@@ -950,8 +955,8 @@ impl WorkerRunner {
         };
         let producer_res =
             producer_join_res.map_err(|join_err| WorkerError::TaskJoin(join_err.to_string()))?;
-        let (mut stats, write) = match (producer_res, sink_res) {
-            (Ok(stats), Ok(write)) => (stats, write),
+        let ((mut stats, observed_output_schema), write) = match (producer_res, sink_res) {
+            (Ok(res), Ok(write)) => (res, write),
             (
                 Err(WorkerError::Core(Error::Transient {
                     context: "worker_pipeline",
@@ -978,17 +983,37 @@ impl WorkerRunner {
 
         let src_table = partition.selection.table.to_string();
         let dst_table = stage.target_table.to_string();
-        let lineage = partition
-            .selection
-            .projection
-            .columns()
-            .iter()
-            .map(|col| ReportedLineageEdge {
+        let column_edges: Vec<(String, String)> = if let Some(schema) = observed_output_schema {
+            schema
+                .fields()
+                .iter()
+                .map(|field| {
+                    let dest_col = field.name().clone();
+                    let source_col = field
+                        .metadata()
+                        .get(unbak_types::SOURCE_COLUMN_METADATA_KEY)
+                        .cloned()
+                        .unwrap_or_else(|| dest_col.clone());
+                    (source_col, dest_col)
+                })
+                .collect()
+        } else {
+            partition
+                .selection
+                .projection
+                .columns()
+                .iter()
+                .map(|col| (col.clone(), col.clone()))
+                .collect()
+        };
+        let lineage = column_edges
+            .into_iter()
+            .map(|(source_column, dest_column)| ReportedLineageEdge {
                 source_table: src_table.clone(),
-                source_column: col.clone(),
+                source_column,
                 rule: rule_chain.clone(),
                 dest_table: dst_table.clone(),
-                dest_column: col.clone(),
+                dest_column,
             })
             .collect();
 
@@ -3695,5 +3720,230 @@ mod tests {
             WorkerRunner::new(too_large),
             Err(WorkerError::InvalidConfig(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn execute_partition_reports_renamed_dest_column_lineage_edges() {
+        use arrow_array::{Int64Array, RecordBatch, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+        use futures::StreamExt as _;
+        use source_postgres::{InMemoryPostgresBackend, PostgresConfig, PostgresSource};
+        use tokio_util::sync::CancellationToken;
+        use unbak_core::{
+            ColumnMeta, CommitInfo, Partition, PartitionSpec, PartitionWrite, Projection, RunId,
+            Selection, SendableBatchStream, Sink, StageHandle, TableId, TableMeta, TargetSchema,
+            Transform, WriteMode,
+        };
+        use unbak_types::{LogicalType, NativeType, TypeMapper};
+
+        struct DummyTypeMapper;
+        impl TypeMapper for DummyTypeMapper {
+            fn kind(&self) -> &'static str {
+                "dummy"
+            }
+        }
+
+        struct RenamingTransform;
+
+        impl Transform for RenamingTransform {
+            fn name(&self) -> &'static str {
+                "deid"
+            }
+
+            fn output_schema(
+                &self,
+                _input: &arrow_schema::SchemaRef,
+            ) -> unbak_core::Result<arrow_schema::SchemaRef> {
+                use std::collections::HashMap;
+                Ok(Arc::new(Schema::new(vec![
+                    Field::new("patient_id", DataType::Int64, false).with_metadata(HashMap::from(
+                        [(
+                            unbak_types::SOURCE_COLUMN_METADATA_KEY.to_owned(),
+                            "PatID".to_owned(),
+                        )],
+                    )),
+                    Field::new("patient_mrn", DataType::Utf8, false).with_metadata(HashMap::from(
+                        [(
+                            unbak_types::SOURCE_COLUMN_METADATA_KEY.to_owned(),
+                            "PatMRN".to_owned(),
+                        )],
+                    )),
+                ])))
+            }
+
+            fn apply(&self, batch: RecordBatch) -> unbak_core::Result<RecordBatch> {
+                let out_schema = self.output_schema(&batch.schema())?;
+                RecordBatch::try_new(
+                    out_schema,
+                    vec![batch.column(0).clone(), batch.column(1).clone()],
+                )
+                .map_err(|e| unbak_core::Error::data("rename_apply", e.to_string()))
+            }
+        }
+
+        struct CountingSink {
+            mapper: DummyTypeMapper,
+        }
+
+        #[async_trait::async_trait]
+        impl Sink for CountingSink {
+            fn kind(&self) -> &'static str {
+                "mem-lineage-sink"
+            }
+
+            fn type_mapper(&self) -> &dyn TypeMapper {
+                &self.mapper
+            }
+
+            async fn prepare(
+                &self,
+                _ctx: &Ctx,
+                target: &TargetSchema,
+                mode: WriteMode,
+            ) -> unbak_core::Result<StageHandle> {
+                Ok(StageHandle {
+                    stage_id: "stage-lineage".to_owned(),
+                    target_table: target.table.clone(),
+                    mode,
+                })
+            }
+
+            async fn write(
+                &self,
+                _ctx: &Ctx,
+                _stage: &StageHandle,
+                part: &Partition,
+                mut batches: SendableBatchStream,
+            ) -> unbak_core::Result<PartitionWrite> {
+                let mut rows = 0_u64;
+                while let Some(batch) = batches.next().await {
+                    let b = batch?;
+                    rows = rows.saturating_add(b.num_rows() as u64);
+                }
+                Ok(PartitionWrite {
+                    partition_id: part.id,
+                    rows_written: rows,
+                    bytes_written: 64,
+                    artifact_ids: vec!["mem://lineage".to_owned()],
+                })
+            }
+
+            async fn commit(
+                &self,
+                _ctx: &Ctx,
+                _stage: StageHandle,
+                writes: Vec<PartitionWrite>,
+            ) -> unbak_core::Result<CommitInfo> {
+                Ok(CommitInfo {
+                    commit_id: "commit-lineage".to_owned(),
+                    partitions_committed: writes.len(),
+                    total_rows: writes.iter().map(|w| w.rows_written).sum(),
+                    total_bytes: writes.iter().map(|w| w.bytes_written).sum(),
+                })
+            }
+
+            async fn abort(&self, _ctx: &Ctx, _stage: StageHandle) -> unbak_core::Result<()> {
+                Ok(())
+            }
+        }
+
+        let table = TableId::new("dbo", "Patients");
+        let meta = TableMeta {
+            id: table.clone(),
+            columns: vec![
+                ColumnMeta {
+                    name: "PatID".to_owned(),
+                    ordinal: 0,
+                    native_type: NativeType::new("bigint"),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                    is_primary_key: true,
+                },
+                ColumnMeta {
+                    name: "PatMRN".to_owned(),
+                    ordinal: 1,
+                    native_type: NativeType::new("nvarchar(32)"),
+                    logical_type: LogicalType::Utf8,
+                    nullable: false,
+                    is_primary_key: false,
+                },
+                ColumnMeta {
+                    name: "HiddenFilter".to_owned(),
+                    ordinal: 2,
+                    native_type: NativeType::new("nvarchar(16)"),
+                    logical_type: LogicalType::Utf8,
+                    nullable: false,
+                    is_primary_key: false,
+                },
+            ],
+            primary_key: vec!["PatID".to_owned()],
+            foreign_keys: Vec::new(),
+            estimated_rows: Some(1),
+            estimated_bytes: Some(32),
+        };
+        let input_schema = Arc::new(Schema::new(vec![
+            Field::new("PatID", DataType::Int64, false),
+            Field::new("PatMRN", DataType::Utf8, false),
+            Field::new("HiddenFilter", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&input_schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(StringArray::from(vec!["MRN-1"])),
+                Arc::new(StringArray::from(vec!["active"])),
+            ],
+        )
+        .expect("batch");
+
+        let mut backend_inner = InMemoryPostgresBackend::new();
+        backend_inner
+            .add_table_batches(meta, &[batch])
+            .expect("add table");
+        let source = PostgresSource::new(Arc::new(backend_inner) as _)
+            .with_config(PostgresConfig::default());
+        let sink = CountingSink {
+            mapper: DummyTypeMapper,
+        };
+        let transforms: Vec<Arc<dyn Transform>> = vec![Arc::new(RenamingTransform)];
+        let selection = Selection::new(
+            table.clone(),
+            Projection::new(vec![
+                "PatID".to_owned(),
+                "PatMRN".to_owned(),
+                "HiddenFilter".to_owned(),
+            ])
+            .expect("projection"),
+        );
+        let partition = Partition::new(
+            "run-lineage",
+            selection,
+            PartitionSpec::Range {
+                ordinal: 0,
+                start_offset: 0,
+                end_offset: 2,
+            },
+            Some(1),
+        );
+        let stage = StageHandle {
+            stage_id: "stage-lineage".to_owned(),
+            target_table: table,
+            mode: WriteMode::Raw,
+        };
+        let budget = Arc::new(ByteBudget::new(8 * 1024 * 1024).expect("budget"));
+        let ctx = Ctx::new(RunId::new("run-lineage"), budget, CancellationToken::new());
+
+        let runner = WorkerRunner::new(WorkerConfig::new("w-lineage")).expect("runner");
+        let report = runner
+            .execute_partition(&ctx, &source, &transforms, &sink, &stage, &partition)
+            .await
+            .expect("execute_partition");
+
+        assert_eq!(report.stats.rows_out, 1);
+        assert_eq!(report.lineage.len(), 2);
+        assert_eq!(report.lineage[0].source_column, "PatID");
+        assert_eq!(report.lineage[0].dest_column, "patient_id");
+        assert_eq!(report.lineage[1].source_column, "PatMRN");
+        assert_eq!(report.lineage[1].dest_column, "patient_mrn");
     }
 }

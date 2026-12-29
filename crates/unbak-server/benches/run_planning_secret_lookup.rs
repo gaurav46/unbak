@@ -115,6 +115,7 @@ async fn setup_large_masked_pipeline(
         let mut columns = Vec::with_capacity(KEYED_COLS_PER_TABLE + 1);
         columns.push(PolicyColumnRule {
             column: "id".to_owned(),
+            output_name: None,
             classification: Some(ClassificationLabel::Public),
             action: ColumnAction::Keep,
             entity_type: None,
@@ -128,6 +129,7 @@ async fn setup_large_masked_pipeline(
             let key_idx = (t * KEYED_COLS_PER_TABLE + c) % DISTINCT_KEYS;
             columns.push(PolicyColumnRule {
                 column: format!("pii_col_{c}"),
+                output_name: None,
                 classification: Some(ClassificationLabel::Pii),
                 action: ColumnAction::Tokenize,
                 entity_type: None,

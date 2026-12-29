@@ -202,6 +202,7 @@ async fn incremental_policy_validation_and_pipeline_watermark_api_lifecycle() {
             columns: vec![
                 PolicyColumnRule {
                     column: "claim_id".to_owned(),
+                    output_name: None,
                     action: ColumnAction::Keep,
                     classification: Some(ClassificationLabel::Public),
                     key_name: None,
@@ -213,6 +214,7 @@ async fn incremental_policy_validation_and_pipeline_watermark_api_lifecycle() {
                 },
                 PolicyColumnRule {
                     column: "updated_at".to_owned(),
+                    output_name: None,
                     action: ColumnAction::Keep,
                     classification: Some(ClassificationLabel::Public),
                     key_name: None,
@@ -592,6 +594,7 @@ async fn put_watermark_override_permissions_validation_canonicalization_and_audi
 
     let keep_col = |name: &str, label: ClassificationLabel| PolicyColumnRule {
         column: name.to_owned(),
+        output_name: None,
         action: ColumnAction::Keep,
         classification: Some(label),
         key_name: None,
@@ -1007,6 +1010,7 @@ async fn postgres_wal_watermark_preserves_connection_slot_and_publication() {
             columns: vec![
                 PolicyColumnRule {
                     column: "order_id".to_owned(),
+                    output_name: None,
                     action: ColumnAction::Keep,
                     classification: Some(ClassificationLabel::Public),
                     key_name: None,
@@ -1018,6 +1022,7 @@ async fn postgres_wal_watermark_preserves_connection_slot_and_publication() {
                 },
                 PolicyColumnRule {
                     column: "updated_at".to_owned(),
+                    output_name: None,
                     action: ColumnAction::Keep,
                     classification: Some(ClassificationLabel::Public),
                     key_name: None,

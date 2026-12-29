@@ -796,6 +796,50 @@ describe('diffPolicyDefinitions', () => {
     expect(colDiff?.after).toContain('fk_override=true');
   });
 
+  it('records output_name additions, edits, removals, and ignores whitespace or source-matching aliases', () => {
+    const makeDef = (outputName?: string | null): PolicyDefinition => ({
+      tables: [
+        {
+          schema_name: 'dbo',
+          table_name: 'Patients',
+          columns: [
+            {
+              column: 'PatID',
+              output_name: outputName,
+              action: 'tokenize',
+              classification: 'phi.direct',
+              key_name: 'pat_hmac',
+            },
+          ],
+          rows: [],
+        },
+      ],
+    });
+
+    // Adding an alias records a changed column entry with output_name.
+    const added = diffPolicyDefinitions(makeDef(undefined), makeDef('patient_id'));
+    expect(added).toHaveLength(1);
+    expect(added[0]?.changeType).toBe('changed');
+    expect(added[0]?.before).not.toContain('output_name=');
+    expect(added[0]?.after).toContain('output_name=patient_id');
+
+    // Renaming an alias records both before and after.
+    const changed = diffPolicyDefinitions(makeDef('patient_id'), makeDef('pat_key'));
+    expect(changed).toHaveLength(1);
+    expect(changed[0]?.before).toContain('output_name=patient_id');
+    expect(changed[0]?.after).toContain('output_name=pat_key');
+
+    // Removing an alias records removal.
+    const removed = diffPolicyDefinitions(makeDef('patient_id'), makeDef(null));
+    expect(removed).toHaveLength(1);
+    expect(removed[0]?.before).toContain('output_name=patient_id');
+    expect(removed[0]?.after).not.toContain('output_name=');
+
+    // Whitespace-only or source-identical alias produces no diff against unset.
+    expect(diffPolicyDefinitions(makeDef(undefined), makeDef('   '))).toEqual([]);
+    expect(diffPolicyDefinitions(makeDef(undefined), makeDef('PatID'))).toEqual([]);
+  });
+
   it('emits structured diff entries for csv_mask parser options, index rules, index order, and default rule', () => {
     const makeCsvPolicy = (
       params: NonNullable<

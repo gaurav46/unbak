@@ -1290,6 +1290,7 @@ fn out_of_subset_mode_truncate_truncates_only_unconnected_tables_and_protects_tr
         columns: vec![
             ColumnPolicy {
                 name: "category_id".to_owned(),
+                output_name: None,
                 rule: ColumnRule::Keep,
                 entity_override: None,
                 comment: None,
@@ -1297,6 +1298,7 @@ fn out_of_subset_mode_truncate_truncates_only_unconnected_tables_and_protects_tr
             },
             ColumnPolicy {
                 name: "category_name".to_owned(),
+                output_name: None,
                 rule: ColumnRule::Keep,
                 entity_override: None,
                 comment: None,
@@ -1314,6 +1316,7 @@ fn out_of_subset_mode_truncate_truncates_only_unconnected_tables_and_protects_tr
         columns: vec![
             ColumnPolicy {
                 name: "log_id".to_owned(),
+                output_name: None,
                 rule: ColumnRule::Keep,
                 entity_override: None,
                 comment: None,
@@ -1321,6 +1324,7 @@ fn out_of_subset_mode_truncate_truncates_only_unconnected_tables_and_protects_tr
             },
             ColumnPolicy {
                 name: "payload".to_owned(),
+                output_name: None,
                 rule: ColumnRule::Keep,
                 entity_override: None,
                 comment: None,
@@ -1337,6 +1341,7 @@ fn out_of_subset_mode_truncate_truncates_only_unconnected_tables_and_protects_tr
         mode: TableMode::PreserveDestination,
         columns: vec![ColumnPolicy {
             name: "note_id".to_owned(),
+            output_name: None,
             rule: ColumnRule::Keep,
             entity_override: None,
             comment: None,

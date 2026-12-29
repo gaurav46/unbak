@@ -1617,11 +1617,46 @@ pub struct EntityBinding {
     pub link_entity: Option<EntityType>,
 }
 
+/// Maximum length (in bytes) allowed for an optional output column alias (`output_name`).
+pub const MAX_OUTPUT_COLUMN_NAME_LEN: usize = 128;
+
+/// Reserved prefix for unbak-managed destination metadata columns (for example `_unbak_run_id`
+/// and `_unbak_extracted_at`).
+pub const RESERVED_OUTPUT_COLUMN_PREFIX: &str = "_unbak_";
+
+/// Returns `true` if `name` is a valid destination column identifier (`1..=128` ASCII bytes,
+/// starting with an ASCII letter or `_` and containing only ASCII alphanumerics or `_`).
+#[must_use]
+pub fn is_valid_output_column_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_OUTPUT_COLUMN_NAME_LEN {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Returns `true` if `name` uses the reserved unbak destination metadata column prefix
+/// (`_unbak_`, matched ASCII case-insensitively).
+#[must_use]
+pub fn is_reserved_output_column_name(name: &str) -> bool {
+    let prefix = RESERVED_OUTPUT_COLUMN_PREFIX.as_bytes();
+    name.len() >= prefix.len() && name.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
 /// Policy entry for a single allow-listed column.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ColumnPolicy {
     /// Source column name.
     pub name: String,
+    /// Optional destination column name alias emitted in output schemas and column lineage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_name: Option<String>,
     /// Rule applied to this column.
     pub rule: ColumnRule,
     /// Optional entity type override when a table carries multiple entity keys (e.g. both
@@ -1643,11 +1678,25 @@ impl ColumnPolicy {
     pub fn new(name: impl Into<String>, rule: ColumnRule) -> Self {
         Self {
             name: name.into(),
+            output_name: None,
             rule,
             entity_override: None,
             comment: None,
             fk_override: false,
         }
+    }
+
+    /// Attach an optional destination column alias.
+    ///
+    /// Leading and trailing whitespace is trimmed; blank strings or values identical to the
+    /// source column [`Self::name`] normalize to `None`.
+    #[must_use]
+    pub fn with_output_name(mut self, output_name: impl Into<String>) -> Self {
+        let raw = output_name.into();
+        let trimmed = raw.trim();
+        self.output_name =
+            (!trimmed.is_empty() && trimmed != self.name).then(|| trimmed.to_owned());
+        self
     }
 
     /// Attach an explicit entity type override for this column.

@@ -101,6 +101,7 @@ async fn setup_multi_table_pipeline(
             entity_key_column: None,
             columns: vec![PolicyColumnRule {
                 column: "id".to_owned(),
+                output_name: None,
                 classification: Some(ClassificationLabel::Public),
                 action: ColumnAction::Keep,
                 entity_type: None,

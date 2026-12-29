@@ -250,6 +250,7 @@ async fn bench_case(label: &str, iterations: usize, concurrent_policy_approvals:
             columns: vec![
                 PolicyColumnRule {
                     column: "id".to_owned(),
+                    output_name: None,
                     classification: Some(ClassificationLabel::Public),
                     action: ColumnAction::Keep,
                     entity_type: None,
@@ -261,6 +262,7 @@ async fn bench_case(label: &str, iterations: usize, concurrent_policy_approvals:
                 },
                 PolicyColumnRule {
                     column: "ssn".to_owned(),
+                    output_name: None,
                     classification: Some(ClassificationLabel::PhiDirect),
                     action: ColumnAction::Redact,
                     entity_type: None,
