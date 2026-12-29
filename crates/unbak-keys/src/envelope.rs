@@ -85,6 +85,10 @@ impl fmt::Debug for WrappedSecret {
     }
 }
 
+/// Upper bound on upfront `Vec::with_capacity` pre-allocation derived from untrusted
+/// `Iterator::size_hint` values in batch envelope APIs.
+const MAX_BATCH_PREALLOC: usize = 1024;
+
 /// Single-use active KEK handle scoped to one batch envelope encryption operation.
 ///
 /// Raw KEK material is zeroized immediately after the `Aes256Gcm` key schedule is expanded inside
@@ -126,7 +130,7 @@ impl WrapBatch {
         let kek_cipher = cipher_from_32_bytes(self.kek.expose_secret())?;
         drop(self.kek);
 
-        let mut wrapped_all = Vec::with_capacity(iter.size_hint().0);
+        let mut wrapped_all = Vec::with_capacity(iter.size_hint().0.min(MAX_BATCH_PREALLOC));
         for (secret_id, purpose, plaintext) in iter {
             let encrypted = encrypt_plaintext_with_fresh_dek(secret_id, purpose, plaintext)?;
             let (wrapped_dek, dek_nonce) =
@@ -152,9 +156,9 @@ impl WrapBatch {
 /// Single-use resolved KEK set scoped to one batch envelope decryption operation.
 ///
 /// Raw KEK material is zeroized immediately as each unique `Aes256Gcm` key schedule is expanded
-/// inside [`UnwrapBatch::unwrap_all`], and all expanded ciphers and per-entry DEKs are zeroized
-/// on drop. Consuming `self` in `unwrap_all` prevents caching or reusing KEK material across
-/// requests.
+/// inside [`UnwrapBatch::unwrap_all`] or [`UnwrapBatch::try_for_each_item`], and all expanded
+/// ciphers and per-entry DEKs are zeroized on drop. Consuming `self` prevents caching or reusing
+/// KEK material across requests.
 pub struct UnwrapBatch {
     keks: BTreeMap<String, KekMaterial>,
 }
@@ -168,6 +172,61 @@ impl fmt::Debug for UnwrapBatch {
 }
 
 impl UnwrapBatch {
+    /// Unwrap each entry in `items` one at a time, invoking `visit` with `(item, SecretBytes)`
+    /// before advancing to the next entry.
+    ///
+    /// Expands each `Aes256Gcm` key schedule once per unique KEK, immediately drops and zeroizes
+    /// raw [`KekMaterial`] buffers, and zeroizes every per-entry DEK immediately after decrypting
+    /// that entry. Unlike [`Self::unwrap_all`], callers can inspect and drop non-matching
+    /// [`SecretBytes`] plaintexts immediately without materializing all decrypted buffers in
+    /// memory at once. Suitable for execution inside `tokio::task::spawn_blocking`.
+    ///
+    /// # Errors
+    /// Returns [`KeyError::UnsupportedFormat`], [`KeyError::InvalidMetadata`],
+    /// [`KeyError::KekNotFound`], [`KeyError::InvalidKekLength`], or
+    /// [`KeyError::DecryptionFailed`] on any invalid header, missing KEK, tampering, or wrong
+    /// KEK, or propagates any error returned by `visit`.
+    pub fn try_for_each_item<T, I, W, F>(
+        self,
+        items: I,
+        mut wrapped_of: W,
+        mut visit: F,
+    ) -> Result<()>
+    where
+        I: IntoIterator<Item = T>,
+        W: FnMut(&T) -> &WrappedSecret,
+        F: FnMut(T, SecretBytes) -> Result<()>,
+    {
+        let mut iter = items.into_iter().peekable();
+        if iter.peek().is_none() {
+            return Ok(());
+        }
+
+        let mut ciphers: BTreeMap<String, Aes256Gcm> = BTreeMap::new();
+        for (kek_id, kek) in self.keks {
+            let cipher = cipher_from_32_bytes(kek.expose_secret())?;
+            ciphers.insert(kek_id, cipher);
+        }
+
+        for item in iter {
+            let decrypted = {
+                let wrapped = wrapped_of(&item);
+                validate_wrapped_header(wrapped)?;
+                let kek_cipher =
+                    ciphers
+                        .get(wrapped.kek_id.as_str())
+                        .ok_or_else(|| KeyError::KekNotFound {
+                            kek_id: wrapped.kek_id.clone(),
+                        })?;
+                let dek_aad = build_dek_wrap_aad(&wrapped.secret_id, &wrapped.kek_id);
+                let dek = decrypt_dek_with_cipher(kek_cipher, wrapped, &dek_aad)?;
+                decrypt_secret_with_dek(wrapped, &dek)?
+            };
+            visit(item, decrypted)?;
+        }
+        Ok(())
+    }
+
     /// Unwrap every v1 classical [`WrappedSecret`] in `envelopes` into redacted, automatically
     /// zeroized [`SecretBytes`] buffers, verifying both AES-256-GCM authentication tags and AAD
     /// bindings for every entry.
@@ -190,25 +249,15 @@ impl UnwrapBatch {
             return Ok(Vec::new());
         }
 
-        let mut ciphers: BTreeMap<String, Aes256Gcm> = BTreeMap::new();
-        for (kek_id, kek) in self.keks {
-            let cipher = cipher_from_32_bytes(kek.expose_secret())?;
-            ciphers.insert(kek_id, cipher);
-        }
-
-        let mut plaintexts = Vec::with_capacity(iter.size_hint().0);
-        for wrapped in iter {
-            validate_wrapped_header(wrapped)?;
-            let kek_cipher =
-                ciphers
-                    .get(wrapped.kek_id.as_str())
-                    .ok_or_else(|| KeyError::KekNotFound {
-                        kek_id: wrapped.kek_id.clone(),
-                    })?;
-            let dek_aad = build_dek_wrap_aad(&wrapped.secret_id, &wrapped.kek_id);
-            let dek = decrypt_dek_with_cipher(kek_cipher, wrapped, &dek_aad)?;
-            plaintexts.push(decrypt_secret_with_dek(wrapped, &dek)?);
-        }
+        let mut plaintexts = Vec::with_capacity(iter.size_hint().0.min(MAX_BATCH_PREALLOC));
+        self.try_for_each_item(
+            iter,
+            |wrapped| *wrapped,
+            |_, plaintext| {
+                plaintexts.push(plaintext);
+                Ok(())
+            },
+        )?;
         Ok(plaintexts)
     }
 }

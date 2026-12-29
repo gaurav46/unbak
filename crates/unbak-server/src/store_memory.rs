@@ -3758,11 +3758,14 @@ impl<'a> AsciiCaseInsensitiveFinder<'a> {
     }
 
     fn is_match(&self, haystack: &str) -> bool {
+        self.is_match_bytes(haystack.as_bytes())
+    }
+
+    fn is_match_bytes(&self, haystack: &[u8]) -> bool {
         let len = self.needle_lower.len();
         if len == 0 {
             return true;
         }
-        let haystack = haystack.as_bytes();
         if haystack.len() < len {
             return false;
         }
@@ -28794,41 +28797,43 @@ impl MetadataStore for InMemoryStore {
                         let cursor = params.cursor;
                         tokio::task::spawn_blocking(
                             move || -> Result<(Vec<RunLogEntry>, u32, bool)> {
-                                let plaintexts = unwrap_batch
-                                    .unwrap_all(
-                                        candidates
-                                            .iter()
-                                            .map(|raw| raw.wrapped_message.expose_secret()),
-                                    )
-                                    .map_err(map_key_error)?;
                                 let finder =
                                     AsciiCaseInsensitiveFinder::new(search_needle.as_bytes());
                                 let mut total_matching: u32 = 0;
                                 let mut page = Vec::with_capacity(limit.min(candidates.len()));
                                 let mut has_more = false;
-                                for (raw, decrypted) in candidates.into_iter().zip(plaintexts) {
-                                    let message =
-                                        String::from_utf8_lossy(decrypted.expose_secret())
-                                            .into_owned();
-                                    let matched = finder.is_match(&message)
-                                        || finder.is_match(&raw.stage)
-                                        || finder.is_match(&raw.partition_id)
-                                        || finder.is_match(&raw.worker_id);
-                                    if !matched {
-                                        continue;
-                                    }
-                                    total_matching = total_matching.saturating_add(1);
-                                    if let Some(c) = cursor
-                                        && raw.seq <= c
-                                    {
-                                        continue;
-                                    }
-                                    if page.len() < limit {
-                                        page.push(raw.into_run_log_entry(message));
-                                    } else {
-                                        has_more = true;
-                                    }
-                                }
+                                unwrap_batch
+                                    .try_for_each_item(
+                                        candidates,
+                                        |raw| raw.wrapped_message.expose_secret(),
+                                        |raw, decrypted| {
+                                            let matched = finder
+                                                .is_match_bytes(decrypted.expose_secret())
+                                                || finder.is_match(&raw.stage)
+                                                || finder.is_match(&raw.partition_id)
+                                                || finder.is_match(&raw.worker_id);
+                                            if !matched {
+                                                return Ok(());
+                                            }
+                                            total_matching = total_matching.saturating_add(1);
+                                            if let Some(c) = cursor
+                                                && raw.seq <= c
+                                            {
+                                                return Ok(());
+                                            }
+                                            if page.len() < limit {
+                                                let message = String::from_utf8_lossy(
+                                                    decrypted.expose_secret(),
+                                                )
+                                                .into_owned();
+                                                page.push(raw.into_run_log_entry(message));
+                                            } else {
+                                                has_more = true;
+                                            }
+                                            Ok(())
+                                        },
+                                    )
+                                    .map_err(map_key_error)?;
                                 Ok((page, total_matching, has_more))
                             },
                         )

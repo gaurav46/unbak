@@ -346,3 +346,75 @@ async fn batch_wrap_and_unwrap_reject_invalid_metadata_tampering_and_missing_kek
         .expect_err("missing KEK must fail");
     assert!(matches!(err, KeyError::KekNotFound { .. }));
 }
+
+struct InflatedSizeHint<I>(I);
+
+impl<I: Iterator> Iterator for InflatedSizeHint<I> {
+    type Item = I::Item;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (usize::MAX, None)
+    }
+}
+
+#[tokio::test]
+async fn batch_wrap_and_unwrap_bound_untrusted_size_hint_and_stream_items() {
+    let provider = Arc::new(CountingLatencyKekProvider::new(
+        build_file_keks("kek-1"),
+        Duration::ZERO,
+    ));
+    let cipher = EnvelopeCipher::new(Arc::clone(&provider) as Arc<dyn KekProvider>);
+
+    let wrap_batch = cipher
+        .prepare_wrap_batch()
+        .await
+        .expect("prepare_wrap_batch");
+    let wrapped = wrap_batch
+        .wrap_all(InflatedSizeHint(
+            [
+                ("s-1", "diagnostic_run_log", b"keep: alpha".as_slice()),
+                ("s-2", "diagnostic_run_log", b"drop: beta".as_slice()),
+                ("s-3", "diagnostic_run_log", b"keep: gamma".as_slice()),
+            ]
+            .into_iter(),
+        ))
+        .expect("wrap_all with inflated size_hint must not OOM");
+    assert_eq!(wrapped.len(), 3);
+
+    let refs: Vec<&WrappedSecret> = wrapped.iter().collect();
+    let unwrap_batch = cipher
+        .prepare_unwrap_batch(&refs)
+        .await
+        .expect("prepare_unwrap_batch");
+    let unwrapped = unwrap_batch
+        .unwrap_all(InflatedSizeHint(wrapped.iter()))
+        .expect("unwrap_all with inflated size_hint must not OOM");
+    assert_eq!(unwrapped.len(), 3);
+
+    // Verify streaming decryption via try_for_each_item.
+    let unwrap_batch = cipher
+        .prepare_unwrap_batch(&refs)
+        .await
+        .expect("prepare_unwrap_batch");
+    let mut kept = Vec::new();
+    unwrap_batch
+        .try_for_each_item(
+            wrapped.into_iter().enumerate(),
+            |(_, envelope)| envelope,
+            |(idx, _), plaintext| {
+                if plaintext.expose_secret().starts_with(b"keep:") {
+                    kept.push((idx, plaintext.expose_secret().to_vec()));
+                }
+                Ok(())
+            },
+        )
+        .expect("try_for_each_item");
+    assert_eq!(
+        kept,
+        vec![(0, b"keep: alpha".to_vec()), (2, b"keep: gamma".to_vec()),]
+    );
+}
