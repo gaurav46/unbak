@@ -366,6 +366,30 @@ class CheckIgnoredTestsPolicyTest(unittest.TestCase):
             _, errors = check_ignored_tests.check_rust_file(src)
             self.assertEqual(errors, [])
 
+    def test_lexer_handles_raw_strings_char_literals_and_block_comments(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src = Path(tmpdir) / "lexer_edge_cases.rs"
+            src.write_text(
+                "#[test]\n"
+                "fn handles_rust_syntax_literals() {\n"
+                "    let raw = r#\"}\n"
+                "    assert!(p95_ms < 50.0);\n"
+                "    \"#;\n"
+                "    let open_brace = '{';\n"
+                "    let close_brace = '}';\n"
+                "    let quote = '\\'';\n"
+                "    /* outer /* nested } */ assert!(speedup >= 5.0); */\n"
+                "    let s: &'static str = raw;\n"
+                "    assert!(!s.is_empty() && open_brace != close_brace && quote == '\\'');\n"
+                "    assert!(p95_ms < 10.0);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            _, errors = check_ignored_tests.check_rust_file(src)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("lexer_edge_cases.rs:12", errors[0])
+            self.assertIn("percentile latency assertion", errors[0])
+
 
 if __name__ == "__main__":
     unittest.main()

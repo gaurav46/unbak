@@ -16,6 +16,7 @@ import re
 import shlex
 import sys
 import tomllib
+from dataclasses import dataclass
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -98,31 +99,114 @@ def _format_rel_path(path: Path) -> str:
 ASSERT_CALL_RE = re.compile(r"\bassert!\s*\(")
 
 
-def _strip_line_comment_and_strings(line: str) -> str:
-    """Return line with string literals blanked and // line comments removed."""
+@dataclass
+class _RustLexState:
+    block_comment_depth: int = 0
+    in_string: bool = False
+    raw_string_hashes: int | None = None
+
+
+def _strip_line_comment_and_strings(
+    line: str, state: _RustLexState | None = None
+) -> str:
+    """Return line with Rust string/char literals and comments blanked.
+
+    Maintains multi-line state (block comments, strings, raw strings) via `state`
+    when scanning across lines, and preserves character offsets for code tokens.
+    """
+    if state is None:
+        state = _RustLexState()
     out: list[str] = []
     i = 0
     n = len(line)
-    in_str = False
     while i < n:
         ch = line[i]
-        if in_str:
+
+        if state.block_comment_depth > 0:
+            if ch == "/" and i + 1 < n and line[i + 1] == "*":
+                state.block_comment_depth += 1
+                out.append("  ")
+                i += 2
+                continue
+            if ch == "*" and i + 1 < n and line[i + 1] == "/":
+                state.block_comment_depth -= 1
+                out.append("  ")
+                i += 2
+                continue
+            out.append(" ")
+            i += 1
+            continue
+
+        if state.raw_string_hashes is not None:
+            hashes = state.raw_string_hashes
+            if ch == '"' and line[i + 1 : i + 1 + hashes] == "#" * hashes:
+                state.raw_string_hashes = None
+                out.append(" " * (1 + hashes))
+                i += 1 + hashes
+                continue
+            out.append(" ")
+            i += 1
+            continue
+
+        if state.in_string:
             if ch == "\\" and i + 1 < n:
                 out.append("  ")
                 i += 2
                 continue
             if ch == '"':
-                in_str = False
+                state.in_string = False
             out.append(" ")
             i += 1
             continue
+
         if ch == "/" and i + 1 < n and line[i + 1] == "/":
             break
+        if ch == "/" and i + 1 < n and line[i + 1] == "*":
+            state.block_comment_depth = 1
+            out.append("  ")
+            i += 2
+            continue
+
+        # Raw strings: r"...", r#"..."#, br#"..."#, cr#"..."#
+        if i == 0 or not (line[i - 1].isalnum() or line[i - 1] == "_"):
+            raw_prefix_end: int | None = None
+            if ch == "r":
+                raw_prefix_end = i + 1
+            elif ch in ("b", "c") and i + 1 < n and line[i + 1] == "r":
+                raw_prefix_end = i + 2
+            if raw_prefix_end is not None:
+                k = raw_prefix_end
+                while k < n and line[k] == "#":
+                    k += 1
+                if k < n and line[k] == '"':
+                    state.raw_string_hashes = k - raw_prefix_end
+                    out.append(" " * (k + 1 - i))
+                    i = k + 1
+                    continue
+
         if ch == '"':
-            in_str = True
+            state.in_string = True
             out.append(" ")
             i += 1
             continue
+
+        # Char literals ('a', '{', '\'', '\x7f', '\u{1F600}') without matching lifetimes ('a, 'static).
+        if ch == "'":
+            if i + 1 < n and line[i + 1] == "\\":
+                j = i + 2
+                if j < n:
+                    j += 1
+                while j < n and line[j] != "'":
+                    j += 1
+                if j < n and line[j] == "'":
+                    out.append(" " * (j + 1 - i))
+                    i = j + 1
+                    continue
+            elif i + 2 < n and line[i + 1] != "'" and line[i + 2] == "'":
+                out.append("   ")
+                i += 3
+                continue
+
         out.append(ch)
         i += 1
     return "".join(out)
@@ -134,8 +218,9 @@ def _find_fn_body_range(lines: list[str], fn_idx: int) -> tuple[int, int] | None
     depth = 0
     started = False
     start_idx = fn_idx
+    lex_state = _RustLexState()
     for cur in range(fn_idx, num_lines):
-        sanitized = _strip_line_comment_and_strings(lines[cur])
+        sanitized = _strip_line_comment_and_strings(lines[cur], lex_state)
         for ch in sanitized:
             if ch == "{":
                 if not started:
@@ -155,11 +240,15 @@ def _find_wall_clock_bench_assertions(
     lines: list[str], body_start: int, body_end: int
 ) -> list[tuple[int, str]]:
     """Scan a test function body for wall-clock benchmark/p95/speedup assertions."""
+    lex_state = _RustLexState()
+    sanitized_body = [
+        _strip_line_comment_and_strings(lines[cur], lex_state)
+        for cur in range(body_start, body_end + 1)
+    ]
     findings: list[tuple[int, str]] = []
     idx = body_start
     while idx <= body_end:
-        raw_line = lines[idx]
-        code_line = _strip_line_comment_and_strings(raw_line)
+        code_line = sanitized_body[idx - body_start]
         match = ASSERT_CALL_RE.search(code_line)
         if not match:
             idx += 1
@@ -173,7 +262,7 @@ def _find_wall_clock_bench_assertions(
         pos_start = match.end() - 1  # points at '('
         cur = idx
         while cur <= body_end:
-            c_line = _strip_line_comment_and_strings(lines[cur])
+            c_line = sanitized_body[cur - body_start]
             slice_code = c_line[pos_start:] if cur == idx else c_line
             slice_raw = lines[cur][pos_start:] if cur == idx else lines[cur]
             code_parts.append(slice_code)

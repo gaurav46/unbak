@@ -11634,11 +11634,11 @@ impl InMemoryStore {
 
     /// Inserts a notification channel directly into the in-memory store for tests and benchmarks.
     #[cfg(any(test, feature = "test-support"))]
+    #[expect(clippy::expect_used)]
     pub fn insert_test_notification_channel(&self, channel: NotificationChannel) {
-        if let Ok(mut guard) = self.write() {
-            guard.notification_channels.insert(channel.id, channel);
-            self.publish_notification_routing_snapshot(&guard.notification_channels);
-        }
+        let mut guard = self.write().expect("write lock");
+        guard.notification_channels.insert(channel.id, channel);
+        self.publish_notification_routing_snapshot(&guard.notification_channels);
     }
 
     #[cfg(test)]
