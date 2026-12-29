@@ -376,4 +376,304 @@ describe('useColumnPreview', () => {
     expect(result.current.preview?.audit_entry_id).toBe('aud-preview-001');
     expect(result.current.columnResult?.sample_source).toBe('catalog_unmasked');
   });
+
+  it('includes sibling columns with target columnRule patched in place when includeSiblingColumns is true', async () => {
+    const firstNameRule: PolicyColumnRule = {
+      column: 'first_name',
+      action: 'fake',
+      classification: 'pii',
+    };
+    const lastNameRule: PolicyColumnRule = {
+      column: 'last_name',
+      action: 'fake',
+      classification: 'pii',
+    };
+    const emailRule: PolicyColumnRule = {
+      column: 'email',
+      action: 'redact',
+      classification: 'phi.direct',
+    };
+    const patchedEmailRule: PolicyColumnRule = {
+      ...emailRule,
+      action: 'template',
+      key_name: null,
+      preset_id: null,
+      transform_params: {
+        template: '{{ first_name }}.{{ last_name }}@example.test',
+      },
+    };
+    const multiColTable: PolicyTableRule = {
+      ...SAMPLE_TABLE_RULE,
+      columns: [firstNameRule, emailRule, lastNameRule],
+    };
+
+    const capturedBodies: PolicyPreviewRequest[] = [];
+    vi.spyOn(apiHooks, 'previewPolicyColumns').mockImplementation((_policyId, body) => {
+      capturedBodies.push(body);
+      return Promise.resolve(makePreviewResponse());
+    });
+
+    const initialProps: UseColumnPreviewOptions = {
+      policyId: 'pol-1',
+      snapshotId: 'snap-1',
+      tableRule: multiColTable,
+      columnRule: patchedEmailRule,
+      includeSiblingColumns: true,
+    };
+
+    const { rerender } = renderHook((props: UseColumnPreviewOptions) => useColumnPreview(props), {
+      initialProps,
+    });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(PREVIEW_DEBOUNCE_MS);
+    });
+
+    expect(capturedBodies).toHaveLength(1);
+    expect(capturedBodies[0]?.column).toBe('email');
+    expect(capturedBodies[0]?.table_rule.columns).toEqual([
+      firstNameRule,
+      patchedEmailRule,
+      lastNameRule,
+    ]);
+
+    // When target column is absent from tableRule.columns, append it after siblings.
+    const extraColRule: PolicyColumnRule = {
+      column: 'computed_total',
+      action: 'algebraic',
+      transform_params: { expression: 'subtotal + tax' },
+    };
+    rerender({
+      policyId: 'pol-1',
+      snapshotId: 'snap-1',
+      tableRule: multiColTable,
+      columnRule: extraColRule,
+      includeSiblingColumns: true,
+      rowRuleIndex: 1,
+    });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(PREVIEW_DEBOUNCE_MS);
+    });
+
+    expect(capturedBodies).toHaveLength(2);
+    expect(capturedBodies[1]?.column).toBe('computed_total');
+    expect(capturedBodies[1]?.row_rule_index).toBe(1);
+    expect(capturedBodies[1]?.table_rule.columns).toEqual([
+      firstNameRule,
+      emailRule,
+      lastNameRule,
+      extraColRule,
+    ]);
+  });
+
+  it('tracks isFetching and isCurrent across debounce, in-flight, settled, error, and disabled transitions', async () => {
+    const firstDeferred = createDeferred<PolicyPreviewResponse>();
+    const secondDeferred = createDeferred<PolicyPreviewResponse>();
+    const thirdDeferred = createDeferred<PolicyPreviewResponse>();
+    const signals: AbortSignal[] = [];
+
+    vi.spyOn(apiHooks, 'previewPolicyColumns').mockImplementation((_policyId, _body, signal) => {
+      if (signal) signals.push(signal);
+      if (signals.length === 1) return firstDeferred.promise;
+      if (signals.length === 2) return secondDeferred.promise;
+      return thirdDeferred.promise;
+    });
+
+    const { result, rerender } = renderHook(
+      (props: UseColumnPreviewOptions) => useColumnPreview(props),
+      {
+        initialProps: {
+          policyId: 'pol-1',
+          snapshotId: 'snap-1',
+          tableRule: SAMPLE_TABLE_RULE,
+          columnRule: SAMPLE_COLUMN_RULE,
+          enabled: true,
+        },
+      },
+    );
+
+    // Debouncing before HTTP request starts.
+    expect(result.current.isLoading).toBe(true);
+    expect(result.current.isFetching).toBe(false);
+    expect(result.current.isCurrent).toBe(false);
+
+    // Timer expires -> HTTP request is in flight.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(PREVIEW_DEBOUNCE_MS);
+    });
+    expect(result.current.isLoading).toBe(true);
+    expect(result.current.isFetching).toBe(true);
+    expect(result.current.isCurrent).toBe(false);
+
+    // Request resolves -> settled and current.
+    await act(async () => {
+      firstDeferred.resolve(makePreviewResponse());
+      await Promise.resolve();
+    });
+    expect(result.current.isLoading).toBe(false);
+    expect(result.current.isFetching).toBe(false);
+    expect(result.current.isCurrent).toBe(true);
+
+    // Input change -> back to debouncing (not fetching, not current).
+    const nextRule: PolicyColumnRule = { ...SAMPLE_COLUMN_RULE, key_name: 'key-v2' };
+    rerender({
+      policyId: 'pol-1',
+      snapshotId: 'snap-1',
+      tableRule: { ...SAMPLE_TABLE_RULE, columns: [nextRule] },
+      columnRule: nextRule,
+      enabled: true,
+    });
+    expect(result.current.isLoading).toBe(true);
+    expect(result.current.isFetching).toBe(false);
+    expect(result.current.isCurrent).toBe(false);
+
+    // Second request starts and fails -> settled error is current and not fetching.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(PREVIEW_DEBOUNCE_MS);
+    });
+    expect(result.current.isFetching).toBe(true);
+
+    const failure = new Error('upstream preview error');
+    await act(async () => {
+      secondDeferred.reject(failure);
+      await Promise.resolve();
+    });
+    expect(result.current.isLoading).toBe(false);
+    expect(result.current.isFetching).toBe(false);
+    expect(result.current.isCurrent).toBe(true);
+    expect(result.current.error).toBe(failure);
+
+    // Start a third request, then disable while in flight -> aborted, all flags false.
+    const thirdRule: PolicyColumnRule = { ...SAMPLE_COLUMN_RULE, key_name: 'key-v3' };
+    rerender({
+      policyId: 'pol-1',
+      snapshotId: 'snap-1',
+      tableRule: { ...SAMPLE_TABLE_RULE, columns: [thirdRule] },
+      columnRule: thirdRule,
+      enabled: true,
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(PREVIEW_DEBOUNCE_MS);
+    });
+    expect(result.current.isFetching).toBe(true);
+
+    rerender({
+      policyId: 'pol-1',
+      snapshotId: 'snap-1',
+      tableRule: { ...SAMPLE_TABLE_RULE, columns: [thirdRule] },
+      columnRule: thirdRule,
+      enabled: false,
+    });
+    expect(signals[2]?.aborted).toBe(true);
+    expect(result.current.isLoading).toBe(false);
+    expect(result.current.isFetching).toBe(false);
+    expect(result.current.isCurrent).toBe(false);
+
+    // Re-enabling with identical inputs starts debouncing with isFetching false.
+    rerender({
+      policyId: 'pol-1',
+      snapshotId: 'snap-1',
+      tableRule: { ...SAMPLE_TABLE_RULE, columns: [thirdRule] },
+      columnRule: thirdRule,
+      enabled: true,
+    });
+    expect(result.current.isLoading).toBe(true);
+    expect(result.current.isFetching).toBe(false);
+    expect(result.current.isCurrent).toBe(false);
+  });
+
+  it('dispatches immediately on refreshNow, cancels pending timers and in-flight requests, and is a no-op when disabled', async () => {
+    const firstDeferred = createDeferred<PolicyPreviewResponse>();
+    const secondDeferred = createDeferred<PolicyPreviewResponse>();
+    const signals: AbortSignal[] = [];
+
+    const previewSpy = vi
+      .spyOn(apiHooks, 'previewPolicyColumns')
+      .mockImplementation((_policyId, _body, signal) => {
+        if (signal) signals.push(signal);
+        if (signals.length === 1) return firstDeferred.promise;
+        return secondDeferred.promise;
+      });
+
+    const { result, rerender } = renderHook(
+      (props: UseColumnPreviewOptions) => useColumnPreview(props),
+      {
+        initialProps: {
+          policyId: 'pol-1',
+          snapshotId: 'snap-1',
+          tableRule: SAMPLE_TABLE_RULE,
+          columnRule: SAMPLE_COLUMN_RULE,
+          enabled: true,
+        },
+      },
+    );
+
+    // Clicking refreshNow before debounce expires dispatches immediately and cancels the timer.
+    act(() => {
+      result.current.refreshNow();
+    });
+    expect(previewSpy).toHaveBeenCalledTimes(1);
+    expect(result.current.isFetching).toBe(true);
+    expect(result.current.isCurrent).toBe(false);
+
+    // Advancing past PREVIEW_DEBOUNCE_MS must not trigger a duplicate debounced request.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(PREVIEW_DEBOUNCE_MS * 2);
+    });
+    expect(previewSpy).toHaveBeenCalledTimes(1);
+
+    // Calling refreshNow while request 1 is in flight aborts request 1 and starts request 2.
+    act(() => {
+      result.current.refreshNow();
+    });
+    expect(signals[0]?.aborted).toBe(true);
+    expect(previewSpy).toHaveBeenCalledTimes(2);
+    expect(result.current.isFetching).toBe(true);
+
+    // Rejecting aborted request 1 with AbortError must not set error or clear fetching state.
+    await act(async () => {
+      firstDeferred.reject(new DOMException('The operation was aborted.', 'AbortError'));
+      await Promise.resolve();
+    });
+    expect(result.current.error).toBeNull();
+    expect(result.current.isFetching).toBe(true);
+
+    // Resolving request 2 settles state.
+    const freshResponse = makePreviewResponse({
+      columns: [
+        {
+          column: 'mrn',
+          logical_type: 'utf8',
+          classification: 'phi.direct',
+          action: 'tokenize',
+          key_name: 'patient-token-key',
+          sample_source: 'catalog_masked',
+          dropped: false,
+          warnings: [],
+          samples: [{ input: 'MRN-***123', output: 'tok_fresh' }],
+        },
+      ],
+    });
+    await act(async () => {
+      secondDeferred.resolve(freshResponse);
+      await Promise.resolve();
+    });
+    expect(result.current.isFetching).toBe(false);
+    expect(result.current.isCurrent).toBe(true);
+    expect(result.current.columnResult?.samples[0]?.output).toBe('tok_fresh');
+
+    // Calling refreshNow when disabled is a no-op.
+    rerender({
+      policyId: 'pol-1',
+      snapshotId: 'snap-1',
+      tableRule: SAMPLE_TABLE_RULE,
+      columnRule: SAMPLE_COLUMN_RULE,
+      enabled: false,
+    });
+    act(() => {
+      result.current.refreshNow();
+    });
+    expect(previewSpy).toHaveBeenCalledTimes(2);
+  });
 });

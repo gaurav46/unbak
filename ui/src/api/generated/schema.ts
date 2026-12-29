@@ -3367,7 +3367,7 @@ export interface components {
             worker_id: string;
         };
         /** @enum {string} */
-        FakeKind: "first_name" | "last_name" | "full_name" | "email" | "phone" | "address" | "mrn" | "city" | "company" | "ssn" | "credit_card" | "ip_address" | "uuid" | "state" | "zip" | "country";
+        FakeKind: "first_name" | "last_name" | "full_name" | "email" | "phone" | "address" | "mrn" | "city" | "company" | "ssn" | "credit_card" | "ip_address" | "url" | "hostname" | "mac_address" | "uuid" | "state" | "zip" | "country";
         /** @enum {string} */
         FkInheritanceStatus: "inherited" | "overridden" | "conflict";
         GeneralizeMode: ("zip3_safe_harbor" | "year_only" | "month_only" | "day_only" | "hour_only" | "minute_only" | "second_only") | {
