@@ -696,6 +696,8 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   );
   const hasInvalidFindAndReplace = findAndReplaceValidationError !== null;
 
+  const [continuousDraftError, setContinuousDraftError] = useState<string | null>(null);
+
   const supportsLinkGroup =
     effectiveRule.action === 'fake' || effectiveRule.action === 'continuous';
   const activeLinkGroup = supportsLinkGroup ? params?.link_group?.trim() || null : null;
@@ -739,10 +741,6 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
 
   const linkGroupError = syntaxLinkGroupError ?? crossActionCollisionError;
   const hasActiveLinkGroupError = supportsLinkGroup && linkGroupError !== null;
-  const activeOverrideError =
-    hasActiveLinkGroupError || hasInvalidCsvMask || hasInvalidFindAndReplace || hasInvalidContinuous
-      ? overrideError
-      : null;
   const formPresetError = hasActiveLinkGroupError
     ? (crossActionCollisionError ?? INVALID_LINK_GROUP_PRESET_ERROR)
     : presetError;
@@ -1207,6 +1205,14 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     (effectiveRule.classification === 'phi.direct' ||
       effectiveRule.classification === 'free_text_possible_phi');
   const maxKeepLast = isLowerEnvPhiDirect ? 4 : 8;
+  const continuousValidationError =
+    getContinuousTransformValidationError(effectiveRule.action, params, { isLowerEnvPhiDirect }) ??
+    (effectiveRule.action === 'continuous' ? continuousDraftError : null);
+  const hasInvalidContinuous = continuousValidationError !== null;
+  const activeOverrideError =
+    hasActiveLinkGroupError || hasInvalidCsvMask || hasInvalidFindAndReplace || hasInvalidContinuous
+      ? overrideError
+      : null;
 
   const clearNumericDrafts = () => {
     setDraftResetVersion((prev) => prev + 1);
@@ -1378,19 +1384,6 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       foreignKeyName: selected.foreignKeyName,
     });
   };
-
-  const findAndReplaceValidationError = getFindAndReplaceValidationError(
-    effectiveRule.action,
-    params,
-  );
-  const hasInvalidFindAndReplace = findAndReplaceValidationError !== null;
-
-  const continuousValidationError = getContinuousTransformValidationError(
-    effectiveRule.action,
-    params,
-    { isLowerEnvPhiDirect },
-  );
-  const hasInvalidContinuous = continuousValidationError !== null;
 
   const isApplyOverrideDisabled =
     !draftPredicate.trim() ||
@@ -3104,6 +3097,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
           environment={environment}
           draftSourceKey={draftSourceKey}
           onChange={updateParams}
+          onContinuousDraftErrorChange={setContinuousDraftError}
           flushRef={flushTopLevelDraftsRef}
           tableColumns={availableTableColumns}
           currentColumnName={effectiveRule.column}

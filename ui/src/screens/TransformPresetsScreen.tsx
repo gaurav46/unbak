@@ -823,7 +823,10 @@ export function TransformPresetsScreen({
   const findAndReplaceValidationError = getFindAndReplaceValidationError(draftAction, draftParams);
   const hasInvalidFindAndReplace = findAndReplaceValidationError !== null;
 
-  const continuousValidationError = getContinuousTransformValidationError(draftAction, draftParams);
+  const [continuousDraftError, setContinuousDraftError] = useState<string | null>(null);
+  const continuousValidationError =
+    getContinuousTransformValidationError(draftAction, draftParams) ??
+    (draftAction === 'continuous' ? continuousDraftError : null);
   const hasInvalidContinuous = continuousValidationError !== null;
 
   const handleSubmitEditor = async (event: SubmitEvent<HTMLFormElement>) => {
@@ -1931,6 +1934,7 @@ export function TransformPresetsScreen({
               maxKeepLast={64}
               draftSourceKey={`${editorMode ?? 'closed'}:${editingPresetId ?? 'new'}:${draftAction}`}
               onChange={setDraftParams}
+              onContinuousDraftErrorChange={setContinuousDraftError}
               flushRef={flushParamsRef}
               extraContinuousContent={
                 <LinkGroupField

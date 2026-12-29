@@ -327,6 +327,8 @@ export interface LeafTransformParamsEditorProps {
   extraFakeContent?: ReactNode;
   /** Optional extra content rendered inside the `continuous` section (e.g., top-level link group controls). */
   extraContinuousContent?: ReactNode;
+  /** Reports invalid live numeric drafts for `continuous` transforms (e.g. non-finite or unparseable values that are not yet committed to `params`). */
+  onContinuousDraftErrorChange?: (error: string | null) => void;
   /** Optional ref populated with a flush callback that resolves & clears pending numeric drafts. */
   flushRef?: RefObject<(() => TransformParams | null) | null>;
   /** All columns in the current table (including hidden/catalog columns) for `consistent_with` and `partition_by` selection. */
@@ -1019,6 +1021,7 @@ export function LeafTransformParamsEditor({
   onChange,
   extraFakeContent,
   extraContinuousContent,
+  onContinuousDraftErrorChange,
   flushRef,
   tableColumns = [],
   currentColumnName,
@@ -1180,6 +1183,35 @@ export function LeafTransformParamsEditor({
       : params?.max !== undefined && params?.max !== null
         ? String(params.max)
         : '';
+  const continuousLiveDraftError = (() => {
+    if (action !== 'continuous') return null;
+    const dpEnabled = Boolean(params?.differential_privacy);
+    const trimmedEpsilon = displayedContinuousEpsilon.trim();
+    if (dpEnabled && trimmedEpsilon !== '' && parseFiniteNumberDraft(trimmedEpsilon) === null) {
+      return `Epsilon must be a finite number between ${MIN_CONTINUOUS_DP_EPSILON} and ${MAX_CONTINUOUS_DP_EPSILON}.`;
+    }
+    const trimmedMinPart = displayedContinuousMinPartitionSize.trim();
+    if (dpEnabled && trimmedMinPart !== '' && parseIntegerDraft(trimmedMinPart) === null) {
+      return `Min partition size must be a whole number between ${MIN_CONTINUOUS_DP_MIN_PARTITION_SIZE} and ${MAX_CONTINUOUS_DP_MIN_PARTITION_SIZE}.`;
+    }
+    const trimmedMin = displayedContinuousMin.trim();
+    if (trimmedMin !== '' && parseFiniteNumberDraft(trimmedMin) === null) {
+      return 'Min bound must be a finite number.';
+    }
+    const trimmedMax = displayedContinuousMax.trim();
+    if (trimmedMax !== '' && parseFiniteNumberDraft(trimmedMax) === null) {
+      return 'Max bound must be a finite number.';
+    }
+    return null;
+  })();
+  useEffect(() => {
+    onContinuousDraftErrorChange?.(continuousLiveDraftError);
+  }, [onContinuousDraftErrorChange, continuousLiveDraftError]);
+  useEffect(() => {
+    return () => {
+      onContinuousDraftErrorChange?.(null);
+    };
+  }, [onContinuousDraftErrorChange]);
   const displayedDpEpsilon =
     dpEpsilonDraft && dpEpsilonDraft.source === fullDraftSourceKey
       ? dpEpsilonDraft.value

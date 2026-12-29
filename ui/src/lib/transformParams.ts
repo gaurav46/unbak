@@ -147,7 +147,9 @@ function diffContinuousLinkSettings(
  * - detects cross-action collisions (`fake` mixed with `continuous`) as hard errors,
  * - detects `continuous` parameter mismatches (`partition_by`, `differential_privacy`,
  *   `epsilon`, `min_partition_size`, `consistent`, `key_name`, `consistent_with`)
- *   between linked `continuous` columns.
+ *   between linked `continuous` columns (UI-side pre-check; `compiler.rs` also
+ *   enforces `entity_type` parity, bit-exact `f64::to_bits()` epsilon equality,
+ *   and conditional DP comparison when DP is enabled).
  */
 export function validateTableLinkGroupConflicts(
   columns: readonly PolicyColumnRule[],
@@ -996,7 +998,8 @@ export function validateCsvQuoteChar(quoteChar: string, delimiter: string): stri
  * `crates/unbak-policy/src/semi_structured.rs`:
  * - delimiter & quote character rules (including rejecting control chars and quote == delimiter),
  * - non-empty rule coverage (`index_rules` non-empty or `default_rule` set) and max rule count,
- * - field index integer bounds (`0..1023`) and duplicate field index detection.
+ * - field index integer bounds (`0..1023`), plus UI-only duplicate field index detection
+ *   (the Rust backend applies rules in order / last-write rather than rejecting duplicates).
  */
 export function validateCsvMaskParams(params?: TransformParams | null): CsvMaskValidationResult {
   const delimiter =
