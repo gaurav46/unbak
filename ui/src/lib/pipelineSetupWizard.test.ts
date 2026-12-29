@@ -5,6 +5,9 @@ import {
   buildDenyByDefaultPolicyDefinition,
   clearWizardState,
   defaultWizardState,
+  getEligibleCatalogTables,
+  isTableEligibleForPolicyDraft,
+  isValidPolicyDraftDefinition,
   loadWizardState,
   parseWizardStep,
   resolveInitialWizardState,
@@ -278,5 +281,117 @@ describe('pipelineSetupWizard helpers', () => {
       clinical_notes: 'drop',
       zip_code: 'redact',
     });
+  });
+
+  it('filters eligible catalog tables, omits all-unsupported tables from built definitions, and validates draft definitions', () => {
+    const supportedTable: CatalogTable = {
+      id: 'tbl-supported',
+      schema_name: 'dbo',
+      table_name: 'patients',
+      estimated_rows: 100,
+      primary_key: ['id'],
+      foreign_keys: [],
+      columns: [
+        {
+          id: 'c-1',
+          ordinal: 1,
+          name: 'id',
+          logical_type: 'int',
+          native_type: 'int',
+          nullable: false,
+          is_primary_key: true,
+        },
+        {
+          id: 'c-2',
+          ordinal: 2,
+          name: 'blob_payload',
+          logical_type: 'varbinary',
+          native_type: 'varbinary(max)',
+          nullable: true,
+          is_primary_key: false,
+          unsupported_reason: 'Binary column unsupported',
+        },
+      ],
+    };
+    const allUnsupportedTable: CatalogTable = {
+      id: 'tbl-unsupported',
+      schema_name: 'dbo',
+      table_name: 'raw_blobs',
+      estimated_rows: 50,
+      primary_key: [],
+      foreign_keys: [],
+      columns: [
+        {
+          id: 'c-3',
+          ordinal: 1,
+          name: 'payload',
+          logical_type: 'varbinary',
+          native_type: 'varbinary(max)',
+          nullable: false,
+          is_primary_key: false,
+          unsupported_reason: 'Binary column unsupported',
+        },
+      ],
+    };
+    const zeroColumnTable: CatalogTable = {
+      id: 'tbl-empty',
+      schema_name: 'dbo',
+      table_name: 'empty_cols',
+      estimated_rows: 0,
+      primary_key: [],
+      foreign_keys: [],
+      columns: [],
+    };
+
+    expect(isTableEligibleForPolicyDraft(supportedTable)).toBe(true);
+    expect(isTableEligibleForPolicyDraft(allUnsupportedTable)).toBe(false);
+    expect(isTableEligibleForPolicyDraft(zeroColumnTable)).toBe(false);
+
+    const eligible = getEligibleCatalogTables([
+      supportedTable,
+      allUnsupportedTable,
+      zeroColumnTable,
+    ]);
+    expect(eligible.map((t) => tableKey(t.schema_name, t.table_name))).toEqual(['dbo.patients']);
+
+    // Selecting only an all-unsupported table emits zero tables (never columns: [])
+    const unsupportedOnlyDef = buildDenyByDefaultPolicyDefinition({
+      tables: [supportedTable, allUnsupportedTable],
+      selectedTableKeys: new Set([tableKey('dbo', 'raw_blobs')]),
+      classifications: [],
+      environment: 'lower-env',
+    });
+    expect(unsupportedOnlyDef.tables).toEqual([]);
+    expect(isValidPolicyDraftDefinition(unsupportedOnlyDef)).toBe(false);
+
+    // Selecting both omits the unsupported table and keeps only supported columns on the eligible table
+    const mixedDef = buildDenyByDefaultPolicyDefinition({
+      tables: [supportedTable, allUnsupportedTable],
+      selectedTableKeys: new Set([tableKey('dbo', 'patients'), tableKey('dbo', 'raw_blobs')]),
+      classifications: [],
+      environment: 'lower-env',
+    });
+    expect(mixedDef.tables).toHaveLength(1);
+    expect(mixedDef.tables[0]).toMatchObject({
+      schema_name: 'dbo',
+      table_name: 'patients',
+      columns: [{ column: 'id', action: 'keep' }],
+    });
+    expect(isValidPolicyDraftDefinition(mixedDef)).toBe(true);
+
+    // Empty table list or table with empty columns fails validation
+    expect(isValidPolicyDraftDefinition({ tables: [] })).toBe(false);
+    expect(
+      isValidPolicyDraftDefinition({
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'broken',
+            mode: 'de_identify',
+            columns: [],
+          },
+        ],
+      }),
+    ).toBe(false);
   });
 });

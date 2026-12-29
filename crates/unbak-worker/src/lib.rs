@@ -15,6 +15,7 @@ pub mod discovery;
 pub mod error;
 pub mod lineage;
 pub(crate) mod local_path;
+pub mod metrics;
 pub mod post_job;
 pub mod probes;
 pub mod runner;
@@ -37,6 +38,7 @@ pub use discovery::{
 };
 pub use error::{FailureOrigin, Result, WorkerError};
 pub use lineage::{PartitionExecutionReport, PartitionStats};
+pub use metrics::{PROMETHEUS_CONTENT_TYPE, WorkerMetrics, build_metrics_router};
 pub use post_job::{
     PostJobExecutionSummary, PostJobFailurePolicy, PostJobScriptOutcome, PostJobScriptSpec,
     PostJobScriptStatus, execute_post_job_scripts,

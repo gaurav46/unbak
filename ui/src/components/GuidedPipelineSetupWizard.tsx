@@ -16,6 +16,7 @@ import {
   Check,
   ChevronRight,
   CircleCheck,
+  CircleExclamationPoint,
   Clock,
   Copy,
   Database,
@@ -86,6 +87,9 @@ import {
   applyWizardStateTransition,
   buildDenyByDefaultPolicyDefinition,
   clearWizardState,
+  getEligibleCatalogTables,
+  isTableEligibleForPolicyDraft,
+  isValidPolicyDraftDefinition,
   resolveInitialWizardState,
   saveWizardState,
   stepNumberToParam,
@@ -130,6 +134,7 @@ import {
 import { LazyModalLoadingFallback } from './LazyModalLoadingFallback';
 import { LiveStatusRegion, LoadingStatus } from './LiveStatusRegion';
 import { PermissionNotice } from './PermissionNotice';
+import { QueryErrorBanner } from './QueryErrorBanner';
 import { ScrollableRegion } from './ScrollableRegion';
 import { ClassificationBadge } from './StatusBadge';
 import { TestResultBox } from './TestResultBox';
@@ -436,6 +441,14 @@ export function GuidedPipelineSetupWizard({
     (j) => j.status === 'pending' || j.status === 'leased',
   );
   const triggerDiscovery = useTriggerDiscovery(selectedConnection?.id ?? '');
+  const [discoveryErrorState, setDiscoveryErrorState] = useState<{
+    connectionId: string;
+    message: string;
+  } | null>(null);
+  const discoveryError =
+    discoveryErrorState && discoveryErrorState.connectionId === selectedConnection?.id
+      ? discoveryErrorState.message
+      : null;
 
   const effectiveSnapshot = useMemo(() => {
     if (wizardState.snapshotId) {
@@ -549,6 +562,13 @@ export function GuidedPipelineSetupWizard({
   // Step 3 catalog, classifications & inline policy draft creation
   const catalogQuery = useCatalog(canReadCatalog ? (effectiveSnapshot?.id ?? null) : null);
   const catalogTables = useMemo(() => catalogQuery.data?.tables ?? [], [catalogQuery.data?.tables]);
+  const isCatalogLoading = snapshotsQuery.isLoading || catalogQuery.isLoading;
+  const isCatalogError = snapshotsQuery.isError || catalogQuery.isError;
+  const eligibleTables = useMemo(() => getEligibleCatalogTables(catalogTables), [catalogTables]);
+  const eligibleTableKeys = useMemo(
+    () => new Set(eligibleTables.map((t) => tableKey(t.schema_name, t.table_name))),
+    [eligibleTables],
+  );
   const classificationsQuery = useClassifications(
     canReadCatalog ? (effectiveSnapshot?.id ?? null) : null,
     { limit: 100 },
@@ -589,6 +609,23 @@ export function GuidedPipelineSetupWizard({
       hasMoreClassifications ||
       classificationsFailed);
   const reviewClassifications = useReviewClassifications(effectiveSnapshot?.id ?? null);
+  const [classificationReviewErrorState, setClassificationReviewErrorState] = useState<{
+    snapshotId: string | null;
+    message: string;
+  } | null>(null);
+  const classificationReviewError = useMemo(() => {
+    if (reviewClassifications.isPending) {
+      return null;
+    }
+    const activeSnapshotId = effectiveSnapshot?.id ?? null;
+    if (
+      classificationReviewErrorState &&
+      classificationReviewErrorState.snapshotId === activeSnapshotId
+    ) {
+      return classificationReviewErrorState.message;
+    }
+    return null;
+  }, [classificationReviewErrorState, effectiveSnapshot?.id, reviewClassifications.isPending]);
 
   const [policyModeOverride, setPolicyModeOverride] = useState<'existing' | 'create' | null>(null);
   const policyMode: 'existing' | 'create' =
@@ -603,6 +640,26 @@ export function GuidedPipelineSetupWizard({
     setTableSelectionInitializedFor(effectiveSnapshot.id);
     setSelectedTableKeys(new Set());
   }
+  const selectedEligibleCount = useMemo(() => {
+    let count = 0;
+    for (const key of selectedTableKeys) {
+      if (eligibleTableKeys.has(key)) count += 1;
+    }
+    return count;
+  }, [selectedTableKeys, eligibleTableKeys]);
+  const createDraftDisabledReason = isCatalogLoading
+    ? 'Wait for discovered tables to finish loading.'
+    : isCatalogError
+      ? 'Retry loading discovered tables before creating a deny-by-default draft.'
+      : classificationsIncomplete
+        ? classificationsFailed
+          ? 'Retry loading classifications before creating a deny-by-default draft.'
+          : 'Wait for all classification suggestions to finish loading.'
+        : eligibleTables.length === 0
+          ? 'Discover at least one table with a supported column to create a draft.'
+          : selectedEligibleCount === 0
+            ? 'Select at least one table to allow-list.'
+            : undefined;
 
   const [draftPolicyName, setDraftPolicyName] = useState('');
   const [draftPolicyEnv, setDraftPolicyEnv] = useState<PolicyEnvironment>('lower-env');
@@ -1126,6 +1183,18 @@ export function GuidedPipelineSetupWizard({
       setPolicyCreateError('Select a source and target sink first.');
       return;
     }
+    if (isCatalogLoading) {
+      setPolicyCreateError(
+        'Wait for discovered tables to finish loading before creating a policy draft.',
+      );
+      return;
+    }
+    if (isCatalogError) {
+      setPolicyCreateError(
+        'Unable to load discovered tables for this snapshot. Retry loading tables before creating a policy draft.',
+      );
+      return;
+    }
     if (classificationsIncomplete) {
       setPolicyCreateError(
         classificationsFailed
@@ -1134,10 +1203,30 @@ export function GuidedPipelineSetupWizard({
       );
       return;
     }
-    if (catalogTables.length > 0 && selectedTableKeys.size === 0) {
+    if (eligibleTables.length === 0) {
+      setPolicyCreateError(
+        'Discover at least one table with a supported column before creating a new deny-by-default draft.',
+      );
+      return;
+    }
+    if (selectedEligibleCount === 0) {
       setPolicyCreateError('Select at least one table to allow-list before creating a draft.');
       return;
     }
+
+    const definition = buildDenyByDefaultPolicyDefinition({
+      tables: catalogTables,
+      selectedTableKeys,
+      classifications,
+      environment: draftPolicyEnv,
+    });
+    if (!isValidPolicyDraftDefinition(definition)) {
+      setPolicyCreateError(
+        'Policy draft must include at least one discovered table with at least one supported column.',
+      );
+      return;
+    }
+
     const trimmedName =
       draftPolicyName.trim() || `${selectedConnection.name} to ${selectedSink.name} De-ID`;
     const fingerprint = [
@@ -1173,13 +1262,6 @@ export function GuidedPipelineSetupWizard({
           fingerprint,
         };
       }
-
-      const definition = buildDenyByDefaultPolicyDefinition({
-        tables: catalogTables,
-        selectedTableKeys,
-        classifications,
-        environment: draftPolicyEnv,
-      });
 
       const createdVersion = await apiCall('post', '/policies/{id}/versions', {
         path: { id: targetPolicyId },
@@ -1353,7 +1435,7 @@ export function GuidedPipelineSetupWizard({
     });
 
   const armClearTablesFocusRestore = useDismissFocusRestore({
-    isVisible: selectedTableKeys.size > 0,
+    isVisible: selectedEligibleCount > 0,
     returnFocusRef: selectAllTablesRef,
   });
 
@@ -1623,7 +1705,23 @@ export function GuidedPipelineSetupWizard({
               </form>
             )}
 
-            {connections.length === 0 ? (
+            {connectionsQuery.isError ? (
+              <QueryErrorBanner
+                title="Unable to load source connections"
+                error={connectionsQuery.error}
+                onRetry={() => void connectionsQuery.refetch()}
+                isRetrying={connectionsQuery.isFetching}
+                testId="wizard-connections-error"
+              />
+            ) : connectionsQuery.isLoading ? (
+              <LoadingStatus className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-700">
+                <LoaderCircle
+                  className="h-3.5 w-3.5 animate-spin text-indigo-600"
+                  aria-hidden="true"
+                />
+                <span>Loading source connections…</span>
+              </LoadingStatus>
+            ) : connections.length === 0 ? (
               <div className="rounded-lg border border-dashed border-slate-300 p-5 text-center text-xs text-slate-600 space-y-2">
                 <Database className="h-5 w-5 mx-auto text-slate-400" aria-hidden="true" />
                 <p className="font-medium text-slate-800">No source connections registered yet.</p>
@@ -1699,13 +1797,41 @@ export function GuidedPipelineSetupWizard({
                           ? 'A snapshot discovery scan is already running for this source.'
                           : undefined
                       }
-                      onClick={() => triggerDiscovery.mutate()}
+                      onClick={() => {
+                        const targetConnectionId = selectedConnection.id;
+                        setDiscoveryErrorState(null);
+                        triggerDiscovery.mutate(undefined, {
+                          onError: (err) => {
+                            setDiscoveryErrorState({
+                              connectionId: targetConnectionId,
+                              message: `Snapshot discovery failed: ${errorMessage(
+                                err,
+                                'Unable to queue discovery scan.',
+                              )}`,
+                            });
+                          },
+                        });
+                      }}
                       icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
                     >
                       {activeDiscoveryJob ? 'Discovery in progress…' : 'Discover Snapshots'}
                     </ActionButton>
                   )}
                 </div>
+
+                {discoveryError && (
+                  <div
+                    role="alert"
+                    data-testid="wizard-discovery-error"
+                    className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs text-rose-900"
+                  >
+                    <CircleExclamationPoint
+                      className="mt-0.5 h-4 w-4 shrink-0 text-rose-600"
+                      aria-hidden="true"
+                    />
+                    <p className="font-medium wrap-break-word">{discoveryError}</p>
+                  </div>
+                )}
 
                 {snapshots.length === 0 ? (
                   <p className="text-[11px] text-slate-600">
@@ -1836,7 +1962,23 @@ export function GuidedPipelineSetupWizard({
               </form>
             )}
 
-            {sinks.length === 0 ? (
+            {sinksQuery.isError && sinks.length === 0 ? (
+              <QueryErrorBanner
+                title="Unable to load target sinks"
+                error={sinksQuery.error}
+                onRetry={() => void sinksQuery.refetch()}
+                isRetrying={sinksQuery.isFetching}
+                testId="wizard-sinks-error"
+              />
+            ) : sinksQuery.isLoading ? (
+              <LoadingStatus className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-700">
+                <LoaderCircle
+                  className="h-3.5 w-3.5 animate-spin text-indigo-600"
+                  aria-hidden="true"
+                />
+                <span>Loading target sinks…</span>
+              </LoadingStatus>
+            ) : sinks.length === 0 ? (
               <div className="rounded-lg border border-dashed border-slate-300 p-5 text-center text-xs text-slate-600 space-y-2">
                 <p className="font-medium text-slate-800">No target sinks registered yet.</p>
                 {canManageConnections && !showNewSinkForm && (
@@ -2146,6 +2288,21 @@ export function GuidedPipelineSetupWizard({
                             </span>
                           )}
                         </div>
+                        {classificationReviewError && (
+                          <div
+                            role="alert"
+                            data-testid="wizard-classification-review-error"
+                            className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-900"
+                          >
+                            <CircleExclamationPoint
+                              className="mt-0.5 h-4 w-4 shrink-0 text-rose-600"
+                              aria-hidden="true"
+                            />
+                            <p className="font-medium wrap-break-word">
+                              {classificationReviewError}
+                            </p>
+                          </div>
+                        )}
                         <ScrollableRegion
                           axis="y"
                           ariaLabelledBy={pendingClassificationsHeadingId}
@@ -2170,16 +2327,48 @@ export function GuidedPipelineSetupWizard({
                                       size="sm"
                                       pending={reviewClassifications.isPending}
                                       onClick={() => {
+                                        const itemLabel = `${item.column_name} (${item.table_ref})`;
+                                        const targetSnapshotId = effectiveSnapshot?.id ?? null;
+                                        setClassificationReviewErrorState(null);
                                         armClassificationRemovalFocus(itemIndex);
-                                        reviewClassifications.mutate([
+                                        reviewClassifications.mutate(
+                                          [
+                                            {
+                                              suggestionId: item.id,
+                                              body: {
+                                                decision: 'accept',
+                                                label: item.suggested_label,
+                                              },
+                                            },
+                                          ],
                                           {
-                                            suggestionId: item.id,
-                                            body: {
-                                              decision: 'accept',
-                                              label: item.suggested_label,
+                                            onSuccess: (result) => {
+                                              if (result.failures.length > 0) {
+                                                const first = result.failures[0]!;
+                                                const suffix =
+                                                  result.failures.length > 1
+                                                    ? ` (+${result.failures.length - 1} more)`
+                                                    : '';
+                                                setClassificationReviewErrorState({
+                                                  snapshotId: targetSnapshotId,
+                                                  message: `Failed to review ${itemLabel}: ${errorMessage(
+                                                    first.error,
+                                                    'Unable to save classification review.',
+                                                  )}${suffix}`,
+                                                });
+                                              }
+                                            },
+                                            onError: (err) => {
+                                              setClassificationReviewErrorState({
+                                                snapshotId: targetSnapshotId,
+                                                message: `Failed to review ${itemLabel}: ${errorMessage(
+                                                  err,
+                                                  'Unable to save classification review.',
+                                                )}`,
+                                              });
                                             },
                                           },
-                                        ]);
+                                        );
                                       }}
                                     >
                                       Accept
@@ -2188,13 +2377,45 @@ export function GuidedPipelineSetupWizard({
                                       size="sm"
                                       pending={reviewClassifications.isPending}
                                       onClick={() => {
+                                        const itemLabel = `${item.column_name} (${item.table_ref})`;
+                                        const targetSnapshotId = effectiveSnapshot?.id ?? null;
+                                        setClassificationReviewErrorState(null);
                                         armClassificationRemovalFocus(itemIndex);
-                                        reviewClassifications.mutate([
+                                        reviewClassifications.mutate(
+                                          [
+                                            {
+                                              suggestionId: item.id,
+                                              body: { decision: 'reject' },
+                                            },
+                                          ],
                                           {
-                                            suggestionId: item.id,
-                                            body: { decision: 'reject' },
+                                            onSuccess: (result) => {
+                                              if (result.failures.length > 0) {
+                                                const first = result.failures[0]!;
+                                                const suffix =
+                                                  result.failures.length > 1
+                                                    ? ` (+${result.failures.length - 1} more)`
+                                                    : '';
+                                                setClassificationReviewErrorState({
+                                                  snapshotId: targetSnapshotId,
+                                                  message: `Failed to review ${itemLabel}: ${errorMessage(
+                                                    first.error,
+                                                    'Unable to save classification review.',
+                                                  )}${suffix}`,
+                                                });
+                                              }
+                                            },
+                                            onError: (err) => {
+                                              setClassificationReviewErrorState({
+                                                snapshotId: targetSnapshotId,
+                                                message: `Failed to review ${itemLabel}: ${errorMessage(
+                                                  err,
+                                                  'Unable to save classification review.',
+                                                )}`,
+                                              });
+                                            },
                                           },
-                                        ]);
+                                        );
                                       }}
                                     >
                                       Reject
@@ -2218,37 +2439,32 @@ export function GuidedPipelineSetupWizard({
                     {/* Discovered tables allow-list */}
                     <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5">
                       <CheckboxGroup
-                        legend={`Tables to allow-list (${selectedTableKeys.size} of ${catalogTables.length})`}
+                        legend={`Tables to allow-list (${selectedEligibleCount} of ${eligibleTables.length})`}
                         legendClassName="font-semibold text-slate-900"
                         aria-describedby={
-                          catalogTables.length > 0 && selectedTableKeys.size === 0
+                          !isCatalogLoading &&
+                          !isCatalogError &&
+                          eligibleTables.length > 0 &&
+                          selectedEligibleCount === 0
                             ? allowListWarningId
                             : undefined
                         }
-                        className="space-y-2"
+                        className="space-y-2.5"
                         header={
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <span className="text-[11px] text-slate-500">
                               Deny-by-default: unselected tables are never decoded or emitted.
                             </span>
-                            {catalogTables.length > 0 && (
+                            {!isCatalogLoading && !isCatalogError && eligibleTables.length > 0 && (
                               <div className="inline-flex items-center gap-1.5">
                                 <OutlinedButton
                                   ref={selectAllTablesRef}
                                   size="sm"
-                                  onClick={() =>
-                                    setSelectedTableKeys(
-                                      new Set(
-                                        catalogTables.map((t) =>
-                                          tableKey(t.schema_name, t.table_name),
-                                        ),
-                                      ),
-                                    )
-                                  }
+                                  onClick={() => setSelectedTableKeys(new Set(eligibleTableKeys))}
                                 >
                                   Select all
                                 </OutlinedButton>
-                                {selectedTableKeys.size > 0 && (
+                                {selectedEligibleCount > 0 && (
                                   <OutlinedButton
                                     size="sm"
                                     onClick={() => {
@@ -2269,47 +2485,233 @@ export function GuidedPipelineSetupWizard({
                           tone="warning"
                           variant="inline"
                           message={
-                            catalogTables.length > 0 && selectedTableKeys.size === 0
+                            !isCatalogLoading &&
+                            !isCatalogError &&
+                            eligibleTables.length > 0 &&
+                            selectedEligibleCount === 0
                               ? 'Select at least one table to explicitly allow-list in this deny-by-default draft.'
                               : null
                           }
                           fallbackToMainContent={false}
                           className="text-[11px] text-amber-800"
                         />
-                        {catalogTables.length === 0 ? (
-                          <p className="text-[11px] text-slate-600">
-                            No discovered tables loaded for this snapshot yet. Creating a draft now
-                            saves an empty deny-by-default policy skeleton that you can refine
-                            before approval.
-                          </p>
+                        {isCatalogLoading ? (
+                          <LoadingStatus className="flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-xs text-slate-700">
+                            <LoaderCircle
+                              className="h-3.5 w-3.5 animate-spin text-indigo-600"
+                              aria-hidden="true"
+                            />
+                            <span>Loading discovered tables for this snapshot…</span>
+                          </LoadingStatus>
+                        ) : isCatalogError ? (
+                          <QueryErrorBanner
+                            compact
+                            title={
+                              snapshotsQuery.isError && !catalogQuery.isError
+                                ? 'Unable to load snapshots'
+                                : 'Unable to load discovered tables'
+                            }
+                            error={
+                              snapshotsQuery.isError && !catalogQuery.isError
+                                ? snapshotsQuery.error
+                                : catalogQuery.error
+                            }
+                            onRetry={() => {
+                              if (snapshotsQuery.isError) void snapshotsQuery.refetch();
+                              if (catalogQuery.isError) void catalogQuery.refetch();
+                            }}
+                            isRetrying={snapshotsQuery.isFetching || catalogQuery.isFetching}
+                            testId="wizard-catalog-error"
+                          />
+                        ) : catalogTables.length === 0 ? (
+                          <div className="rounded-lg border border-amber-200 bg-amber-50/80 p-4">
+                            <div className="flex items-start gap-2.5">
+                              <TriangleExclamationPoint
+                                className="h-4 w-4 text-amber-700 mt-0.5 shrink-0"
+                                aria-hidden="true"
+                              />
+                              <div className="flex-1 min-w-0 space-y-2.5">
+                                <div>
+                                  <p className="font-semibold text-amber-950">
+                                    Snapshot discovery required for a new policy draft
+                                  </p>
+                                  <p className="text-amber-900 mt-1">
+                                    Run snapshot discovery to load tables with supported columns
+                                    before creating a new deny-by-default draft, or switch to an
+                                    existing policy.
+                                  </p>
+                                </div>
+                                <div className="flex flex-wrap items-center gap-2">
+                                  {canManageConnections && (
+                                    <ActionButton
+                                      tone="outlined"
+                                      size="sm"
+                                      pending={triggerDiscovery.isPending}
+                                      pendingLabel="Scanning…"
+                                      disabled={!selectedConnection || Boolean(activeDiscoveryJob)}
+                                      disabledReason={
+                                        activeDiscoveryJob
+                                          ? 'A snapshot discovery scan is already running for this source.'
+                                          : !selectedConnection
+                                            ? 'Select a source connection on Step 1 first.'
+                                            : undefined
+                                      }
+                                      onClick={() => {
+                                        if (!selectedConnection) return;
+                                        const targetConnectionId = selectedConnection.id;
+                                        setDiscoveryErrorState(null);
+                                        triggerDiscovery.mutate(undefined, {
+                                          onError: (err) => {
+                                            setDiscoveryErrorState({
+                                              connectionId: targetConnectionId,
+                                              message: `Snapshot discovery failed: ${errorMessage(
+                                                err,
+                                                'Unable to start snapshot discovery.',
+                                              )}`,
+                                            });
+                                          },
+                                        });
+                                      }}
+                                      icon={
+                                        <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                                      }
+                                    >
+                                      {activeDiscoveryJob
+                                        ? 'Discovery in progress…'
+                                        : 'Discover Snapshots'}
+                                    </ActionButton>
+                                  )}
+                                  <OutlinedButton
+                                    size="sm"
+                                    onClick={() => commitState({ activeStep: 1 })}
+                                  >
+                                    Back to Step 1
+                                  </OutlinedButton>
+                                </div>
+                              </div>
+                            </div>
+                          </div>
                         ) : (
-                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-48 overflow-y-auto">
-                            {catalogTables.map((table) => {
-                              const key = tableKey(table.schema_name, table.table_name);
-                              const checked = selectedTableKeys.has(key);
-                              return (
-                                <label
-                                  key={key}
-                                  className="flex items-center gap-2 rounded-md border border-slate-200 bg-white px-2.5 py-2 cursor-pointer"
-                                >
-                                  <Checkbox
-                                    checked={checked}
-                                    onChange={() => {
-                                      setSelectedTableKeys((prev) => {
-                                        const next = new Set(prev);
-                                        if (next.has(key)) next.delete(key);
-                                        else next.add(key);
-                                        return next;
-                                      });
-                                    }}
+                          <div className="space-y-2.5">
+                            {eligibleTables.length === 0 && (
+                              <div className="rounded-lg border border-amber-200 bg-amber-50/80 p-3.5">
+                                <div className="flex items-start gap-2.5">
+                                  <TriangleExclamationPoint
+                                    className="h-4 w-4 text-amber-700 mt-0.5 shrink-0"
+                                    aria-hidden="true"
                                   />
-                                  <span className="font-mono text-slate-900 truncate">{key}</span>
-                                  <span className="ml-auto text-[11px] text-slate-500">
-                                    {table.columns.length} cols
-                                  </span>
-                                </label>
-                              );
-                            })}
+                                  <div className="flex-1 min-w-0 space-y-2">
+                                    <div>
+                                      <p className="font-semibold text-amber-950">
+                                        No tables with supported columns discovered
+                                      </p>
+                                      <p className="text-amber-900 mt-0.5">
+                                        At least one discovered table with a supported column is
+                                        required to create a new deny-by-default draft, or switch to
+                                        an existing policy.
+                                      </p>
+                                    </div>
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      {canManageConnections && (
+                                        <ActionButton
+                                          tone="outlined"
+                                          size="sm"
+                                          pending={triggerDiscovery.isPending}
+                                          pendingLabel="Scanning…"
+                                          disabled={
+                                            !selectedConnection || Boolean(activeDiscoveryJob)
+                                          }
+                                          disabledReason={
+                                            activeDiscoveryJob
+                                              ? 'A snapshot discovery scan is already running for this source.'
+                                              : !selectedConnection
+                                                ? 'Select a source connection on Step 1 first.'
+                                                : undefined
+                                          }
+                                          onClick={() => {
+                                            if (!selectedConnection) return;
+                                            const targetConnectionId = selectedConnection.id;
+                                            setDiscoveryErrorState(null);
+                                            triggerDiscovery.mutate(undefined, {
+                                              onError: (err) => {
+                                                setDiscoveryErrorState({
+                                                  connectionId: targetConnectionId,
+                                                  message: `Snapshot discovery failed: ${errorMessage(
+                                                    err,
+                                                    'Unable to start snapshot discovery.',
+                                                  )}`,
+                                                });
+                                              },
+                                            });
+                                          }}
+                                          icon={
+                                            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                                          }
+                                        >
+                                          {activeDiscoveryJob
+                                            ? 'Discovery in progress…'
+                                            : 'Discover Snapshots'}
+                                        </ActionButton>
+                                      )}
+                                      <OutlinedButton
+                                        size="sm"
+                                        onClick={() => commitState({ activeStep: 1 })}
+                                      >
+                                        Back to Step 1
+                                      </OutlinedButton>
+                                    </div>
+                                  </div>
+                                </div>
+                              </div>
+                            )}
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-48 overflow-y-auto">
+                              {catalogTables.map((table) => {
+                                const key = tableKey(table.schema_name, table.table_name);
+                                const eligible = isTableEligibleForPolicyDraft(table);
+                                const supportedCount = table.columns.filter(
+                                  (col) => !col.unsupported_reason,
+                                ).length;
+                                const checked = eligible && selectedTableKeys.has(key);
+                                return (
+                                  <label
+                                    key={key}
+                                    className={`flex items-center gap-2 rounded-md border px-2.5 py-2 ${
+                                      eligible
+                                        ? 'border-slate-200 bg-white cursor-pointer'
+                                        : 'border-slate-200 bg-slate-100/80 text-slate-500 cursor-not-allowed'
+                                    }`}
+                                  >
+                                    <Checkbox
+                                      checked={checked}
+                                      disabled={!eligible}
+                                      onChange={() => {
+                                        if (!eligible) return;
+                                        setSelectedTableKeys((prev) => {
+                                          const next = new Set(prev);
+                                          if (next.has(key)) next.delete(key);
+                                          else next.add(key);
+                                          return next;
+                                        });
+                                      }}
+                                    />
+                                    <span
+                                      className={`font-mono truncate ${
+                                        eligible ? 'text-slate-900' : 'text-slate-500'
+                                      }`}
+                                    >
+                                      {key}
+                                    </span>
+                                    <span className="ml-auto shrink-0 text-[11px] text-slate-500">
+                                      {!eligible
+                                        ? 'No supported columns'
+                                        : supportedCount === table.columns.length
+                                          ? `${table.columns.length} cols`
+                                          : `${supportedCount}/${table.columns.length} supported`}
+                                    </span>
+                                  </label>
+                                );
+                              })}
+                            </div>
                           </div>
                         )}
                       </CheckboxGroup>
@@ -2317,28 +2719,24 @@ export function GuidedPipelineSetupWizard({
 
                     <FormErrorSummary error={policyCreateError} />
 
-                    <ActionButton
-                      ref={createPolicyDraftButtonRef}
-                      type="submit"
-                      disabled={
-                        classificationsIncomplete ||
-                        (catalogTables.length > 0 && selectedTableKeys.size === 0)
-                      }
-                      disabledReason={
-                        classificationsIncomplete
-                          ? classificationsFailed
-                            ? 'Retry loading classifications before creating a deny-by-default draft.'
-                            : 'Wait for all classification suggestions to finish loading.'
-                          : catalogTables.length > 0 && selectedTableKeys.size === 0
-                            ? 'Select at least one table to allow-list.'
-                            : undefined
-                      }
-                      pending={creatingPolicyDraft}
-                      pendingLabel="Creating policy draft…"
-                      icon={<ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />}
-                    >
-                      Create Policy Draft &amp; Continue
-                    </ActionButton>
+                    <div className="space-y-1.5">
+                      <ActionButton
+                        ref={createPolicyDraftButtonRef}
+                        type="submit"
+                        disabled={Boolean(createDraftDisabledReason)}
+                        disabledReason={createDraftDisabledReason}
+                        pending={creatingPolicyDraft}
+                        pendingLabel="Creating policy draft…"
+                        icon={<ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />}
+                      >
+                        Create Policy Draft &amp; Continue
+                      </ActionButton>
+                      {createDraftDisabledReason && (
+                        <p aria-hidden="true" className="text-[11px] text-slate-600">
+                          {createDraftDisabledReason}
+                        </p>
+                      )}
+                    </div>
                   </form>
                 )}
               </div>
@@ -2349,7 +2747,17 @@ export function GuidedPipelineSetupWizard({
         {/* STEP 4: Approval Handoff (matches approved Stitch design mockup) */}
         {wizardState.activeStep === 4 && (
           <div className="space-y-4" data-testid="wizard-step-4">
-            {allVersionsQuery.isLoading && !selectedVersionSummary && !isSelectedVersionApproved ? (
+            {allVersionsQuery.isError && allVersions.length === 0 ? (
+              <QueryErrorBanner
+                title="Unable to load policy approval status"
+                error={allVersionsQuery.error}
+                onRetry={() => void allVersionsQuery.refetch()}
+                isRetrying={allVersionsQuery.isFetching}
+                testId="wizard-policy-versions-error"
+              />
+            ) : allVersionsQuery.isLoading &&
+              !selectedVersionSummary &&
+              !isSelectedVersionApproved ? (
               <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-6 text-xs text-slate-600 flex items-center gap-2">
                 <RefreshCw className="h-4 w-4 animate-spin text-indigo-700" aria-hidden="true" />
                 <span>Loading policy approval status…</span>
