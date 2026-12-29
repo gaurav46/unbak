@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Verify that #[ignore] tests are not manual benchmarks or timing harnesses.
+"""Verify test and benchmark hygiene across Rust crates.
 
-In this repository, #[ignore] is reserved strictly for Docker and factory
-integration tests executed by `cargo test -- --ignored` (PR smoke and Nightly).
-Manual benchmarks and timing harnesses belong in `crates/<crate>/benches/` as
-`[[bench]]` targets with `harness = false`.
+In this repository:
+- `#[ignore]` is reserved strictly for Docker and factory integration tests
+  executed by `cargo test -- --ignored` (PR smoke and Nightly).
+- Manual benchmarks, timing harnesses, and wall-clock p95/speedup/relative-timing
+  assertions belong in `crates/<crate>/benches/` as `[[bench]]` targets with
+  `harness = false` (executed in release mode by Nightly `benchmarks`), not in
+  `#[test]` / `#[tokio::test]` functions.
 """
 
 from __future__ import annotations
@@ -21,6 +24,7 @@ DEFAULT_CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 SMOKE_TEST_PREFIX = "smoke_"
 
 IGNORE_ATTR_START_RE = re.compile(r"^\s*#\[\s*ignore\b")
+TEST_ATTR_START_RE = re.compile(r"^\s*#\[\s*(?:(?:core|std|tokio)::)?test(?:\b|\s*\()")
 IGNORE_REASON_RE = re.compile(r'#\[\s*ignore\s*=\s*"((?:\\.|[^"\\])*)"\s*\]', re.DOTALL)
 FN_DEF_RE = re.compile(
     r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\b"
@@ -28,7 +32,7 @@ FN_DEF_RE = re.compile(
 ATTR_LINE_RE = re.compile(r"^\s*#\[")
 
 BENCH_NAME_RE = re.compile(
-    r"(?:^|_)bench(?:mark)?s?(?:_|$)|latency_harness|timing_harness",
+    r"(?:^|_)bench(?:mark)?s?(?:_|$)|latency_harness|timing_harness|(?:^|_)speedup(?:_|$)",
     re.IGNORECASE,
 )
 BENCH_REASON_RE = re.compile(
@@ -36,6 +40,29 @@ BENCH_REASON_RE = re.compile(
     r"|\bthroughput\b|\bperf(?:ormance)?\s+(?:bench|harness|test)\b",
     re.IGNORECASE,
 )
+
+# Wall-clock benchmark assertion patterns inside non-ignored #[test] / #[tokio::test] bodies.
+# These target benchmark/perf assertions (percentiles, speedup ratios, relative elapsed/latency
+# comparisons, and explicit benchmark/regression-budget elapsed guards) without flagging
+# legitimate deterministic timeout, shutdown, cancellation, or retry-backoff tests.
+PERCENTILE_ASSERT_RE = re.compile(
+    r"\b[A-Za-z0-9_]*p(?:50|90|95|99)(?:_[A-Za-z0-9_]*)?\b\s*(?:<=?|<|>=?|>)"
+)
+SPEEDUP_ASSERT_RE = re.compile(
+    r"\b[A-Za-z0-9_]*speedup[A-Za-z0-9_]*\b\s*(?:>=?|>|<=?|<)"
+)
+RELATIVE_TIMING_ASSERT_RE = re.compile(
+    r"\b[A-Za-z0-9_]*(?:elapsed|latency|duration|dur)\b\s*(?:<=?|<|>=?|>)\s*"
+    r"[A-Za-z0-9_]*(?:elapsed|latency|duration|dur)\b"
+)
+BENCH_ELAPSED_CONTEXT_RE = re.compile(
+    r"\b(?:bench(?:mark)?|speedup|p95|p99|throughput|regression\s+budget|beat\s+legacy|outperform)\b",
+    re.IGNORECASE,
+)
+ELAPSED_COMPARISON_RE = re.compile(
+    r"\b[A-Za-z0-9_]*elapsed\b(?:\s*\(\s*\))?(?:\.as_[a-z0-9_]+\(\))?\s*(?:<=?|<)"
+)
+
 RUN_STEP_RE = re.compile(r"^(\s*)(?:-\s+)?run\s*:\s*(.*)$")
 SHELL_SEPARATORS = {"&&", "||", ";"}
 
@@ -68,8 +95,124 @@ def _format_rel_path(path: Path) -> str:
         return path.as_posix()
 
 
+ASSERT_CALL_RE = re.compile(r"\bassert!\s*\(")
+
+
+def _strip_line_comment_and_strings(line: str) -> str:
+    """Return line with string literals blanked and // line comments removed."""
+    out: list[str] = []
+    i = 0
+    n = len(line)
+    in_str = False
+    while i < n:
+        ch = line[i]
+        if in_str:
+            if ch == "\\" and i + 1 < n:
+                out.append("  ")
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            out.append(" ")
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and line[i + 1] == "/":
+            break
+        if ch == '"':
+            in_str = True
+            out.append(" ")
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _find_fn_body_range(lines: list[str], fn_idx: int) -> tuple[int, int] | None:
+    """Return (start_idx, end_idx) inclusive line indices for the `{ ... }` body of fn_idx."""
+    num_lines = len(lines)
+    depth = 0
+    started = False
+    start_idx = fn_idx
+    for cur in range(fn_idx, num_lines):
+        sanitized = _strip_line_comment_and_strings(lines[cur])
+        for ch in sanitized:
+            if ch == "{":
+                if not started:
+                    started = True
+                    start_idx = cur
+                depth += 1
+            elif ch == "}" and started:
+                depth -= 1
+                if depth == 0:
+                    return start_idx, cur
+            elif ch == ";" and not started:
+                return None
+    return None
+
+
+def _find_wall_clock_bench_assertions(
+    lines: list[str], body_start: int, body_end: int
+) -> list[tuple[int, str]]:
+    """Scan a test function body for wall-clock benchmark/p95/speedup assertions."""
+    findings: list[tuple[int, str]] = []
+    idx = body_start
+    while idx <= body_end:
+        raw_line = lines[idx]
+        code_line = _strip_line_comment_and_strings(raw_line)
+        match = ASSERT_CALL_RE.search(code_line)
+        if not match:
+            idx += 1
+            continue
+
+        assert_lineno = idx + 1
+        # Collect the full assert!(...) expression across lines via paren depth.
+        raw_parts: list[str] = []
+        code_parts: list[str] = []
+        paren_depth = 0
+        pos_start = match.end() - 1  # points at '('
+        cur = idx
+        while cur <= body_end:
+            c_line = _strip_line_comment_and_strings(lines[cur])
+            slice_code = c_line[pos_start:] if cur == idx else c_line
+            slice_raw = lines[cur][pos_start:] if cur == idx else lines[cur]
+            code_parts.append(slice_code)
+            raw_parts.append(slice_raw)
+            for ch in slice_code:
+                if ch == "(":
+                    paren_depth += 1
+                elif ch == ")":
+                    paren_depth -= 1
+                    if paren_depth == 0:
+                        break
+            if paren_depth == 0:
+                break
+            cur += 1
+
+        code_expr = " ".join(code_parts)
+        raw_expr = " ".join(raw_parts)
+
+        reason: str | None = None
+        if PERCENTILE_ASSERT_RE.search(code_expr):
+            reason = "percentile latency assertion (p50/p90/p95/p99)"
+        elif SPEEDUP_ASSERT_RE.search(code_expr):
+            reason = "wall-clock speedup assertion"
+        elif RELATIVE_TIMING_ASSERT_RE.search(code_expr):
+            reason = "relative wall-clock elapsed/latency comparison"
+        elif ELAPSED_COMPARISON_RE.search(code_expr) and BENCH_ELAPSED_CONTEXT_RE.search(raw_expr):
+            reason = "wall-clock benchmark/regression-budget elapsed assertion"
+
+        if reason is not None:
+            findings.append((assert_lineno, reason))
+
+        idx = cur + 1
+
+    return findings
+
+
 def _inspect_rust_file(path: Path) -> tuple[int, set[str], list[str]]:
-    """Inspect a single Rust source file for #[ignore] benchmark/timing tests and smoke_ tests.
+    """Inspect a single Rust source file for #[ignore] benchmark/timing tests, smoke_ tests,
+    and non-ignored #[test] / #[tokio::test] benchmark or wall-clock perf assertions.
 
     Returns (ignored_test_count, smoke_test_names, errors).
     """
@@ -80,6 +223,7 @@ def _inspect_rust_file(path: Path) -> tuple[int, set[str], list[str]]:
 
     lines = raw.splitlines()
     rel_path = _format_rel_path(path)
+    is_bench_file = "benches" in path.parts
     errors: list[str] = []
     smoke_tests: set[str] = set()
     ignored_count = 0
@@ -108,20 +252,18 @@ def _inspect_rust_file(path: Path) -> tuple[int, set[str], list[str]]:
             idx += 1
             continue
 
-        if IGNORE_ATTR_START_RE.match(line):
-            attr_lineno = idx + 1
-            attr_lines = [line]
-            while "]" not in attr_lines[-1] and idx + 1 < num_lines:
-                idx += 1
-                attr_lines.append(lines[idx])
-            attr_text = "\n".join(attr_lines)
-
-            reason_match = IGNORE_REASON_RE.search(attr_text)
-            reason = reason_match.group(1) if reason_match else ""
-
-            # Look ahead past stacked attributes, doc comments, and blank lines to find `fn <name>`.
+        if IGNORE_ATTR_START_RE.match(line) or TEST_ATTR_START_RE.match(line):
+            # Collect the full stacked attribute block preceding the target `fn`.
+            block_start = idx
+            has_ignore = False
+            has_test = False
+            ignore_lineno = idx + 1
+            test_lineno = idx + 1
+            ignore_reason = ""
             fn_name: str | None = None
-            look = idx + 1
+            fn_idx: int | None = None
+
+            look = idx
             while look < num_lines:
                 probe = lines[look]
                 probe_stripped = probe.strip()
@@ -129,34 +271,74 @@ def _inspect_rust_file(path: Path) -> tuple[int, set[str], list[str]]:
                     look += 1
                     continue
                 if ATTR_LINE_RE.match(probe):
-                    while "]" not in lines[look] and look + 1 < num_lines:
+                    attr_start_lineno = look + 1
+                    attr_lines = [probe]
+                    while "]" not in attr_lines[-1] and look + 1 < num_lines:
                         look += 1
+                        attr_lines.append(lines[look])
+                    attr_text = "\n".join(attr_lines)
+                    if IGNORE_ATTR_START_RE.match(probe):
+                        has_ignore = True
+                        ignore_lineno = attr_start_lineno
+                        reason_match = IGNORE_REASON_RE.search(attr_text)
+                        if reason_match:
+                            ignore_reason = reason_match.group(1)
+                    if TEST_ATTR_START_RE.match(probe):
+                        has_test = True
+                        test_lineno = attr_start_lineno
                     look += 1
                     continue
                 fn_match = FN_DEF_RE.match(probe)
                 if fn_match:
                     fn_name = fn_match.group(1)
+                    fn_idx = look
                 break
 
-            ignored_count += 1
-            if fn_name is not None and fn_name.startswith(SMOKE_TEST_PREFIX):
-                smoke_tests.add(fn_name)
+            if has_ignore:
+                ignored_count += 1
+                if fn_name is not None and fn_name.startswith(SMOKE_TEST_PREFIX):
+                    smoke_tests.add(fn_name)
 
-            bad_name = fn_name is not None and bool(BENCH_NAME_RE.search(fn_name))
-            bad_reason = bool(reason) and bool(BENCH_REASON_RE.search(reason))
-            if bad_name or bad_reason:
-                label = fn_name or "<unknown fn>"
-                details: list[str] = []
-                if bad_name:
-                    details.append(f"test name '{label}' looks like a benchmark or timing harness")
-                if bad_reason:
-                    details.append(f"ignore reason {reason!r} references a benchmark or timing harness")
-                errors.append(
-                    f"{rel_path}:{attr_lineno}: #[ignore] test '{label}' violates benchmark policy "
-                    f"({'; '.join(details)}). Move manual benchmarks to crates/<crate>/benches/ "
-                    "as a [[bench]] target with `harness = false`; #[ignore] is reserved for "
-                    "Docker and factory integration tests."
-                )
+                bad_name = fn_name is not None and bool(BENCH_NAME_RE.search(fn_name))
+                bad_reason = bool(ignore_reason) and bool(BENCH_REASON_RE.search(ignore_reason))
+                if bad_name or bad_reason:
+                    label = fn_name or "<unknown fn>"
+                    details: list[str] = []
+                    if bad_name:
+                        details.append(f"test name '{label}' looks like a benchmark or timing harness")
+                    if bad_reason:
+                        details.append(
+                            f"ignore reason {ignore_reason!r} references a benchmark or timing harness"
+                        )
+                    errors.append(
+                        f"{rel_path}:{ignore_lineno}: #[ignore] test '{label}' violates benchmark policy "
+                        f"({'; '.join(details)}). Move manual benchmarks to crates/<crate>/benches/ "
+                        "as a [[bench]] target with `harness = false`; #[ignore] is reserved for "
+                        "Docker and factory integration tests."
+                    )
+            elif has_test and not is_bench_file and fn_name is not None:
+                if BENCH_NAME_RE.search(fn_name):
+                    errors.append(
+                        f"{rel_path}:{test_lineno}: test '{fn_name}' violates benchmark policy "
+                        "(test name looks like a benchmark or timing harness). Move benchmarks to "
+                        "crates/<crate>/benches/ as a [[bench]] target with `harness = false`."
+                    )
+                if fn_idx is not None:
+                    body_range = _find_fn_body_range(lines, fn_idx)
+                    if body_range is not None:
+                        body_start, body_end = body_range
+                        for assert_lineno, reason in _find_wall_clock_bench_assertions(
+                            lines, body_start, body_end
+                        ):
+                            errors.append(
+                                f"{rel_path}:{assert_lineno}: test '{fn_name}' violates benchmark policy "
+                                f"({reason}). Keep functional/invariant assertions in `cargo test` and "
+                                "move wall-clock performance benchmarks to crates/<crate>/benches/ as "
+                                "a [[bench]] target with `harness = false`."
+                            )
+
+            idx = max(block_start + 1, look)
+            continue
 
         idx += 1
 

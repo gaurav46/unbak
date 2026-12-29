@@ -99,6 +99,21 @@ pub trait PartitionLeaseClient: Send + Sync {
         lease_ttl_secs: i64,
     ) -> impl Future<Output = Result<Option<RunPartition>>> + Send;
 
+    /// Lease the next available partition while reporting optional worker memory telemetry.
+    ///
+    /// Defaults to delegating to [`Self::lease_next`] for test doubles that do not inspect
+    /// worker memory telemetry.
+    fn lease_next_with_telemetry(
+        &self,
+        worker_id: &str,
+        run_id: Option<Uuid>,
+        lease_ttl_secs: i64,
+        _default_memory_limit_bytes: Option<u64>,
+        _effective_memory_ceiling_bytes: Option<u64>,
+    ) -> impl Future<Output = Result<Option<RunPartition>>> + Send {
+        self.lease_next(worker_id, run_id, lease_ttl_secs)
+    }
+
     /// Renew an active lease and optionally store a value-free checkpoint JSON.
     fn heartbeat(
         &self,
@@ -181,6 +196,22 @@ pub trait PartitionLeaseClient: Send + Sync {
         _lease_ttl_secs: i64,
     ) -> impl Future<Output = Result<Option<LeasedWork>>> + Send {
         async move { Ok(None) }
+    }
+
+    /// Atomically lease the next available unit of work while reporting optional worker memory
+    /// telemetry.
+    ///
+    /// Defaults to delegating to [`Self::lease_work`] for test doubles that do not inspect
+    /// worker memory telemetry.
+    fn lease_work_with_telemetry(
+        &self,
+        worker_id: &str,
+        run_id: Option<Uuid>,
+        lease_ttl_secs: i64,
+        _default_memory_limit_bytes: Option<u64>,
+        _effective_memory_ceiling_bytes: Option<u64>,
+    ) -> impl Future<Output = Result<Option<LeasedWork>>> + Send {
+        self.lease_work(worker_id, run_id, lease_ttl_secs)
     }
 }
 
@@ -697,10 +728,24 @@ impl PartitionLeaseClient for HttpLeaseClient {
         run_id: Option<Uuid>,
         lease_ttl_secs: i64,
     ) -> Result<Option<RunPartition>> {
+        self.lease_next_with_telemetry(worker_id, run_id, lease_ttl_secs, None, None)
+            .await
+    }
+
+    async fn lease_next_with_telemetry(
+        &self,
+        worker_id: &str,
+        run_id: Option<Uuid>,
+        lease_ttl_secs: i64,
+        default_memory_limit_bytes: Option<u64>,
+        effective_memory_ceiling_bytes: Option<u64>,
+    ) -> Result<Option<RunPartition>> {
         let req = LeasePartitionRequest {
             worker_id: worker_id.to_owned(),
             run_id,
             lease_ttl_secs: Some(lease_ttl_secs),
+            default_memory_limit_bytes,
+            effective_memory_ceiling_bytes,
         };
         let resp: LeasePartitionResponse = self
             .post_json("lease_next", "/api/worker/lease", &req)
@@ -824,6 +869,18 @@ impl PartitionLeaseClient for HttpLeaseClient {
         run_id: Option<Uuid>,
         lease_ttl_secs: i64,
     ) -> Result<Option<LeasedWork>> {
+        self.lease_work_with_telemetry(worker_id, run_id, lease_ttl_secs, None, None)
+            .await
+    }
+
+    async fn lease_work_with_telemetry(
+        &self,
+        worker_id: &str,
+        run_id: Option<Uuid>,
+        lease_ttl_secs: i64,
+        default_memory_limit_bytes: Option<u64>,
+        effective_memory_ceiling_bytes: Option<u64>,
+    ) -> Result<Option<LeasedWork>> {
         if !self.unified_work_lease_supported.load(Ordering::Relaxed) {
             return Ok(None);
         }
@@ -831,6 +888,8 @@ impl PartitionLeaseClient for HttpLeaseClient {
             worker_id: worker_id.to_owned(),
             run_id,
             lease_ttl_secs: Some(lease_ttl_secs),
+            default_memory_limit_bytes,
+            effective_memory_ceiling_bytes,
         };
         match self
             .post_json::<_, LeasedWork>("lease_work", "/api/worker/work/lease", &req)

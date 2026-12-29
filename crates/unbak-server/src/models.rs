@@ -551,11 +551,22 @@ pub enum WorkerActivityKind {
     Partition,
 }
 
+/// Optional worker memory telemetry passively reported on worker lease requests.
+///
+/// Security invariant: carries numeric byte limits only — never secrets, tokens, or host paths.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WorkerMemoryTelemetry {
+    /// Worker default ByteBudget memory limit in bytes (`--memory-limit-bytes`).
+    pub default_memory_limit_bytes: Option<u64>,
+    /// Worker effective memory ceiling in bytes for per-pipeline overrides.
+    pub effective_memory_ceiling_bytes: Option<u64>,
+}
+
 /// Public status record for a passively tracked `unbak-worker` instance returned by
 /// `GET /api/system/workers`.
 ///
-/// Security invariant: exposes worker identifier, timestamps, health state, and opaque job IDs
-/// only — never secrets, bearer tokens, or host file paths.
+/// Security invariant: exposes worker identifier, timestamps, health state, opaque job IDs, and
+/// numeric byte memory limits only — never secrets, bearer tokens, or host file paths.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkerStatus {
     /// Worker instance identifier reported on lease/heartbeat payloads.
@@ -573,6 +584,12 @@ pub struct WorkerStatus {
     /// Opaque active job or partition UUID when leased, or `null` when idle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_job_id: Option<String>,
+    /// Worker default ByteBudget memory limit in bytes (`--memory-limit-bytes`), when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_memory_limit_bytes: Option<u64>,
+    /// Worker effective memory ceiling in bytes for per-pipeline overrides, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_memory_ceiling_bytes: Option<u64>,
 }
 
 /// Aggregated worker fleet summary computed from the passive worker registry.
@@ -6848,6 +6865,12 @@ pub struct LeasePartitionRequest {
     pub run_id: Option<Uuid>,
     /// Lease duration in seconds (clamped to `[5, 3600]`, default `60`).
     pub lease_ttl_secs: Option<i64>,
+    /// Optional worker default ByteBudget memory limit in bytes (`--memory-limit-bytes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_memory_limit_bytes: Option<u64>,
+    /// Optional worker effective memory ceiling in bytes for per-pipeline overrides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_memory_ceiling_bytes: Option<u64>,
 }
 
 /// Response returned by `POST /api/worker/lease`.
@@ -6867,6 +6890,12 @@ pub struct LeaseWorkRequest {
     /// Lease duration in seconds (clamped per work kind: `[5, 3600]` for partitions/discovery,
     /// `[5, 300]` for probes).
     pub lease_ttl_secs: Option<i64>,
+    /// Optional worker default ByteBudget memory limit in bytes (`--memory-limit-bytes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_memory_limit_bytes: Option<u64>,
+    /// Optional worker effective memory ceiling in bytes for per-pipeline overrides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_memory_ceiling_bytes: Option<u64>,
 }
 
 /// Tagged work item returned by `POST /api/worker/work/lease` in strict priority order
