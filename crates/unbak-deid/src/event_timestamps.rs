@@ -1867,7 +1867,7 @@ mod tests {
         }
         let mut scratch = HistogramMergeScratch::default();
         bimodal.finalize_with_scratch(&mut scratch);
-        assert!(bimodal.bin_count() <= 16);
+        assert!(bimodal.bins.len() <= 16);
         assert_eq!(bimodal.total_count(), 2_000);
         // No single bin should span across the 1e12 gap between the two modes.
         for bin in &bimodal.bins {
@@ -1882,14 +1882,14 @@ mod tests {
         for v in [100_i128, -50, 250, 42] {
             single.observe(v);
         }
-        assert_eq!(single.bin_count(), 1);
+        assert_eq!(single.bins.len(), 1);
         assert_eq!(single.total_count(), 4);
         assert_eq!(single.bins[0].min, -50);
         assert_eq!(single.bins[0].max, 250);
     }
 
     #[test]
-    fn profiler_falls_back_gracefully_when_budget_has_room_for_bins_but_not_pending_buffer() {
+    fn profiler_propagates_budget_exceeded_when_pending_buffer_cannot_fit() {
         // Exact budget for 1 partition + 2 * 4 bins (partition + global) without room for pending.
         let bin_bytes = std::mem::size_of::<HistogramBin>();
         let part_bytes =
@@ -1902,15 +1902,15 @@ mod tests {
                 .map(|i| Some(1_735_689_600_000_000 + i * 60_000_000))
                 .collect::<Vec<_>>(),
         ));
-        profiler
+        let err = profiler
             .observe_stage_arrays("ts", &[ts_arr.as_ref()], &[])
-            .expect(
-                "must fall back to in-place merge rather than failing ByteBudget on pending buffer",
+            .expect_err(
+                "must propagate BudgetExceeded rather than falling back to non-deterministic bins",
             );
-        assert_eq!(profiler.total_bins(), 8);
+        assert!(matches!(
+            err,
+            DeidError::Core(unbak_core::Error::BudgetExceeded { .. })
+        ));
         assert!(profiler.reserved_bytes() <= exact_cap);
-        let profile = profiler.finish();
-        assert!(profile.global.root_histogram.prefix_valid);
-        assert_eq!(profile.global.root_histogram.total_count(), 200);
     }
 }

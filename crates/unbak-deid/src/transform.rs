@@ -10481,7 +10481,7 @@ mod tests {
             pass1_stats.partition_key_encodes, 2,
             "Pass 1 must encode once per unique partition_by tuple across both categorical and continuous profilers"
         );
-        transform.finalize_profiles().expect("finalize");
+        transform.finalize_continuous_profiles().expect("finalize");
 
         let out = transform.apply(batch).expect("apply");
         assert_eq!(out.num_rows(), 4);

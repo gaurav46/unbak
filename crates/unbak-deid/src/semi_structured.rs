@@ -26,7 +26,7 @@ use unbak_policy::{
 #[cfg(test)]
 use unbak_policy::{JsonPathSegment, XPathAxis, XPathNodeTest, XPathStep};
 use unbak_types::LogicalType;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
 use crate::categorical::{WeightedCategoryTable, sample_custom_categorical_leaf};
 use crate::character_scramble::character_scramble_str_into;
