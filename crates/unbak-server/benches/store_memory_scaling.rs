@@ -216,6 +216,7 @@ async fn bench_pipeline_sync_summary() {
                 post_job_results: Vec::new(),
                 partitions,
                 destination_namespace_mode: None,
+                include_destination_metadata_columns: false,
                 destination_namespace_format: None,
                 destination_table_prefix: None,
                 destination_targets: Vec::new(),

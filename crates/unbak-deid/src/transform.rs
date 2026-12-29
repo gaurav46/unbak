@@ -621,7 +621,7 @@ impl DeidTransform {
     }
 
     /// Borrow finalized [`GeoProfile`]s keyed by `geo_group` (populated after
-    /// [`Self::finalize_profiles`]).
+    /// [`Self::finalize_categorical_profiles`]).
     #[must_use]
     pub fn geo_profiles(&self) -> &BTreeMap<String, GeoProfile> {
         &self.geo_profiles

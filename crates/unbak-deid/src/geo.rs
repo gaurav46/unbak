@@ -775,7 +775,8 @@ pub(crate) fn geo_pair_arrays_with_context(
 /// finalized [`GeoProfile`].
 ///
 /// # Errors
-/// Propagates any error from [`geo_pair_arrays_with_context`].
+/// Returns an error if the coordinate arrays have mismatched lengths, invalid types, or if
+/// profile resampling fails.
 #[expect(clippy::too_many_arguments)]
 pub fn geo_pair_arrays(
     lat_col: &str,
