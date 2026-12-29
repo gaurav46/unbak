@@ -52,6 +52,7 @@ const EXHAUSTIVE_COLUMN_ACTIONS: Record<ColumnAction, true> = {
   custom_categorical: true,
   sequential_integer: true,
   random_number: true,
+  random_timestamp: true,
   template: true,
   algebraic: true,
   cross_table_sum: true,
@@ -107,6 +108,14 @@ describe('lowerEnvGuardrails', () => {
           differential_privacy: true,
           dp_epsilon: 1.0,
           dp_min_category_count: 15,
+        }),
+      ).toBe(false);
+      expect(isLowerEnvActionForbidden('lower-env', label, 'random_timestamp')).toBe(false);
+      expect(
+        isLowerEnvActionForbiddenWithParams('lower-env', label, 'random_timestamp', {
+          start_timestamp: '2024-01-01T00:00:00Z',
+          end_timestamp: '2026-01-01T00:00:00Z',
+          preserve_nulls: true,
         }),
       ).toBe(false);
     }

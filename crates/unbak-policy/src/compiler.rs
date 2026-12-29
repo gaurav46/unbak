@@ -13,12 +13,12 @@ use crate::algebraic::CompiledAlgebraicExpr;
 use crate::error::{PolicyError, Result};
 use crate::model::{
     AlgebraicNullPolicy, ClassificationLabel, ColumnRule, CsvIndexMaskRule, DivisionByZeroBehavior,
-    EmptyGroupFallback, EntityBinding, EntityType, EnvironmentTag, GeneralizeMode,
+    EmptyGroupFallback, EntityBinding, EntityType, EnvironmentTag, FakeKind, GeneralizeMode,
     IncrementalReplicationMethod, IncrementalTableConfig, IncrementalWriteStrategy,
     NoMatchFallback, NullReferenceBehavior, ParseErrorFallback, PathMaskRule, PolicySpec,
     PolicyState, RegexMaskRule, RowRule, TableMode, TablePolicy, WalDeleteMode,
-    validate_continuous_dp_params, validate_custom_categories, validate_link_group,
-    validate_max_categories, validate_max_partitions, validate_sequence_group,
+    validate_continuous_dp_params, validate_custom_categories, validate_email_domain,
+    validate_link_group, validate_max_categories, validate_max_partitions, validate_sequence_group,
 };
 use crate::predicate::RowPredicate;
 use crate::regex_mask::{
@@ -874,11 +874,21 @@ fn register_helpers_and_rewrite_rule(
     }
 
     match rule {
-        ColumnRule::Fake { key_ref, kind, .. } => ColumnRule::Fake {
+        ColumnRule::Fake {
+            key_ref,
+            kind,
+            email_domain,
+            ..
+        } => ColumnRule::Fake {
             key_ref: key_ref.clone(),
             kind: *kind,
             link_group,
             consistent_with: consistency_key_column.map(str::to_owned),
+            email_domain: email_domain
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase),
         },
         ColumnRule::Categorical {
             consistent,
@@ -1226,10 +1236,11 @@ pub(crate) fn enforce_lower_env_rule(
                 on_no_match,
                 ..
             } => is_lower_env_regex_mask_forbidden(label, regex_rules, *on_no_match),
-            // Note: `SequentialInteger` and `RandomNumber` are permitted on sensitive lower-env
-            // columns because source cell values are discarded. `SequentialInteger` intentionally
-            // preserves source row order (and `preserve_nulls: true` preserves the nullness
-            // pattern), matching other row-aligned data-free transforms such as `Constant`/`Null`.
+            // Note: `SequentialInteger`, `RandomNumber`, and `RandomTimestamp` are permitted on
+            // sensitive lower-env columns because source cell values are discarded.
+            // `SequentialInteger` intentionally preserves source row order (and
+            // `preserve_nulls: true` preserves the nullness pattern), matching other row-aligned
+            // data-free transforms such as `Constant`/`Null`.
             _ => false,
         },
         ClassificationLabel::Secret => match rule {
@@ -1270,7 +1281,7 @@ pub(crate) fn enforce_lower_env_rule(
                 on_no_match,
                 ..
             } => is_lower_env_regex_mask_forbidden(label, regex_rules, *on_no_match),
-            // Same policy intent as above for `SequentialInteger` and `RandomNumber`.
+            // Same policy intent as above for `SequentialInteger`, `RandomNumber`, and `RandomTimestamp`.
             _ => false,
         },
         ClassificationLabel::PhiQuasi
@@ -2100,15 +2111,18 @@ fn validate_column_rule(
         }
         ColumnRule::Fake {
             key_ref,
+            kind,
             link_group,
             consistent_with,
-            ..
+            email_domain,
         } => validate_fake(
             table_name,
             col_meta,
             key_ref,
+            *kind,
             link_group.as_deref(),
             consistent_with.as_deref(),
+            email_domain.as_deref(),
             entity_override,
             default_entity,
             entity_keys,
@@ -2496,6 +2510,76 @@ fn validate_column_rule(
                         column: col_meta.name.clone(),
                         reason:
                             "`random_number` cannot specify `consistent_with` when `consistent` is false"
+                                .to_owned(),
+                    });
+                }
+                Ok(plain_rule(col_meta.logical_type.clone(), nullable))
+            }
+        }
+        ColumnRule::RandomTimestamp {
+            start_timestamp,
+            end_timestamp,
+            consistent,
+            key_ref,
+            preserve_nulls,
+            consistent_with,
+        } => {
+            if !matches!(
+                col_meta.logical_type,
+                LogicalType::Date32
+                    | LogicalType::Time64Nanosecond
+                    | LogicalType::TimestampMicrosecond
+                    | LogicalType::TimestampNanosecond
+            ) {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_meta.name.clone(),
+                    reason: format!(
+                        "`random_timestamp` requires a temporal column (Date32, Time64Nanosecond, TimestampMicrosecond, or TimestampNanosecond), got `{}`",
+                        col_meta.logical_type
+                    ),
+                });
+            }
+            validate_random_timestamp_params(
+                table_name,
+                &col_meta.name,
+                None,
+                start_timestamp,
+                end_timestamp,
+                Some(&col_meta.logical_type),
+                *consistent,
+                key_ref.as_deref(),
+                required_key_refs,
+            )?;
+            let nullable = col_meta.nullable && *preserve_nulls;
+            if *consistent {
+                let consistency_key_column = validate_consistent_with(
+                    table_name,
+                    &col_meta.name,
+                    "random_timestamp",
+                    consistent_with.as_deref(),
+                    catalog_cols,
+                )?;
+                let effective_entity = entity_override
+                    .cloned()
+                    .or(default_entity)
+                    .unwrap_or(EntityType::Patient);
+                Ok(ValidatedColumnRule {
+                    output_type: col_meta.logical_type.clone(),
+                    nullable,
+                    entity_type: Some(effective_entity),
+                    entity_key_column: None,
+                    link_group: None,
+                    consistency_key_column,
+                    partition_by_columns: Vec::new(),
+                })
+            } else {
+                if consistent_with.is_some() {
+                    return Err(PolicyError::InvalidRule {
+                        table: table_name.to_owned(),
+                        column: col_meta.name.clone(),
+                        reason:
+                            "`random_timestamp` cannot specify `consistent_with` when `consistent` is false"
                                 .to_owned(),
                     });
                 }
@@ -3172,8 +3256,10 @@ fn validate_fake(
     table_name: &str,
     col_meta: &ColumnMeta,
     key_ref: &str,
+    kind: FakeKind,
     link_group: Option<&str>,
     consistent_with: Option<&str>,
+    email_domain: Option<&str>,
     entity_override: Option<&EntityType>,
     default_entity: Option<EntityType>,
     entity_keys: &BTreeMap<EntityType, String>,
@@ -3188,6 +3274,22 @@ fn validate_fake(
         required_key_refs,
     )?;
     require_utf8(table_name, col_meta, "fake")?;
+    if let Some(raw_domain) = email_domain {
+        if !kind.supports_email_domain() {
+            return Err(PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: col_meta.name.clone(),
+                reason:
+                    "`fake` email_domain is only supported for `email` and `unique_email` kinds"
+                        .to_owned(),
+            });
+        }
+        validate_email_domain(raw_domain).map_err(|reason| PolicyError::InvalidRule {
+            table: table_name.to_owned(),
+            column: col_meta.name.clone(),
+            reason: reason.to_owned(),
+        })?;
+    }
     let normalized_group = match link_group {
         Some(raw) => Some(
             validate_link_group(raw).map_err(|reason| PolicyError::InvalidRule {
@@ -3312,7 +3414,9 @@ fn validate_composite_leaf_rule(
         }
         ColumnRule::Fake {
             key_ref,
+            kind,
             consistent_with,
+            email_domain,
             ..
         } => {
             if consistent_with.is_some() {
@@ -3323,6 +3427,22 @@ fn validate_composite_leaf_rule(
                         "`fake` at {location} cannot specify `consistent_with` inside a composite rule"
                     ),
                 });
+            }
+            if let Some(raw_domain) = email_domain.as_deref() {
+                if !kind.supports_email_domain() {
+                    return Err(PolicyError::InvalidRule {
+                        table: table_name.to_owned(),
+                        column: col_name.to_owned(),
+                        reason: format!(
+                            "`fake` at {location} email_domain is only supported for `email` and `unique_email` kinds"
+                        ),
+                    });
+                }
+                validate_email_domain(raw_domain).map_err(|reason| PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_name.to_owned(),
+                    reason: format!("{reason} at {location}"),
+                })?;
             }
             require_key_ref(table_name, col_name, "fake", key_ref, required_key_refs)?;
             let (effective, key_col) = resolve_entity_key(
@@ -3503,6 +3623,43 @@ fn validate_composite_leaf_rule(
                 Some(location),
                 min.get(),
                 max.get(),
+                None,
+                *consistent,
+                key_ref.as_deref(),
+                required_key_refs,
+            )?;
+            if *consistent && resolved_entity.is_none() {
+                *resolved_entity = Some(
+                    entity_override
+                        .cloned()
+                        .or_else(|| default_entity.cloned())
+                        .unwrap_or(EntityType::Patient),
+                );
+            }
+        }
+        ColumnRule::RandomTimestamp {
+            start_timestamp,
+            end_timestamp,
+            consistent,
+            key_ref,
+            consistent_with,
+            ..
+        } => {
+            if consistent_with.is_some() {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_name.to_owned(),
+                    reason: format!(
+                        "`random_timestamp` at {location} cannot specify `consistent_with` inside a composite rule"
+                    ),
+                });
+            }
+            validate_random_timestamp_params(
+                table_name,
+                col_name,
+                Some(location),
+                start_timestamp,
+                end_timestamp,
                 None,
                 *consistent,
                 key_ref.as_deref(),
@@ -3939,6 +4096,52 @@ fn validate_random_number_params(
             column: col_name.to_owned(),
             reason: format!(
                 "`random_number`{at} cannot specify `key_ref` when `consistent` is false"
+            ),
+        });
+    }
+    Ok(())
+}
+
+#[expect(clippy::too_many_arguments)]
+fn validate_random_timestamp_params(
+    table_name: &str,
+    col_name: &str,
+    location: Option<&str>,
+    start_timestamp: &str,
+    end_timestamp: &str,
+    logical_type: Option<&LogicalType>,
+    consistent: bool,
+    key_ref: Option<&str>,
+    required_key_refs: &mut BTreeSet<String>,
+) -> Result<()> {
+    let at = location.map_or_else(String::new, |loc| format!(" at {loc}"));
+    let bounds_result = if let Some(ty) = logical_type {
+        crate::constant_literal::parse_temporal_bounds_for_type(ty, start_timestamp, end_timestamp)
+    } else {
+        crate::constant_literal::parse_temporal_bounds_any(start_timestamp, end_timestamp)
+    };
+    bounds_result.map_err(|reason| PolicyError::InvalidRule {
+        table: table_name.to_owned(),
+        column: col_name.to_owned(),
+        reason: format!("`random_timestamp`{at}: {reason}"),
+    })?;
+    if consistent {
+        let kr = key_ref.unwrap_or("");
+        require_key_ref(
+            table_name,
+            col_name,
+            "random_timestamp",
+            kr,
+            required_key_refs,
+        )?;
+    } else if let Some(kr) = key_ref
+        && !kr.trim().is_empty()
+    {
+        return Err(PolicyError::InvalidRule {
+            table: table_name.to_owned(),
+            column: col_name.to_owned(),
+            reason: format!(
+                "`random_timestamp`{at} cannot specify `key_ref` when `consistent` is false"
             ),
         });
     }
@@ -5119,6 +5322,7 @@ mod semi_structured_tests {
                     kind: FakeKind::FullName,
                     link_group: None,
                     consistent_with: Some("account_id".to_owned()),
+                    email_domain: None,
                 },
             ),
         ]);
@@ -5460,6 +5664,178 @@ mod semi_structured_tests {
             },
         )
         .expect_err("RandomNumber with consistent: true must require key_ref");
+        assert!(matches!(err, PolicyError::InvalidRule { .. }));
+    }
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn random_timestamp_validation_and_lower_env_guardrails() {
+        let valid_cases = [
+            (LogicalType::Date32, "2024-01-01", "2026-01-01"),
+            (LogicalType::Time64Nanosecond, "08:00:00", "17:30:00.500"),
+            (
+                LogicalType::TimestampMicrosecond,
+                "2024-01-01T00:00:00Z",
+                "2026-01-01T00:00:00Z",
+            ),
+            (
+                LogicalType::TimestampNanosecond,
+                "1965-06-15T12:00:00.000000001Z",
+                "2030-01-01T00:00:00Z",
+            ),
+        ];
+
+        for (ty, start, end) in valid_cases {
+            for label in [
+                ClassificationLabel::PhiDirect,
+                ClassificationLabel::FreeTextPossiblePhi,
+                ClassificationLabel::Secret,
+            ] {
+                let rule = ColumnRule::RandomTimestamp {
+                    start_timestamp: start.to_owned(),
+                    end_timestamp: end.to_owned(),
+                    consistent: false,
+                    key_ref: None,
+                    preserve_nulls: true,
+                    consistent_with: None,
+                };
+                let plan = compile_typed_rule(
+                    EnvironmentTag::LowerEnv,
+                    label,
+                    "admitted_at",
+                    ty.clone(),
+                    rule,
+                )
+                .expect("RandomTimestamp must be permitted on temporal columns in lower-env");
+                assert_eq!(plan.output_columns[0].output_type, ty);
+            }
+        }
+
+        // Consistent mode with key_ref compiles and records required_key_refs.
+        let plan = compile_typed_rule(
+            EnvironmentTag::LowerEnv,
+            ClassificationLabel::PhiDirect,
+            "admitted_at",
+            LogicalType::TimestampMicrosecond,
+            ColumnRule::RandomTimestamp {
+                start_timestamp: "2024-01-01T00:00:00Z".to_owned(),
+                end_timestamp: "2026-01-01T00:00:00Z".to_owned(),
+                consistent: true,
+                key_ref: Some("tok-key-v1".to_owned()),
+                preserve_nulls: false,
+                consistent_with: None,
+            },
+        )
+        .expect("RandomTimestamp with consistent: true and key_ref must compile");
+        assert!(plan.required_key_refs.contains("tok-key-v1"));
+        assert!(!plan.output_columns[0].nullable);
+
+        // Non-temporal column rejected.
+        let err = compile_typed_rule(
+            EnvironmentTag::LowerEnv,
+            ClassificationLabel::Public,
+            "label",
+            LogicalType::Utf8,
+            ColumnRule::RandomTimestamp {
+                start_timestamp: "2024-01-01T00:00:00Z".to_owned(),
+                end_timestamp: "2026-01-01T00:00:00Z".to_owned(),
+                consistent: false,
+                key_ref: None,
+                preserve_nulls: true,
+                consistent_with: None,
+            },
+        )
+        .expect_err("RandomTimestamp must reject non-temporal columns");
+        assert!(matches!(err, PolicyError::InvalidRule { .. }));
+
+        // Equal bounds rejected.
+        let err = compile_typed_rule(
+            EnvironmentTag::LowerEnv,
+            ClassificationLabel::PhiDirect,
+            "admitted_at",
+            LogicalType::TimestampMicrosecond,
+            ColumnRule::RandomTimestamp {
+                start_timestamp: "2024-01-01T00:00:00Z".to_owned(),
+                end_timestamp: "2024-01-01T00:00:00Z".to_owned(),
+                consistent: false,
+                key_ref: None,
+                preserve_nulls: true,
+                consistent_with: None,
+            },
+        )
+        .expect_err("RandomTimestamp must reject start_timestamp == end_timestamp");
+        assert!(matches!(err, PolicyError::InvalidRule { .. }));
+
+        // Inverted bounds rejected.
+        let err = compile_typed_rule(
+            EnvironmentTag::LowerEnv,
+            ClassificationLabel::PhiDirect,
+            "admitted_at",
+            LogicalType::Date32,
+            ColumnRule::RandomTimestamp {
+                start_timestamp: "2026-01-01".to_owned(),
+                end_timestamp: "2024-01-01".to_owned(),
+                consistent: false,
+                key_ref: None,
+                preserve_nulls: true,
+                consistent_with: None,
+            },
+        )
+        .expect_err("RandomTimestamp must reject start_timestamp > end_timestamp");
+        assert!(matches!(err, PolicyError::InvalidRule { .. }));
+
+        // Invalid ISO literal for column type rejected.
+        let err = compile_typed_rule(
+            EnvironmentTag::LowerEnv,
+            ClassificationLabel::PhiDirect,
+            "admitted_date",
+            LogicalType::Date32,
+            ColumnRule::RandomTimestamp {
+                start_timestamp: "2024-01-01T00:00:00Z".to_owned(),
+                end_timestamp: "2026-01-01T00:00:00Z".to_owned(),
+                consistent: false,
+                key_ref: None,
+                preserve_nulls: true,
+                consistent_with: None,
+            },
+        )
+        .expect_err("RandomTimestamp must reject timestamp literal on Date32 column");
+        assert!(matches!(err, PolicyError::InvalidRule { .. }));
+
+        // Consistent mode requires key_ref.
+        let err = compile_typed_rule(
+            EnvironmentTag::LowerEnv,
+            ClassificationLabel::PhiDirect,
+            "admitted_at",
+            LogicalType::TimestampMicrosecond,
+            ColumnRule::RandomTimestamp {
+                start_timestamp: "2024-01-01T00:00:00Z".to_owned(),
+                end_timestamp: "2026-01-01T00:00:00Z".to_owned(),
+                consistent: true,
+                key_ref: None,
+                preserve_nulls: true,
+                consistent_with: None,
+            },
+        )
+        .expect_err("RandomTimestamp with consistent: true must require key_ref");
+        assert!(matches!(err, PolicyError::InvalidRule { .. }));
+
+        // Non-consistent mode forbids key_ref.
+        let err = compile_typed_rule(
+            EnvironmentTag::LowerEnv,
+            ClassificationLabel::PhiDirect,
+            "admitted_at",
+            LogicalType::TimestampMicrosecond,
+            ColumnRule::RandomTimestamp {
+                start_timestamp: "2024-01-01T00:00:00Z".to_owned(),
+                end_timestamp: "2026-01-01T00:00:00Z".to_owned(),
+                consistent: false,
+                key_ref: Some("tok-key-v1".to_owned()),
+                preserve_nulls: true,
+                consistent_with: None,
+            },
+        )
+        .expect_err("RandomTimestamp with consistent: false must reject key_ref");
         assert!(matches!(err, PolicyError::InvalidRule { .. }));
     }
 
