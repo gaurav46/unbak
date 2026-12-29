@@ -1348,7 +1348,7 @@ const ApprovalCard = memo(function ApprovalCard({
                 aria-hidden="true"
               />
               <span>{auditDetailsLabel}</span>
-            </span>
+            </span>{' '}
             <span className="text-[11px] text-slate-500">Verification hash</span>
           </button>
           {auditOpen && (
