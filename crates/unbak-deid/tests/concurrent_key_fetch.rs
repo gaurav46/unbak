@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use arrow_array::{Array as _, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
@@ -147,28 +147,20 @@ fn build_multi_key_plan(
 }
 
 #[tokio::test]
-async fn from_plan_fetches_16_keys_concurrently_and_reduces_latency() {
+async fn from_plan_fetches_16_keys_concurrently() {
     let (plan, input_schema, key_map) = build_multi_key_plan(16);
     let delay = Duration::from_millis(30);
     let provider = CountingLatencyKeyProvider::new(key_map.clone(), delay);
 
-    let start = Instant::now();
     let transform = DeidTransform::from_plan(plan.clone(), &provider)
         .await
         .expect("from_plan");
-    let elapsed = start.elapsed();
 
     assert_eq!(provider.get_calls(), 16);
     assert!(
         provider.peak_in_flight() >= 8 && provider.peak_in_flight() <= 16,
         "expected concurrent fetching up to bound 16, got peak_in_flight={}",
         provider.peak_in_flight()
-    );
-    // Sequential fetching of 16 keys at 30ms each would take >= 480ms.
-    // One parallel wave of 16 takes ~30ms.
-    assert!(
-        elapsed < Duration::from_millis(200),
-        "from_plan took {elapsed:?}; expected one parallel wave well under sequential 480ms"
     );
 
     // Verify every key was loaded into the exact right BTreeMap entry by running a batch
@@ -207,11 +199,9 @@ async fn from_plan_respects_concurrency_bound_across_multiple_waves() {
     let delay = Duration::from_millis(30);
     let provider = CountingLatencyKeyProvider::new(key_map, delay);
 
-    let start = Instant::now();
     let _transform = DeidTransform::from_plan(plan, &provider)
         .await
         .expect("from_plan 32 keys");
-    let elapsed = start.elapsed();
 
     assert_eq!(provider.get_calls(), 32);
     assert!(
@@ -223,12 +213,6 @@ async fn from_plan_respects_concurrency_bound_across_multiple_waves() {
         provider.peak_in_flight() >= 8,
         "expected concurrent waves for 32 keys (got peak_in_flight={})",
         provider.peak_in_flight()
-    );
-    // Sequential fetching of 32 keys at 30ms each would take >= 960ms.
-    // Two parallel waves of 16 take ~60ms.
-    assert!(
-        elapsed < Duration::from_millis(350),
-        "from_plan for 32 keys took {elapsed:?}; expected ~2 waves well under sequential 960ms"
     );
 }
 

@@ -183,9 +183,18 @@ impl WalPreflightReport {
             });
         }
         if !self.publication_exists {
+            let create_hint = match crate::query::quote_ident(publication_name) {
+                Ok(quoted_pub) => {
+                    format!("create it with `CREATE PUBLICATION {quoted_pub} FOR TABLE ...`")
+                }
+                Err(_) => {
+                    "create a valid publication with `CREATE PUBLICATION \"<name>\" FOR TABLE ...`"
+                        .to_owned()
+                }
+            };
             return Err(PgSourceError::WalPreflightFailed {
                 reason: format!(
-                    "PostgreSQL publication `{publication_name}` does not exist; create it with `CREATE PUBLICATION {publication_name} FOR TABLE ...`"
+                    "PostgreSQL publication `{publication_name}` does not exist; {create_hint}"
                 ),
             });
         }
@@ -517,8 +526,8 @@ impl<'a> WireReader<'a> {
     fn read_tuple_spans(&mut self, out: &mut Vec<TupleColSpan>) -> PgResult<()> {
         out.clear();
         let ncols = self.read_tuple_column_count()?;
-        if out.capacity() < ncols {
-            out.reserve(ncols.saturating_sub(out.len()));
+        if out.capacity() < ncols.min(64) {
+            out.reserve(ncols.min(64).saturating_sub(out.len()));
         }
         for _ in 0..ncols {
             let kind = self.read_u8()?;
@@ -2908,13 +2917,13 @@ mod tests {
             publication_exists: false,
             slot_exists: false,
         };
-        assert!(
-            no_pub
-                .validate("unbak_pub")
-                .unwrap_err()
-                .to_string()
-                .contains("unbak_pub")
-        );
+        let no_pub_err = no_pub.validate("unbak_pub").unwrap_err().to_string();
+        assert!(no_pub_err.contains("unbak_pub"));
+        assert!(no_pub_err.contains("CREATE PUBLICATION \"unbak_pub\" FOR TABLE ..."));
+
+        let mixed_pub_err = no_pub.validate("MyPub").unwrap_err().to_string();
+        assert!(mixed_pub_err.contains("MyPub"));
+        assert!(mixed_pub_err.contains("CREATE PUBLICATION \"MyPub\" FOR TABLE ..."));
 
         let ok = WalPreflightReport {
             wal_level: "logical".to_owned(),
