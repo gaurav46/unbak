@@ -53,7 +53,6 @@ import { EmptyState } from '../components/EmptyState';
 import {
   ActionButton,
   Checkbox,
-  ClearableTextInput,
   FormErrorSummary,
   FormField,
   OutlinedButton,
@@ -67,6 +66,7 @@ import {
   KeyReferenceField,
   LeafTransformParamsEditor,
 } from '../components/LeafTransformParamsEditor';
+import { LinkGroupField } from '../components/LinkGroupField';
 import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
 import { SkeletonTableRows } from '../components/Skeleton';
 import { ModalDialog } from '../components/ModalDialog';
@@ -77,6 +77,7 @@ import { VirtualizedList } from '../components/VirtualizedList';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useCurrentUser, useSession } from '../context/SessionContext';
 import { formatTimestamp } from '../lib/format';
+import { getContinuousTransformValidationError } from '../lib/lowerEnvGuardrails';
 import { POLICY_COLUMN_ACTIONS } from '../lib/policyJson';
 import { isModifiedClick, serializeRoute, type AppRoute } from '../lib/router';
 import { buildDefaultScreenAction } from '../lib/screenAccess';
@@ -87,7 +88,6 @@ import {
   getConsistentWithFromParams,
   getFindAndReplaceValidationError,
   LEAF_COLUMN_ACTIONS,
-  MAX_LINK_GROUP_LEN,
   sanitizeTransformParamsForAction,
   seedTransformParamsForAction,
   stripConsistentWithFromParams,
@@ -584,15 +584,16 @@ export function TransformPresetsScreen({
 
   const presets = useMemo(() => presetsQuery.data ?? [], [presetsQuery.data]);
   const existingLinkGroups = useMemo(() => {
+    if (draftAction !== 'fake' && draftAction !== 'continuous') return [];
     const groups = new Set<string>();
     for (const preset of presets) {
-      if (preset.action === 'fake') {
+      if (preset.action === draftAction) {
         const trimmed = preset.transform_params?.link_group?.trim();
         if (trimmed) groups.add(trimmed);
       }
     }
     return Array.from(groups).sort();
-  }, [presets]);
+  }, [presets, draftAction]);
   const usageByPresetId = useMemo(() => {
     const map = new Map<string, TransformPresetUsage>();
     for (const item of usageQuery.data ?? []) {
@@ -810,16 +811,23 @@ export function TransformPresetsScreen({
     }
   };
 
+  const supportsLinkGroup = draftAction === 'fake' || draftAction === 'continuous';
   const linkGroupInputValue = invalidLinkGroupDraft ?? draftParams?.link_group ?? '';
   const linkGroupError =
-    draftAction === 'fake' && invalidLinkGroupDraft !== null
+    supportsLinkGroup && invalidLinkGroupDraft !== null
       ? validateLinkGroupName(invalidLinkGroupDraft)
-      : draftAction === 'fake' && draftParams?.link_group
+      : supportsLinkGroup && draftParams?.link_group
         ? validateLinkGroupName(draftParams.link_group)
         : null;
 
   const findAndReplaceValidationError = getFindAndReplaceValidationError(draftAction, draftParams);
   const hasInvalidFindAndReplace = findAndReplaceValidationError !== null;
+
+  const [continuousDraftError, setContinuousDraftError] = useState<string | null>(null);
+  const continuousValidationError =
+    getContinuousTransformValidationError(draftAction, draftParams) ??
+    (draftAction === 'continuous' ? continuousDraftError : null);
+  const hasInvalidContinuous = continuousValidationError !== null;
 
   const handleSubmitEditor = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -832,12 +840,16 @@ export function TransformPresetsScreen({
       focusFieldById(nameFieldId);
       return;
     }
-    if (draftAction === 'fake' && linkGroupError) {
+    if (supportsLinkGroup && linkGroupError) {
       focusFieldById(linkGroupFieldId);
       return;
     }
     if (hasInvalidFindAndReplace) {
       setEditorSubmitError(findAndReplaceValidationError);
+      return;
+    }
+    if (hasInvalidContinuous) {
+      setEditorSubmitError(continuousValidationError);
       return;
     }
     const flushedParams =
@@ -1804,7 +1816,7 @@ export function TransformPresetsScreen({
             </OutlinedButton>
             <ActionButton
               type="submit"
-              disabled={hasInvalidFindAndReplace}
+              disabled={hasInvalidFindAndReplace || hasInvalidContinuous}
               pending={editorPending}
               pendingLabel="Saving…"
               preserveFocusWhenPending
@@ -1922,61 +1934,65 @@ export function TransformPresetsScreen({
               maxKeepLast={64}
               draftSourceKey={`${editorMode ?? 'closed'}:${editingPresetId ?? 'new'}:${draftAction}`}
               onChange={setDraftParams}
+              onContinuousDraftErrorChange={setContinuousDraftError}
               flushRef={flushParamsRef}
+              extraContinuousContent={
+                <LinkGroupField
+                  id={linkGroupFieldId}
+                  datalistId={linkGroupDatalistId}
+                  action="continuous"
+                  value={linkGroupInputValue}
+                  activeLinkGroup={draftParams?.link_group?.trim() || null}
+                  existingLinkGroups={existingLinkGroups}
+                  error={linkGroupError}
+                  onChange={(raw) => {
+                    const trimmed = raw.trim();
+                    if (!trimmed) {
+                      setInvalidLinkGroupDraft(null);
+                      setDraftParams((prev) => ({ ...(prev ?? {}), link_group: undefined }));
+                      return;
+                    }
+                    if (validateLinkGroupName(trimmed) === null) {
+                      setInvalidLinkGroupDraft(null);
+                      setDraftParams((prev) => ({ ...(prev ?? {}), link_group: trimmed }));
+                    } else {
+                      setInvalidLinkGroupDraft(raw);
+                    }
+                  }}
+                  onClear={() => {
+                    setInvalidLinkGroupDraft(null);
+                    setDraftParams((prev) => ({ ...(prev ?? {}), link_group: undefined }));
+                  }}
+                />
+              }
               extraFakeContent={
-                <div className="space-y-1.5">
-                  <FormField
-                    id={linkGroupFieldId}
-                    label="Link group"
-                    error={linkGroupError}
-                    className="space-y-1"
-                  >
-                    {(controlProps) => (
-                      <ClearableTextInput
-                        {...controlProps}
-                        list={linkGroupDatalistId}
-                        value={linkGroupInputValue}
-                        maxLength={MAX_LINK_GROUP_LEN}
-                        placeholder="e.g. patient_identity"
-                        clearLabel="Clear link group"
-                        clearButtonContent="Clear"
-                        containerClassName="mt-1"
-                        onChange={(e) => {
-                          const raw = e.target.value;
-                          const trimmed = raw.trim();
-                          if (!trimmed) {
-                            setInvalidLinkGroupDraft(null);
-                            setDraftParams((prev) => ({ ...(prev ?? {}), link_group: undefined }));
-                            return;
-                          }
-                          if (validateLinkGroupName(trimmed) === null) {
-                            setInvalidLinkGroupDraft(null);
-                            setDraftParams((prev) => ({ ...(prev ?? {}), link_group: trimmed }));
-                          } else {
-                            setInvalidLinkGroupDraft(raw);
-                          }
-                        }}
-                        onClear={() => {
-                          setInvalidLinkGroupDraft(null);
-                          setDraftParams((prev) => ({ ...(prev ?? {}), link_group: undefined }));
-                        }}
-                        className="rounded-md px-2.5 py-1.5 font-mono text-xs"
-                        clearButtonClassName="rounded-md"
-                      >
-                        <datalist id={linkGroupDatalistId}>
-                          {existingLinkGroups.map((group) => (
-                            <option key={group} value={group} />
-                          ))}
-                        </datalist>
-                      </ClearableTextInput>
-                    )}
-                  </FormField>
-                  {!linkGroupError && (
-                    <p className="text-[11px] text-slate-500">
-                      Shares deterministic synthetic seed across columns in the same link group.
-                    </p>
-                  )}
-                </div>
+                <LinkGroupField
+                  id={linkGroupFieldId}
+                  datalistId={linkGroupDatalistId}
+                  action="fake"
+                  value={linkGroupInputValue}
+                  activeLinkGroup={draftParams?.link_group?.trim() || null}
+                  existingLinkGroups={existingLinkGroups}
+                  error={linkGroupError}
+                  onChange={(raw) => {
+                    const trimmed = raw.trim();
+                    if (!trimmed) {
+                      setInvalidLinkGroupDraft(null);
+                      setDraftParams((prev) => ({ ...(prev ?? {}), link_group: undefined }));
+                      return;
+                    }
+                    if (validateLinkGroupName(trimmed) === null) {
+                      setInvalidLinkGroupDraft(null);
+                      setDraftParams((prev) => ({ ...(prev ?? {}), link_group: trimmed }));
+                    } else {
+                      setInvalidLinkGroupDraft(raw);
+                    }
+                  }}
+                  onClear={() => {
+                    setInvalidLinkGroupDraft(null);
+                    setDraftParams((prev) => ({ ...(prev ?? {}), link_group: undefined }));
+                  }}
+                />
               }
             />
           )}
