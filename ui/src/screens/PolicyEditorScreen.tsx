@@ -120,6 +120,8 @@ import {
   defaultIncrementalConfig,
   evaluateIncrementalWatermarkValidation,
   IncrementalTableModeConfig,
+  resolveIncrementalSourceConnection,
+  type IncrementalSourceConnection,
 } from '../components/IncrementalTableModeConfig';
 import { LazyModalLoadingFallback } from '../components/LazyModalLoadingFallback';
 import {
@@ -1961,6 +1963,19 @@ function PolicyVersionEditor({
   });
 
   // Columns come from the newest snapshot of the policy's source connection.
+  const connectionsQuery = useConnections();
+  const sourceConnection = useMemo(
+    () =>
+      resolveIncrementalSourceConnection(
+        connectionsQuery.data?.find((c) => c.id === policy.connection_id),
+      ),
+    [connectionsQuery.data, policy.connection_id],
+  );
+  const handleOpenSourceConnection =
+    onNavigate && sourceConnection
+      ? () =>
+          void onNavigate({ screen: 'connections', params: { connectionId: sourceConnection.id } })
+      : undefined;
   const snapshotsQuery = useSnapshots(policy.connection_id);
   const snapshot = latestSnapshot(snapshotsQuery.data);
   const catalogQuery = useCatalog(snapshot?.id ?? null);
@@ -5156,6 +5171,8 @@ function PolicyVersionEditor({
               key={activeKey}
               policyId={policy.id}
               snapshotId={snapshot?.id ?? null}
+              sourceConnection={sourceConnection}
+              onOpenConnection={handleOpenSourceConnection}
               canAuthor={canAuthor}
               rule={activeRule}
               catalog={activeCatalog}
@@ -5316,9 +5333,11 @@ function PolicyVersionEditor({
               environment={policy.environment}
               tableRule={paramRule}
               columnRule={activeParamColumn}
-              catalogColumns={catalogTableByKey
-                .get(tableKey(paramRule))
-                ?.columns.map((c) => ({ name: c.name, dataType: c.logical_type }))}
+              catalogColumns={catalogTableByKey.get(tableKey(paramRule))?.columns.map((c) => ({
+                name: c.name,
+                dataType: c.logical_type,
+                classification: (c.classification_label as ClassificationLabel | null) ?? null,
+              }))}
               catalogClassifications={paramCatalogClassifications}
               allTables={displayedDefinition.tables}
               catalogTables={catalogTableByKey}
@@ -5359,9 +5378,11 @@ function PolicyVersionEditor({
               environment={policy.environment}
               tableRule={overrideRule}
               columnRule={activeOverrideColumn}
-              catalogColumns={catalogTableByKey
-                .get(tableKey(overrideRule))
-                ?.columns.map((c) => ({ name: c.name, dataType: c.logical_type }))}
+              catalogColumns={catalogTableByKey.get(tableKey(overrideRule))?.columns.map((c) => ({
+                name: c.name,
+                dataType: c.logical_type,
+                classification: (c.classification_label as ClassificationLabel | null) ?? null,
+              }))}
               catalogClassifications={overrideCatalogClassifications}
               allTables={displayedDefinition.tables}
               catalogTables={catalogTableByKey}
@@ -5526,6 +5547,8 @@ function PolicyVersionEditor({
 interface TableRuleEditorProps {
   policyId: string;
   snapshotId: string | null;
+  sourceConnection?: IncrementalSourceConnection | null;
+  onOpenConnection?: () => void;
   canAuthor: boolean;
   rule: PolicyTableRule;
   catalog: CatalogTable | undefined;
@@ -6026,6 +6049,8 @@ const TABLE_RULE_TABS: readonly TabItem<TableRuleTabId>[] = [
 function TableRuleEditor({
   policyId,
   snapshotId,
+  sourceConnection = null,
+  onOpenConnection,
   canAuthor,
   rule,
   catalog,
@@ -6104,7 +6129,12 @@ function TableRuleEditor({
   );
 
   const previewCatalogColumns = useMemo(
-    () => catalog?.columns.map((c) => ({ name: c.name, dataType: c.logical_type })),
+    () =>
+      catalog?.columns.map((c) => ({
+        name: c.name,
+        dataType: c.logical_type,
+        classification: (c.classification_label as ClassificationLabel | null) ?? null,
+      })),
     [catalog],
   );
 
@@ -6293,8 +6323,10 @@ function TableRuleEditor({
   const rulesEditable = editable && !isPreserved;
   const incrementalWatermarkStatus = useMemo(
     () =>
-      rule.mode === 'incremental' ? evaluateIncrementalWatermarkValidation(rule, catalog) : null,
-    [rule, catalog],
+      rule.mode === 'incremental'
+        ? evaluateIncrementalWatermarkValidation(rule, catalog, sourceConnection)
+        : null,
+    [rule, catalog, sourceConnection],
   );
 
   const setColumn = (name: string, next: PolicyColumnRule | null) => {
@@ -6629,7 +6661,9 @@ function TableRuleEditor({
                   policyId={policyId}
                   rule={rule}
                   catalog={catalog}
+                  sourceConnection={sourceConnection}
                   editable={editable}
+                  onOpenConnection={onOpenConnection}
                   onChange={(nextIncremental) =>
                     onChange({ ...rule, incremental: nextIncremental })
                   }

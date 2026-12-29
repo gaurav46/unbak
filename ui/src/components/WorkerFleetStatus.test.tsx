@@ -51,6 +51,12 @@ describe('WorkerFleetStatus and System Status', () => {
     expect(within(popover).getByText('In-memory')).toBeInTheDocument();
     expect(await within(popover).findByText('worker-prod-east-1')).toBeInTheDocument();
     expect(within(popover).getByText('worker-prod-east-2')).toBeInTheDocument();
+    expect(
+      within(popover).getByTestId('worker-memory-telemetry-worker-prod-east-1'),
+    ).toHaveTextContent('Memory: 64 MiB default · 64 MiB ceiling');
+    expect(
+      within(popover).getByTestId('worker-memory-telemetry-worker-prod-east-2'),
+    ).toHaveTextContent('Memory: 64 MiB default · 64 MiB ceiling');
 
     const openTabButton = within(popover).getByRole('button', { name: /open system status/i });
     await user.click(openTabButton);
@@ -58,6 +64,48 @@ describe('WorkerFleetStatus and System Status', () => {
     expect(await screen.findByRole('heading', { name: 'System Status', level: 1 })).toBeVisible();
     expect(await screen.findByTestId('system-status-panel')).toBeInTheDocument();
     expect(await screen.findByRole('heading', { name: /worker instances/i })).toBeInTheDocument();
+  });
+
+  it('shows per-worker default budget and effective memory ceiling in popover and omits telemetry for legacy workers', async () => {
+    const user = userEvent.setup();
+    const now = Date.now();
+    setMockWorkers([
+      {
+        worker_id: 'worker-high-mem-1',
+        status: 'online',
+        first_seen_at: new Date(now - 3600_000).toISOString(),
+        last_seen_at: new Date(now - 2_000).toISOString(),
+        uptime_secs: 3600,
+        activity_kind: 'idle',
+        active_job_id: null,
+        default_memory_limit_bytes: 64 * 1024 * 1024,
+        effective_memory_ceiling_bytes: 512 * 1024 * 1024,
+      },
+      {
+        worker_id: 'worker-legacy-2',
+        status: 'online',
+        first_seen_at: new Date(now - 1800_000).toISOString(),
+        last_seen_at: new Date(now - 3_000).toISOString(),
+        uptime_secs: 1800,
+        activity_kind: 'idle',
+        active_job_id: null,
+      },
+    ]);
+
+    renderAppAs('casey.admin', 'connections');
+    await screen.findByRole('heading', { name: /connections/i, level: 2 });
+
+    const pill = await screen.findByTestId('worker-fleet-header-pill');
+    await user.click(pill);
+
+    const popover = await screen.findByTestId('system-status-popover');
+    expect(
+      await within(popover).findByTestId('worker-memory-telemetry-worker-high-mem-1'),
+    ).toHaveTextContent('Memory: 64 MiB default · 512 MiB ceiling');
+    expect(within(popover).getByText('worker-legacy-2')).toBeInTheDocument();
+    expect(
+      within(popover).queryByTestId('worker-memory-telemetry-worker-legacy-2'),
+    ).not.toBeInTheDocument();
   });
 
   it('displays non-blocking offline warning banner on Connections and Pipelines when zero workers are active', async () => {

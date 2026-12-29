@@ -120,6 +120,8 @@ async fn run_benchmark() {
                     worker_id: format!("bench-worker-{i}"),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(3600),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )

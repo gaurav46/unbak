@@ -3403,7 +3403,7 @@ impl<'a> SelectiveV2Source<'a> {
             let mut lo = lo_ok + 1;
             let mut hi = fail_idx - 1;
             while lo <= hi {
-                let mid = lo + (hi - lo) / 2;
+                let mid = lo.midpoint(hi);
                 let cand_end = self.core.plan_scratch.chunk_boundaries[mid];
                 let cand_plan = self.build_plan_for_page_prefix(start_idx, cand_end, ctx)?;
                 if self.window_exceeds_budget(&cand_plan, max_window_bytes)? {

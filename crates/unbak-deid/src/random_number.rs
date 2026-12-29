@@ -33,6 +33,7 @@ use crate::entity::{
     EntityKeyColumn, FramedHmacPrefix,
 };
 use crate::error::{DeidError, Result};
+use crate::numeric_clamp::Decimal128Bounds;
 
 const OP_RANDOM_NUMBER: &str = "random_number";
 
@@ -456,19 +457,15 @@ where
     })
 }
 
-#[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+#[expect(clippy::cast_possible_truncation)]
 fn generate_decimal128_array(
     ctx: &ArraySampleCtx<'_>,
     precision: u8,
     scale: i8,
     rng: &mut CsprngStream,
 ) -> Result<ArrayRef> {
-    let factor = 10_f64.powi(i32::from(scale));
-    let max_abs = 10_i128
-        .checked_pow(u32::from(precision))
-        .map_or(i128::MAX, |p| p - 1);
-    let max_f = max_abs as f64;
-    let max_val_dec = max_f / factor;
+    let bounds = Decimal128Bounds::new(precision, scale);
+    let max_val_dec = bounds.max_f / bounds.factor;
     if ctx.min < -max_val_dec || ctx.max > max_val_dec {
         return Err(invalid_bounds_err(
             ctx.column,
@@ -478,8 +475,9 @@ fn generate_decimal128_array(
             ),
         ));
     }
-    let lo = ((ctx.min * factor).ceil() as i128).clamp(-max_abs, max_abs);
-    let hi_excl = ((ctx.max * factor).ceil() as i128).clamp(-max_abs, max_abs.saturating_add(1));
+    let lo = ((ctx.min * bounds.factor).ceil() as i128).clamp(-bounds.max_abs, bounds.max_abs);
+    let hi_excl = ((ctx.max * bounds.factor).ceil() as i128)
+        .clamp(-bounds.max_abs, bounds.max_abs.saturating_add(1));
     if lo >= hi_excl {
         return Err(invalid_bounds_err(
             ctx.column,
