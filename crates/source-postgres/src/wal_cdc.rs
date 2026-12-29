@@ -23,8 +23,8 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use futures::Stream;
 use tokio_util::sync::CancellationToken;
 use unbak_core::{
-    BudgetPermit, ByteBudget, TableId, compute_initial_capacities, fixed_row_bytes, format_pg_lsn,
-    is_varlen_logical, scale_bytes,
+    BudgetPermit, ByteBudget, Error as CoreError, Result as CoreResult, TableId,
+    compute_initial_capacities, fixed_row_bytes, format_pg_lsn, is_varlen_logical, scale_bytes,
 };
 use unbak_policy::WalDeleteMode;
 use unbak_types::LogicalType;
@@ -1499,6 +1499,42 @@ impl WalCdcBatchDecoder {
             });
         }
         Ok(Vec::new())
+    }
+
+    /// Blocking variant of [`Self::push_message`] executed on a dedicated
+    /// `tokio::task::spawn_blocking` worker thread, preserving `#1508`'s zero-copy `WireReader`
+    /// decoding into columnar Arrow builders with a single coalesced `held_permit`.
+    ///
+    /// Drops `msg` and `msg_permit` before invoking `on_batch` so raw wire bytes and their permit
+    /// are released before waiting on downstream batch permits.
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn push_message_blocking<F>(
+        &mut self,
+        handle: &tokio::runtime::Handle,
+        msg: PgWalMessage,
+        msg_permit: Option<BudgetPermit>,
+        _chunk_permit: &mut Option<BudgetPermit>,
+        _remaining_chunk_bytes: usize,
+        cancel: &CancellationToken,
+        mut on_batch: F,
+    ) -> CoreResult<bool>
+    where
+        F: FnMut(RecordBatch, u64) -> CoreResult<bool>,
+    {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        let batches = handle
+            .block_on(self.push_message(&msg, cancel))
+            .map_err(CoreError::from)?;
+        drop(msg);
+        drop(msg_permit);
+        for (batch, batch_lsn) in batches {
+            if !on_batch(batch, batch_lsn)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Flush any remaining buffered WAL rows into a final `(RecordBatch, max_lsn)`.
