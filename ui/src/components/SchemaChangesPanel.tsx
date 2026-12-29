@@ -269,6 +269,8 @@ export function SchemaChangesPanel({
   const pendingRowFocusCloseRef = useRef<
     'cancel' | 'confirm-acknowledged' | 'confirm-resolved' | null
   >(null);
+  const triageNoteDraftRef = useRef('');
+  const shouldFocusTriageInputRef = useRef(false);
   const popoverResetKey = `${connectionId ?? ''}:${snapshotId ?? ''}:${statusFilter}:${severityFilter}:${searchTerm}`;
 
   const changesQuery = useSchemaChanges({
@@ -738,13 +740,31 @@ export function SchemaChangesPanel({
   }, [armBulkFocusRestore]);
 
   const handleStartRowTriage = useCallback((changeId: string, targetStatus: TriageTargetStatus) => {
+    triageNoteDraftRef.current = '';
+    shouldFocusTriageInputRef.current = true;
     setActionError(null);
     setTriagingRow({ id: changeId, targetStatus });
   }, []);
 
   const handleCancelRowTriage = useCallback(() => {
+    triageNoteDraftRef.current = '';
+    shouldFocusTriageInputRef.current = false;
     pendingRowFocusCloseRef.current = 'cancel';
     setTriagingRow(null);
+  }, []);
+
+  const getInitialTriageNote = useCallback(() => triageNoteDraftRef.current, []);
+
+  const handleTriageNoteChange = useCallback((note: string) => {
+    triageNoteDraftRef.current = note;
+  }, []);
+
+  const consumeTriageAutoFocus = useCallback(() => {
+    if (!shouldFocusTriageInputRef.current) {
+      return false;
+    }
+    shouldFocusTriageInputRef.current = false;
+    return true;
   }, []);
 
   const handleConfirmRowTriage = useCallback(
@@ -766,6 +786,8 @@ export function SchemaChangesPanel({
         },
         {
           onSuccess: () => {
+            triageNoteDraftRef.current = '';
+            shouldFocusTriageInputRef.current = false;
             pendingRowFocusCloseRef.current =
               targetStatus === 'acknowledged' ? 'confirm-acknowledged' : 'confirm-resolved';
             setTriagingRow(null);
@@ -1358,6 +1380,9 @@ export function SchemaChangesPanel({
                 onStartRowTriage={handleStartRowTriage}
                 onConfirmRowTriage={handleConfirmRowTriage}
                 onCancelRowTriage={handleCancelRowTriage}
+                getInitialTriageNote={getInitialTriageNote}
+                onTriageNoteChange={handleTriageNoteChange}
+                consumeTriageAutoFocus={consumeTriageAutoFocus}
                 onRegisterActionRef={registerRowActionRef}
               />
             )}
@@ -1654,6 +1679,9 @@ interface InlineTriageFormProps {
   targetLabel: string;
   targetStatus: TriageTargetStatus;
   isPending: boolean;
+  getInitialNote: () => string;
+  onNoteChange: (note: string) => void;
+  consumeAutoFocus: () => boolean;
   onConfirm: (change: SchemaChange, targetStatus: TriageTargetStatus, noteText: string) => void;
   onCancel: () => void;
 }
@@ -1663,15 +1691,20 @@ function InlineTriageForm({
   targetLabel,
   targetStatus,
   isPending,
+  getInitialNote,
+  onNoteChange,
+  consumeAutoFocus,
   onConfirm,
   onCancel,
 }: InlineTriageFormProps) {
-  const [triageNote, setTriageNote] = useState('');
+  const [triageNote, setTriageNote] = useState(getInitialNote);
   const triageNoteInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    triageNoteInputRef.current?.focus();
-  }, []);
+    if (triageNoteInputRef.current && consumeAutoFocus()) {
+      triageNoteInputRef.current.focus();
+    }
+  }, [consumeAutoFocus]);
 
   return (
     <div className="inline-flex flex-col items-end gap-1.5 min-w-[230px]">
@@ -1695,7 +1728,11 @@ function InlineTriageForm({
             ref={triageNoteInputRef}
             type="text"
             value={triageNote}
-            onChange={(e) => setTriageNote(e.target.value)}
+            onChange={(e) => {
+              const nextNote = e.target.value;
+              setTriageNote(nextNote);
+              onNoteChange(nextNote);
+            }}
             onKeyDown={(e) => {
               if (e.key === 'Escape' && !isPending) {
                 e.preventDefault();
@@ -1751,6 +1788,9 @@ interface SchemaChangeRowProps {
     noteText: string,
   ) => void;
   onCancelRowTriage: () => void;
+  getInitialTriageNote: () => string;
+  onTriageNoteChange: (note: string) => void;
+  consumeTriageAutoFocus: () => boolean;
   onRegisterActionRef: (key: string, el: HTMLButtonElement | null) => void;
   measureElement: (node: HTMLTableRowElement | null) => void;
 }
@@ -1772,6 +1812,9 @@ const SchemaChangeRow = memo(function SchemaChangeRow({
   onStartRowTriage,
   onConfirmRowTriage,
   onCancelRowTriage,
+  getInitialTriageNote,
+  onTriageNoteChange,
+  consumeTriageAutoFocus,
   onRegisterActionRef,
   measureElement,
 }: SchemaChangeRowProps) {
@@ -1909,6 +1952,9 @@ const SchemaChangeRow = memo(function SchemaChangeRow({
             targetLabel={targetLabel}
             targetStatus={triagingTargetStatus}
             isPending={isResolvePending}
+            getInitialNote={getInitialTriageNote}
+            onNoteChange={onTriageNoteChange}
+            consumeAutoFocus={consumeTriageAutoFocus}
             onConfirm={onConfirmRowTriage}
             onCancel={onCancelRowTriage}
           />
@@ -2006,6 +2052,9 @@ interface SchemaChangesTableProps {
     noteText: string,
   ) => void;
   onCancelRowTriage: () => void;
+  getInitialTriageNote: () => string;
+  onTriageNoteChange: (note: string) => void;
+  consumeTriageAutoFocus: () => boolean;
   onRegisterActionRef: (key: string, el: HTMLButtonElement | null) => void;
 }
 
@@ -2030,6 +2079,9 @@ function SchemaChangesTable({
   onStartRowTriage,
   onConfirmRowTriage,
   onCancelRowTriage,
+  getInitialTriageNote,
+  onTriageNoteChange,
+  consumeTriageAutoFocus,
   onRegisterActionRef,
 }: SchemaChangesTableProps) {
   const activePolicyConnectionIds = useMemo(
@@ -2162,6 +2214,9 @@ function SchemaChangesTable({
                 onStartRowTriage={onStartRowTriage}
                 onConfirmRowTriage={onConfirmRowTriage}
                 onCancelRowTriage={onCancelRowTriage}
+                getInitialTriageNote={getInitialTriageNote}
+                onTriageNoteChange={onTriageNoteChange}
+                consumeTriageAutoFocus={consumeTriageAutoFocus}
                 onRegisterActionRef={onRegisterActionRef}
                 measureElement={measureRowElement}
               />
