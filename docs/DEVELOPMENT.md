@@ -254,7 +254,7 @@ It logs `starting lease loop` and polls until you press Ctrl-C (`SIGINT`) or sen
 Worker flags: `--server-url`, `--worker-id`, authentication via either `--token-file` or paired
 `--username` + `--password-file` (exchanges credentials via `POST /api/auth/login` and
 re-authenticates automatically on HTTP 401; mutually exclusive with `--token-file`),
-`--memory-limit-bytes` (the worker's `ByteBudget`), `--poll-interval-ms` (default 500; how often an
+`--memory-limit-bytes` (the worker's `ByteBudget`), `--max-memory-limit-bytes` (optional hard ceiling for per-pipeline memory overrides), `--poll-interval-ms` (default 500; how often an
 idle worker polls), `--heartbeat-interval-ms` (optional partition lease heartbeat interval in
 milliseconds; must be > 0 and at most half the lease TTL), `--allowed-backup-dir` (allowed root
 directory for local `mssql-bak` backup files; fails closed if omitted), `--kek-file` (KEK file path
