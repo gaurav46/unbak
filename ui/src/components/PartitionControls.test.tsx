@@ -453,6 +453,29 @@ describe('PartitionByField', () => {
     for (const id of (select.getAttribute('aria-describedby') ?? '').split(/\s+/)) {
       expect(document.getElementById(id)).toBeInTheDocument();
     }
+
+    // An empty-string id on renderHint falls back to the wrapper div with hintId.
+    rerender(
+      <PartitionByField
+        selectedColumns={[]}
+        tableColumns={SAMPLE_COLUMNS}
+        currentColumnName="target_col"
+        editable
+        selectId="hint-select"
+        labelClassName="block text-xs"
+        selectClassName="w-full"
+        renderHint={(excludedCount) =>
+          excludedCount > 0 ? <p id="">{excludedCount} excluded with empty id.</p> : null
+        }
+        onAddColumn={vi.fn()}
+        onRemoveColumn={vi.fn()}
+      />,
+    );
+
+    expect(select).toHaveAttribute('aria-describedby', 'hint-select-hint');
+    expect(document.getElementById('hint-select-hint')).toHaveTextContent(
+      '3 excluded with empty id.',
+    );
   });
 });
 

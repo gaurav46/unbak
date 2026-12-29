@@ -292,8 +292,11 @@ export function PartitionByField<T extends PartitionColumnOption = PartitionColu
   const hasHint =
     hintNode !== null && hintNode !== undefined && hintNode !== false && hintNode !== '';
   const explicitHintId =
-    hasHint && isValidElement<{ id?: string }>(hintNode) && typeof hintNode.props.id === 'string'
-      ? hintNode.props.id
+    hasHint &&
+    isValidElement<{ id?: string }>(hintNode) &&
+    typeof hintNode.props.id === 'string' &&
+    hintNode.props.id.trim().length > 0
+      ? hintNode.props.id.trim()
       : undefined;
   const resolvedHintId = explicitHintId ?? hintId;
   const hasHelperText =
