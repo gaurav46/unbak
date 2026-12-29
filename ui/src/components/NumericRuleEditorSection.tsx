@@ -1,6 +1,5 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, type RefObject } from 'react';
 import { ArrowRight, CircleExclamationPoint, Info, ShieldCheck } from 'lucide-react';
-import { previewPolicyColumns } from '../api/hooks';
 import type {
   AlgebraicNullPolicy,
   CatalogColumn,
@@ -9,8 +8,6 @@ import type {
   EmptyGroupFallback,
   PolicyColumnRule,
   PolicyEnvironment,
-  PolicyPreviewRequest,
-  PolicyPreviewResponse,
   PolicyTableRule,
   PolicyVirtualForeignKey,
   PreviewSampleSource,
@@ -26,6 +23,7 @@ import { compactRowOverride, formatColumnActionLabel } from '../lib/transformPar
 import { Select, TextArea } from './FormControls';
 import type { TableColumnOption } from './LeafTransformParamsEditor';
 import { LiveStatusRegion } from './LiveStatusRegion';
+import { useColumnPreview } from './useColumnPreview';
 
 export type NumericRuleMode = 'cross_table_sum' | 'algebraic';
 
@@ -66,26 +64,7 @@ export interface ChildNumericColumnOption {
   ruleLabel: string;
 }
 
-interface PreviewState {
-  dataKey: string | null;
-  rows: PolicyPreviewResponse['rows'] | null;
-  sampleSource: PreviewSampleSource | null;
-  warnings: string[];
-  error: string | null;
-  fetching: boolean;
-}
-
-const INITIAL_PREVIEW: PreviewState = {
-  dataKey: null,
-  rows: null,
-  sampleSource: null,
-  warnings: [],
-  error: null,
-  fetching: false,
-};
-
 const OPERATORS: readonly string[] = ['+', '-', '*', '/', '(', ')'];
-const PREVIEW_DEBOUNCE_MS = 280;
 
 function formatSampleSourceLabel(source: PreviewSampleSource): string {
   switch (source) {
@@ -323,59 +302,6 @@ export function buildNumericTransformParams(
   };
 }
 
-function buildNumericPreviewRequest(options: {
-  snapshotId: string | null;
-  tableRule: PolicyTableRule;
-  columnName: string;
-  mode: NumericRuleMode;
-  values: NumericRuleDraftValues;
-  conditionalOverridePreview?: ConditionalOverrideNumericPreview;
-}): PolicyPreviewRequest {
-  const { snapshotId, tableRule, columnName, mode, values, conditionalOverridePreview } = options;
-  const draftParams = buildNumericTransformParams(mode, values);
-
-  if (conditionalOverridePreview && mode === 'algebraic') {
-    const { rowRuleIndex, predicate } = conditionalOverridePreview;
-    const patchedRows = (tableRule.rows ?? []).map((rr, idx) => {
-      if (idx !== rowRuleIndex) return rr;
-      return {
-        ...rr,
-        when: predicate,
-        column_overrides: {
-          ...(rr.column_overrides ?? {}),
-          [columnName]: compactRowOverride({
-            action: 'algebraic',
-            transform_params: draftParams,
-          }),
-        },
-      };
-    });
-    return {
-      snapshot_id: snapshotId,
-      table_rule: {
-        ...tableRule,
-        rows: patchedRows,
-      },
-      column: columnName,
-      row_rule_index: rowRuleIndex,
-      use_unmasked: false,
-    };
-  }
-
-  const updatedCols = tableRule.columns.map((c) =>
-    c.column === columnName ? { ...c, action: mode, transform_params: draftParams } : c,
-  );
-  return {
-    snapshot_id: snapshotId,
-    table_rule: {
-      ...tableRule,
-      columns: updatedCols,
-    },
-    column: columnName,
-    use_unmasked: false,
-  };
-}
-
 export interface NumericRuleEditorSectionProps {
   policyId: string;
   snapshotId: string | null;
@@ -443,8 +369,6 @@ export function NumericRuleEditorSection({
   const internalExprInputRef = useRef<HTMLTextAreaElement | null>(null);
   const activeExprInputRef = exprInputRef ?? internalExprInputRef;
 
-  const [previewState, setPreviewState] = useState<PreviewState>(INITIAL_PREVIEW);
-
   const isValid =
     mode === 'cross_table_sum' ? crossTableValidation.valid : algebraicValidation.valid;
   const activeErrors =
@@ -492,123 +416,93 @@ export function NumericRuleEditorSection({
       }));
   }, [tableRule.columns, columnRule.column, parentCatalogColumns]);
 
-  const previewDraftKey = useMemo(
-    () =>
-      JSON.stringify({
-        mode,
-        childTable: values.childTable,
-        childColumn: values.childColumn,
-        childKeyColumns: values.childKeyColumns,
-        parentKeyColumns: values.parentKeyColumns,
-        onEmptyGroup: values.onEmptyGroup,
-        expression: values.expression,
-        algebraicOnNull: values.algebraicOnNull,
-        onDivideByZero: values.onDivideByZero,
-        preserveNulls: values.preserveNulls,
-        predicate: conditionalOverridePreview?.predicate ?? null,
-        rowRuleIndex: conditionalOverridePreview?.rowRuleIndex ?? null,
-        previewRefreshNonce,
-      }),
-    [
-      mode,
-      values.childTable,
-      values.childColumn,
-      values.childKeyColumns,
-      values.parentKeyColumns,
-      values.onEmptyGroup,
-      values.expression,
-      values.algebraicOnNull,
-      values.onDivideByZero,
-      values.preserveNulls,
-      conditionalOverridePreview?.predicate,
-      conditionalOverridePreview?.rowRuleIndex,
-      previewRefreshNonce,
-    ],
+  const isConditionalAlgebraicOverride =
+    conditionalOverridePreview !== undefined && mode === 'algebraic';
+  const overrideRowRuleIndex = isConditionalAlgebraicOverride
+    ? conditionalOverridePreview.rowRuleIndex
+    : null;
+  const overridePredicate = isConditionalAlgebraicOverride
+    ? conditionalOverridePreview.predicate
+    : null;
+
+  const draftColumnRule = useMemo<PolicyColumnRule>(
+    () => ({
+      ...columnRule,
+      action: mode,
+      transform_params: buildNumericTransformParams(mode, values),
+    }),
+    [columnRule, mode, values],
   );
 
-  const previewPayloadRef = useRef({
-    tableRule,
-    values,
-    conditionalOverridePreview,
-  });
-  useEffect(() => {
-    previewPayloadRef.current = {
-      tableRule,
-      values,
-      conditionalOverridePreview,
-    };
-  }, [tableRule, values, conditionalOverridePreview]);
-
-  useEffect(() => {
-    if (!showLivePreview || !canPreview || !isValid) {
-      onPreviewFetchingChange?.(false);
-      return;
+  const effectivePreviewTableRule = useMemo<PolicyTableRule>(() => {
+    if (!isConditionalAlgebraicOverride || overrideRowRuleIndex === null) {
+      return tableRule;
     }
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => {
-      void (async () => {
-        setPreviewState({
-          ...INITIAL_PREVIEW,
-          fetching: true,
-        });
-        onPreviewFetchingChange?.(true);
-        try {
-          const payload = previewPayloadRef.current;
-          const req = buildNumericPreviewRequest({
-            snapshotId,
-            tableRule: payload.tableRule,
-            columnName: columnRule.column,
-            mode,
-            values: payload.values,
-            conditionalOverridePreview: payload.conditionalOverridePreview,
-          });
-          const resp = await previewPolicyColumns(policyId, req, controller.signal);
-          if (!controller.signal.aborted) {
-            const targetColResult = (resp.columns ?? []).find(
-              (c) => c.column === columnRule.column,
-            );
-            setPreviewState({
-              dataKey: previewDraftKey,
-              rows: resp.rows ?? [],
-              sampleSource: resp.sample_source ?? null,
-              warnings: targetColResult?.warnings ?? [],
-              error: null,
-              fetching: false,
-            });
-            onPreviewFetchingChange?.(false);
-          }
-        } catch (err) {
-          if (!controller.signal.aborted) {
-            setPreviewState({
-              dataKey: previewDraftKey,
-              rows: null,
-              sampleSource: null,
-              warnings: [],
-              error: err instanceof Error ? err.message : 'Preview unavailable',
-              fetching: false,
-            });
-            onPreviewFetchingChange?.(false);
-          }
-        }
-      })();
-    }, PREVIEW_DEBOUNCE_MS);
-
-    return () => {
-      window.clearTimeout(timer);
-      controller.abort();
-      onPreviewFetchingChange?.(false);
+    const patchedRows = (tableRule.rows ?? []).map((rr, idx) => {
+      if (idx !== overrideRowRuleIndex) return rr;
+      return {
+        ...rr,
+        when: overridePredicate ?? rr.when,
+        column_overrides: {
+          ...(rr.column_overrides ?? {}),
+          [columnRule.column]: compactRowOverride({
+            action: 'algebraic',
+            transform_params: draftColumnRule.transform_params,
+          }),
+        },
+      };
+    });
+    return {
+      ...tableRule,
+      rows: patchedRows,
     };
   }, [
-    showLivePreview,
-    canPreview,
-    isValid,
-    mode,
+    isConditionalAlgebraicOverride,
+    overrideRowRuleIndex,
+    overridePredicate,
+    tableRule,
+    columnRule.column,
+    draftColumnRule.transform_params,
+  ]);
+
+  const previewEnabled = showLivePreview && canPreview && isValid;
+  const {
+    preview: previewResponse,
+    columnResult: previewColumnResult,
+    error: rawPreviewError,
+    isFetching: isPreviewFetching,
+    isCurrent: isPreviewCurrent,
+    refreshNow: refreshPreviewNow,
+  } = useColumnPreview({
     policyId,
     snapshotId,
-    columnRule.column,
-    previewDraftKey,
-    onPreviewFetchingChange,
-  ]);
+    tableRule: effectivePreviewTableRule,
+    columnRule: isConditionalAlgebraicOverride ? columnRule : draftColumnRule,
+    includeSiblingColumns: !isConditionalAlgebraicOverride,
+    rowRuleIndex: overrideRowRuleIndex,
+    enabled: previewEnabled,
+    useUnmasked: false,
+  });
+
+  const lastRefreshNonceRef = useRef(previewRefreshNonce);
+  useEffect(() => {
+    if (previewRefreshNonce !== lastRefreshNonceRef.current) {
+      lastRefreshNonceRef.current = previewRefreshNonce;
+      if (previewEnabled) {
+        refreshPreviewNow();
+      }
+    }
+  }, [previewRefreshNonce, previewEnabled, refreshPreviewNow]);
+
+  useEffect(() => {
+    onPreviewFetchingChange?.(isPreviewFetching);
+  }, [isPreviewFetching, onPreviewFetchingChange]);
+
+  useEffect(() => {
+    return () => {
+      onPreviewFetchingChange?.(false);
+    };
+  }, [onPreviewFetchingChange]);
 
   const insertTokenAtCaret = useCallback(
     (token: string) => {
@@ -700,14 +594,21 @@ export function NumericRuleEditorSection({
   const warningMessage =
     activeWarnings.length > 0 && activeErrors.length === 0 ? activeWarnings.join(' ') : null;
 
-  const hasCurrentPreview = canPreview && isValid && previewState.dataKey === previewDraftKey;
-  const activePreviewError = hasCurrentPreview ? previewState.error : null;
+  const hasCurrentPreview = previewEnabled && isPreviewCurrent;
+  const activePreviewError =
+    hasCurrentPreview && rawPreviewError !== null
+      ? rawPreviewError instanceof Error
+        ? rawPreviewError.message
+        : 'Preview unavailable'
+      : null;
   const visiblePreviewRows =
-    hasCurrentPreview && activePreviewError === null ? (previewState.rows ?? []) : null;
+    hasCurrentPreview && activePreviewError === null ? (previewResponse?.rows ?? []) : null;
   const activePreviewWarnings =
-    hasCurrentPreview && activePreviewError === null ? previewState.warnings : [];
+    hasCurrentPreview && activePreviewError === null ? (previewColumnResult?.warnings ?? []) : [];
   const activeSampleSource =
-    hasCurrentPreview && activePreviewError === null ? previewState.sampleSource : null;
+    hasCurrentPreview && activePreviewError === null
+      ? (previewResponse?.sample_source ?? null)
+      : null;
   const hasCrossTableOmittedWarning =
     mode === 'cross_table_sum' && activePreviewWarnings.some(isCrossTableSumOmittedWarning);
   const hasPrimaryKeyCell =
@@ -720,7 +621,7 @@ export function NumericRuleEditorSection({
   const previewHeaderStatus = formatPreviewHeaderStatus({
     canPreview,
     isValid,
-    fetching: previewState.fetching,
+    fetching: isPreviewFetching,
     hasCurrentPreview,
     error: activePreviewError,
     sampleSource: activeSampleSource,

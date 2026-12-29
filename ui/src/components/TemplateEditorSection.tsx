@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type RefObject } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type RefObject } from 'react';
 import {
   ArrowRight,
   CircleExclamationPoint,
@@ -10,14 +10,11 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
-import { previewPolicyColumns } from '../api/hooks';
 import type {
   ClassificationLabel,
   NullReferenceBehavior,
   PolicyColumnRule,
   PolicyEnvironment,
-  PolicyPreviewRequest,
-  PolicyPreviewResponse,
   PolicyTableRule,
   TransformParams,
 } from '../api/types';
@@ -32,6 +29,7 @@ import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { OutlinedButton, Select } from './FormControls';
 import { LiveStatusRegion } from './LiveStatusRegion';
 import { ScrollableRegion } from './ScrollableRegion';
+import { useColumnPreview } from './useColumnPreview';
 
 export interface ConditionalOverrideTemplatePreview {
   /** 0-based index into `tableRule.rows` being edited. */
@@ -65,24 +63,6 @@ export interface TemplateEditorSectionProps {
   conditionalOverridePreview?: ConditionalOverrideTemplatePreview;
 }
 
-const PREVIEW_DEBOUNCE_MS = 260;
-
-interface TemplatePreviewState {
-  dataKey: string | null;
-  rows: PolicyPreviewResponse['rows'] | null;
-  errorKey: string | null;
-  error: string | null;
-  fetchingKey: string | null;
-}
-
-const INITIAL_PREVIEW_STATE: TemplatePreviewState = {
-  dataKey: null,
-  rows: null,
-  errorKey: null,
-  error: null,
-  fetchingKey: null,
-};
-
 const FILTER_CATEGORIES: readonly LiquidFilterSpec['category'][] = [
   'Case',
   'Substring',
@@ -90,80 +70,6 @@ const FILTER_CATEGORIES: readonly LiquidFilterSpec['category'][] = [
   'Affix & Encode',
   'Utility',
 ];
-
-function buildPreviewRequest(options: {
-  snapshotId: string | null;
-  tableRule: PolicyTableRule;
-  columnName: string;
-  templateExpr: string;
-  preserveNulls: boolean;
-  onNullRef: NullReferenceBehavior;
-  conditionalOverridePreview?: ConditionalOverrideTemplatePreview;
-}): PolicyPreviewRequest {
-  const {
-    snapshotId,
-    tableRule,
-    columnName,
-    templateExpr,
-    preserveNulls,
-    onNullRef,
-    conditionalOverridePreview,
-  } = options;
-  const draftParams: TransformParams = {
-    template: templateExpr,
-    preserve_nulls: preserveNulls,
-    on_null_reference: onNullRef,
-  };
-
-  if (conditionalOverridePreview) {
-    const { rowRuleIndex, predicate } = conditionalOverridePreview;
-    const patchedRows = (tableRule.rows ?? []).map((rr, idx) => {
-      if (idx !== rowRuleIndex) return rr;
-      return {
-        ...rr,
-        when: predicate,
-        column_overrides: {
-          ...(rr.column_overrides ?? {}),
-          [columnName]: compactRowOverride({
-            action: 'template',
-            transform_params: draftParams,
-          }),
-        },
-      };
-    });
-    return {
-      snapshot_id: snapshotId,
-      table_rule: {
-        ...tableRule,
-        rows: patchedRows,
-      },
-      column: columnName,
-      row_rule_index: rowRuleIndex,
-      use_unmasked: false,
-    };
-  }
-
-  const patchedTable: PolicyTableRule = {
-    ...tableRule,
-    columns: tableRule.columns.map((c) =>
-      c.column === columnName
-        ? {
-            ...c,
-            action: 'template',
-            key_name: null,
-            preset_id: null,
-            transform_params: draftParams,
-          }
-        : c,
-    ),
-  };
-  return {
-    snapshot_id: snapshotId,
-    table_rule: patchedTable,
-    column: columnName,
-    use_unmasked: false,
-  };
-}
 
 export function TemplateEditorSection({
   policyId,
@@ -215,11 +121,6 @@ export function TemplateEditorSection({
   // 19-filter picker popover state
   const [filterPickerOpen, setFilterPickerOpen] = useState(false);
   const [filterQuery, setFilterQuery] = useState('');
-
-  const debounceTimerRef = useRef<number | null>(null);
-  const activeControllerRef = useRef<AbortController | null>(null);
-  const requestSeqRef = useRef(0);
-  const [previewState, setPreviewState] = useState<TemplatePreviewState>(INITIAL_PREVIEW_STATE);
 
   // Available sibling columns for `{{` autocomplete (excludes self and dropped columns)
   const availableSiblings = useMemo(() => {
@@ -372,121 +273,68 @@ export function TemplateEditorSection({
   const overridePredicate = conditionalOverridePreview?.predicate ?? null;
   const previewEnabled = canPreview && validation.valid;
 
-  const previewPayload: PolicyPreviewRequest = useMemo(
-    () =>
-      buildPreviewRequest({
-        snapshotId,
-        tableRule,
-        columnName: columnRule.column,
-        templateExpr,
-        preserveNulls,
-        onNullRef,
-        conditionalOverridePreview:
-          overrideRowRuleIndex !== null && overridePredicate !== null
-            ? { rowRuleIndex: overrideRowRuleIndex, predicate: overridePredicate }
-            : undefined,
-      }),
-    [
-      snapshotId,
-      tableRule,
-      columnRule.column,
-      templateExpr,
-      preserveNulls,
-      onNullRef,
-      overrideRowRuleIndex,
-      overridePredicate,
-    ],
+  const draftTransformParams: TransformParams = useMemo(
+    () => ({
+      template: templateExpr,
+      preserve_nulls: preserveNulls,
+      on_null_reference: onNullRef,
+    }),
+    [templateExpr, preserveNulls, onNullRef],
   );
 
-  const activeRequestKey = useMemo(
-    () => (previewEnabled ? JSON.stringify({ policyId, previewPayload }) : ''),
-    [previewEnabled, policyId, previewPayload],
-  );
-
-  const cancelActivePreview = useCallback(() => {
-    if (debounceTimerRef.current !== null) {
-      window.clearTimeout(debounceTimerRef.current);
-      debounceTimerRef.current = null;
+  const previewTableRule: PolicyTableRule = useMemo(() => {
+    if (overrideRowRuleIndex === null || overridePredicate === null) {
+      return tableRule;
     }
-    if (activeControllerRef.current !== null) {
-      activeControllerRef.current.abort();
-      activeControllerRef.current = null;
-    }
-  }, []);
-
-  const executePreviewRequest = useCallback(
-    (requestKey: string, payload: PolicyPreviewRequest) => {
-      cancelActivePreview();
-      const controller = new AbortController();
-      activeControllerRef.current = controller;
-      const seq = ++requestSeqRef.current;
-
-      setPreviewState((prev) => ({
-        ...prev,
-        errorKey: null,
-        error: null,
-        fetchingKey: requestKey,
-      }));
-
-      void previewPolicyColumns(policyId, payload, controller.signal)
-        .then((response) => {
-          if (controller.signal.aborted || seq !== requestSeqRef.current) return;
-          activeControllerRef.current = null;
-          setPreviewState({
-            dataKey: requestKey,
-            rows: response.rows,
-            errorKey: null,
-            error: null,
-            fetchingKey: null,
-          });
-        })
-        .catch((err: unknown) => {
-          if (controller.signal.aborted || seq !== requestSeqRef.current) return;
-          activeControllerRef.current = null;
-          const message = err instanceof Error ? err.message : String(err);
-          setPreviewState({
-            dataKey: null,
-            rows: null,
-            errorKey: requestKey,
-            error: message,
-            fetchingKey: null,
-          });
-        });
-    },
-    [cancelActivePreview, policyId],
-  );
-
-  const previewPayloadRef = useRef(previewPayload);
-  useEffect(() => {
-    previewPayloadRef.current = previewPayload;
-  }, [previewPayload]);
-
-  // Debounced live row-aligned preview whenever the template is valid
-  useEffect(() => {
-    if (!previewEnabled) {
-      cancelActivePreview();
-      requestSeqRef.current += 1;
-      return;
-    }
-
-    cancelActivePreview();
-    requestSeqRef.current += 1;
-
-    debounceTimerRef.current = window.setTimeout(() => {
-      debounceTimerRef.current = null;
-      executePreviewRequest(activeRequestKey, previewPayloadRef.current);
-    }, PREVIEW_DEBOUNCE_MS);
-
-    return () => {
-      cancelActivePreview();
-      requestSeqRef.current += 1;
+    return {
+      ...tableRule,
+      rows: (tableRule.rows ?? []).map((rr, idx) =>
+        idx !== overrideRowRuleIndex
+          ? rr
+          : {
+              ...rr,
+              when: overridePredicate,
+              column_overrides: {
+                ...(rr.column_overrides ?? {}),
+                [columnRule.column]: compactRowOverride({
+                  action: 'template',
+                  transform_params: draftTransformParams,
+                }),
+              },
+            },
+      ),
     };
-  }, [previewEnabled, activeRequestKey, cancelActivePreview, executePreviewRequest]);
+  }, [tableRule, overrideRowRuleIndex, overridePredicate, columnRule.column, draftTransformParams]);
 
-  const triggerManualPreview = () => {
-    if (!previewEnabled) return;
-    executePreviewRequest(activeRequestKey, previewPayload);
-  };
+  const previewColumnRule: PolicyColumnRule = useMemo(() => {
+    if (overrideRowRuleIndex !== null && overridePredicate !== null) {
+      return columnRule;
+    }
+    return {
+      ...columnRule,
+      action: 'template',
+      key_name: null,
+      preset_id: null,
+      transform_params: draftTransformParams,
+    };
+  }, [columnRule, overrideRowRuleIndex, overridePredicate, draftTransformParams]);
+
+  const {
+    preview,
+    error: rawPreviewError,
+    isLoading: isPreviewLoading,
+    isFetching: isPreviewFetching,
+    isCurrent: isPreviewCurrent,
+    refreshNow,
+  } = useColumnPreview({
+    policyId,
+    snapshotId,
+    tableRule: previewTableRule,
+    columnRule: previewColumnRule,
+    includeSiblingColumns: true,
+    rowRuleIndex: overrideRowRuleIndex,
+    enabled: previewEnabled,
+  });
 
   const handleTextareaChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const nextVal = e.target.value;
@@ -595,12 +443,15 @@ export function TemplateEditorSection({
   };
 
   const previewError =
-    previewEnabled && previewState.errorKey === activeRequestKey ? previewState.error : null;
-  const isPreviewFetching = previewEnabled && previewState.fetchingKey === activeRequestKey;
-  const isPreviewCurrent = previewEnabled && previewState.dataKey === activeRequestKey;
-  const isPreviewUpdating =
-    isPreviewFetching || (previewEnabled && previewError === null && !isPreviewCurrent);
-  const previewRows = previewState.rows ?? [];
+    isPreviewCurrent && rawPreviewError !== null
+      ? rawPreviewError instanceof Error
+        ? rawPreviewError.message
+        : typeof rawPreviewError === 'string'
+          ? rawPreviewError
+          : 'Preview unavailable'
+      : null;
+  const isPreviewUpdating = isPreviewFetching || isPreviewLoading;
+  const previewRows = preview?.rows ?? [];
   const isPreviewStale = isPreviewUpdating && previewRows.length > 0;
   const previewSiblingCols = validation.referencedColumns.slice(0, 3);
   const visiblePreviewCount = Math.min(previewRows.length, 5);
@@ -1008,7 +859,7 @@ export function TemplateEditorSection({
                 size="sm"
                 disabled={!validation.valid}
                 pending={isPreviewFetching}
-                onClick={triggerManualPreview}
+                onClick={refreshNow}
               >
                 <RefreshCw
                   className={`h-3 w-3 ${isPreviewFetching ? 'animate-spin' : ''}`}
