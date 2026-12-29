@@ -283,12 +283,6 @@ impl BoundedHistogram {
         self.total_count
     }
 
-    /// Number of currently allocated bins (always `<= max_bins`).
-    #[must_use]
-    pub fn bin_count(&self) -> usize {
-        self.bins.len()
-    }
-
     /// Observe a single `i128` nanosecond value in streaming Pass 1.
     pub fn observe(&mut self, value: i128) {
         let mut scratch = HistogramMergeScratch::default();
@@ -910,14 +904,6 @@ impl EventTimestampsProfiler {
             pending_permit: None,
             partitions: HashMap::new(),
             global: PartitionTemporalAccumulator::new(stages, bins),
-        }
-    }
-
-    /// Re-bind this profiler to `budget` before Pass 1 profiling begins (no-op if permits have
-    /// already been acquired).
-    pub(crate) fn set_budget(&mut self, budget: ByteBudget) {
-        if self.permit.is_none() && self.pending_permit.is_none() {
-            self.budget = budget;
         }
     }
 
@@ -1861,7 +1847,7 @@ mod tests {
         }
         let mut scratch = HistogramMergeScratch::default();
         bimodal.finalize_with_scratch(&mut scratch);
-        assert!(bimodal.bin_count() <= 16);
+        assert!(bimodal.bins.len() <= 16);
         assert_eq!(bimodal.total_count(), 2_000);
         // No single bin should span across the 1e12 gap between the two modes.
         for bin in &bimodal.bins {
@@ -1876,7 +1862,7 @@ mod tests {
         for v in [100_i128, -50, 250, 42] {
             single.observe(v);
         }
-        assert_eq!(single.bin_count(), 1);
+        assert_eq!(single.bins.len(), 1);
         assert_eq!(single.total_count(), 4);
         assert_eq!(single.bins[0].min, -50);
         assert_eq!(single.bins[0].max, 250);

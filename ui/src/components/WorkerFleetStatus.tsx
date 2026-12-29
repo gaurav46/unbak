@@ -19,6 +19,7 @@ import {
 } from '../lib/systemStatusDisplay';
 import { useDismissiblePopover } from '../lib/useDismissiblePopover';
 import { refreshLiveClock, useLiveClock } from '../lib/useLiveClock';
+import { formatWorkerMemoryTelemetry } from '../lib/workerMemory';
 import type { AppRoute } from '../lib/router';
 import { LoadingStatus } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
@@ -319,6 +320,7 @@ export function WorkerFleetHeaderControl({ onNavigate }: WorkerFleetHeaderContro
               {workers.map((worker) => {
                 const badge = workerHealthBadgeMeta(worker.status);
                 const activityLabel = formatWorkerActivity(worker);
+                const memoryLabel = formatWorkerMemoryTelemetry(worker);
                 return (
                   <div key={worker.worker_id} className="py-2.5 first:pt-1 last:pb-0 space-y-1">
                     <div className="flex items-center justify-between gap-2">
@@ -356,6 +358,14 @@ export function WorkerFleetHeaderControl({ onNavigate }: WorkerFleetHeaderContro
                         {activityLabel}
                       </span>
                     </div>
+                    {memoryLabel && (
+                      <div
+                        data-testid={`worker-memory-telemetry-${worker.worker_id}`}
+                        className="font-mono text-[11px] tabular-nums text-on-surface-variant"
+                      >
+                        {memoryLabel}
+                      </div>
+                    )}
                   </div>
                 );
               })}

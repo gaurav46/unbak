@@ -1,4 +1,13 @@
-import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useId,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   ArrowDownRight,
   ArrowUpRight,
@@ -30,9 +39,14 @@ import {
 import { ActionButton } from './FormControls';
 import { ScrollableRegion } from './ScrollableRegion';
 
+export interface SubsetCascadeGraphHandle {
+  findFirstMatchingNodeId: (liveSearchQuery?: string) => string | null;
+}
+
 export interface SubsetCascadeGraphProps {
   preview: SubsetGraphPreview;
   dagLayout?: DagGraphLayout | null;
+  graphRef?: React.Ref<SubsetCascadeGraphHandle>;
   estimateByTable: ReadonlyMap<string, TableSubsetEstimate>;
   activeRoleFilter: SubsetPreviewRole | null;
   roleFilterLabel?: string;
@@ -327,6 +341,7 @@ function ForeignKeyEdgeListSection({
 export function SubsetCascadeGraph({
   preview,
   dagLayout: dagLayoutProp,
+  graphRef,
   estimateByTable,
   activeRoleFilter,
   roleFilterLabel,
@@ -386,6 +401,24 @@ export function SubsetCascadeGraph({
     [dagLayout, activeRoleFilter, normalizedSearch],
   );
   const matchingNodeIds = useMemo(() => new Set(matchingNodes.map((n) => n.id)), [matchingNodes]);
+
+  useImperativeHandle(
+    graphRef,
+    () => ({
+      findFirstMatchingNodeId(liveSearchQuery?: string): string | null {
+        if (!dagLayout) return null;
+        if (liveSearchQuery === undefined) {
+          return matchingNodes[0]?.id ?? null;
+        }
+        const normalized = liveSearchQuery.trim().toLowerCase();
+        if (normalized === normalizedSearch) {
+          return matchingNodes[0]?.id ?? null;
+        }
+        return filterDagNodes(dagLayout.nodes, activeRoleFilter, normalized)[0]?.id ?? null;
+      },
+    }),
+    [dagLayout, activeRoleFilter, normalizedSearch, matchingNodes],
+  );
 
   const totalDagNodeCount = !isCycleMode && dagLayout ? dagLayout.nodes.length : 0;
   const hasFilter = activeRoleFilter !== null || normalizedSearch.length > 0;
