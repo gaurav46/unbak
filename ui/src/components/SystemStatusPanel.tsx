@@ -321,9 +321,9 @@ export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
               label="KEK file path"
               labelClassName="mb-1 text-amber-950"
               hint={
-                kekFile.trim()
-                  ? 'Included as --kek-file for secret-backed probes. Clear to omit if UNBAK_KEK_FILE is set.'
-                  : 'Empty: omits --kek-file. Secret-backed probes stay disabled unless UNBAK_KEK_FILE is set.'
+                kekFileValidation.ok && !kekFileValidation.value
+                  ? 'Empty: omits --kek-file. Secret-backed probes stay disabled unless UNBAK_KEK_FILE is set.'
+                  : 'Included as --kek-file for secret-backed probes. Clear to omit if UNBAK_KEK_FILE is set.'
               }
               hintClassName="text-amber-900"
               error={kekFileValidation.ok ? null : kekFileValidation.error}
@@ -352,9 +352,9 @@ export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
               label="Allowed backup directory"
               labelClassName="mb-1 text-amber-950"
               hint={
-                allowedBackupDir.trim()
-                  ? 'Included as --allowed-backup-dir for local .bak discovery and local Iceberg probes.'
-                  : 'Empty: omits --allowed-backup-dir. Local .bak discovery and local Iceberg probes fail closed.'
+                allowedBackupDirValidation.ok && !allowedBackupDirValidation.value
+                  ? 'Empty: omits --allowed-backup-dir. Local .bak discovery and local Iceberg probes fail closed.'
+                  : 'Included as --allowed-backup-dir for local .bak discovery and local Iceberg probes.'
               }
               hintClassName="text-amber-900"
               error={allowedBackupDirValidation.ok ? null : allowedBackupDirValidation.error}

@@ -1174,6 +1174,21 @@ describe('WorkerFleetStatus and System Status', () => {
     expect(kekInput).toHaveAttribute('aria-describedby', `${kekHintId} ${kekErrorId}`);
     expect(within(remediation).getByRole('button', { name: /copy command/i })).toBeDisabled();
 
+    fireEvent.change(kekInput, { target: { value: '\t' } });
+    expect(within(remediation).queryByRole('alert')).not.toBeInTheDocument();
+    expect(document.getElementById(kekErrorId)).toBe(kekErrorNode);
+    expect(kekErrorNode).toHaveTextContent(
+      'KEK file path must not contain control characters or newlines.',
+    );
+    expect(document.getElementById(kekHintId)).toBe(kekHintNode);
+    expect(kekHintNode).toHaveTextContent(
+      'Included as --kek-file for secret-backed probes. Clear to omit if UNBAK_KEK_FILE is set.',
+    );
+    expect(kekHintNode).not.toHaveTextContent(/Empty: omits --kek-file/i);
+    expect(kekInput).toHaveAttribute('aria-invalid', 'true');
+    expect(kekInput).toHaveAttribute('aria-describedby', `${kekHintId} ${kekErrorId}`);
+    expect(within(remediation).getByRole('button', { name: /copy command/i })).toBeDisabled();
+
     fireEvent.change(kekInput, { target: { value: '/path/to/kek.json' } });
     expect(kekInput).not.toHaveAttribute('aria-invalid');
     expect(kekInput).toHaveAttribute('aria-describedby', kekHintId);
@@ -1189,6 +1204,24 @@ describe('WorkerFleetStatus and System Status', () => {
     );
     expect(document.getElementById(backupDirHintId)).toBe(backupDirHintNode);
     expect(backupDirHintNode).not.toHaveAttribute('role');
+    expect(backupDirInput).toHaveAttribute('aria-invalid', 'true');
+    expect(backupDirInput).toHaveAttribute(
+      'aria-describedby',
+      `${backupDirHintId} ${backupDirErrorId}`,
+    );
+    expect(within(remediation).getByRole('button', { name: /copy command/i })).toBeDisabled();
+
+    fireEvent.change(backupDirInput, { target: { value: '\t' } });
+    expect(within(remediation).queryByRole('alert')).not.toBeInTheDocument();
+    expect(document.getElementById(backupDirErrorId)).toBe(backupDirErrorNode);
+    expect(backupDirErrorNode).toHaveTextContent(
+      'Allowed backup directory must not contain control characters or newlines.',
+    );
+    expect(document.getElementById(backupDirHintId)).toBe(backupDirHintNode);
+    expect(backupDirHintNode).toHaveTextContent(
+      'Included as --allowed-backup-dir for local .bak discovery and local Iceberg probes.',
+    );
+    expect(backupDirHintNode).not.toHaveTextContent(/Empty: omits --allowed-backup-dir/i);
     expect(backupDirInput).toHaveAttribute('aria-invalid', 'true');
     expect(backupDirInput).toHaveAttribute(
       'aria-describedby',
