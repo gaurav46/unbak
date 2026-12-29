@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -2170,5 +2171,222 @@ describe('IncrementalTableModeConfig WAL CDC (pgoutput) mode', () => {
     expect(within(panel).getByTestId('wal-cdc-postgres-required-note')).toHaveTextContent(
       /WAL CDC \(pgoutput\) requires a PostgreSQL source connection/i,
     );
+  });
+
+  describe('WCAG 2.2 accessibility regressions', () => {
+    function renderStatefulIncrementalConfig(
+      initialRule: PolicyTableRule,
+      catalog: CatalogTable,
+      sourceConnection: IncrementalSourceConnection | null,
+    ) {
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+
+      function Harness() {
+        const [rule, setRule] = useState(initialRule);
+        return (
+          <IncrementalTableModeConfig
+            policyId="policy-a11y"
+            rule={rule}
+            catalog={catalog}
+            sourceConnection={sourceConnection}
+            editable
+            onChange={(nextIncremental) =>
+              setRule((prev) => ({ ...prev, incremental: nextIncremental }))
+            }
+          />
+        );
+      }
+
+      return render(
+        <QueryClientProvider client={queryClient}>
+          <SessionProvider initialSession={issueMockSession('casey.admin')}>
+            <Harness />
+          </SessionProvider>
+        </QueryClientProvider>,
+      );
+    }
+
+    it('restores focus to the Watermark select (or falls back to Watermark column button when disabled) when switching from unsupported WAL CDC', async () => {
+      const user = userEvent.setup();
+      server.use(http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])));
+
+      // 1. Table with orderable columns: Switch to Watermark column moves focus to Watermark select.
+      const view1 = renderStatefulIncrementalConfig(ORDERS_WAL_RULE, ORDERS_CATALOG, MSSQL_SOURCE);
+      const switchBtn = screen.getByRole('button', { name: 'Switch to Watermark column' });
+      await user.click(switchBtn);
+
+      expect(screen.queryByTestId('wal-cdc-unsupported-source-alert')).not.toBeInTheDocument();
+      await waitFor(() => {
+        expect(screen.getByLabelText('Watermark column')).toHaveFocus();
+      });
+      view1.unmount();
+
+      // 2. Table with zero orderable columns: Watermark select is disabled, so focus falls back to the Watermark column toggle button.
+      const noOrderableCatalog: CatalogTable = {
+        ...ORDERS_CATALOG,
+        id: 'tbl-no-orderable',
+        columns: [
+          {
+            id: 'c-notes',
+            name: 'notes',
+            ordinal: 1,
+            logical_type: 'utf8',
+            native_type: 'text',
+            nullable: true,
+            is_primary_key: false,
+            classification_label: 'public',
+            description: null,
+            unsupported_reason: null,
+          },
+        ],
+      };
+      const view2 = renderStatefulIncrementalConfig(
+        ORDERS_WAL_RULE,
+        noOrderableCatalog,
+        MSSQL_SOURCE,
+      );
+      await user.click(screen.getByRole('button', { name: 'Switch to Watermark column' }));
+
+      expect(screen.queryByTestId('wal-cdc-unsupported-source-alert')).not.toBeInTheDocument();
+      expect(screen.getByLabelText('Watermark column')).toBeDisabled();
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: 'Watermark column' })).toHaveFocus();
+      });
+      view2.unmount();
+
+      // 3. Direct click on the top Watermark column toggle button keeps focus on that toggle button.
+      const view3 = renderStatefulIncrementalConfig(ORDERS_WAL_RULE, ORDERS_CATALOG, MSSQL_SOURCE);
+      const methodBtn = screen.getByRole('button', { name: 'Watermark column' });
+      await user.click(methodBtn);
+      expect(screen.queryByTestId('wal-cdc-unsupported-source-alert')).not.toBeInTheDocument();
+      expect(methodBtn).toHaveFocus();
+      view3.unmount();
+    });
+
+    it('keeps wal-cdc-verification-status mounted across unverified -> checking -> verified transitions and announces checking state', async () => {
+      const user = userEvent.setup();
+      const probeDeferred = createDeferred<Response>();
+
+      server.use(
+        http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+        http.post(`${API_BASE}/connections/conn-pg-orders/test`, () => probeDeferred.promise),
+      );
+
+      renderBoundIncrementalConfig('policy-wal-live-status', ORDERS_WAL_RULE, ORDERS_CATALOG, {
+        sourceConnection: CONFIGURED_PG_SOURCE,
+      });
+
+      // Persistent role="status" container is mounted and empty while unverified.
+      const statusNode = screen.getByTestId('wal-cdc-verification-status');
+      expect(statusNode).toHaveAttribute('role', 'status');
+      expect(statusNode).toHaveAttribute('aria-live', 'polite');
+      expect(statusNode).toHaveAttribute('aria-atomic', 'true');
+      expect(statusNode).toBeEmptyDOMElement();
+
+      // Clicking Verify WAL CDC announces checking in the same persistent status node without duplicating visual text.
+      await user.click(screen.getByRole('button', { name: 'Verify WAL CDC' }));
+      await waitFor(() => {
+        expect(screen.getByTestId('wal-cdc-verification-badge')).toHaveTextContent('Checking…');
+      });
+      expect(screen.getByTestId('wal-cdc-verification-status')).toBe(statusNode);
+      expect(statusNode).toHaveTextContent('Checking PostgreSQL WAL CDC configuration…');
+      expect(statusNode.className).toContain('sr-only');
+
+      // Resolving probe updates the same persistent status node to verified.
+      await act(async () => {
+        probeDeferred.resolve(
+          HttpResponse.json({
+            ok: true,
+            status: 'pass',
+            job_id: null,
+            worker_id: 'worker-1',
+            steps: [
+              {
+                name: 'Read Access',
+                status: 'pass',
+                message:
+                  'Verified `SELECT 1`, schema visibility, and logical replication (`wal_level = logical`, `REPLICATION` privilege, publication)',
+                hint: null,
+                latency_ms: 14,
+              },
+            ],
+          }),
+        );
+        await Promise.resolve();
+      });
+
+      await waitFor(() => {
+        expect(screen.getByTestId('wal-cdc-verification-badge')).toHaveTextContent('Verified');
+      });
+      expect(screen.getByTestId('wal-cdc-verification-status')).toBe(statusNode);
+      expect(screen.getByTestId('wal-cdc-verified-summary')).toBeInTheDocument();
+      expect(statusNode).toHaveTextContent(/Verified/i);
+      expect(statusNode.className).not.toContain('sr-only');
+    });
+
+    it('renders role="alert" combining message and hint on probe failure while keeping persistent status region mounted', async () => {
+      const user = userEvent.setup();
+      server.use(
+        http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+        http.post(`${API_BASE}/connections/conn-pg-orders/test`, () =>
+          HttpResponse.json({
+            ok: false,
+            status: 'fatal',
+            job_id: null,
+            worker_id: 'worker-1',
+            steps: [
+              {
+                name: 'Read Access',
+                status: 'fatal',
+                message: 'PostgreSQL `wal_level` is `replica` (required: `logical`)',
+                hint: 'Set `wal_level = logical` in postgresql.conf and restart PostgreSQL.',
+                latency_ms: 8,
+              },
+            ],
+          }),
+        ),
+      );
+
+      renderBoundIncrementalConfig('policy-wal-live-alert', ORDERS_WAL_RULE, ORDERS_CATALOG, {
+        sourceConnection: CONFIGURED_PG_SOURCE,
+      });
+
+      const statusNode = screen.getByTestId('wal-cdc-verification-status');
+      expect(statusNode).toHaveAttribute('role', 'status');
+
+      await user.click(screen.getByRole('button', { name: 'Verify WAL CDC' }));
+
+      await waitFor(() => {
+        expect(screen.getByTestId('wal-cdc-probe-error')).toBeInTheDocument();
+      });
+      const alert = screen.getByTestId('wal-cdc-probe-error');
+      expect(alert).toHaveAttribute('role', 'alert');
+      expect(alert).toHaveTextContent('PostgreSQL `wal_level` is `replica` (required: `logical`)');
+      expect(alert).toHaveTextContent(
+        'Set `wal_level = logical` in postgresql.conf and restart PostgreSQL.',
+      );
+      expect(screen.getByTestId('wal-cdc-verification-status')).toBe(statusNode);
+      expect(statusNode).toBeEmptyDOMElement();
+    });
+
+    it('associates the Lookback overlap input with its helper paragraph via aria-describedby', () => {
+      server.use(http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])));
+
+      renderBoundIncrementalConfig(
+        'policy-lookback-a11y',
+        SAMPLE_INCREMENTAL_RULE,
+        SAMPLE_INCREMENTAL_CATALOG,
+        { sourceConnection: MSSQL_SOURCE },
+      );
+
+      const lookbackInput = screen.getByLabelText('Lookback overlap (seconds)');
+      const describedById = lookbackInput.getAttribute('aria-describedby');
+      expect(describedById).toBeTruthy();
+      const helperParagraph = document.getElementById(describedById!);
+      expect(helperParagraph).not.toBeNull();
+      expect(helperParagraph).toHaveTextContent('Overlap window to re-read late-arriving updates');
+    });
   });
 });

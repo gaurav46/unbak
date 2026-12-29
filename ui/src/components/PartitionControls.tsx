@@ -1,11 +1,12 @@
-import { useId, useRef, type ReactNode } from 'react';
+import { isValidElement, useId, useRef, type ReactNode } from 'react';
+import { CircleExclamationPoint } from 'lucide-react';
 import type {
   CategoricalPartitionPreviewSummary,
   ColumnAction,
   TransformParams,
 } from '../api/types';
 import { useListRemovalFocus } from '../lib/useDismissFocusRestore';
-import { Select, TextInput } from './FormControls';
+import { FieldError, Select, TextInput, mergeDescribedBy } from './FormControls';
 
 export const MAX_PARTITIONS_MIN = 1;
 export const MAX_PARTITIONS_MAX = 10000;
@@ -201,10 +202,10 @@ export interface PartitionByFieldProps<T extends PartitionColumnOption = Partiti
   getColumnBlockReason?: (columnName: string, column: T | undefined) => string | null;
   /** Optional formatter for eligible option labels in the Select menu. */
   formatOptionLabel?: (column: T) => string;
-  /** Optional `data-testid` for the inline validation alert container. */
+  /** Optional `data-testid` for the inline validation live region. */
   errorTestId?: string;
   /** Optional renderer for excluded-column hint text below the Select picker. */
-  renderHint?: (excludedCount: number) => ReactNode;
+  renderHint?: (excludedCount: number, hintId: string) => ReactNode;
   onAddColumn: (columnName: string) => void;
   onRemoveColumn: (columnName: string) => void;
 }
@@ -229,6 +230,8 @@ export function PartitionByField<T extends PartitionColumnOption = PartitionColu
   const generatedSelectId = useId();
   const resolvedSelectId = selectId ?? generatedSelectId;
   const errorContainerId = `${resolvedSelectId}-error`;
+  const hintId = `${resolvedSelectId}-hint`;
+  const helperId = `${resolvedSelectId}-helper`;
   const partitionAddSelectRef = useRef<HTMLSelectElement | null>(null);
   const { armRemovalFocus, getItemRef } = useListRemovalFocus({
     itemCount: selectedColumns.length,
@@ -283,6 +286,22 @@ export function PartitionByField<T extends PartitionColumnOption = PartitionColu
   }
   const invalidPartitionReasonByIndex = new Map(
     invalidSelectedPartitions.map((entry) => [entry.index, entry.reason]),
+  );
+
+  const hintNode = renderHint ? renderHint(excludedPartitionColumnCount, hintId) : null;
+  const hasHint =
+    hintNode !== null && hintNode !== undefined && hintNode !== false && hintNode !== '';
+  const explicitHintId =
+    hasHint && isValidElement<{ id?: string }>(hintNode) && typeof hintNode.props.id === 'string'
+      ? hintNode.props.id
+      : undefined;
+  const resolvedHintId = explicitHintId ?? hintId;
+  const hasHelperText =
+    helperText !== null && helperText !== undefined && helperText !== false && helperText !== '';
+  const selectDescribedBy = mergeDescribedBy(
+    invalidSelectedPartitions.length > 0 ? errorContainerId : undefined,
+    hasHint ? resolvedHintId : undefined,
+    hasHelperText ? helperId : undefined,
   );
 
   return (
@@ -345,46 +364,67 @@ export function PartitionByField<T extends PartitionColumnOption = PartitionColu
         </div>
       )}
 
-      {invalidSelectedPartitions.length > 0 && (
+      <div>
         <div
           id={errorContainerId}
-          role="alert"
+          aria-live="polite"
+          aria-atomic="true"
           data-testid={errorTestId}
-          className="space-y-1 rounded-md border border-rose-200 bg-rose-50 px-2.5 py-2 text-[11px] font-medium text-rose-800"
-        >
-          {invalidSelectedPartitions.map((entry) => (
-            <p key={`${entry.columnName}-${entry.index}`}>{entry.reason}</p>
-          ))}
-        </div>
-      )}
-
-      <Select
-        ref={partitionAddSelectRef}
-        id={resolvedSelectId}
-        disabled={!editable || eligiblePartitionColumns.length === 0}
-        aria-invalid={invalidSelectedPartitions.length > 0 || undefined}
-        aria-describedby={invalidSelectedPartitions.length > 0 ? errorContainerId : undefined}
-        value=""
-        onChange={(e) => {
-          if (e.target.value) {
-            onAddColumn(e.target.value);
+          className={
+            invalidSelectedPartitions.length > 0
+              ? 'mb-1.5 flex items-start gap-1.5 rounded-md border border-rose-200 bg-rose-50 px-2.5 py-2 text-[11px] font-medium text-rose-800'
+              : undefined
           }
-        }}
-        className={selectClassName}
-      >
-        <option value="">
-          {eligiblePartitionColumns.length > 0 ? '+ Add column…' : 'No additional eligible columns'}
-        </option>
-        {eligiblePartitionColumns.map((col) => (
-          <option key={col.name} value={col.name}>
-            {formatOptionLabel
-              ? formatOptionLabel(col)
-              : `${col.name}${col.action === undefined ? ' (hidden)' : ` (${col.action})`}${col.dataType ? ` · ${col.dataType}` : ''}`}
+        >
+          {invalidSelectedPartitions.length > 0 && (
+            <>
+              <CircleExclamationPoint
+                className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600"
+                aria-hidden="true"
+              />
+              <div className="space-y-1">
+                {invalidSelectedPartitions.map((entry) => (
+                  <p key={`${entry.columnName}-${entry.index}`}>{entry.reason}</p>
+                ))}
+              </div>
+            </>
+          )}
+        </div>
+
+        <Select
+          ref={partitionAddSelectRef}
+          id={resolvedSelectId}
+          disabled={!editable || eligiblePartitionColumns.length === 0}
+          aria-invalid={invalidSelectedPartitions.length > 0 || undefined}
+          aria-describedby={selectDescribedBy}
+          value=""
+          onChange={(e) => {
+            if (e.target.value) {
+              onAddColumn(e.target.value);
+            }
+          }}
+          className={selectClassName}
+        >
+          <option value="">
+            {eligiblePartitionColumns.length > 0
+              ? '+ Add column…'
+              : 'No additional eligible columns'}
           </option>
-        ))}
-      </Select>
-      {renderHint ? renderHint(excludedPartitionColumnCount) : null}
-      {helperText && <p className="text-[11px] text-slate-500 leading-snug">{helperText}</p>}
+          {eligiblePartitionColumns.map((col) => (
+            <option key={col.name} value={col.name}>
+              {formatOptionLabel
+                ? formatOptionLabel(col)
+                : `${col.name}${col.action === undefined ? ' (hidden)' : ` (${col.action})`}${col.dataType ? ` · ${col.dataType}` : ''}`}
+            </option>
+          ))}
+        </Select>
+      </div>
+      {hasHint && (explicitHintId ? hintNode : <div id={hintId}>{hintNode}</div>)}
+      {hasHelperText && (
+        <p id={helperId} className="text-[11px] text-slate-500 leading-snug">
+          {helperText}
+        </p>
+      )}
     </div>
   );
 }
@@ -460,11 +500,12 @@ export function MaxPartitionsField({
           className={inputClassName}
         />
       </label>
-      {maxPartitionsError && (
-        <p id={resolvedErrorId} role="alert" className="mt-1 text-[11px] font-medium text-rose-700">
-          {maxPartitionsError}
-        </p>
-      )}
+      <FieldError
+        id={resolvedErrorId}
+        error={maxPartitionsError}
+        live="polite"
+        className="mt-1 text-[11px]"
+      />
     </div>
   );
 }

@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   CircleCheck,
@@ -28,7 +28,7 @@ import {
   validateWorkerPath,
 } from '../lib/workerCommand';
 import { formatWorkerMemoryLimitsCompact } from '../lib/workerMemory';
-import { OutlinedButton, Select, TextInput, Heading } from './FormControls';
+import { FormField, OutlinedButton, Select, TextInput, Heading } from './FormControls';
 import { LoadingStatus } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
 import { ScrollableRegion } from './ScrollableRegion';
@@ -55,12 +55,6 @@ export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
   const [statusFilter, setStatusFilter] = useState<WorkerHealthStatus | 'all'>('all');
   const [kekFile, setKekFile] = useState(DEFAULT_REMEDIATION_KEK_FILE);
   const [allowedBackupDir, setAllowedBackupDir] = useState(DEFAULT_REMEDIATION_ALLOWED_BACKUP_DIR);
-  const kekFileInputId = useId();
-  const kekFileHintId = useId();
-  const kekFileErrorId = useId();
-  const allowedBackupDirInputId = useId();
-  const allowedBackupDirHintId = useId();
-  const allowedBackupDirErrorId = useId();
   const pendingFilterAnnouncementRef = useRef<'search' | 'select' | null>(null);
   const {
     status: copyCommandStatus,
@@ -323,89 +317,67 @@ export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
           </div>
 
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-            <div>
-              <label
-                htmlFor={kekFileInputId}
-                className="mb-1 block text-xs font-medium text-amber-950"
-              >
-                KEK file path
-              </label>
-              <TextInput
-                id={kekFileInputId}
-                type="text"
-                value={kekFile}
-                placeholder={DEFAULT_REMEDIATION_KEK_FILE}
-                onChange={(e) => {
-                  setKekFile(e.target.value);
-                  if (copyCommandStatus !== 'idle') {
-                    resetCopyCommand();
-                  }
-                }}
-                aria-invalid={!kekFileValidation.ok}
-                aria-describedby={kekFileValidation.ok ? kekFileHintId : kekFileErrorId}
-                className={`w-full rounded-lg bg-white px-3 py-1.5 font-mono text-xs ${
-                  kekFileValidation.ok ? 'border-amber-200' : 'border-rose-600'
-                }`}
-              />
-              {kekFileValidation.ok ? (
-                <p id={kekFileHintId} className="mt-1 text-[11px] text-amber-900">
-                  {kekFileValidation.value
-                    ? 'Included as --kek-file for secret-backed probes. Clear to omit if UNBAK_KEK_FILE is set.'
-                    : 'Empty: omits --kek-file. Secret-backed probes stay disabled unless UNBAK_KEK_FILE is set.'}
-                </p>
-              ) : (
-                <p
-                  id={kekFileErrorId}
-                  role="alert"
-                  className="mt-1 text-[11px] font-medium text-rose-800"
-                >
-                  {kekFileValidation.error}
-                </p>
+            <FormField
+              label="KEK file path"
+              labelClassName="mb-1 text-amber-950"
+              hint={
+                kekFile.trim()
+                  ? 'Included as --kek-file for secret-backed probes. Clear to omit if UNBAK_KEK_FILE is set.'
+                  : 'Empty: omits --kek-file. Secret-backed probes stay disabled unless UNBAK_KEK_FILE is set.'
+              }
+              hintClassName="text-amber-900"
+              error={kekFileValidation.ok ? null : kekFileValidation.error}
+              errorLive="polite"
+            >
+              {(controlProps) => (
+                <TextInput
+                  {...controlProps}
+                  type="text"
+                  value={kekFile}
+                  placeholder={DEFAULT_REMEDIATION_KEK_FILE}
+                  onChange={(e) => {
+                    setKekFile(e.target.value);
+                    if (copyCommandStatus !== 'idle') {
+                      resetCopyCommand();
+                    }
+                  }}
+                  className={`w-full rounded-lg bg-white px-3 py-1.5 font-mono text-xs ${
+                    kekFileValidation.ok ? 'border-amber-200' : 'border-rose-600'
+                  }`}
+                />
               )}
-            </div>
+            </FormField>
 
-            <div>
-              <label
-                htmlFor={allowedBackupDirInputId}
-                className="mb-1 block text-xs font-medium text-amber-950"
-              >
-                Allowed backup directory
-              </label>
-              <TextInput
-                id={allowedBackupDirInputId}
-                type="text"
-                value={allowedBackupDir}
-                placeholder={DEFAULT_REMEDIATION_ALLOWED_BACKUP_DIR}
-                onChange={(e) => {
-                  setAllowedBackupDir(e.target.value);
-                  if (copyCommandStatus !== 'idle') {
-                    resetCopyCommand();
-                  }
-                }}
-                aria-invalid={!allowedBackupDirValidation.ok}
-                aria-describedby={
-                  allowedBackupDirValidation.ok ? allowedBackupDirHintId : allowedBackupDirErrorId
-                }
-                className={`w-full rounded-lg bg-white px-3 py-1.5 font-mono text-xs ${
-                  allowedBackupDirValidation.ok ? 'border-amber-200' : 'border-rose-600'
-                }`}
-              />
-              {allowedBackupDirValidation.ok ? (
-                <p id={allowedBackupDirHintId} className="mt-1 text-[11px] text-amber-900">
-                  {allowedBackupDirValidation.value
-                    ? 'Included as --allowed-backup-dir for local .bak discovery and local Iceberg probes.'
-                    : 'Empty: omits --allowed-backup-dir. Local .bak discovery and local Iceberg probes fail closed.'}
-                </p>
-              ) : (
-                <p
-                  id={allowedBackupDirErrorId}
-                  role="alert"
-                  className="mt-1 text-[11px] font-medium text-rose-800"
-                >
-                  {allowedBackupDirValidation.error}
-                </p>
+            <FormField
+              label="Allowed backup directory"
+              labelClassName="mb-1 text-amber-950"
+              hint={
+                allowedBackupDir.trim()
+                  ? 'Included as --allowed-backup-dir for local .bak discovery and local Iceberg probes.'
+                  : 'Empty: omits --allowed-backup-dir. Local .bak discovery and local Iceberg probes fail closed.'
+              }
+              hintClassName="text-amber-900"
+              error={allowedBackupDirValidation.ok ? null : allowedBackupDirValidation.error}
+              errorLive="polite"
+            >
+              {(controlProps) => (
+                <TextInput
+                  {...controlProps}
+                  type="text"
+                  value={allowedBackupDir}
+                  placeholder={DEFAULT_REMEDIATION_ALLOWED_BACKUP_DIR}
+                  onChange={(e) => {
+                    setAllowedBackupDir(e.target.value);
+                    if (copyCommandStatus !== 'idle') {
+                      resetCopyCommand();
+                    }
+                  }}
+                  className={`w-full rounded-lg bg-white px-3 py-1.5 font-mono text-xs ${
+                    allowedBackupDirValidation.ok ? 'border-amber-200' : 'border-rose-600'
+                  }`}
+                />
               )}
-            </div>
+            </FormField>
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-white/90 px-3 py-2 sm:flex-nowrap">

@@ -2729,7 +2729,11 @@ export function GuidedPipelineSetupWizard({
                                 </div>
                               </div>
                             )}
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-48 overflow-y-auto">
+                            <ScrollableRegion
+                              axis="y"
+                              ariaLabel="Discovered tables allow-list"
+                              className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-48"
+                            >
                               {catalogTables.map((table) => {
                                 const key = tableKey(table.schema_name, table.table_name);
                                 const eligible = isTableEligibleForPolicyDraft(table);
@@ -2776,7 +2780,7 @@ export function GuidedPipelineSetupWizard({
                                   </label>
                                 );
                               })}
-                            </div>
+                            </ScrollableRegion>
                           </div>
                         )}
                       </CheckboxGroup>

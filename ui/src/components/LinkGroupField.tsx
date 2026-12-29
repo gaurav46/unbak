@@ -1,6 +1,8 @@
+import { type ReactNode } from 'react';
 import { TriangleExclamationPoint } from 'lucide-react';
 import { MAX_LINK_GROUP_LEN, type ContinuousLinkGroupMismatchField } from '../lib/transformParams';
 import { ClearableTextInput, FormField } from './FormControls';
+import { LiveStatusRegion } from './LiveStatusRegion';
 
 export interface LinkGroupSiblingInfo {
   column: string;
@@ -38,6 +40,7 @@ export function LinkGroupField({
 }: LinkGroupFieldProps) {
   const isContinuous = action === 'continuous';
   const showSiblings = !error && Boolean(activeLinkGroup) && siblings.length > 0;
+  const mismatchWarningId = `${id}-mismatch-warning`;
 
   const uniqueMismatchedFields = isContinuous
     ? Array.from(
@@ -53,9 +56,50 @@ export function LinkGroupField({
     ? siblings.filter((sibling) => (sibling.mismatchedFields?.length ?? 0) > 0).length
     : 0;
 
+  const mismatchWarningMessage =
+    showSiblings && isContinuous && uniqueMismatchedFields.length > 0
+      ? `Settings differ from linked continuous ${
+          mismatchedSiblingsCount === 1 ? 'column' : 'columns'
+        } (${uniqueMismatchedFields.join(', ')}). Align these settings across linked columns before saving the policy.`
+      : null;
+
+  const siblingStatusMessage = showSiblings
+    ? isContinuous
+      ? `Linked with ${siblings.length} other continuous ${
+          siblings.length === 1 ? 'column' : 'columns'
+        }${tableLabel ? ` in ${tableLabel}` : ''}.`
+      : `Shares entity seed with ${siblings.length} other ${
+          siblings.length === 1 ? 'column' : 'columns'
+        }${tableLabel ? ` in ${tableLabel}` : ''}.`
+    : null;
+
+  const hint: ReactNode = error ? undefined : isContinuous ? (
+    'Jointly fits covariance across linked numeric columns.'
+  ) : !tableLabel ? (
+    'Shares deterministic synthetic seed across columns in the same link group.'
+  ) : activeLinkGroup ? (
+    siblings.length === 0 ? (
+      <>
+        Assign <code className="font-mono font-medium text-slate-700">{activeLinkGroup}</code> to
+        other fake columns in <span className="font-mono">{tableLabel}</span> to share an entity
+        seed.
+      </>
+    ) : undefined
+  ) : (
+    'Optional. Columns with the same link group emit coherent synthetic identities per row.'
+  );
+
   return (
     <div className="space-y-1.5">
-      <FormField id={id} label="Link group" error={error} className="space-y-1">
+      <FormField
+        id={id}
+        label="Link group"
+        hint={hint}
+        error={error}
+        errorLive="polite"
+        extraDescribedBy={mismatchWarningMessage ? mismatchWarningId : undefined}
+        className="space-y-1"
+      >
         {(controlProps) => (
           <ClearableTextInput
             {...controlProps}
@@ -111,14 +155,6 @@ export function LinkGroupField({
               );
             })}
           </div>
-          {uniqueMismatchedFields.length > 0 && (
-            <p className="text-[11px] text-amber-800">
-              Settings differ from linked continuous{' '}
-              {mismatchedSiblingsCount === 1 ? 'column' : 'columns'} (
-              {uniqueMismatchedFields.join(', ')}). Align these settings across linked columns
-              before saving the policy.
-            </p>
-          )}
         </div>
       )}
 
@@ -147,31 +183,20 @@ export function LinkGroupField({
         </div>
       )}
 
-      {!error && !isContinuous && activeLinkGroup && siblings.length === 0 && tableLabel && (
-        <p className="text-[11px] text-slate-500">
-          Assign <code className="font-mono font-medium text-slate-700">{activeLinkGroup}</code> to
-          other fake columns in <span className="font-mono">{tableLabel}</span> to share an entity
-          seed.
-        </p>
-      )}
+      <LiveStatusRegion
+        id={mismatchWarningId}
+        message={mismatchWarningMessage}
+        tone="warning"
+        variant="inline"
+        className="text-[11px] text-amber-800"
+      />
 
-      {!error && !isContinuous && !activeLinkGroup && tableLabel && (
-        <p className="text-[11px] text-slate-500">
-          Optional. Columns with the same link group emit coherent synthetic identities per row.
-        </p>
-      )}
-
-      {!error && !isContinuous && !tableLabel && (
-        <p className="text-[11px] text-slate-500">
-          Shares deterministic synthetic seed across columns in the same link group.
-        </p>
-      )}
-
-      {!error && isContinuous && (
-        <p className="text-[11px] text-slate-500">
-          Jointly fits covariance across linked numeric columns.
-        </p>
-      )}
+      <LiveStatusRegion
+        message={siblingStatusMessage}
+        tone="info"
+        variant="inline"
+        className="sr-only"
+      />
     </div>
   );
 }

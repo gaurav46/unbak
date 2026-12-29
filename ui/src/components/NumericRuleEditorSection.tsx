@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useMemo, useRef, type RefObject } from 'react';
-import { ArrowRight, CircleExclamationPoint, Info, ShieldCheck } from 'lucide-react';
+import { ArrowRight, ShieldCheck } from 'lucide-react';
 import type {
   AlgebraicNullPolicy,
   CatalogColumn,
@@ -20,7 +20,7 @@ import {
   type CrossTableSumValidationResult,
 } from '../lib/algebraicParser';
 import { compactRowOverride, formatColumnActionLabel } from '../lib/transformParams';
-import { Select, TextArea } from './FormControls';
+import { FieldError, Select, TextArea } from './FormControls';
 import type { TableColumnOption } from './LeafTransformParamsEditor';
 import { LiveStatusRegion } from './LiveStatusRegion';
 import { useColumnPreview } from './useColumnPreview';
@@ -552,6 +552,8 @@ export function NumericRuleEditorSection({
   const errorsId = `${idPrefix}-errors`;
   const warningsId = `${idPrefix}-warnings`;
   const exprHintId = `${idPrefix}-expr-hint`;
+  const operatorsLabelId = `${idPrefix}-operators-label`;
+  const siblingsLabelId = `${idPrefix}-siblings-label`;
 
   const hasAlgebraicErrors = algebraicValidation.errors.length > 0;
   const hasAlgebraicWarnings = algebraicValidation.warnings.length > 0 && !hasAlgebraicErrors;
@@ -591,6 +593,7 @@ export function NumericRuleEditorSection({
       .filter(Boolean)
       .join(' ') || undefined;
 
+  const errorMessage = activeErrors.length > 0 ? activeErrors.join(' ') : null;
   const warningMessage =
     activeWarnings.length > 0 && activeErrors.length === 0 ? activeWarnings.join(' ') : null;
 
@@ -605,6 +608,16 @@ export function NumericRuleEditorSection({
     hasCurrentPreview && activePreviewError === null ? (previewResponse?.rows ?? []) : null;
   const activePreviewWarnings =
     hasCurrentPreview && activePreviewError === null ? (previewColumnResult?.warnings ?? []) : [];
+  const previewWarningMessage =
+    hasCurrentPreview && activePreviewError === null && activePreviewWarnings.length > 0
+      ? activePreviewWarnings
+          .map((warning) =>
+            isCrossTableSumOmittedWarning(warning)
+              ? 'Cross-table sum aggregates child rows during pipeline execution. Live preview shows source rows without rollup totals.'
+              : warning,
+          )
+          .join(' ')
+      : null;
   const activeSampleSource =
     hasCurrentPreview && activePreviewError === null
       ? (previewResponse?.sample_source ?? null)
@@ -808,8 +821,14 @@ export function NumericRuleEditorSection({
 
           {/* Quick operators + numeric sibling chips */}
           <div className="space-y-2.5">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="mr-1 text-[11px] font-medium text-ink-muted">Operators:</span>
+            <div
+              role="group"
+              aria-labelledby={operatorsLabelId}
+              className="flex flex-wrap items-center gap-1.5"
+            >
+              <span id={operatorsLabelId} className="mr-1 text-[11px] font-medium text-ink-muted">
+                Operators:
+              </span>
               {OPERATORS.map((op) => (
                 <button
                   key={op}
@@ -823,8 +842,12 @@ export function NumericRuleEditorSection({
               ))}
             </div>
             {numericSiblingChips.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="mr-1 text-[11px] font-medium text-ink-muted">
+              <div
+                role="group"
+                aria-labelledby={siblingsLabelId}
+                className="flex flex-wrap items-center gap-1.5"
+              >
+                <span id={siblingsLabelId} className="mr-1 text-[11px] font-medium text-ink-muted">
                   Numeric siblings:
                 </span>
                 {numericSiblingChips.map((chip) => (
@@ -902,25 +925,12 @@ export function NumericRuleEditorSection({
       </label>
 
       {/* Validation errors / warnings */}
-      {activeErrors.length > 0 && (
-        <div
-          id={errorsId}
-          role="alert"
-          className="rounded-md border border-rose-200 bg-rose-50 px-3 py-2.5 text-xs text-rose-900"
-        >
-          <div className="flex items-start gap-2">
-            <CircleExclamationPoint
-              className="mt-0.5 h-4 w-4 shrink-0 text-rose-600"
-              aria-hidden="true"
-            />
-            <ul className="space-y-1">
-              {activeErrors.map((err) => (
-                <li key={err}>{err}</li>
-              ))}
-            </ul>
-          </div>
-        </div>
-      )}
+      <FieldError
+        id={errorsId}
+        live="polite"
+        error={errorMessage}
+        className="mt-0 rounded-md border border-rose-200 bg-rose-50 px-3 py-2.5 text-rose-900"
+      />
       <LiveStatusRegion
         id={warningsId}
         tone="warning"
@@ -941,6 +951,13 @@ export function NumericRuleEditorSection({
               className="text-[11px] text-ink-muted"
             />
           </div>
+
+          <LiveStatusRegion
+            tone="warning"
+            variant="compact"
+            message={previewWarningMessage}
+            className="mb-2 w-full"
+          />
 
           {!canPreview ? (
             <p className="rounded-lg border border-outline bg-surface-subtle/40 px-3 py-2.5 text-xs text-ink-muted">
@@ -968,24 +985,6 @@ export function NumericRuleEditorSection({
             </div>
           ) : (
             <>
-              {activePreviewWarnings.length > 0 && (
-                <div
-                  role="status"
-                  className="mb-2 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900"
-                >
-                  <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />
-                  <div className="space-y-1">
-                    {activePreviewWarnings.map((warning) => (
-                      <p key={warning}>
-                        {isCrossTableSumOmittedWarning(warning)
-                          ? 'Cross-table sum aggregates child rows during pipeline execution. Live preview shows source rows without rollup totals.'
-                          : warning}
-                      </p>
-                    ))}
-                  </div>
-                </div>
-              )}
-
               <div className="overflow-hidden rounded-lg border border-outline bg-white">
                 {mode === 'cross_table_sum' ? (
                   <table className="w-full border-collapse text-left font-mono text-xs">

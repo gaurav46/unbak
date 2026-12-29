@@ -1,5 +1,5 @@
 import { useRef, useState, type RefObject, type SubmitEvent } from 'react';
-import { CircleCheck, Cloud, KeyRound, Lock, TriangleExclamationPoint, X } from 'lucide-react';
+import { Cloud, KeyRound, Lock, X } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { useCreateKey, useKeyMetadata, useValidateExternalSecretRef } from '../api/hooks';
 import type {
@@ -29,6 +29,7 @@ import {
   Heading,
 } from './FormControls';
 import { KekMetadataStatus } from './KekMetadataStatus';
+import { LiveStatusRegion } from './LiveStatusRegion';
 import { ModalDialog } from './ModalDialog';
 import {
   ConnectionCredentialFields,
@@ -526,33 +527,11 @@ export function CreateSecretDialog({
 
       {isExternalMode ? (
         <div className="space-y-3">
-          <div>
-            <label
-              htmlFor="secret-external-provider"
-              className="block text-xs font-medium text-slate-700"
-            >
-              Secret Manager Provider
-            </label>
-            <Select
-              id="secret-external-provider"
-              value={externalBackend}
-              disabled={isSubmitting}
-              onChange={(e) => {
-                setExternalBackend(e.target.value as SecretStorageBackend);
-                setValidationResult(null);
-                setValidationError(null);
-                setFieldErrors((prev) => ({ ...prev, externalRef: undefined }));
-              }}
-              className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm"
-            >
-              {EXTERNAL_SECRET_BACKENDS.map((b) => (
-                <option key={b.value} value={b.value}>
-                  {b.label}
-                </option>
-              ))}
-            </Select>
-            <p className="mt-1 text-[11px] text-slate-500">
-              {configuredExternalBackends.length > 0 ? (
+          <FormField
+            id="secret-external-provider"
+            label="Secret Manager Provider"
+            hint={
+              configuredExternalBackends.length > 0 ? (
                 <>
                   Configured backends:{' '}
                   <span className="font-medium text-slate-700">
@@ -561,9 +540,30 @@ export function CreateSecretDialog({
                 </>
               ) : (
                 'No external secret store backends are currently configured on this server.'
-              )}
-            </p>
-          </div>
+              )
+            }
+          >
+            {(controlProps) => (
+              <Select
+                {...controlProps}
+                value={externalBackend}
+                disabled={isSubmitting}
+                onChange={(e) => {
+                  setExternalBackend(e.target.value as SecretStorageBackend);
+                  setValidationResult(null);
+                  setValidationError(null);
+                  setFieldErrors((prev) => ({ ...prev, externalRef: undefined }));
+                }}
+                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm"
+              >
+                {EXTERNAL_SECRET_BACKENDS.map((b) => (
+                  <option key={b.value} value={b.value}>
+                    {b.label}
+                  </option>
+                ))}
+              </Select>
+            )}
+          </FormField>
 
           <FormField
             id="secret-external-ref"
@@ -594,7 +594,8 @@ export function CreateSecretDialog({
                 <OutlinedButton
                   type="button"
                   size="sm"
-                  disabled={isSubmitting || validateExternalRef.isPending}
+                  disabled={isSubmitting}
+                  pending={validateExternalRef.isPending}
                   onClick={() => void handleTestExternalRef()}
                   className="shrink-0 whitespace-nowrap"
                 >
@@ -604,35 +605,17 @@ export function CreateSecretDialog({
             )}
           </FormField>
 
-          {validationResult && (
-            <div
-              role="status"
-              data-testid="external-ref-validation-banner"
-              className={`flex items-start gap-2 rounded-lg border px-3 py-2 text-xs ${
-                validationResult.valid
-                  ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
-                  : 'border-amber-200 bg-amber-50 text-amber-900'
-              }`}
-            >
-              {validationResult.valid ? (
-                <CircleCheck
-                  className="h-4 w-4 shrink-0 text-emerald-600 mt-0.5"
-                  aria-hidden="true"
-                />
-              ) : (
-                <TriangleExclamationPoint
-                  className="h-4 w-4 shrink-0 text-amber-600 mt-0.5"
-                  aria-hidden="true"
-                />
-              )}
-              <div className="space-y-0.5 min-w-0">
-                <p className="font-medium">{validationResult.message}</p>
-                {validationResult.hint && (
-                  <p className="text-[11px] opacity-90">{validationResult.hint}</p>
-                )}
-              </div>
-            </div>
-          )}
+          <LiveStatusRegion
+            message={
+              validationResult
+                ? [validationResult.message, validationResult.hint].filter(Boolean).join(' ')
+                : null
+            }
+            tone={validationResult?.valid ? 'success' : 'warning'}
+            variant="compact"
+            bannerTestId="external-ref-validation-banner"
+            className="w-full"
+          />
 
           {validationError && <FormErrorSummary error={validationError} />}
         </div>

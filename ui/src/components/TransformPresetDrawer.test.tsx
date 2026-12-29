@@ -5132,7 +5132,13 @@ describe('TransformPresetDrawer', () => {
     fireEvent.blur(maxCatInput);
     expect(maxCatInput).toHaveValue(0);
     expect(maxCatInput).toHaveAttribute('aria-invalid', 'true');
-    expect(within(catDialog).getByRole('alert')).toHaveTextContent(/1 and 100000/i);
+    expect(within(catDialog).queryByRole('alert')).not.toBeInTheDocument();
+    const maxCatErrorId = maxCatInput.getAttribute('aria-describedby');
+    expect(maxCatErrorId).toBeTruthy();
+    const maxCatErrorEl = document.getElementById(maxCatErrorId!);
+    expect(maxCatErrorEl).toHaveAttribute('aria-live', 'polite');
+    expect(maxCatErrorEl).toHaveAttribute('aria-atomic', 'true');
+    expect(maxCatErrorEl).toHaveTextContent(/1 and 100000/i);
 
     fireEvent.change(maxCatInput, { target: { value: '100001' } });
     expect(maxCatInput).toHaveValue(100001);
@@ -6927,7 +6933,7 @@ describe('TransformPresetDrawer', () => {
       expect(onClose).toHaveBeenCalled();
     });
 
-    it('blocks Apply Override with inline alert when algebraic formula is invalid', async () => {
+    it('blocks Apply Override with polite validation error when algebraic formula is invalid', async () => {
       const user = userEvent.setup();
       const onApply = vi.fn();
       const queryClient = createQueryClient();
@@ -6970,7 +6976,15 @@ describe('TransformPresetDrawer', () => {
       await user.clear(exprInput);
       await user.type(exprInput, 'total + 1');
 
-      expect(within(dialog).getByRole('alert')).toHaveTextContent(/self-cycle/i);
+      const errorId = exprInput
+        .getAttribute('aria-describedby')
+        ?.split(' ')
+        .find((id) => id.endsWith('-errors'));
+      expect(errorId).toBeTruthy();
+      const errorRegion = document.getElementById(errorId!);
+      expect(errorRegion).toHaveAttribute('aria-live', 'polite');
+      expect(errorRegion).toHaveAttribute('aria-atomic', 'true');
+      expect(errorRegion).toHaveTextContent(/self-cycle/i);
       const applyBtn = within(dialog).getByRole('button', { name: /apply override/i });
       expect(applyBtn).toBeDisabled();
       expect(onApply).not.toHaveBeenCalled();

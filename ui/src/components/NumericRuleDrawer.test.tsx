@@ -301,7 +301,7 @@ describe('NumericRuleDrawer', () => {
     expect(screen.queryByRole('dialog', { name: /Discard numeric rule changes\?/i })).toBeNull();
   });
 
-  it('blocks Apply rule and renders alert when algebraic expression or cross-table join is invalid', () => {
+  it('blocks Apply rule and announces polite live validation errors when algebraic expression or cross-table join is invalid', () => {
     const onApply = vi.fn();
     const onClose = vi.fn();
     const totalSalesCol = customersTable.columns[3]!;
@@ -326,7 +326,17 @@ describe('NumericRuleDrawer', () => {
       />,
     );
 
-    expect(screen.getByRole('alert').textContent).toMatch(/self-cycle/i);
+    const textarea = screen.getByLabelText('Arithmetic formula');
+    const exprErrorId = textarea
+      .getAttribute('aria-describedby')
+      ?.split(' ')
+      .find((id) => id.endsWith('-errors'));
+    expect(exprErrorId).toBeTruthy();
+    const exprErrorRegion = document.getElementById(exprErrorId!);
+    expect(exprErrorRegion).toHaveAttribute('aria-live', 'polite');
+    expect(exprErrorRegion).toHaveAttribute('aria-atomic', 'true');
+    expect(exprErrorRegion).not.toHaveAttribute('role', 'alert');
+    expect(exprErrorRegion).toHaveTextContent(/self-cycle/i);
     const applyBtn = screen.getByRole<HTMLButtonElement>('button', { name: 'Apply rule' });
     expect(applyBtn.disabled).toBe(true);
     fireEvent.click(applyBtn);
@@ -359,7 +369,17 @@ describe('NumericRuleDrawer', () => {
       />,
     );
 
-    expect(screen.getByRole('alert').textContent).toMatch(/select a child table/i);
+    const childTableSelect = screen.getByLabelText('Child table');
+    const joinErrorId = childTableSelect
+      .getAttribute('aria-describedby')
+      ?.split(' ')
+      .find((id) => id.endsWith('-errors'));
+    expect(joinErrorId).toBeTruthy();
+    const joinErrorRegion = document.getElementById(joinErrorId!);
+    expect(joinErrorRegion).toHaveAttribute('aria-live', 'polite');
+    expect(joinErrorRegion).toHaveAttribute('aria-atomic', 'true');
+    expect(joinErrorRegion).not.toHaveAttribute('role', 'alert');
+    expect(joinErrorRegion).toHaveTextContent(/select a child table/i);
     expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Apply rule' }).disabled).toBe(
       true,
     );
@@ -658,20 +678,38 @@ describe('NumericRuleDrawer', () => {
       />,
     );
 
-    // Switch to Algebraic mode: empty expression is invalid and linked to hint + errors.
+    // Switch to Algebraic mode: empty expression is invalid and linked to hint + polite error region.
     await user.click(screen.getByRole('tab', { name: /Algebraic/i }));
     const textarea = screen.getByLabelText('Arithmetic formula');
     expect(textarea).toHaveAttribute('aria-invalid', 'true');
     const errorIds = textarea.getAttribute('aria-describedby')?.split(' ') ?? [];
     expect(errorIds.some((id) => id.endsWith('-expr-hint'))).toBe(true);
-    expect(errorIds.some((id) => id.endsWith('-errors'))).toBe(true);
-    const errorBanner = document.getElementById(errorIds.find((id) => id.endsWith('-errors'))!);
-    expect(errorBanner).toHaveAttribute('role', 'alert');
+    const errorRegionId = errorIds.find((id) => id.endsWith('-errors'));
+    expect(errorRegionId).toBeTruthy();
+    const errorBanner = document.getElementById(errorRegionId!);
+    expect(errorBanner).toHaveAttribute('aria-live', 'polite');
+    expect(errorBanner).toHaveAttribute('aria-atomic', 'true');
+    expect(errorBanner).not.toHaveAttribute('role', 'alert');
     expect(errorBanner).toHaveTextContent(/Expression cannot be empty/i);
 
-    // Constant literal triggers warning in persistent role="status" linked via aria-describedby.
+    // Operators and Numeric siblings toolbars expose accessible group roles.
+    const operatorsGroup = screen.getByRole('group', { name: 'Operators:' });
+    expect(operatorsGroup).toBeInTheDocument();
+    expect(within(operatorsGroup).getByRole('button', { name: '+' })).toBeInTheDocument();
+    const siblingsGroup = screen.getByRole('group', { name: 'Numeric siblings:' });
+    expect(siblingsGroup).toBeInTheDocument();
+    expect(within(siblingsGroup).getByRole('button', { name: /subtotal/i })).toBeInTheDocument();
+
+    // Constant literal clears errors while keeping the polite error container mounted in the DOM,
+    // and triggers a warning in persistent role="status" linked via aria-describedby.
     fireEvent.change(textarea, { target: { value: '42' } });
     expect(textarea).not.toHaveAttribute('aria-invalid', 'true');
+    const mountedEmptyError = document.getElementById(errorRegionId!);
+    expect(mountedEmptyError).toBeInTheDocument();
+    expect(mountedEmptyError).toBe(errorBanner);
+    expect(mountedEmptyError).toHaveAttribute('aria-live', 'polite');
+    expect(mountedEmptyError).toHaveAttribute('aria-atomic', 'true');
+    expect(mountedEmptyError).toHaveTextContent('');
     const warningIds = textarea.getAttribute('aria-describedby')?.split(' ') ?? [];
     expect(warningIds.some((id) => id.endsWith('-expr-hint'))).toBe(true);
     expect(warningIds.some((id) => id.endsWith('-warnings'))).toBe(true);
@@ -707,7 +745,10 @@ describe('NumericRuleDrawer', () => {
     expect(invalidChildTable).toHaveAttribute('aria-invalid', 'true');
     const selectDescribedBy = invalidChildTable.getAttribute('aria-describedby');
     expect(selectDescribedBy).toBeTruthy();
-    expect(document.getElementById(selectDescribedBy!)).toHaveAttribute('role', 'alert');
+    const selectErrorRegion = document.getElementById(selectDescribedBy!);
+    expect(selectErrorRegion).toHaveAttribute('aria-live', 'polite');
+    expect(selectErrorRegion).toHaveAttribute('aria-atomic', 'true');
+    expect(selectErrorRegion).not.toHaveAttribute('role', 'alert');
   });
 
   it('preserves focus on Refresh preview during fetch, suppresses duplicate clicks, and announces live status and errors', async () => {
@@ -1033,6 +1074,7 @@ describe('NumericRuleDrawer', () => {
       />,
     );
 
+    const initialStatusCount = screen.getAllByRole('status').length;
     expect(
       screen.getByText('Runs before masked data is written to your destination.'),
     ).toBeTruthy();
@@ -1041,14 +1083,18 @@ describe('NumericRuleDrawer', () => {
     await waitFor(() => {
       expect(screen.getByText('Catalog masked · lower-env')).toBeTruthy();
     });
+    expect(screen.getAllByRole('status')).toHaveLength(initialStatusCount);
     expect(screen.queryByText(/Sampled from staging/i)).toBeNull();
     expect(screen.queryByText(/MASKED CHILD COUNT/i)).toBeNull();
     expect(screen.getByText('Run-time rollup')).toBeTruthy();
-    expect(
-      screen.getByText(
-        /Cross-table sum aggregates child rows during pipeline execution\. Live preview shows source rows without rollup totals\./i,
-      ),
-    ).toBeTruthy();
+    const previewWarningStatus = screen
+      .getAllByRole('status')
+      .find((el) =>
+        /Cross-table sum aggregates child rows during pipeline execution\. Live preview shows source rows without rollup totals\./i.test(
+          el.textContent ?? '',
+        ),
+      );
+    expect(previewWarningStatus).toBeTruthy();
 
     const table = screen.getByRole('table', {
       name: /Cross-table sum live preview for customers\.total_sales/i,
@@ -1058,12 +1104,66 @@ describe('NumericRuleDrawer', () => {
 
     // Switch to Algebraic mode -> stale preview rows are cleared and updated formula copy renders
     fireEvent.click(screen.getByRole('tab', { name: /Algebraic/i }));
+    expect(screen.getAllByRole('status')).toHaveLength(initialStatusCount);
     expect(screen.queryByText('C-100')).toBeNull();
     expect(screen.queryByText('Run-time rollup')).toBeNull();
     expect(
       screen.getByText('Computes exact values from masked numeric columns in this table.'),
     ).toBeTruthy();
     expect(screen.queryByText(/Evaluated natively in Arrow/i)).toBeNull();
+
+    // Entering a valid algebraic formula with a preview warning populates the existing mounted
+    // role="status" node, and breaking the formula clears it while keeping the same DOM node mounted.
+    mockedPreviewPolicyColumns.mockResolvedValueOnce(
+      makePreviewResponse({
+        sample_source: 'catalog_masked',
+        columns: [
+          {
+            column: 'total_sales',
+            action: 'algebraic',
+            classification: 'pii',
+            dropped: false,
+            key_name: null,
+            logical_type: 'Decimal(12,2)',
+            sample_source: 'catalog_masked',
+            samples: [],
+            warnings: ['Rounded preview precision to 2 decimals'],
+          },
+        ],
+        rows: [
+          {
+            row_index: 0,
+            excluded: false,
+            cells: {
+              customer_id: { input: 'C-100', output: 'C-100', dropped: false, overridden: false },
+              subtotal: { input: '10.00', output: '10.00', dropped: false, overridden: false },
+              tax: { input: '2.00', output: '2.00', dropped: false, overridden: false },
+              total_sales: { input: '12.00', output: '12.00', dropped: false, overridden: false },
+            },
+          },
+        ],
+      }),
+    );
+    const algTextarea = screen.getByLabelText('Arithmetic formula');
+    fireEvent.change(algTextarea, { target: { value: 'subtotal + tax' } });
+
+    await waitFor(() => {
+      expect(
+        screen
+          .getAllByRole('status')
+          .some((el) => /Rounded preview precision to 2 decimals/i.test(el.textContent ?? '')),
+      ).toBe(true);
+    });
+    expect(screen.getAllByRole('status')).toHaveLength(initialStatusCount);
+    const algPreviewWarningStatus = screen
+      .getAllByRole('status')
+      .find((el) => /Rounded preview precision to 2 decimals/i.test(el.textContent ?? ''));
+    expect(algPreviewWarningStatus).toBeTruthy();
+
+    fireEvent.change(algTextarea, { target: { value: '' } });
+    expect(screen.getAllByRole('status')).toHaveLength(initialStatusCount);
+    expect(algPreviewWarningStatus).toBeInTheDocument();
+    expect(algPreviewWarningStatus).toHaveTextContent('');
   });
 
   it('wires aria-invalid and aria-describedby on invalid inputs and uses SoftDisabledButton while refreshing preview', async () => {

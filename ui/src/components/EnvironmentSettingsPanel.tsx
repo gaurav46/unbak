@@ -1,4 +1,13 @@
-import { useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+} from 'react';
 import { RefreshCw, Search, TriangleExclamationPoint } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { useResetSystemSetting, useSystemSettings, useUpdateSystemSetting } from '../api/hooks';
@@ -10,12 +19,27 @@ import type {
 } from '../api/types';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
-import { ActionButton, OutlinedButton, Select, Switch, TextInput } from './FormControls';
+import { restoreFocusOrFallback } from '../lib/useDismissFocusRestore';
+import {
+  ActionButton,
+  FieldError,
+  focusFieldById,
+  OutlinedButton,
+  Select,
+  SoftDisabledButton,
+  Switch,
+  TextInput,
+} from './FormControls';
 import { LoadingStatus } from './LiveStatusRegion';
 import { ModalDialog } from './ModalDialog';
 import { PermissionNotice } from './PermissionNotice';
 import { QueryErrorBanner } from './QueryErrorBanner';
 import { ScrollableRegion } from './ScrollableRegion';
+
+const SEARCH_ANNOUNCE_DEBOUNCE_MS = 250;
+
+type PendingFocusRequest =
+  { kind: 'editor'; key: string } | { kind: 'edit-button'; key: string; fallbackRowIndex?: number };
 
 const CATEGORY_OPTIONS: readonly {
   value: RuntimeEnvironmentSettingCategory | 'all';
@@ -140,12 +164,26 @@ export function EnvironmentSettingsPanel() {
   const [actionError, setActionError] = useState<string | null>(null);
   const [resettingKey, setResettingKey] = useState<string | null>(null);
   const [loopbackConfirmOpen, setLoopbackConfirmOpen] = useState(false);
+  const [focusTick, setFocusTick] = useState(0);
 
+  const idPrefix = useId();
   const overridesSwitchId = useId();
   const overridesSwitchLabelId = useId();
   const loopbackModalTitleId = useId();
   const loopbackModalDescId = useId();
+  const overridesSwitchRef = useRef<HTMLButtonElement | null>(null);
   const loopbackCancelRef = useRef<HTMLButtonElement | null>(null);
+  const loopbackRestoreFocusRef = useRef(true);
+  const pendingFocusRef = useRef<PendingFocusRequest | null>(null);
+
+  const getEditButtonId = useCallback((key: string) => `${idPrefix}-edit-${key}`, [idPrefix]);
+  const getEditorFieldId = useCallback((key: string) => `${idPrefix}-editor-${key}`, [idPrefix]);
+  const getErrorFieldId = useCallback((key: string) => `${idPrefix}-error-${key}`, [idPrefix]);
+
+  const queueFocus = useCallback((request: PendingFocusRequest) => {
+    pendingFocusRef.current = request;
+    setFocusTick((prev) => prev + 1);
+  }, []);
 
   const settingsQuery = useSystemSettings();
   const updateMutation = useUpdateSystemSetting();
@@ -171,6 +209,91 @@ export function EnvironmentSettingsPanel() {
     });
   }, [settings, categoryFilter, overridesOnly, searchQuery]);
 
+  const prevFilterRef = useRef({ searchQuery, categoryFilter, overridesOnly });
+
+  useEffect(() => {
+    const searchChanged = prevFilterRef.current.searchQuery !== searchQuery;
+    const categoryChanged = prevFilterRef.current.categoryFilter !== categoryFilter;
+    const overridesChanged = prevFilterRef.current.overridesOnly !== overridesOnly;
+
+    if (!searchChanged && !categoryChanged && !overridesChanged) {
+      return undefined;
+    }
+
+    prevFilterRef.current = { searchQuery, categoryFilter, overridesOnly };
+
+    if (settingsQuery.isLoading || settings.length === 0) {
+      return undefined;
+    }
+
+    const hasActiveFilter =
+      searchQuery.trim().length > 0 || categoryFilter !== 'all' || overridesOnly;
+    const message =
+      filteredSettings.length === 0
+        ? overridesOnly
+          ? 'No runtime setting overrides match your current filters.'
+          : 'No runtime settings match your current filters.'
+        : hasActiveFilter
+          ? `Showing ${filteredSettings.length} of ${settings.length} runtime settings.`
+          : `Showing all ${settings.length} runtime settings.`;
+
+    if (searchChanged && !categoryChanged && !overridesChanged) {
+      const timer = window.setTimeout(() => {
+        announce(message);
+      }, SEARCH_ANNOUNCE_DEBOUNCE_MS);
+      return () => {
+        window.clearTimeout(timer);
+      };
+    }
+
+    announce(message);
+    return undefined;
+  }, [
+    announce,
+    categoryFilter,
+    filteredSettings.length,
+    overridesOnly,
+    searchQuery,
+    settings.length,
+    settingsQuery.isLoading,
+  ]);
+
+  useLayoutEffect(() => {
+    const pending = pendingFocusRef.current;
+    if (!pending) return;
+    pendingFocusRef.current = null;
+
+    if (pending.kind === 'editor') {
+      focusFieldById(getEditorFieldId(pending.key));
+      return;
+    }
+
+    if (focusFieldById(getEditButtonId(pending.key))) {
+      return;
+    }
+
+    if (pending.fallbackRowIndex !== undefined) {
+      for (let i = pending.fallbackRowIndex; i < filteredSettings.length; i += 1) {
+        const candidate = filteredSettings[i];
+        if (candidate && focusFieldById(getEditButtonId(candidate.key))) {
+          return;
+        }
+      }
+      for (
+        let i = Math.min(pending.fallbackRowIndex - 1, filteredSettings.length - 1);
+        i >= 0;
+        i -= 1
+      ) {
+        const candidate = filteredSettings[i];
+        if (candidate && focusFieldById(getEditButtonId(candidate.key))) {
+          return;
+        }
+      }
+    }
+
+    restoreFocusOrFallback(overridesSwitchRef);
+  }, [filteredSettings, focusTick, getEditButtonId, getEditorFieldId]);
+
   const startEditing = (entry: RuntimeEnvironmentSettingEntry) => {
     if (!canManageSettings || entry.reload_mode !== 'live') return;
     setEditingKey(entry.key);
@@ -183,18 +306,28 @@ export function EnvironmentSettingsPanel() {
     );
     setInlineError(null);
     setActionError(null);
+    queueFocus({ kind: 'editor', key: entry.key });
   };
 
   const cancelEditing = () => {
+    const keyToRestore = editingKey;
     setEditingKey(null);
     setDraftValue('');
     setInlineError(null);
     setLoopbackConfirmOpen(false);
+    if (keyToRestore) {
+      queueFocus({ kind: 'edit-button', key: keyToRestore });
+    }
   };
 
+  const isSavePending =
+    updateMutation.isPending || (resetMutation.isPending && resettingKey === null);
+
   const commitSave = async (entry: RuntimeEnvironmentSettingEntry, valueToSave: string) => {
+    if (isSavePending) return;
     setInlineError(null);
     setActionError(null);
+    const currentRowIndex = filteredSettings.findIndex((item) => item.key === entry.key);
     let payloadValue: unknown;
     const trimmed = valueToSave.trim();
     if (entry.value_type === 'boolean') {
@@ -206,13 +339,21 @@ export function EnvironmentSettingsPanel() {
       if (trimmed === '' && entry.key === 'public_url') {
         try {
           await resetMutation.mutateAsync(entry.key);
+          loopbackRestoreFocusRef.current = false;
           setEditingKey(null);
           setDraftValue('');
           setLoopbackConfirmOpen(false);
+          queueFocus({
+            kind: 'edit-button',
+            key: entry.key,
+            fallbackRowIndex: currentRowIndex >= 0 ? currentRowIndex : 0,
+          });
           announce(`Cleared ${entry.key}.`);
         } catch (err) {
           setInlineError(errorMessage(err));
+          loopbackRestoreFocusRef.current = false;
           setLoopbackConfirmOpen(false);
+          queueFocus({ kind: 'editor', key: entry.key });
         }
         return;
       }
@@ -223,22 +364,32 @@ export function EnvironmentSettingsPanel() {
         key: entry.key,
         body: { value: payloadValue },
       });
+      loopbackRestoreFocusRef.current = false;
       setEditingKey(null);
       setDraftValue('');
       setLoopbackConfirmOpen(false);
+      queueFocus({
+        kind: 'edit-button',
+        key: entry.key,
+        fallbackRowIndex: currentRowIndex >= 0 ? currentRowIndex : 0,
+      });
       announce(`Updated ${entry.key}.`);
     } catch (err) {
       setInlineError(errorMessage(err));
+      loopbackRestoreFocusRef.current = false;
       setLoopbackConfirmOpen(false);
+      queueFocus({ kind: 'editor', key: entry.key });
     }
   };
 
   const handleSaveClick = (entry: RuntimeEnvironmentSettingEntry) => {
+    if (isSavePending) return;
     if (
       entry.key === 'probe_allow_loopback' &&
       draftValue.trim().toLowerCase() === 'true' &&
       entry.effective_value !== true
     ) {
+      loopbackRestoreFocusRef.current = true;
       setLoopbackConfirmOpen(true);
       return;
     }
@@ -247,6 +398,8 @@ export function EnvironmentSettingsPanel() {
 
   const handleResetClick = async (entry: RuntimeEnvironmentSettingEntry) => {
     if (!canManageSettings || entry.reload_mode !== 'live') return;
+    if (resettingKey === entry.key && resetMutation.isPending) return;
+    const currentRowIndex = filteredSettings.findIndex((item) => item.key === entry.key);
     setActionError(null);
     setInlineError(null);
     setResettingKey(entry.key);
@@ -256,6 +409,11 @@ export function EnvironmentSettingsPanel() {
         setEditingKey(null);
         setDraftValue('');
       }
+      queueFocus({
+        kind: 'edit-button',
+        key: entry.key,
+        fallbackRowIndex: currentRowIndex >= 0 ? currentRowIndex : 0,
+      });
       announce(`Reset ${entry.key} to its startup or default value.`);
     } catch (err) {
       setActionError(errorMessage(err));
@@ -267,7 +425,20 @@ export function EnvironmentSettingsPanel() {
   const handleEditKeyDown = (
     event: KeyboardEvent<HTMLInputElement | HTMLSelectElement>,
     entry: RuntimeEnvironmentSettingEntry,
+    isSavingThis: boolean,
   ) => {
+    if (isSavingThis) {
+      if (
+        event.key === 'Enter' ||
+        event.key === 'Escape' ||
+        event.key === ' ' ||
+        event.key === 'ArrowUp' ||
+        event.key === 'ArrowDown'
+      ) {
+        event.preventDefault();
+      }
+      return;
+    }
     if (event.key === 'Enter') {
       event.preventDefault();
       handleSaveClick(entry);
@@ -347,6 +518,7 @@ export function EnvironmentSettingsPanel() {
 
           <div className="inline-flex items-center gap-2.5 pl-1">
             <Switch
+              ref={overridesSwitchRef}
               id={overridesSwitchId}
               checked={overridesOnly}
               size="sm"
@@ -366,8 +538,9 @@ export function EnvironmentSettingsPanel() {
         <OutlinedButton
           size="sm"
           onClick={() => void settingsQuery.refetch()}
-          disabled={settingsQuery.isFetching}
+          pending={settingsQuery.isFetching}
           aria-label="Refresh environment settings"
+          pendingAriaLabel="Refreshing environment settings"
         >
           <RefreshCw
             className={`h-3.5 w-3.5 ${settingsQuery.isFetching ? 'animate-spin' : ''}`}
@@ -436,8 +609,11 @@ export function EnvironmentSettingsPanel() {
                     const sourceBadge = sourceBadgeMeta(entry.source);
                     const reloadBadge = reloadBadgeMeta(entry.reload_mode);
                     const formattedValue = formatEffectiveValue(entry);
-                    const isSavingThis = isEditing && updateMutation.isPending;
+                    const isSavingThis = isEditing && isSavePending;
                     const isResettingThis = resettingKey === entry.key && resetMutation.isPending;
+                    const editButtonId = getEditButtonId(entry.key);
+                    const editorFieldId = getEditorFieldId(entry.key);
+                    const errorFieldId = getErrorFieldId(entry.key);
 
                     return (
                       <tr
@@ -449,10 +625,15 @@ export function EnvironmentSettingsPanel() {
                             : 'hover:bg-slate-50/60 transition-colors'
                         }
                       >
-                        <td className="px-4 py-3.5 align-middle" title={entry.description}>
+                        <td className="px-4 py-3.5 align-middle">
                           <div className="font-mono text-sm font-medium text-slate-900">
                             {entry.key}
                           </div>
+                          {entry.description && (
+                            <p className="mt-1 text-xs text-slate-600 leading-snug">
+                              {entry.description}
+                            </p>
+                          )}
                           {entry.dev_only && (
                             <div className="mt-0.5 text-xs text-slate-500">Dev-only</div>
                           )}
@@ -463,44 +644,53 @@ export function EnvironmentSettingsPanel() {
                             <div className="space-y-1.5">
                               {entry.value_type === 'boolean' ? (
                                 <Select
+                                  id={editorFieldId}
                                   value={draftValue}
                                   onChange={(event) => {
+                                    if (isSavingThis) return;
                                     setDraftValue(event.target.value);
                                     setInlineError(null);
                                   }}
-                                  onKeyDown={(event) => handleEditKeyDown(event, entry)}
+                                  onKeyDown={(event) =>
+                                    handleEditKeyDown(event, entry, isSavingThis)
+                                  }
                                   aria-label={`Edit ${entry.key}`}
-                                  disabled={isSavingThis}
-                                  className="font-mono text-sm w-full max-w-[260px]"
+                                  invalid={Boolean(inlineError)}
+                                  aria-describedby={inlineError ? errorFieldId : undefined}
+                                  aria-disabled={isSavingThis || undefined}
+                                  className="font-mono text-sm w-full max-w-[260px] aria-disabled:bg-slate-100 aria-disabled:text-slate-500 aria-disabled:cursor-not-allowed"
                                 >
                                   <option value="false">false</option>
                                   <option value="true">true</option>
                                 </Select>
                               ) : (
                                 <TextInput
+                                  id={editorFieldId}
                                   type={entry.value_type === 'integer' ? 'number' : 'text'}
                                   inputMode={entry.value_type === 'integer' ? 'numeric' : undefined}
                                   value={draftValue}
                                   onChange={(event) => {
+                                    if (isSavingThis) return;
                                     setDraftValue(event.target.value);
                                     setInlineError(null);
                                   }}
-                                  onKeyDown={(event) => handleEditKeyDown(event, entry)}
+                                  onKeyDown={(event) =>
+                                    handleEditKeyDown(event, entry, isSavingThis)
+                                  }
                                   aria-label={`Edit ${entry.key}`}
+                                  invalid={Boolean(inlineError)}
+                                  aria-describedby={inlineError ? errorFieldId : undefined}
                                   placeholder={
                                     entry.key === 'public_url'
                                       ? 'https://console.example.com'
                                       : undefined
                                   }
-                                  disabled={isSavingThis}
-                                  className="font-mono text-sm w-full max-w-[280px]"
+                                  readOnly={isSavingThis}
+                                  aria-disabled={isSavingThis || undefined}
+                                  className="font-mono text-sm w-full max-w-[280px] aria-disabled:bg-slate-100 aria-disabled:text-slate-500 aria-disabled:cursor-not-allowed"
                                 />
                               )}
-                              {inlineError && (
-                                <p role="alert" className="text-xs text-rose-700 leading-snug">
-                                  {inlineError}
-                                </p>
-                              )}
+                              <FieldError id={errorFieldId} error={inlineError} />
                             </div>
                           ) : (
                             <div className="flex flex-wrap items-baseline gap-1.5 font-mono text-sm">
@@ -550,14 +740,18 @@ export function EnvironmentSettingsPanel() {
                               <ActionButton
                                 tone="primary"
                                 size="sm"
-                                disabled={isSavingThis}
+                                pending={isSavingThis}
+                                pendingLabel="Saving..."
+                                aria-label={`Save ${entry.key}`}
+                                pendingAriaLabel={`Saving ${entry.key}`}
                                 onClick={() => handleSaveClick(entry)}
                               >
-                                {isSavingThis ? 'Saving...' : 'Save'}
+                                Save
                               </ActionButton>
                               <OutlinedButton
                                 size="sm"
                                 disabled={isSavingThis}
+                                aria-label={`Cancel editing ${entry.key}`}
                                 onClick={cancelEditing}
                               >
                                 Cancel
@@ -566,21 +760,25 @@ export function EnvironmentSettingsPanel() {
                           ) : (
                             <div className="inline-flex items-center justify-end gap-3">
                               <button
+                                id={editButtonId}
                                 type="button"
+                                aria-label={`Edit ${entry.key}`}
                                 onClick={() => startEditing(entry)}
                                 className="text-xs font-semibold text-indigo-700 hover:text-indigo-900 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 rounded"
                               >
                                 Edit
                               </button>
                               {entry.source === 'override' && (
-                                <button
+                                <SoftDisabledButton
                                   type="button"
-                                  disabled={isResettingThis}
+                                  pending={isResettingThis}
+                                  aria-label={`Reset ${entry.key}`}
+                                  pendingAriaLabel={`Resetting ${entry.key}`}
                                   onClick={() => void handleResetClick(entry)}
-                                  className="text-xs font-medium text-slate-600 hover:text-slate-900 disabled:opacity-50 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 rounded"
+                                  className="text-xs font-medium text-slate-600 hover:text-slate-900 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 rounded"
                                 >
                                   {isResettingThis ? 'Resetting...' : 'Reset'}
-                                </button>
+                                </SoftDisabledButton>
                               )}
                             </div>
                           )}
@@ -601,6 +799,7 @@ export function EnvironmentSettingsPanel() {
         labelledBy={loopbackModalTitleId}
         describedBy={loopbackModalDescId}
         initialFocusRef={loopbackCancelRef}
+        restoreFocusRef={loopbackRestoreFocusRef}
         preventClose={updateMutation.isPending}
         header={
           <div className="flex items-start gap-3 border-b border-slate-200 px-6 py-4">
@@ -628,14 +827,15 @@ export function EnvironmentSettingsPanel() {
             <ActionButton
               tone="danger"
               size="md"
-              disabled={updateMutation.isPending}
+              pending={updateMutation.isPending}
+              pendingLabel="Enabling..."
               onClick={() => {
                 if (editingEntry) {
                   void commitSave(editingEntry, 'true');
                 }
               }}
             >
-              {updateMutation.isPending ? 'Enabling...' : 'Enable loopback probes'}
+              Enable loopback probes
             </ActionButton>
           </div>
         }

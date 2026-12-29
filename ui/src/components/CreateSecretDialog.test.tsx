@@ -1611,5 +1611,103 @@ describe('CreateSecretDialog active KEK discovery and secret preservation', () =
         within(dialog).queryByRole('button', { name: /external secret store/i }),
       ).not.toBeInTheDocument();
     });
+
+    it('preserves focus on Test Reference while pending, pre-mounts role="status", and links provider hint via aria-describedby', async () => {
+      const user = userEvent.setup();
+      const deferred: { resolve: ((value: Response) => void) | null } = { resolve: null };
+      let validateRequests = 0;
+
+      server.use(
+        http.get(`${API_BASE}/keys/metadata`, () =>
+          HttpResponse.json({
+            active_kek_id: 'dev-kek-01',
+            external_backends: [
+              {
+                backend: 'aws_secrets_manager',
+                label: 'AWS Secrets Manager',
+                configured: true,
+                detail: 'AWS Secrets Manager (region: us-east-1)',
+              },
+            ],
+          }),
+        ),
+        http.post(`${API_BASE}/keys/validate-external-ref`, () => {
+          validateRequests += 1;
+          return new Promise<Response>((resolve) => {
+            deferred.resolve = resolve;
+          });
+        }),
+      );
+
+      render(<CreateSecretHarness defaultPurpose="connection_credential" />);
+      await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
+      const dialog = screen.getByRole('dialog');
+
+      // Switch to External Secret Store.
+      await user.click(within(dialog).getByRole('button', { name: /external secret store/i }));
+
+      // 1. Provider select is programmatically described by its configured-backends summary.
+      const providerSelect = within(dialog).getByLabelText(/secret manager provider/i);
+      expect(providerSelect).toHaveAttribute('id', 'secret-external-provider');
+      expect(providerSelect).toHaveAttribute('aria-describedby', 'secret-external-provider-hint');
+      await waitFor(() => {
+        const hintEl = dialog.querySelector('#secret-external-provider-hint');
+        expect(hintEl).not.toBeNull();
+        expect(hintEl).toHaveTextContent(/configured backends:.*aws secrets manager/i);
+      });
+
+      // 2. Persistent role="status" live region is mounted before testing.
+      const statusRegion = within(dialog).getByRole('status');
+      expect(statusRegion).toHaveAttribute('aria-live', 'polite');
+      expect(statusRegion).toHaveAttribute('aria-atomic', 'true');
+      expect(statusRegion).toHaveTextContent('');
+      expect(
+        within(dialog).queryByTestId('external-ref-validation-banner'),
+      ).not.toBeInTheDocument();
+
+      // Fill reference and activate Test Reference.
+      const arn = 'arn:aws:secretsmanager:us-east-1:123456789012:secret:unbak/prod/postgres-AbCdEf';
+      await user.click(within(dialog).getByLabelText(/external secret reference/i));
+      await user.paste(arn);
+
+      const testButton = within(dialog).getByRole('button', { name: /test reference/i });
+      await user.click(testButton);
+
+      // 3. While pending, Test Reference stays focused with soft-disabled ARIA state and blocks duplicate clicks.
+      await waitFor(() => {
+        expect(testButton).toHaveAttribute('aria-busy', 'true');
+      });
+      expect(testButton).toHaveAttribute('aria-disabled', 'true');
+      expect(testButton).not.toBeDisabled();
+      expect(testButton).toHaveTextContent(/testing…/i);
+      expect(testButton).toHaveFocus();
+
+      await user.click(testButton);
+      expect(validateRequests).toBe(1);
+
+      // Resolve with a warning result that includes both message and hint.
+      deferred.resolve?.(
+        HttpResponse.json({
+          valid: false,
+          syntax_valid: true,
+          reachable: false,
+          message: 'Backend could not reach the secret.',
+          hint: 'Verify IAM permissions for secretsmanager:GetSecretValue.',
+        }),
+      );
+
+      await waitFor(() => {
+        expect(within(dialog).getByTestId('external-ref-validation-banner')).toBeInTheDocument();
+      });
+
+      // Same persistent role="status" node now announces the combined message and hint.
+      expect(within(dialog).getByRole('status')).toBe(statusRegion);
+      expect(statusRegion).toHaveTextContent(
+        'Backend could not reach the secret. Verify IAM permissions for secretsmanager:GetSecretValue.',
+      );
+      expect(testButton).not.toHaveAttribute('aria-busy');
+      expect(testButton).not.toHaveAttribute('aria-disabled');
+      expect(testButton).toHaveFocus();
+    });
   });
 });

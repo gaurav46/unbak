@@ -1,7 +1,13 @@
+import { useState } from 'react';
+import { render, screen, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
+import type { OnlineWorkerMemorySummary } from '../lib/workerMemory';
 import {
+  PipelineExecutionLimitsSection,
   createExecutionLimitsDraft,
   validateExecutionLimitsDraft,
+  type ExecutionLimitsDraft,
 } from './PipelineExecutionLimitsSection';
 
 describe('validateExecutionLimitsDraft', () => {
@@ -121,5 +127,151 @@ describe('validateExecutionLimitsDraft', () => {
     const result = validateExecutionLimitsDraft(draft, null);
     expect(result.error).toBeNull();
     expect(result.parsedRunTimeoutSecs).toBe(180);
+  });
+});
+
+function createWorkerMemory(
+  overrides: Partial<OnlineWorkerMemorySummary> = {},
+): OnlineWorkerMemorySummary {
+  return {
+    telemetryStatus: 'ready',
+    onlineWorkerCount: 2,
+    reportingWorkerCount: 2,
+    lowestCeilingBytes: 64 * 1024 * 1024,
+    lowestCeilingMib: 64,
+    defaultMinMib: 64,
+    defaultMaxMib: 64,
+    telemetryLabel: 'Fleet default: 64 MiB · Active ceiling: 64 MiB (2 online workers)',
+    ...overrides,
+  };
+}
+
+function ExecutionLimitsHarness({
+  idPrefix = 'test-limits',
+  workerMemory = createWorkerMemory(),
+  initialDraft = createExecutionLimitsDraft(null),
+  errorSummaryId,
+}: {
+  idPrefix?: string;
+  workerMemory?: OnlineWorkerMemorySummary;
+  initialDraft?: ExecutionLimitsDraft;
+  errorSummaryId?: string;
+}) {
+  const [draft, setDraft] = useState<ExecutionLimitsDraft>(initialDraft);
+  const validation = validateExecutionLimitsDraft(draft, null);
+  return (
+    <PipelineExecutionLimitsSection
+      idPrefix={idPrefix}
+      draft={draft}
+      validation={validation}
+      workerMemory={workerMemory}
+      errorSummaryId={errorSummaryId}
+      onChange={(patch) => setDraft((prev) => ({ ...prev, ...patch }))}
+    />
+  );
+}
+
+describe('PipelineExecutionLimitsSection accessibility', () => {
+  it('exposes role="group" named "Execution Limits" around all four numeric inputs', () => {
+    render(<ExecutionLimitsHarness />);
+
+    const group = screen.getByRole('group', { name: 'Execution Limits' });
+    expect(group).toHaveAttribute('aria-labelledby', 'test-limits-execution-limits-heading');
+    expect(document.getElementById('test-limits-execution-limits-heading')).toHaveTextContent(
+      'Execution Limits',
+    );
+    expect(within(group).getByLabelText(/max concurrent partitions/i)).toBeInTheDocument();
+    expect(within(group).getByLabelText(/memory budget \(mib\)/i)).toBeInTheDocument();
+    expect(within(group).getByLabelText(/run timeout \(min\)/i)).toBeInTheDocument();
+    expect(within(group).getByLabelText(/partition timeout \(sec\)/i)).toBeInTheDocument();
+  });
+
+  it('keeps an empty role="status" node mounted before clamp, updates the same node on clamp, and clears on reset', async () => {
+    const user = userEvent.setup();
+    render(<ExecutionLimitsHarness />);
+
+    const memoryInput = screen.getByLabelText(/memory budget \(mib\)/i);
+    const statusNode = screen.getByTestId('test-limits-memory-clamp-status');
+
+    expect(statusNode).toHaveAttribute('role', 'status');
+    expect(statusNode).toHaveAttribute('aria-live', 'polite');
+    expect(statusNode).toHaveAttribute('aria-atomic', 'true');
+    expect(statusNode).toHaveAttribute('id', 'test-limits-memory-clamp-warning');
+    expect(statusNode).toBeEmptyDOMElement();
+    expect(screen.queryByTestId('test-limits-memory-clamp-warning')).not.toBeInTheDocument();
+    expect(memoryInput).toHaveAttribute('aria-describedby', 'test-limits-memory-budget-hint');
+
+    await user.type(memoryInput, '256');
+
+    expect(screen.getByTestId('test-limits-memory-clamp-status')).toBe(statusNode);
+    expect(statusNode).toHaveTextContent(
+      'Exceeds active worker ceiling (64 MiB). Workers will clamp runs to 64 MiB until restarted with --max-memory-limit-bytes.',
+    );
+    expect(screen.getByTestId('test-limits-memory-clamp-warning')).toHaveTextContent(
+      'Exceeds active worker ceiling (64 MiB). Workers will clamp runs to 64 MiB until restarted with --max-memory-limit-bytes.',
+    );
+    expect(memoryInput).toHaveAttribute(
+      'aria-describedby',
+      'test-limits-memory-budget-hint test-limits-memory-clamp-warning',
+    );
+
+    await user.clear(memoryInput);
+
+    expect(screen.getByTestId('test-limits-memory-clamp-status')).toBe(statusNode);
+    expect(statusNode).toBeEmptyDOMElement();
+    expect(screen.queryByTestId('test-limits-memory-clamp-warning')).not.toBeInTheDocument();
+    expect(memoryInput).toHaveAttribute('aria-describedby', 'test-limits-memory-budget-hint');
+  });
+
+  it('keeps the clamp status region empty when memory budget is invalid or telemetry is not ready', async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(
+      <ExecutionLimitsHarness errorSummaryId="test-limits-error-summary" />,
+    );
+
+    const memoryInput = screen.getByLabelText(/memory budget \(mib\)/i);
+    const statusNode = screen.getByTestId('test-limits-memory-clamp-status');
+
+    await user.type(memoryInput, '4096');
+    expect(screen.getByTestId('test-limits-memory-clamp-status')).toBe(statusNode);
+    expect(statusNode).toBeEmptyDOMElement();
+    expect(screen.queryByTestId('test-limits-memory-clamp-warning')).not.toBeInTheDocument();
+    expect(memoryInput).toHaveAttribute(
+      'aria-describedby',
+      'test-limits-memory-budget-hint test-limits-error-summary',
+    );
+
+    await user.clear(memoryInput);
+    await user.type(memoryInput, '256');
+    expect(statusNode).toHaveTextContent('Exceeds active worker ceiling (64 MiB).');
+
+    rerender(
+      <ExecutionLimitsHarness
+        errorSummaryId="test-limits-error-summary"
+        workerMemory={createWorkerMemory({
+          lowestCeilingBytes: 128 * 1024 * 1024,
+          lowestCeilingMib: 128,
+          telemetryLabel: 'Fleet default: 64 MiB · Active ceiling: 128 MiB (2 online workers)',
+        })}
+      />,
+    );
+    expect(screen.getByTestId('test-limits-memory-clamp-status')).toBe(statusNode);
+    expect(statusNode).toHaveTextContent('Exceeds active worker ceiling (128 MiB).');
+
+    rerender(
+      <ExecutionLimitsHarness
+        errorSummaryId="test-limits-error-summary"
+        workerMemory={createWorkerMemory({
+          telemetryStatus: 'error',
+          lowestCeilingBytes: null,
+          lowestCeilingMib: null,
+          telemetryLabel: 'Unable to load worker memory limits. Clamp checks are unavailable.',
+        })}
+      />,
+    );
+    expect(screen.getByTestId('test-limits-memory-clamp-status')).toBe(statusNode);
+    expect(statusNode).toBeEmptyDOMElement();
+    expect(screen.queryByTestId('test-limits-memory-clamp-warning')).not.toBeInTheDocument();
+    expect(memoryInput).toHaveAttribute('aria-describedby', 'test-limits-memory-budget-hint');
   });
 });
