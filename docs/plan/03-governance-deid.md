@@ -29,7 +29,7 @@ includes it can be approved.
 A policy version is immutable once approved. It holds:
 
 - **Table and column selection.** An allow-list. Anything not listed is excluded.
-- **Column rules**: `keep | drop | null | redact(mask) | character_scramble | tokenize | fake | date_shift | generalize | cast | json_mask | xml_mask | html_mask | csv_mask | regex_mask | find_and_replace | noise | constant | categorical | custom_categorical | sequential_integer | random_number | continuous | template | algebraic | cross_table_sum | event_timestamps`.
+- **Column rules**: `keep | drop | null | redact(mask) | character_scramble | tokenize | fake | date_shift | generalize | cast | json_mask | xml_mask | html_mask | csv_mask | regex_mask | find_and_replace | noise | constant | categorical | custom_categorical | sequential_integer | random_number | random_timestamp | continuous | template | algebraic | cross_table_sum | event_timestamps`.
 - **Row rules**: an exclusion predicate, or a conditional column rule. Example for a feature-key table:
 
 ```yaml
@@ -64,7 +64,7 @@ columns:
 | Technique | How | Keeps |
 |---|---|---|
 | Deterministic tokenize | HMAC-SHA256(key, normalized value), encoded to the column's type and length. For format-preserving values (SSN, MRN, phone) the option is 8-round mixed-radix Feistel FPE (`crates/unbak-deid/src/tokenize.rs`) preserving character classes and skeleton delimiters | Joins and FKs across tables and runs, uniqueness, length/format |
-| Realistic fake | A seeded generator (`HMAC(key, entity key, column)` or shared `link_group` persona) across 19 `FakeKind` categories (`first_name`, `last_name`, `full_name`, `email`, `phone`, `address`, `mrn`, `city`, `company`, `ssn`, `credit_card`, `ip_address`, `uuid`, `state`, `zip`, `country`, `url`, `hostname`, `mac_address`) producing validator-friendly synthetic data | Consistency per entity (the same patient gets the same fake persona everywhere), plausible UI data |
+| Realistic fake | A seeded generator (`HMAC(key, entity key, column)` or shared `link_group` persona) across 20 `FakeKind` categories (`first_name`, `last_name`, `full_name`, `email`, `unique_email`, `phone`, `address`, `mrn`, `city`, `company`, `ssn`, `credit_card`, `ip_address`, `uuid`, `state`, `zip`, `country`, `url`, `hostname`, `mac_address`) producing validator-friendly synthetic data | Consistency per entity (the same patient gets the same fake persona everywhere), plausible UI data |
 | Date shift | Offset = HMAC(key, entity key) mod ±N days (default ±180), applied to all date/datetime columns tagged for the entity. Optional generalize-to-year for DOB, and ages over 89 bucketed | Intervals within an entity, day-of-week optional |
 | Null / redact / generalize / cast | All-null, partial mask (`***-**-1234`), ZIP→3 digits (with the 17 Safe Harbor low-population ZIP3 prefixes → `000`), year-only date generalization, numeric floor-bucketing, and Arrow type casting | Schema shape |
 | Semi-structured path & delimited masking (`json_mask`, `xml_mask`, `html_mask`, `csv_mask`) | Ordered `JSONPath` / `XPath` leaf transforms compiled into a single-pass path trie automaton (`path_automaton.rs`) for JSON, XML, and HTML5 with bounded traversal (`MAX_PATH_TRAVERSAL_STEPS`), plus RFC 4180 zero-based field-index CSV masking (`mask_csv_array`, `default_rule`), all with configurable `ParseErrorFallback` and `lower-env` leaf/fallback validation | Document or delimited-cell structure and unselected fields |

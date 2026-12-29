@@ -160,6 +160,7 @@ export interface ClassifiedOrderableColumn {
 export interface IncrementalWatermarkValidation {
   config: PolicyIncrementalConfig;
   replicationMethod: IncrementalReplicationMethod;
+  writeStrategy: IncrementalWriteStrategy;
   deleteMode: WalDeleteMode;
   isPostgresSource: boolean;
   walSlot: string | null;
@@ -172,9 +173,30 @@ export interface IncrementalWatermarkValidation {
   selectedColumn: CatalogColumn | null;
   selectedClassification: ClassificationLabel | null;
   watermarkError: string | null;
+  droppedPrimaryKeyColumns: readonly string[];
   isMissingPrimaryKeyForUpsert: boolean;
   isMissingPrimaryKeyForHardDelete: boolean;
+  upsertPrimaryKeyError: string | null;
+  hardDeletePrimaryKeyError: string | null;
   isReady: boolean;
+}
+
+function formatPrimaryKeyError(
+  hasPrimaryKey: boolean,
+  droppedPrimaryKeyColumns: readonly string[],
+  fallbackOptionLabel: 'Append only' | 'Soft delete tombstone',
+): string | null {
+  if (!hasPrimaryKey) {
+    return `Table has no primary key. Switch to ${fallbackOptionLabel} or declare a primary key.`;
+  }
+  if (droppedPrimaryKeyColumns.length === 1) {
+    return `Primary key column "${droppedPrimaryKeyColumns[0]}" is set to Drop. Restore it in column rules or switch to ${fallbackOptionLabel}.`;
+  }
+  if (droppedPrimaryKeyColumns.length > 1) {
+    const formattedNames = droppedPrimaryKeyColumns.map((col) => `"${col}"`).join(', ');
+    return `Primary key columns ${formattedNames} are set to Drop. Restore them in column rules or switch to ${fallbackOptionLabel}.`;
+  }
+  return null;
 }
 
 /** Build a sensible default `PolicyIncrementalConfig` for a catalog table using safe classifications. */
@@ -220,6 +242,7 @@ export function evaluateIncrementalWatermarkValidation(
 ): IncrementalWatermarkValidation {
   const config = rule.incremental ?? defaultIncrementalConfig(catalog, rule.columns);
   const replicationMethod: IncrementalReplicationMethod = config.replication_method ?? 'watermark';
+  const writeStrategy: IncrementalWriteStrategy = config.write_strategy ?? 'upsert';
   const deleteMode: WalDeleteMode = config.delete_mode ?? 'tombstone';
   const ruleClassificationByName = buildRuleClassificationMap(rule.columns);
 
@@ -292,15 +315,29 @@ export function evaluateIncrementalWatermarkValidation(
     }
   }
 
-  const hasPrimaryKey = (catalog?.primary_key.length ?? 0) > 0;
-  const isMissingPrimaryKeyForUpsert =
-    replicationMethod === 'watermark' && config.write_strategy === 'upsert' && !hasPrimaryKey;
+  const primaryKey = catalog?.primary_key ?? [];
+  const hasPrimaryKey = primaryKey.length > 0;
+  const includedColumnNames = new Set(
+    rule.columns.filter((c) => c.action !== 'drop').map((c) => c.column),
+  );
+  const droppedPrimaryKeyColumns = primaryKey.filter((pk) => !includedColumnNames.has(pk));
+  const hasUsablePrimaryKey = hasPrimaryKey && droppedPrimaryKeyColumns.length === 0;
+
+  const isMissingPrimaryKeyForUpsert = writeStrategy === 'upsert' && !hasUsablePrimaryKey;
   const isMissingPrimaryKeyForHardDelete =
-    replicationMethod === 'wal_cdc' && deleteMode === 'hard_delete' && !hasPrimaryKey;
+    replicationMethod === 'wal_cdc' && deleteMode === 'hard_delete' && !hasUsablePrimaryKey;
+
+  const upsertPrimaryKeyError = isMissingPrimaryKeyForUpsert
+    ? formatPrimaryKeyError(hasPrimaryKey, droppedPrimaryKeyColumns, 'Append only')
+    : null;
+  const hardDeletePrimaryKeyError = isMissingPrimaryKeyForHardDelete
+    ? formatPrimaryKeyError(hasPrimaryKey, droppedPrimaryKeyColumns, 'Soft delete tombstone')
+    : null;
 
   return {
     config,
     replicationMethod,
+    writeStrategy,
     deleteMode,
     isPostgresSource,
     walSlot,
@@ -313,8 +350,11 @@ export function evaluateIncrementalWatermarkValidation(
     selectedColumn,
     selectedClassification,
     watermarkError,
+    droppedPrimaryKeyColumns,
     isMissingPrimaryKeyForUpsert,
     isMissingPrimaryKeyForHardDelete,
+    upsertPrimaryKeyError,
+    hardDeletePrimaryKeyError,
     isReady:
       watermarkError === null &&
       walCdcError === null &&
@@ -440,6 +480,130 @@ function evaluateWalProbeSteps(
   };
 }
 
+interface PrimaryKeyErrorCalloutProps {
+  id: string;
+  error: string;
+  editable: boolean;
+  recoveryLabel: string;
+  onRecover: () => void;
+}
+
+function PrimaryKeyErrorCallout({
+  id,
+  error,
+  editable,
+  recoveryLabel,
+  onRecover,
+}: PrimaryKeyErrorCalloutProps) {
+  return (
+    <div className="rounded-lg border border-rose-200 bg-rose-50 p-2.5 space-y-2">
+      <FieldError
+        id={id}
+        live="alert"
+        error={error}
+        className="mt-0 text-[11px] font-normal text-rose-900"
+      />
+      {editable && (
+        <div>
+          <OutlinedButton size="sm" tone="danger" onClick={onRecover}>
+            {recoveryLabel}
+          </OutlinedButton>
+        </div>
+      )}
+    </div>
+  );
+}
+
+interface WriteStrategyControlProps {
+  writeStrategy: IncrementalWriteStrategy;
+  editable: boolean;
+  primaryKey: readonly string[];
+  upsertPrimaryKeyError: string | null;
+  helperId: string;
+  errorId: string;
+  onChangeStrategy: (strategy: IncrementalWriteStrategy) => void;
+}
+
+function WriteStrategyControl({
+  writeStrategy,
+  editable,
+  primaryKey,
+  upsertPrimaryKeyError,
+  helperId,
+  errorId,
+  onChangeStrategy,
+}: WriteStrategyControlProps) {
+  const appendOnlyButtonRef = useRef<HTMLButtonElement | null>(null);
+  const hasError = upsertPrimaryKeyError !== null;
+
+  const handleRecoverAppendOnly = () => {
+    onChangeStrategy('append_only');
+    appendOnlyButtonRef.current?.focus();
+  };
+
+  return (
+    <div className="space-y-1.5">
+      <span className="block text-xs font-medium text-slate-800">Write strategy</span>
+      <div
+        role="group"
+        aria-label="Write strategy"
+        aria-describedby={hasError ? errorId : helperId}
+        className="grid grid-cols-2 gap-1 p-1 rounded-lg border border-slate-200 bg-slate-50"
+      >
+        <button
+          type="button"
+          disabled={!editable}
+          aria-pressed={writeStrategy === 'upsert'}
+          aria-describedby={hasError ? errorId : undefined}
+          onClick={() => onChangeStrategy('upsert')}
+          className={`px-2 py-1.5 rounded-md text-xs font-medium transition-colors ${
+            writeStrategy === 'upsert'
+              ? hasError
+                ? 'bg-white text-rose-700 border border-rose-500 shadow-2xs'
+                : 'bg-white text-emerald-800 border border-slate-200 shadow-2xs'
+              : 'text-slate-600 hover:text-slate-900'
+          } disabled:cursor-not-allowed disabled:opacity-60`}
+        >
+          Upsert by primary key
+        </button>
+        <button
+          ref={appendOnlyButtonRef}
+          type="button"
+          disabled={!editable}
+          aria-pressed={writeStrategy === 'append_only'}
+          onClick={() => onChangeStrategy('append_only')}
+          className={`px-2 py-1.5 rounded-md text-xs font-medium transition-colors ${
+            writeStrategy === 'append_only'
+              ? 'bg-white text-emerald-800 border border-slate-200 shadow-2xs'
+              : 'text-slate-600 hover:text-slate-900'
+          } disabled:cursor-not-allowed disabled:opacity-60`}
+        >
+          Append only
+        </button>
+      </div>
+      {writeStrategy === 'upsert' ? (
+        upsertPrimaryKeyError ? (
+          <PrimaryKeyErrorCallout
+            id={errorId}
+            error={upsertPrimaryKeyError}
+            editable={editable}
+            recoveryLabel="Switch to Append only"
+            onRecover={handleRecoverAppendOnly}
+          />
+        ) : (
+          <p id={helperId} className="font-mono text-[11px] text-slate-600">
+            Key: {primaryKey.join(', ')}
+          </p>
+        )
+      ) : (
+        <p id={helperId} className="text-[11px] text-slate-500">
+          Appends each delta batch as new rows without key deduplication
+        </p>
+      )}
+    </div>
+  );
+}
+
 export interface IncrementalTableModeConfigProps {
   policyId: string;
   rule: PolicyTableRule;
@@ -486,6 +650,7 @@ export function IncrementalTableModeConfig({
   const {
     config,
     replicationMethod,
+    writeStrategy,
     deleteMode,
     isPostgresSource,
     walSlot,
@@ -497,13 +662,15 @@ export function IncrementalTableModeConfig({
     ineligibleColumns,
     selectedColumn,
     watermarkError,
-    isMissingPrimaryKeyForUpsert,
     isMissingPrimaryKeyForHardDelete,
+    upsertPrimaryKeyError,
+    hardDeletePrimaryKeyError,
   } = validation;
   const isWalCdc = replicationMethod === 'wal_cdc';
 
   const primaryKey = catalog?.primary_key ?? [];
   const hasPrimaryKey = primaryKey.length > 0;
+  const tombstoneButtonRef = useRef<HTMLButtonElement | null>(null);
 
   // Query pipelines bound to this policy so we can display and reset the committed watermark.
   const pipelinesQuery = usePipelines({ enabled: canReadCatalog && Boolean(policyId) });
@@ -1183,70 +1350,96 @@ export function IncrementalTableModeConfig({
               </p>
             </div>
 
-            {/* Right column: Delete handling */}
-            <div className="md:col-span-5 space-y-2">
-              <span className="block text-xs font-medium text-slate-800">Delete handling</span>
-              <div
-                role="group"
-                aria-label="Delete handling"
-                aria-describedby={
-                  isMissingPrimaryKeyForHardDelete ? missingPkHardDeleteErrorId : deleteModeHelperId
-                }
-                className="grid grid-cols-2 gap-1 p-1 rounded-lg border border-slate-200 bg-slate-50"
-              >
-                <button
-                  type="button"
-                  disabled={!editable}
-                  aria-pressed={deleteMode === 'tombstone'}
-                  onClick={() => handleDeleteModeChange('tombstone')}
-                  className={`px-2 py-1.5 rounded-md text-xs font-medium transition-colors ${
-                    deleteMode === 'tombstone'
-                      ? 'bg-white text-emerald-800 border border-slate-200 shadow-2xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  } disabled:cursor-not-allowed disabled:opacity-60`}
-                >
-                  Soft delete tombstone
-                </button>
-                <button
-                  type="button"
-                  disabled={!editable}
-                  aria-pressed={deleteMode === 'hard_delete'}
+            {/* Right column: Write strategy stacked above Delete handling */}
+            <div className="md:col-span-5 space-y-4">
+              <WriteStrategyControl
+                writeStrategy={writeStrategy}
+                editable={editable}
+                primaryKey={primaryKey}
+                upsertPrimaryKeyError={upsertPrimaryKeyError}
+                helperId={writeStrategyHelperId}
+                errorId={missingPrimaryKeyErrorId}
+                onChangeStrategy={handleStrategyChange}
+              />
+
+              <div className="space-y-1.5">
+                <span className="block text-xs font-medium text-slate-800">Delete handling</span>
+                <div
+                  role="group"
+                  aria-label="Delete handling"
                   aria-describedby={
-                    isMissingPrimaryKeyForHardDelete ? missingPkHardDeleteErrorId : undefined
+                    isMissingPrimaryKeyForHardDelete
+                      ? missingPkHardDeleteErrorId
+                      : deleteModeHelperId
                   }
-                  onClick={() => handleDeleteModeChange('hard_delete')}
-                  className={`px-2 py-1.5 rounded-md text-xs font-medium transition-colors ${
-                    deleteMode === 'hard_delete'
-                      ? 'bg-white text-emerald-800 border border-slate-200 shadow-2xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  } disabled:cursor-not-allowed disabled:opacity-60`}
+                  className="grid grid-cols-2 gap-1 p-1 rounded-lg border border-slate-200 bg-slate-50"
                 >
-                  Hard delete
-                </button>
-              </div>
-              {deleteMode === 'tombstone' ? (
-                <p id={deleteModeHelperId} className="text-[11px] text-slate-500">
-                  Marks deleted rows with <code className="font-mono">_is_deleted = true</code> and
-                  LSN <code className="font-mono">_version</code> for downstream deduplication.
-                </p>
-              ) : (
-                <p id={deleteModeHelperId} className="text-[11px] text-slate-500">
-                  Propagates hard deletes using replica identity key (requires primary key or{' '}
-                  <code className="font-mono">REPLICA IDENTITY FULL</code>).
-                </p>
-              )}
-              {hasPrimaryKey ? (
-                <p className="font-mono text-[11px] text-slate-600">Key: {primaryKey.join(', ')}</p>
-              ) : (
-                isMissingPrimaryKeyForHardDelete && (
-                  <FieldError
+                  <button
+                    ref={tombstoneButtonRef}
+                    type="button"
+                    disabled={!editable}
+                    aria-pressed={deleteMode === 'tombstone'}
+                    onClick={() => handleDeleteModeChange('tombstone')}
+                    className={`px-2 py-1.5 rounded-md text-xs font-medium transition-colors ${
+                      deleteMode === 'tombstone'
+                        ? 'bg-white text-emerald-800 border border-slate-200 shadow-2xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    } disabled:cursor-not-allowed disabled:opacity-60`}
+                  >
+                    Soft delete tombstone
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!editable}
+                    aria-pressed={deleteMode === 'hard_delete'}
+                    aria-describedby={
+                      isMissingPrimaryKeyForHardDelete ? missingPkHardDeleteErrorId : undefined
+                    }
+                    onClick={() => handleDeleteModeChange('hard_delete')}
+                    className={`px-2 py-1.5 rounded-md text-xs font-medium transition-colors ${
+                      deleteMode === 'hard_delete'
+                        ? isMissingPrimaryKeyForHardDelete
+                          ? 'bg-white text-rose-700 border border-rose-500 shadow-2xs'
+                          : 'bg-white text-emerald-800 border border-slate-200 shadow-2xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    } disabled:cursor-not-allowed disabled:opacity-60`}
+                  >
+                    Hard delete
+                  </button>
+                </div>
+                {deleteMode === 'tombstone' ? (
+                  <p id={deleteModeHelperId} className="text-[11px] text-slate-500">
+                    Marks deleted rows with <code className="font-mono">_is_deleted = true</code>{' '}
+                    and LSN <code className="font-mono">_version</code> for downstream
+                    deduplication.
+                  </p>
+                ) : (
+                  <p id={deleteModeHelperId} className="text-[11px] text-slate-500">
+                    Propagates hard deletes using replica identity key (requires primary key or{' '}
+                    <code className="font-mono">REPLICA IDENTITY FULL</code>).
+                  </p>
+                )}
+                {hardDeletePrimaryKeyError ? (
+                  <PrimaryKeyErrorCallout
                     id={missingPkHardDeleteErrorId}
-                    live="alert"
-                    error="Table has no primary key. Switch to Soft delete tombstone or declare a primary key."
-                    className="mt-0 text-[11px] font-normal"
+                    error={hardDeletePrimaryKeyError}
+                    editable={editable}
+                    recoveryLabel="Switch to Soft delete tombstone"
+                    onRecover={() => {
+                      handleDeleteModeChange('tombstone');
+                      tombstoneButtonRef.current?.focus();
+                    }}
                   />
-                )
-              )}
+                ) : (
+                  deleteMode === 'hard_delete' &&
+                  hasPrimaryKey &&
+                  writeStrategy !== 'upsert' && (
+                    <p className="font-mono text-[11px] text-slate-600">
+                      Key: {primaryKey.join(', ')}
+                    </p>
+                  )
+                )}
+              </div>
             </div>
           </div>
         )
@@ -1339,65 +1532,15 @@ export function IncrementalTableModeConfig({
           </div>
 
           {/* Column 2: Write strategy */}
-          <div className="space-y-1.5">
-            <span className="block text-xs font-medium text-slate-800">Write strategy</span>
-            <div
-              role="group"
-              aria-label="Write strategy"
-              aria-describedby={
-                isMissingPrimaryKeyForUpsert ? missingPrimaryKeyErrorId : writeStrategyHelperId
-              }
-              className="grid grid-cols-2 gap-1 p-1 rounded-lg border border-slate-200 bg-slate-50"
-            >
-              <button
-                type="button"
-                disabled={!editable}
-                aria-pressed={config.write_strategy === 'upsert'}
-                aria-describedby={
-                  isMissingPrimaryKeyForUpsert ? missingPrimaryKeyErrorId : undefined
-                }
-                onClick={() => handleStrategyChange('upsert')}
-                className={`px-2 py-1.5 rounded-md text-xs font-medium transition-colors ${
-                  config.write_strategy === 'upsert'
-                    ? 'bg-white text-emerald-800 border border-slate-200 shadow-2xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                } disabled:cursor-not-allowed disabled:opacity-60`}
-              >
-                Upsert by primary key
-              </button>
-              <button
-                type="button"
-                disabled={!editable}
-                aria-pressed={config.write_strategy === 'append_only'}
-                onClick={() => handleStrategyChange('append_only')}
-                className={`px-2 py-1.5 rounded-md text-xs font-medium transition-colors ${
-                  config.write_strategy === 'append_only'
-                    ? 'bg-white text-emerald-800 border border-slate-200 shadow-2xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                } disabled:cursor-not-allowed disabled:opacity-60`}
-              >
-                Append only
-              </button>
-            </div>
-            {config.write_strategy === 'upsert' ? (
-              hasPrimaryKey ? (
-                <p id={writeStrategyHelperId} className="font-mono text-[11px] text-slate-600">
-                  Key: {primaryKey.join(', ')}
-                </p>
-              ) : (
-                <FieldError
-                  id={missingPrimaryKeyErrorId}
-                  live="alert"
-                  error="Table has no primary key. Switch to Append only or declare a primary key."
-                  className="mt-0 text-[11px] font-normal"
-                />
-              )
-            ) : (
-              <p id={writeStrategyHelperId} className="text-[11px] text-slate-500">
-                Appends each delta batch as new rows without key deduplication
-              </p>
-            )}
-          </div>
+          <WriteStrategyControl
+            writeStrategy={writeStrategy}
+            editable={editable}
+            primaryKey={primaryKey}
+            upsertPrimaryKeyError={upsertPrimaryKeyError}
+            helperId={writeStrategyHelperId}
+            errorId={missingPrimaryKeyErrorId}
+            onChangeStrategy={handleStrategyChange}
+          />
 
           {/* Column 3: Lookback overlap */}
           <div className="space-y-1.5">

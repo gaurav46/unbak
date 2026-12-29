@@ -323,7 +323,19 @@ describe('IncrementalTableModeConfig validation ARIA associations and live annou
       table_name: 'Notes',
       mode: 'incremental',
       incremental: { watermark_column: '', write_strategy: 'upsert', lookback_seconds: 300 },
-      columns: [],
+      columns: [
+        {
+          column: 'note_text',
+          action: 'keep',
+          classification: 'public',
+          key_name: null,
+          entity_type: null,
+          transform_params: null,
+          preset_id: null,
+          comment: null,
+          fk_override: false,
+        },
+      ],
       rows: [],
     };
 
@@ -534,7 +546,19 @@ describe('IncrementalTableModeConfig validation ARIA associations and live annou
       table_name: 'patients',
       mode: 'incremental',
       incremental: defaultIncrementalConfig(catalog),
-      columns: [],
+      columns: [
+        {
+          column: 'patient_id',
+          action: 'keep',
+          classification: 'public',
+          key_name: null,
+          entity_type: null,
+          transform_params: null,
+          preset_id: null,
+          comment: null,
+          fk_override: false,
+        },
+      ],
       rows: [],
     };
 
@@ -619,7 +643,19 @@ describe('IncrementalTableModeConfig validation ARIA associations and live annou
         write_strategy: 'upsert',
         lookback_seconds: 300,
       },
-      columns: [],
+      columns: [
+        {
+          column: 'patient_id',
+          action: 'keep',
+          classification: 'public',
+          key_name: null,
+          entity_type: null,
+          transform_params: null,
+          preset_id: null,
+          comment: null,
+          fk_override: false,
+        },
+      ],
       rows: [],
     };
 
@@ -1756,6 +1792,365 @@ describe('IncrementalTableModeConfig WAL CDC (pgoutput) mode', () => {
     expect(validation.walCdcError).toBeNull();
     expect(validation.isMissingPrimaryKeyForHardDelete).toBe(true);
     expect(validation.isReady).toBe(false);
+  });
+
+  it('exposes Write strategy in WAL CDC mode, flags keyless upsert with one-click Switch to Append only, and clears error once append_only is selected', async () => {
+    const user = userEvent.setup();
+    server.use(http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])));
+
+    const keylessCatalog: CatalogTable = {
+      id: 'tbl-audit-events',
+      schema_name: 'public',
+      table_name: 'audit_events',
+      estimated_rows: 500,
+      estimated_bytes: 8192,
+      primary_key: [],
+      foreign_keys: [],
+      columns: [
+        {
+          id: 'col-created-at',
+          name: 'created_at',
+          ordinal: 0,
+          logical_type: 'timestamp_microsecond',
+          native_type: 'timestamptz',
+          nullable: false,
+          is_primary_key: false,
+          classification_label: 'public',
+        },
+        {
+          id: 'col-payload',
+          name: 'payload',
+          ordinal: 1,
+          logical_type: 'utf8',
+          native_type: 'text',
+          nullable: true,
+          is_primary_key: false,
+          classification_label: 'public',
+        },
+      ],
+    };
+
+    // Start in watermark mode with upsert, then switch to WAL CDC (preserving write_strategy: 'upsert').
+    const watermarkRule: PolicyTableRule = {
+      schema_name: 'public',
+      table_name: 'audit_events',
+      mode: 'incremental',
+      incremental: {
+        replication_method: 'watermark',
+        watermark_column: 'created_at',
+        write_strategy: 'upsert',
+        lookback_seconds: 300,
+      },
+      columns: [
+        { column: 'created_at', action: 'keep', classification: 'public' },
+        { column: 'payload', action: 'keep', classification: 'public' },
+      ],
+    };
+
+    const { onChange, unmount } = renderBoundIncrementalConfig(
+      'policy-keyless-wal',
+      watermarkRule,
+      keylessCatalog,
+      { sourceConnection: CONFIGURED_PG_SOURCE },
+    );
+    await user.click(screen.getByRole('button', { name: 'WAL CDC (pgoutput)' }));
+    expect(onChange).toHaveBeenCalledWith(
+      expect.objectContaining({
+        replication_method: 'wal_cdc',
+        write_strategy: 'upsert',
+        delete_mode: 'tombstone',
+      }),
+    );
+    unmount();
+
+    const walUpsertRule: PolicyTableRule = {
+      ...watermarkRule,
+      incremental: {
+        replication_method: 'wal_cdc',
+        watermark_column: 'created_at',
+        write_strategy: 'upsert',
+        delete_mode: 'tombstone',
+        lookback_seconds: 300,
+      },
+    };
+    const invalidValidation = evaluateIncrementalWatermarkValidation(
+      walUpsertRule,
+      keylessCatalog,
+      CONFIGURED_PG_SOURCE,
+    );
+    expect(invalidValidation.isMissingPrimaryKeyForUpsert).toBe(true);
+    expect(invalidValidation.isMissingPrimaryKeyForHardDelete).toBe(false);
+    expect(invalidValidation.isReady).toBe(false);
+    expect(invalidValidation.upsertPrimaryKeyError).toMatch(/Table has no primary key/i);
+
+    const walView = renderBoundIncrementalConfig(
+      'policy-keyless-wal-2',
+      walUpsertRule,
+      keylessCatalog,
+      { sourceConnection: CONFIGURED_PG_SOURCE },
+    );
+    const writeStrategyGroup = screen.getByRole('group', { name: 'Write strategy' });
+    const upsertBtn = within(writeStrategyGroup).getByRole('button', {
+      name: 'Upsert by primary key',
+    });
+    const appendOnlyBtn = within(writeStrategyGroup).getByRole('button', {
+      name: 'Append only',
+    });
+    expect(upsertBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(appendOnlyBtn).toHaveAttribute('aria-pressed', 'false');
+
+    const alert = screen.getByRole('alert');
+    expect(alert).toHaveTextContent(/Table has no primary key.*Append only/i);
+    expect(writeStrategyGroup).toHaveAttribute('aria-describedby', alert.id);
+    expect(upsertBtn).toHaveAttribute('aria-describedby', alert.id);
+
+    await user.click(screen.getByRole('button', { name: 'Switch to Append only' }));
+    expect(walView.onChange).toHaveBeenCalledWith(
+      expect.objectContaining({
+        replication_method: 'wal_cdc',
+        write_strategy: 'append_only',
+      }),
+    );
+    expect(appendOnlyBtn).toHaveFocus();
+    walView.unmount();
+
+    const walAppendRule: PolicyTableRule = {
+      ...walUpsertRule,
+      incremental: {
+        ...walUpsertRule.incremental!,
+        write_strategy: 'append_only',
+      },
+    };
+    const validValidation = evaluateIncrementalWatermarkValidation(
+      walAppendRule,
+      keylessCatalog,
+      CONFIGURED_PG_SOURCE,
+    );
+    expect(validValidation.isMissingPrimaryKeyForUpsert).toBe(false);
+    expect(validValidation.isReady).toBe(true);
+
+    renderBoundIncrementalConfig('policy-keyless-wal-3', walAppendRule, keylessCatalog, {
+      sourceConnection: CONFIGURED_PG_SOURCE,
+    });
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Append only' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+  });
+
+  it('allows Append only on keyed WAL CDC tables without blocking', async () => {
+    const user = userEvent.setup();
+    server.use(http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])));
+
+    const keyedAppendRule: PolicyTableRule = {
+      ...ORDERS_WAL_RULE,
+      incremental: {
+        ...ORDERS_WAL_RULE.incremental!,
+        write_strategy: 'append_only',
+        delete_mode: 'tombstone',
+      },
+    };
+    const validation = evaluateIncrementalWatermarkValidation(
+      keyedAppendRule,
+      ORDERS_CATALOG,
+      CONFIGURED_PG_SOURCE,
+    );
+    expect(validation.isReady).toBe(true);
+    expect(validation.isMissingPrimaryKeyForUpsert).toBe(false);
+
+    const { onChange } = renderBoundIncrementalConfig(
+      'policy-keyed-append',
+      keyedAppendRule,
+      ORDERS_CATALOG,
+      { sourceConnection: CONFIGURED_PG_SOURCE },
+    );
+    expect(screen.getByRole('button', { name: 'Append only' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Upsert by primary key' }));
+    expect(onChange).toHaveBeenCalledWith(
+      expect.objectContaining({
+        replication_method: 'wal_cdc',
+        write_strategy: 'upsert',
+      }),
+    );
+  });
+
+  it('flags dropped primary key columns in both watermark and WAL CDC modes with named inline alerts and quick recovery actions', async () => {
+    const user = userEvent.setup();
+    server.use(http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])));
+
+    const compositePkCatalog: CatalogTable = {
+      id: 'tbl-tenant-orders',
+      schema_name: 'public',
+      table_name: 'tenant_orders',
+      estimated_rows: 1000,
+      estimated_bytes: 32768,
+      primary_key: ['tenant_id', 'order_id'],
+      foreign_keys: [],
+      columns: [
+        {
+          id: 'c-tenant',
+          name: 'tenant_id',
+          ordinal: 0,
+          logical_type: 'int64',
+          native_type: 'bigint',
+          nullable: false,
+          is_primary_key: true,
+          classification_label: 'public',
+        },
+        {
+          id: 'c-order',
+          name: 'order_id',
+          ordinal: 1,
+          logical_type: 'int64',
+          native_type: 'bigint',
+          nullable: false,
+          is_primary_key: true,
+          classification_label: 'public',
+        },
+        {
+          id: 'c-updated',
+          name: 'updated_at',
+          ordinal: 2,
+          logical_type: 'timestamp_microsecond',
+          native_type: 'timestamptz',
+          nullable: false,
+          is_primary_key: false,
+          classification_label: 'public',
+        },
+      ],
+    };
+
+    // 1. Watermark mode with one dropped PK column and upsert -> invalid, names dropped column.
+    const watermarkDroppedPkRule: PolicyTableRule = {
+      schema_name: 'public',
+      table_name: 'tenant_orders',
+      mode: 'incremental',
+      incremental: {
+        replication_method: 'watermark',
+        watermark_column: 'updated_at',
+        write_strategy: 'upsert',
+        lookback_seconds: 300,
+      },
+      columns: [
+        { column: 'tenant_id', action: 'keep', classification: 'public' },
+        { column: 'order_id', action: 'drop', classification: 'public' },
+        { column: 'updated_at', action: 'keep', classification: 'public' },
+      ],
+    };
+    const wmValidation = evaluateIncrementalWatermarkValidation(
+      watermarkDroppedPkRule,
+      compositePkCatalog,
+      CONFIGURED_PG_SOURCE,
+    );
+    expect(wmValidation.droppedPrimaryKeyColumns).toEqual(['order_id']);
+    expect(wmValidation.isMissingPrimaryKeyForUpsert).toBe(true);
+    expect(wmValidation.isReady).toBe(false);
+    expect(wmValidation.upsertPrimaryKeyError).toMatch(
+      /Primary key column "order_id" is set to Drop/i,
+    );
+
+    const wmView = renderBoundIncrementalConfig(
+      'policy-wm-dropped-pk',
+      watermarkDroppedPkRule,
+      compositePkCatalog,
+      { sourceConnection: CONFIGURED_PG_SOURCE },
+    );
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      /Primary key column "order_id" is set to Drop.*Append only/i,
+    );
+    await user.click(screen.getByRole('button', { name: 'Switch to Append only' }));
+    expect(wmView.onChange).toHaveBeenCalledWith(
+      expect.objectContaining({ write_strategy: 'append_only' }),
+    );
+    wmView.unmount();
+
+    // 2. WAL CDC mode with both PK columns dropped and upsert + hard_delete -> both errors named & recoverable.
+    const walDroppedCompositeRule: PolicyTableRule = {
+      schema_name: 'public',
+      table_name: 'tenant_orders',
+      mode: 'incremental',
+      incremental: {
+        replication_method: 'wal_cdc',
+        watermark_column: '',
+        write_strategy: 'upsert',
+        delete_mode: 'hard_delete',
+      },
+      columns: [
+        { column: 'tenant_id', action: 'drop', classification: 'public' },
+        { column: 'order_id', action: 'drop', classification: 'public' },
+        { column: 'updated_at', action: 'keep', classification: 'public' },
+      ],
+    };
+    const walValidation = evaluateIncrementalWatermarkValidation(
+      walDroppedCompositeRule,
+      compositePkCatalog,
+      CONFIGURED_PG_SOURCE,
+    );
+    expect(walValidation.droppedPrimaryKeyColumns).toEqual(['tenant_id', 'order_id']);
+    expect(walValidation.isMissingPrimaryKeyForUpsert).toBe(true);
+    expect(walValidation.isMissingPrimaryKeyForHardDelete).toBe(true);
+    expect(walValidation.isReady).toBe(false);
+
+    const walView = renderBoundIncrementalConfig(
+      'policy-wal-dropped-pk',
+      walDroppedCompositeRule,
+      compositePkCatalog,
+      { sourceConnection: CONFIGURED_PG_SOURCE },
+    );
+    const alerts = screen.getAllByRole('alert');
+    expect(alerts).toHaveLength(2);
+    expect(alerts[0]).toHaveTextContent(
+      /Primary key columns "tenant_id", "order_id" are set to Drop.*Append only/i,
+    );
+    expect(alerts[1]).toHaveTextContent(
+      /Primary key columns "tenant_id", "order_id" are set to Drop.*Soft delete tombstone/i,
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Switch to Soft delete tombstone' }));
+    expect(walView.onChange).toHaveBeenCalledWith(
+      expect.objectContaining({ delete_mode: 'tombstone' }),
+    );
+    expect(screen.getByRole('button', { name: 'Soft delete tombstone' })).toHaveFocus();
+    walView.unmount();
+
+    // 3. Read-only mode still displays inline alerts but hides quick recovery buttons.
+    const readOnlyView = renderBoundIncrementalConfig(
+      'policy-wal-dropped-pk-ro',
+      walDroppedCompositeRule,
+      compositePkCatalog,
+      { sourceConnection: CONFIGURED_PG_SOURCE, editable: false },
+    );
+    expect(screen.getAllByRole('alert')).toHaveLength(2);
+    expect(screen.queryByRole('button', { name: 'Switch to Append only' })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Switch to Soft delete tombstone' }),
+    ).not.toBeInTheDocument();
+    readOnlyView.unmount();
+
+    // 4. Dropped PK columns with append_only + tombstone in WAL CDC is valid.
+    const walSafeDroppedRule: PolicyTableRule = {
+      ...walDroppedCompositeRule,
+      incremental: {
+        replication_method: 'wal_cdc',
+        watermark_column: '',
+        write_strategy: 'append_only',
+        delete_mode: 'tombstone',
+      },
+    };
+    const safeValidation = evaluateIncrementalWatermarkValidation(
+      walSafeDroppedRule,
+      compositePkCatalog,
+      CONFIGURED_PG_SOURCE,
+    );
+    expect(safeValidation.isMissingPrimaryKeyForUpsert).toBe(false);
+    expect(safeValidation.isMissingPrimaryKeyForHardDelete).toBe(false);
+    expect(safeValidation.isReady).toBe(true);
   });
 
   it('disables WAL CDC on non-PostgreSQL policies in PolicyEditorScreen and shows WAL CDC setup needed on unconfigured PostgreSQL policies', async () => {

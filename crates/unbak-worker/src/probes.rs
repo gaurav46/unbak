@@ -33,10 +33,10 @@ use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 use unbak_core::SecretBytes;
-use unbak_keys::{EnvelopeCipher, KekProvider, WrappedSecret};
+use unbak_keys::{EnvelopeCipher, ExternalSecretStoreRegistry, KekProvider, WrappedSecret};
 use unbak_server::models::{
-    CompleteProbeJobRequest, ConnectionTestResponse, FailProbeJobRequest, LeasedProbeJob,
-    ProbeJobTargetKind, ProbeStepResult, ProbeStepStatus,
+    CompleteProbeJobRequest, ConnectionTestResponse, ExternalSecretLeaseRef, FailProbeJobRequest,
+    LeasedProbeJob, ProbeJobTargetKind, ProbeStepResult, ProbeStepStatus,
 };
 use unbak_server::probes::{
     ProbePolicy, finalize_response_with_meta, parse_http_host_port, ssrf_rejection_hint,
@@ -188,6 +188,9 @@ impl Resolve for ProbeSsrfResolver {
 pub struct WorkerProbeRuntime {
     /// Optional KEK provider used to unwrap [`WrappedSecret`] payloads delivered by `unbak-server`.
     pub kek_provider: Option<Arc<dyn KekProvider>>,
+    /// Registry of configured external secret store backends used to resolve external secret
+    /// references into zeroizing [`SecretBytes`] buffers.
+    pub external_secret_stores: Arc<ExternalSecretStoreRegistry>,
     /// SSRF network policy enforced on DNS-resolved targets before connecting.
     pub probe_policy: ProbePolicy,
     /// Optional local directory confining `file://` backup and warehouse paths.
@@ -214,6 +217,10 @@ impl fmt::Debug for WorkerProbeRuntime {
         let mut debug = f.debug_struct("WorkerProbeRuntime");
         debug
             .field("has_kek_provider", &self.kek_provider.is_some())
+            .field(
+                "has_external_secret_stores",
+                &!self.external_secret_stores.is_empty(),
+            )
             .field("probe_policy", &self.probe_policy)
             .field("allowed_backup_dir", &self.allowed_backup_dir);
         #[cfg(test)]
@@ -234,6 +241,7 @@ impl WorkerProbeRuntime {
     ) -> Self {
         Self {
             kek_provider,
+            external_secret_stores: Arc::new(ExternalSecretStoreRegistry::new()),
             probe_policy,
             allowed_backup_dir,
             semaphore: Arc::new(Semaphore::new(max_concurrent_probes.max(1))),
@@ -246,6 +254,17 @@ impl WorkerProbeRuntime {
             cached_tls_config: Arc::new(OnceLock::new()),
             cached_http_client: Arc::new(OnceLock::new()),
         }
+    }
+
+    /// Attach a configured [`ExternalSecretStoreRegistry`] for resolving external secret
+    /// references during worker probes.
+    #[must_use]
+    pub fn with_external_secret_stores(
+        mut self,
+        external_secret_stores: Arc<ExternalSecretStoreRegistry>,
+    ) -> Self {
+        self.external_secret_stores = external_secret_stores;
+        self
     }
 
     /// Number of `resolve_and_validate` lookups performed by `bootstrap_http_client` (tests only).
@@ -958,6 +977,7 @@ async fn establish_ssh_tunnel(
     let started = Instant::now();
     let ssh_creds = unwrap_and_parse_probe_secret(
         lease.wrapped_ssh_tunnel_secret.as_ref(),
+        lease.external_ssh_tunnel_secret.as_ref(),
         lease.target.ssh_tunnel_secret_id,
         runtime,
         started,
@@ -1085,6 +1105,7 @@ struct ProbeSecretDescriptor {
 
 async fn unwrap_and_parse_probe_secret<T, H: Into<String>>(
     wrapped: Option<&WrappedSecret>,
+    external: Option<&ExternalSecretLeaseRef>,
     secret_id: Option<Uuid>,
     runtime: &WorkerProbeRuntime,
     started: Instant,
@@ -1092,28 +1113,46 @@ async fn unwrap_and_parse_probe_secret<T, H: Into<String>>(
     parse: impl FnOnce(&SecretBytes) -> std::result::Result<T, (String, H)>,
 ) -> std::result::Result<Option<T>, ProbeStepResult> {
     let fail = |m: String, h: &str| fatal_step(d.step_name, started, m, Some(h.to_owned()));
-    let wrapped = match (wrapped, secret_id) {
-        (Some(w), _) => w,
-        (None, Some(id)) => {
+    let secret_bytes = match (wrapped, external, secret_id) {
+        (Some(w), _, _) => {
+            if !(d.is_allowed_purpose)(&w.purpose) {
+                return Err(fail(d.purpose_msg.into(), d.purpose_hint));
+            }
+            let Some(kek) = runtime.kek_provider.as_ref() else {
+                return Err(fail(d.no_kek_msg.into(), d.no_kek_hint));
+            };
+            unwrap_wrapped_secret(kek, w)
+                .await
+                .map_err(|e| fail(format!("{}: {e}", d.unwrap_prefix), d.unwrap_hint))?
+        }
+        (None, Some(ext), _) => {
+            if !(d.is_allowed_purpose)(&ext.purpose) {
+                return Err(fail(d.purpose_msg.into(), d.purpose_hint));
+            }
+            runtime
+                .external_secret_stores
+                .resolve_secret(ext.storage_backend, &ext.external_ref)
+                .await
+                .map_err(|err| {
+                    let msg = format!(
+                        "Failed to resolve external secret from {}: {}",
+                        ext.storage_backend.label(),
+                        sanitize_error(&err.to_string())
+                    );
+                    fail(msg, ext.storage_backend.configuration_hint())
+                })?
+        }
+        (None, None, Some(id)) => {
             return Err(fail(
                 format!(
-                    "{} `{id}` does not have a KEK-wrapped envelope available for worker unwrapping",
+                    "{} `{id}` does not have a KEK-wrapped envelope or external secret reference available for worker resolution",
                     d.missing_subject
                 ),
                 d.missing_hint,
             ));
         }
-        (None, None) => return Ok(None),
+        (None, None, None) => return Ok(None),
     };
-    if !(d.is_allowed_purpose)(&wrapped.purpose) {
-        return Err(fail(d.purpose_msg.into(), d.purpose_hint));
-    }
-    let Some(kek) = runtime.kek_provider.as_ref() else {
-        return Err(fail(d.no_kek_msg.into(), d.no_kek_hint));
-    };
-    let secret_bytes = unwrap_wrapped_secret(kek, wrapped)
-        .await
-        .map_err(|e| fail(format!("{}: {e}", d.unwrap_prefix), d.unwrap_hint))?;
     let parsed = parse(&secret_bytes);
     drop(secret_bytes);
     parsed.map(Some).map_err(|(m, h)| fail(m, &h.into()))
@@ -1137,6 +1176,7 @@ async fn unwrap_lease_credentials(
     };
     unwrap_and_parse_probe_secret(
         lease.wrapped_secret.as_ref(),
+        lease.external_secret.as_ref(),
         lease.target.secret_id,
         runtime,
         Instant::now(),
@@ -1318,6 +1358,7 @@ async fn unwrap_lease_tls_client_auth(
     };
     unwrap_and_parse_probe_secret(
         lease.wrapped_tls_secret.as_ref(),
+        lease.external_tls_secret.as_ref(),
         configured_tls_secret_id,
         runtime,
         started,
@@ -4347,6 +4388,9 @@ mod tests {
     fn make_secret_lease(wrapped: WrappedSecret) -> LeasedProbeJob {
         let now = jiff::Timestamp::now();
         LeasedProbeJob {
+            external_secret: None,
+            external_ssh_tunnel_secret: None,
+            external_tls_secret: None,
             job: ProbeJob {
                 id: Uuid::new_v4(),
                 target_kind: ProbeJobTargetKind::Connection,
@@ -4818,6 +4862,9 @@ mod tests {
         let mut job = stub_probe_job(Uuid::new_v4(), vec![preflight]);
         job.connector_kind = "unsupported".to_owned();
         LeasedProbeJob {
+            external_secret: None,
+            external_ssh_tunnel_secret: None,
+            external_tls_secret: None,
             job,
             target: ProbeJobTargetSpec {
                 target_kind: ProbeJobTargetKind::Connection,
@@ -5506,6 +5553,9 @@ mod tests {
         job.target_kind = ProbeJobTargetKind::Sink;
         job.connector_kind = "clickhouse".to_owned();
         LeasedProbeJob {
+            external_secret: None,
+            external_ssh_tunnel_secret: None,
+            external_tls_secret: None,
             job,
             target: ProbeJobTargetSpec {
                 target_kind: ProbeJobTargetKind::Sink,
@@ -5818,5 +5868,100 @@ mod tests {
         let exact_res = probe_postgres_read_access(exact_stream, &mixed_cfg).await;
         assert_eq!(exact_res.status, ProbeStepStatus::Pass);
         assert!(exact_res.message.contains("wal_level = logical"));
+    }
+
+    struct MockWorkerExternalStore {
+        backend: unbak_keys::SecretStorageBackend,
+        secret_ref: String,
+        payload: Vec<u8>,
+    }
+
+    #[async_trait::async_trait]
+    impl unbak_keys::ExternalSecretStore for MockWorkerExternalStore {
+        fn backend(&self) -> unbak_keys::SecretStorageBackend {
+            self.backend
+        }
+
+        async fn resolve_secret(&self, external_ref: &str) -> unbak_keys::Result<SecretBytes> {
+            if external_ref == self.secret_ref {
+                Ok(SecretBytes::new(self.payload.clone()))
+            } else {
+                Err(unbak_keys::KeyError::ExternalSecretNotFound {
+                    backend: self.backend.as_str(),
+                    hint: "secret missing".to_owned(),
+                })
+            }
+        }
+
+        async fn health_check(&self) -> unbak_keys::ExternalBackendHealth {
+            unbak_keys::ExternalBackendHealth {
+                backend: self.backend,
+                label: self.backend.label().to_owned(),
+                configured: true,
+                healthy: true,
+                message: None,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_probe_resolves_external_secret_reference_without_kek() {
+        let arn = "arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/pg-AbCdEf";
+        let mut registry = ExternalSecretStoreRegistry::new();
+        registry.register(Arc::new(MockWorkerExternalStore {
+            backend: unbak_keys::SecretStorageBackend::AwsSecretsManager,
+            secret_ref: arn.to_owned(),
+            payload: br#"{"username":"ext_user","password":"ext-secret-password"}"#.to_vec(),
+        }));
+        // Note: kek_provider is None — external secret resolution must work without UNBAK_KEK_FILE.
+        let runtime = WorkerProbeRuntime::new(None, ProbePolicy::strict(), None, 2)
+            .with_external_secret_stores(Arc::new(registry));
+
+        let secret_id = Uuid::new_v4();
+        let mut lease = make_unsupported_lease_with_preflight();
+        lease.target.secret_id = Some(secret_id);
+        lease.wrapped_secret = None;
+        lease.external_secret = Some(ExternalSecretLeaseRef {
+            secret_id,
+            storage_backend: unbak_keys::SecretStorageBackend::AwsSecretsManager,
+            external_ref: arn.to_owned(),
+            purpose: "connection_credential".to_owned(),
+        });
+
+        let creds = unwrap_lease_credentials(&lease, &runtime)
+            .await
+            .expect("resolve external secret")
+            .expect("credentials present");
+        assert_eq!(
+            creds.username.as_deref().map(String::as_str),
+            Some("ext_user")
+        );
+        assert_eq!(
+            creds.password.as_deref().map(String::as_str),
+            Some("ext-secret-password")
+        );
+
+        // Disallowed purpose (e.g. tokenization) must be rejected before calling external store.
+        lease.external_secret.as_mut().expect("ext").purpose = "tokenization".to_owned();
+        let err_step = unwrap_lease_credentials(&lease, &runtime)
+            .await
+            .err()
+            .expect("tokenization purpose must fail");
+        assert_eq!(err_step.status, ProbeStepStatus::Fatal);
+        assert!(err_step.message.contains("purpose is not permitted"));
+
+        // Unconfigured backend returns clear Fatal step without leaking anything.
+        lease.external_secret = Some(ExternalSecretLeaseRef {
+            secret_id,
+            storage_backend: unbak_keys::SecretStorageBackend::HashiCorpVault,
+            external_ref: "secret/data/prod/pg".to_owned(),
+            purpose: "connection_credential".to_owned(),
+        });
+        let uncfg_step = unwrap_lease_credentials(&lease, &runtime)
+            .await
+            .err()
+            .expect("unconfigured backend must fail");
+        assert_eq!(uncfg_step.status, ProbeStepStatus::Fatal);
+        assert!(uncfg_step.message.contains("HashiCorp Vault"));
     }
 }

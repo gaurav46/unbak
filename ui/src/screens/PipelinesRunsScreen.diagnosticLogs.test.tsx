@@ -873,4 +873,177 @@ describe('PipelinesRunsScreen diagnostic run logs', () => {
     });
     expect(primaryBtn).toHaveFocus();
   });
+
+  it('transitions to expired diagnostic view and evicts cache when Load more logs returns diagnostic_expired', async () => {
+    const user = userEvent.setup();
+    const run = makeDiagnosticFailedRun();
+    let redactedFetchCount = 0;
+    const redactedRefetchDeferred: { resolve: (() => void) | null } = { resolve: null };
+    const diagnosticCursors: Array<string | null> = [];
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () =>
+        HttpResponse.json({ runs: [run], total: 1, limit: 50, offset: 0, has_more: false }),
+      ),
+      http.get(`${API_BASE}/runs/${run.id}`, () => HttpResponse.json(run)),
+      http.get(`${API_BASE}/runs/${run.id}/logs`, async ({ request }) => {
+        const url = new URL(request.url);
+        const mode = url.searchParams.get('mode') === 'diagnostic' ? 'diagnostic' : 'redacted';
+        const cursor = url.searchParams.get('cursor');
+        if (mode === 'redacted') {
+          redactedFetchCount += 1;
+          if (redactedFetchCount > 1) {
+            await new Promise<void>((resolve) => {
+              redactedRefetchDeferred.resolve = resolve;
+            });
+          }
+          return HttpResponse.json(makeLogsResponse(run, 'redacted'));
+        }
+        diagnosticCursors.push(cursor);
+        if (cursor === '2') {
+          return HttpResponse.json({
+            ...makeLogsResponse(run, 'diagnostic'),
+            diagnostic_expired: true,
+            entries: [],
+            total_retained: 0,
+            total_matching: 0,
+            next_cursor: null,
+          });
+        }
+        return HttpResponse.json({
+          ...makeLogsResponse(run, 'diagnostic'),
+          total_retained: 4,
+          total_matching: 4,
+          next_cursor: 2,
+        });
+      }),
+    );
+
+    window.history.replaceState({}, '', `/pipelines?runId=${run.id}`);
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByTestId('run-detail-diagnostic-badge');
+    await user.click(screen.getByRole('tab', { name: /job log/i }));
+    await screen.findByText(/DOB value <redacted>/i);
+    expect(redactedFetchCount).toBe(1);
+
+    await user.click(screen.getByTestId('job-log-mode-diagnostic'));
+    expect(await screen.findByText(/DOB value '1984-13-42'/i)).toBeInTheDocument();
+
+    const loadMoreBtn = screen.getByRole('button', { name: /^load more logs$/i });
+    const removeQueriesSpy = vi.spyOn(QueryClient.prototype, 'removeQueries');
+
+    await user.click(loadMoreBtn);
+
+    expect(await screen.findByTestId('diagnostic-logs-expired-banner')).toBeInTheDocument();
+    const emptyState = await screen.findByTestId('diagnostic-logs-expired-empty-state');
+    expect(emptyState).toBeInTheDocument();
+    expect(screen.queryByText(/DOB value '1984-13-42'/i)).not.toBeInTheDocument();
+    expect(screen.queryByText('No newer log lines yet.')).not.toBeInTheDocument();
+    expect(diagnosticCursors).toEqual([null, '2']);
+    expect(removeQueriesSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        queryKey: ['runs', run.id, 'logs'],
+      }),
+    );
+
+    // Switching back to Redacted renders cached redacted logs immediately without waiting for refetch.
+    await user.click(within(emptyState).getByRole('button', { name: /switch to redacted logs/i }));
+    expect(screen.getByText(/DOB value <redacted>/i)).toBeInTheDocument();
+    redactedRefetchDeferred.resolve?.();
+  });
+
+  it('clears stale nextCursor and totalMatching on an empty non-expired first Load more logs response', async () => {
+    const user = userEvent.setup();
+    const activeRun = makeDiagnosticFailedRun({
+      status: 'running',
+      finished_at: null,
+      partitions: [
+        {
+          id: '00000000-0000-4000-8000-00000000p1a9',
+          run_id: '00000000-0000-4000-8000-00000000d1a9',
+          partition_id: 'dbo.Patients#0',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: {},
+          status: 'leased',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: 'worker-01',
+          lease_expires_at: null,
+          next_attempt_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: null,
+          started_at: '2026-12-28T02:14:08Z',
+          finished_at: null,
+          wave_index: 0,
+          attempt_history: [],
+        },
+      ],
+    });
+    const diagnosticCursors: Array<string | null> = [];
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () =>
+        HttpResponse.json({
+          runs: [activeRun],
+          total: 1,
+          limit: 50,
+          offset: 0,
+          has_more: false,
+        }),
+      ),
+      http.get(`${API_BASE}/runs/${activeRun.id}`, () => HttpResponse.json(activeRun)),
+      http.get(`${API_BASE}/runs/${activeRun.id}/logs`, ({ request }) => {
+        const url = new URL(request.url);
+        const mode = url.searchParams.get('mode') === 'diagnostic' ? 'diagnostic' : 'redacted';
+        const cursor = url.searchParams.get('cursor');
+        if (mode === 'diagnostic') {
+          diagnosticCursors.push(cursor);
+          if (cursor === '2') {
+            return HttpResponse.json({
+              ...makeLogsResponse(activeRun, 'diagnostic'),
+              diagnostic_expired: false,
+              entries: [],
+              total_retained: 2,
+              total_matching: 2,
+              next_cursor: null,
+            });
+          }
+          return HttpResponse.json({
+            ...makeLogsResponse(activeRun, 'diagnostic'),
+            total_retained: 5,
+            total_matching: 5,
+            next_cursor: 2,
+          });
+        }
+        return HttpResponse.json(makeLogsResponse(activeRun, 'redacted'));
+      }),
+    );
+
+    window.history.replaceState({}, '', `/pipelines?runId=${activeRun.id}`);
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByTestId('run-detail-diagnostic-badge');
+    await user.click(screen.getByRole('tab', { name: /job log/i }));
+    await screen.findByText(/DOB value <redacted>/i);
+
+    await user.click(screen.getByTestId('job-log-mode-diagnostic'));
+    expect(await screen.findByText(/DOB value '1984-13-42'/i)).toBeInTheDocument();
+
+    const loadMoreBtn = screen.getByRole('button', { name: /^load more logs$/i });
+    expect(screen.getByText('Showing 2 of 5 lines · Active run')).toBeInTheDocument();
+
+    await user.click(loadMoreBtn);
+
+    expect(
+      await screen.findByRole('button', { name: /^check for newer logs$/i }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^load more logs$/i })).not.toBeInTheDocument();
+    expect(screen.getByText('Showing 2 of 2 lines · Active run')).toBeInTheDocument();
+    expect(await screen.findByText('No newer log lines yet.')).toBeInTheDocument();
+    expect(diagnosticCursors).toEqual([null, '2']);
+  });
 });
