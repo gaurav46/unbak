@@ -1,6 +1,5 @@
 //! AES-256-GCM envelope encryption, decryption, and KEK rotation (ADR 0008).
 
-#[cfg(feature = "test-support")]
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
@@ -9,7 +8,6 @@ use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::engine::general_purpose::STANDARD;
 use futures::future::try_join;
-#[cfg(feature = "test-support")]
 use futures::stream::{self, StreamExt as _, TryStreamExt as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use unbak_core::SecretBytes;
@@ -33,7 +31,6 @@ pub const NONCE_LEN: usize = 12;
 const DATA_AAD_DOMAIN: &[u8] = b"unbak:secret:v1\0";
 const DEK_WRAP_AAD_DOMAIN: &[u8] = b"unbak:dek-wrap:v1\0";
 const DEK_WRAP_TAG: &[u8] = b"dek-wrap";
-#[cfg(feature = "test-support")]
 const DEFAULT_KEK_FETCH_CONCURRENCY: usize = 16;
 
 /// Envelope-encrypted secret stored in the metadata database (ADR 0008).
@@ -85,6 +82,134 @@ impl fmt::Debug for WrappedSecret {
             .field("ciphertext_len", &self.ciphertext.len())
             .field("pqc_key_id", &self.pqc_key_id)
             .finish_non_exhaustive()
+    }
+}
+
+/// Single-use active KEK handle scoped to one batch envelope encryption operation.
+///
+/// Raw KEK material is zeroized immediately after the `Aes256Gcm` key schedule is expanded inside
+/// [`WrapBatch::wrap_all`], and the expanded cipher is zeroized on drop. Consuming `self` in
+/// `wrap_all` prevents caching or reusing KEK material across requests.
+pub struct WrapBatch {
+    kek_id: String,
+    kek: KekMaterial,
+}
+
+impl fmt::Debug for WrapBatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WrapBatch")
+            .field("kek_id", &self.kek_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl WrapBatch {
+    /// Envelope-encrypt every `(secret_id, purpose, plaintext)` item in `items` under a fresh
+    /// random 256-bit DEK and fresh nonces, wrapping each DEK under the batch's resolved KEK.
+    ///
+    /// Expands the `Aes256Gcm` KEK schedule once, immediately drops and zeroizes the raw
+    /// [`KekMaterial`], and zeroizes every per-entry DEK and the expanded KEK cipher on drop.
+    /// Suitable for execution inside `tokio::task::spawn_blocking`.
+    ///
+    /// # Errors
+    /// Returns [`KeyError`] if any item's metadata is invalid, RNG fails, KEK length is invalid,
+    /// or encryption fails.
+    pub fn wrap_all<'a, I>(self, items: I) -> Result<Vec<WrappedSecret>>
+    where
+        I: IntoIterator<Item = (&'a str, &'a str, &'a [u8])>,
+    {
+        let mut iter = items.into_iter().peekable();
+        if iter.peek().is_none() {
+            return Ok(Vec::new());
+        }
+
+        let kek_cipher = cipher_from_32_bytes(self.kek.expose_secret())?;
+        drop(self.kek);
+
+        let mut wrapped_all = Vec::with_capacity(iter.size_hint().0);
+        for (secret_id, purpose, plaintext) in iter {
+            let encrypted = encrypt_plaintext_with_fresh_dek(secret_id, purpose, plaintext)?;
+            let (wrapped_dek, dek_nonce) =
+                wrap_dek_with_cipher(&kek_cipher, secret_id, &self.kek_id, &encrypted.dek)?;
+            wrapped_all.push(WrappedSecret {
+                secret_id: secret_id.to_owned(),
+                purpose: purpose.to_owned(),
+                kek_id: self.kek_id.clone(),
+                algorithm: ENVELOPE_ALGORITHM_AES_256_GCM.to_owned(),
+                version: ENVELOPE_VERSION_V1,
+                wrapped_dek,
+                dek_nonce,
+                ciphertext: encrypted.ciphertext,
+                data_nonce: encrypted.data_nonce,
+                kem_ciphertext: None,
+                pqc_key_id: None,
+            });
+        }
+        Ok(wrapped_all)
+    }
+}
+
+/// Single-use resolved KEK set scoped to one batch envelope decryption operation.
+///
+/// Raw KEK material is zeroized immediately as each unique `Aes256Gcm` key schedule is expanded
+/// inside [`UnwrapBatch::unwrap_all`], and all expanded ciphers and per-entry DEKs are zeroized
+/// on drop. Consuming `self` in `unwrap_all` prevents caching or reusing KEK material across
+/// requests.
+pub struct UnwrapBatch {
+    keks: BTreeMap<String, KekMaterial>,
+}
+
+impl fmt::Debug for UnwrapBatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UnwrapBatch")
+            .field("kek_count", &self.keks.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl UnwrapBatch {
+    /// Unwrap every v1 classical [`WrappedSecret`] in `envelopes` into redacted, automatically
+    /// zeroized [`SecretBytes`] buffers, verifying both AES-256-GCM authentication tags and AAD
+    /// bindings for every entry.
+    ///
+    /// Expands each `Aes256Gcm` key schedule once per unique KEK, immediately drops and zeroizes
+    /// raw [`KekMaterial`] buffers, and zeroizes all per-entry DEKs and expanded ciphers on
+    /// drop. Suitable for execution inside `tokio::task::spawn_blocking`.
+    ///
+    /// # Errors
+    /// Returns [`KeyError::UnsupportedFormat`], [`KeyError::InvalidMetadata`],
+    /// [`KeyError::KekNotFound`], [`KeyError::InvalidKekLength`], or
+    /// [`KeyError::DecryptionFailed`] on any invalid header, missing KEK, tampering, or wrong
+    /// KEK.
+    pub fn unwrap_all<'a, I>(self, envelopes: I) -> Result<Vec<SecretBytes>>
+    where
+        I: IntoIterator<Item = &'a WrappedSecret>,
+    {
+        let mut iter = envelopes.into_iter().peekable();
+        if iter.peek().is_none() {
+            return Ok(Vec::new());
+        }
+
+        let mut ciphers: BTreeMap<String, Aes256Gcm> = BTreeMap::new();
+        for (kek_id, kek) in self.keks {
+            let cipher = cipher_from_32_bytes(kek.expose_secret())?;
+            ciphers.insert(kek_id, cipher);
+        }
+
+        let mut plaintexts = Vec::with_capacity(iter.size_hint().0);
+        for wrapped in iter {
+            validate_wrapped_header(wrapped)?;
+            let kek_cipher =
+                ciphers
+                    .get(wrapped.kek_id.as_str())
+                    .ok_or_else(|| KeyError::KekNotFound {
+                        kek_id: wrapped.kek_id.clone(),
+                    })?;
+            let dek_aad = build_dek_wrap_aad(&wrapped.secret_id, &wrapped.kek_id);
+            let dek = decrypt_dek_with_cipher(kek_cipher, wrapped, &dek_aad)?;
+            plaintexts.push(decrypt_secret_with_dek(wrapped, &dek)?);
+        }
+        Ok(plaintexts)
     }
 }
 
@@ -172,6 +297,83 @@ impl EnvelopeCipher {
         decrypt_secret_with_dek(wrapped, &dek)
     }
 
+    /// Resolve the active KEK once for a batch of envelope encryptions.
+    ///
+    /// Returns a single-use [`WrapBatch`] whose [`WrapBatch::wrap_all`] method can be offloaded
+    /// to a blocking worker thread (for example `tokio::task::spawn_blocking`) so AES-256-GCM key
+    /// schedule expansion and per-entry encryption do not run on async worker threads.
+    ///
+    /// # Errors
+    /// Returns [`KeyError`] if resolving the active KEK fails.
+    pub async fn prepare_wrap_batch(&self) -> Result<WrapBatch> {
+        let (kek_id, kek) = self.resolve_target_kek(None).await?;
+        Ok(WrapBatch { kek_id, kek })
+    }
+
+    /// Envelope-encrypt a batch of `(secret_id, purpose, plaintext)` items, resolving the active
+    /// KEK once and expanding its `Aes256Gcm` key schedule once while generating a fresh random
+    /// DEK and fresh nonces for every item.
+    ///
+    /// Makes zero [`KekProvider`] calls when `items` is empty.
+    ///
+    /// # Errors
+    /// Returns [`KeyError`] if any item's metadata is invalid, active KEK lookup fails, RNG
+    /// fails, or encryption fails.
+    pub async fn wrap_secrets(&self, items: &[(&str, &str, &[u8])]) -> Result<Vec<WrappedSecret>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        for &(secret_id, purpose, _) in items {
+            validate_metadata(secret_id, purpose)?;
+        }
+        let batch = self.prepare_wrap_batch().await?;
+        batch.wrap_all(items.iter().copied())
+    }
+
+    /// Validate envelope headers, collect unique `kek_id` values, and fetch all required KEKs
+    /// once with bounded concurrency for a batch of envelope decryptions.
+    ///
+    /// Returns a single-use [`UnwrapBatch`] whose [`UnwrapBatch::unwrap_all`] method can be
+    /// offloaded to a blocking worker thread (for example `tokio::task::spawn_blocking`) so
+    /// AES-256-GCM key schedule expansion and per-entry decryption do not run on async worker
+    /// threads. Makes zero [`KekProvider`] calls when `envelopes` is empty.
+    ///
+    /// # Errors
+    /// Returns [`KeyError`] if any envelope header is invalid or any required KEK lookup fails.
+    pub async fn prepare_unwrap_batch(&self, envelopes: &[&WrappedSecret]) -> Result<UnwrapBatch> {
+        if envelopes.is_empty() {
+            return Ok(UnwrapBatch {
+                keks: BTreeMap::new(),
+            });
+        }
+        for wrapped in envelopes {
+            validate_wrapped_header(wrapped)?;
+        }
+        let unique_kek_ids: BTreeSet<String> =
+            envelopes.iter().map(|env| env.kek_id.clone()).collect();
+        let keks = self.fetch_keks_bounded(unique_kek_ids).await?;
+        Ok(UnwrapBatch { keks })
+    }
+
+    /// Unwrap a batch of v1 classical [`WrappedSecret`] envelopes into redacted, automatically
+    /// zeroized [`SecretBytes`] buffers, fetching each distinct `kek_id` once with bounded
+    /// concurrency and expanding each `Aes256Gcm` key schedule once per unique KEK.
+    ///
+    /// Makes zero [`KekProvider`] calls when `envelopes` is empty.
+    ///
+    /// # Errors
+    /// Returns [`KeyError::UnsupportedFormat`], [`KeyError::InvalidMetadata`],
+    /// [`KeyError::KekNotFound`], or [`KeyError::DecryptionFailed`] on any invalid header,
+    /// missing KEK, tampering, or wrong KEK.
+    pub async fn unwrap_secrets(&self, envelopes: &[WrappedSecret]) -> Result<Vec<SecretBytes>> {
+        if envelopes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let refs: Vec<&WrappedSecret> = envelopes.iter().collect();
+        let batch = self.prepare_unwrap_batch(&refs).await?;
+        batch.unwrap_all(envelopes.iter())
+    }
+
     /// Re-wrap the DEK of `wrapped` under `new_kek_id` (or the active KEK when `None`) without
     /// decrypting or modifying `wrapped.ciphertext` or `wrapped.data_nonce` (ADR 0008).
     ///
@@ -227,11 +429,11 @@ impl EnvelopeCipher {
         }
 
         let target_kek_id = self.resolve_target_kek_id(new_kek_id).await?;
-        let mut unique_kek_ids: BTreeSet<&str> =
-            envelopes.iter().map(|env| env.kek_id.as_str()).collect();
-        unique_kek_ids.insert(target_kek_id.as_str());
+        let mut unique_kek_ids: BTreeSet<String> =
+            envelopes.iter().map(|env| env.kek_id.clone()).collect();
+        unique_kek_ids.insert(target_kek_id.clone());
 
-        let keks = self.fetch_keks_bounded(&unique_kek_ids).await?;
+        let keks = self.fetch_keks_bounded(unique_kek_ids).await?;
         let mut ciphers: BTreeMap<String, Aes256Gcm> = BTreeMap::new();
         for (kek_id, kek) in keks {
             let cipher = cipher_from_32_bytes(kek.expose_secret())?;
@@ -298,15 +500,14 @@ impl EnvelopeCipher {
         }
     }
 
-    #[cfg(feature = "test-support")]
     async fn fetch_keks_bounded(
         &self,
-        kek_ids: &BTreeSet<&str>,
+        kek_ids: BTreeSet<String>,
     ) -> Result<BTreeMap<String, KekMaterial>> {
-        stream::iter(kek_ids.iter().copied())
+        stream::iter(kek_ids)
             .map(|kek_id| async move {
-                let kek = self.kek_provider.get_kek(kek_id).await?;
-                Ok::<(String, KekMaterial), KeyError>((kek_id.to_owned(), kek))
+                let kek = self.kek_provider.get_kek(&kek_id).await?;
+                Ok::<(String, KekMaterial), KeyError>((kek_id, kek))
             })
             .buffer_unordered(DEFAULT_KEK_FETCH_CONCURRENCY)
             .try_collect()

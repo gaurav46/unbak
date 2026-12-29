@@ -3648,10 +3648,7 @@ fn diagnostic_run_log_secret_id(
     format!("{run_id}:{partition_id}:{attempt}:{entry_id}")
 }
 
-async fn decrypt_diagnostic_log_entry(
-    cipher: &EnvelopeCipher,
-    raw: &DiagnosticRunLogEntry,
-) -> Result<String> {
+fn validate_diagnostic_log_aad(raw: &DiagnosticRunLogEntry) -> Result<()> {
     let wrapped = raw.wrapped_message.expose_secret();
     let expected_secret_id =
         diagnostic_run_log_secret_id(raw.run_id, &raw.partition_id, raw.attempt, raw.entry_id);
@@ -3660,8 +3657,47 @@ async fn decrypt_diagnostic_log_entry(
             "diagnostic run log envelope AAD binding mismatch".to_owned(),
         ));
     }
-    let decrypted = cipher.unwrap_secret(wrapped).await.map_err(map_key_error)?;
-    Ok(String::from_utf8_lossy(decrypted.expose_secret()).into_owned())
+    Ok(())
+}
+
+async fn decrypt_diagnostic_log_entries_batch(
+    kek_provider: &Arc<dyn KekProvider>,
+    raw_entries: Vec<DiagnosticRunLogEntry>,
+) -> Result<Vec<RunLogEntry>> {
+    if raw_entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    for raw in &raw_entries {
+        validate_diagnostic_log_aad(raw)?;
+    }
+    let cipher = EnvelopeCipher::new(Arc::clone(kek_provider));
+    let unwrap_batch = {
+        let wrapped_refs: Vec<&WrappedSecret> = raw_entries
+            .iter()
+            .map(|raw| raw.wrapped_message.expose_secret())
+            .collect();
+        cipher
+            .prepare_unwrap_batch(&wrapped_refs)
+            .await
+            .map_err(map_key_error)?
+    };
+    tokio::task::spawn_blocking(move || -> Result<Vec<RunLogEntry>> {
+        let plaintexts = unwrap_batch
+            .unwrap_all(
+                raw_entries
+                    .iter()
+                    .map(|raw| raw.wrapped_message.expose_secret()),
+            )
+            .map_err(map_key_error)?;
+        let mut entries = Vec::with_capacity(raw_entries.len());
+        for (raw, decrypted) in raw_entries.into_iter().zip(plaintexts) {
+            let message = String::from_utf8_lossy(decrypted.expose_secret()).into_owned();
+            entries.push(raw.into_run_log_entry(message));
+        }
+        Ok(entries)
+    })
+    .await
+    .map_err(|e| ServerError::Internal(format!("diagnostic log decryption task failed: {e}")))?
 }
 
 impl DiagnosticRunLogEntry {
@@ -16001,7 +16037,9 @@ impl InMemoryStore {
             let stage = crate::store::sanitize_run_log_stage(&item.stage);
             let redacted_msg = crate::store::sanitize_run_log_message(&item.message);
             if capture_diagnostic {
-                let diag_msg = crate::store::sanitize_diagnostic_run_log_message(&item.message);
+                let diag_msg = Zeroizing::new(crate::store::sanitize_diagnostic_run_log_message(
+                    &item.message,
+                ));
                 prepared_diag_plain.push((ts, item.level, stage.clone(), diag_msg));
             }
             prepared_redacted.push(RunLogEntry {
@@ -16018,34 +16056,69 @@ impl InMemoryStore {
         }
 
         // Envelope-encrypt diagnostic messages off-lock using unbak_keys::EnvelopeCipher,
-        // binding each entry's AAD to a unique per-run/per-entry identifier (ADR 0008).
-        let mut prepared_diagnostic = Vec::with_capacity(prepared_diag_plain.len());
+        // resolving the active KEK once and offloading batch AES-256-GCM encryption to
+        // `spawn_blocking` with per-entry random DEKs and AAD bindings (ADR 0008).
+        let mut prepared_diagnostic = Vec::new();
         if let Some(expires_at) = diagnostic_expires_at {
             if now < expires_at && !prepared_diag_plain.is_empty() {
                 let cipher = EnvelopeCipher::new(Arc::clone(&self.kek_provider));
-                for (ts, level, stage, diag_msg) in prepared_diag_plain {
-                    let entry_id = Uuid::new_v4();
-                    let secret_id =
-                        diagnostic_run_log_secret_id(run_id, partition_id, attempt, entry_id);
-                    let plaintext_len = diag_msg.len();
-                    let wrapped = cipher
-                        .wrap_secret(secret_id, DIAGNOSTIC_RUN_LOG_PURPOSE, diag_msg.as_bytes())
-                        .await
-                        .map_err(map_key_error)?;
-                    prepared_diagnostic.push(DiagnosticRunLogEntry {
-                        entry_id,
-                        seq: 0,
-                        timestamp: ts,
-                        run_id,
-                        partition_id: partition_id.to_owned(),
-                        attempt,
-                        worker_id: worker_id.clone(),
-                        level,
-                        stage,
-                        wrapped_message: Arc::new(Sensitive::new(wrapped)),
-                        plaintext_len,
-                    });
-                }
+                let wrap_batch = cipher.prepare_wrap_batch().await.map_err(map_key_error)?;
+                let partition_id_owned = partition_id.to_owned();
+                let worker_id_owned = worker_id.clone();
+                prepared_diagnostic =
+                    tokio::task::spawn_blocking(move || -> Result<Vec<DiagnosticRunLogEntry>> {
+                        let entry_meta: Vec<(Uuid, String)> = prepared_diag_plain
+                            .iter()
+                            .map(|_| {
+                                let entry_id = Uuid::new_v4();
+                                let secret_id = diagnostic_run_log_secret_id(
+                                    run_id,
+                                    &partition_id_owned,
+                                    attempt,
+                                    entry_id,
+                                );
+                                (entry_id, secret_id)
+                            })
+                            .collect();
+                        let wrapped_entries = wrap_batch
+                            .wrap_all(entry_meta.iter().zip(prepared_diag_plain.iter()).map(
+                                |((_, secret_id), (_, _, _, diag_msg))| {
+                                    (
+                                        secret_id.as_str(),
+                                        DIAGNOSTIC_RUN_LOG_PURPOSE,
+                                        diag_msg.as_bytes(),
+                                    )
+                                },
+                            ))
+                            .map_err(map_key_error)?;
+                        let mut out = Vec::with_capacity(prepared_diag_plain.len());
+                        for (((ts, level, stage, diag_msg), (entry_id, _)), wrapped) in
+                            prepared_diag_plain
+                                .into_iter()
+                                .zip(entry_meta)
+                                .zip(wrapped_entries)
+                        {
+                            let plaintext_len = diag_msg.len();
+                            out.push(DiagnosticRunLogEntry {
+                                entry_id,
+                                seq: 0,
+                                timestamp: ts,
+                                run_id,
+                                partition_id: partition_id_owned.clone(),
+                                attempt,
+                                worker_id: worker_id_owned.clone(),
+                                level,
+                                stage,
+                                wrapped_message: Arc::new(Sensitive::new(wrapped)),
+                                plaintext_len,
+                            });
+                        }
+                        Ok(out)
+                    })
+                    .await
+                    .map_err(|e| {
+                        ServerError::Internal(format!("diagnostic log encryption task failed: {e}"))
+                    })??;
             } else if now >= expires_at {
                 self.diagnostic_run_logs_write()?.remove(&run_id);
             }
@@ -28621,21 +28694,132 @@ impl MetadataStore for InMemoryStore {
                 ));
             }
 
+            enum DiagnosticLogQueryPlan {
+                ReadyPage {
+                    entries: Vec<DiagnosticRunLogEntry>,
+                    total_matching: u32,
+                    has_more: bool,
+                },
+                SearchCandidates {
+                    candidates: Vec<DiagnosticRunLogEntry>,
+                },
+            }
+
+            let no_filters = partition_filter.is_none()
+                && params.attempt.is_none()
+                && params.level.is_none()
+                && search_filter.is_none();
+
             let snapshot = {
                 let diag_logs = self.diagnostic_run_logs_read()?;
                 diag_logs.get(&run_id).map(|buf| {
+                    let total_retained = u32::try_from(buf.entries.len()).unwrap_or(u32::MAX);
+                    let available_partitions: Vec<String> =
+                        buf.partition_counts.keys().cloned().collect();
+                    let available_attempts: Vec<u32> = buf.attempt_counts.keys().copied().collect();
+
+                    let plan = if no_filters {
+                        let start = match params.cursor {
+                            Some(cursor) => buf.entries.partition_point(|e| e.seq <= cursor),
+                            None => 0,
+                        };
+                        let remaining = buf.entries.len().saturating_sub(start);
+                        let take_count = limit.min(remaining);
+                        let entries: Vec<DiagnosticRunLogEntry> = buf
+                            .entries
+                            .range(start..start.saturating_add(take_count))
+                            .cloned()
+                            .collect();
+                        DiagnosticLogQueryPlan::ReadyPage {
+                            entries,
+                            total_matching: total_retained,
+                            has_more: remaining > limit,
+                        }
+                    } else if partition_filter
+                        .is_some_and(|pid| !buf.partition_counts.contains_key(pid))
+                        || params
+                            .attempt
+                            .is_some_and(|att| !buf.attempt_counts.contains_key(&att))
+                    {
+                        DiagnosticLogQueryPlan::ReadyPage {
+                            entries: Vec::new(),
+                            total_matching: 0,
+                            has_more: false,
+                        }
+                    } else if search_filter.is_none() {
+                        let mut total_matching: u32 = 0;
+                        let mut entries = Vec::with_capacity(limit.min(buf.entries.len()));
+                        let mut has_more = false;
+                        for entry in &buf.entries {
+                            if let Some(pid) = partition_filter
+                                && entry.partition_id != pid
+                            {
+                                continue;
+                            }
+                            if let Some(att) = params.attempt
+                                && entry.attempt != att
+                            {
+                                continue;
+                            }
+                            if let Some(lvl) = params.level
+                                && entry.level != lvl
+                            {
+                                continue;
+                            }
+                            total_matching = total_matching.saturating_add(1);
+                            if let Some(cursor) = params.cursor
+                                && entry.seq <= cursor
+                            {
+                                continue;
+                            }
+                            if entries.len() < limit {
+                                entries.push(entry.clone());
+                            } else {
+                                has_more = true;
+                            }
+                        }
+                        DiagnosticLogQueryPlan::ReadyPage {
+                            entries,
+                            total_matching,
+                            has_more,
+                        }
+                    } else {
+                        let mut candidates = Vec::new();
+                        for entry in &buf.entries {
+                            if let Some(pid) = partition_filter
+                                && entry.partition_id != pid
+                            {
+                                continue;
+                            }
+                            if let Some(att) = params.attempt
+                                && entry.attempt != att
+                            {
+                                continue;
+                            }
+                            if let Some(lvl) = params.level
+                                && entry.level != lvl
+                            {
+                                continue;
+                            }
+                            candidates.push(entry.clone());
+                        }
+                        DiagnosticLogQueryPlan::SearchCandidates { candidates }
+                    };
+
                     (
-                        buf.entries.iter().cloned().collect::<Vec<_>>(),
+                        plan,
+                        total_retained,
                         buf.truncated,
                         buf.dropped_count,
-                        buf.partition_counts.keys().cloned().collect::<Vec<_>>(),
-                        buf.attempt_counts.keys().copied().collect::<Vec<_>>(),
+                        available_partitions,
+                        available_attempts,
                     )
                 })
             };
 
             let Some((
-                raw_entries,
+                plan,
+                total_retained,
                 truncated,
                 dropped_count,
                 available_partitions,
@@ -28651,64 +28835,85 @@ impl MetadataStore for InMemoryStore {
                 ));
             };
 
-            let total_retained = u32::try_from(raw_entries.len()).unwrap_or(u32::MAX);
-            let cipher = EnvelopeCipher::new(Arc::clone(&self.kek_provider));
-            let search_finder = search_filter
-                .as_deref()
-                .map(|q| AsciiCaseInsensitiveFinder::new(q.as_bytes()));
-
-            let mut total_matching: u32 = 0;
-            let mut page = Vec::with_capacity(limit.min(raw_entries.len()));
-            let mut has_more = false;
-
-            for raw in raw_entries {
-                if let Some(pid) = partition_filter
-                    && raw.partition_id != pid
-                {
-                    continue;
+            let (page, total_matching, has_more) = match plan {
+                DiagnosticLogQueryPlan::ReadyPage {
+                    entries,
+                    total_matching,
+                    has_more,
+                } => {
+                    let page =
+                        decrypt_diagnostic_log_entries_batch(&self.kek_provider, entries).await?;
+                    (page, total_matching, has_more)
                 }
-                if let Some(att) = params.attempt
-                    && raw.attempt != att
-                {
-                    continue;
-                }
-                if let Some(lvl) = params.level
-                    && raw.level != lvl
-                {
-                    continue;
-                }
-
-                let mut decrypted_message = None;
-                if let Some(ref finder) = search_finder {
-                    let message = decrypt_diagnostic_log_entry(&cipher, &raw).await?;
-                    let matched = finder.is_match(&message)
-                        || finder.is_match(&raw.stage)
-                        || finder.is_match(&raw.partition_id)
-                        || finder.is_match(&raw.worker_id);
-                    if !matched {
-                        continue;
+                DiagnosticLogQueryPlan::SearchCandidates { candidates } => {
+                    if candidates.is_empty() {
+                        (Vec::new(), 0, false)
+                    } else {
+                        for raw in &candidates {
+                            validate_diagnostic_log_aad(raw)?;
+                        }
+                        let cipher = EnvelopeCipher::new(Arc::clone(&self.kek_provider));
+                        let unwrap_batch = {
+                            let wrapped_refs: Vec<&WrappedSecret> = candidates
+                                .iter()
+                                .map(|raw| raw.wrapped_message.expose_secret())
+                                .collect();
+                            cipher
+                                .prepare_unwrap_batch(&wrapped_refs)
+                                .await
+                                .map_err(map_key_error)?
+                        };
+                        let search_needle = search_filter.unwrap_or_default();
+                        let cursor = params.cursor;
+                        tokio::task::spawn_blocking(
+                            move || -> Result<(Vec<RunLogEntry>, u32, bool)> {
+                                let plaintexts = unwrap_batch
+                                    .unwrap_all(
+                                        candidates
+                                            .iter()
+                                            .map(|raw| raw.wrapped_message.expose_secret()),
+                                    )
+                                    .map_err(map_key_error)?;
+                                let finder =
+                                    AsciiCaseInsensitiveFinder::new(search_needle.as_bytes());
+                                let mut total_matching: u32 = 0;
+                                let mut page = Vec::with_capacity(limit.min(candidates.len()));
+                                let mut has_more = false;
+                                for (raw, decrypted) in candidates.into_iter().zip(plaintexts) {
+                                    let message =
+                                        String::from_utf8_lossy(decrypted.expose_secret())
+                                            .into_owned();
+                                    let matched = finder.is_match(&message)
+                                        || finder.is_match(&raw.stage)
+                                        || finder.is_match(&raw.partition_id)
+                                        || finder.is_match(&raw.worker_id);
+                                    if !matched {
+                                        continue;
+                                    }
+                                    total_matching = total_matching.saturating_add(1);
+                                    if let Some(c) = cursor
+                                        && raw.seq <= c
+                                    {
+                                        continue;
+                                    }
+                                    if page.len() < limit {
+                                        page.push(raw.into_run_log_entry(message));
+                                    } else {
+                                        has_more = true;
+                                    }
+                                }
+                                Ok((page, total_matching, has_more))
+                            },
+                        )
+                        .await
+                        .map_err(|e| {
+                            ServerError::Internal(format!(
+                                "diagnostic log search decryption task failed: {e}"
+                            ))
+                        })??
                     }
-                    decrypted_message = Some(message);
                 }
-
-                total_matching = total_matching.saturating_add(1);
-
-                if let Some(cursor) = params.cursor
-                    && raw.seq <= cursor
-                {
-                    continue;
-                }
-
-                if page.len() < limit {
-                    let message = match decrypted_message {
-                        Some(msg) => msg,
-                        None => decrypt_diagnostic_log_entry(&cipher, &raw).await?,
-                    };
-                    page.push(raw.into_run_log_entry(message));
-                } else {
-                    has_more = true;
-                }
-            }
+            };
 
             let next_cursor = if has_more {
                 page.last().map(|e| e.seq)
@@ -28897,12 +29102,8 @@ impl MetadataStore for InMemoryStore {
                 });
             };
 
-            let cipher = EnvelopeCipher::new(Arc::clone(&self.kek_provider));
-            let mut entries = Vec::with_capacity(raw_entries.len());
-            for raw in raw_entries {
-                let message = decrypt_diagnostic_log_entry(&cipher, &raw).await?;
-                entries.push(raw.into_run_log_entry(message));
-            }
+            let entries =
+                decrypt_diagnostic_log_entries_batch(&self.kek_provider, raw_entries).await?;
 
             return Ok(RunLogDownloadResult {
                 entries,
@@ -50457,6 +50658,340 @@ mod tests {
             .expect("list_run_logs_for_download");
         assert_eq!(download_result.entries.len(), 1);
         assert!(!download_result.truncated);
+    }
+
+    #[tokio::test]
+    async fn diagnostic_run_logs_batch_crypto_and_cursor_slicing_minimize_kek_calls() {
+        struct RotatingCountingKekProvider {
+            active_kek_id: StdMutex<String>,
+            keys: BTreeMap<String, Vec<u8>>,
+            active_calls: AtomicUsize,
+            get_calls: AtomicUsize,
+        }
+
+        impl RotatingCountingKekProvider {
+            fn new() -> Self {
+                let mut keys = BTreeMap::new();
+                keys.insert(
+                    "kek-1".to_owned(),
+                    (0..32_u8)
+                        .map(|i| i.wrapping_mul(5).wrapping_add(1))
+                        .collect(),
+                );
+                keys.insert(
+                    "kek-2".to_owned(),
+                    (0..32_u8)
+                        .map(|i| i.wrapping_mul(9).wrapping_add(7))
+                        .collect(),
+                );
+                Self {
+                    active_kek_id: StdMutex::new("kek-1".to_owned()),
+                    keys,
+                    active_calls: AtomicUsize::new(0),
+                    get_calls: AtomicUsize::new(0),
+                }
+            }
+
+            fn set_active(&self, kek_id: &str) {
+                *self.active_kek_id.lock().expect("lock active_kek_id") = kek_id.to_owned();
+            }
+
+            fn reset(&self) {
+                self.active_calls.store(0, Ordering::SeqCst);
+                self.get_calls.store(0, Ordering::SeqCst);
+            }
+
+            fn active_calls(&self) -> usize {
+                self.active_calls.load(Ordering::SeqCst)
+            }
+
+            fn get_calls(&self) -> usize {
+                self.get_calls.load(Ordering::SeqCst)
+            }
+        }
+
+        #[async_trait]
+        impl KekProvider for RotatingCountingKekProvider {
+            async fn active_kek_id(&self) -> unbak_keys::Result<String> {
+                self.active_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(self.active_kek_id.lock().expect("lock").clone())
+            }
+
+            async fn get_kek(&self, kek_id: &str) -> unbak_keys::Result<KekMaterial> {
+                self.get_calls.fetch_add(1, Ordering::SeqCst);
+                let raw = self.keys.get(kek_id).ok_or_else(|| KeyError::KekNotFound {
+                    kek_id: kek_id.to_owned(),
+                })?;
+                KekMaterial::from_bytes(kek_id, raw.clone())
+            }
+        }
+
+        let kek = Arc::new(RotatingCountingKekProvider::new());
+        let store =
+            InMemoryStore::new().with_kek_provider(Arc::clone(&kek) as Arc<dyn KekProvider>);
+        let (op, pipeline) = setup_lineage_test_pipeline(
+            &store,
+            vec![PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "records".to_owned(),
+                mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![PolicyColumnRule {
+                    column: "id".to_owned(),
+                    classification: Some(ClassificationLabel::Public),
+                    action: ColumnAction::Keep,
+                    entity_type: None,
+                    key_name: None,
+                    transform_params: None,
+                    preset_id: None,
+                    comment: None,
+                    fk_override: false,
+                }],
+                rows: vec![],
+            }],
+        )
+        .await;
+
+        let run = store
+            .start_run(
+                &op,
+                pipeline.id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(2),
+                    selected_tables: None,
+                    diagnostic_logging: true,
+                    diagnostic_reason: Some("verify batch crypto and cursor slicing".to_owned()),
+                },
+            )
+            .await
+            .expect("start diagnostic run");
+
+        let t0 = Timestamp::now();
+        let p1 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w-1".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(3600),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
+                },
+                t0,
+            )
+            .await
+            .expect("lease p1")
+            .expect("p1");
+        let p2 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w-2".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(3600),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
+                },
+                t0,
+            )
+            .await
+            .expect("lease p2")
+            .expect("p2");
+
+        // 1. Push 25 batches of 200 entries = 5,000 entries total:
+        //    batches 0..12 on p1 under kek-1 (2,400 entries),
+        //    batches 12..25 on p2 under kek-2 (2,600 entries).
+        //    Every 200-entry ingest batch must perform exactly 1 active_kek_id and 1 get_kek call.
+        for b in 0..25_usize {
+            if b == 12 {
+                kek.set_active("kek-2");
+            }
+            let (part_row_id, worker_id) = if b < 12 {
+                (p1.id, "w-1")
+            } else {
+                (p2.id, "w-2")
+            };
+            let entries: Vec<PushPartitionLogItem> = (0..MAX_RUN_LOG_BATCH_ENTRIES)
+                .map(|i| PushPartitionLogItem {
+                    timestamp: Some(t0),
+                    level: if i % 50 == 0 {
+                        RunLogLevel::Warn
+                    } else {
+                        RunLogLevel::Info
+                    },
+                    stage: format!("st{}", b % 3),
+                    message: if i == 10 {
+                        format!("needle-{b}-{i}")
+                    } else {
+                        format!("diag-{b}-{i}")
+                    },
+                })
+                .collect();
+
+            kek.reset();
+            let (_, resp) = store
+                .push_partition_logs(
+                    part_row_id,
+                    PushPartitionLogsRequest {
+                        worker_id: worker_id.to_owned(),
+                        entries,
+                    },
+                    t0,
+                )
+                .await
+                .expect("push_partition_logs");
+            assert_eq!(resp.accepted, 200);
+            assert_eq!(
+                kek.active_calls(),
+                1,
+                "200-entry diagnostic ingest must call active_kek_id once"
+            );
+            assert_eq!(
+                kek.get_calls(),
+                1,
+                "200-entry diagnostic ingest must call get_kek once"
+            );
+        }
+
+        // 2. Unfiltered 500-entry paginated query sliced within kek-2 (cursor=3000 -> seq 3001..=3500).
+        kek.reset();
+        let page_kek2 = store
+            .list_run_logs(
+                run.id,
+                RunLogListParams {
+                    mode: RunLogMode::Diagnostic,
+                    cursor: Some(3_000),
+                    limit: Some(MAX_RUN_LOGS_PAGE_LIMIT),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("list_run_logs kek-2 page");
+        assert_eq!(page_kek2.entries.len(), 500);
+        assert_eq!(page_kek2.entries[0].seq, 3_001);
+        assert_eq!(page_kek2.entries[499].seq, 3_500);
+        assert_eq!(page_kek2.total_retained, 5_000);
+        assert_eq!(page_kek2.total_matching, 5_000);
+        assert_eq!(page_kek2.next_cursor, Some(3_500));
+        assert_eq!(page_kek2.available_partitions.len(), 2);
+        assert_eq!(page_kek2.available_attempts, vec![1]);
+        assert_eq!(kek.active_calls(), 0);
+        assert_eq!(
+            kek.get_calls(),
+            1,
+            "500-entry page entirely under kek-2 must trigger only 1 get_kek call"
+        );
+
+        // 3. Unfiltered 500-entry paginated query spanning kek-1 and kek-2 (cursor=2200 -> seq 2201..=2700).
+        kek.reset();
+        let page_mixed = store
+            .list_run_logs(
+                run.id,
+                RunLogListParams {
+                    mode: RunLogMode::Diagnostic,
+                    cursor: Some(2_200),
+                    limit: Some(MAX_RUN_LOGS_PAGE_LIMIT),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("list_run_logs mixed page");
+        assert_eq!(page_mixed.entries.len(), 500);
+        assert_eq!(page_mixed.entries[0].seq, 2_201);
+        assert_eq!(page_mixed.entries[499].seq, 2_700);
+        assert_eq!(page_mixed.next_cursor, Some(2_700));
+        assert_eq!(kek.active_calls(), 0);
+        assert_eq!(
+            kek.get_calls(),
+            2,
+            "500-entry page spanning 2 KEKs must trigger 2 get_kek calls"
+        );
+
+        // 4. Early exit on missing partition_id or attempt performs zero KEK calls.
+        kek.reset();
+        let missing_part = store
+            .list_run_logs(
+                run.id,
+                RunLogListParams {
+                    mode: RunLogMode::Diagnostic,
+                    partition_id: Some("nonexistent-partition".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("list_run_logs missing partition");
+        assert!(missing_part.entries.is_empty());
+        assert_eq!(missing_part.total_retained, 5_000);
+        assert_eq!(missing_part.total_matching, 0);
+        assert_eq!(missing_part.next_cursor, None);
+        assert_eq!(kek.get_calls(), 0);
+
+        kek.reset();
+        let missing_attempt = store
+            .list_run_logs(
+                run.id,
+                RunLogListParams {
+                    mode: RunLogMode::Diagnostic,
+                    attempt: Some(99),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("list_run_logs missing attempt");
+        assert!(missing_attempt.entries.is_empty());
+        assert_eq!(missing_attempt.total_retained, 5_000);
+        assert_eq!(missing_attempt.total_matching, 0);
+        assert_eq!(missing_attempt.next_cursor, None);
+        assert_eq!(kek.get_calls(), 0);
+
+        // 5. Search query `q` filtered by partition_id (p1 is exclusively kek-1 -> 1 get_kek call).
+        kek.reset();
+        let searched = store
+            .list_run_logs(
+                run.id,
+                RunLogListParams {
+                    mode: RunLogMode::Diagnostic,
+                    partition_id: Some(p1.partition_id.clone()),
+                    q: Some("NEEDLE-".to_owned()),
+                    limit: Some(5),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("list_run_logs search");
+        assert_eq!(searched.total_retained, 5_000);
+        assert_eq!(searched.total_matching, 12);
+        assert_eq!(searched.entries.len(), 5);
+        assert!(searched.next_cursor.is_some());
+        assert!(
+            searched
+                .entries
+                .iter()
+                .all(|e| e.message.starts_with("needle-"))
+        );
+        assert_eq!(kek.active_calls(), 0);
+        assert_eq!(
+            kek.get_calls(),
+            1,
+            "partition-filtered search over kek-1 entries must trigger 1 get_kek call"
+        );
+
+        // 6. Full 5,000-entry download across 2 unique KEKs triggers exactly 2 get_kek calls.
+        kek.reset();
+        let download = store
+            .list_run_logs_for_download(run.id, RunLogMode::Diagnostic)
+            .await
+            .expect("list_run_logs_for_download");
+        assert_eq!(download.entries.len(), 5_000);
+        assert_eq!(download.entries[0].seq, 1);
+        assert_eq!(download.entries[4_999].seq, 5_000);
+        assert_eq!(kek.active_calls(), 0);
+        assert_eq!(
+            kek.get_calls(),
+            2,
+            "5,000-entry download across 2 unique KEKs must trigger exactly 2 get_kek calls"
+        );
     }
 
     async fn setup_run_logs_test_run(
