@@ -89,6 +89,7 @@ import {
   getMemoryBudgetClampState,
   summarizeOnlineWorkerMemory,
   type OnlineWorkerMemorySummary,
+  type WorkerMemoryQueryStatus,
 } from '../lib/workerMemory';
 import { VirtualizedList } from '../components/VirtualizedList';
 import {
@@ -146,6 +147,7 @@ import type {
   RunLogEntry,
   RunLogLevel,
   RunLogMode,
+  RunLogsResponse,
   RunPartition,
   RunStatus,
   SinkRecord,
@@ -529,10 +531,20 @@ export function PipelinesRunsScreen({
   const canDiagnosticLogs = hasPermission('runs:diagnostic_logs');
   const accessNotice = pipelineAccessNotice({ canCreate, canDryRun, canStart });
   const workersQuery = useSystemWorkers();
+  const { refetch: refetchWorkers } = workersQuery;
+  const workerMemoryQueryStatus: WorkerMemoryQueryStatus = workersQuery.isError
+    ? 'error'
+    : workersQuery.isLoading || workersQuery.isPending
+      ? 'loading'
+      : 'ready';
   const workerMemory = useMemo(
-    () => summarizeOnlineWorkerMemory(workersQuery.data),
-    [workersQuery.data],
+    () => summarizeOnlineWorkerMemory(workersQuery.data, workerMemoryQueryStatus),
+    [workersQuery.data, workerMemoryQueryStatus],
   );
+  const handleRetryWorkerMemory = useCallback(() => {
+    void refetchWorkers();
+  }, [refetchWorkers]);
+  const isRetryingWorkerMemory = workersQuery.isError && workersQuery.isFetching;
 
   const [pipelineSearch, setPipelineSearch] = useState('');
   const trimmedPipelineSearch = pipelineSearch.trim();
@@ -1745,6 +1757,8 @@ export function PipelinesRunsScreen({
                         workspaceTags={workspaceTags}
                         workspaceTagsReady={pipelineTagsQuery.isSuccess}
                         workerMemory={workerMemory}
+                        onRetryWorkerMemory={handleRetryWorkerMemory}
+                        isRetryingWorkerMemory={isRetryingWorkerMemory}
                         onOpenManageTags={canCreate ? handleOpenManageTags : undefined}
                         onOpenWizard={handleOpenWizard}
                         onNavigate={onNavigate}
@@ -1945,6 +1959,8 @@ export function PipelinesRunsScreen({
                 workspaceTags={workspaceTags}
                 workspaceTagsReady={pipelineTagsQuery.isSuccess}
                 workerMemory={workerMemory}
+                onRetryWorkerMemory={handleRetryWorkerMemory}
+                isRetryingWorkerMemory={isRetryingWorkerMemory}
                 canReadCatalog={canReadCatalog}
                 canCreate={canCreate}
                 canDryRun={canDryRun}
@@ -2351,6 +2367,8 @@ interface PipelineCardProps {
   sinkName: string;
   scheduleSummary: PipelineScheduleSummary;
   workerMemory: OnlineWorkerMemorySummary;
+  onRetryWorkerMemory: () => void;
+  isRetryingWorkerMemory: boolean;
   healthItem: PipelineHealthItem | undefined;
   healthQueryState: HealthQueryState;
   workspaceTags: readonly PipelineTag[];
@@ -2398,6 +2416,8 @@ const PipelineCard = memo(function PipelineCard({
   sinkName,
   scheduleSummary,
   workerMemory,
+  onRetryWorkerMemory,
+  isRetryingWorkerMemory,
   healthItem,
   healthQueryState,
   workspaceTags,
@@ -2915,6 +2935,8 @@ const PipelineCard = memo(function PipelineCard({
                     workspaceTags={workspaceTags}
                     workspaceTagsReady={workspaceTagsReady}
                     workerMemory={workerMemory}
+                    onRetryWorkerMemory={onRetryWorkerMemory}
+                    isRetryingWorkerMemory={isRetryingWorkerMemory}
                     onOpenManageTags={canCreate ? onOpenManageTags : undefined}
                     onRegisterDirtyGuard={onRegisterDirtyGuard}
                     onDone={onCloseEdit}
@@ -2927,6 +2949,8 @@ const PipelineCard = memo(function PipelineCard({
                     key={pipe.id}
                     pipeline={pipe}
                     workerMemory={workerMemory}
+                    onRetryWorkerMemory={onRetryWorkerMemory}
+                    isRetryingWorkerMemory={isRetryingWorkerMemory}
                     onRegisterDirtyGuard={onRegisterDirtyGuard}
                     onClose={onCloseSchedule}
                   />
@@ -2973,6 +2997,8 @@ interface VirtualizedPipelinesGridProps {
   workspaceTags: readonly PipelineTag[];
   workspaceTagsReady: boolean;
   workerMemory: OnlineWorkerMemorySummary;
+  onRetryWorkerMemory: () => void;
+  isRetryingWorkerMemory: boolean;
   canReadCatalog: boolean;
   canCreate: boolean;
   canDryRun: boolean;
@@ -3021,6 +3047,8 @@ const VirtualizedPipelinesGrid = memo(function VirtualizedPipelinesGrid({
   workspaceTags,
   workspaceTagsReady,
   workerMemory,
+  onRetryWorkerMemory,
+  isRetryingWorkerMemory,
   canReadCatalog,
   canCreate,
   canDryRun,
@@ -3293,6 +3321,8 @@ const VirtualizedPipelinesGrid = memo(function VirtualizedPipelinesGrid({
                 workspaceTags={workspaceTags}
                 workspaceTagsReady={workspaceTagsReady}
                 workerMemory={workerMemory}
+                onRetryWorkerMemory={onRetryWorkerMemory}
+                isRetryingWorkerMemory={isRetryingWorkerMemory}
                 canReadCatalog={canReadCatalog}
                 canCreate={canCreate}
                 canDryRun={canDryRun}
@@ -5665,6 +5695,9 @@ function ClonePipelineModal({
     () => source?.destination_namespace_format ?? '',
   );
   const [tablePrefix, setTablePrefix] = useState(() => source?.destination_table_prefix ?? '');
+  const [includeMetadataColumns, setIncludeMetadataColumns] = useState(() =>
+    Boolean(source?.include_destination_metadata_columns),
+  );
   const { tagIds, setTagIds, removedDeletedTagCount, dismissRemovedDeletedTagNotice } =
     useReconciledPipelineTagIds({
       initialTagIds: (source?.tags ?? []).map((t) => t.id),
@@ -5782,6 +5815,7 @@ function ClonePipelineModal({
           destination_namespace_format:
             effectiveNamingMode === 'custom' ? namingDraft.format.trim() || null : null,
           destination_table_prefix: namingDraft.tablePrefix.trim() || null,
+          include_destination_metadata_columns: includeMetadataColumns,
           tag_ids: tagIds,
         },
       },
@@ -6041,6 +6075,11 @@ function ClonePipelineModal({
                 setTablePrefix(next.tablePrefix);
                 setError(null);
               }}
+              includeMetadataColumns={includeMetadataColumns}
+              onIncludeMetadataColumnsChange={(next) => {
+                setIncludeMetadataColumns(next);
+                setError(null);
+              }}
               otherPipelines={allPipelines}
               isPipelinesLoading={pipelinesQuery.isLoading}
               pipelinesError={pipelinesQuery.error}
@@ -6130,6 +6169,8 @@ function arePostJobScriptDraftsEqual(
 function EditPipelineForm({
   pipeline,
   workerMemory,
+  onRetryWorkerMemory,
+  isRetryingWorkerMemory,
   workspaceTags,
   workspaceTagsReady,
   onOpenManageTags,
@@ -6138,6 +6179,8 @@ function EditPipelineForm({
 }: {
   pipeline: Pipeline;
   workerMemory: OnlineWorkerMemorySummary;
+  onRetryWorkerMemory: () => void;
+  isRetryingWorkerMemory: boolean;
   workspaceTags: readonly Pipeline['tags'][number][];
   workspaceTagsReady: boolean;
   onOpenManageTags?: (returnFocusTo?: HTMLElement | null) => void;
@@ -6164,6 +6207,7 @@ function EditPipelineForm({
       format: pipeline.destination_namespace_format ?? '',
       tablePrefix: pipeline.destination_table_prefix ?? '',
     } satisfies DestinationNamingDraft,
+    includeMetadataColumns: Boolean(pipeline.include_destination_metadata_columns),
     postJobScripts: postJobScriptsToDrafts(pipeline.post_job_scripts ?? []),
     tagIds: (pipeline.tags ?? []).map((t) => t.id),
   }));
@@ -6212,6 +6256,9 @@ function EditPipelineForm({
   const initialScheduleCount = initialSerializedSchedules.length;
   const [namingDraft, setNamingDraft] = useState<DestinationNamingDraft>(
     () => initialBaseline.namingDraft,
+  );
+  const [includeMetadataColumns, setIncludeMetadataColumns] = useState<boolean>(
+    () => initialBaseline.includeMetadataColumns,
   );
   const [postJobScripts, setPostJobScripts] = useState<PostJobScriptDraft[]>(
     () => initialBaseline.postJobScripts,
@@ -6281,8 +6328,13 @@ function EditPipelineForm({
   }, [initialBaseline.tagIds, workspaceTags, workspaceTagsReady]);
 
   const executionLimitsValidation = useMemo(
-    () => validateExecutionLimitsDraft(executionLimits, pipeline.memory_limit_bytes ?? null),
-    [executionLimits, pipeline.memory_limit_bytes],
+    () =>
+      validateExecutionLimitsDraft(
+        executionLimits,
+        pipeline.memory_limit_bytes ?? null,
+        pipeline.run_timeout_secs ?? null,
+      ),
+    [executionLimits, pipeline.memory_limit_bytes, pipeline.run_timeout_secs],
   );
   const editFormErrorSummaryId = `edit-pipeline-error-summary-${pipeline.id}`;
 
@@ -6302,6 +6354,7 @@ function EditPipelineForm({
     namingDraft.mode !== initialBaseline.namingDraft.mode ||
     namingDraft.format !== initialBaseline.namingDraft.format ||
     namingDraft.tablePrefix !== initialBaseline.namingDraft.tablePrefix ||
+    includeMetadataColumns !== initialBaseline.includeMetadataColumns ||
     !arePostJobScriptDraftsEqual(postJobScripts, initialBaseline.postJobScripts) ||
     !sameStringSet(tagIds, reconciledInitialTagIds);
 
@@ -6402,6 +6455,7 @@ function EditPipelineForm({
           destination_namespace_format:
             namingDraft.mode === 'custom' ? namingDraft.format.trim() || null : null,
           destination_table_prefix: namingDraft.tablePrefix.trim() || null,
+          include_destination_metadata_columns: includeMetadataColumns,
           post_job_scripts: draftsToPostJobScriptInputs(postJobScripts),
           tag_ids: tagIds,
         },
@@ -6436,6 +6490,7 @@ function EditPipelineForm({
     schedulesChanged,
     currentSerializedSchedules,
     namingDraft,
+    includeMetadataColumns,
     tagIds,
     onRegisterDirtyGuard,
     onDone,
@@ -6617,6 +6672,8 @@ function EditPipelineForm({
             draft={executionLimits}
             validation={executionLimitsValidation}
             workerMemory={workerMemory}
+            onRetryWorkerMemory={onRetryWorkerMemory}
+            isRetryingWorkerMemory={isRetryingWorkerMemory}
             errorSummaryId={editFormErrorSummaryId}
             disabled={update.isPending}
             onChange={(patch) => {
@@ -6642,6 +6699,11 @@ function EditPipelineForm({
               draft={namingDraft}
               onChange={(next) => {
                 setNamingDraft(next);
+                setError(null);
+              }}
+              includeMetadataColumns={includeMetadataColumns}
+              onIncludeMetadataColumnsChange={(next) => {
+                setIncludeMetadataColumns(next);
                 setError(null);
               }}
               otherPipelines={allPipelines}
@@ -7616,11 +7678,15 @@ function useScheduleRowDrafts({
 function InlineScheduleEditor({
   pipeline,
   workerMemory,
+  onRetryWorkerMemory,
+  isRetryingWorkerMemory,
   onRegisterDirtyGuard,
   onClose,
 }: {
   pipeline: Pipeline;
   workerMemory: OnlineWorkerMemorySummary;
+  onRetryWorkerMemory: () => void;
+  isRetryingWorkerMemory: boolean;
   onRegisterDirtyGuard?: RegisterDirtyGuard;
   onClose: () => void;
 }) {
@@ -7706,8 +7772,13 @@ function InlineScheduleEditor({
 
   const executionLimitsIdPrefix = `inline-schedule-${pipeline.id}`;
   const executionLimitsValidation = useMemo(
-    () => validateExecutionLimitsDraft(executionLimits, pipeline.memory_limit_bytes ?? null),
-    [executionLimits, pipeline.memory_limit_bytes],
+    () =>
+      validateExecutionLimitsDraft(
+        executionLimits,
+        pipeline.memory_limit_bytes ?? null,
+        pipeline.run_timeout_secs ?? null,
+      ),
+    [executionLimits, pipeline.memory_limit_bytes, pipeline.run_timeout_secs],
   );
 
   const formErrorSummaryId = `inline-schedule-error-summary-${pipeline.id}`;
@@ -8201,6 +8272,8 @@ function InlineScheduleEditor({
           draft={executionLimits}
           validation={executionLimitsValidation}
           workerMemory={workerMemory}
+          onRetryWorkerMemory={onRetryWorkerMemory}
+          isRetryingWorkerMemory={isRetryingWorkerMemory}
           errorSummaryId={formErrorSummaryId}
           disabled={updateSchedule.isPending}
           onChange={(patch) => {
@@ -8234,6 +8307,8 @@ function CreatePipelineForm({
   initialPolicyId = null,
   hasApprover,
   workerMemory,
+  onRetryWorkerMemory,
+  isRetryingWorkerMemory,
   workspaceTags,
   workspaceTagsReady,
   onOpenManageTags,
@@ -8245,6 +8320,8 @@ function CreatePipelineForm({
   initialPolicyId?: string | null;
   hasApprover?: boolean;
   workerMemory: OnlineWorkerMemorySummary;
+  onRetryWorkerMemory: () => void;
+  isRetryingWorkerMemory: boolean;
   workspaceTags: readonly Pipeline['tags'][number][];
   workspaceTagsReady: boolean;
   onOpenManageTags?: (returnFocusTo?: HTMLElement | null) => void;
@@ -8310,6 +8387,7 @@ function CreatePipelineForm({
   >(null);
   const [namingFormat, setNamingFormat] = useState('');
   const [tablePrefix, setTablePrefix] = useState('');
+  const [includeMetadataColumns, setIncludeMetadataColumns] = useState(false);
   const [postJobScripts, setPostJobScripts] = useState<PostJobScriptDraft[]>([]);
   const { tagIds, setTagIds, removedDeletedTagCount, dismissRemovedDeletedTagNotice } =
     useReconciledPipelineTagIds({
@@ -8513,6 +8591,7 @@ function CreatePipelineForm({
           destination_namespace_format:
             effectiveNamingMode === 'custom' ? namingDraft.format.trim() || null : null,
           destination_table_prefix: namingDraft.tablePrefix.trim() || null,
+          include_destination_metadata_columns: includeMetadataColumns,
           post_job_scripts: draftsToPostJobScriptInputs(postJobScripts),
           ...(tagIds.length > 0 ? { tag_ids: tagIds } : {}),
         },
@@ -8723,6 +8802,8 @@ function CreatePipelineForm({
           draft={executionLimits}
           validation={executionLimitsValidation}
           workerMemory={workerMemory}
+          onRetryWorkerMemory={onRetryWorkerMemory}
+          isRetryingWorkerMemory={isRetryingWorkerMemory}
           errorSummaryId={createFormErrorSummaryId}
           disabled={create.isPending}
           onChange={(patch) => {
@@ -8816,6 +8897,11 @@ function CreatePipelineForm({
               setNamingModeOverride(next.mode);
               setNamingFormat(next.format);
               setTablePrefix(next.tablePrefix);
+              setError(null);
+            }}
+            includeMetadataColumns={includeMetadataColumns}
+            onIncludeMetadataColumnsChange={(next) => {
+              setIncludeMetadataColumns(next);
               setError(null);
             }}
             otherPipelines={allPipelines}
@@ -12557,6 +12643,8 @@ const JobLogPanel = memo(function JobLogPanel({
     filterKey: string;
     entries: RunLogEntry[];
     nextCursor: number | null;
+    totalMatching: number;
+    baseData: RunLogsResponse | undefined;
   } | null>(null);
   const [loadingMoreFilterKey, setLoadingMoreFilterKey] = useState<string | null>(null);
   const [loadMoreError, setLoadMoreError] = useState<{
@@ -12781,7 +12869,15 @@ const JobLogPanel = memo(function JobLogPanel({
     ? activeAppendedPages.nextCursor
     : (data?.next_cursor ?? null);
   const effectiveCursor = nextCursor ?? lastLoadedSeq;
-  const totalMatching = data?.total_matching ?? 0;
+  const pageOneTotalGrew =
+    activeAppendedPages !== null &&
+    activeAppendedPages.baseData !== data &&
+    (data?.total_matching ?? 0) > (activeAppendedPages.baseData?.total_matching ?? 0);
+  const totalMatching = activeAppendedPages
+    ? pageOneTotalGrew
+      ? Math.max(activeAppendedPages.totalMatching, data?.total_matching ?? 0)
+      : activeAppendedPages.totalMatching
+    : (data?.total_matching ?? 0);
   const hasKnownMoreLogs = nextCursor !== null || totalMatching > allEntries.length;
   const showPaginationFooter = effectiveCursor !== null && (hasKnownMoreLogs || runIsActive);
 
@@ -12802,6 +12898,7 @@ const JobLogPanel = memo(function JobLogPanel({
     const requestId = loadMoreRequestIdRef.current + 1;
     loadMoreRequestIdRef.current = requestId;
     const requestFilterKey = activeFilterKey;
+    const requestBaseData = data;
     setLoadingMoreFilterKey(requestFilterKey);
     setLoadMoreError(null);
     setTailStatus(null);
@@ -12822,14 +12919,32 @@ const JobLogPanel = memo(function JobLogPanel({
       if (controller.signal.aborted || loadMoreRequestIdRef.current !== requestId) {
         return;
       }
+      if (
+        Boolean(run.diagnostic_logging) &&
+        activeFilters.mode === 'diagnostic' &&
+        Boolean(page.diagnostic_expired)
+      ) {
+        setServerExpiredRunId(run.id);
+        resetPagination();
+        evictDiagnosticLogQueries();
+        return;
+      }
       if (page.entries.length === 0) {
         setAppendedPages((prev) =>
           prev && prev.filterKey === requestFilterKey
             ? {
                 ...prev,
                 nextCursor: page.next_cursor ?? null,
+                totalMatching: page.total_matching,
+                baseData: requestBaseData,
               }
-            : prev,
+            : {
+                filterKey: requestFilterKey,
+                entries: [],
+                nextCursor: page.next_cursor ?? null,
+                totalMatching: page.total_matching,
+                baseData: requestBaseData,
+              },
         );
         setTailStatus({
           filterKey: requestFilterKey,
@@ -12843,6 +12958,8 @@ const JobLogPanel = memo(function JobLogPanel({
               ? [...prev.entries, ...page.entries]
               : [...page.entries],
           nextCursor: page.next_cursor ?? null,
+          totalMatching: page.total_matching,
+          baseData: requestBaseData,
         }));
       }
     } catch (err) {

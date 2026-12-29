@@ -7,6 +7,13 @@ export type SystemStatusResponse = Schemas['SystemStatusResponse'];
 export type WorkerHealthStatus = Schemas['WorkerHealthStatus'];
 export type WorkerFleetStatus = Schemas['WorkerFleetStatus'];
 export type WorkerStatus = Schemas['WorkerStatus'];
+export type RuntimeEnvironmentSettingCategory = Schemas['RuntimeEnvironmentSettingCategory'];
+export type RuntimeEnvironmentSettingSource = Schemas['RuntimeEnvironmentSettingSource'];
+export type RuntimeEnvironmentSettingReloadMode = Schemas['RuntimeEnvironmentSettingReloadMode'];
+export type RuntimeEnvironmentSettingEntry = Schemas['RuntimeEnvironmentSettingEntry'];
+export type RuntimeEnvironmentSettingsResponse = Schemas['RuntimeEnvironmentSettingsResponse'];
+export type UpdateRuntimeEnvironmentSettingRequest =
+  Schemas['UpdateRuntimeEnvironmentSettingRequest'];
 export type UserProfile = Schemas['UserProfile'];
 export type LoginRequest = Schemas['LoginRequest'];
 export type LoginResponse = Schemas['LoginResponse'];
@@ -245,10 +252,13 @@ export type PqcPublicKeysResponse = Schemas['PqcPublicKeysResponse'];
 export type RotatePqcKeysRequest = Schemas['RotatePqcKeysRequest'];
 
 export type SecretUsageRef = Schemas['SecretUsageRef'];
+export type SecretStorageBackend = Schemas['SecretStorageBackend'];
 export type SecretRef = Schemas['SecretRef'];
 export type CreateSecretRequest = Schemas['CreateSecretRequest'];
 export type UpdateSecretRequest = Schemas['UpdateSecretRequest'];
 export type RotateSecretRequest = Schemas['RotateSecretRequest'];
+export type ValidateExternalSecretRefRequest = Schemas['ValidateExternalSecretRefRequest'];
+export type ValidateExternalSecretRefResponse = Schemas['ValidateExternalSecretRefResponse'];
 
 export type AuditEntry = Schemas['AuditEntry'];
 

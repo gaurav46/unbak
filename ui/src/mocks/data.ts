@@ -4,6 +4,7 @@
  * backups.
  */
 import { parseTemplate } from '../lib/templateParser';
+import { validateEmailDomain, validateRandomTimestampBounds } from '../lib/transformParams';
 import type {
   ApprovalRecord,
   AuditEntry,
@@ -260,6 +261,14 @@ export const PERMISSION_CATALOG: readonly PermissionInfo[] = [
       'Configure outbound Slack and HTTPS webhook alert channels, send test notifications, and inspect delivery logs.',
     high_risk: false,
   },
+  {
+    permission: 'system:settings_manage',
+    category: 'Administration',
+    label: 'Manage System Settings',
+    description:
+      'Update and reset live-reloadable server runtime environment settings without restarting the control plane.',
+    high_risk: true,
+  },
 ];
 
 const PERMISSION_ORDER = new Map<Permission, number>(
@@ -293,6 +302,7 @@ function createInitialRoles(): RoleRecord[] {
         'users:manage',
         'roles:manage',
         'notifications:manage',
+        'system:settings_manage',
       ],
       user_count: 1,
       created_at: created,
@@ -688,7 +698,7 @@ export const CONN_CLAIMS = mockId(ID.connection, 2);
 export const SINK_CLICKHOUSE = mockId(ID.sink, 1);
 export const SINK_ICEBERG = mockId(ID.sink, 2);
 export const SNAP_CLINICAL_FULL = mockId(ID.snapshot, 1);
-const SNAP_CLINICAL_DIFF = mockId(ID.snapshot, 2);
+export const SNAP_CLINICAL_DIFF = mockId(ID.snapshot, 2);
 const SNAP_CLAIMS = mockId(ID.snapshot, 3);
 const SECRET_PATIENT_TOKEN = mockId(ID.secret, 1);
 const SECRET_MEMBER_TOKEN = mockId(ID.secret, 2);
@@ -704,6 +714,8 @@ function initialSecrets(): SecretRef[] {
       id: SECRET_PATIENT_TOKEN,
       name: 'patient-token-key',
       purpose: 'tokenization',
+      storage_backend: 'internal_envelope',
+      external_ref: null,
       kek_id: 'kek-primary-2026',
       algorithm: 'AES-256-GCM',
       version: 1,
@@ -716,6 +728,8 @@ function initialSecrets(): SecretRef[] {
       id: SECRET_MEMBER_TOKEN,
       name: 'member-token-key',
       purpose: 'tokenization',
+      storage_backend: 'internal_envelope',
+      external_ref: null,
       kek_id: 'kek-primary-2026',
       algorithm: 'AES-256-GCM',
       version: 2,
@@ -728,6 +742,8 @@ function initialSecrets(): SecretRef[] {
       id: SECRET_S3_CLINICAL,
       name: 's3-clinical-backups-cred',
       purpose: 'connection_credential',
+      storage_backend: 'internal_envelope',
+      external_ref: null,
       kek_id: 'kek-primary-2026',
       algorithm: 'AES-256-GCM',
       version: 1,
@@ -740,6 +756,8 @@ function initialSecrets(): SecretRef[] {
       id: SECRET_PG_CLAIMS,
       name: 'pg-claims-readonly-cred',
       purpose: 'connection_credential',
+      storage_backend: 'internal_envelope',
+      external_ref: null,
       kek_id: 'kek-primary-2026',
       algorithm: 'AES-256-GCM',
       version: 1,
@@ -752,6 +770,8 @@ function initialSecrets(): SecretRef[] {
       id: SECRET_CLICKHOUSE_INGEST,
       name: 'clickhouse-ingest-key',
       purpose: 'connection_credential',
+      storage_backend: 'internal_envelope',
+      external_ref: null,
       kek_id: 'kek-primary-2026',
       algorithm: 'AES-256-GCM',
       version: 1,
@@ -764,6 +784,8 @@ function initialSecrets(): SecretRef[] {
       id: SECRET_PAGERDUTY_WEBHOOK,
       name: 'pagerduty-hmac-secret',
       purpose: 'webhook_signing',
+      storage_backend: 'internal_envelope',
+      external_ref: null,
       kek_id: 'kek-primary-2026',
       algorithm: 'AES-256-GCM',
       version: 1,
@@ -1538,6 +1560,9 @@ export function validateTransformParams(
     if (action === 'random_number') {
       return `${context}: \`random_number\` requires \`transform_params.min\` and \`transform_params.max\` with min < max`;
     }
+    if (action === 'random_timestamp') {
+      return `${context}: \`random_timestamp\` requires \`transform_params.start_timestamp\` and \`transform_params.end_timestamp\` with start_timestamp < end_timestamp`;
+    }
     if (action === 'template') {
       return `${context}: \`template\` requires \`transform_params.template\``;
     }
@@ -1547,6 +1572,7 @@ export function validateTransformParams(
   const hasRedact = params.mask_char !== undefined || params.keep_last !== undefined;
   const hasTokenize = params.format_preserving !== undefined;
   const hasFakeKind = params.kind !== undefined;
+  const hasEmailDomain = params.email_domain !== undefined && params.email_domain !== null;
   const hasLinkGroup = params.link_group !== undefined;
   const hasDateShift = params.max_days !== undefined || params.generalize_over_89 !== undefined;
   const hasGeneralize = params.mode !== undefined;
@@ -1580,6 +1606,8 @@ export function validateTransformParams(
     params.find !== undefined || params.replace !== undefined || params.use_regex !== undefined;
   const hasNoiseOnly = params.noise_mode !== undefined || params.scale !== undefined;
   const hasRangeBounds = params.min !== undefined || params.max !== undefined;
+  const hasRandomTimestamp =
+    params.start_timestamp !== undefined || params.end_timestamp !== undefined;
   const hasConstantOnly = params.value !== undefined;
   const hasSequentialInteger = params.start !== undefined || params.step !== undefined;
   const hasPreserveNulls = params.preserve_nulls !== undefined;
@@ -1595,6 +1623,18 @@ export function validateTransformParams(
   }
   if (hasFakeKind && action !== 'fake') {
     return `${context}: fake parameter (\`kind\`) is only valid for action \`fake\`, not \`${action}\``;
+  }
+  if (hasEmailDomain && action !== 'fake') {
+    return `${context}: fake parameter (\`email_domain\`) is only valid for action \`fake\`, not \`${action}\``;
+  }
+  if (hasEmailDomain && params.kind !== 'email' && params.kind !== 'unique_email') {
+    return `${context}: \`email_domain\` requires \`fake\` kind \`email\` or \`unique_email\``;
+  }
+  if (hasEmailDomain && params.email_domain !== null && params.email_domain !== undefined) {
+    const emailDomainErr = validateEmailDomain(params.email_domain);
+    if (emailDomainErr) {
+      return `${context}: invalid \`email_domain\`: ${emailDomainErr}`;
+    }
   }
   if (hasLinkGroup && action !== 'fake' && action !== 'continuous') {
     return `${context}: \`link_group\` parameter is only valid for \`fake\` or \`continuous\`, not \`${action}\``;
@@ -1628,9 +1668,10 @@ export function validateTransformParams(
     action !== 'continuous' &&
     action !== 'custom_categorical' &&
     action !== 'random_number' &&
+    action !== 'random_timestamp' &&
     action !== 'event_timestamps'
   ) {
-    return `${context}: \`consistent\` parameter is only valid for \`character_scramble\`, \`noise\`, \`categorical\`, \`continuous\`, \`custom_categorical\`, \`random_number\`, or \`event_timestamps\`, not \`${action}\``;
+    return `${context}: \`consistent\` parameter is only valid for \`character_scramble\`, \`noise\`, \`categorical\`, \`continuous\`, \`custom_categorical\`, \`random_number\`, \`random_timestamp\`, or \`event_timestamps\`, not \`${action}\``;
   }
   if (hasRegexMask && action !== 'regex_mask') {
     return `${context}: regex_mask parameters (\`regex_rules\`, \`replace_all\`, \`on_no_match\`) are only valid for action \`regex_mask\`, not \`${action}\``;
@@ -1649,6 +1690,9 @@ export function validateTransformParams(
   ) {
     return `${context}: range parameters (\`min\`, \`max\`) are only valid for \`noise\`, \`random_number\`, or \`continuous\`, not \`${action}\``;
   }
+  if (hasRandomTimestamp && action !== 'random_timestamp') {
+    return `${context}: random_timestamp parameters (\`start_timestamp\`, \`end_timestamp\`) are only valid for action \`random_timestamp\`, not \`${action}\``;
+  }
   if (hasConstantOnly && action !== 'constant') {
     return `${context}: constant parameter (\`value\`) is only valid for action \`constant\`, not \`${action}\``;
   }
@@ -1661,13 +1705,14 @@ export function validateTransformParams(
     action !== 'constant' &&
     action !== 'sequential_integer' &&
     action !== 'random_number' &&
+    action !== 'random_timestamp' &&
     action !== 'template' &&
     action !== 'algebraic' &&
     action !== 'cross_table_sum' &&
     action !== 'continuous' &&
     action !== 'event_timestamps'
   ) {
-    return `${context}: \`preserve_nulls\` parameter is only valid for \`noise\`, \`constant\`, \`sequential_integer\`, \`random_number\`, \`template\`, \`algebraic\`, \`cross_table_sum\`, \`continuous\`, or \`event_timestamps\`, not \`${action}\``;
+    return `${context}: \`preserve_nulls\` parameter is only valid for \`noise\`, \`constant\`, \`sequential_integer\`, \`random_number\`, \`random_timestamp\`, \`template\`, \`algebraic\`, \`cross_table_sum\`, \`continuous\`, or \`event_timestamps\`, not \`${action}\``;
   }
   if (hasTemplateOnly && action !== 'template') {
     return `${context}: template parameters (\`template\`, \`on_null_reference\`) are only valid for action \`template\`, not \`${action}\``;
@@ -1749,6 +1794,15 @@ export function validateTransformParams(
     }
     if (params.min >= params.max) {
       return `${context}: \`random_number\` min (${params.min}) must be strictly less than max (${params.max})`;
+    }
+  }
+  if (action === 'random_timestamp') {
+    const err = validateRandomTimestampBounds(
+      params.start_timestamp ?? '',
+      params.end_timestamp ?? '',
+    );
+    if (err) {
+      return `${context}: \`random_timestamp\` ${err}`;
     }
   }
   if (action === 'template') {
@@ -2391,6 +2445,19 @@ function initialTransformPresets(): TransformPresetRecord[] {
       updated_at: builtinTimestamp,
     },
     {
+      id: '00000000-0000-0000-0000-000000000308',
+      name: 'Synthetic Unique Email',
+      description: 'Deterministic UUID-based synthetic email generator safe for UNIQUE columns.',
+      action: 'fake',
+      key_name: null,
+      transform_params: { kind: 'unique_email' },
+      built_in: true,
+      created_by: null,
+      updated_by: null,
+      created_at: builtinTimestamp,
+      updated_at: builtinTimestamp,
+    },
+    {
       id: PRESET_CLINICAL_TOKEN,
       name: 'Clinical Patient Token',
       description: 'Deterministic HMAC tokenization bound to the clinical patient key.',
@@ -2783,6 +2850,7 @@ export function createInitialMockState(): MockState {
       destination_namespace_mode: 'destination_defined',
       destination_namespace_format: null,
       destination_table_prefix: null,
+      include_destination_metadata_columns: false,
       tags: [TAG_CLINICAL, TAG_LOWER_ENV],
       created_by: OPERATOR,
       created_at: '2026-11-19T09:00:00Z',
@@ -2847,6 +2915,7 @@ export function createInitialMockState(): MockState {
       destination_namespace_mode: 'source_defined',
       destination_namespace_format: null,
       destination_table_prefix: null,
+      include_destination_metadata_columns: false,
       tags: [TAG_CLAIMS, TAG_PRODUCTION],
       created_by: OPERATOR,
       created_at: '2026-11-14T09:00:00Z',

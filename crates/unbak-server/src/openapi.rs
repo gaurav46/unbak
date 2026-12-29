@@ -225,6 +225,57 @@ fn build_paths() -> Value {
         "/api/system/workers",
         json!({ "get": op("listSystemWorkers", "system", "List passively tracked unbak-worker instances with health state, uptime, and active lease metadata", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("WorkerStatus") })) }),
     );
+    let setting_key_param = path_param(
+        "key",
+        "string",
+        "Canonical runtime environment setting key (e.g. public_url, probe_allow_private_networks)",
+    );
+    add(
+        "/api/system/settings",
+        json!({
+            "get": op(
+                "listSystemSettings",
+                "system",
+                "List effective live-reloadable and restart-only runtime environment settings with provenance and reload metadata",
+                true,
+                json!([]),
+                None,
+                "200",
+                ref_schema("RuntimeEnvironmentSettingsResponse"),
+            )
+        }),
+    );
+    add(
+        "/api/system/settings/{key}",
+        json!({
+            "put": with_400_response(
+                op(
+                    "updateSystemSetting",
+                    "system",
+                    "Save a validated live override for a reloadable runtime environment setting without restarting (system:settings_manage)",
+                    true,
+                    json!([setting_key_param.clone()]),
+                    Some(req_body("UpdateRuntimeEnvironmentSettingRequest")),
+                    "200",
+                    ref_schema("RuntimeEnvironmentSettingEntry"),
+                ),
+                "Validation error (malformed value, out-of-range limit, or restart-only setting)",
+            ),
+            "delete": with_400_response(
+                op(
+                    "resetSystemSetting",
+                    "system",
+                    "Delete a live runtime environment setting override and restore the startup flag or built-in default immediately (system:settings_manage)",
+                    true,
+                    json!([setting_key_param]),
+                    None,
+                    "200",
+                    ref_schema("RuntimeEnvironmentSettingEntry"),
+                ),
+                "Validation error (setting is restart-only)",
+            ),
+        }),
+    );
     add(
         "/api/events/ws",
         json!({
@@ -2192,7 +2243,13 @@ fn build_paths() -> Value {
     add(
         "/api/keys/metadata",
         json!({
-            "get": op("getKeyMetadata", "keys", "Get active KEK metadata (keys:read or keys:manage; never exposes key bytes)", true, json!([]), None, "200", ref_schema("KeyMetadataResponse"))
+            "get": op("getKeyMetadata", "keys", "Get active KEK metadata and configured external secret backend health (keys:read or keys:manage; never exposes credentials)", true, json!([]), None, "200", ref_schema("KeyMetadataResponse"))
+        }),
+    );
+    add(
+        "/api/keys/validate-external-ref",
+        json!({
+            "post": op("validateExternalSecretRef", "keys", "Validate external secret reference syntax and read access before saving (keys:manage; never exposes plaintext)", true, json!([]), Some(req_body("ValidateExternalSecretRefRequest")), "200", ref_schema("ValidateExternalSecretRefResponse"))
         }),
     );
     add(
@@ -2740,6 +2797,10 @@ fn insert_pipeline_core_properties(props: &mut serde_json::Map<String, Value>) {
                 "destination_table_prefix",
                 json!({ "type": ["string", "null"] }),
             ),
+            (
+                "include_destination_metadata_columns",
+                json!({ "type": "boolean" }),
+            ),
         ],
     );
     insert_pipeline_schedule_properties(props);
@@ -2955,8 +3016,81 @@ fn build_schemas() -> Value {
                 "audit:read",
                 "users:manage",
                 "roles:manage",
-                "notifications:manage"
+                "notifications:manage",
+                "system:settings_manage"
             ]
+        }),
+    );
+    add(
+        "RuntimeEnvironmentSettingCategory",
+        json!({ "type": "string", "enum": ["network", "security", "audit"] }),
+    );
+    add(
+        "RuntimeEnvironmentSettingSource",
+        json!({ "type": "string", "enum": ["default", "startup", "override"] }),
+    );
+    add(
+        "RuntimeEnvironmentSettingReloadMode",
+        json!({ "type": "string", "enum": ["live", "restart_only"] }),
+    );
+    add(
+        "RuntimeEnvironmentSettingValueType",
+        json!({ "type": "string", "enum": ["string", "boolean", "integer", "string_list"] }),
+    );
+    add(
+        "RuntimeEnvironmentSettingEntry",
+        json!({
+            "type": "object",
+            "required": [
+                "key",
+                "category",
+                "description",
+                "value_type",
+                "effective_value",
+                "default_value",
+                "startup_value",
+                "source",
+                "reload_mode",
+                "dev_only"
+            ],
+            "properties": {
+                "key": { "type": "string" },
+                "category": ref_schema("RuntimeEnvironmentSettingCategory"),
+                "description": { "type": "string" },
+                "value_type": ref_schema("RuntimeEnvironmentSettingValueType"),
+                "effective_value": {},
+                "default_value": {},
+                "startup_value": {},
+                "source": ref_schema("RuntimeEnvironmentSettingSource"),
+                "reload_mode": ref_schema("RuntimeEnvironmentSettingReloadMode"),
+                "dev_only": { "type": "boolean" },
+                "unit": { "type": ["string", "null"] },
+                "updated_at": { "type": ["string", "null"], "format": "date-time" },
+                "updated_by": { "type": ["string", "null"], "format": "uuid" }
+            }
+        }),
+    );
+    add(
+        "RuntimeEnvironmentSettingsResponse",
+        json!({
+            "type": "object",
+            "required": ["settings"],
+            "properties": {
+                "settings": {
+                    "type": "array",
+                    "items": ref_schema("RuntimeEnvironmentSettingEntry")
+                }
+            }
+        }),
+    );
+    add(
+        "UpdateRuntimeEnvironmentSettingRequest",
+        json!({
+            "type": "object",
+            "required": ["value"],
+            "properties": {
+                "value": {}
+            }
         }),
     );
     add(
@@ -3634,16 +3768,72 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "SecretStorageBackend",
+        json!({
+            "type": "string",
+            "enum": [
+                "internal_envelope",
+                "aws_secrets_manager",
+                "gcp_secret_manager",
+                "azure_key_vault",
+                "hashicorp_vault"
+            ]
+        }),
+    );
+    add(
+        "ExternalBackendHealth",
+        json!({
+            "type": "object",
+            "required": ["backend", "label", "configured", "healthy"],
+            "properties": {
+                "backend": ref_schema("SecretStorageBackend"),
+                "label": { "type": "string" },
+                "configured": { "type": "boolean" },
+                "healthy": { "type": "boolean" },
+                "message": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "ValidateExternalSecretRefRequest",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["storage_backend", "external_ref"],
+            "properties": {
+                "storage_backend": ref_schema("SecretStorageBackend"),
+                "external_ref": { "type": "string" }
+            }
+        }),
+    );
+    add(
+        "ValidateExternalSecretRefResponse",
+        json!({
+            "type": "object",
+            "required": ["valid", "syntax_valid", "readable", "storage_backend", "message"],
+            "properties": {
+                "valid": { "type": "boolean" },
+                "syntax_valid": { "type": "boolean" },
+                "readable": { "type": "boolean" },
+                "storage_backend": ref_schema("SecretStorageBackend"),
+                "message": { "type": "string" },
+                "hint": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
         "SecretRef",
         json!({
             "type": "object",
-            "required": ["id", "name", "purpose", "kek_id", "algorithm", "version", "created_at", "used_by"],
+            "required": ["id", "name", "purpose", "kek_id", "algorithm", "storage_backend", "version", "created_at", "used_by"],
             "properties": {
                 "id": { "type": "string", "format": "uuid" },
                 "name": { "type": "string" },
                 "purpose": { "type": "string" },
                 "kek_id": { "type": "string" },
                 "algorithm": { "type": "string" },
+                "storage_backend": ref_schema("SecretStorageBackend"),
+                "external_ref": { "type": ["string", "null"] },
                 "version": { "type": "integer", "minimum": 1 },
                 "created_by": { "type": ["string", "null"], "format": "uuid" },
                 "created_at": { "type": "string", "format": "date-time" },
@@ -3656,9 +3846,10 @@ fn build_schemas() -> Value {
         "KeyMetadataResponse",
         json!({
             "type": "object",
-            "required": ["active_kek_id"],
+            "required": ["active_kek_id", "external_backends"],
             "properties": {
-                "active_kek_id": { "type": "string" }
+                "active_kek_id": { "type": "string" },
+                "external_backends": { "type": "array", "items": ref_schema("ExternalBackendHealth") }
             }
         }),
     );
@@ -3671,6 +3862,8 @@ fn build_schemas() -> Value {
                 "name": { "type": "string" },
                 "purpose": { "type": "string" },
                 "kek_id": { "type": ["string", "null"] },
+                "storage_backend": ref_schema("SecretStorageBackend"),
+                "external_ref": { "type": ["string", "null"] },
                 "ciphertext_hex": { "type": ["string", "null"] },
                 "wrapped_dek_hex": { "type": ["string", "null"] },
                 "pqc_encrypted_secret": { "oneOf": [ref_schema("PqcEncryptedEnvelope"), { "type": "null" }] }
@@ -3685,6 +3878,8 @@ fn build_schemas() -> Value {
             "properties": {
                 "name": { "type": ["string", "null"] },
                 "kek_id": { "type": ["string", "null"] },
+                "storage_backend": { "oneOf": [ref_schema("SecretStorageBackend"), { "type": "null" }] },
+                "external_ref": { "type": ["string", "null"] },
                 "pqc_encrypted_secret": { "oneOf": [ref_schema("PqcEncryptedEnvelope"), { "type": "null" }] },
                 "reason": { "type": "string" }
             }
@@ -4406,7 +4601,7 @@ fn build_schemas() -> Value {
     );
     add(
         "ColumnAction",
-        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "html_mask", "csv_mask", "character_scramble", "regex_mask", "find_and_replace", "noise", "constant", "categorical", "custom_categorical", "sequential_integer", "random_number", "template", "algebraic", "cross_table_sum", "continuous", "event_timestamps"] }),
+        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "html_mask", "csv_mask", "character_scramble", "regex_mask", "find_and_replace", "noise", "constant", "categorical", "custom_categorical", "sequential_integer", "random_number", "random_timestamp", "template", "algebraic", "cross_table_sum", "continuous", "event_timestamps"] }),
     );
     add(
         "NoiseMode",
@@ -4499,6 +4694,7 @@ fn build_schemas() -> Value {
                 "last_name",
                 "full_name",
                 "email",
+                "unique_email",
                 "phone",
                 "address",
                 "mrn",
@@ -4658,6 +4854,8 @@ fn build_schemas() -> Value {
             "scale": { "type": ["number", "null"], "exclusiveMinimum": 0 },
             "min": { "type": ["number", "null"] },
             "max": { "type": ["number", "null"] },
+            "start_timestamp": { "type": ["string", "null"], "minLength": 1 },
+            "end_timestamp": { "type": ["string", "null"], "minLength": 1 },
             "value": { "type": ["string", "null"] },
             "preserve_nulls": { "type": ["boolean", "null"] },
             "values": {
@@ -4692,6 +4890,10 @@ fn build_schemas() -> Value {
         .get_mut("properties")
         .and_then(Value::as_object_mut)
     {
+        props.insert(
+            "email_domain".to_owned(),
+            json!({ "type": ["string", "null"], "minLength": 1, "maxLength": 253 }),
+        );
         props.insert(
             "find".to_owned(),
             json!({ "type": ["string", "null"], "minLength": 1, "maxLength": 4096 }),
@@ -7223,6 +7425,10 @@ fn build_schemas() -> Value {
         .get_mut("properties")
         .and_then(Value::as_object_mut)
     {
+        props.insert(
+            "include_destination_metadata_columns".to_owned(),
+            json!({ "type": "boolean" }),
+        );
         props.insert(
             "diagnostic_logging".to_owned(),
             json!({ "type": "boolean" }),
