@@ -20,6 +20,7 @@ import {
   MIN_CONTINUOUS_DP_EPSILON,
   MIN_CONTINUOUS_DP_MIN_PARTITION_SIZE,
   MIN_LOWER_ENV_CONTINUOUS_DP_MIN_PARTITION_SIZE,
+  validateContinuousTransformParams,
 } from './lowerEnvGuardrails';
 import { POLICY_COLUMN_ACTIONS } from './policyJson';
 
@@ -707,6 +708,144 @@ describe('lowerEnvGuardrails', () => {
           },
           { isLowerEnvPhiDirect: true },
         ),
+      ).toBeNull();
+    });
+
+    it('returns field-level errors via validateContinuousTransformParams', () => {
+      const result = validateContinuousTransformParams(
+        {
+          differential_privacy: true,
+          min: Number.POSITIVE_INFINITY,
+          max: 100,
+          epsilon: 5,
+          min_partition_size: 10,
+        },
+        { isLowerEnvPhiDirect: true },
+      );
+      expect(result.valid).toBe(false);
+      expect(result.boundsError).toMatch(/min bound must be a finite number/i);
+      expect(result.epsilonError).toMatch(/lower-env phi requires epsilon <= 2/i);
+      expect(result.minPartitionSizeError).toMatch(
+        /lower-env phi requires min partition size >= 25/i,
+      );
+      expect(result.dpRequirementError).toBeNull();
+      expect(result.firstError).toBe(result.boundsError);
+    });
+
+    it('validates nested continuous sub-rules inside composite actions', () => {
+      expect(
+        getContinuousTransformValidationError('json_mask', {
+          path_rules: [
+            {
+              path: '$.salary',
+              action: 'continuous',
+              transform_params: { differential_privacy: true },
+            },
+          ],
+        }),
+      ).toMatch(/requires finite min clip and max clip bounds/i);
+
+      expect(
+        getContinuousTransformValidationError(
+          'xml_mask',
+          {
+            path_rules: [
+              {
+                path: '/record/income',
+                action: 'continuous',
+                transform_params: {
+                  differential_privacy: true,
+                  min: 0,
+                  max: 100,
+                  epsilon: 5,
+                  min_partition_size: 25,
+                },
+              },
+            ],
+          },
+          { isLowerEnvPhiDirect: true },
+        ),
+      ).toMatch(/lower-env phi requires epsilon <= 2/i);
+
+      expect(
+        getContinuousTransformValidationError('html_mask', {
+          path_rules: [
+            {
+              path: '.amount',
+              action: 'continuous',
+              transform_params: { min: 100, max: 50 },
+            },
+          ],
+        }),
+      ).toMatch(/strictly less than max/i);
+
+      expect(
+        getContinuousTransformValidationError('csv_mask', {
+          index_rules: [
+            {
+              index: 0,
+              action: 'continuous',
+              transform_params: {
+                differential_privacy: true,
+                min: 0,
+                max: 100,
+                min_partition_size: 1.5,
+              },
+            },
+          ],
+        }),
+      ).toMatch(/whole number between 2 and 10000/i);
+
+      expect(
+        getContinuousTransformValidationError('csv_mask', {
+          default_rule: {
+            action: 'continuous',
+            transform_params: {
+              differential_privacy: true,
+              min: Number.NaN,
+              max: 100,
+            },
+          },
+        }),
+      ).toMatch(/min bound must be a finite number/i);
+
+      expect(
+        getContinuousTransformValidationError('regex_mask', {
+          regex_rules: [
+            {
+              pattern: '(\\d+)',
+              groups: [
+                {
+                  action: 'continuous',
+                  transform_params: {
+                    differential_privacy: true,
+                    min: 0,
+                    max: 100,
+                    epsilon: Number.POSITIVE_INFINITY,
+                  },
+                },
+              ],
+            },
+          ],
+        }),
+      ).toMatch(/between 0\.1 and 10/i);
+
+      expect(
+        getContinuousTransformValidationError('json_mask', {
+          path_rules: [
+            {
+              path: '$.salary',
+              action: 'continuous',
+              transform_params: {
+                differential_privacy: true,
+                min: 0,
+                max: 100,
+                epsilon: 1.5,
+                min_partition_size: 25,
+              },
+            },
+          ],
+        }),
       ).toBeNull();
     });
   });

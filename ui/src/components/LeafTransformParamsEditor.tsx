@@ -50,6 +50,7 @@ import {
   MIN_CONTINUOUS_DP_MIN_PARTITION_SIZE,
   MIN_LOWER_ENV_CATEGORICAL_DP_MIN_CATEGORY_COUNT,
   MIN_LOWER_ENV_CONTINUOUS_DP_MIN_PARTITION_SIZE,
+  validateContinuousTransformParams,
 } from '../lib/lowerEnvGuardrails';
 import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import {
@@ -127,6 +128,7 @@ type CastTypeKey = '' | (typeof SIMPLE_CAST_TYPES)[number] | 'decimal' | 'fixed_
 interface NumericDraft {
   source: string;
   value: string;
+  badInput?: boolean;
 }
 
 interface IndexedDraftMap {
@@ -146,6 +148,20 @@ function parseFiniteNumberDraft(raw: string): number | null {
   if (!trimmed) return null;
   const parsed = Number(trimmed);
   return Number.isFinite(parsed) ? parsed : null;
+}
+
+/**
+ * Parse a continuous numeric draft into a `TransformParams` value:
+ * - `undefined` when empty and not a browser `badInput` state (clears the optional param),
+ * - `Number.NaN` when `badInput` is true or non-numeric text is entered,
+ * - `±Infinity` when the draft overflows finite JS numbers (e.g. `1e309`),
+ * - the finite number otherwise.
+ */
+function parseContinuousNumericDraft(raw: string, badInput = false): number | undefined {
+  if (badInput) return Number.NaN;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  return Number(trimmed);
 }
 
 function generalizeModeKey(mode: GeneralizeMode | null | undefined): GeneralizeModeKey {
@@ -955,14 +971,14 @@ function computeFlushedLeafTransformParams({
       continuousEpsilonDraft.source === fullDraftSourceKey &&
       nextParams?.differential_privacy === true
     ) {
-      const trimmed = continuousEpsilonDraft.value.trim();
-      if (!trimmed) {
+      const parsed = parseContinuousNumericDraft(
+        continuousEpsilonDraft.value,
+        continuousEpsilonDraft.badInput,
+      );
+      if (parsed === undefined) {
         nextParams = clearOptionalParam(nextParams, 'epsilon');
-      } else {
-        const parsed = parseFiniteNumberDraft(trimmed);
-        if (parsed !== null && parsed !== params?.epsilon) {
-          nextParams = { ...nextParams, epsilon: parsed };
-        }
+      } else if (!Object.is(parsed, nextParams?.epsilon)) {
+        nextParams = { ...nextParams, epsilon: parsed };
       }
     }
     if (
@@ -970,36 +986,36 @@ function computeFlushedLeafTransformParams({
       continuousMinPartitionSizeDraft.source === fullDraftSourceKey &&
       nextParams?.differential_privacy === true
     ) {
-      const trimmed = continuousMinPartitionSizeDraft.value.trim();
-      if (!trimmed) {
+      const parsed = parseContinuousNumericDraft(
+        continuousMinPartitionSizeDraft.value,
+        continuousMinPartitionSizeDraft.badInput,
+      );
+      if (parsed === undefined) {
         nextParams = clearOptionalParam(nextParams, 'min_partition_size');
-      } else {
-        const parsed = parseFiniteNumberDraft(trimmed);
-        if (parsed !== null && parsed !== params?.min_partition_size) {
-          nextParams = { ...nextParams, min_partition_size: parsed };
-        }
+      } else if (!Object.is(parsed, nextParams?.min_partition_size)) {
+        nextParams = { ...nextParams, min_partition_size: parsed };
       }
     }
     if (continuousMinDraft && continuousMinDraft.source === fullDraftSourceKey) {
-      const trimmed = continuousMinDraft.value.trim();
-      if (!trimmed) {
+      const parsed = parseContinuousNumericDraft(
+        continuousMinDraft.value,
+        continuousMinDraft.badInput,
+      );
+      if (parsed === undefined) {
         nextParams = clearOptionalParam(nextParams, 'min');
-      } else {
-        const parsed = parseFiniteNumberDraft(trimmed);
-        if (parsed !== null && parsed !== params?.min) {
-          nextParams = { ...nextParams, min: parsed };
-        }
+      } else if (!Object.is(parsed, nextParams?.min)) {
+        nextParams = { ...nextParams, min: parsed };
       }
     }
     if (continuousMaxDraft && continuousMaxDraft.source === fullDraftSourceKey) {
-      const trimmed = continuousMaxDraft.value.trim();
-      if (!trimmed) {
+      const parsed = parseContinuousNumericDraft(
+        continuousMaxDraft.value,
+        continuousMaxDraft.badInput,
+      );
+      if (parsed === undefined) {
         nextParams = clearOptionalParam(nextParams, 'max');
-      } else {
-        const parsed = parseFiniteNumberDraft(trimmed);
-        if (parsed !== null && parsed !== params?.max) {
-          nextParams = { ...nextParams, max: parsed };
-        }
+      } else if (!Object.is(parsed, nextParams?.max)) {
+        nextParams = { ...nextParams, max: parsed };
       }
     }
   }
@@ -2811,68 +2827,97 @@ export function LeafTransformParamsEditor({
 
   if (action === 'continuous') {
     const dpEnabled = Boolean(params?.differential_privacy);
+    const activeEpsilonDraft =
+      continuousEpsilonDraft && continuousEpsilonDraft.source === fullDraftSourceKey
+        ? continuousEpsilonDraft
+        : null;
+    const activeMinPartSizeDraft =
+      continuousMinPartitionSizeDraft &&
+      continuousMinPartitionSizeDraft.source === fullDraftSourceKey
+        ? continuousMinPartitionSizeDraft
+        : null;
+    const activeMinDraft =
+      continuousMinDraft && continuousMinDraft.source === fullDraftSourceKey
+        ? continuousMinDraft
+        : null;
+    const activeMaxDraft =
+      continuousMaxDraft && continuousMaxDraft.source === fullDraftSourceKey
+        ? continuousMaxDraft
+        : null;
 
-    const trimmedEpsilon = displayedContinuousEpsilon.trim();
-    const parsedEpsilon = parseFiniteNumberDraft(displayedContinuousEpsilon);
-    const epsilonError = !dpEnabled
-      ? null
-      : trimmedEpsilon !== '' &&
-          (parsedEpsilon === null ||
-            parsedEpsilon < MIN_CONTINUOUS_DP_EPSILON ||
-            parsedEpsilon > MAX_CONTINUOUS_DP_EPSILON)
-        ? `Epsilon must be a finite number between ${MIN_CONTINUOUS_DP_EPSILON} and ${MAX_CONTINUOUS_DP_EPSILON}.`
-        : isLowerEnvPhiDirect &&
-            (parsedEpsilon ?? DEFAULT_CONTINUOUS_DP_EPSILON) > MAX_LOWER_ENV_CONTINUOUS_DP_EPSILON
-          ? `Lower-env PHI requires epsilon <= ${MAX_LOWER_ENV_CONTINUOUS_DP_EPSILON}.`
-          : null;
+    const effectiveContinuousParams: TransformParams = {
+      ...params,
+      ...(activeEpsilonDraft
+        ? {
+            epsilon: parseContinuousNumericDraft(
+              activeEpsilonDraft.value,
+              activeEpsilonDraft.badInput,
+            ),
+          }
+        : {}),
+      ...(activeMinPartSizeDraft
+        ? {
+            min_partition_size: parseContinuousNumericDraft(
+              activeMinPartSizeDraft.value,
+              activeMinPartSizeDraft.badInput,
+            ),
+          }
+        : {}),
+      ...(activeMinDraft
+        ? { min: parseContinuousNumericDraft(activeMinDraft.value, activeMinDraft.badInput) }
+        : {}),
+      ...(activeMaxDraft
+        ? { max: parseContinuousNumericDraft(activeMaxDraft.value, activeMaxDraft.badInput) }
+        : {}),
+    };
+
+    const {
+      boundsError,
+      epsilonError,
+      minPartitionSizeError: minPartSizeError,
+    } = validateContinuousTransformParams(effectiveContinuousParams, { isLowerEnvPhiDirect });
     const epsilonErrorId = `${editorIdPrefix}-continuous-epsilon-error`;
-
-    const trimmedMinPartSize = displayedContinuousMinPartitionSize.trim();
-    const parsedMinPartSize = parseIntegerDraft(displayedContinuousMinPartitionSize);
-    const minPartSizeError = !dpEnabled
-      ? null
-      : trimmedMinPartSize !== '' &&
-          (parsedMinPartSize === null ||
-            parsedMinPartSize < MIN_CONTINUOUS_DP_MIN_PARTITION_SIZE ||
-            parsedMinPartSize > MAX_CONTINUOUS_DP_MIN_PARTITION_SIZE)
-        ? `Min partition size must be a whole number between ${MIN_CONTINUOUS_DP_MIN_PARTITION_SIZE} and ${MAX_CONTINUOUS_DP_MIN_PARTITION_SIZE}.`
-        : isLowerEnvPhiDirect &&
-            (parsedMinPartSize ?? DEFAULT_CONTINUOUS_DP_MIN_PARTITION_SIZE) <
-              MIN_LOWER_ENV_CONTINUOUS_DP_MIN_PARTITION_SIZE
-          ? `Lower-env PHI requires min partition size >= ${MIN_LOWER_ENV_CONTINUOUS_DP_MIN_PARTITION_SIZE}.`
-          : null;
     const minPartSizeErrorId = `${editorIdPrefix}-continuous-min-part-size-error`;
-
-    const trimmedMin = displayedContinuousMin.trim();
-    const parsedMin = parseFiniteNumberDraft(displayedContinuousMin);
-    const trimmedMax = displayedContinuousMax.trim();
-    const parsedMax = parseFiniteNumberDraft(displayedContinuousMax);
-    let boundsError: string | null = null;
-    if (trimmedMin !== '' && parsedMin === null) {
-      boundsError = 'Min bound must be a finite number.';
-    } else if (trimmedMax !== '' && parsedMax === null) {
-      boundsError = 'Max bound must be a finite number.';
-    } else if (
-      trimmedMin !== '' &&
-      trimmedMax !== '' &&
-      parsedMin !== null &&
-      parsedMax !== null &&
-      parsedMin >= parsedMax
-    ) {
-      boundsError = 'Min bound must be strictly less than max bound.';
-    } else if (dpEnabled && (trimmedMin === '' || trimmedMax === '')) {
-      boundsError = 'Differential privacy requires finite min clip and max clip bounds.';
-    } else if (
-      dpEnabled &&
-      parsedMin !== null &&
-      parsedMax !== null &&
-      (!Number.isFinite(parsedMax - parsedMin) ||
-        !Number.isFinite((parsedMax - parsedMin) * (parsedMax - parsedMin)))
-    ) {
-      boundsError = 'Clip bound span (max - min) overflows finite DP sensitivity.';
-    }
     const boundsErrorId = `${editorIdPrefix}-continuous-bounds-error`;
     const dpSwitchId = `${editorIdPrefix}-continuous-dp-switch`;
+
+    const updateContinuousNumericField = (
+      field: 'epsilon' | 'min_partition_size' | 'min' | 'max',
+      raw: string,
+      badInput: boolean,
+      setDraft: (draft: NumericDraft | null) => void,
+    ) => {
+      setDraft({ source: fullDraftSourceKey, value: raw, badInput });
+      const parsed = parseContinuousNumericDraft(raw, badInput);
+      if (parsed === undefined) {
+        onChange(clearOptionalParam(params ?? null, field));
+        return;
+      }
+      onChange({ ...params, [field]: parsed });
+    };
+
+    const blurContinuousNumericField = (
+      field: 'epsilon' | 'min_partition_size' | 'min' | 'max',
+      displayedValue: string,
+      activeDraft: NumericDraft | null,
+      setDraft: (draft: NumericDraft | null) => void,
+    ) => {
+      if (activeDraft?.badInput) {
+        return;
+      }
+      const trimmed = displayedValue.trim();
+      if (!trimmed) {
+        setDraft(null);
+        return;
+      }
+      const parsed = parseContinuousNumericDraft(trimmed, false);
+      if (parsed !== undefined && Number.isFinite(parsed)) {
+        setDraft(null);
+        if (!Object.is(parsed, params?.[field])) {
+          onChange({ ...params, [field]: parsed });
+        }
+      }
+    };
 
     const handleToggleDp = () => {
       if (!editable) return;
@@ -2985,35 +3030,22 @@ export function LeafTransformParamsEditor({
                     }
                     placeholder={DEFAULT_CONTINUOUS_DP_EPSILON.toFixed(1)}
                     value={displayedContinuousEpsilon}
-                    onChange={(e) => {
-                      const raw = e.target.value;
-                      setContinuousEpsilonDraft({ source: fullDraftSourceKey, value: raw });
-                      const trimmed = raw.trim();
-                      if (!trimmed) {
-                        const next: TransformParams = { ...params };
-                        delete next.epsilon;
-                        onChange(Object.keys(next).length > 0 ? next : null);
-                        return;
-                      }
-                      const parsed = parseFiniteNumberDraft(trimmed);
-                      if (parsed !== null) {
-                        onChange({ ...params, epsilon: parsed });
-                      }
-                    }}
-                    onBlur={() => {
-                      const trimmed = displayedContinuousEpsilon.trim();
-                      if (!trimmed) {
-                        setContinuousEpsilonDraft(null);
-                        return;
-                      }
-                      const parsed = parseFiniteNumberDraft(trimmed);
-                      if (parsed !== null) {
-                        setContinuousEpsilonDraft(null);
-                        if (parsed !== params?.epsilon) {
-                          onChange({ ...params, epsilon: parsed });
-                        }
-                      }
-                    }}
+                    onChange={(e) =>
+                      updateContinuousNumericField(
+                        'epsilon',
+                        e.target.value,
+                        Boolean(e.target.validity?.badInput),
+                        setContinuousEpsilonDraft,
+                      )
+                    }
+                    onBlur={() =>
+                      blurContinuousNumericField(
+                        'epsilon',
+                        displayedContinuousEpsilon,
+                        activeEpsilonDraft,
+                        setContinuousEpsilonDraft,
+                      )
+                    }
                     className={`${inputClass} font-mono`}
                   />
                 </label>
@@ -3044,38 +3076,22 @@ export function LeafTransformParamsEditor({
                     max={MAX_CONTINUOUS_DP_MIN_PARTITION_SIZE}
                     placeholder={String(DEFAULT_CONTINUOUS_DP_MIN_PARTITION_SIZE)}
                     value={displayedContinuousMinPartitionSize}
-                    onChange={(e) => {
-                      const raw = e.target.value;
-                      setContinuousMinPartitionSizeDraft({
-                        source: fullDraftSourceKey,
-                        value: raw,
-                      });
-                      const trimmed = raw.trim();
-                      if (!trimmed) {
-                        const next: TransformParams = { ...params };
-                        delete next.min_partition_size;
-                        onChange(Object.keys(next).length > 0 ? next : null);
-                        return;
-                      }
-                      const parsed = parseFiniteNumberDraft(trimmed);
-                      if (parsed !== null) {
-                        onChange({ ...params, min_partition_size: parsed });
-                      }
-                    }}
-                    onBlur={() => {
-                      const trimmed = displayedContinuousMinPartitionSize.trim();
-                      if (!trimmed) {
-                        setContinuousMinPartitionSizeDraft(null);
-                        return;
-                      }
-                      const parsed = parseFiniteNumberDraft(trimmed);
-                      if (parsed !== null) {
-                        setContinuousMinPartitionSizeDraft(null);
-                        if (parsed !== params?.min_partition_size) {
-                          onChange({ ...params, min_partition_size: parsed });
-                        }
-                      }
-                    }}
+                    onChange={(e) =>
+                      updateContinuousNumericField(
+                        'min_partition_size',
+                        e.target.value,
+                        Boolean(e.target.validity?.badInput),
+                        setContinuousMinPartitionSizeDraft,
+                      )
+                    }
+                    onBlur={() =>
+                      blurContinuousNumericField(
+                        'min_partition_size',
+                        displayedContinuousMinPartitionSize,
+                        activeMinPartSizeDraft,
+                        setContinuousMinPartitionSizeDraft,
+                      )
+                    }
                     className={`${inputClass} font-mono`}
                   />
                 </label>
@@ -3104,35 +3120,22 @@ export function LeafTransformParamsEditor({
                   step="any"
                   placeholder={dpEnabled ? '30000' : 'Optional'}
                   value={displayedContinuousMin}
-                  onChange={(e) => {
-                    const raw = e.target.value;
-                    setContinuousMinDraft({ source: fullDraftSourceKey, value: raw });
-                    const trimmed = raw.trim();
-                    if (!trimmed) {
-                      const next: TransformParams = { ...params };
-                      delete next.min;
-                      onChange(Object.keys(next).length > 0 ? next : null);
-                      return;
-                    }
-                    const parsed = parseFiniteNumberDraft(trimmed);
-                    if (parsed !== null) {
-                      onChange({ ...params, min: parsed });
-                    }
-                  }}
-                  onBlur={() => {
-                    const trimmed = displayedContinuousMin.trim();
-                    if (!trimmed) {
-                      setContinuousMinDraft(null);
-                      return;
-                    }
-                    const parsed = parseFiniteNumberDraft(trimmed);
-                    if (parsed !== null) {
-                      setContinuousMinDraft(null);
-                      if (parsed !== params?.min) {
-                        onChange({ ...params, min: parsed });
-                      }
-                    }
-                  }}
+                  onChange={(e) =>
+                    updateContinuousNumericField(
+                      'min',
+                      e.target.value,
+                      Boolean(e.target.validity?.badInput),
+                      setContinuousMinDraft,
+                    )
+                  }
+                  onBlur={() =>
+                    blurContinuousNumericField(
+                      'min',
+                      displayedContinuousMin,
+                      activeMinDraft,
+                      setContinuousMinDraft,
+                    )
+                  }
                   className={`${inputClass} font-mono`}
                 />
               </label>
@@ -3149,35 +3152,22 @@ export function LeafTransformParamsEditor({
                   step="any"
                   placeholder={dpEnabled ? '400000' : 'Optional'}
                   value={displayedContinuousMax}
-                  onChange={(e) => {
-                    const raw = e.target.value;
-                    setContinuousMaxDraft({ source: fullDraftSourceKey, value: raw });
-                    const trimmed = raw.trim();
-                    if (!trimmed) {
-                      const next: TransformParams = { ...params };
-                      delete next.max;
-                      onChange(Object.keys(next).length > 0 ? next : null);
-                      return;
-                    }
-                    const parsed = parseFiniteNumberDraft(trimmed);
-                    if (parsed !== null) {
-                      onChange({ ...params, max: parsed });
-                    }
-                  }}
-                  onBlur={() => {
-                    const trimmed = displayedContinuousMax.trim();
-                    if (!trimmed) {
-                      setContinuousMaxDraft(null);
-                      return;
-                    }
-                    const parsed = parseFiniteNumberDraft(trimmed);
-                    if (parsed !== null) {
-                      setContinuousMaxDraft(null);
-                      if (parsed !== params?.max) {
-                        onChange({ ...params, max: parsed });
-                      }
-                    }
-                  }}
+                  onChange={(e) =>
+                    updateContinuousNumericField(
+                      'max',
+                      e.target.value,
+                      Boolean(e.target.validity?.badInput),
+                      setContinuousMaxDraft,
+                    )
+                  }
+                  onBlur={() =>
+                    blurContinuousNumericField(
+                      'max',
+                      displayedContinuousMax,
+                      activeMaxDraft,
+                      setContinuousMaxDraft,
+                    )
+                  }
                   className={`${inputClass} font-mono`}
                 />
               </label>

@@ -32,10 +32,111 @@ export interface ContinuousValidationOptions {
   isLowerEnvPhiDirect?: boolean;
 }
 
+export interface ContinuousTransformValidationResult {
+  boundsError: string | null;
+  epsilonError: string | null;
+  minPartitionSizeError: string | null;
+  dpRequirementError: string | null;
+  firstError: string | null;
+  valid: boolean;
+}
+
 /**
- * Return the first validation error for a `continuous` column transform (clip bounds,
- * general Differential Privacy parameter bounds, and optional `lower-env` direct-PHI
- * guardrails), or `null` when valid.
+ * Validate `continuous` transform parameters (clip bounds, general Differential Privacy
+ * parameter bounds, and optional `lower-env` direct-PHI guardrails), returning both
+ * field-level errors (for inline editor alerts) and the first error (for form gating).
+ *
+ * Mirrors `validate_continuous_dp_params` and `is_lower_env_continuous_dp_allowed` in
+ * `crates/unbak-policy/src/model.rs` and `crates/unbak-server/src/store.rs`.
+ */
+export function validateContinuousTransformParams(
+  params?: TransformParams | null,
+  options?: ContinuousValidationOptions,
+): ContinuousTransformValidationResult {
+  const dpEnabled = params?.differential_privacy === true;
+  const isLowerEnvPhiDirect = options?.isLowerEnvPhiDirect === true;
+  const min = params?.min;
+  const max = params?.max;
+
+  let boundsError: string | null = null;
+  if (min !== undefined && min !== null && (typeof min !== 'number' || !Number.isFinite(min))) {
+    boundsError = 'Min bound must be a finite number.';
+  } else if (
+    max !== undefined &&
+    max !== null &&
+    (typeof max !== 'number' || !Number.isFinite(max))
+  ) {
+    boundsError = 'Max bound must be a finite number.';
+  } else if (typeof min === 'number' && typeof max === 'number') {
+    if (min >= max) {
+      boundsError = 'Min bound must be strictly less than max bound.';
+    } else if (dpEnabled) {
+      const span = max - min;
+      if (!Number.isFinite(span) || !Number.isFinite(span * span)) {
+        boundsError = 'Clip bound span (max - min) overflows finite DP sensitivity.';
+      }
+    }
+  } else if (dpEnabled) {
+    boundsError = 'Differential privacy requires finite min clip and max clip bounds.';
+  }
+
+  let epsilonError: string | null = null;
+  let minPartitionSizeError: string | null = null;
+  let dpRequirementError: string | null = null;
+
+  if (!dpEnabled) {
+    if (params?.epsilon !== undefined && params?.epsilon !== null) {
+      epsilonError = 'Epsilon can only be set when differential privacy is enabled.';
+    }
+    if (params?.min_partition_size !== undefined && params?.min_partition_size !== null) {
+      minPartitionSizeError =
+        'Min partition size can only be set when differential privacy is enabled.';
+    }
+    if (isLowerEnvPhiDirect) {
+      dpRequirementError = `Lower-env PHI requires differential privacy on continuous transforms (epsilon <= ${MAX_LOWER_ENV_CONTINUOUS_DP_EPSILON}, min partition size >= ${MIN_LOWER_ENV_CONTINUOUS_DP_MIN_PARTITION_SIZE}, and finite min/max clip bounds).`;
+    }
+  } else {
+    const epsilon = params?.epsilon ?? DEFAULT_CONTINUOUS_DP_EPSILON;
+    if (
+      typeof epsilon !== 'number' ||
+      !Number.isFinite(epsilon) ||
+      epsilon < MIN_CONTINUOUS_DP_EPSILON ||
+      epsilon > MAX_CONTINUOUS_DP_EPSILON
+    ) {
+      epsilonError = `Epsilon must be a finite number between ${MIN_CONTINUOUS_DP_EPSILON} and ${MAX_CONTINUOUS_DP_EPSILON}.`;
+    } else if (isLowerEnvPhiDirect && epsilon > MAX_LOWER_ENV_CONTINUOUS_DP_EPSILON) {
+      epsilonError = `Lower-env PHI requires epsilon <= ${MAX_LOWER_ENV_CONTINUOUS_DP_EPSILON}.`;
+    }
+
+    const minPart = params?.min_partition_size ?? DEFAULT_CONTINUOUS_DP_MIN_PARTITION_SIZE;
+    if (
+      typeof minPart !== 'number' ||
+      !Number.isInteger(minPart) ||
+      minPart < MIN_CONTINUOUS_DP_MIN_PARTITION_SIZE ||
+      minPart > MAX_CONTINUOUS_DP_MIN_PARTITION_SIZE
+    ) {
+      minPartitionSizeError = `Min partition size must be a whole number between ${MIN_CONTINUOUS_DP_MIN_PARTITION_SIZE} and ${MAX_CONTINUOUS_DP_MIN_PARTITION_SIZE}.`;
+    } else if (isLowerEnvPhiDirect && minPart < MIN_LOWER_ENV_CONTINUOUS_DP_MIN_PARTITION_SIZE) {
+      minPartitionSizeError = `Lower-env PHI requires min partition size >= ${MIN_LOWER_ENV_CONTINUOUS_DP_MIN_PARTITION_SIZE}.`;
+    }
+  }
+
+  const firstError =
+    boundsError ?? epsilonError ?? minPartitionSizeError ?? dpRequirementError ?? null;
+  return {
+    boundsError,
+    epsilonError,
+    minPartitionSizeError,
+    dpRequirementError,
+    firstError,
+    valid: firstError === null,
+  };
+}
+
+/**
+ * Return the first validation error for a `continuous` column transform (including nested
+ * `continuous` sub-rules inside `json_mask`, `xml_mask`, `html_mask`, `csv_mask`, or
+ * `regex_mask`), or `null` when valid.
  *
  * Mirrors `validate_continuous_dp_params` and `is_lower_env_continuous_dp_allowed` in
  * `crates/unbak-policy/src/model.rs` and `crates/unbak-server/src/store.rs`.
@@ -45,74 +146,42 @@ export function getContinuousTransformValidationError(
   params?: TransformParams | null,
   options?: ContinuousValidationOptions,
 ): string | null {
-  if (action !== 'continuous') return null;
-
-  const dpEnabled = params?.differential_privacy === true;
-  const isLowerEnvPhiDirect = options?.isLowerEnvPhiDirect === true;
-  const min = params?.min;
-  const max = params?.max;
-
-  if (min !== undefined && min !== null && (typeof min !== 'number' || !Number.isFinite(min))) {
-    return 'Min bound must be a finite number.';
+  if (action === 'continuous') {
+    return validateContinuousTransformParams(params, options).firstError;
   }
-  if (max !== undefined && max !== null && (typeof max !== 'number' || !Number.isFinite(max))) {
-    return 'Max bound must be a finite number.';
-  }
-  if (typeof min === 'number' && typeof max === 'number') {
-    if (min >= max) {
-      return 'Min bound must be strictly less than max bound.';
-    }
-    if (dpEnabled) {
-      const span = max - min;
-      if (!Number.isFinite(span) || !Number.isFinite(span * span)) {
-        return 'Clip bound span (max - min) overflows finite DP sensitivity.';
+  if (action === 'json_mask' || action === 'xml_mask' || action === 'html_mask') {
+    for (const rule of params?.path_rules ?? []) {
+      if (rule.action === 'continuous') {
+        const err = validateContinuousTransformParams(rule.transform_params, options).firstError;
+        if (err) return err;
       }
     }
   }
-
-  if (!dpEnabled) {
-    if (params?.epsilon !== undefined && params?.epsilon !== null) {
-      return 'Epsilon can only be set when differential privacy is enabled.';
+  if (action === 'csv_mask') {
+    for (const rule of params?.index_rules ?? []) {
+      if (rule.action === 'continuous') {
+        const err = validateContinuousTransformParams(rule.transform_params, options).firstError;
+        if (err) return err;
+      }
     }
-    if (params?.min_partition_size !== undefined && params?.min_partition_size !== null) {
-      return 'Min partition size can only be set when differential privacy is enabled.';
+    if (params?.default_rule?.action === 'continuous') {
+      const err = validateContinuousTransformParams(
+        params.default_rule.transform_params,
+        options,
+      ).firstError;
+      if (err) return err;
     }
-    if (isLowerEnvPhiDirect) {
-      return `Lower-env PHI requires differential privacy on continuous transforms (epsilon <= ${MAX_LOWER_ENV_CONTINUOUS_DP_EPSILON}, min partition size >= ${MIN_LOWER_ENV_CONTINUOUS_DP_MIN_PARTITION_SIZE}, and finite min/max clip bounds).`;
+  }
+  if (action === 'regex_mask') {
+    for (const rule of params?.regex_rules ?? []) {
+      for (const group of rule.groups ?? []) {
+        if (group.action === 'continuous') {
+          const err = validateContinuousTransformParams(group.transform_params, options).firstError;
+          if (err) return err;
+        }
+      }
     }
-    return null;
   }
-
-  if (typeof min !== 'number' || typeof max !== 'number') {
-    return 'Differential privacy requires finite min clip and max clip bounds.';
-  }
-
-  const epsilon = params?.epsilon ?? DEFAULT_CONTINUOUS_DP_EPSILON;
-  if (
-    typeof epsilon !== 'number' ||
-    !Number.isFinite(epsilon) ||
-    epsilon < MIN_CONTINUOUS_DP_EPSILON ||
-    epsilon > MAX_CONTINUOUS_DP_EPSILON
-  ) {
-    return `Epsilon must be a finite number between ${MIN_CONTINUOUS_DP_EPSILON} and ${MAX_CONTINUOUS_DP_EPSILON}.`;
-  }
-  if (isLowerEnvPhiDirect && epsilon > MAX_LOWER_ENV_CONTINUOUS_DP_EPSILON) {
-    return `Lower-env PHI requires epsilon <= ${MAX_LOWER_ENV_CONTINUOUS_DP_EPSILON}.`;
-  }
-
-  const minPart = params?.min_partition_size ?? DEFAULT_CONTINUOUS_DP_MIN_PARTITION_SIZE;
-  if (
-    typeof minPart !== 'number' ||
-    !Number.isInteger(minPart) ||
-    minPart < MIN_CONTINUOUS_DP_MIN_PARTITION_SIZE ||
-    minPart > MAX_CONTINUOUS_DP_MIN_PARTITION_SIZE
-  ) {
-    return `Min partition size must be a whole number between ${MIN_CONTINUOUS_DP_MIN_PARTITION_SIZE} and ${MAX_CONTINUOUS_DP_MIN_PARTITION_SIZE}.`;
-  }
-  if (isLowerEnvPhiDirect && minPart < MIN_LOWER_ENV_CONTINUOUS_DP_MIN_PARTITION_SIZE) {
-    return `Lower-env PHI requires min partition size >= ${MIN_LOWER_ENV_CONTINUOUS_DP_MIN_PARTITION_SIZE}.`;
-  }
-
   return null;
 }
 

@@ -7132,7 +7132,35 @@ describe('TransformPresetDrawer', () => {
     expect(applyBtn).toBeDisabled();
     expect(createPresetBtn).toBeDisabled();
 
-    // Fix max clip > min clip -> both buttons enable and Apply override succeeds.
+    // Fix max clip > min clip -> both buttons enable.
+    fireEvent.change(maxClipInput, { target: { value: '400000' } });
+    expect(applyBtn).toBeEnabled();
+    expect(createPresetBtn).toBeEnabled();
+
+    // Entering a badInput draft (e.g. 1e309, NaN, or non-numeric text) must disable submission
+    // instead of silently saving the previous valid params.
+    Object.defineProperty(epsilonInput, 'validity', {
+      configurable: true,
+      value: { badInput: true },
+    });
+    fireEvent.change(epsilonInput, { target: { value: '' } });
+    expect(applyBtn).toBeDisabled();
+    expect(createPresetBtn).toBeDisabled();
+
+    delete (epsilonInput as unknown as Record<string, unknown>).validity;
+    fireEvent.change(epsilonInput, { target: { value: '2' } });
+    expect(applyBtn).toBeEnabled();
+
+    Object.defineProperty(maxClipInput, 'validity', {
+      configurable: true,
+      value: { badInput: true },
+    });
+    fireEvent.change(maxClipInput, { target: { value: '' } });
+    expect(applyBtn).toBeDisabled();
+    expect(createPresetBtn).toBeDisabled();
+
+    // Restore valid max clip -> Apply override succeeds with the valid params.
+    delete (maxClipInput as unknown as Record<string, unknown>).validity;
     fireEvent.change(maxClipInput, { target: { value: '400000' } });
     expect(applyBtn).toBeEnabled();
     expect(createPresetBtn).toBeEnabled();
@@ -7148,6 +7176,61 @@ describe('TransformPresetDrawer', () => {
         max: 400000,
       },
     });
+  });
+
+  it('blocks Apply override when a nested composite continuous sub-rule is invalid', () => {
+    const queryClient = createQueryClient();
+    const session = issueMockSession('casey.admin');
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={session}>
+          <TransformPresetDrawer
+            policyId={POLICY_CLINICAL}
+            snapshotId={SNAP_CLINICAL_FULL}
+            environment="lower-env"
+            tableRule={SAMPLE_TABLE_RULE}
+            columnRule={{
+              ...SAMPLE_COLUMN_RULE,
+              column: 'payload_json',
+              classification: 'phi.direct',
+            }}
+            presets={SAMPLE_PRESETS}
+            editable
+            canAuthor
+            canPreview={false}
+            onUpdateColumn={vi.fn()}
+            onClose={vi.fn()}
+            conditionalOverride={{
+              rowRuleIndex: 0,
+              predicate: "region = 'US'",
+              override: {
+                action: 'json_mask',
+                transform_params: {
+                  path_rules: [
+                    {
+                      path: '$.salary',
+                      action: 'continuous',
+                      transform_params: {
+                        differential_privacy: true,
+                        epsilon: 5,
+                        min_partition_size: 25,
+                        min: 0,
+                        max: 100,
+                      },
+                    },
+                  ],
+                },
+              },
+              onApply: vi.fn(),
+            }}
+          />
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    const dialog = screen.getByRole('dialog', { name: /configure conditional override/i });
+    expect(within(dialog).getByTestId('apply-override-button')).toBeDisabled();
   });
 
   it('passes sibling classifications and policy environment to event_timestamps partition_by picker and flags invalid chips in lower-env', () => {

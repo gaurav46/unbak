@@ -904,6 +904,89 @@ describe('LeafTransformParamsEditor', () => {
       expect(screen.getByLabelText(/^min partition size$/i)).toHaveAttribute('min', '2');
       expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     });
+
+    it('propagates badInput, non-integer, and span-overflow drafts via onChange instead of retaining stale valid numbers', () => {
+      const onChange = vi.fn();
+
+      function OverflowHarness() {
+        const [params, setParams] = useState<TransformParams | null>({
+          differential_privacy: true,
+          epsilon: 1.0,
+          min_partition_size: 25,
+          min: 0,
+          max: 100,
+        });
+        return (
+          <LeafTransformParamsEditor
+            action="continuous"
+            params={params}
+            editable
+            maxKeepLast={8}
+            draftSourceKey="cont-overflow-test"
+            onChange={(next) => {
+              onChange(next);
+              setParams(next);
+            }}
+          />
+        );
+      }
+
+      render(<OverflowHarness />);
+
+      const epsilonInput = screen.getByLabelText<HTMLInputElement>(/^epsilon$/i);
+      const minPartInput = screen.getByLabelText<HTMLInputElement>(/^min partition size$/i);
+      const minClipInput = screen.getByLabelText<HTMLInputElement>(/^min clip$/i);
+      const maxClipInput = screen.getByLabelText<HTMLInputElement>(/^max clip$/i);
+
+      const fireBadInput = (input: HTMLInputElement) => {
+        Object.defineProperty(input, 'validity', {
+          configurable: true,
+          value: { badInput: true },
+        });
+        fireEvent.change(input, { target: { value: '' } });
+      };
+      const restoreValidity = (input: HTMLInputElement) => {
+        delete (input as unknown as Record<string, unknown>).validity;
+      };
+
+      // Browser badInput (e.g. typing 1e309, NaN, or non-numeric text into <input type="number">)
+      // must propagate NaN via onChange instead of keeping the previous valid number.
+      fireBadInput(epsilonInput);
+      expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ epsilon: Number.NaN }));
+      expect(screen.getByText(/epsilon must be a finite number/i)).toBeInTheDocument();
+
+      // Non-integer min_partition_size must propagate and show inline error consistently.
+      fireEvent.change(minPartInput, { target: { value: '25.5' } });
+      expect(onChange).toHaveBeenLastCalledWith(
+        expect.objectContaining({ min_partition_size: 25.5 }),
+      );
+      expect(screen.getByText(/min partition size must be a whole number/i)).toBeInTheDocument();
+
+      fireBadInput(minPartInput);
+      expect(onChange).toHaveBeenLastCalledWith(
+        expect.objectContaining({ min_partition_size: Number.NaN }),
+      );
+      expect(screen.getByText(/min partition size must be a whole number/i)).toBeInTheDocument();
+
+      fireBadInput(minClipInput);
+      expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ min: Number.NaN }));
+      expect(screen.getByText(/min bound must be a finite number/i)).toBeInTheDocument();
+
+      restoreValidity(minClipInput);
+      fireEvent.change(minClipInput, { target: { value: '0' } });
+      fireBadInput(maxClipInput);
+      expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ max: Number.NaN }));
+      expect(screen.getByText(/max bound must be a finite number/i)).toBeInTheDocument();
+
+      // Restoring valid numbers clears all alerts.
+      restoreValidity(epsilonInput);
+      restoreValidity(minPartInput);
+      restoreValidity(maxClipInput);
+      fireEvent.change(epsilonInput, { target: { value: '1.5' } });
+      fireEvent.change(minPartInput, { target: { value: '25' } });
+      fireEvent.change(maxClipInput, { target: { value: '100' } });
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    });
   });
 
   describe('find_and_replace editor', () => {

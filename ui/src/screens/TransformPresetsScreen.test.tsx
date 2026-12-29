@@ -2258,9 +2258,31 @@ describe('TransformPresetsScreen', () => {
     fireEvent.change(minPartInput, { target: { value: '1' } });
     expect(submitBtn).toBeDisabled();
 
-    // Valid general DP values re-enable and save the preset cleanly.
+    // Valid general DP values re-enable submission, while badInput drafts (1e309 / NaN / text)
+    // disable it again instead of silently saving stale params.
     fireEvent.change(minPartInput, { target: { value: '10' } });
     expect(submitBtn).toBeEnabled();
+
+    Object.defineProperty(epsilonInput, 'validity', {
+      configurable: true,
+      value: { badInput: true },
+    });
+    fireEvent.change(epsilonInput, { target: { value: '' } });
+    expect(submitBtn).toBeDisabled();
+    delete (epsilonInput as unknown as Record<string, unknown>).validity;
+    fireEvent.change(epsilonInput, { target: { value: '1.5' } });
+    expect(submitBtn).toBeEnabled();
+
+    Object.defineProperty(minClipInput, 'validity', {
+      configurable: true,
+      value: { badInput: true },
+    });
+    fireEvent.change(minClipInput, { target: { value: '' } });
+    expect(submitBtn).toBeDisabled();
+    delete (minClipInput as unknown as Record<string, unknown>).validity;
+    fireEvent.change(minClipInput, { target: { value: '100' } });
+    expect(submitBtn).toBeEnabled();
+
     await user.click(submitBtn);
 
     await waitFor(() => {
