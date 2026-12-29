@@ -808,7 +808,7 @@ describe('LoginScreen', () => {
     expect(warningBanner).toHaveClass('bg-amber-50');
     expect(warningBanner).not.toHaveClass('bg-emerald-50');
     expect(warningBanner).toHaveTextContent(/contact a workspace administrator/i);
-    expect(within(resetForm).queryByRole('status')).not.toBeInTheDocument();
+    expect(within(resetForm).getByRole('status')).toBeEmptyDOMElement();
   });
 
   it('exposes #main-content on the login main landmark and restores focus to the reset heading after password reset retry recovers', async () => {
@@ -909,5 +909,42 @@ describe('LoginScreen', () => {
 
     await within(resetSection).findByRole('form', { name: /request password reset/i });
     expect(backButton).toHaveFocus();
+  });
+
+  it('mounts an empty persistent role="status" in the reset form before submit and populates it on acceptance', async () => {
+    const user = userEvent.setup();
+
+    server.use(
+      http.get(`${API_BASE}/auth/password-reset/status`, () =>
+        HttpResponse.json({ smtp_configured: true }),
+      ),
+      http.post(`${API_BASE}/auth/password-reset/request`, () =>
+        HttpResponse.json({
+          accepted: true,
+          smtp_configured: true,
+          message: 'If an account matches that identifier, a password reset email has been sent.',
+        }),
+      ),
+    );
+
+    render(<App />);
+    await screen.findByRole('button', { name: /^sign in$/i });
+    await user.click(screen.getByRole('button', { name: /forgot password\?/i }));
+
+    const resetForm = await screen.findByRole('form', { name: /request password reset/i });
+    const statusRegion = within(resetForm).getByRole('status');
+    expect(statusRegion).toHaveAttribute('aria-live', 'polite');
+    expect(statusRegion).toHaveAttribute('aria-atomic', 'true');
+    expect(statusRegion).toBeEmptyDOMElement();
+
+    await user.type(within(resetForm).getByLabelText(/username or email/i), 'casey.admin');
+    await user.click(within(resetForm).getByRole('button', { name: /send reset link/i }));
+
+    await waitFor(() => {
+      expect(statusRegion).toHaveTextContent(
+        /if an account matches that identifier, a password reset email has been sent/i,
+      );
+    });
+    expect(within(resetForm).getByRole('status')).toBe(statusRegion);
   });
 });

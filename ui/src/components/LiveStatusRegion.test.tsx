@@ -469,6 +469,66 @@ describe('LiveStatusRegion', () => {
     expect(alert).toHaveAttribute('id', 'custom-range-err');
     expect(container.querySelectorAll('#custom-range-err')).toHaveLength(1);
   });
+
+  it('supports neutral slate tone and rich body children rendered outside role="status"', () => {
+    const { rerender } = render(
+      <LiveStatusRegion
+        message={null}
+        tone="neutral"
+        testId="neutral-status"
+        bannerTestId="neutral-banner"
+      >
+        <ul>
+          <li>Email Token — created</li>
+        </ul>
+      </LiveStatusRegion>,
+    );
+
+    const status = screen.getByTestId('neutral-status');
+    expect(status).toHaveAttribute('role', 'status');
+    expect(status).toHaveAttribute('aria-live', 'polite');
+    expect(status).toHaveAttribute('aria-atomic', 'true');
+    expect(status).toBeEmptyDOMElement();
+    expect(screen.queryByTestId('neutral-banner')).not.toBeInTheDocument();
+    expect(screen.queryByRole('list')).not.toBeInTheDocument();
+
+    rerender(
+      <LiveStatusRegion
+        message="Import summary: 1 created · 0 renamed · 0 skipped · 0 failed"
+        tone="neutral"
+        testId="neutral-status"
+        bannerTestId="neutral-banner"
+      >
+        <ul>
+          <li>Email Token — created</li>
+        </ul>
+      </LiveStatusRegion>,
+    );
+
+    const banner = screen.getByTestId('neutral-banner');
+    expect(banner.className).toContain('border-slate-200');
+    expect(banner.className).toContain('bg-slate-50');
+    expect(banner.className).toContain('text-slate-700');
+    expect(screen.getByTestId('neutral-status')).toBe(status);
+    expect(status).toHaveTextContent(
+      'Import summary: 1 created · 0 renamed · 0 skipped · 0 failed',
+    );
+    expect(within(status).queryByRole('list')).toBeNull();
+    expect(within(banner).getByRole('list')).toHaveTextContent('Email Token — created');
+
+    rerender(
+      <LiveStatusRegion
+        message={null}
+        tone="neutral"
+        testId="neutral-status"
+        bannerTestId="neutral-banner"
+      />,
+    );
+
+    expect(screen.getByTestId('neutral-status')).toBe(status);
+    expect(status).toBeEmptyDOMElement();
+    expect(screen.queryByTestId('neutral-banner')).not.toBeInTheDocument();
+  });
 });
 
 describe('LoadingStatus', () => {
@@ -492,5 +552,54 @@ describe('LoadingStatus', () => {
     expect(pStatus).toHaveAttribute('role', 'status');
     expect(pStatus.tagName).toBe('P');
     expect(pStatus).toHaveTextContent('Loading run…');
+  });
+
+  it('keeps an empty sr-only role="status" container mounted when active is false and populates when active becomes true', () => {
+    const { rerender } = render(
+      <LoadingStatus
+        active={false}
+        testId="persistent-loading"
+        className="flex items-center gap-2 text-xs text-slate-700"
+      >
+        <span>Loading tokenization keys…</span>
+      </LoadingStatus>,
+    );
+
+    const status = screen.getByTestId('persistent-loading');
+    expect(status).toHaveAttribute('role', 'status');
+    expect(status).toHaveAttribute('aria-live', 'polite');
+    expect(status).toHaveAttribute('aria-atomic', 'true');
+    expect(status).toHaveClass('sr-only');
+    expect(status).not.toHaveClass('flex');
+    expect(status).toBeEmptyDOMElement();
+
+    rerender(
+      <LoadingStatus
+        active
+        testId="persistent-loading"
+        className="flex items-center gap-2 text-xs text-slate-700"
+      >
+        <span>Loading tokenization keys…</span>
+      </LoadingStatus>,
+    );
+
+    expect(screen.getByTestId('persistent-loading')).toBe(status);
+    expect(status).not.toHaveClass('sr-only');
+    expect(status).toHaveClass('flex', 'items-center', 'gap-2');
+    expect(status).toHaveTextContent('Loading tokenization keys…');
+
+    rerender(
+      <LoadingStatus
+        active={false}
+        testId="persistent-loading"
+        className="flex items-center gap-2 text-xs text-slate-700"
+      >
+        <span>Loading tokenization keys…</span>
+      </LoadingStatus>,
+    );
+
+    expect(screen.getByTestId('persistent-loading')).toBe(status);
+    expect(status).toHaveClass('sr-only');
+    expect(status).toBeEmptyDOMElement();
   });
 });

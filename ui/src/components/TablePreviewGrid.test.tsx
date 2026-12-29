@@ -81,4 +81,47 @@ describe('TablePreviewGrid', () => {
       within(row).getByTestId('table-preview-cell-unavailable-0-missing_key'),
     ).toHaveTextContent('Unavailable');
   });
+
+  it('announces empty filter results from a persistent role="status" outside tbody while keeping the empty cell plain text', () => {
+    const { container, rerender } = render(
+      <TablePreviewGrid
+        tableRef="dbo.Patients"
+        columns={COLUMNS}
+        rows={ROWS}
+        columnResultByName={new Map()}
+        displayMode="preview"
+        showDiff={false}
+        selectedColumn={null}
+        highlightedColumnSet={new Set()}
+        onSelectColumn={vi.fn()}
+      />,
+    );
+
+    const status = screen.getByRole('status');
+    expect(status).toHaveAttribute('aria-live', 'polite');
+    expect(status).toHaveAttribute('aria-atomic', 'true');
+    expect(status).toBeEmptyDOMElement();
+    expect(status.closest('table')).toBeNull();
+
+    rerender(
+      <TablePreviewGrid
+        tableRef="dbo.Patients"
+        columns={COLUMNS}
+        rows={[]}
+        columnResultByName={new Map()}
+        displayMode="preview"
+        showDiff={false}
+        selectedColumn={null}
+        highlightedColumnSet={new Set()}
+        onSelectColumn={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByRole('status')).toBe(status);
+    expect(status).toHaveTextContent('No cached rows match the current filter predicate.');
+    expect(container.querySelector('tbody [role="status"]')).toBeNull();
+    expect(screen.getByTestId('table-preview-no-matching-rows')).toHaveTextContent(
+      'No cached rows match the current filter predicate.',
+    );
+  });
 });

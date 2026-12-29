@@ -2723,6 +2723,15 @@ const PipelineCard = memo(function PipelineCard({
                         onOpenHistory={() => onToggleStatusPanel(pipe.id)}
                       />
                     </div>
+                    <LiveStatusRegion
+                      variant="inline"
+                      className="sr-only"
+                      message={
+                        pipe.pending_freshness_discovery_job_id
+                          ? `Pre-run freshness check queued for ${pipe.name} (limit ${formatFreshnessLimitCompact(pipe.pre_run_freshness_limit_secs)}). The scheduled run will start automatically once the schema scan completes.`
+                          : null
+                      }
+                    />
                     {pipe.pending_freshness_discovery_job_id && (
                       <PendingFreshnessBanner
                         pipelineId={pipe.id}
@@ -3786,45 +3795,44 @@ const RunsHistorySection = memo(function RunsHistorySection({
         </div>
       </div>
 
-      {!dateRangeInvalid &&
-        ((Boolean(trimmedLookupId) && (isLookupSearching || runsQuery.isSuccess)) ||
-          (Boolean(lookupFeedback) && !runsQuery.isError)) && (
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs print:hidden">
-            {lookupFeedback && !runsQuery.isError && (
-              <div
-                role="status"
-                aria-live="polite"
-                className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 text-amber-900 flex items-center gap-1.5"
-              >
-                <TriangleExclamationPoint
-                  className="h-3.5 w-3.5 shrink-0 text-amber-700"
-                  aria-hidden="true"
-                />
-                <span>{lookupFeedback}</span>
-              </div>
-            )}
-            {trimmedLookupId && (isLookupSearching || runsQuery.isSuccess) && (
-              <p role="status" aria-live="polite" className="ml-auto text-slate-600">
-                {isLookupSearching ? (
-                  <>
-                    Searching full run history for{' '}
-                    <span className="font-mono text-slate-900">{trimmedLookupId}</span>…
-                  </>
-                ) : totalRuns === 0 ? (
-                  <>
-                    No matching runs for{' '}
-                    <span className="font-mono text-slate-900">{trimmedLookupId}</span>
-                  </>
-                ) : (
-                  <>
-                    Showing {totalRuns.toLocaleString()} matching {totalRuns === 1 ? 'run' : 'runs'}{' '}
-                    for <span className="font-mono text-slate-900">{trimmedLookupId}</span>
-                  </>
-                )}
-              </p>
-            )}
-          </div>
-        )}
+      <div
+        className={
+          !dateRangeInvalid &&
+          ((Boolean(trimmedLookupId) && (isLookupSearching || runsQuery.isSuccess)) ||
+            (Boolean(lookupFeedback) && !runsQuery.isError))
+            ? 'flex flex-wrap items-center justify-between gap-2 text-xs print:hidden'
+            : 'sr-only'
+        }
+      >
+        <LiveStatusRegion
+          tone="warning"
+          variant="compact"
+          icon={
+            <TriangleExclamationPoint
+              className="h-3.5 w-3.5 shrink-0 text-amber-700"
+              aria-hidden="true"
+            />
+          }
+          message={
+            !dateRangeInvalid && lookupFeedback && !runsQuery.isError ? lookupFeedback : null
+          }
+          className="font-normal text-amber-900"
+        />
+        <LiveStatusRegion
+          variant="inline"
+          tone="neutral"
+          message={
+            !dateRangeInvalid && trimmedLookupId && (isLookupSearching || runsQuery.isSuccess)
+              ? isLookupSearching
+                ? `Searching full run history for ${trimmedLookupId}…`
+                : totalRuns === 0
+                  ? `No matching runs for ${trimmedLookupId}`
+                  : `Showing ${totalRuns.toLocaleString()} matching ${totalRuns === 1 ? 'run' : 'runs'} for ${trimmedLookupId}`
+              : null
+          }
+          className="ml-auto text-xs font-normal text-slate-600"
+        />
+      </div>
 
       {dateRangeInvalid && (
         <div
@@ -8812,63 +8820,70 @@ function CreatePipelineForm({
           }}
         />
       </div>
-      {hasNoApprovedVersions && policy && (
-        <div className="sm:col-span-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-amber-900 space-y-2">
-          <p role="status" className="font-medium">
-            An approved policy version is required before creating a pipeline. Submit and approve a
-            version for this policy first.
-          </p>
-          {hasApprover === false && (
-            <p data-testid="pipeline-no-approver-note" className="text-xs text-amber-900">
-              No active Approver account exists in this workspace.{' '}
-              {canManageUsers
-                ? 'Create a second user with the delegated Approver role in Users & Access so submitted policy versions can be approved.'
-                : 'Ask an Admin to provision an Approver account in Users & Access before a policy version can be approved.'}
-            </p>
-          )}
-          {(onNavigate || onSelectScreen) && (
-            <div className="flex flex-wrap items-center gap-2">
-              {onNavigate && (
-                <>
+      <LiveStatusRegion
+        tone="warning"
+        icon={null}
+        message={
+          hasNoApprovedVersions && policy
+            ? 'An approved policy version is required before creating a pipeline. Submit and approve a version for this policy first.'
+            : null
+        }
+        className="sm:col-span-2 rounded-lg px-3 py-2.5 text-xs font-medium text-amber-900"
+      >
+        {hasNoApprovedVersions && policy && (
+          <div className="space-y-2 pt-1 font-normal">
+            {hasApprover === false && (
+              <p data-testid="pipeline-no-approver-note" className="text-xs text-amber-900">
+                No active Approver account exists in this workspace.{' '}
+                {canManageUsers
+                  ? 'Create a second user with the delegated Approver role in Users & Access so submitted policy versions can be approved.'
+                  : 'Ask an Admin to provision an Approver account in Users & Access before a policy version can be approved.'}
+              </p>
+            )}
+            {(onNavigate || onSelectScreen) && (
+              <div className="flex flex-wrap items-center gap-2">
+                {onNavigate && (
+                  <>
+                    <OutlinedButton
+                      tone="primary"
+                      onClick={() =>
+                        onNavigate({ screen: 'policies', params: { policyId: policy.id } })
+                      }
+                      size="sm"
+                    >
+                      Open Policy Editor
+                    </OutlinedButton>
+                    <OutlinedButton
+                      tone="neutral"
+                      onClick={() =>
+                        onNavigate({ screen: 'approvals', params: { policyId: policy.id } })
+                      }
+                      size="sm"
+                    >
+                      Open Approvals
+                    </OutlinedButton>
+                  </>
+                )}
+                {hasApprover === false && canManageUsers && (
                   <OutlinedButton
                     tone="primary"
-                    onClick={() =>
-                      onNavigate({ screen: 'policies', params: { policyId: policy.id } })
-                    }
+                    onClick={() => {
+                      if (onNavigate) {
+                        onNavigate({ screen: 'users', params: {} });
+                      } else {
+                        onSelectScreen?.('users');
+                      }
+                    }}
                     size="sm"
                   >
-                    Open Policy Editor
+                    Open Users &amp; Access
                   </OutlinedButton>
-                  <OutlinedButton
-                    tone="neutral"
-                    onClick={() =>
-                      onNavigate({ screen: 'approvals', params: { policyId: policy.id } })
-                    }
-                    size="sm"
-                  >
-                    Open Approvals
-                  </OutlinedButton>
-                </>
-              )}
-              {hasApprover === false && canManageUsers && (
-                <OutlinedButton
-                  tone="primary"
-                  onClick={() => {
-                    if (onNavigate) {
-                      onNavigate({ screen: 'users', params: {} });
-                    } else {
-                      onSelectScreen?.('users');
-                    }
-                  }}
-                  size="sm"
-                >
-                  Open Users &amp; Access
-                </OutlinedButton>
-              )}
-            </div>
-          )}
-        </div>
-      )}
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      </LiveStatusRegion>
       {approvedVersionsQuery.error && (
         <QueryErrorBanner
           error={approvedVersionsQuery.error}
@@ -11292,81 +11307,83 @@ function RunDetail({
           </div>
         </div>
 
-        {run.status === 'failed' && run.failure_reason && (
-          <div
-            role="status"
-            data-testid="run-detail-failure-reason"
-            className="flex items-start gap-2.5 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-950"
-          >
+        <LiveStatusRegion
+          tone="warning"
+          bannerTestId="run-detail-failure-reason"
+          icon={
             <TriangleExclamationPoint
               className="mt-0.5 h-4 w-4 shrink-0 text-rose-700"
               aria-hidden="true"
             />
-            <div>
-              <p className="font-semibold">Run failed</p>
-              <p className="mt-0.5 text-rose-900">{run.failure_reason}</p>
-            </div>
-          </div>
-        )}
+          }
+          message={
+            run.status === 'failed' && run.failure_reason
+              ? `Run failed: ${run.failure_reason}`
+              : null
+          }
+          className="rounded-lg border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-semibold text-rose-950"
+        />
 
-        {run.data_committed && run.status === 'failed' && (
-          <div
-            role="status"
-            className="flex items-start gap-2.5 rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950"
-          >
+        <LiveStatusRegion
+          tone="warning"
+          icon={
             <TriangleExclamationPoint
               className="mt-0.5 h-4 w-4 shrink-0 text-amber-700"
               aria-hidden="true"
             />
-            <div>
-              <p className="font-semibold">
-                Data snapshot committed — post-job SQL stage failed ({postJobFailedCount}{' '}
-                {postJobFailedCount === 1 ? 'script' : 'scripts'})
-              </p>
-              <p className="mt-0.5 text-amber-900">
-                Committed destination data was preserved and was not rolled back. Inspect the
-                Post-Job Scripts tab for sanitized error details.
-              </p>
-            </div>
-          </div>
-        )}
+          }
+          message={
+            run.data_committed && run.status === 'failed'
+              ? `Data snapshot committed — post-job SQL stage failed (${postJobFailedCount} ${postJobFailedCount === 1 ? 'script' : 'scripts'})`
+              : null
+          }
+          className="rounded-lg border-amber-300 px-3.5 py-2.5 text-xs font-semibold text-amber-950"
+        >
+          {run.data_committed && run.status === 'failed' && (
+            <p className="font-normal text-amber-900">
+              Committed destination data was preserved and was not rolled back. Inspect the Post-Job
+              Scripts tab for sanitized error details.
+            </p>
+          )}
+        </LiveStatusRegion>
 
-        {run.data_committed && run.status === 'committed' && postJobWarnedCount > 0 && (
-          <div
-            role="status"
-            className="flex items-start gap-2.5 rounded-lg border border-amber-200 bg-amber-50/80 px-3.5 py-2 text-xs text-amber-950"
-          >
+        <LiveStatusRegion
+          tone="warning"
+          icon={
             <TriangleExclamationPoint
               className="mt-0.5 h-4 w-4 shrink-0 text-amber-600"
               aria-hidden="true"
             />
-            <span>
-              Data snapshot committed with {postJobWarnedCount} post-job script{' '}
-              {postJobWarnedCount === 1 ? 'warning' : 'warnings'} (warn &amp; continue policy).
-            </span>
-          </div>
-        )}
+          }
+          message={
+            run.data_committed && run.status === 'committed' && postJobWarnedCount > 0
+              ? `Data snapshot committed with ${postJobWarnedCount} post-job script ${postJobWarnedCount === 1 ? 'warning' : 'warnings'} (warn & continue policy).`
+              : null
+          }
+          className="rounded-lg bg-amber-50/80 px-3.5 py-2 text-xs font-normal text-amber-950"
+        />
 
-        {run.status === 'running' && failedPartitionsCount > 0 && (
-          <div
-            role="status"
-            className="flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs font-medium text-amber-900"
-          >
+        <LiveStatusRegion
+          tone="warning"
+          icon={
             <TriangleExclamationPoint
               className="h-4 w-4 text-amber-600 shrink-0"
               aria-hidden="true"
             />
-            <span>
-              Partial recovery in progress:{' '}
-              {activePartitions > 0
-                ? `${activePartitions} ${activePartitions === 1 ? 'partition is' : 'partitions are'} running and `
-                : ''}
-              {failedPartitionsCount} failed{' '}
-              {failedPartitionsCount === 1 ? 'partition still needs' : 'partitions still need'}{' '}
-              retry. You can retry remaining failed partitions now.
-            </span>
-          </div>
-        )}
+          }
+          message={
+            run.status === 'running' && failedPartitionsCount > 0
+              ? `Partial recovery in progress: ${
+                  activePartitions > 0
+                    ? `${activePartitions} ${activePartitions === 1 ? 'partition is' : 'partitions are'} running and `
+                    : ''
+                }${failedPartitionsCount} failed ${
+                  failedPartitionsCount === 1 ? 'partition still needs' : 'partitions still need'
+                } retry. You can retry remaining failed partitions now.`
+              : null
+          }
+          className="rounded-lg px-3.5 py-2 text-xs font-medium text-amber-900"
+        />
 
         {(rerunError || retryError || downloadError) && (
           <div
@@ -13342,7 +13359,6 @@ const PendingFreshnessBanner = memo(function PendingFreshnessBanner({
   const nowMs = useLiveClock(hasValidSnapshotAt);
   return (
     <div
-      role="status"
       data-testid={`pipeline-freshness-banner-${pipelineId}`}
       className="mt-1.5 flex items-start gap-2 rounded-lg border border-slate-200 bg-slate-50/90 px-3 py-2 text-xs text-slate-700"
     >

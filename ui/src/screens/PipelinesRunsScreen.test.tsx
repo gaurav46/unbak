@@ -8255,9 +8255,18 @@ describe('PipelinesRunsScreen', () => {
     expect(screen.getByTestId(`pipeline-freshness-meta-${PIPELINE_CLAIMS}`)).toHaveTextContent(
       /Pre-run check: 15m/i,
     );
-    expect(screen.getByTestId(`pipeline-freshness-banner-${PIPELINE_CLAIMS}`)).toHaveTextContent(
+    const freshnessBanner = screen.getByTestId(`pipeline-freshness-banner-${PIPELINE_CLAIMS}`);
+    expect(freshnessBanner).not.toHaveAttribute('role', 'status');
+    expect(freshnessBanner).toHaveTextContent(
       /Pre-run freshness check queued \(snapshot 3h 12m old, limit 15m\)\. The scheduled run will start automatically once the schema scan completes\./i,
     );
+    const staticFreshnessStatus = screen
+      .getAllByRole('status')
+      .find((el) =>
+        /Pre-run freshness check queued for nightly-billing-mask/i.test(el.textContent),
+      );
+    expect(staticFreshnessStatus).toBeDefined();
+    expect(staticFreshnessStatus).not.toHaveTextContent(/3h 12m old/i);
 
     // Open EditPipelineForm, change freshness limit to 1 hour (3600s), and toggle off then on.
     await user.click(screen.getByRole('button', { name: /edit nightly-billing-mask/i }));

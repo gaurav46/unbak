@@ -41,7 +41,7 @@ import { actionSupportsKeyName } from '../lib/transformParams';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { useTokenizationKeyPicker } from '../lib/useTokenizationKeyPicker';
 import { ActionButton, Checkbox, Heading, OutlinedButton, Select, TextInput } from './FormControls';
-import { LoadingStatus } from './LiveStatusRegion';
+import { LiveStatusRegion, LoadingStatus } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
 import { SlideOverDrawer } from './SlideOverDrawer';
 import { ScrollableRegion } from './ScrollableRegion';
@@ -497,12 +497,26 @@ const RecommendationItemRow = memo(function RecommendationItemRow({
                 : 'Refresh masked preview'}
           </button>
 
+          <LoadingStatus
+            active={Boolean(preview?.loading)}
+            className="rounded border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] text-slate-600"
+          >
+            Loading masked preview…
+          </LoadingStatus>
+          <LiveStatusRegion
+            tone="neutral"
+            icon={null}
+            bannerTestId={`recommendation-preview-${rowKey}`}
+            message={
+              preview && !preview.loading && !preview.error && !preview.dropped && !preview.pair
+                ? 'No sample rows available for preview.'
+                : null
+            }
+            className="rounded px-2.5 py-1.5 text-[11px] font-normal text-slate-600"
+          />
           {preview &&
-            (preview.loading ? (
-              <LoadingStatus className="rounded border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] text-slate-600">
-                Loading masked preview…
-              </LoadingStatus>
-            ) : preview.error ? (
+            !preview.loading &&
+            (preview.error ? (
               <div
                 role="alert"
                 className="flex items-start gap-2 rounded border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-800"
@@ -533,17 +547,7 @@ const RecommendationItemRow = memo(function RecommendationItemRow({
                   {preview.pair.output ?? 'NULL'}
                 </span>
               </ScrollableRegion>
-            ) : (
-              <div
-                role="status"
-                aria-live="polite"
-                aria-atomic="true"
-                data-testid={`recommendation-preview-${rowKey}`}
-                className="rounded border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] text-slate-600"
-              >
-                No sample rows available for preview.
-              </div>
-            ))}
+            ) : null)}
         </div>
       )}
     </div>
@@ -1122,34 +1126,34 @@ function RecommendedRulesDrawerContent({
           </div>
         )}
 
-        {isSyncing && (
-          <div
-            role="status"
-            aria-live="polite"
-            aria-atomic="true"
-            data-testid="recommended-rules-syncing-notice"
-            className="border-b border-indigo-200 bg-indigo-50 px-5 py-3 text-xs text-indigo-900 flex items-center gap-2"
-          >
+        <LiveStatusRegion
+          tone="info"
+          bannerTestId="recommended-rules-syncing-notice"
+          icon={
             <LoaderCircle
               className="h-3.5 w-3.5 animate-spin shrink-0 text-indigo-700"
               aria-hidden="true"
             />
-            <span>Updating coverage… Apply is disabled until coverage finishes updating.</span>
-          </div>
-        )}
+          }
+          message={
+            isSyncing
+              ? 'Updating coverage… Apply is disabled until coverage finishes updating.'
+              : null
+          }
+          className="rounded-none border-x-0 border-t-0 px-5 py-3 text-xs font-normal"
+        />
 
-        {keysLoading && (
-          <LoadingStatus
-            testId="recommended-rules-keys-loading"
-            className="border-b border-slate-200 bg-slate-50 px-5 py-2.5 text-xs text-slate-700 flex items-center gap-2"
-          >
-            <LoaderCircle
-              className="h-3.5 w-3.5 animate-spin shrink-0 text-slate-600"
-              aria-hidden="true"
-            />
-            <span>Loading tokenization keys…</span>
-          </LoadingStatus>
-        )}
+        <LoadingStatus
+          active={keysLoading}
+          testId="recommended-rules-keys-loading"
+          className="border-b border-slate-200 bg-slate-50 px-5 py-2.5 text-xs text-slate-700 flex items-center gap-2"
+        >
+          <LoaderCircle
+            className="h-3.5 w-3.5 animate-spin shrink-0 text-slate-600"
+            aria-hidden="true"
+          />
+          <span>Loading tokenization keys…</span>
+        </LoadingStatus>
 
         {keysError && (
           <QueryErrorBanner

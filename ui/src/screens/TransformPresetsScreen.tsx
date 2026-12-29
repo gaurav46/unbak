@@ -1901,23 +1901,22 @@ export function TransformPresetsScreen({
 
         <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5">
           <div className="text-xs font-semibold text-slate-700 mb-2">Transform parameters</div>
-          {editingLegacyConsistentWith && (
-            <div
-              role="status"
-              data-testid="legacy-preset-edit-warning"
-              className="mb-3 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900"
-            >
+          <LiveStatusRegion
+            tone="warning"
+            bannerTestId="legacy-preset-edit-warning"
+            icon={
               <TriangleExclamationPoint
                 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
                 aria-hidden="true"
               />
-              <p className="leading-snug">
-                Legacy column binding{' '}
-                <code className="font-mono font-medium">{editingLegacyConsistentWith}</code> is
-                table-specific and will be removed automatically when you save this preset.
-              </p>
-            </div>
-          )}
+            }
+            message={
+              editingLegacyConsistentWith
+                ? `Legacy column binding ${editingLegacyConsistentWith} is table-specific and will be removed automatically when you save this preset.`
+                : null
+            }
+            className="mb-3 rounded-lg px-3 py-2 text-xs font-normal leading-snug text-amber-900"
+          />
           {isEditingNonLeaf ? (
             <p className="text-xs leading-relaxed text-slate-600">
               {draftAction === 'algebraic' ||
@@ -2184,29 +2183,20 @@ export function TransformPresetsScreen({
           )}
         </FormField>
 
-        {!parsedImport.error && parsedImport.presets.length > 0 && (
-          <div
-            role="status"
-            aria-live="polite"
-            aria-atomic="true"
-            className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700"
-          >
-            Detected <strong>{parsedImport.presets.length}</strong> preset
-            {parsedImport.presets.length === 1 ? '' : 's'}
-            {importCollisions > 0 ? (
-              <>
-                {' '}
-                ·{' '}
-                <span className="font-medium text-amber-800">
-                  {importCollisions} name collision{importCollisions === 1 ? '' : 's'} with existing
-                  presets
-                </span>
-              </>
-            ) : (
-              ' · no name collisions'
-            )}
-          </div>
-        )}
+        <LiveStatusRegion
+          tone="neutral"
+          icon={null}
+          message={
+            !parsedImport.error && parsedImport.presets.length > 0
+              ? `Detected ${parsedImport.presets.length} preset${parsedImport.presets.length === 1 ? '' : 's'} · ${
+                  importCollisions > 0
+                    ? `${importCollisions} name collision${importCollisions === 1 ? '' : 's'} with existing presets`
+                    : 'no name collisions'
+                }`
+              : null
+          }
+          className="rounded-lg px-3 py-2 text-xs font-normal"
+        />
 
         <FormField id={conflictModeId} label="On name collision">
           {(controlProps) => (
@@ -2224,16 +2214,18 @@ export function TransformPresetsScreen({
 
         <FormErrorSummary error={importError} />
 
-        {importResult && (
-          <div
-            role="status"
-            className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs space-y-2"
-          >
-            <div className="font-semibold text-slate-900">
-              Import summary: {importResult.created_count} created · {importResult.renamed_count}{' '}
-              renamed · {importResult.skipped_count} skipped · {importResult.error_count} failed
-            </div>
-            <ul className="space-y-1">
+        <LiveStatusRegion
+          tone="neutral"
+          icon={null}
+          message={
+            importResult
+              ? `Import summary: ${importResult.created_count} created · ${importResult.renamed_count} renamed · ${importResult.skipped_count} skipped · ${importResult.error_count} failed`
+              : null
+          }
+          className="rounded-lg p-3 text-xs font-semibold text-slate-900"
+        >
+          {importResult && (
+            <ul className="space-y-1 font-normal">
               {importResult.results.map((item) => (
                 <li
                   key={`${item.index}-${item.original_name}`}
@@ -2257,8 +2249,8 @@ export function TransformPresetsScreen({
                 </li>
               ))}
             </ul>
-          </div>
-        )}
+          )}
+        </LiveStatusRegion>
       </ModalDialog>
     </div>
   );
