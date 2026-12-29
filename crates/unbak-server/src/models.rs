@@ -5426,6 +5426,9 @@ pub struct Pipeline {
     /// Optional prefix prepended to every destination table name written by this pipeline.
     #[serde(default)]
     pub destination_table_prefix: Option<String>,
+    /// Whether to append `_unbak_run_id` and `_unbak_extracted_at` metadata columns to destination tables.
+    #[serde(default)]
+    pub include_destination_metadata_columns: bool,
     /// Workspace-managed tags assigned to this pipeline.
     #[serde(default)]
     pub tags: Vec<PipelineTag>,
@@ -5511,6 +5514,9 @@ pub struct CreatePipelineRequest {
     /// Optional destination table name prefix.
     #[serde(default)]
     pub destination_table_prefix: Option<String>,
+    /// Whether to append `_unbak_run_id` and `_unbak_extracted_at` metadata columns to destination tables.
+    #[serde(default)]
+    pub include_destination_metadata_columns: bool,
     /// Optional workspace tag IDs to assign to this pipeline (max 10).
     #[serde(default)]
     pub tag_ids: Vec<Uuid>,
@@ -5628,6 +5634,9 @@ pub struct UpdatePipelineRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub destination_table_prefix: Option<Option<String>>,
+    /// Optional updated flag controlling whether `_unbak_run_id` and `_unbak_extracted_at` are appended (omitted leaves unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_destination_metadata_columns: Option<bool>,
     /// Optional updated list of workspace tag IDs assigned to this pipeline (omitted leaves unchanged; max 10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag_ids: Option<Vec<Uuid>>,
@@ -5763,6 +5772,9 @@ pub struct PipelineExportConfig {
     /// Optional destination table name prefix.
     #[serde(default)]
     pub destination_table_prefix: Option<String>,
+    /// Whether to append `_unbak_run_id` and `_unbak_extracted_at` metadata columns to destination tables.
+    #[serde(default)]
+    pub include_destination_metadata_columns: bool,
     /// Workspace tag IDs assigned to the pipeline.
     #[serde(default)]
     pub tag_ids: Vec<Uuid>,
@@ -6157,6 +6169,9 @@ pub struct ClonePipelineRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub destination_table_prefix: Option<Option<String>>,
+    /// Optional override controlling whether `_unbak_run_id` and `_unbak_extracted_at` are appended (omitted inherits source).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_destination_metadata_columns: Option<bool>,
     /// Optional workspace tag IDs override (omitted inherits source pipeline tags; max 10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag_ids: Option<Vec<Uuid>>,
@@ -6535,6 +6550,9 @@ pub struct Run {
     /// Destination table prefix snapshotted from the pipeline at run start.
     #[serde(default)]
     pub destination_table_prefix: Option<String>,
+    /// Whether destination metadata columns (`_unbak_run_id`, `_unbak_extracted_at`) were enabled at run start.
+    #[serde(default)]
+    pub include_destination_metadata_columns: bool,
     /// Resolved per-table destination namespaces and table names snapshotted at run start
     /// so historical audit trails remain accurate even if the pipeline is edited later.
     #[serde(default)]

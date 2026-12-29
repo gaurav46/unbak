@@ -2649,6 +2649,10 @@ fn insert_pipeline_core_properties(props: &mut serde_json::Map<String, Value>) {
                 "destination_table_prefix",
                 json!({ "type": ["string", "null"] }),
             ),
+            (
+                "include_destination_metadata_columns",
+                json!({ "type": "boolean" }),
+            ),
         ],
     );
     insert_pipeline_schedule_properties(props);
@@ -7084,6 +7088,10 @@ fn build_schemas() -> Value {
         .get_mut("properties")
         .and_then(Value::as_object_mut)
     {
+        props.insert(
+            "include_destination_metadata_columns".to_owned(),
+            json!({ "type": "boolean" }),
+        );
         props.insert(
             "diagnostic_logging".to_owned(),
             json!({ "type": "boolean" }),

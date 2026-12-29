@@ -599,4 +599,50 @@ mod tests {
         };
         assert!(build_create_table_ddl("default", "t", &dup_pk, WriteMode::Raw).is_err());
     }
+
+    #[test]
+    fn destination_metadata_columns_map_cleanly_across_write_modes() {
+        let base = Arc::new(Schema::new(vec![
+            LogicalType::Int64.to_arrow_field("id", false).expect("id"),
+            LogicalType::Utf8
+                .to_arrow_field("status", true)
+                .expect("status"),
+        ]));
+        let with_meta =
+            unbak_core::append_destination_metadata_fields(&base).expect("append metadata fields");
+        let schema = TargetSchema {
+            table: TableId::new("dbo", "orders"),
+            arrow_schema: with_meta,
+            primary_key: vec!["id".to_owned()],
+            destination_naming: None,
+        };
+
+        let raw_ddl = build_create_table_ddl("analytics", "orders", &schema, WriteMode::Raw)
+            .expect("raw ddl");
+        assert!(
+            raw_ddl.contains("`_unbak_run_id` String"),
+            "raw ddl missing _unbak_run_id: {raw_ddl}"
+        );
+        assert!(
+            raw_ddl.contains("`_unbak_extracted_at` DateTime64(6, 'UTC')"),
+            "raw ddl missing _unbak_extracted_at: {raw_ddl}"
+        );
+
+        for mode in [WriteMode::Lake, WriteMode::Incremental] {
+            let ddl = build_create_table_ddl("analytics", "orders", &schema, mode)
+                .expect("lake/incremental ddl");
+            assert!(
+                ddl.contains("`_unbak_run_id` Nullable(String)"),
+                "mode {mode:?} ddl should make _unbak_run_id nullable: {ddl}"
+            );
+            assert!(
+                ddl.contains("`_unbak_extracted_at` Nullable(DateTime64(6, 'UTC'))"),
+                "mode {mode:?} ddl should make _unbak_extracted_at nullable: {ddl}"
+            );
+            assert!(
+                ddl.contains("`_version` UInt64 DEFAULT 0"),
+                "mode {mode:?} ddl should preserve _version: {ddl}"
+            );
+        }
+    }
 }

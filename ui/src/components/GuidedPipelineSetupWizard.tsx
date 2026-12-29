@@ -748,6 +748,7 @@ export function GuidedPipelineSetupWizard({
   >(null);
   const [namingFormat, setNamingFormat] = useState('');
   const [tablePrefix, setTablePrefix] = useState('');
+  const [includeMetadataColumns, setIncludeMetadataColumns] = useState(false);
   const [scheduleRows, setScheduleRows] = useState<WizardScheduleRow[]>([
     {
       id: 'row-1',
@@ -902,6 +903,7 @@ export function GuidedPipelineSetupWizard({
       namingModeOverride !== null ||
       namingFormat.trim().length > 0 ||
       tablePrefix.trim().length > 0 ||
+      includeMetadataColumns ||
       scheduleRows.length > 1 ||
       scheduleRows[0]?.mode === 'scheduled'
     ) {
@@ -925,6 +927,7 @@ export function GuidedPipelineSetupWizard({
     namingModeOverride,
     namingFormat,
     tablePrefix,
+    includeMetadataColumns,
     scheduleRows,
   ]);
 
@@ -1400,6 +1403,7 @@ export function GuidedPipelineSetupWizard({
         destination_namespace_format:
           effectiveNamingMode === 'custom' ? namingDraft.format.trim() || null : null,
         destination_table_prefix: namingDraft.tablePrefix.trim() || null,
+        include_destination_metadata_columns: includeMetadataColumns,
       },
       {
         onSuccess: (created) => {
@@ -3188,6 +3192,11 @@ export function GuidedPipelineSetupWizard({
                   setNamingModeOverride(next.mode);
                   setNamingFormat(next.format);
                   setTablePrefix(next.tablePrefix);
+                  setPipelineCreateError(null);
+                }}
+                includeMetadataColumns={includeMetadataColumns}
+                onIncludeMetadataColumnsChange={(next) => {
+                  setIncludeMetadataColumns(next);
                   setPipelineCreateError(null);
                 }}
                 otherPipelines={allPipelines}

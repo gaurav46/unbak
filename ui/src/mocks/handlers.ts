@@ -10452,6 +10452,7 @@ export const handlers: HttpHandler[] = [
         destination_namespace_mode: pipe.destination_namespace_mode,
         destination_namespace_format: pipe.destination_namespace_format ?? null,
         destination_table_prefix: pipe.destination_table_prefix ?? null,
+        include_destination_metadata_columns: Boolean(pipe.include_destination_metadata_columns),
         tag_ids: (pipe.tags ?? []).map((t) => t.id),
       },
       references: {
@@ -10691,6 +10692,7 @@ export const handlers: HttpHandler[] = [
         destination_namespace_mode: cfg.destination_namespace_mode ?? 'destination_defined',
         destination_namespace_format: cfg.destination_namespace_format ?? null,
         destination_table_prefix: cfg.destination_table_prefix ?? null,
+        include_destination_metadata_columns: Boolean(cfg.include_destination_metadata_columns),
         tags: resolvedTags,
         created_by: existing?.created_by ?? caller.id,
         created_at: existing?.created_at ?? nowIso,
@@ -10962,6 +10964,9 @@ export const handlers: HttpHandler[] = [
         destination_namespace_mode: nextDestMode,
         destination_namespace_format: nextDestMode === 'custom' ? nextDestFormat : null,
         destination_table_prefix: nextDestPrefix,
+        include_destination_metadata_columns:
+          body.include_destination_metadata_columns ??
+          Boolean(source.include_destination_metadata_columns),
         tags: resolveMockPipelineTags(state, body.tag_ids ?? source.tags.map((t) => t.id)),
         created_by: caller.id,
         created_at: new Date().toISOString(),
@@ -11191,6 +11196,7 @@ export const handlers: HttpHandler[] = [
         destination_namespace_mode: destMode,
         destination_namespace_format: destFormat,
         destination_table_prefix: destPrefix,
+        include_destination_metadata_columns: Boolean(body.include_destination_metadata_columns),
         tags: resolveMockPipelineTags(state, body.tag_ids ?? []),
         created_by: caller.id,
         created_at: new Date().toISOString(),
@@ -11538,6 +11544,9 @@ export const handlers: HttpHandler[] = [
     existing.destination_namespace_mode = nextDestMode;
     existing.destination_namespace_format = nextDestMode === 'custom' ? nextDestFormat : null;
     existing.destination_table_prefix = nextDestPrefix;
+    if (body.include_destination_metadata_columns !== undefined) {
+      existing.include_destination_metadata_columns = body.include_destination_metadata_columns;
+    }
     if (body.tag_ids !== undefined) {
       existing.tags = resolveMockPipelineTags(state, body.tag_ids);
     }
@@ -12930,6 +12939,9 @@ export const handlers: HttpHandler[] = [
         destination_namespace_mode: pipeline.destination_namespace_mode,
         destination_namespace_format: pipeline.destination_namespace_format ?? null,
         destination_table_prefix: pipeline.destination_table_prefix ?? null,
+        include_destination_metadata_columns: Boolean(
+          pipeline.include_destination_metadata_columns,
+        ),
         destination_targets: destinationTargets,
         ...(rawSelected !== null ? { selected_tables: [...rawSelected] } : {}),
         policy_tables_total: policyTablesTotal,
@@ -13081,6 +13093,9 @@ export const handlers: HttpHandler[] = [
         destination_namespace_mode: pipeline.destination_namespace_mode,
         destination_namespace_format: pipeline.destination_namespace_format ?? null,
         destination_table_prefix: pipeline.destination_table_prefix ?? null,
+        include_destination_metadata_columns: Boolean(
+          pipeline.include_destination_metadata_columns,
+        ),
         destination_targets: destinationTargets,
         ...(rawSelected !== null ? { selected_tables: [...rawSelected] } : {}),
         policy_tables_total: policyTablesTotal,

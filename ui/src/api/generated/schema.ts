@@ -2784,6 +2784,7 @@ export interface components {
             destination_namespace_mode?: components["schemas"]["DestinationNamespaceMode"];
             destination_table_prefix?: string | null;
             drift_policy?: components["schemas"]["DriftPolicy"];
+            include_destination_metadata_columns?: boolean;
             name: string;
             /** Format: uuid */
             policy_id?: string;
@@ -3048,6 +3049,7 @@ export interface components {
             destination_namespace_mode?: components["schemas"]["DestinationNamespaceMode"];
             destination_table_prefix?: string | null;
             drift_policy?: components["schemas"]["DriftPolicy"];
+            include_destination_metadata_columns?: boolean;
             max_concurrent_partitions?: number | null;
             memory_limit_bytes?: number | null;
             name: string;
@@ -3660,6 +3662,7 @@ export interface components {
             first_failure_at?: string | null;
             /** Format: uuid */
             id: string;
+            include_destination_metadata_columns?: boolean;
             /** Format: date-time */
             last_scheduled_at?: string | null;
             max_concurrent_partitions?: number | null;
@@ -3711,6 +3714,7 @@ export interface components {
             failure_auto_disable_window_hours?: number;
             failure_warning_count?: number | null;
             failure_warning_window_hours?: number;
+            include_destination_metadata_columns?: boolean;
             max_concurrent_partitions?: number | null;
             memory_limit_bytes?: number | null;
             name: string;
@@ -4556,6 +4560,7 @@ export interface components {
             finished_at?: string | null;
             /** Format: uuid */
             id: string;
+            include_destination_metadata_columns?: boolean;
             key_versions: {
                 [key: string]: number;
             };
@@ -5155,6 +5160,7 @@ export interface components {
             destination_namespace_mode?: components["schemas"]["DestinationNamespaceMode"];
             destination_table_prefix?: string | null;
             drift_policy?: components["schemas"]["DriftPolicy"];
+            include_destination_metadata_columns?: boolean;
             max_concurrent_partitions?: number | null;
             memory_limit_bytes?: number | null;
             name?: string;

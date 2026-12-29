@@ -30,7 +30,7 @@ import {
   validateDestinationNamingDraft,
 } from '../lib/destinationNaming';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
-import { ActionButton, FormField, TextInput } from './FormControls';
+import { ActionButton, FormField, Switch, TextInput } from './FormControls';
 import { useModalFocusContext } from './ModalDialog';
 import { ScrollableRegion } from './ScrollableRegion';
 
@@ -85,6 +85,8 @@ export interface DestinationNamingSectionProps {
   tables: readonly SourceTableRef[];
   draft: DestinationNamingDraft;
   onChange: (next: DestinationNamingDraft) => void;
+  includeMetadataColumns?: boolean;
+  onIncludeMetadataColumnsChange?: (next: boolean) => void;
   otherPipelines?: readonly Pipeline[];
   isPipelinesLoading?: boolean;
   pipelinesError?: unknown;
@@ -108,6 +110,8 @@ export function DestinationNamingSection({
   tables,
   draft,
   onChange,
+  includeMetadataColumns = false,
+  onIncludeMetadataColumnsChange,
   otherPipelines = EMPTY_PIPELINES,
   isPipelinesLoading = false,
   pipelinesError = null,
@@ -267,7 +271,11 @@ export function DestinationNamingSection({
   const modalFocus = useModalFocusContext();
   const modeLabelId = `${idPrefix}-namespace-mode-label`;
   const modeDescriptionId = `${idPrefix}-namespace-mode-description`;
+  const metadataHeadingId = `${idPrefix}-metadata-columns-heading`;
+  const metadataDescriptionId = `${idPrefix}-metadata-columns-description`;
   const previewHeadingId = `${idPrefix}-preview-heading`;
+  const metadataRunIdType = sinkKind === 'iceberg' ? 'string' : 'String';
+  const metadataExtractedAtType = sinkKind === 'iceberg' ? 'timestamp' : "DateTime64(6, 'UTC')";
   const previewTableRegionId = `${idPrefix}-preview-table-region`;
   const rowErrorsHeadingId = `${idPrefix}-row-errors-heading`;
   const rowErrorsListId = `${idPrefix}-row-errors-list`;
@@ -567,6 +575,79 @@ export function DestinationNamingSection({
               />
             )}
           </FormField>
+
+          {onIncludeMetadataColumnsChange && (
+            <div
+              className={`rounded-lg border p-3 space-y-2.5 transition-colors ${
+                includeMetadataColumns
+                  ? 'border-emerald-200 bg-emerald-50/40'
+                  : 'border-slate-200 bg-slate-50/60'
+              }`}
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <span id={metadataHeadingId} className="block text-xs font-medium text-slate-900">
+                    Destination metadata columns
+                  </span>
+                  <p id={metadataDescriptionId} className="mt-0.5 text-[11px] text-slate-600">
+                    Append provenance columns to every destination table written by this pipeline.
+                  </p>
+                </div>
+                <Switch
+                  id={`${idPrefix}-include-metadata-columns`}
+                  size="sm"
+                  checked={includeMetadataColumns}
+                  disabled={disabled}
+                  aria-labelledby={metadataHeadingId}
+                  aria-describedby={metadataDescriptionId}
+                  onClick={() => onIncludeMetadataColumnsChange(!includeMetadataColumns)}
+                />
+              </div>
+
+              <div
+                className={`rounded-md border bg-white/95 divide-y divide-slate-100 ${
+                  includeMetadataColumns ? 'border-emerald-200/80' : 'border-slate-200 opacity-75'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 px-2.5 py-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                    <code className="font-mono text-[11px] font-medium text-slate-900">
+                      _unbak_run_id
+                    </code>
+                    <span
+                      className={`inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[10px] ${
+                        includeMetadataColumns
+                          ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                          : 'border-slate-200 bg-slate-50 text-slate-600'
+                      }`}
+                    >
+                      {metadataRunIdType}
+                    </span>
+                  </div>
+                  <span className="text-[11px] text-slate-500">Unique pipeline run identifier</span>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 px-2.5 py-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                    <code className="font-mono text-[11px] font-medium text-slate-900">
+                      _unbak_extracted_at
+                    </code>
+                    <span
+                      className={`inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[10px] ${
+                        includeMetadataColumns
+                          ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                          : 'border-slate-200 bg-slate-50 text-slate-600'
+                      }`}
+                    >
+                      {metadataExtractedAtType}
+                    </span>
+                  </div>
+                  <span className="text-[11px] text-slate-500">
+                    UTC timestamp when row was extracted
+                  </span>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
 
         <div className="space-y-2">
@@ -718,6 +799,27 @@ export function DestinationNamingSection({
               </div>
             )}
           </div>
+
+          {onIncludeMetadataColumnsChange && (
+            <div className="flex items-center gap-1.5 text-[11px]">
+              {includeMetadataColumns ? (
+                <>
+                  <CircleCheck
+                    className="h-3.5 w-3.5 shrink-0 text-emerald-700"
+                    aria-hidden="true"
+                  />
+                  <span className="font-medium text-emerald-800">
+                    Includes 2 metadata columns per table
+                  </span>
+                </>
+              ) : (
+                <>
+                  <Info className="h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
+                  <span className="text-slate-500">No metadata columns appended</span>
+                </>
+              )}
+            </div>
+          )}
 
           {validation.rowErrors.length > 0 && (
             <div
