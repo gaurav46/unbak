@@ -102,6 +102,7 @@ import type {
   UpdateSinkRequest,
   UpdateTransformPresetRequest,
   UpdateUserRequest,
+  UpdateWorkspaceSignupSettingsRequest,
   UpdateWorkspaceSmtpSettingsRequest,
   ValidateExternalSecretRefRequest,
 } from './types';
@@ -2964,6 +2965,28 @@ export function useRevokeApiToken() {
       apiCall('delete', '/auth/tokens/{id}', { path: { id: tokenId } }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['auth', 'tokens'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useWorkspaceSignupSettings(enabled = true) {
+  return useQuery({
+    queryKey: ['settings', 'signup'],
+    enabled,
+    queryFn: ({ signal }) => apiCall('get', '/settings/signup', { signal }),
+  });
+}
+
+export function useUpdateWorkspaceSignupSettings() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: UpdateWorkspaceSignupSettingsRequest) =>
+      apiCall('put', '/settings/signup', { body }),
+    onSuccess: (updated) => {
+      queryClient.setQueryData(['settings', 'signup'], updated);
+      void queryClient.invalidateQueries({ queryKey: ['settings', 'signup'] });
+      void queryClient.invalidateQueries({ queryKey: ['auth', 'signup', 'status'] });
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
     },
   });
