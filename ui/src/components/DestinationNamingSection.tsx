@@ -618,13 +618,13 @@ export function DestinationNamingSection({
                       className={`inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[10px] ${
                         includeMetadataColumns
                           ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                          : 'border-slate-200 bg-slate-50 text-slate-700'
+                          : 'border-slate-200 bg-slate-50 text-slate-900'
                       }`}
                     >
                       {metadataRunIdType}
                     </span>
                   </div>
-                  <span className="text-[11px] text-slate-700">Unique pipeline run identifier</span>
+                  <span className="text-[11px] text-slate-900">Unique pipeline run identifier</span>
                 </div>
                 <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 px-2.5 py-1.5">
                   <div className="flex flex-wrap items-center gap-1.5 min-w-0">
@@ -635,13 +635,13 @@ export function DestinationNamingSection({
                       className={`inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[10px] ${
                         includeMetadataColumns
                           ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                          : 'border-slate-200 bg-slate-50 text-slate-700'
+                          : 'border-slate-200 bg-slate-50 text-slate-900'
                       }`}
                     >
                       {metadataExtractedAtType}
                     </span>
                   </div>
-                  <span className="text-[11px] text-slate-700">
+                  <span className="text-[11px] text-slate-900">
                     UTC timestamp when row was extracted
                   </span>
                 </div>
