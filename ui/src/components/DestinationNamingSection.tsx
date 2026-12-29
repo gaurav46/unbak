@@ -513,6 +513,7 @@ export function DestinationNamingSection({
               id={`${idPrefix}-namespace-format`}
               label="Namespace format"
               error={validation.formatError}
+              errorLive="polite"
               labelClassName="font-medium text-slate-700"
               hint={
                 <span className="text-[11px] text-slate-500">
@@ -546,6 +547,7 @@ export function DestinationNamingSection({
             id={`${idPrefix}-table-prefix`}
             label="Table prefix"
             error={validation.prefixError}
+            errorLive="polite"
             labelClassName="font-medium text-slate-700"
             hint={
               sinkKind === 'clickhouse' && draft.mode === 'destination_defined' ? (
@@ -821,50 +823,56 @@ export function DestinationNamingSection({
             </div>
           )}
 
-          {validation.rowErrors.length > 0 && (
-            <div
-              role="alert"
-              className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-2 text-[11px] text-rose-800"
-            >
-              <CircleExclamationPoint
-                className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-700"
-                aria-hidden="true"
-              />
-              <div className="min-w-0 flex-1 space-y-1">
-                <p id={rowErrorsHeadingId} className="font-medium text-rose-900">
-                  {validation.rowErrors.length === 1
-                    ? '1 table naming error'
-                    : `${validation.rowErrors.length} table naming errors`}
-                </p>
-                {isRowErrorsExpanded ? (
-                  <ScrollableRegion
-                    axis="y"
-                    ariaLabelledBy={rowErrorsHeadingId}
-                    className="max-h-48 pr-1"
-                  >
-                    {rowErrorsList}
-                  </ScrollableRegion>
-                ) : (
-                  rowErrorsList
-                )}
-                {canExpandRowErrors && (
-                  <button
-                    type="button"
-                    aria-expanded={isRowErrorsExpanded}
-                    aria-controls={isRowErrorsExpanded ? rowErrorsListId : undefined}
-                    onClick={() =>
-                      setRowErrorsExpandedForKey((prev) => (prev === tablesKey ? null : tablesKey))
-                    }
-                    className="inline-flex items-center font-medium text-rose-900 underline underline-offset-2 hover:text-rose-950 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-rose-700"
-                  >
-                    {isRowErrorsExpanded
-                      ? 'Show fewer errors'
-                      : `Show all ${validation.rowErrors.length} errors`}
-                  </button>
-                )}
+          <div
+            id={`${idPrefix}-row-errors`}
+            aria-live="polite"
+            aria-atomic="true"
+            className="empty:m-0"
+          >
+            {validation.rowErrors.length > 0 && (
+              <div className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-2 text-[11px] text-rose-800">
+                <CircleExclamationPoint
+                  className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-700"
+                  aria-hidden="true"
+                />
+                <div className="min-w-0 flex-1 space-y-1">
+                  <p id={rowErrorsHeadingId} className="font-medium text-rose-900">
+                    {validation.rowErrors.length === 1
+                      ? '1 table naming error'
+                      : `${validation.rowErrors.length} table naming errors`}
+                  </p>
+                  {isRowErrorsExpanded ? (
+                    <ScrollableRegion
+                      axis="y"
+                      ariaLabelledBy={rowErrorsHeadingId}
+                      className="max-h-48 pr-1"
+                    >
+                      {rowErrorsList}
+                    </ScrollableRegion>
+                  ) : (
+                    rowErrorsList
+                  )}
+                  {canExpandRowErrors && (
+                    <button
+                      type="button"
+                      aria-expanded={isRowErrorsExpanded}
+                      aria-controls={isRowErrorsExpanded ? rowErrorsListId : undefined}
+                      onClick={() =>
+                        setRowErrorsExpandedForKey((prev) =>
+                          prev === tablesKey ? null : tablesKey,
+                        )
+                      }
+                      className="inline-flex items-center font-medium text-rose-900 underline underline-offset-2 hover:text-rose-950 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-rose-700"
+                    >
+                      {isRowErrorsExpanded
+                        ? 'Show fewer errors'
+                        : `Show all ${validation.rowErrors.length} errors`}
+                    </button>
+                  )}
+                </div>
               </div>
-            </div>
-          )}
+            )}
+          </div>
 
           <div role="status" aria-live="polite" aria-atomic="true">
             {!effectiveSinkId ? (

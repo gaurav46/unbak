@@ -255,6 +255,7 @@ function ChangePasswordDialogContent({
         labelClassName="block text-xs font-medium text-slate-700 mb-1.5"
         hint="8 to 256 characters. Other active browser sessions will be signed out."
         error={newPasswordError}
+        errorLive="polite"
       >
         {(controlProps) => (
           <TextInput
@@ -279,6 +280,7 @@ function ChangePasswordDialogContent({
         label="Confirm new password"
         labelClassName="block text-xs font-medium text-slate-700 mb-1.5"
         error={confirmError}
+        errorLive="polite"
       >
         {(controlProps) => (
           <TextInput

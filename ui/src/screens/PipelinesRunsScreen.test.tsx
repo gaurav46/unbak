@@ -3586,13 +3586,31 @@ describe('PipelinesRunsScreen', () => {
     const partitionInput = within(dialog).getByLabelText(/partition count/i);
     const submitButton = within(dialog).getByRole('button', { name: /^start run$/i });
 
+    const partitionErrorRegion = document.getElementById('run-options-partitions-error');
+    const partitionHint = document.getElementById('run-options-partitions-hint');
+    expect(partitionErrorRegion).toBeInTheDocument();
+    expect(partitionErrorRegion).toHaveAttribute('aria-live', 'polite');
+    expect(partitionErrorRegion).toHaveAttribute('aria-atomic', 'true');
+    expect(partitionErrorRegion).not.toHaveAttribute('role', 'alert');
+    expect(partitionErrorRegion).toHaveTextContent('');
+    expect(partitionHint).toBeInTheDocument();
+    expect(partitionHint).toHaveTextContent(/integer from 1 to 1024/i);
+    expect(partitionInput).toHaveAttribute('aria-describedby', 'run-options-partitions-hint');
+
     for (const invalidValue of ['0', '1025', '2.5']) {
       await user.clear(partitionInput);
       await user.type(partitionInput, invalidValue);
-      expect(within(dialog).getByRole('alert')).toHaveTextContent(
+      expect(document.getElementById('run-options-partitions-error')).toBe(partitionErrorRegion);
+      expect(partitionErrorRegion).toHaveTextContent(
         /partition count must be an integer between 1 and 1024/i,
       );
+      expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument();
+      expect(partitionHint).toBeVisible();
       expect(partitionInput).toHaveAttribute('aria-invalid', 'true');
+      expect(partitionInput).toHaveAttribute(
+        'aria-describedby',
+        'run-options-partitions-hint run-options-partitions-error',
+      );
       expect(submitButton).toBeDisabled();
     }
 
@@ -3600,7 +3618,9 @@ describe('PipelinesRunsScreen', () => {
     await user.clear(partitionInput);
     await user.type(partitionInput, '16');
     expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument();
-    expect(partitionInput).toHaveAttribute('aria-invalid', 'false');
+    expect(partitionErrorRegion).toHaveTextContent('');
+    expect(partitionInput).not.toHaveAttribute('aria-invalid');
+    expect(partitionInput).toHaveAttribute('aria-describedby', 'run-options-partitions-hint');
     expect(submitButton).toBeEnabled();
   });
 

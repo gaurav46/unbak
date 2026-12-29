@@ -4866,46 +4866,37 @@ function RunOptionsModal({
             )}
           </div>
 
-          <div className="space-y-1">
-            <label htmlFor="run-options-partitions" className="block font-medium text-slate-700">
-              Partition count
-            </label>
-            <TextInput
-              id="run-options-partitions"
-              type="number"
-              inputMode="numeric"
-              min={MIN_PARTITION_COUNT}
-              max={MAX_PARTITION_COUNT}
-              step={1}
-              value={partitionCount}
-              disabled={isSubmitting}
-              aria-invalid={!partitionValidation.valid}
-              aria-describedby={
-                !partitionValidation.valid
-                  ? 'run-options-partitions-error'
-                  : 'run-options-partitions-help'
-              }
-              onChange={(e) => {
-                setPartitionCount(e.target.value);
-                setSubmitError(null);
-              }}
-              className="w-full rounded-md px-2.5 py-1.5"
-            />
-            {!partitionValidation.valid ? (
-              <p
-                id="run-options-partitions-error"
-                role="alert"
-                className="text-[11px] text-rose-700"
-              >
-                {partitionValidation.error}
-              </p>
-            ) : (
-              <p id="run-options-partitions-help" className="text-[11px] text-slate-500">
+          <FormField
+            id="run-options-partitions"
+            label="Partition count"
+            labelClassName="font-medium text-slate-700 mb-1"
+            hint={
+              <>
                 Integer from {MIN_PARTITION_COUNT} to {MAX_PARTITION_COUNT} (defaults to{' '}
                 {DEFAULT_PARTITION_COUNT} if left empty or unchanged).
-              </p>
+              </>
+            }
+            error={!partitionValidation.valid ? partitionValidation.error : null}
+            errorLive="polite"
+          >
+            {(fieldProps) => (
+              <TextInput
+                {...fieldProps}
+                type="number"
+                inputMode="numeric"
+                min={MIN_PARTITION_COUNT}
+                max={MAX_PARTITION_COUNT}
+                step={1}
+                value={partitionCount}
+                disabled={isSubmitting}
+                onChange={(e) => {
+                  setPartitionCount(e.target.value);
+                  setSubmitError(null);
+                }}
+                className="w-full rounded-md px-2.5 py-1.5"
+              />
             )}
-          </div>
+          </FormField>
 
           <div className="space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
