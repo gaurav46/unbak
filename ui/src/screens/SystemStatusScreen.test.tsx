@@ -36,18 +36,18 @@ describe('SystemStatusScreen - Environment Settings tab', () => {
     expect(within(bindRow).queryByRole('button', { name: /edit/i })).not.toBeInTheDocument();
 
     // Inline edit public_url with an invalid URL containing a path -> displays 400 error inline.
-    await user.click(within(publicUrlRow).getByRole('button', { name: /^edit$/i }));
+    await user.click(within(publicUrlRow).getByRole('button', { name: 'Edit public_url' }));
     const urlInput = within(publicUrlRow).getByLabelText('Edit public_url');
     await user.clear(urlInput);
     await user.type(urlInput, 'https://console.example.com/nested');
-    await user.click(within(publicUrlRow).getByRole('button', { name: /^save$/i }));
+    await user.click(within(publicUrlRow).getByRole('button', { name: 'Save public_url' }));
 
     expect(await within(publicUrlRow).findByRole('alert')).toHaveTextContent(/without a path/i);
 
     // Fix to a valid origin and save -> source changes to Override and Reset appears.
     await user.clear(urlInput);
     await user.type(urlInput, 'https://console.internal.example');
-    await user.click(within(publicUrlRow).getByRole('button', { name: /^save$/i }));
+    await user.click(within(publicUrlRow).getByRole('button', { name: 'Save public_url' }));
 
     await waitFor(() => {
       expect(within(publicUrlRow).getByText('https://console.internal.example')).toBeVisible();
@@ -61,7 +61,7 @@ describe('SystemStatusScreen - Environment Settings tab', () => {
     expect(screen.queryByTestId('setting-row-bind')).not.toBeInTheDocument();
 
     // Reset restores public_url back to Default.
-    await user.click(within(publicUrlRow).getByRole('button', { name: /^reset$/i }));
+    await user.click(within(publicUrlRow).getByRole('button', { name: 'Reset public_url' }));
     await waitFor(() => {
       expect(
         screen.getByText(/no runtime setting overrides match your current filters/i),
@@ -91,10 +91,14 @@ describe('SystemStatusScreen - Environment Settings tab', () => {
     const loopbackRow = await screen.findByTestId('setting-row-probe_allow_loopback');
     expect(within(loopbackRow).getByText('Dev-only')).toBeVisible();
 
-    await user.click(within(loopbackRow).getByRole('button', { name: /^edit$/i }));
+    await user.click(
+      within(loopbackRow).getByRole('button', { name: 'Edit probe_allow_loopback' }),
+    );
     const boolSelect = within(loopbackRow).getByLabelText('Edit probe_allow_loopback');
     await user.selectOptions(boolSelect, 'true');
-    await user.click(within(loopbackRow).getByRole('button', { name: /^save$/i }));
+    await user.click(
+      within(loopbackRow).getByRole('button', { name: 'Save probe_allow_loopback' }),
+    );
 
     // Confirmation dialog opens before applying the override.
     const dialog = await screen.findByRole('dialog', {
@@ -112,7 +116,9 @@ describe('SystemStatusScreen - Environment Settings tab', () => {
     });
 
     // Saving again and confirming enables the override.
-    await user.click(within(loopbackRow).getByRole('button', { name: /^save$/i }));
+    await user.click(
+      within(loopbackRow).getByRole('button', { name: 'Save probe_allow_loopback' }),
+    );
     const dialogAgain = await screen.findByRole('dialog', {
       name: /enable loopback probe targets/i,
     });
@@ -133,7 +139,9 @@ describe('SystemStatusScreen - Environment Settings tab', () => {
     expect(screen.getByText('system:settings_manage')).toBeVisible();
 
     const publicUrlRow = await screen.findByTestId('setting-row-public_url');
-    expect(within(publicUrlRow).queryByRole('button', { name: /^edit$/i })).not.toBeInTheDocument();
+    expect(
+      within(publicUrlRow).queryByRole('button', { name: /edit public_url/i }),
+    ).not.toBeInTheDocument();
     expect(within(publicUrlRow).getByText('Read-only')).toBeVisible();
   });
 });
