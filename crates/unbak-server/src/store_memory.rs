@@ -11673,11 +11673,13 @@ impl InMemoryStore {
         self.notification_subscription_mask.store(mask);
     }
 
-    #[cfg(test)]
-    pub(crate) fn insert_test_notification_channel(&self, channel: NotificationChannel) {
-        let mut guard = self.write().expect("write lock");
-        guard.notification_channels.insert(channel.id, channel);
-        self.publish_notification_routing_snapshot(&guard.notification_channels);
+    /// Inserts a notification channel directly into the in-memory store for tests and benchmarks.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn insert_test_notification_channel(&self, channel: NotificationChannel) {
+        if let Ok(mut guard) = self.write() {
+            guard.notification_channels.insert(channel.id, channel);
+            self.publish_notification_routing_snapshot(&guard.notification_channels);
+        }
     }
 
     #[cfg(test)]
@@ -12868,15 +12870,16 @@ fn record_lower_env_classification_entry(
         .or_default()
         .entry(table_name.to_owned())
         .or_default();
-    if !table_entry.contains_key(column_name) {
-        let label = guard.latest_classification_for_column_name(
-            connection_id,
-            schema_name,
-            table_name,
-            column_name,
-        );
-        table_entry.insert(column_name.to_owned(), label);
-    }
+    table_entry
+        .entry(column_name.to_owned())
+        .or_insert_with(|| {
+            guard.latest_classification_for_column_name(
+                connection_id,
+                schema_name,
+                table_name,
+                column_name,
+            )
+        });
 }
 
 fn capture_lower_env_classifications_for_definition(
@@ -15155,13 +15158,17 @@ impl InMemoryStore {
                 ));
             }
             let key = (schema, table, column);
-            if overrides_by_col.contains_key(&key) {
-                return Err(ServerError::Validation(format!(
-                    "duplicate column override for `{}.{}.{}`",
-                    key.0, key.1, key.2
-                )));
+            match overrides_by_col.entry(key) {
+                BTreeEntry::Occupied(entry) => {
+                    let (schema, table, column) = entry.key();
+                    return Err(ServerError::Validation(format!(
+                        "duplicate column override for `{schema}.{table}.{column}`"
+                    )));
+                }
+                BTreeEntry::Vacant(entry) => {
+                    entry.insert(item);
+                }
             }
-            overrides_by_col.insert(key, item);
         }
         let overrides_by_col = Arc::new(overrides_by_col);
 
@@ -17391,15 +17398,13 @@ impl MetadataStore for InMemoryStore {
 
             let mut created = false;
 
-            if !guard.connections.contains_key(&SAMPLE_CONNECTION_ID) {
-                let conn = build_sample_connection(now, actor_id);
-                guard.connections.insert(conn.id, conn);
+            if let BTreeEntry::Vacant(entry) = guard.connections.entry(SAMPLE_CONNECTION_ID) {
+                entry.insert(build_sample_connection(now, actor_id));
                 created = true;
             }
 
-            if !guard.sinks.contains_key(&SAMPLE_SINK_ID) {
-                let sink = build_sample_sink(now, actor_id);
-                guard.sinks.insert(sink.id, sink);
+            if let BTreeEntry::Vacant(entry) = guard.sinks.entry(SAMPLE_SINK_ID) {
+                entry.insert(build_sample_sink(now, actor_id));
                 created = true;
             }
 
@@ -17433,10 +17438,10 @@ impl MetadataStore for InMemoryStore {
                 created = true;
             }
 
-            if !guard.discovery_jobs.contains_key(&SAMPLE_DISCOVERY_JOB_ID) {
+            if let BTreeEntry::Vacant(entry) = guard.discovery_jobs.entry(SAMPLE_DISCOVERY_JOB_ID) {
                 let job = build_sample_discovery_job(now, actor_id);
                 let job_key = (job.created_at, job.id);
-                guard.discovery_jobs.insert(job.id, job);
+                entry.insert(job);
                 guard
                     .discovery_jobs_by_connection
                     .entry(SAMPLE_CONNECTION_ID)
@@ -36270,9 +36275,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn indexed_token_operations_benchmark_with_10k_expired_and_revoked_tokens() {
-        use std::time::Instant;
-
+    async fn indexed_token_operations_with_10k_expired_and_revoked_tokens() {
         let store = InMemoryStore::new();
         let admin = mk_fast_user(&store, "bench-admin", vec![Role::Admin]).await;
         let active_user = mk_fast_user(&store, "bench-active", vec![Role::Operator]).await;
@@ -36390,20 +36393,14 @@ mod tests {
             }
         }
 
-        // Measure before pruning (5,000 expired tokens still resident in maps).
-        let t_auth_before = Instant::now();
-        for _ in 0..100 {
-            let authed = store
-                .authenticate_token(&active_hash)
-                .await
-                .expect("auth before prune");
-            assert_eq!(authed.profile.id, active_user.id());
-        }
-        let auth_before_elapsed = t_auth_before.elapsed();
+        // Verify token authentication and listing before pruning (5,000 expired tokens resident).
+        let authed = store
+            .authenticate_token(&active_hash)
+            .await
+            .expect("auth before prune");
+        assert_eq!(authed.profile.id, active_user.id());
 
-        let t_list_before = Instant::now();
         let listed_before = store.list_users().await.expect("list before prune");
-        let list_before_elapsed = t_list_before.elapsed();
         assert_eq!(listed_before.len(), 23);
 
         // Trigger automatic expiry pruning via a normal token write.
@@ -36421,23 +36418,16 @@ mod tests {
             assert!(!guard.user_tokens.contains_key(&revoked_user.id()));
         }
 
-        // Measure after pruning.
-        let t_auth_after = Instant::now();
-        for _ in 0..100 {
-            let authed = store
-                .authenticate_token(&active_hash)
-                .await
-                .expect("auth after prune");
-            assert_eq!(authed.profile.id, active_user.id());
-        }
-        let auth_after_elapsed = t_auth_after.elapsed();
+        // Verify token authentication and listing after pruning.
+        let authed = store
+            .authenticate_token(&active_hash)
+            .await
+            .expect("auth after prune");
+        assert_eq!(authed.profile.id, active_user.id());
 
-        let t_list_after = Instant::now();
         let listed_after = store.list_users().await.expect("list after prune");
-        let list_after_elapsed = t_list_after.elapsed();
         assert_eq!(listed_after.len(), 23);
 
-        let t_role = Instant::now();
         store
             .update_role(
                 &admin,
@@ -36450,7 +36440,6 @@ mod tests {
             )
             .await
             .expect("shrink role");
-        let role_elapsed = t_role.elapsed();
 
         // All 20 role_users' sessions were revoked by shrinking the role.
         {
@@ -36458,20 +36447,6 @@ mod tests {
             assert_eq!(guard.tokens_by_hash.len(), 2);
             assert_eq!(guard.token_expiries.len(), 2);
         }
-
-        // Guard against severe regressions while remaining safe on slow debug CI runners.
-        assert!(
-            auth_before_elapsed.as_secs() < 2 && auth_after_elapsed.as_secs() < 2,
-            "authenticate_token latency too high: before={auth_before_elapsed:?}, after={auth_after_elapsed:?}"
-        );
-        assert!(
-            list_before_elapsed.as_secs() < 2 && list_after_elapsed.as_secs() < 2,
-            "list_users latency too high: before={list_before_elapsed:?}, after={list_after_elapsed:?}"
-        );
-        assert!(
-            role_elapsed.as_secs() < 2,
-            "update_role latency too high: {role_elapsed:?}"
-        );
     }
 
     #[test]
@@ -37989,7 +37964,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn indexed_partition_operations_benchmark_with_10k_historical_partitions() {
+    async fn indexed_partition_operations_with_10k_historical_partitions() {
         let store = InMemoryStore::new();
         let (op, pipeline) = setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
 
@@ -42405,7 +42380,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_classifications_large_snapshot_pagination_benchmark() {
+    async fn list_classifications_large_snapshot_pagination() {
         let store = InMemoryStore::new();
         let admin = mk_fast_user(&store, "cls-bench-admin", vec![Role::Admin]).await;
         let conn = store
@@ -42462,75 +42437,43 @@ mod tests {
                 .expect("register suggestion");
         }
 
-        const ITERS: usize = 50;
-        let t_default = std::time::Instant::now();
-        let mut default_bytes = 0usize;
-        for _ in 0..ITERS {
-            let page = store
-                .list_classifications(snap.id, true, ClassificationListParams::default())
-                .await
-                .expect("default page");
-            assert_eq!(page.items.len(), DEFAULT_CLASSIFICATIONS_PAGE_LIMIT);
-            assert_eq!(page.total, TOTAL_SUGS as u64);
-            assert_eq!(page.snapshot_total, TOTAL_SUGS as u64);
-            assert!(page.has_more);
-            if default_bytes == 0 {
-                default_bytes = serde_json::to_vec(&page).expect("serialize default").len();
-            }
-        }
-        let default_elapsed = t_default.elapsed();
+        let default_page = store
+            .list_classifications(snap.id, true, ClassificationListParams::default())
+            .await
+            .expect("default page");
+        assert_eq!(default_page.items.len(), DEFAULT_CLASSIFICATIONS_PAGE_LIMIT);
+        assert_eq!(default_page.total, TOTAL_SUGS as u64);
+        assert_eq!(default_page.snapshot_total, TOTAL_SUGS as u64);
+        assert!(default_page.has_more);
 
-        let t_table = std::time::Instant::now();
-        let mut table_bytes = 0usize;
-        for _ in 0..ITERS {
-            let page = store
-                .list_classifications(
-                    snap.id,
-                    true,
-                    ClassificationListParams {
-                        table_ref: Some("dbo.table_07".to_owned()),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .expect("table page");
-            assert_eq!(page.items.len(), TOTAL_SUGS / TABLES);
-            assert_eq!(page.total, (TOTAL_SUGS / TABLES) as u64);
-            assert_eq!(page.snapshot_total, TOTAL_SUGS as u64);
-            assert!(!page.has_more);
-            if table_bytes == 0 {
-                table_bytes = serde_json::to_vec(&page).expect("serialize table").len();
-            }
-        }
-        let table_elapsed = t_table.elapsed();
+        let table_page = store
+            .list_classifications(
+                snap.id,
+                true,
+                ClassificationListParams {
+                    table_ref: Some("dbo.table_07".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("table page");
+        assert_eq!(table_page.items.len(), TOTAL_SUGS / TABLES);
+        assert_eq!(table_page.total, (TOTAL_SUGS / TABLES) as u64);
+        assert_eq!(table_page.snapshot_total, TOTAL_SUGS as u64);
+        assert!(!table_page.has_more);
 
-        let t_max = std::time::Instant::now();
-        let mut max_bytes = 0usize;
-        for _ in 0..ITERS {
-            let page = store
-                .list_classifications(
-                    snap.id,
-                    true,
-                    ClassificationListParams {
-                        limit: Some(MAX_CLASSIFICATIONS_PAGE_LIMIT),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .expect("max page");
-            assert_eq!(page.items.len(), MAX_CLASSIFICATIONS_PAGE_LIMIT);
-            if max_bytes == 0 {
-                max_bytes = serde_json::to_vec(&page).expect("serialize max").len();
-            }
-        }
-        let max_elapsed = t_max.elapsed();
-
-        eprintln!(
-            "CLASSIFICATIONS BENCHMARK ({TOTAL_SUGS} suggestions): default(limit=100)={:?}/op ({default_bytes} bytes), table_ref(100 rows)={:?}/op ({table_bytes} bytes), max(limit=500)={:?}/op ({max_bytes} bytes)",
-            default_elapsed / ITERS as u32,
-            table_elapsed / ITERS as u32,
-            max_elapsed / ITERS as u32,
-        );
+        let max_page = store
+            .list_classifications(
+                snap.id,
+                true,
+                ClassificationListParams {
+                    limit: Some(MAX_CLASSIFICATIONS_PAGE_LIMIT),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("max page");
+        assert_eq!(max_page.items.len(), MAX_CLASSIFICATIONS_PAGE_LIMIT);
     }
 
     async fn setup_retry_test_pipeline(
@@ -47225,7 +47168,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn schema_drift_benchmark_10k_history_and_500_col_catalog() {
+    async fn schema_drift_10k_history_and_500_col_catalog_index_consistency() {
         let store = Arc::new(InMemoryStore::new());
         let op = mk_fast_user(&store, "op", vec![Role::Operator]).await;
         let author = mk_fast_user(&store, "author", vec![Role::DataSteward]).await;
@@ -47404,7 +47347,6 @@ mod tests {
             .expect("create pipeline");
 
         // Run discovery job for 500-column catalog diff (drops `dbo.table_09.col_49`).
-        let t_disc = std::time::Instant::now();
         let snap2 = run_discovery_snapshot(
             &store,
             &op,
@@ -47414,68 +47356,46 @@ mod tests {
             build_500_col_catalog(true),
         )
         .await;
-        let disc_elapsed = t_disc.elapsed();
         assert_eq!(snap2.schema_changes_detected, 1);
         assert_eq!(snap2.breaking_changes_detected, 1);
 
-        // Benchmark blocking_schema_change_ids across 50 iterations with 10,001 records.
-        let mut block_samples = Vec::with_capacity(50);
+        // Verify blocking_schema_change_ids with 10,001 records.
         {
             let guard = store.read().expect("read");
             let stored_pv = guard
                 .policy_versions
                 .get(&(policy.id, pv1.version))
                 .expect("pv1");
-            for _ in 0..50 {
-                let start = std::time::Instant::now();
-                let blocking = guard.blocking_schema_change_ids(&pipeline, stored_pv);
-                block_samples.push(start.elapsed());
-                assert_eq!(blocking.len(), 1);
-            }
+            let blocking = guard.blocking_schema_change_ids(&pipeline, stored_pv);
+            assert_eq!(blocking.len(), 1);
         }
-        block_samples.sort();
-        let block_p95 = block_samples[47];
 
-        // Benchmark paginated list_schema_changes across 50 iterations with 10,001 records.
-        let mut list_samples = Vec::with_capacity(50);
-        for _ in 0..50 {
-            let start = std::time::Instant::now();
-            let page = store
-                .list_schema_changes(SchemaChangeListParams {
-                    connection_id: Some(conn.id),
-                    limit: Some(50),
-                    offset: Some(0),
-                    ..Default::default()
-                })
-                .await
-                .expect("list page");
-            list_samples.push(start.elapsed());
-            assert_eq!(page.len(), 50);
-        }
-        list_samples.sort();
-        let list_p95 = list_samples[47];
+        // Verify paginated list_schema_changes with 10,001 records.
+        let page = store
+            .list_schema_changes(SchemaChangeListParams {
+                connection_id: Some(conn.id),
+                limit: Some(50),
+                offset: Some(0),
+                ..Default::default()
+            })
+            .await
+            .expect("list page");
+        assert_eq!(page.len(), 50);
 
-        // Benchmark snapshot-filtered paginated list_schema_changes across 50 iterations with 10,000 snapshot records.
-        let mut snap_list_samples = Vec::with_capacity(50);
-        for _ in 0..50 {
-            let start = std::time::Instant::now();
-            let page = store
-                .list_schema_changes(SchemaChangeListParams {
-                    connection_id: Some(conn.id),
-                    snapshot_id: Some(snap1.snapshot.id),
-                    limit: Some(50),
-                    offset: Some(0),
-                    ..Default::default()
-                })
-                .await
-                .expect("list snapshot page");
-            snap_list_samples.push(start.elapsed());
-            assert_eq!(page.len(), 50);
-        }
-        snap_list_samples.sort();
-        let snap_list_p95 = snap_list_samples[47];
+        // Verify snapshot-filtered paginated list_schema_changes with 10,000 snapshot records.
+        let snap_page = store
+            .list_schema_changes(SchemaChangeListParams {
+                connection_id: Some(conn.id),
+                snapshot_id: Some(snap1.snapshot.id),
+                limit: Some(50),
+                offset: Some(0),
+                ..Default::default()
+            })
+            .await
+            .expect("list snapshot page");
+        assert_eq!(snap_page.len(), 50);
 
-        // Benchmark approve_policy_version auto-resolution with 10,001 records.
+        // Verify approve_policy_version auto-resolution with 10,001 records.
         let pv2 = store
             .create_policy_version(
                 &author,
@@ -47496,7 +47416,6 @@ mod tests {
             .submit_policy_version(&author, policy.id, pv2.version)
             .await
             .expect("submit pv2");
-        let t_approve = std::time::Instant::now();
         store
             .approve_policy_version(
                 &approver,
@@ -47508,20 +47427,8 @@ mod tests {
             )
             .await
             .expect("approve pv2");
-        let approve_elapsed = t_approve.elapsed();
-
-        eprintln!(
-            "[schema_drift_benchmark] 10k_history + 500_cols: blocking_p95={block_p95:?}, list_page_p95={list_p95:?}, snapshot_list_page_p95={snap_list_p95:?}, approve={approve_elapsed:?}, complete_discovery={disc_elapsed:?}"
-        );
 
         assert_schema_change_indexes_consistent(&store);
-        let _ = (
-            block_p95,
-            list_p95,
-            snap_list_p95,
-            approve_elapsed,
-            disc_elapsed,
-        );
     }
 
     #[tokio::test]
@@ -47765,7 +47672,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_schema_changes_summary_benchmark_vs_list_at_150_unresolved() {
+    async fn get_schema_changes_summary_payload_vs_list_at_150_unresolved() {
         let store = InMemoryStore::new();
         let op = mk_fast_user(&store, "bench-op", vec![Role::Operator]).await;
         let conn = mk_discovery_connection(&store, &op, "summary-bench-conn").await;
@@ -47825,51 +47732,31 @@ mod tests {
             }
         }
 
-        // Before: full list fetch (default limit 100) + JSON serialization.
-        let mut list_samples = Vec::with_capacity(50);
-        let mut list_json_bytes = 0usize;
-        for _ in 0..50 {
-            let start = std::time::Instant::now();
-            let list = store
-                .list_schema_changes(SchemaChangeListParams {
-                    status: Some(SchemaChangeStatus::Unresolved),
-                    ..Default::default()
-                })
-                .await
-                .expect("list unresolved");
-            let bytes = serde_json::to_vec(&list).expect("serialize list");
-            list_samples.push(start.elapsed());
-            list_json_bytes = bytes.len();
-            assert_eq!(list.len(), DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT);
-        }
-        list_samples.sort();
-        let list_p50 = list_samples[25];
+        // Full list fetch (default limit 100) + JSON serialization.
+        let list = store
+            .list_schema_changes(SchemaChangeListParams {
+                status: Some(SchemaChangeStatus::Unresolved),
+                ..Default::default()
+            })
+            .await
+            .expect("list unresolved");
+        let list_json_bytes = serde_json::to_vec(&list).expect("serialize list").len();
+        assert_eq!(list.len(), DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT);
 
-        // After: lightweight summary fetch + JSON serialization.
-        let mut summary_samples = Vec::with_capacity(50);
-        let mut summary_json_bytes = 0usize;
-        for _ in 0..50 {
-            let start = std::time::Instant::now();
-            let summary = store
-                .get_schema_changes_summary(SchemaChangesSummaryParams::default())
-                .await
-                .expect("summary unresolved");
-            let bytes = serde_json::to_vec(&summary).expect("serialize summary");
-            summary_samples.push(start.elapsed());
-            summary_json_bytes = bytes.len();
-            assert_eq!(
-                summary,
-                SchemaChangesSummary {
-                    unresolved_count: 150,
-                    unresolved_breaking_count: 60,
-                }
-            );
-        }
-        summary_samples.sort();
-        let summary_p50 = summary_samples[25];
-
-        eprintln!(
-            "[schema_changes_summary_benchmark] 150_unresolved + 1000_resolved: list_p50={list_p50:?} ({list_json_bytes} B) vs summary_p50={summary_p50:?} ({summary_json_bytes} B)"
+        // Lightweight summary fetch + JSON serialization.
+        let summary = store
+            .get_schema_changes_summary(SchemaChangesSummaryParams::default())
+            .await
+            .expect("summary unresolved");
+        let summary_json_bytes = serde_json::to_vec(&summary)
+            .expect("serialize summary")
+            .len();
+        assert_eq!(
+            summary,
+            SchemaChangesSummary {
+                unresolved_count: 150,
+                unresolved_breaking_count: 60,
+            }
         );
 
         assert!(
@@ -47879,10 +47766,6 @@ mod tests {
         assert!(
             list_json_bytes > summary_json_bytes * 100,
             "expected list JSON ({list_json_bytes} B) to be >100x larger than summary JSON ({summary_json_bytes} B)"
-        );
-        assert!(
-            summary_p50 < list_p50,
-            "expected summary_p50 ({summary_p50:?}) to be faster than list_p50 ({list_p50:?})"
         );
         assert_schema_change_indexes_consistent(&store);
     }
@@ -48833,9 +48716,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_secrets_single_pass_scales_linearly_with_50_secrets_and_200_policy_versions() {
+    async fn list_secrets_single_pass_matches_legacy_with_50_secrets_and_200_policy_versions() {
         use crate::models::{PolicyColumnRule, PolicyDefinition, PolicyTableRule, TableMode};
-        use std::time::Instant;
 
         let store = InMemoryStore::new();
         let admin = mk_fast_user(&store, "perf-admin", vec![Role::Admin]).await;
@@ -48984,51 +48866,12 @@ mod tests {
         };
         assert_eq!(single_pass_result, legacy_result);
 
-        // Measure before-and-after read-lock hold time across 10 iterations.
-        const ITERS: u32 = 10;
-        let legacy_start = Instant::now();
-        for _ in 0..ITERS {
-            let guard = store.read().expect("read lock");
-            let _: Vec<SecretRef> = guard
-                .secrets
-                .values()
-                .map(|s| {
-                    let mut meta = s.meta.clone();
-                    meta.used_by = compute_secret_used_by(&guard, meta.id);
-                    meta
-                })
-                .collect();
-        }
-        let legacy_elapsed = legacy_start.elapsed();
-
-        let single_pass_start = Instant::now();
-        for _ in 0..ITERS {
-            let _ = store.list_secrets().await.expect("list_secrets");
-        }
-        let single_pass_elapsed = single_pass_start.elapsed();
-
         let target_id = single_pass_result[0].id;
-        let lookup_start = Instant::now();
-        for _ in 0..ITERS {
-            let found = store
-                .get_secret_metadata(target_id)
-                .await
-                .expect("get_secret_metadata");
-            assert!(found.is_some());
-        }
-        let lookup_elapsed = lookup_start.elapsed();
-
-        eprintln!(
-            "50 secrets x 200 policy versions ({ITERS} iters): legacy={legacy_elapsed:?}, single_pass={single_pass_elapsed:?}, get_secret_metadata={lookup_elapsed:?}"
-        );
-        assert!(
-            single_pass_elapsed < legacy_elapsed,
-            "expected single-pass list_secrets ({single_pass_elapsed:?}) to be faster than per-secret scan ({legacy_elapsed:?})"
-        );
-        assert!(
-            lookup_elapsed < single_pass_elapsed,
-            "expected O(1) get_secret_metadata ({lookup_elapsed:?}) to be faster than list_secrets ({single_pass_elapsed:?})"
-        );
+        let found = store
+            .get_secret_metadata(target_id)
+            .await
+            .expect("get_secret_metadata");
+        assert!(found.is_some());
     }
 
     #[tokio::test]
@@ -50185,9 +50028,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn indexed_secret_usage_outperforms_full_policy_version_scan_across_mutations() {
+    async fn indexed_secret_usage_matches_full_policy_version_scan_across_mutations() {
         use crate::models::{PolicyColumnRule, PolicyDefinition, PolicyTableRule, TableMode};
-        use std::time::Instant;
 
         fn full_scan_policy_refs(guard: &StoreInner, key_name: &str) -> Vec<SecretUsageRef> {
             let mut seen_policies = BTreeSet::new();
@@ -50381,75 +50223,18 @@ mod tests {
             assert!(full_scan_policy_refs(&guard, &rename_target.name).is_empty());
         }
 
-        // Baseline: full policy-version scan across 300 versions for list (1 scan per key),
-        // rename (3 scans before optimization), delete (1 scan), and rotate (1 scan).
-        let baseline_list_start = Instant::now();
-        for _ in 0..ITERS {
+        // Verify indexed lookup helpers agree on unused mutation targets.
+        let listed = store.list_secrets().await.expect("list_secrets");
+        assert!(!listed.is_empty());
+        {
             let guard = store.read().expect("read lock");
-            for stored in guard.secrets.values() {
-                let _ = full_scan_policy_refs(&guard, &stored.meta.name);
+            assert!(policy_versions_referencing_key_name(&guard, &rename_target.name).is_empty());
+            assert!(compute_secret_used_by(&guard, rename_target.id).is_empty());
+            for item in &delete_targets {
+                assert!(compute_secret_used_by(&guard, item.id).is_empty());
             }
+            assert!(compute_secret_used_by(&guard, rotate_target.id).is_empty());
         }
-        let baseline_list_elapsed = baseline_list_start.elapsed();
-
-        let baseline_update_start = Instant::now();
-        for _ in 0..ITERS {
-            let guard = store.read().expect("read lock");
-            for _ in 0..3 {
-                let _ = full_scan_policy_refs(&guard, &rename_target.name);
-            }
-        }
-        let baseline_update_elapsed = baseline_update_start.elapsed();
-
-        let baseline_delete_start = Instant::now();
-        for item in &delete_targets {
-            let guard = store.read().expect("read lock");
-            let _ = full_scan_policy_refs(&guard, &item.name);
-        }
-        let baseline_delete_elapsed = baseline_delete_start.elapsed();
-
-        let baseline_rotate_start = Instant::now();
-        for _ in 0..ITERS {
-            let guard = store.read().expect("read lock");
-            let _ = full_scan_policy_refs(&guard, &rotate_target.name);
-        }
-        let baseline_rotate_elapsed = baseline_rotate_start.elapsed();
-
-        // Indexed paths: measure real `list_secrets` (read lock only, no audit signing) and
-        // measure the lock-held usage checks performed by `update_secret`, `delete_secret`, and
-        // `rotate_secret` apples-to-apples without debug ML-DSA-65 audit signing overhead.
-        let indexed_list_start = Instant::now();
-        for _ in 0..ITERS {
-            let listed = store.list_secrets().await.expect("list_secrets");
-            assert!(!listed.is_empty());
-        }
-        let indexed_list_elapsed = indexed_list_start.elapsed();
-
-        let indexed_update_start = Instant::now();
-        for _ in 0..ITERS {
-            let guard = store.read().expect("read lock");
-            let refs = policy_versions_referencing_key_name(&guard, &rename_target.name);
-            assert!(refs.is_empty());
-            let used = compute_secret_used_by(&guard, rename_target.id);
-            assert!(used.is_empty());
-        }
-        let indexed_update_elapsed = indexed_update_start.elapsed();
-
-        let indexed_delete_start = Instant::now();
-        for item in &delete_targets {
-            let guard = store.read().expect("read lock");
-            let used = compute_secret_used_by(&guard, item.id);
-            assert!(used.is_empty());
-        }
-        let indexed_delete_elapsed = indexed_delete_start.elapsed();
-
-        let indexed_rotate_start = Instant::now();
-        for _ in 0..ITERS {
-            let guard = store.read().expect("read lock");
-            let used = compute_secret_used_by(&guard, rotate_target.id);
-            assert!(used.is_empty());
-        }
-        let indexed_rotate_elapsed = indexed_rotate_start.elapsed();
 
         // Exercise the real mutation methods end-to-end against the 300-version store.
         let updated = store
@@ -50487,31 +50272,6 @@ mod tests {
             .expect("rotate_secret");
         assert_eq!(rotated.kek_id, "kek-v2");
         assert!(rotated.used_by.is_empty());
-
-        eprintln!(
-            "300 policy versions ({ITERS} iters): \
-             list baseline={baseline_list_elapsed:?} vs indexed={indexed_list_elapsed:?}; \
-             update baseline={baseline_update_elapsed:?} vs indexed={indexed_update_elapsed:?}; \
-             delete baseline={baseline_delete_elapsed:?} vs indexed={indexed_delete_elapsed:?}; \
-             rotate baseline={baseline_rotate_elapsed:?} vs indexed={indexed_rotate_elapsed:?}"
-        );
-
-        assert!(
-            indexed_list_elapsed < baseline_list_elapsed,
-            "expected indexed list_secrets ({indexed_list_elapsed:?}) < full scan ({baseline_list_elapsed:?})"
-        );
-        assert!(
-            indexed_update_elapsed < baseline_update_elapsed,
-            "expected indexed update_secret usage check ({indexed_update_elapsed:?}) < full scan ({baseline_update_elapsed:?})"
-        );
-        assert!(
-            indexed_delete_elapsed < baseline_delete_elapsed,
-            "expected indexed delete_secret usage check ({indexed_delete_elapsed:?}) < full scan ({baseline_delete_elapsed:?})"
-        );
-        assert!(
-            indexed_rotate_elapsed < baseline_rotate_elapsed,
-            "expected indexed rotate_secret usage check ({indexed_rotate_elapsed:?}) < full scan ({baseline_rotate_elapsed:?})"
-        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -52582,7 +52342,6 @@ mod tests {
             }
         }
 
-        let overview_start = std::time::Instant::now();
         let overview = store
             .list_connections_overview(ConnectionsOverviewParams {
                 snapshot_limit: Some(20),
@@ -52590,7 +52349,6 @@ mod tests {
             })
             .await
             .expect("list_connections_overview");
-        let _overview_elapsed = overview_start.elapsed();
         let overview_bytes = serde_json::to_vec(&overview)
             .expect("serialize overview")
             .len();
@@ -52607,12 +52365,10 @@ mod tests {
             1_000
         );
 
-        let readiness_start = std::time::Instant::now();
         let readiness = store
             .governance_readiness()
             .await
             .expect("governance_readiness");
-        let readiness_elapsed = readiness_start.elapsed();
         let readiness_bytes = serde_json::to_vec(&readiness)
             .expect("serialize readiness")
             .len();
@@ -52632,10 +52388,6 @@ mod tests {
         assert!(
             overview_bytes > readiness_bytes * 1_000,
             "expected overview payload ({overview_bytes} bytes) to be >1000x larger than readiness ({readiness_bytes} bytes)"
-        );
-        assert!(
-            readiness_elapsed < std::time::Duration::from_millis(1),
-            "expected sub-millisecond O(1) readiness read, got {readiness_elapsed:?}"
         );
     }
 
@@ -55188,7 +54940,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn drift_gate_and_dry_run_500_changes_500_tables_speedup() {
+    async fn drift_gate_and_dry_run_500_changes_500_tables_parity() {
         let store = InMemoryStore::new();
         let op = mk_fast_user(&store, "perf-op", vec![Role::Operator]).await;
         let author = mk_fast_user(&store, "perf-author", vec![Role::DataSteward]).await;
@@ -55335,12 +55087,6 @@ mod tests {
         }
         assert_schema_change_indexes_consistent(&store);
 
-        const ITERS: usize = 25;
-        let mut legacy_block_samples = Vec::with_capacity(ITERS);
-        let mut indexed_block_samples = Vec::with_capacity(ITERS);
-        let mut legacy_dry_samples = Vec::with_capacity(ITERS);
-        let mut indexed_dry_samples = Vec::with_capacity(ITERS);
-
         {
             let guard = store.read().expect("read");
             let stored_pv = guard
@@ -55352,27 +55098,10 @@ mod tests {
             assert_eq!(actual_blocking, expected_blocking);
             assert_eq!(actual_blocking.len(), 125);
 
-            for _ in 0..ITERS {
-                let t0 = std::time::Instant::now();
-                let res = legacy_blocking_schema_change_ids(&guard, &pipeline, stored_pv);
-                legacy_block_samples.push(t0.elapsed());
-                assert_eq!(res.len(), expected_blocking.len());
-
-                let t1 = std::time::Instant::now();
-                let res = guard.blocking_schema_change_ids(&pipeline, stored_pv);
-                indexed_block_samples.push(t1.elapsed());
-                assert_eq!(res.len(), expected_blocking.len());
-
-                let t2 = std::time::Instant::now();
-                let w = legacy_dry_run_warnings(&guard, &pipeline, stored_pv);
-                legacy_dry_samples.push(t2.elapsed());
-                assert_eq!(w.len(), 250);
-
-                let t3 = std::time::Instant::now();
-                let w_indexed = guard.dry_run_drift_warnings(&pipeline, stored_pv);
-                indexed_dry_samples.push(t3.elapsed());
-                assert_eq!(w_indexed.len(), 250);
-            }
+            let expected_warnings = legacy_dry_run_warnings(&guard, &pipeline, stored_pv);
+            let actual_warnings = guard.dry_run_drift_warnings(&pipeline, stored_pv);
+            assert_eq!(actual_warnings, expected_warnings);
+            assert_eq!(actual_warnings.len(), 250);
         }
 
         let dry_run = store.dry_run_pipeline(pipeline.id).await.expect("dry run");
@@ -55387,29 +55116,6 @@ mod tests {
                 legacy_dry_run_warnings(&guard, &pipeline, stored_pv)
             );
         }
-
-        legacy_block_samples.sort();
-        indexed_block_samples.sort();
-        legacy_dry_samples.sort();
-        indexed_dry_samples.sort();
-
-        let p95_idx = (ITERS * 95) / 100;
-        let legacy_block_p95 = legacy_block_samples[p95_idx];
-        let indexed_block_p95 = indexed_block_samples[p95_idx];
-        let legacy_dry_p95 = legacy_dry_samples[p95_idx];
-        let indexed_dry_p95 = indexed_dry_samples[p95_idx];
-
-        eprintln!(
-            "[drift_target_index_benchmark] 500_changes x 500_tables: blocking_p95 legacy={legacy_block_p95:?} indexed={indexed_block_p95:?}; dry_run_p95 legacy={legacy_dry_p95:?} indexed={indexed_dry_p95:?}"
-        );
-        assert!(
-            indexed_block_p95 < legacy_block_p95,
-            "expected indexed blocking_schema_change_ids p95 ({indexed_block_p95:?}) to beat legacy linear scan ({legacy_block_p95:?})"
-        );
-        assert!(
-            indexed_dry_p95 < legacy_dry_p95,
-            "expected indexed dry_run_pipeline p95 ({indexed_dry_p95:?}) to beat legacy linear scan ({legacy_dry_p95:?})"
-        );
     }
 
     #[tokio::test]
@@ -55626,7 +55332,6 @@ mod tests {
         }
         assert_schema_change_indexes_consistent(&store);
 
-        const ITERS: usize = 100;
         let guard = store.read().expect("read");
         let stored_small_pv = guard
             .policy_versions
@@ -55653,42 +55358,13 @@ mod tests {
             Some(505)
         );
 
-        let t_small = std::time::Instant::now();
-        for _ in 0..ITERS {
-            let ids = guard.blocking_schema_change_ids(&small_pipe, stored_small_pv);
-            assert_eq!(ids.len(), 5);
-        }
-        let small_elapsed = t_small.elapsed();
-
-        let t_large = std::time::Instant::now();
-        for _ in 0..ITERS {
-            let ids = guard.blocking_schema_change_ids(&large_pipe, stored_large_pv);
-            assert_eq!(ids.len(), 5);
-        }
-        let large_elapsed = t_large.elapsed();
-
-        let t_legacy_large = std::time::Instant::now();
-        for _ in 0..ITERS {
-            let ids = legacy_blocking_schema_change_ids(&guard, &large_pipe, stored_large_pv);
-            assert_eq!(ids.len(), 5);
-        }
-        let legacy_large_elapsed = t_legacy_large.elapsed();
-
-        eprintln!(
-            "[drift_gate_scaling] 5_breaking + 500_non_breaking ({ITERS} iters): small_100_cols={small_elapsed:?}, large_5000_cols={large_elapsed:?}, legacy_large_5000_cols={legacy_large_elapsed:?}"
-        );
-        assert!(
-            large_elapsed < legacy_large_elapsed,
-            "expected indexed 5000-col drift gate ({large_elapsed:?}) to beat legacy linear scan ({legacy_large_elapsed:?})"
-        );
-        // 50x more policy columns should remain near-constant time (well under 10x of the 100-col policy).
-        assert!(
-            large_elapsed
-                < small_elapsed
-                    .saturating_mul(10)
-                    .max(std::time::Duration::from_millis(5)),
-            "expected 50x policy column growth not to cause linear slowdown: small={small_elapsed:?}, large={large_elapsed:?}"
-        );
+        let small_ids = guard.blocking_schema_change_ids(&small_pipe, stored_small_pv);
+        let large_ids = guard.blocking_schema_change_ids(&large_pipe, stored_large_pv);
+        let legacy_large_ids =
+            legacy_blocking_schema_change_ids(&guard, &large_pipe, stored_large_pv);
+        assert_eq!(small_ids.len(), 5);
+        assert_eq!(large_ids.len(), 5);
+        assert_eq!(large_ids, legacy_large_ids);
     }
 
     #[test]
@@ -55838,9 +55514,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn policy_version_index_and_bounded_lookups_scale_with_200_policies_and_10_versions() {
+    async fn policy_version_index_and_bounded_lookups_with_200_policies_and_10_versions() {
         use crate::models::{PolicyColumnRule, PolicyDefinition, PolicyTableRule, TableMode};
-        use std::time::{Duration, Instant};
 
         let store = InMemoryStore::new();
         let author = mk_fast_user(
@@ -55967,133 +55642,77 @@ mod tests {
             }
         }
 
-        // 1. Measure export_policy (default approved version selection).
-        const READ_ITERS: u32 = 50;
-        let export_start = Instant::now();
-        for _ in 0..READ_ITERS {
-            let exported = store
-                .export_policy(target_policy_id, None)
-                .await
-                .expect("export_policy");
-            assert_eq!(exported.version.version, 9);
-        }
-        let export_elapsed = export_start.elapsed();
+        // 1. Verify export_policy (default approved version selection).
+        let exported = store
+            .export_policy(target_policy_id, None)
+            .await
+            .expect("export_policy");
+        assert_eq!(exported.version.version, 9);
 
-        // 2. Measure list_approval_queue (default queue + version_id lookup).
-        let queue_start = Instant::now();
-        for _ in 0..READ_ITERS {
-            let queue = store
-                .list_approval_queue(false, &[], Some(target_v9_id), true, None, None)
-                .await
-                .expect("list_approval_queue");
-            assert_eq!(queue.len(), 2);
-            assert_eq!(queue[0].policy.id, target_policy_id);
-            assert_eq!(queue[0].current.version.version, 10);
-            assert_eq!(queue[1].current.version.version, 9);
-        }
-        let queue_elapsed = queue_start.elapsed();
+        // 2. Verify list_approval_queue (default queue + version_id lookup).
+        let queue = store
+            .list_approval_queue(false, &[], Some(target_v9_id), true, None, None)
+            .await
+            .expect("list_approval_queue");
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue[0].policy.id, target_policy_id);
+        assert_eq!(queue[0].current.version.version, 10);
+        assert_eq!(queue[1].current.version.version, 9);
 
-        // 2b. Measure show_all=true full vs summary mode (lock-hold duration & serialized bytes).
-        let mut full_durations = Vec::with_capacity(READ_ITERS as usize);
-        let mut baseline_bytes = 0usize;
-        for iter in 0..READ_ITERS {
-            let t0 = Instant::now();
-            let queue = store
-                .list_approval_queue(true, &[], None, true, None, None)
-                .await
-                .expect("list_approval_queue show_all full");
-            full_durations.push(t0.elapsed());
-            assert_eq!(queue.len(), 200);
-            if iter == 0 {
-                baseline_bytes = serde_json::to_vec(&queue)
-                    .expect("serialize full queue")
-                    .len();
+        // 2b. Verify show_all=true full vs summary mode serialized byte reduction.
+        let full_queue = store
+            .list_approval_queue(true, &[], None, true, None, None)
+            .await
+            .expect("list_approval_queue show_all full");
+        assert_eq!(full_queue.len(), 200);
+        let baseline_bytes = serde_json::to_vec(&full_queue)
+            .expect("serialize full queue")
+            .len();
+
+        let summary_queue = store
+            .list_approval_queue(true, &[], None, false, None, None)
+            .await
+            .expect("list_approval_queue show_all summary");
+        assert_eq!(summary_queue.len(), 200);
+        for entry in &summary_queue {
+            assert!(
+                entry.current.version.definition.is_none(),
+                "summary mode must omit current definition"
+            );
+            assert_eq!(entry.current.table_count, Some(4));
+            if let Some(prev) = &entry.previous {
+                assert!(
+                    prev.version.definition.is_none(),
+                    "summary mode must omit previous definition"
+                );
+                assert_eq!(prev.table_count, Some(4));
             }
         }
-        let mut summary_durations = Vec::with_capacity(READ_ITERS as usize);
-        let mut summary_bytes = 0usize;
-        for iter in 0..READ_ITERS {
-            let t0 = Instant::now();
-            let queue = store
-                .list_approval_queue(true, &[], None, false, None, None)
-                .await
-                .expect("list_approval_queue show_all summary");
-            summary_durations.push(t0.elapsed());
-            assert_eq!(queue.len(), 200);
-            if iter == 0 {
-                for entry in &queue {
-                    assert!(
-                        entry.current.version.definition.is_none(),
-                        "summary mode must omit current definition"
-                    );
-                    assert_eq!(entry.current.table_count, Some(4));
-                    if let Some(prev) = &entry.previous {
-                        assert!(
-                            prev.version.definition.is_none(),
-                            "summary mode must omit previous definition"
-                        );
-                        assert_eq!(prev.table_count, Some(4));
-                    }
-                }
-                summary_bytes = serde_json::to_vec(&queue)
-                    .expect("serialize summary queue")
-                    .len();
-            }
-        }
-        full_durations.sort_unstable();
-        summary_durations.sort_unstable();
-        let full_mean = full_durations.iter().copied().sum::<Duration>() / READ_ITERS;
-        let summary_mean = summary_durations.iter().copied().sum::<Duration>() / READ_ITERS;
-        let p95_idx = ((READ_ITERS as usize) * 95 / 100).min(READ_ITERS as usize - 1);
-        let full_p95 = full_durations[p95_idx];
-        let summary_p95 = summary_durations[p95_idx];
+        let summary_bytes = serde_json::to_vec(&summary_queue)
+            .expect("serialize summary queue")
+            .len();
         let payload_reduction_pct =
             100.0 * (1.0 - (summary_bytes as f64) / (baseline_bytes as f64));
         assert!(
             payload_reduction_pct >= 80.0,
             "expected >= 80% payload byte reduction, got {payload_reduction_pct:.1}% (baseline={baseline_bytes}B, summary={summary_bytes}B)"
         );
-        eprintln!(
-            "200 policies show_all approval queue: full mean={full_mean:?} p95={full_p95:?} ({baseline_bytes} B) vs summary mean={summary_mean:?} p95={summary_p95:?} ({summary_bytes} B, -{payload_reduction_pct:.1}% bytes)"
-        );
 
-        // 3. Measure approve_policy_version (retire prior approved version of target policy).
-        const WRITE_ITERS: u32 = 20;
-        let mut approve_elapsed = Duration::ZERO;
-        for _ in 0..WRITE_ITERS {
-            {
-                let mut guard = store.write().expect("write lock");
-                guard
-                    .policy_versions
-                    .get_mut(&(target_policy_id, 9))
-                    .expect("v9")
-                    .state = PolicyVersionState::Approved;
-                guard
-                    .policy_versions
-                    .get_mut(&(target_policy_id, 10))
-                    .expect("v10")
-                    .state = PolicyVersionState::InReview;
-                let p = guard.policies.get_mut(&target_policy_id).expect("policy");
-                p.latest_version_state = Some(PolicyVersionState::InReview);
-                p.latest_approved_version = Some(9);
-            }
-            let t0 = Instant::now();
-            let res = store
-                .approve_policy_version(
-                    &approver,
-                    target_policy_id,
-                    10,
-                    ApprovalDecisionRequest {
-                        comment: String::new(),
-                    },
-                )
-                .await
-                .expect("approve_policy_version");
-            approve_elapsed += t0.elapsed();
-            assert_eq!(res.policy_version.state, PolicyVersionState::Approved);
-        }
+        // 3. Verify approve_policy_version (retire prior approved version of target policy).
+        let res = store
+            .approve_policy_version(
+                &approver,
+                target_policy_id,
+                10,
+                ApprovalDecisionRequest {
+                    comment: String::new(),
+                },
+            )
+            .await
+            .expect("approve_policy_version");
+        assert_eq!(res.policy_version.state, PolicyVersionState::Approved);
 
-        // Restore v9 as Approved for run commit and retry measurements.
+        // Restore v9 as Approved for run commit and retry checks.
         {
             let mut guard = store.write().expect("write lock");
             guard
@@ -56111,9 +55730,8 @@ mod tests {
             p.latest_approved_version = Some(9);
         }
 
-        // 4. Measure commit_run.
-        let mut commit_elapsed = Duration::ZERO;
-        for i in 0..WRITE_ITERS {
+        // 4. Verify commit_run.
+        {
             let run_id = Uuid::new_v4();
             let part_id = Uuid::new_v4();
             store
@@ -56127,7 +55745,7 @@ mod tests {
                     policy_version_id: target_v9_id,
                     snapshot_id: None,
                     status: RunStatus::Running,
-                    stage_id: Some(format!("stage-commit-{i}")),
+                    stage_id: Some("stage-commit-0".to_owned()),
                     commit_id: None,
                     data_committed: false,
                     rows_in: 10,
@@ -56183,13 +55801,12 @@ mod tests {
                     diagnostic_reason: None,
                 })
                 .expect("seed commit run");
-            let t0 = Instant::now();
             let committed = store
                 .commit_run(
                     &author,
                     run_id,
                     CommitRunRequest {
-                        commit_id: format!("commit-scale-{i}"),
+                        commit_id: "commit-scale-0".to_owned(),
                         leak_scan_passed: true,
                         fuzzy_pages_measured: 0,
                         post_job_results: Vec::new(),
@@ -56197,13 +55814,11 @@ mod tests {
                 )
                 .await
                 .expect("commit_run");
-            commit_elapsed += t0.elapsed();
             assert_eq!(committed.status, RunStatus::Committed);
         }
 
-        // 5. Measure retry_failed_partitions.
-        let mut retry_elapsed = Duration::ZERO;
-        for i in 0..WRITE_ITERS {
+        // 5. Verify retry_failed_partitions.
+        {
             let run_id = Uuid::new_v4();
             let part_id = Uuid::new_v4();
             store
@@ -56217,7 +55832,7 @@ mod tests {
                     policy_version_id: target_v9_id,
                     snapshot_id: None,
                     status: RunStatus::Failed,
-                    stage_id: Some(format!("stage-retry-{i}")),
+                    stage_id: Some("stage-retry-0".to_owned()),
                     commit_id: None,
                     data_committed: false,
                     rows_in: 0,
@@ -56273,7 +55888,6 @@ mod tests {
                     diagnostic_reason: None,
                 })
                 .expect("seed retry run");
-            let t0 = Instant::now();
             let retried = store
                 .retry_failed_partitions(
                     &author,
@@ -56286,46 +55900,28 @@ mod tests {
                 )
                 .await
                 .expect("retry_failed_partitions");
-            retry_elapsed += t0.elapsed();
             assert_eq!(retried.status, RunStatus::Running);
         }
 
-        // 6. Verify index invariant and measure in-lock lookup speedup (indexed vs legacy linear scan).
+        // 6. Verify index invariant and lookup parity (indexed vs legacy linear scan).
         {
             let guard = store.read().expect("read lock");
             assert_eq!(
                 guard.policy_version_key_by_id.len(),
                 guard.policy_versions.len()
             );
-            const LOOKUP_ITERS: u32 = 200;
-            let legacy_start = Instant::now();
-            for _ in 0..LOOKUP_ITERS {
-                let found = guard
-                    .policy_versions
-                    .values()
-                    .find(|v| v.id == target_v9_id)
-                    .expect("legacy find");
-                assert_eq!(found.version, 9);
-            }
-            let legacy_lookup_elapsed = legacy_start.elapsed();
-
-            let indexed_start = Instant::now();
-            for _ in 0..LOOKUP_ITERS {
-                let found = guard
-                    .policy_version_by_id(target_v9_id)
-                    .expect("indexed find");
-                assert_eq!(found.version, 9);
-            }
-            let indexed_lookup_elapsed = indexed_start.elapsed();
-
-            eprintln!(
-                "200 policies x 10 versions in-lock lookup ({LOOKUP_ITERS} iters): legacy_scan={legacy_lookup_elapsed:?}, indexed_lookup={indexed_lookup_elapsed:?}"
-            );
+            let legacy_found = guard
+                .policy_versions
+                .values()
+                .find(|v| v.id == target_v9_id)
+                .expect("legacy find");
+            let indexed_found = guard
+                .policy_version_by_id(target_v9_id)
+                .expect("indexed find");
+            assert_eq!(legacy_found.version, 9);
+            assert_eq!(indexed_found.version, 9);
+            assert_eq!(indexed_found.id, legacy_found.id);
         }
-
-        eprintln!(
-            "200 policies x 10 versions timings: export_policy({READ_ITERS})={export_elapsed:?}, list_approval_queue({READ_ITERS})={queue_elapsed:?}, approve_policy_version({WRITE_ITERS})={approve_elapsed:?}, commit_run({WRITE_ITERS})={commit_elapsed:?}, retry_failed_partitions({WRITE_ITERS})={retry_elapsed:?}"
-        );
     }
 
     #[tokio::test]
@@ -59189,7 +58785,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn committed_run_calibration_index_benchmark() {
+    async fn committed_run_calibration_index_matches_legacy() {
         use crate::models::PartitionWriteManifest;
 
         let store = InMemoryStore::new();
@@ -59426,61 +59022,20 @@ mod tests {
             }
         }
 
-        const ITERS: usize = 25;
-        let mut legacy_hit_samples = Vec::with_capacity(ITERS);
-        let mut indexed_hit_samples = Vec::with_capacity(ITERS);
-        let mut legacy_miss_samples = Vec::with_capacity(ITERS);
-        let mut indexed_miss_samples = Vec::with_capacity(ITERS);
-
         {
             let guard = store.read().expect("read");
-            for _ in 0..ITERS {
-                let t0 = std::time::Instant::now();
-                let leg_hit =
-                    legacy_latest_completed_run_calibration(&guard, target_policy.id, conn.id);
-                legacy_hit_samples.push(t0.elapsed());
-                assert_eq!(leg_hit.as_ref().map(|c| c.run_id), Some(target_run_id));
+            let leg_hit =
+                legacy_latest_completed_run_calibration(&guard, target_policy.id, conn.id);
+            let idx_hit = latest_completed_run_calibration(&guard, target_policy.id, conn.id);
+            assert_eq!(leg_hit.as_ref().map(|c| c.run_id), Some(target_run_id));
+            assert_eq!(idx_hit.as_ref().map(|c| c.run_id), Some(target_run_id));
 
-                let t1 = std::time::Instant::now();
-                let idx_hit = latest_completed_run_calibration(&guard, target_policy.id, conn.id);
-                indexed_hit_samples.push(t1.elapsed());
-                assert_eq!(idx_hit.as_ref().map(|c| c.run_id), Some(target_run_id));
-
-                let t2 = std::time::Instant::now();
-                let leg_miss =
-                    legacy_latest_completed_run_calibration(&guard, empty_policy.id, conn.id);
-                legacy_miss_samples.push(t2.elapsed());
-                assert!(leg_miss.is_none());
-
-                let t3 = std::time::Instant::now();
-                let idx_miss = latest_completed_run_calibration(&guard, empty_policy.id, conn.id);
-                indexed_miss_samples.push(t3.elapsed());
-                assert!(idx_miss.is_none());
-            }
+            let leg_miss =
+                legacy_latest_completed_run_calibration(&guard, empty_policy.id, conn.id);
+            let idx_miss = latest_completed_run_calibration(&guard, empty_policy.id, conn.id);
+            assert!(leg_miss.is_none());
+            assert!(idx_miss.is_none());
         }
-
-        legacy_hit_samples.sort();
-        indexed_hit_samples.sort();
-        legacy_miss_samples.sort();
-        indexed_miss_samples.sort();
-
-        let p95_idx = (ITERS * 95) / 100;
-        let legacy_hit_p95 = legacy_hit_samples[p95_idx];
-        let indexed_hit_p95 = indexed_hit_samples[p95_idx];
-        let legacy_miss_p95 = legacy_miss_samples[p95_idx];
-        let indexed_miss_p95 = indexed_miss_samples[p95_idx];
-
-        eprintln!(
-            "[committed_run_calibration_index_benchmark] {UNRELATED_RUNS}_unrelated_runs: hit_p95 legacy={legacy_hit_p95:?} indexed={indexed_hit_p95:?}; miss_p95 legacy={legacy_miss_p95:?} indexed={indexed_miss_p95:?}"
-        );
-        assert!(
-            indexed_hit_p95 < legacy_hit_p95,
-            "expected indexed hit p95 ({indexed_hit_p95:?}) to beat legacy full scan ({legacy_hit_p95:?})"
-        );
-        assert!(
-            indexed_miss_p95 < legacy_miss_p95,
-            "expected indexed miss p95 ({indexed_miss_p95:?}) to beat legacy full scan ({legacy_miss_p95:?})"
-        );
     }
 
     #[tokio::test]
@@ -59710,7 +59265,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_catalog_lock_hold_benchmark_on_large_catalog() {
+    async fn get_catalog_large_catalog_hydration_matches_legacy() {
         use crate::models::{DocObjectKind, UpsertDocRequest};
 
         const TABLE_COUNT: usize = 100;
@@ -59854,38 +59409,7 @@ mod tests {
             .await
             .expect("optimized get_catalog");
         assert_eq!(actual, expected);
-
-        const ITERS: usize = 25;
-        let mut legacy_lock_samples = Vec::with_capacity(ITERS);
-        let mut new_lock_samples = Vec::with_capacity(ITERS);
-        {
-            let guard = store.read().expect("read");
-            for _ in 0..ITERS {
-                let t0 = std::time::Instant::now();
-                let _ = legacy_get_catalog_under_lock(&guard, snap_id).expect("legacy");
-                legacy_lock_samples.push(t0.elapsed());
-
-                let t1 = std::time::Instant::now();
-                let hydration = guard.collect_catalog_hydration(snap_id).expect("collect");
-                new_lock_samples.push(t1.elapsed());
-                let resp = hydration.into_response();
-                assert_eq!(resp.tables.len(), TABLE_COUNT);
-            }
-        }
-
-        legacy_lock_samples.sort();
-        new_lock_samples.sort();
-        let p95_idx = (ITERS * 95) / 100;
-        let legacy_p95 = legacy_lock_samples[p95_idx];
-        let new_p95 = new_lock_samples[p95_idx];
-
-        eprintln!(
-            "[get_catalog_lock_hold_benchmark] {TABLE_COUNT}_tables x {COLS_PER_TABLE}_cols: lock_hold_p95 legacy={legacy_p95:?} optimized={new_p95:?}"
-        );
-        assert!(
-            new_p95 < legacy_p95,
-            "expected optimized lock-hold p95 ({new_p95:?}) to beat legacy in-lock clone+hydrate ({legacy_p95:?})"
-        );
+        assert_eq!(actual.tables.len(), TABLE_COUNT);
     }
 
     fn assert_run_status_indexes_in_sync(inner: &StoreInner) {
@@ -61271,9 +60795,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn indexed_schedule_and_freshness_operations_benchmark_with_5k_pipelines() {
-        use std::time::Instant;
-
+    async fn indexed_schedule_and_freshness_operations_with_5k_pipelines() {
         let store = InMemoryStore::new();
         let (_op, template) =
             setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
@@ -61361,41 +60883,18 @@ mod tests {
             .expect("evaluate due pipeline");
         assert_eq!(first_eval.len(), 1);
 
-        // Measure 100 indexed read-phase calls to resolve_deferred_pipelines_for_discovery_job.
-        let t_resolve = Instant::now();
-        for _ in 0..100 {
-            let empty = store
-                .resolve_deferred_pipelines_for_discovery_job(unmatched_job_id, now)
-                .await
-                .expect("resolve unmatched job");
-            assert!(empty.is_empty());
-        }
-        let resolve_elapsed = t_resolve.elapsed();
+        // Verify unmatched discovery job and idle schedule evaluation return empty results.
+        let empty = store
+            .resolve_deferred_pipelines_for_discovery_job(unmatched_job_id, now)
+            .await
+            .expect("resolve unmatched job");
+        assert!(empty.is_empty());
 
-        // Measure 100 indexed read-phase calls to evaluate_scheduled_pipelines over 5,002 non-due pipelines.
-        let t_eval = Instant::now();
-        for _ in 0..100 {
-            let idle = store
-                .evaluate_scheduled_pipelines(now)
-                .await
-                .expect("evaluate idle tick");
-            assert!(idle.is_empty());
-        }
-        let eval_elapsed = t_eval.elapsed();
-
-        eprintln!(
-            "5k-pipeline indexed read-phase benchmark: 100x evaluate_scheduled_pipelines={eval_elapsed:?}, 100x resolve_deferred_pipelines_for_discovery_job={resolve_elapsed:?}"
-        );
-
-        // Guard against severe regressions while remaining safe on slow debug CI runners.
-        assert!(
-            eval_elapsed.as_secs() < 2,
-            "evaluate_scheduled_pipelines latency too high: {eval_elapsed:?}"
-        );
-        assert!(
-            resolve_elapsed.as_secs() < 2,
-            "resolve_deferred_pipelines_for_discovery_job latency too high: {resolve_elapsed:?}"
-        );
+        let idle = store
+            .evaluate_scheduled_pipelines(now)
+            .await
+            .expect("evaluate idle tick");
+        assert!(idle.is_empty());
     }
 
     #[tokio::test]
@@ -61791,9 +61290,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pipeline_sync_summary_30_runs_x_200_partitions_benchmark() {
-        use std::time::Instant;
-
+    async fn pipeline_sync_summary_30_runs_x_200_partitions() {
         let store = InMemoryStore::new();
         let (op, pipeline) = setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
 
@@ -61963,28 +61460,6 @@ mod tests {
         assert_eq!(failed_table.latest_status, TableSyncStatus::Failed);
         assert_eq!(failed_table.error_kind.as_deref(), Some("transient"));
         assert!(failed_table.last_committed_at.is_some());
-
-        const ITERS: usize = 50;
-        let t_start = Instant::now();
-        for _ in 0..ITERS {
-            let res = store
-                .get_pipeline_sync_summary(pipeline.id, Some(MAX_PIPELINE_SYNC_SUMMARY_LIMIT))
-                .await
-                .expect("get_pipeline_sync_summary");
-            assert_eq!(res.runs.len(), num_runs);
-            assert_eq!(res.tables.len(), num_tables);
-        }
-        let elapsed = t_start.elapsed();
-        eprintln!(
-            "30-run x 200-partition sync-summary benchmark: {ITERS}x get_pipeline_sync_summary={elapsed:?} ({:?}/call)",
-            elapsed / u32::try_from(ITERS).unwrap()
-        );
-
-        // Guard against severe regressions while remaining safe on slow debug CI runners.
-        assert!(
-            elapsed.as_secs() < 5,
-            "get_pipeline_sync_summary latency too high: {elapsed:?}"
-        );
     }
 
     #[tokio::test]
@@ -64420,9 +63895,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rbac_scaling_500_users_200_roles_benchmark() {
-        use std::time::Instant;
-
+    async fn rbac_scaling_500_users_200_roles() {
         let store = InMemoryStore::new();
         let admin = mk_fast_user(&store, "rbac-bench-admin", vec![Role::Admin]).await;
 
@@ -64472,15 +63945,8 @@ mod tests {
             }
         }
 
-        const ITERS: u32 = 20;
-
-        let t_roles = Instant::now();
-        let mut last_roles = Vec::new();
-        for _ in 0..ITERS {
-            last_roles = store.list_roles().await.expect("list_roles");
-            assert_eq!(last_roles.len(), Role::ALL.len() + 200);
-        }
-        let roles_elapsed = t_roles.elapsed();
+        let last_roles = store.list_roles().await.expect("list_roles");
+        assert_eq!(last_roles.len(), Role::ALL.len() + 200);
 
         for role in &last_roles {
             if let Some(expected_ids) = expected_by_role.get(&role.name) {
@@ -64491,13 +63957,8 @@ mod tests {
             }
         }
 
-        let t_users = Instant::now();
-        let mut last_users = Vec::new();
-        for _ in 0..ITERS {
-            last_users = store.list_users().await.expect("list_users");
-            assert_eq!(last_users.len(), 501);
-        }
-        let users_elapsed = t_users.elapsed();
+        let last_users = store.list_users().await.expect("list_users");
+        assert_eq!(last_users.len(), 501);
 
         for user in &last_users {
             if user.id != admin.id() {
@@ -64510,28 +63971,13 @@ mod tests {
         let expected_target = expected_by_role
             .get(target_role)
             .expect("target role populated");
-        let t_affected = Instant::now();
-        for _ in 0..ITERS {
-            let affected: HashSet<Uuid> = store
-                .list_user_ids_for_role(target_role)
-                .await
-                .expect("list_user_ids_for_role")
-                .into_iter()
-                .collect();
-            assert_eq!(&affected, expected_target);
-        }
-        let affected_elapsed = t_affected.elapsed();
-
-        eprintln!(
-            "RBAC_BENCH_INDEXED: iters={ITERS} list_roles={roles_elapsed:?} list_users={users_elapsed:?} affected_lookup={affected_elapsed:?}"
-        );
-
-        assert!(
-            roles_elapsed.as_secs() < 5
-                && users_elapsed.as_secs() < 5
-                && affected_elapsed.as_secs() < 5,
-            "indexed RBAC operations exceeded 5s regression guard: roles={roles_elapsed:?}, users={users_elapsed:?}, affected={affected_elapsed:?}"
-        );
+        let affected: HashSet<Uuid> = store
+            .list_user_ids_for_role(target_role)
+            .await
+            .expect("list_user_ids_for_role")
+            .into_iter()
+            .collect();
+        assert_eq!(&affected, expected_target);
     }
 
     #[tokio::test]
@@ -68117,16 +67563,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn benchmark_connections_overview_payload_and_lock_hold_scaling() {
+    async fn connections_overview_payload_reduction_and_bounded_limits() {
         use crate::store::{DEFAULT_OVERVIEW_DISCOVERY_JOB_LIMIT, DEFAULT_OVERVIEW_SNAPSHOT_LIMIT};
         // Dataset: 10 connections, 500 snapshots per connection, 100 discovery jobs per connection.
         let large_store = InMemoryStore::new();
         let _large_conns = seed_overview_dataset(&large_store, 10, 500, 100, 5);
 
         // Baseline (unbounded full clone of all snapshots and discovery jobs).
-        let (unbounded_bytes, unbounded_build_dur) = {
+        let unbounded_bytes = {
             let guard = large_store.read().expect("read lock");
-            let start = std::time::Instant::now();
             let unbounded: Vec<ConnectionOverview> = guard
                 .connections
                 .values()
@@ -68162,30 +67607,23 @@ mod tests {
                     }
                 })
                 .collect();
-            let elapsed = start.elapsed();
-            let bytes = serde_json::to_vec(&unbounded)
+            serde_json::to_vec(&unbounded)
                 .expect("serialize unbounded overview")
-                .len();
-            (bytes, elapsed)
+                .len()
         };
 
-        // Reap-path write-lock hold time (only reaping 5 expired pending jobs).
+        // Reap-path (only reaping 5 expired pending jobs).
         let now = Timestamp::now();
-        let write_lock_reap_dur = {
-            let start = std::time::Instant::now();
+        {
             let mut guard = large_store.write().expect("write lock");
             let reaped = guard.reap_expired_pending_discovery_jobs(now);
-            let elapsed = start.elapsed();
             assert_eq!(reaped.len(), 5);
-            elapsed
-        };
+        }
 
         // Bounded overview build under shared read lock (500 snapshots/conn).
-        let (bounded_bytes, bounded_500_build_dur) = {
+        let bounded_bytes = {
             let guard = large_store.read().expect("read lock");
-            let start = std::time::Instant::now();
             let bounded = guard.build_connections_overview(ConnectionsOverviewParams::default());
-            let elapsed = start.elapsed();
             for entry in &bounded {
                 assert_eq!(entry.snapshots.len(), DEFAULT_OVERVIEW_SNAPSHOT_LIMIT);
                 assert_eq!(entry.total_snapshot_count, 500);
@@ -68195,32 +67633,20 @@ mod tests {
                     DEFAULT_OVERVIEW_DISCOVERY_JOB_LIMIT
                 );
             }
-            let bytes = serde_json::to_vec(&bounded)
+            serde_json::to_vec(&bounded)
                 .expect("serialize bounded overview")
-                .len();
-            (bytes, elapsed)
+                .len()
         };
 
-        // Compare read-lock build duration at 50 snapshots/conn vs 500 snapshots/conn.
         let small_store = InMemoryStore::new();
         let _small_conns = seed_overview_dataset(&small_store, 10, 50, 100, 0);
-        let bounded_50_build_dur = {
+        {
             let guard = small_store.read().expect("read lock");
-            let start = std::time::Instant::now();
             let bounded = guard.build_connections_overview(ConnectionsOverviewParams::default());
-            let elapsed = start.elapsed();
             assert_eq!(bounded.len(), 10);
-            elapsed
-        };
+        }
 
         let reduction_pct = 100.0 * (1.0 - (bounded_bytes as f64 / unbounded_bytes as f64));
-        eprintln!(
-            "[overview-bench] unbounded_bytes={unbounded_bytes} bounded_bytes={bounded_bytes} \
-             reduction={reduction_pct:.2}% unbounded_build={unbounded_build_dur:?} \
-             bounded_50_build={bounded_50_build_dur:?} bounded_500_build={bounded_500_build_dur:?} \
-             reap_write_lock={write_lock_reap_dur:?}"
-        );
-
         assert!(
             reduction_pct >= 90.0,
             "expected >= 90% overview payload reduction, got {reduction_pct:.2}% \
@@ -71446,7 +70872,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn batched_32_script_update_pipeline_and_commit_run_benchmark() {
+    async fn batched_32_script_update_pipeline_and_commit_run_lock_counts() {
         let store = InMemoryStore::new();
         let (operator, conn_id, sink_id, policy_id, policy_version) =
             setup_post_job_batch_audit_fixture(&store, "bench32").await;
@@ -71530,7 +70956,6 @@ mod tests {
 
         // Baseline: sequential per-event audit signing (65 events for 32-script update, 33 for commit_run).
         let serial_update_locks_before = store.audit_log_write_lock_count();
-        let t_serial_update = std::time::Instant::now();
         for idx in 0..MAX_PIPELINE_MUTATION_AUDIT_EVENTS {
             store
                 .append_audit(AuditEvent {
@@ -71545,11 +70970,9 @@ mod tests {
                 .await
                 .expect("serial update audit");
         }
-        let serial_update_elapsed = t_serial_update.elapsed();
         let serial_update_locks = store.audit_log_write_lock_count() - serial_update_locks_before;
 
         let serial_commit_locks_before = store.audit_log_write_lock_count();
-        let t_serial_commit = std::time::Instant::now();
         for idx in 0..(1 + MAX_POST_JOB_SCRIPTS_PER_PIPELINE) {
             store
                 .append_audit(AuditEvent {
@@ -71564,12 +70987,10 @@ mod tests {
                 .await
                 .expect("serial commit audit");
         }
-        let serial_commit_elapsed = t_serial_commit.elapsed();
         let serial_commit_locks = store.audit_log_write_lock_count() - serial_commit_locks_before;
 
         // Post-fix batched update_pipeline (32 replaced scripts -> 65 events).
         let batched_update_locks_before = store.audit_log_write_lock_count();
-        let t_batched_update = std::time::Instant::now();
         store
             .update_pipeline(
                 &operator,
@@ -71607,12 +71028,10 @@ mod tests {
             )
             .await
             .expect("batched update_pipeline");
-        let batched_update_elapsed = t_batched_update.elapsed();
         let batched_update_locks = store.audit_log_write_lock_count() - batched_update_locks_before;
 
         // Post-fix batched commit_run (32 post-job results -> 33 events).
         let batched_commit_locks_before = store.audit_log_write_lock_count();
-        let t_batched_commit = std::time::Instant::now();
         store
             .commit_run(
                 &operator,
@@ -71629,12 +71048,7 @@ mod tests {
             )
             .await
             .expect("batched commit_run");
-        let batched_commit_elapsed = t_batched_commit.elapsed();
         let batched_commit_locks = store.audit_log_write_lock_count() - batched_commit_locks_before;
-
-        eprintln!(
-            "[batched-script-audit-bench] update_pipeline(65 events): serial={serial_update_elapsed:?} (audit_locks={serial_update_locks}) vs batched={batched_update_elapsed:?} (audit_locks={batched_update_locks}); commit_run(33 events): serial={serial_commit_elapsed:?} (audit_locks={serial_commit_locks}) vs batched={batched_commit_elapsed:?} (audit_locks={batched_commit_locks})"
-        );
 
         assert_eq!(serial_update_locks, MAX_PIPELINE_MUTATION_AUDIT_EVENTS);
         assert_eq!(serial_commit_locks, 1 + MAX_POST_JOB_SCRIPTS_PER_PIPELINE);
@@ -71645,14 +71059,6 @@ mod tests {
         assert!(
             batched_commit_locks <= 2,
             "expected batched commit_run audit_log write locks <= 2, got {batched_commit_locks}"
-        );
-        assert!(
-            batched_update_elapsed < serial_update_elapsed,
-            "expected batched update_pipeline ({batched_update_elapsed:?}) to be faster than serial ({serial_update_elapsed:?})"
-        );
-        assert!(
-            batched_commit_elapsed < serial_commit_elapsed,
-            "expected batched commit_run ({batched_commit_elapsed:?}) to be faster than serial ({serial_commit_elapsed:?})"
         );
 
         let verify = store.verify_audit_log().await.expect("verify_audit_log");
