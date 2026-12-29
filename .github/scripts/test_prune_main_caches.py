@@ -289,7 +289,7 @@ class PruneMainCachesTest(unittest.TestCase):
         self.assertEqual({e.id for e in plan.keep}, {3, 4, 5})
         self.assertEqual({e.id for e in plan.delete}, {1, 2})
 
-    def test_is_protected_cache_key_exempts_only_nightly_for_nightly_benchmarks(self) -> None:
+    def test_is_protected_cache_key_strips_nightly_benchmarks_prefix(self) -> None:
         self.assertFalse(
             prune_main_caches.is_protected_cache_key(
                 "v0-rust-nightly-benchmarks-Linux-x64-0c0b627b-6fabc7a0"
@@ -299,6 +299,11 @@ class PruneMainCachesTest(unittest.TestCase):
         self.assertTrue(
             prune_main_caches.is_protected_cache_key(
                 "v0-rust-integration-full-nightly-Linux-x64-1"
+            )
+        )
+        self.assertTrue(
+            prune_main_caches.is_protected_cache_key(
+                "v0-rust-nightly-benchmarks-nightly-Linux-x64-1"
             )
         )
         self.assertTrue(
@@ -317,14 +322,17 @@ class PruneMainCachesTest(unittest.TestCase):
             )
         )
 
-        # Combined protected tokens still prevent deletion in plan_prune().
+        # Combined protected tokens (including a trailing `nightly` token) still prevent deletion in plan_prune().
         raw = [
             _make_cache(1, "v0-rust-nightly-benchmarks-playwright-1", "2026-12-22T04:00:00Z"),
             _make_cache(2, "v0-rust-nightly-benchmarks-playwright-2", "2026-12-23T04:00:00Z"),
             _make_cache(3, "v0-rust-nightly-benchmarks-playwright-3", "2026-12-24T04:00:00Z"),
+            _make_cache(4, "v0-rust-nightly-benchmarks-nightly-Linux-x64-1", "2026-12-22T04:00:00Z"),
+            _make_cache(5, "v0-rust-nightly-benchmarks-nightly-Linux-x64-2", "2026-12-23T04:00:00Z"),
+            _make_cache(6, "v0-rust-nightly-benchmarks-nightly-Linux-x64-3", "2026-12-24T04:00:00Z"),
         ]
         plan = prune_main_caches.plan_prune(prune_main_caches.parse_cache_entries(raw))
-        self.assertEqual({e.id for e in plan.keep}, {1, 2, 3})
+        self.assertEqual({e.id for e in plan.keep}, {1, 2, 3, 4, 5, 6})
         self.assertEqual(plan.delete, [])
 
     def test_nightly_benchmarks_keep_validation_and_cli_override(self) -> None:
