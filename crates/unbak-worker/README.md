@@ -11,7 +11,10 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
 - `#![forbid(unsafe_code)]`.
 - **Single bounded memory budget:** every Arrow `RecordBatch` flowing through `Source -> Transform -> Sink`
   reserves permits from [`unbak_core::ByteBudget`] and releases them promptly on drop or cancellation.
-  `WorkerConfig::max_byte_budget_bytes` sets an optional worker-side ceiling for per-pipeline
+  `WorkerConfig::max_byte_budget_bytes` (configured via `--max-memory-limit-bytes`, falling back to
+  `UNBAK_WORKER_MAX_MEMORY_LIMIT_BYTES` when omitted; blank values are treated as unset, while
+  non-UTF-8, unparseable, or out-of-range values below `--memory-limit-bytes` or above
+  `MAX_BUDGET_CAPACITY` fail closed at startup) sets an optional worker-side ceiling for per-pipeline
   `memory_limit_bytes` overrides (defaulting to `WorkerConfig::byte_budget_bytes` when `None`,
   capped at `MAX_BUDGET_CAPACITY`). `WorkerRunner::effective_memory_ceiling` computes the active
   cap, and `resolve_partition_budget` clamps non-zero per-pipeline `memory_limit_bytes` overrides to
@@ -49,7 +52,10 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
   `sample_percent` targets (`0.01..=100.0`). Root and dependent tables pass compact kept-key sets
   across waves through a memory-bounded, disk-spilling `KeptKeyStore` that indexes spilled digest
   files with 4 KiB sparse fence-key pages (`SPILL_PAGE_BYTES`, `DIGESTS_PER_PAGE`) and performs
-  page-coalesced spill reads.
+  page-coalesced spill reads. During key-scan-only subsetting waves,
+  `WorkerRunner::execute_partition_scan_only` pipelines non-empty scan-only transforms over a
+  bounded channel to `tokio::task::spawn_blocking` via `spawn_scan_only_producer` so synchronous
+  transform work cannot starve Tokio async worker threads.
   For `TableMode::Incremental` tables, `WorkerRunner::run_policy_plan_with_watermarks` integrates
   `watermark.rs` (`WatermarkStore`, `InMemoryWatermarkStore`, `TableWatermarkState`,
   `WatermarkValue`, `WatermarkTracker`, `WatermarkFilterAndTrackTransform`, and
@@ -75,6 +81,11 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
   in-memory state against `ByteBudget` (defaulting to `DEFAULT_AGGREGATE_MEMORY_BUDGET`, `16 MiB`,
   with fixed 64-byte `AGGREGATE_ENTRY_BYTES` records) and spills sorted `(KeyDigest, sum)` runs to
   disk indexed by 4 KiB sparse fence-key pages (`SPILL_PAGE_BYTES`) for coalesced positional reads.
+  Under `ByteBudget` pressure when no mutable bucket can be spilled, `AggregateStore` evicts the
+  largest sealed in-memory bucket to disk via `try_detach_sealed_in_memory_victim` and
+  `complete_sealed_spill`, coordinating concurrent spills with `spill_done` (`Condvar`) and
+  `active_spills`. The `test-support` Cargo feature (`crates/unbak-worker/Cargo.toml`) gates public
+  visibility of `AggregateStore::insert_sorted_entries`.
 - **Post-commit SQL script execution (`post_job.rs`):** `execute_post_job_scripts`
   (`post_job.rs`) runs enabled `PostJobScriptSpec` scripts sequentially immediately after
   `Sink::commit` succeeds, observing `ctx.cancel()` and each script's `timeout`, and sanitizing SQL
@@ -97,13 +108,16 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
   oracle.
 - **Unified work-lease loop (probes, discovery, and partitions):**
   [`WorkerRunner::run_lease_loop_with_discovery`] polls `POST /api/worker/work/lease` first via
-  `HttpLeaseClient::lease_work` (handling tagged `LeasedWork::{Probe, Discovery, Partition, None}`
-  with bounded backoff on transient control-plane HTTP errors). Only when the server responds with
-  HTTP `404` or `405` (for example during rolling upgrades) does `HttpLeaseClient::lease_work`
-  cache `unified_work_lease_supported = false` and fall back to the three legacy lease endpoints:
-  probe jobs (`POST /api/worker/probes/lease`), discovery jobs
-  (`POST /api/worker/discovery/lease`, which also dispatches enabled `custom_rule_packs`), and run
-  partitions (`POST /api/worker/lease`). During discovery,
+  `HttpLeaseClient::lease_work_with_telemetry` (sending `default_memory_limit_bytes` and
+  `effective_memory_ceiling_bytes` telemetry alongside each lease request and handling tagged
+  `LeasedWork::{Probe, Discovery, Partition, None}` with bounded backoff on transient control-plane
+  HTTP errors). Only when the server responds with HTTP `404` or `405` (for example during rolling
+  upgrades) does `HttpLeaseClient::lease_work_with_telemetry` cache
+  `unified_work_lease_supported = false` and fall back to the three legacy lease endpoints: probe
+  jobs (`POST /api/worker/probes/lease`), discovery jobs (`POST /api/worker/discovery/lease`, which
+  also dispatches enabled `custom_rule_packs`), and run partitions (`POST /api/worker/lease` via
+  `HttpLeaseClient::lease_next_with_telemetry`, which likewise reports
+  `default_memory_limit_bytes` and `effective_memory_ceiling_bytes`). During discovery,
   `unbak-worker` reads local sources (`source-mssql-bak`), samples and classifies tables with
   bounded concurrency via `discover_and_classify_source_with_concurrency` (configured via
   `WorkerConfig::discovery_table_concurrency`, defaulting to
@@ -151,7 +165,10 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
   includes WAL configuration (`replication_slot` and `publication_name`), PostgreSQL `Read Access`
   probes invoke `probe_postgres_wal_prerequisites` to validate `replication_slot` and
   `publication_name` identifiers, verify `SHOW wal_level` equals `logical`, confirm the role has
-  `REPLICATION` privilege (or superuser), and verify `pg_publication` existence.
+  `REPLICATION` privilege (or superuser), and delegate to `probe_postgres_publication` to verify
+  `pg_publication` existence, detect lowercase case-folded `pg_publication` matches when a
+  mixed-case publication name is configured, and quote publication names in remediation SQL
+  (`CREATE PUBLICATION "<name>" FOR TABLE ...`).
 - **Connection credential secret formats (`connection_credential`):** `ProbeCredentials::from_secret_bytes`
   accepts either a structured JSON object (produced automatically by the UI's `ConnectionCredentialFields`
   subform before browser `ML-KEM-768` sealing) or a plain-text string for single-token / legacy secrets:
