@@ -8,6 +8,7 @@ import {
   type OnlineWorkerMemorySummary,
 } from '../lib/workerMemory';
 import { OutlinedButton, TextInput } from './FormControls';
+import { LiveStatusRegion } from './LiveStatusRegion';
 
 export interface ExecutionLimitsDraft {
   maxConcurrentInput: string;
@@ -253,6 +254,7 @@ export function PipelineExecutionLimitsSection({
   disabled = false,
   onChange,
 }: PipelineExecutionLimitsSectionProps) {
+  const sectionHeadingId = `${idPrefix}-execution-limits-heading`;
   const maxConcurrentId = `${idPrefix}-max-concurrent`;
   const memoryBudgetMibId = `${idPrefix}-memory-budget-mib`;
   const memoryBudgetHintId = `${idPrefix}-memory-budget-hint`;
@@ -264,7 +266,13 @@ export function PipelineExecutionLimitsSection({
     ? { clamped: false, ceilingMib: workerMemory.lowestCeilingMib }
     : getMemoryBudgetClampState(validation.parsedMemoryLimitBytes, workerMemory);
 
-  const showClampWarning = clampState.clamped && clampState.ceilingMib !== null;
+  const showClampWarning =
+    workerMemory.telemetryStatus === 'ready' &&
+    clampState.clamped &&
+    clampState.ceilingMib !== null;
+  const clampWarningMessage = showClampWarning
+    ? `Exceeds active worker ceiling (${clampState.ceilingMib} MiB). Workers will clamp runs to ${clampState.ceilingMib} MiB until restarted with --max-memory-limit-bytes.`
+    : null;
   const memoryDescribedBy = [
     memoryBudgetHintId,
     showClampWarning ? memoryClampWarnId : null,
@@ -275,12 +283,17 @@ export function PipelineExecutionLimitsSection({
 
   return (
     <div
+      role="group"
+      aria-labelledby={sectionHeadingId}
       data-testid={testId ?? `${idPrefix}-execution-limits`}
       className="rounded-lg border border-slate-200 bg-white p-3.5 space-y-2.5 flex flex-col justify-between"
     >
       <div className="space-y-2.5">
         <div className="flex items-center justify-between gap-2">
-          <span className="text-[11px] font-bold uppercase tracking-wide text-slate-700">
+          <span
+            id={sectionHeadingId}
+            className="text-[11px] font-bold uppercase tracking-wide text-slate-700"
+          >
             Execution Limits
           </span>
           <span className="text-[11px] text-emerald-700 font-medium">
@@ -383,27 +396,15 @@ export function PipelineExecutionLimitsSection({
                 {workerMemory.telemetryLabel}
               </p>
             )}
-            {workerMemory.telemetryStatus === 'ready' && showClampWarning && (
-              <div
-                id={memoryClampWarnId}
-                role="status"
-                data-testid={`${idPrefix}-memory-clamp-warning`}
-                className="flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-900 leading-snug"
-              >
-                <TriangleExclamationPoint
-                  className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600"
-                  aria-hidden="true"
-                />
-                <span>
-                  Exceeds active worker ceiling ({clampState.ceilingMib} MiB). Workers will clamp
-                  runs to {clampState.ceilingMib} MiB until restarted with{' '}
-                  <code className="font-mono text-[10px] rounded bg-amber-100/80 px-1 py-0.5">
-                    --max-memory-limit-bytes
-                  </code>
-                  .
-                </span>
-              </div>
-            )}
+            <LiveStatusRegion
+              id={memoryClampWarnId}
+              message={clampWarningMessage}
+              tone="warning"
+              variant="compact"
+              bannerTestId={`${idPrefix}-memory-clamp-warning`}
+              testId={`${idPrefix}-memory-clamp-status`}
+              className="w-full text-[11px] font-normal leading-snug"
+            />
           </div>
 
           <label className="flex flex-col justify-between gap-1">
