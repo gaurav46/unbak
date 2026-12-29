@@ -59,6 +59,7 @@ import { ActionGuardrailField } from './ActionGuardrailField';
 import { diffPathRules } from '../lib/policyDiff';
 import {
   formatLowerEnvBlockedHint,
+  getContinuousTransformValidationError,
   getLowerEnvForbiddenActionReason,
   getLowerEnvForbiddenActions,
   getLowerEnvRecommendedSafeAction,
@@ -1229,12 +1230,20 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   );
   const hasInvalidFindAndReplace = findAndReplaceValidationError !== null;
 
+  const continuousValidationError = getContinuousTransformValidationError(
+    effectiveRule.action,
+    params,
+    { isLowerEnvPhiDirect },
+  );
+  const hasInvalidContinuous = continuousValidationError !== null;
+
   const isApplyOverrideDisabled =
     !draftPredicate.trim() ||
     hasActiveLinkGroupError ||
     hasInvalidTemplate ||
     hasInvalidNumeric ||
     hasInvalidFindAndReplace ||
+    hasInvalidContinuous ||
     (!isTemplateAction &&
       !isNumericAction &&
       canPreview &&
@@ -1261,6 +1270,11 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     if (hasInvalidFindAndReplace) {
       setPredicateError(null);
       setOverrideError(findAndReplaceValidationError);
+      return;
+    }
+    if (hasInvalidContinuous) {
+      setPredicateError(null);
+      setOverrideError(continuousValidationError);
       return;
     }
     if (
@@ -1336,6 +1350,11 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     if (hasInvalidFindAndReplace) {
       setPresetNameError(null);
       setPresetError(findAndReplaceValidationError);
+      return;
+    }
+    if (hasInvalidContinuous) {
+      setPresetNameError(null);
+      setPresetError(continuousValidationError);
       return;
     }
     const resolvedParams = resolvePendingNumericParams();
@@ -2815,7 +2834,8 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                   hasActiveLinkGroupError ||
                   hasInvalidTemplate ||
                   hasInvalidNumeric ||
-                  hasInvalidFindAndReplace
+                  hasInvalidFindAndReplace ||
+                  hasInvalidContinuous
                 }
                 pending={createPreset.isPending || updatePreset.isPending}
                 pendingLabel="Saving…"

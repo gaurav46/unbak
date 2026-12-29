@@ -2185,4 +2185,89 @@ describe('TransformPresetsScreen', () => {
     });
     expect(await screen.findByRole('button', { name: /Env Host Rewrite/i })).toBeInTheDocument();
   });
+
+  it('blocks saving a continuous DP preset until clip bounds and DP parameters are valid', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'presets');
+    await screen.findByRole('button', { name: /Clinical Patient Token/i });
+
+    // Import a continuous preset so it can be edited in the Presets modal.
+    await user.click(screen.getByRole('button', { name: /import json/i }));
+    const importDialog = await screen.findByRole('dialog');
+    fireEvent.change(within(importDialog).getByLabelText(/preset bundle json/i), {
+      target: {
+        value: JSON.stringify({
+          schema_version: 1,
+          presets: [
+            {
+              name: 'Income DP Continuous',
+              description: 'Continuous salary synthesis',
+              action: 'continuous',
+              key_name: null,
+              transform_params: null,
+            },
+          ],
+        }),
+      },
+    });
+    await user.click(within(importDialog).getByRole('button', { name: /import presets/i }));
+    expect(await within(importDialog).findByText(/1 created/i)).toBeInTheDocument();
+    await user.click(within(importDialog).getByRole('button', { name: /^close$/i }));
+
+    await user.click(await screen.findByRole('button', { name: /Income DP Continuous/i }));
+    const inspector = screen.getByRole('complementary', {
+      name: /preset details and usage audit/i,
+    });
+    await user.click(within(inspector).getByRole('button', { name: /^edit$/i }));
+
+    const dialog = await screen.findByRole('dialog', { name: /edit transform preset/i });
+    const submitBtn = within(dialog).getByRole('button', { name: /save changes/i });
+    const dpSwitch = within(dialog).getByRole('switch', { name: /differential privacy/i });
+
+    // Without DP enabled and without inverted bounds, saving is allowed.
+    expect(submitBtn).toBeEnabled();
+
+    // Enabling DP without min/max clip bounds disables submission immediately.
+    await user.click(dpSwitch);
+    expect(
+      within(dialog).getByText(
+        /differential privacy requires finite min clip and max clip bounds/i,
+      ),
+    ).toBeInTheDocument();
+    expect(submitBtn).toBeDisabled();
+
+    const epsilonInput = within(dialog).getByLabelText(/^epsilon$/i);
+    const minPartInput = within(dialog).getByLabelText(/^min partition size$/i);
+    const minClipInput = within(dialog).getByLabelText(/^min clip$/i);
+    const maxClipInput = within(dialog).getByLabelText(/^max clip$/i);
+
+    // Inverted clip bounds keep submission disabled.
+    fireEvent.change(minClipInput, { target: { value: '100' } });
+    fireEvent.change(maxClipInput, { target: { value: '50' } });
+    expect(submitBtn).toBeDisabled();
+
+    // Valid clip bounds with out-of-range epsilon keep submission disabled.
+    fireEvent.change(maxClipInput, { target: { value: '500' } });
+    expect(submitBtn).toBeEnabled();
+    fireEvent.change(epsilonInput, { target: { value: '15' } });
+    expect(submitBtn).toBeDisabled();
+
+    // Valid epsilon with out-of-range min_partition_size keeps submission disabled.
+    fireEvent.change(epsilonInput, { target: { value: '1.5' } });
+    expect(submitBtn).toBeEnabled();
+    fireEvent.change(minPartInput, { target: { value: '1' } });
+    expect(submitBtn).toBeDisabled();
+
+    // Valid general DP values re-enable and save the preset cleanly.
+    fireEvent.change(minPartInput, { target: { value: '10' } });
+    expect(submitBtn).toBeEnabled();
+    await user.click(submitBtn);
+
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('dialog', { name: /edit transform preset/i }),
+      ).not.toBeInTheDocument();
+    });
+    expect(within(inspector).getByText(/epsilon=1\.5/i)).toBeInTheDocument();
+  });
 });

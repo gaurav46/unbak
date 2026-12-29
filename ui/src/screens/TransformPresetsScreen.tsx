@@ -77,6 +77,7 @@ import { VirtualizedList } from '../components/VirtualizedList';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useCurrentUser, useSession } from '../context/SessionContext';
 import { formatTimestamp } from '../lib/format';
+import { getContinuousTransformValidationError } from '../lib/lowerEnvGuardrails';
 import { POLICY_COLUMN_ACTIONS } from '../lib/policyJson';
 import { isModifiedClick, serializeRoute, type AppRoute } from '../lib/router';
 import { buildDefaultScreenAction } from '../lib/screenAccess';
@@ -821,6 +822,9 @@ export function TransformPresetsScreen({
   const findAndReplaceValidationError = getFindAndReplaceValidationError(draftAction, draftParams);
   const hasInvalidFindAndReplace = findAndReplaceValidationError !== null;
 
+  const continuousValidationError = getContinuousTransformValidationError(draftAction, draftParams);
+  const hasInvalidContinuous = continuousValidationError !== null;
+
   const handleSubmitEditor = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (createPreset.isPending || updatePreset.isPending) return;
@@ -838,6 +842,10 @@ export function TransformPresetsScreen({
     }
     if (hasInvalidFindAndReplace) {
       setEditorSubmitError(findAndReplaceValidationError);
+      return;
+    }
+    if (hasInvalidContinuous) {
+      setEditorSubmitError(continuousValidationError);
       return;
     }
     const flushedParams =
@@ -1804,7 +1812,7 @@ export function TransformPresetsScreen({
             </OutlinedButton>
             <ActionButton
               type="submit"
-              disabled={hasInvalidFindAndReplace}
+              disabled={hasInvalidFindAndReplace || hasInvalidContinuous}
               pending={editorPending}
               pendingLabel="Saving…"
               preserveFocusWhenPending
