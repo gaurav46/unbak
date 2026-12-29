@@ -261,10 +261,15 @@ directory for local `mssql-bak` backup files; fails closed if omitted), `--kek-f
 for unwrapping KEK-protected credentials during worker-side probes; falls back to `UNBAK_KEK_FILE`
 when unset), `--allow-private-probe-networks` (allows worker-side probes to reach RFC 1918, CGNAT,
 and IPv6 ULA private networks while keeping loopback, link-local, and cloud metadata addresses
-blocked), and `--allow-loopback-probes` (dev-only: allows worker-side probes to reach `127.0.0.0/8`,
+blocked), `--allow-loopback-probes` (dev-only: allows worker-side probes to reach `127.0.0.0/8`,
 `::1`, and `localhost` when running natively against local services; pair with
-`unbak-server --probe-allow-loopback` and never enable in production). `unbak-worker` defaults logging to `unbak_worker=info,warn`
-(overridable via `RUST_LOG`). Workers never open an inbound port. The
+`unbak-server --probe-allow-loopback` and never enable in production), and `--metrics-bind`
+(optional socket address such as `127.0.0.1:9464` for a dedicated Prometheus `/metrics` listener;
+disabled by default, falls back to `UNBAK_METRICS_BIND` when omitted, treating blank values as
+unset and failing closed on non-UTF-8 or invalid socket addresses). `unbak-worker` defaults logging
+to `unbak_worker=info,warn` (overridable via `RUST_LOG`). Workers open no inbound port by default
+(only the opt-in Prometheus `/metrics` listener when `--metrics-bind` or `UNBAK_METRICS_BIND` is
+configured). The
 standalone binary's partition handler is still a no-op (it acknowledges leased partitions without
 writing data); the real decode → de-id → sink path is exercised by the end-to-end tests in
 `crates/unbak-worker/tests/`.
