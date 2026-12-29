@@ -987,6 +987,9 @@ impl WorkerRunner {
             schema
                 .fields()
                 .iter()
+                .filter(|field| {
+                    !unbak_core::DESTINATION_METADATA_COLUMNS.contains(&field.name().as_str())
+                })
                 .map(|field| {
                     let dest_col = field.name().clone();
                     let source_col = field
