@@ -1,4 +1,4 @@
-import type { SecretUsageRef } from '../api/types';
+import type { SecretStorageBackend, SecretUsageRef } from '../api/types';
 
 export interface SecretPurposeMetadata {
   readonly value: string;
@@ -333,4 +333,95 @@ export function getSecretEditImpactCopy(
     usageSummary,
     detail: metadata?.activeImpact ?? DEFAULT_ACTIVE_IMPACT,
   };
+}
+
+export interface SecretBackendMetadata {
+  readonly value: SecretStorageBackend;
+  readonly label: string;
+  readonly shortLabel: string;
+  readonly badgeClass: string;
+  readonly refPlaceholder: string;
+  readonly refHelper: string;
+}
+
+export const EXTERNAL_SECRET_BACKENDS = [
+  {
+    value: 'aws_secrets_manager',
+    label: 'AWS Secrets Manager',
+    shortLabel: 'AWS SM',
+    badgeClass: 'bg-amber-50 text-amber-800 border-amber-200',
+    refPlaceholder: 'arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/db-cred',
+    refHelper: 'Enter an AWS Secrets Manager ARN or secret name.',
+  },
+  {
+    value: 'gcp_secret_manager',
+    label: 'Google Cloud Secret Manager',
+    shortLabel: 'GCP SM',
+    badgeClass: 'bg-sky-50 text-sky-800 border-sky-200',
+    refPlaceholder: 'projects/my-project/secrets/prod-db-cred/versions/latest',
+    refHelper: 'Enter a GCP Secret Manager resource path (projects/.../secrets/...).',
+  },
+  {
+    value: 'azure_key_vault',
+    label: 'Azure Key Vault',
+    shortLabel: 'Azure KV',
+    badgeClass: 'bg-blue-50 text-blue-800 border-blue-200',
+    refPlaceholder: 'https://my-vault.vault.azure.net/secrets/prod-db-cred',
+    refHelper: 'Enter an Azure Key Vault secret URL or <vault>/<secret>[/<version>].',
+  },
+  {
+    value: 'hashicorp_vault',
+    label: 'HashiCorp Vault',
+    shortLabel: 'Vault',
+    badgeClass: 'bg-violet-50 text-violet-800 border-violet-200',
+    refPlaceholder: 'secret/data/unbak/prod-db-cred#password',
+    refHelper: 'Enter a Vault KV path (<mount>/<path>[#<field>]).',
+  },
+] as const satisfies readonly SecretBackendMetadata[];
+
+export const INTERNAL_ENVELOPE_BACKEND: SecretBackendMetadata = {
+  value: 'internal_envelope',
+  label: 'Internal Envelope',
+  shortLabel: 'Internal Envelope',
+  badgeClass: 'bg-slate-100 text-slate-700 border-slate-200',
+  refPlaceholder: '',
+  refHelper: 'Envelope-encrypted under UNBAK_KEK_FILE (ADR 0008).',
+};
+
+export const ALL_SECRET_BACKENDS: readonly SecretBackendMetadata[] = [
+  INTERNAL_ENVELOPE_BACKEND,
+  ...EXTERNAL_SECRET_BACKENDS,
+];
+
+const SECRET_BACKEND_BY_VALUE: ReadonlyMap<SecretStorageBackend, SecretBackendMetadata> = new Map(
+  ALL_SECRET_BACKENDS.map((entry) => [entry.value, entry]),
+);
+
+export function isExternalStorageBackend(
+  backend: SecretStorageBackend | undefined | null,
+): boolean {
+  return Boolean(backend && backend !== 'internal_envelope');
+}
+
+export function formatSecretBackendLabel(backend: SecretStorageBackend | undefined | null): string {
+  if (!backend) return INTERNAL_ENVELOPE_BACKEND.label;
+  return SECRET_BACKEND_BY_VALUE.get(backend)?.label ?? backend;
+}
+
+export function getSecretBackendBadgeClass(
+  backend: SecretStorageBackend | undefined | null,
+): string {
+  if (!backend) return INTERNAL_ENVELOPE_BACKEND.badgeClass;
+  return SECRET_BACKEND_BY_VALUE.get(backend)?.badgeClass ?? DEFAULT_BADGE_CLASS;
+}
+
+export function getSecretBackendMetadata(backend: SecretStorageBackend): SecretBackendMetadata {
+  return SECRET_BACKEND_BY_VALUE.get(backend) ?? INTERNAL_ENVELOPE_BACKEND;
+}
+
+export function truncateExternalRef(ref: string, maxLen = 36): string {
+  if (ref.length <= maxLen) return ref;
+  const head = Math.max(12, Math.floor((maxLen - 1) * 0.6));
+  const tail = Math.max(8, maxLen - 1 - head);
+  return `${ref.slice(0, head)}…${ref.slice(-tail)}`;
 }

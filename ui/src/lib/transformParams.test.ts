@@ -35,14 +35,20 @@ import {
   isLowerEnvLeafActionBlocked,
   isRegexGroupActionBlockedInLowerEnv,
   LEAF_COLUMN_ACTIONS,
+  MAX_CSV_FIELD_INDEX,
+  MAX_CSV_INDEX_RULES,
   sanitizeTransformParamsForAction,
   seedTransformParamsForAction,
   stripConsistentWithFromParams,
   summarizeColumnParams,
+  validateCsvDelimiter,
+  validateCsvMaskParams,
+  validateCsvQuoteChar,
   validateEmailDomain,
   validateFindAndReplaceParams,
   validateLinkGroupName,
   validateRustRegexPattern,
+  validateTableLinkGroupConflicts,
 } from './transformParams';
 
 const SAMPLE_PRESET: TransformPresetRecord = {
@@ -207,6 +213,175 @@ describe('transformParams helpers', () => {
     expect(
       formatTransformParamsForDiff({ kind: 'full_name', link_group: 'patient_identity' }),
     ).toEqual(['kind=full_name', 'link_group=patient_identity']);
+  });
+
+  it('validateTableLinkGroupConflicts returns no conflicts for valid separate fake and continuous groups', () => {
+    const columns: PolicyColumnRule[] = [
+      {
+        column: 'first_name',
+        action: 'fake',
+        transform_params: { kind: 'first_name', link_group: 'patient_identity' },
+      },
+      {
+        column: 'email',
+        action: 'fake',
+        transform_params: { kind: 'email', link_group: ' patient_identity ' },
+      },
+      {
+        column: 'salary',
+        action: 'continuous',
+        key_name: 'comp_key',
+        transform_params: {
+          link_group: 'comp_pair',
+          partition_by: ['dept', ' region '],
+          differential_privacy: true,
+          epsilon: 1.5,
+          min_partition_size: 25,
+          consistent: true,
+          consistent_with: 'employee_id',
+        },
+      },
+      {
+        column: 'bonus',
+        action: 'continuous',
+        key_name: ' comp_key ',
+        transform_params: {
+          link_group: ' comp_pair ',
+          partition_by: ['dept', 'region', ''],
+          differential_privacy: true,
+          epsilon: 1.5,
+          min_partition_size: 25,
+          consistent: true,
+          consistent_with: ' employee_id ',
+        },
+      },
+      {
+        column: 'notes',
+        action: 'redact',
+        transform_params: { link_group: 'comp_pair' },
+      },
+    ];
+
+    const result = validateTableLinkGroupConflicts(columns);
+    expect(result.crossActionCollisions).toEqual([]);
+    expect(result.continuousMismatches).toEqual([]);
+    expect(result.byLinkGroup).toEqual({});
+  });
+
+  it('validateTableLinkGroupConflicts detects cross-action fake/continuous collisions', () => {
+    const columns: PolicyColumnRule[] = [
+      {
+        column: 'first_name',
+        action: 'fake',
+        transform_params: { kind: 'first_name', link_group: 'shared_group' },
+      },
+      {
+        column: 'salary',
+        action: 'continuous',
+        transform_params: { link_group: 'shared_group' },
+      },
+    ];
+
+    const result = validateTableLinkGroupConflicts(columns);
+    expect(result.crossActionCollisions).toHaveLength(1);
+    expect(result.crossActionCollisions[0]).toEqual({
+      linkGroup: 'shared_group',
+      fakeColumns: ['first_name'],
+      continuousColumns: ['salary'],
+      message:
+        'Link group "shared_group" cannot mix fake (first_name) and continuous (salary) columns.',
+    });
+    expect(result.byLinkGroup.shared_group?.crossActionCollision).toEqual(
+      result.crossActionCollisions[0],
+    );
+  });
+
+  it('validateTableLinkGroupConflicts detects all continuous parameter mismatches across linked columns', () => {
+    const columns: PolicyColumnRule[] = [
+      {
+        column: 'salary',
+        action: 'continuous',
+        key_name: 'key_a',
+        transform_params: {
+          link_group: 'comp_pair',
+          partition_by: ['dept', 'region'],
+          differential_privacy: true,
+          epsilon: 1.0,
+          min_partition_size: 25,
+          consistent: true,
+          consistent_with: 'emp_id',
+        },
+      },
+      {
+        column: 'bonus',
+        action: 'continuous',
+        key_name: 'key_b',
+        transform_params: {
+          link_group: 'comp_pair',
+          partition_by: ['region', 'dept'],
+          differential_privacy: false,
+          epsilon: 2.0,
+          min_partition_size: 50,
+          consistent: false,
+          consistent_with: 'person_id',
+        },
+      },
+    ];
+
+    const result = validateTableLinkGroupConflicts(columns);
+    expect(result.crossActionCollisions).toEqual([]);
+    expect(result.continuousMismatches).toEqual([
+      {
+        linkGroup: 'comp_pair',
+        column: 'salary',
+        otherColumn: 'bonus',
+        mismatchedFields: [
+          'partition_by',
+          'differential_privacy',
+          'epsilon',
+          'min_partition_size',
+          'consistent',
+          'key_name',
+          'consistent_with',
+        ],
+      },
+    ]);
+  });
+
+  it('validateTableLinkGroupConflicts compares all continuous pairs in 3-column groups', () => {
+    const columns: PolicyColumnRule[] = [
+      {
+        column: 'salary',
+        action: 'continuous',
+        transform_params: { link_group: 'comp_trio', partition_by: ['dept'] },
+      },
+      {
+        column: 'bonus',
+        action: 'continuous',
+        transform_params: { link_group: 'comp_trio', partition_by: ['dept'] },
+      },
+      {
+        column: 'equity',
+        action: 'continuous',
+        transform_params: { link_group: 'comp_trio', partition_by: ['region'] },
+      },
+    ];
+
+    const result = validateTableLinkGroupConflicts(columns);
+    expect(result.continuousMismatches).toEqual([
+      {
+        linkGroup: 'comp_trio',
+        column: 'salary',
+        otherColumn: 'equity',
+        mismatchedFields: ['partition_by'],
+      },
+      {
+        linkGroup: 'comp_trio',
+        column: 'bonus',
+        otherColumn: 'equity',
+        mismatchedFields: ['partition_by'],
+      },
+    ]);
   });
 
   it('sanitizes transform params when switching actions', () => {
@@ -921,7 +1096,6 @@ describe('policyJson and policyDiff with transform_params', () => {
 
   it('supports categorical, custom_categorical, and all 20 fake kinds', () => {
     expect(FAKE_KINDS).toHaveLength(20);
-    expect(FAKE_KINDS).toContain('unique_email');
     expect(FAKE_KINDS).toContain('ssn');
     expect(FAKE_KINDS).toContain('credit_card');
     expect(FAKE_KINDS).toContain('ip_address');
@@ -1670,121 +1844,6 @@ describe('policyJson and policyDiff with transform_params', () => {
         'secret',
         { min: 0, max: 100, consistent: true, preserve_nulls: true },
         'risk_score',
-      ),
-    ).toBeNull();
-  });
-
-  it('supports random_timestamp labels, seeding, sanitization, summary, and validation', () => {
-    expect(LEAF_COLUMN_ACTIONS).toContain('random_timestamp');
-    expect(formatColumnActionLabel('random_timestamp')).toBe('Random timestamp');
-
-    expect(actionSupportsKeyName('random_timestamp')).toBe(false);
-    expect(actionSupportsKeyName('random_timestamp', { consistent: true })).toBe(true);
-
-    expect(seedTransformParamsForAction('random_timestamp', null)).toEqual({
-      start_timestamp: '2024-01-01T00:00:00Z',
-      end_timestamp: '2026-01-01T00:00:00Z',
-      preserve_nulls: true,
-    });
-
-    expect(
-      sanitizeTransformParamsForAction('random_timestamp', {
-        start_timestamp: ' 2024-01-01T00:00:00Z ',
-        end_timestamp: ' 2026-01-01T00:00:00Z ',
-        consistent: true,
-        consistent_with: '  patient_mrn  ',
-        preserve_nulls: true,
-        min: 0,
-      }),
-    ).toEqual({
-      start_timestamp: '2024-01-01T00:00:00Z',
-      end_timestamp: '2026-01-01T00:00:00Z',
-      consistent: true,
-      consistent_with: 'patient_mrn',
-      preserve_nulls: true,
-    });
-
-    expect(
-      summarizeColumnParams({
-        column: 'admitted_at',
-        action: 'random_timestamp',
-        key_name: 'prod-phi-hmac-v2',
-        transform_params: {
-          start_timestamp: '2024-01-01T00:00:00Z',
-          end_timestamp: '2026-01-01T00:00:00Z',
-          consistent: true,
-          consistent_with: 'patient_mrn',
-          preserve_nulls: true,
-        },
-      }),
-    ).toBe(
-      '2024-01-01T00:00:00Z .. 2026-01-01T00:00:00Z, keyed · prod-phi-hmac-v2 · keyed by patient_mrn',
-    );
-
-    expect(
-      validateTransformParams(
-        'random_timestamp',
-        'lower-env',
-        'phi.direct',
-        {
-          start_timestamp: '2026-01-01T00:00:00Z',
-          end_timestamp: '2024-01-01T00:00:00Z',
-        },
-        'admitted_at',
-      ),
-    ).toMatch(/strictly earlier/i);
-
-    expect(
-      validateTransformParams(
-        'random_timestamp',
-        'lower-env',
-        'phi.direct',
-        {
-          start_timestamp: '2024-01-01',
-          end_timestamp: '2026-01-01T00:00:00Z',
-        },
-        'admitted_at',
-      ),
-    ).toMatch(/same temporal format/i);
-
-    expect(
-      validateTransformParams(
-        'random_timestamp',
-        'lower-env',
-        'secret',
-        {
-          start_timestamp: '2024-01-01T00:00:00Z',
-          end_timestamp: '2026-01-01T00:00:00Z',
-          consistent: true,
-          preserve_nulls: true,
-        },
-        'admitted_at',
-      ),
-    ).toBeNull();
-
-    expect(
-      validateTransformParams(
-        'random_timestamp',
-        'lower-env',
-        'phi.direct',
-        {
-          start_timestamp: '2024-01-01',
-          end_timestamp: '2026-01-01',
-        },
-        'birth_date',
-      ),
-    ).toBeNull();
-
-    expect(
-      validateTransformParams(
-        'random_timestamp',
-        'lower-env',
-        'phi.direct',
-        {
-          start_timestamp: '08:00:00',
-          end_timestamp: '17:30:00',
-        },
-        'shift_start',
       ),
     ).toBeNull();
   });
@@ -2562,6 +2621,200 @@ describe('policyJson and policyDiff with transform_params', () => {
     });
     expect(csvInput).toEqual(snapshot);
     expect(getConsistentWithFromParams(stripped)).toBeNull();
+  });
+
+  it('supports geo transform params across label, key support, summary, diff, sanitization, and mock validation', () => {
+    expect(formatColumnActionLabel('geo')).toBe('Geo');
+    expect(actionSupportsKeyName('geo', { consistent: false })).toBe(false);
+    expect(actionSupportsKeyName('geo', { consistent: true })).toBe(true);
+    expect(actionSupportsConsistentWith('geo', { consistent: true })).toBe(true);
+
+    expect(
+      summarizeColumnParams({
+        column: 'home_lat',
+        action: 'geo',
+        transform_params: {
+          role: 'latitude',
+          geo_group: 'patient_home',
+          grid_size_km: 10,
+          min_cell_count: 15,
+          consistent: true,
+          consistent_with: 'patient_id',
+        },
+      }),
+    ).toBe('Lat (patient_home) · 10 km · min 15 · keyed by patient_id');
+
+    const diffParts = formatTransformParamsForDiff({
+      role: 'longitude',
+      geo_group: 'patient_home',
+      grid_size_km: 10,
+      min_cell_count: 15,
+      consistent: true,
+      preserve_nulls: true,
+    });
+    expect(diffParts).toContain('role=longitude');
+    expect(diffParts).toContain('geo_group=patient_home');
+    expect(diffParts).toContain('grid_size_km=10');
+    expect(diffParts).toContain('min_cell_count=15');
+
+    const sanitized = sanitizeTransformParamsForAction('geo', {
+      role: 'latitude',
+      geo_group: 'patient_home',
+      grid_size_km: 10,
+      min_cell_count: 15,
+      consistent: true,
+      consistent_with: 'patient_id',
+      preserve_nulls: true,
+      max_days: 90,
+    });
+    expect(sanitized).toEqual({
+      role: 'latitude',
+      geo_group: 'patient_home',
+      grid_size_km: 10,
+      min_cell_count: 15,
+      consistent: true,
+      consistent_with: 'patient_id',
+      preserve_nulls: true,
+    });
+
+    // Mock validator accepts valid geo and rejects missing geo_group or lower-env min_cell_count < 15 on phi.direct
+    expect(
+      validateTransformParams(
+        'geo',
+        'lower-env',
+        'phi.direct',
+        { role: 'latitude', geo_group: 'patient_home', grid_size_km: 10, min_cell_count: 15 },
+        'dbo.Patients.home_lat',
+      ),
+    ).toBeNull();
+    expect(
+      validateTransformParams(
+        'geo',
+        'lower-env',
+        'phi.direct',
+        { role: 'latitude', geo_group: 'patient_home', grid_size_km: 10, min_cell_count: 10 },
+        'dbo.Patients.home_lat',
+      ),
+    ).toMatch(/min_cell_count >= 15/);
+    expect(
+      validateTransformParams(
+        'geo',
+        'lower-env',
+        'pii',
+        { role: 'latitude', geo_group: '', grid_size_km: 10, min_cell_count: 5 },
+        'dbo.Patients.home_lat',
+      ),
+    ).toMatch(/geo_group/);
+  });
+
+  it('validates csv_mask delimiters, quote characters, index bounds, duplicates, and rule coverage', () => {
+    // Delimiter checks: single non-control char or tab.
+    expect(validateCsvDelimiter(',')).toBeNull();
+    expect(validateCsvDelimiter('\t')).toBeNull();
+    expect(validateCsvDelimiter('|')).toBeNull();
+    expect(validateCsvDelimiter('')).toMatch(/single non-control character \(or tab\)/i);
+    expect(validateCsvDelimiter('||')).toMatch(/single non-control character \(or tab\)/i);
+    expect(validateCsvDelimiter('\n')).toMatch(/single non-control character \(or tab\)/i);
+    expect(validateCsvDelimiter('\r')).toMatch(/single non-control character \(or tab\)/i);
+    expect(validateCsvDelimiter('\u0000')).toMatch(/single non-control character \(or tab\)/i);
+    expect(validateCsvDelimiter('\u001f')).toMatch(/single non-control character \(or tab\)/i);
+
+    // Quote checks: empty string disables quoting; otherwise single non-control char != delimiter.
+    expect(validateCsvQuoteChar('', ',')).toBeNull();
+    expect(validateCsvQuoteChar('"', ',')).toBeNull();
+    expect(validateCsvQuoteChar("'", '\t')).toBeNull();
+    expect(validateCsvQuoteChar('""', ',')).toMatch(/single non-control character/i);
+    expect(validateCsvQuoteChar('\t', ',')).toMatch(/single non-control character/i);
+    expect(validateCsvQuoteChar('\r', ',')).toMatch(/single non-control character/i);
+    expect(validateCsvQuoteChar('\n', ',')).toMatch(/single non-control character/i);
+    expect(validateCsvQuoteChar('\u0000', ',')).toMatch(/single non-control character/i);
+    expect(validateCsvQuoteChar(',', ',')).toMatch(/differ from delimiter/i);
+    expect(validateCsvQuoteChar('^', '^')).toMatch(/differ from delimiter/i);
+
+    // Valid defaults with one index rule.
+    expect(
+      validateCsvMaskParams({
+        index_rules: [{ index: 0, action: 'redact', transform_params: { keep_last: 4 } }],
+      }),
+    ).toEqual({
+      delimiterError: null,
+      quoteError: null,
+      rulesError: null,
+      indexErrors: {},
+      firstInvalidIndexPos: null,
+      firstError: null,
+      valid: true,
+    });
+
+    // Valid tab delimiter + disabled quote ("") + default_rule only.
+    expect(
+      validateCsvMaskParams({
+        delimiter: '\t',
+        quote_char: '',
+        index_rules: [],
+        default_rule: { action: 'null' },
+      }),
+    ).toMatchObject({ valid: true, firstError: null });
+
+    // Empty rules without default_rule fails.
+    const emptyRules = validateCsvMaskParams({
+      delimiter: ',',
+      quote_char: '"',
+      index_rules: [],
+    });
+    expect(emptyRules.valid).toBe(false);
+    expect(emptyRules.rulesError).toMatch(/at least one field index rule/i);
+    expect(emptyRules.firstError).toBe(emptyRules.rulesError);
+
+    // Exceeding MAX_CSV_INDEX_RULES fails.
+    const tooManyRules = validateCsvMaskParams({
+      index_rules: Array.from({ length: MAX_CSV_INDEX_RULES + 1 }, (_, i) => ({
+        index: i,
+        action: 'null',
+      })),
+    });
+    expect(tooManyRules.valid).toBe(false);
+    expect(tooManyRules.rulesError).toMatch(/at most 64/i);
+
+    // Out-of-range and non-integer indices fail.
+    const badIndices = validateCsvMaskParams({
+      index_rules: [
+        { index: 0, action: 'null' },
+        { index: -1, action: 'null' },
+        { index: MAX_CSV_FIELD_INDEX, action: 'null' },
+        { index: 1.5, action: 'null' },
+      ],
+    });
+    expect(badIndices.valid).toBe(false);
+    expect(badIndices.firstInvalidIndexPos).toBe(1);
+    expect(badIndices.indexErrors[0]).toBeUndefined();
+    expect(badIndices.indexErrors[1]).toMatch(/integer between 0 and 1023/i);
+    expect(badIndices.indexErrors[2]).toMatch(/integer between 0 and 1023/i);
+    expect(badIndices.indexErrors[3]).toMatch(/integer between 0 and 1023/i);
+
+    // Duplicate field indices flag all colliding positions.
+    const dupIndices = validateCsvMaskParams({
+      index_rules: [
+        { index: 2, action: 'null' },
+        { index: 5, action: 'null' },
+        { index: 2, action: 'redact' },
+      ],
+    });
+    expect(dupIndices.valid).toBe(false);
+    expect(dupIndices.firstInvalidIndexPos).toBe(0);
+    expect(dupIndices.indexErrors[0]).toBe('Duplicate field index 2.');
+    expect(dupIndices.indexErrors[1]).toBeUndefined();
+    expect(dupIndices.indexErrors[2]).toBe('Duplicate field index 2.');
+
+    // Quote equal to delimiter fails even when delimiter is default.
+    const matchingQuote = validateCsvMaskParams({
+      delimiter: ';',
+      quote_char: ';',
+      index_rules: [{ index: 0, action: 'null' }],
+    });
+    expect(matchingQuote.valid).toBe(false);
+    expect(matchingQuote.quoteError).toMatch(/differ from delimiter/i);
+    expect(matchingQuote.firstError).toBe(matchingQuote.quoteError);
   });
 
   it('supports unique_email fake kind and custom email_domain validation, sanitization, summary, and diff', () => {

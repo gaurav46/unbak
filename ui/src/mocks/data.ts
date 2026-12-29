@@ -260,6 +260,14 @@ export const PERMISSION_CATALOG: readonly PermissionInfo[] = [
       'Configure outbound Slack and HTTPS webhook alert channels, send test notifications, and inspect delivery logs.',
     high_risk: false,
   },
+  {
+    permission: 'system:settings_manage',
+    category: 'Administration',
+    label: 'Manage System Settings',
+    description:
+      'Update and reset live-reloadable server runtime environment settings without restarting the control plane.',
+    high_risk: true,
+  },
 ];
 
 const PERMISSION_ORDER = new Map<Permission, number>(
@@ -293,6 +301,7 @@ function createInitialRoles(): RoleRecord[] {
         'users:manage',
         'roles:manage',
         'notifications:manage',
+        'system:settings_manage',
       ],
       user_count: 1,
       created_at: created,
@@ -704,6 +713,8 @@ function initialSecrets(): SecretRef[] {
       id: SECRET_PATIENT_TOKEN,
       name: 'patient-token-key',
       purpose: 'tokenization',
+      storage_backend: 'internal_envelope',
+      external_ref: null,
       kek_id: 'kek-primary-2026',
       algorithm: 'AES-256-GCM',
       version: 1,
@@ -716,6 +727,8 @@ function initialSecrets(): SecretRef[] {
       id: SECRET_MEMBER_TOKEN,
       name: 'member-token-key',
       purpose: 'tokenization',
+      storage_backend: 'internal_envelope',
+      external_ref: null,
       kek_id: 'kek-primary-2026',
       algorithm: 'AES-256-GCM',
       version: 2,
@@ -728,6 +741,8 @@ function initialSecrets(): SecretRef[] {
       id: SECRET_S3_CLINICAL,
       name: 's3-clinical-backups-cred',
       purpose: 'connection_credential',
+      storage_backend: 'internal_envelope',
+      external_ref: null,
       kek_id: 'kek-primary-2026',
       algorithm: 'AES-256-GCM',
       version: 1,
@@ -740,6 +755,8 @@ function initialSecrets(): SecretRef[] {
       id: SECRET_PG_CLAIMS,
       name: 'pg-claims-readonly-cred',
       purpose: 'connection_credential',
+      storage_backend: 'internal_envelope',
+      external_ref: null,
       kek_id: 'kek-primary-2026',
       algorithm: 'AES-256-GCM',
       version: 1,
@@ -752,6 +769,8 @@ function initialSecrets(): SecretRef[] {
       id: SECRET_CLICKHOUSE_INGEST,
       name: 'clickhouse-ingest-key',
       purpose: 'connection_credential',
+      storage_backend: 'internal_envelope',
+      external_ref: null,
       kek_id: 'kek-primary-2026',
       algorithm: 'AES-256-GCM',
       version: 1,
@@ -764,6 +783,8 @@ function initialSecrets(): SecretRef[] {
       id: SECRET_PAGERDUTY_WEBHOOK,
       name: 'pagerduty-hmac-secret',
       purpose: 'webhook_signing',
+      storage_backend: 'internal_envelope',
+      external_ref: null,
       kek_id: 'kek-primary-2026',
       algorithm: 'AES-256-GCM',
       version: 1,
@@ -1573,6 +1594,11 @@ export function validateTransformParams(
   const hasContinuousOnly = params.epsilon !== undefined || params.min_partition_size !== undefined;
   const hasEventTimestampsOnly =
     params.sequence_group !== undefined || params.sequence_order !== undefined;
+  const hasGeoOnly =
+    params.role !== undefined ||
+    params.geo_group !== undefined ||
+    params.grid_size_km !== undefined ||
+    params.min_cell_count !== undefined;
   const hasCustomCategorical = params.values !== undefined;
   const hasRegexMask =
     params.regex_rules !== undefined ||
@@ -1645,9 +1671,10 @@ export function validateTransformParams(
     action !== 'custom_categorical' &&
     action !== 'random_number' &&
     action !== 'random_timestamp' &&
-    action !== 'event_timestamps'
+    action !== 'event_timestamps' &&
+    action !== 'geo'
   ) {
-    return `${context}: \`consistent\` parameter is only valid for \`character_scramble\`, \`noise\`, \`categorical\`, \`continuous\`, \`custom_categorical\`, \`random_number\`, \`random_timestamp\`, or \`event_timestamps\`, not \`${action}\``;
+    return `${context}: \`consistent\` parameter is only valid for \`character_scramble\`, \`noise\`, \`categorical\`, \`continuous\`, \`custom_categorical\`, \`random_number\`, \`random_timestamp\`, \`event_timestamps\`, or \`geo\`, not \`${action}\``;
   }
   if (hasRegexMask && action !== 'regex_mask') {
     return `${context}: regex_mask parameters (\`regex_rules\`, \`replace_all\`, \`on_no_match\`) are only valid for action \`regex_mask\`, not \`${action}\``;
@@ -1686,9 +1713,10 @@ export function validateTransformParams(
     action !== 'algebraic' &&
     action !== 'cross_table_sum' &&
     action !== 'continuous' &&
-    action !== 'event_timestamps'
+    action !== 'event_timestamps' &&
+    action !== 'geo'
   ) {
-    return `${context}: \`preserve_nulls\` parameter is only valid for \`noise\`, \`constant\`, \`sequential_integer\`, \`random_number\`, \`random_timestamp\`, \`template\`, \`algebraic\`, \`cross_table_sum\`, \`continuous\`, or \`event_timestamps\`, not \`${action}\``;
+    return `${context}: \`preserve_nulls\` parameter is only valid for \`noise\`, \`constant\`, \`sequential_integer\`, \`random_number\`, \`random_timestamp\`, \`template\`, \`algebraic\`, \`cross_table_sum\`, \`continuous\`, \`event_timestamps\`, or \`geo\`, not \`${action}\``;
   }
   if (hasTemplateOnly && action !== 'template') {
     return `${context}: template parameters (\`template\`, \`on_null_reference\`) are only valid for action \`template\`, not \`${action}\``;
@@ -1833,6 +1861,42 @@ export function validateTransformParams(
     }
     if (hasOrder && (!Number.isInteger(params.sequence_order) || params.sequence_order! < 1)) {
       return `${context}: \`event_timestamps\` sequence_order must be an integer >= 1`;
+    }
+  }
+  if (hasGeoOnly && action !== 'geo') {
+    return `${context}: geo parameters (\`role\`, \`geo_group\`, \`grid_size_km\`, \`min_cell_count\`) are only valid for action \`geo\`, not \`${action}\``;
+  }
+  if (action === 'geo') {
+    if (params.role !== 'latitude' && params.role !== 'longitude') {
+      return `${context}: \`geo\` requires \`role\` (\`latitude\` or \`longitude\`)`;
+    }
+    if (!params.geo_group || !params.geo_group.trim()) {
+      return `${context}: \`geo\` requires a non-empty \`geo_group\``;
+    }
+    if (
+      params.grid_size_km !== undefined &&
+      params.grid_size_km !== null &&
+      (!Number.isFinite(params.grid_size_km) ||
+        params.grid_size_km < 0.01 ||
+        params.grid_size_km > 1000)
+    ) {
+      return `${context}: \`geo\` grid_size_km must be between 0.01 and 1000 km`;
+    }
+    if (
+      params.min_cell_count !== undefined &&
+      params.min_cell_count !== null &&
+      (!Number.isInteger(params.min_cell_count) ||
+        params.min_cell_count < 1 ||
+        params.min_cell_count > 100_000)
+    ) {
+      return `${context}: \`geo\` min_cell_count must be an integer between 1 and 100000`;
+    }
+    if (
+      environment === 'lower-env' &&
+      (classification === 'phi.direct' || classification === 'free_text_possible_phi') &&
+      (params.min_cell_count ?? 15) < 15
+    ) {
+      return `${context}: \`geo\` requires min_cell_count >= 15 on ${classification} in lower-env`;
     }
   }
   if (
@@ -2826,6 +2890,7 @@ export function createInitialMockState(): MockState {
       destination_namespace_mode: 'destination_defined',
       destination_namespace_format: null,
       destination_table_prefix: null,
+      include_destination_metadata_columns: false,
       tags: [TAG_CLINICAL, TAG_LOWER_ENV],
       created_by: OPERATOR,
       created_at: '2026-11-19T09:00:00Z',
@@ -2890,6 +2955,7 @@ export function createInitialMockState(): MockState {
       destination_namespace_mode: 'source_defined',
       destination_namespace_format: null,
       destination_table_prefix: null,
+      include_destination_metadata_columns: false,
       tags: [TAG_CLAIMS, TAG_PRODUCTION],
       created_by: OPERATOR,
       created_at: '2026-11-14T09:00:00Z',

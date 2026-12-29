@@ -122,6 +122,7 @@ import type {
   PostJobScriptExecution,
   PostJobScriptInput,
   PqcEncryptedEnvelope,
+  ValidateExternalSecretRefRequest,
   PreviewRow,
   PreviewRowCell,
   PreviewSamplePair,
@@ -150,6 +151,8 @@ import type {
   RunLogLevel,
   RunLogsResponse,
   RunPartition,
+  RuntimeEnvironmentSettingEntry,
+  RuntimeEnvironmentSettingsResponse,
   SecretRef,
   SecretUsageRef,
   SensitivityRecommendationGroup,
@@ -179,6 +182,7 @@ import type {
   UpdatePipelineTagRequest,
   UpdatePolicyRequest,
   UpdateRoleRequest,
+  UpdateRuntimeEnvironmentSettingRequest,
   UpdateSecretRequest,
   UpdateSinkRequest,
   UpdateTransformPresetRequest,
@@ -663,6 +667,270 @@ function createDefaultMockWorkers(): WorkerStatus[] {
 
 let mockWorkers: WorkerStatus[] = createDefaultMockWorkers();
 
+interface MockRuntimeSettingOverride {
+  value: unknown;
+  updated_at: string;
+  updated_by: string | null;
+}
+
+const MAX_MOCK_EXPORT_BYTES = 100 * 1024 * 1024;
+const MAX_MOCK_LONG_POLL_TIMEOUT_SECS = 300;
+
+let mockRuntimeSettingOverrides = new Map<string, MockRuntimeSettingOverride>();
+
+function buildMockRuntimeSettingsResponse(): RuntimeEnvironmentSettingsResponse {
+  const mkLive = (
+    base: Omit<
+      RuntimeEnvironmentSettingEntry,
+      'effective_value' | 'source' | 'reload_mode' | 'updated_at' | 'updated_by'
+    >,
+  ): RuntimeEnvironmentSettingEntry => {
+    const override = mockRuntimeSettingOverrides.get(base.key);
+    if (override) {
+      return {
+        ...base,
+        effective_value: override.value,
+        source: 'override',
+        reload_mode: 'live',
+        updated_at: override.updated_at,
+        updated_by: override.updated_by,
+      };
+    }
+    if (base.startup_value !== null && base.startup_value !== undefined) {
+      return {
+        ...base,
+        effective_value: base.startup_value,
+        source: 'startup',
+        reload_mode: 'live',
+        updated_at: null,
+        updated_by: null,
+      };
+    }
+    return {
+      ...base,
+      effective_value: base.default_value,
+      source: 'default',
+      reload_mode: 'live',
+      updated_at: null,
+      updated_by: null,
+    };
+  };
+
+  const mkStartup = (
+    base: Omit<
+      RuntimeEnvironmentSettingEntry,
+      'effective_value' | 'source' | 'reload_mode' | 'updated_at' | 'updated_by'
+    >,
+  ): RuntimeEnvironmentSettingEntry => ({
+    ...base,
+    effective_value:
+      base.startup_value !== null && base.startup_value !== undefined
+        ? base.startup_value
+        : base.default_value,
+    source: base.startup_value !== null && base.startup_value !== undefined ? 'startup' : 'default',
+    reload_mode: 'restart_only',
+    updated_at: null,
+    updated_by: null,
+  });
+
+  return {
+    settings: [
+      mkLive({
+        key: 'public_url',
+        category: 'security',
+        description:
+          'Canonical public origin used when generating invitation and password-reset email links.',
+        value_type: 'string',
+        dev_only: false,
+        unit: null,
+        default_value: null,
+        startup_value: null,
+      }),
+      mkLive({
+        key: 'probe_allow_private_networks',
+        category: 'network',
+        description:
+          'Allow outbound connection/sink/webhook probes to reach RFC1918 and RFC4193 private network addresses.',
+        value_type: 'boolean',
+        dev_only: false,
+        unit: null,
+        default_value: false,
+        startup_value: null,
+      }),
+      mkLive({
+        key: 'probe_allow_loopback',
+        category: 'network',
+        description:
+          'Allow outbound probes to target loopback (127.0.0.0/8, ::1) addresses. Dev-only; never enable in production.',
+        value_type: 'boolean',
+        dev_only: true,
+        unit: null,
+        default_value: false,
+        startup_value: null,
+      }),
+      mkLive({
+        key: 'audit_export_max_bytes',
+        category: 'audit',
+        description: 'Maximum response payload size in bytes for audit log export downloads.',
+        value_type: 'integer',
+        dev_only: false,
+        unit: 'bytes',
+        default_value: 10_485_760,
+        startup_value: null,
+      }),
+      mkLive({
+        key: 'usage_export_max_bytes',
+        category: 'audit',
+        description: 'Maximum response payload size in bytes for usage report export downloads.',
+        value_type: 'integer',
+        dev_only: false,
+        unit: 'bytes',
+        default_value: 10_485_760,
+        startup_value: null,
+      }),
+      mkLive({
+        key: 'probe_long_poll_timeout_secs',
+        category: 'network',
+        description:
+          'Maximum duration in seconds that worker probe long-poll requests wait before returning.',
+        value_type: 'integer',
+        dev_only: false,
+        unit: 'seconds',
+        default_value: 30,
+        startup_value: null,
+      }),
+      mkStartup({
+        key: 'cors_origins',
+        category: 'security',
+        description: 'Allowed CORS origins bound at router startup (restart required to change).',
+        value_type: 'string_list',
+        dev_only: false,
+        unit: null,
+        default_value: [],
+        startup_value: ['https://console.acme.io'],
+      }),
+      mkStartup({
+        key: 'bind',
+        category: 'network',
+        description:
+          'Socket address that the HTTP listener is bound to (restart required to change).',
+        value_type: 'string',
+        dev_only: false,
+        unit: null,
+        default_value: '0.0.0.0:8080',
+        startup_value: '0.0.0.0:8080',
+      }),
+      mkStartup({
+        key: 'allowed_backup_dir',
+        category: 'security',
+        description:
+          'Filesystem root permitted for local backup files (restart required to change).',
+        value_type: 'string',
+        dev_only: false,
+        unit: null,
+        default_value: null,
+        startup_value: '/var/lib/unbak/backups',
+      }),
+      mkStartup({
+        key: 'request_timeout',
+        category: 'network',
+        description:
+          'HTTP request timeout in seconds bound in router middleware (restart required to change).',
+        value_type: 'integer',
+        dev_only: false,
+        unit: 'seconds',
+        default_value: 30,
+        startup_value: 30,
+      }),
+      mkStartup({
+        key: 'login_request_timeout',
+        category: 'security',
+        description:
+          'HTTP request timeout in seconds for authentication endpoints (restart required to change).',
+        value_type: 'integer',
+        dev_only: false,
+        unit: 'seconds',
+        default_value: 10,
+        startup_value: 10,
+      }),
+    ],
+  };
+}
+
+function validateAndNormalizeMockRuntimeSetting(key: string, raw: unknown): unknown {
+  switch (key) {
+    case 'public_url': {
+      if (raw === null || raw === undefined) return null;
+      if (typeof raw !== 'string') {
+        throw badRequest('public_url must be a string or null');
+      }
+      const trimmed = raw.trim().replace(/\/+$/, '');
+      if (!trimmed) return null;
+      let parsed: URL;
+      try {
+        parsed = new URL(trimmed);
+      } catch {
+        throw badRequest(
+          'public_url must be a valid http:// or https:// origin (for example https://console.example.com)',
+        );
+      }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw badRequest('public_url must use http:// or https://');
+      }
+      if (parsed.username || parsed.password) {
+        throw badRequest('public_url must not contain embedded credentials');
+      }
+      if ((parsed.pathname && parsed.pathname !== '/') || parsed.search || parsed.hash) {
+        throw badRequest('public_url must be an origin without a path, query string, or fragment');
+      }
+      return parsed.origin;
+    }
+    case 'probe_allow_private_networks':
+    case 'probe_allow_loopback': {
+      if (typeof raw === 'boolean') return raw;
+      if (typeof raw === 'string') {
+        const normalized = raw.trim().toLowerCase();
+        if (normalized === 'true') return true;
+        if (normalized === 'false') return false;
+      }
+      throw badRequest(`${key} must be a boolean`);
+    }
+    case 'audit_export_max_bytes':
+    case 'usage_export_max_bytes': {
+      const parsed =
+        typeof raw === 'number'
+          ? raw
+          : typeof raw === 'string' && /^\d+$/.test(raw.trim())
+            ? Number(raw.trim())
+            : Number.NaN;
+      if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_MOCK_EXPORT_BYTES) {
+        throw badRequest(`${key} must be between 1 and ${MAX_MOCK_EXPORT_BYTES} bytes`);
+      }
+      return parsed;
+    }
+    case 'probe_long_poll_timeout_secs': {
+      const parsed =
+        typeof raw === 'number'
+          ? raw
+          : typeof raw === 'string' && /^\d+$/.test(raw.trim())
+            ? Number(raw.trim())
+            : Number.NaN;
+      if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_MOCK_LONG_POLL_TIMEOUT_SECS) {
+        throw badRequest(`${key} must be between 1 and ${MAX_MOCK_LONG_POLL_TIMEOUT_SECS} seconds`);
+      }
+      return parsed;
+    }
+    case 'bind':
+    case 'cors_origins':
+    case 'allowed_backup_dir':
+    case 'request_timeout':
+    case 'login_request_timeout':
+      throw badRequest(`setting \`${key}\` is restart-only and cannot be modified at runtime`);
+    default:
+      throw notFound('runtime_setting', key);
+  }
+}
+
 /**
  * Override the mock worker fleet list in unit tests.
  * @testOnly
@@ -683,6 +951,7 @@ export function resetMockState(): void {
   clearAllMockRunTimers();
   state = createInitialMockState();
   mockWorkers = createDefaultMockWorkers();
+  mockRuntimeSettingOverrides = new Map();
   mockEventSeq = 0;
 }
 
@@ -3261,6 +3530,53 @@ export const handlers: HttpHandler[] = [
     };
   }),
   route('get', '/system/workers', () => mockWorkers.map((w) => ({ ...w }))),
+  route('get', '/system/settings', () => buildMockRuntimeSettingsResponse()),
+  route('put', '/system/settings/{key}', async ({ params, request, caller }) => {
+    requirePermission(caller, 'system:settings_manage');
+    const key = params.key ?? '';
+    const body = await jsonBody<UpdateRuntimeEnvironmentSettingRequest>(request);
+    const normalized = validateAndNormalizeMockRuntimeSetting(key, body.value ?? null);
+    mockRuntimeSettingOverrides.set(key, {
+      value: normalized,
+      updated_at: new Date().toISOString(),
+      updated_by: caller.id,
+    });
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'system.settings.override',
+      resource_kind: 'runtime_setting',
+      resource_id: key,
+      metadata: { key, value: normalized },
+    });
+    const entry = buildMockRuntimeSettingsResponse().settings.find((item) => item.key === key);
+    if (!entry) throw notFound('runtime_setting', key);
+    return entry;
+  }),
+  route('delete', '/system/settings/{key}', async ({ params, caller }) => {
+    requirePermission(caller, 'system:settings_manage');
+    const key = params.key ?? '';
+    const snapshot = buildMockRuntimeSettingsResponse();
+    const entry = snapshot.settings.find((item) => item.key === key);
+    if (!entry) {
+      throw notFound('runtime_setting', key);
+    }
+    if (entry.reload_mode === 'restart_only') {
+      throw badRequest(`setting \`${key}\` is restart-only and cannot be modified at runtime`);
+    }
+    mockRuntimeSettingOverrides.delete(key);
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'system.settings.reset',
+      resource_kind: 'runtime_setting',
+      resource_id: key,
+      metadata: { key },
+    });
+    const updated = buildMockRuntimeSettingsResponse().settings.find((item) => item.key === key);
+    if (!updated) throw notFound('runtime_setting', key);
+    return updated;
+  }),
   route('get', '/auth/tokens', ({ caller }) => {
     const nowMs = Date.now();
     return state.personalTokens
@@ -6021,7 +6337,88 @@ export const handlers: HttpHandler[] = [
   // --- envelope-encrypted keys & secrets (ADR 0008) -------------------------------------------
   route('get', '/keys/metadata', ({ caller }) => {
     requireAnyPermission(caller, ['keys:read', 'keys:manage']);
-    return { active_kek_id: 'kek-primary-2026' };
+    return {
+      active_kek_id: 'kek-primary-2026',
+      external_backends: [
+        {
+          backend: 'aws_secrets_manager' as const,
+          label: 'AWS Secrets Manager',
+          configured: true,
+          healthy: true,
+          message: 'Configured via AWS Secrets Manager (us-east-1)',
+        },
+        {
+          backend: 'gcp_secret_manager' as const,
+          label: 'Google Cloud Secret Manager',
+          configured: false,
+          healthy: false,
+          message: 'Not configured',
+        },
+        {
+          backend: 'azure_key_vault' as const,
+          label: 'Azure Key Vault',
+          configured: false,
+          healthy: false,
+          message: 'Not configured',
+        },
+        {
+          backend: 'hashicorp_vault' as const,
+          label: 'HashiCorp Vault',
+          configured: true,
+          healthy: true,
+          message: 'Configured via HashiCorp Vault KV v2',
+        },
+      ],
+    };
+  }),
+  route('post', '/keys/validate-external-ref', async ({ request, caller }) => {
+    requirePermission(caller, 'keys:manage');
+    const body = await jsonBody<ValidateExternalSecretRefRequest>(request);
+    const backend = body.storage_backend;
+    const ref = body.external_ref?.trim() ?? '';
+    if (backend === 'internal_envelope') {
+      throw validation('storage_backend must be an external secret store backend');
+    }
+    if (!ref || ref.includes(' ')) {
+      return {
+        storage_backend: backend,
+        valid: false,
+        syntax_valid: false,
+        readable: false,
+        message: 'External secret reference must be non-empty and contain no spaces.',
+        hint: 'Check the reference format required by the selected secret manager provider.',
+      };
+    }
+    const isConfigured = backend === 'aws_secrets_manager' || backend === 'hashicorp_vault';
+    if (!isConfigured) {
+      return {
+        storage_backend: backend,
+        valid: false,
+        syntax_valid: true,
+        readable: false,
+        message: `${backend} is not configured on this server`,
+        hint: 'Configure the external secret backend environment variables or Helm values.',
+      };
+    }
+    if (ref.includes('denied')) {
+      return {
+        storage_backend: backend,
+        valid: false,
+        syntax_valid: true,
+        readable: false,
+        message: 'Access denied reading from external secret store',
+        hint: 'Grant read-only secret access to the Unbak workload identity.',
+      };
+    }
+    const label = backend === 'aws_secrets_manager' ? 'AWS Secrets Manager' : 'HashiCorp Vault';
+    return {
+      storage_backend: backend,
+      valid: true,
+      syntax_valid: true,
+      readable: true,
+      message: `Read access verified against ${label} — Unbak can resolve this reference at runtime without storing secret bytes.`,
+      hint: null,
+    };
   }),
   route('get', '/keys', ({ caller }) => {
     requirePermission(caller, 'keys:read');
@@ -6038,45 +6435,71 @@ export const handlers: HttpHandler[] = [
       const body = await jsonBody<CreateSecretRequest>(request);
       const name = body.name?.trim() ?? '';
       const purpose = body.purpose?.trim() ?? '';
-      const kekId = body.kek_id?.trim() || 'kek-primary-2026';
+      const storageBackend = body.storage_backend ?? 'internal_envelope';
+      const externalRef = body.external_ref?.trim() || null;
+      const isExternal = storageBackend !== 'internal_envelope';
+      const kekId = isExternal ? '' : body.kek_id?.trim() || 'kek-primary-2026';
       if (!name || !purpose) {
         throw validation('secret name and purpose must be non-empty');
       }
       const hasPqc = body.pqc_encrypted_secret != null;
       const hasCt = body.ciphertext_hex != null;
       const hasDek = body.wrapped_dek_hex != null;
-      if (hasPqc && (hasCt || hasDek)) {
-        throw validation(
-          'pqc_encrypted_secret cannot be combined with ciphertext_hex or wrapped_dek_hex',
-        );
-      }
-      if (hasCt !== hasDek) {
-        throw validation(
-          'ciphertext_hex and wrapped_dek_hex must either both be provided or both be omitted',
-        );
-      }
-      if (body.pqc_encrypted_secret != null) {
-        const { password: plaintext } = await resolvePasswordInput(
-          `keys.create:${name}:${purpose}`,
-          body.pqc_encrypted_secret,
-          null,
-        );
-        if (!plaintext) {
-          throw validation('decrypted secret value must be non-empty');
+      if (isExternal) {
+        if (['tokenization', 'date_shift', 'fake_seed'].includes(purpose)) {
+          throw validation(
+            `secret purpose \`${purpose}\` must use internal_envelope storage (ADR 0008)`,
+          );
         }
-      }
-      const hexRe = /^[0-9a-fA-F]+$/;
-      if (
-        body.ciphertext_hex != null &&
-        (body.ciphertext_hex.length % 2 !== 0 || !hexRe.test(body.ciphertext_hex))
-      ) {
-        throw validation('invalid hex ciphertext');
-      }
-      if (
-        body.wrapped_dek_hex != null &&
-        (body.wrapped_dek_hex.length % 2 !== 0 || !hexRe.test(body.wrapped_dek_hex))
-      ) {
-        throw validation('invalid hex wrapped_dek');
+        if (hasPqc || hasCt || hasDek) {
+          throw validation(
+            'external secret references cannot include pqc_encrypted_secret, ciphertext_hex, or wrapped_dek_hex',
+          );
+        }
+        if (!externalRef) {
+          throw validation(
+            'external_ref must be provided when storage_backend is an external secret store',
+          );
+        }
+      } else {
+        if (externalRef) {
+          throw validation(
+            'external_ref is only allowed when storage_backend is an external secret store',
+          );
+        }
+        if (hasPqc && (hasCt || hasDek)) {
+          throw validation(
+            'pqc_encrypted_secret cannot be combined with ciphertext_hex or wrapped_dek_hex',
+          );
+        }
+        if (hasCt !== hasDek) {
+          throw validation(
+            'ciphertext_hex and wrapped_dek_hex must either both be provided or both be omitted',
+          );
+        }
+        if (body.pqc_encrypted_secret != null) {
+          const { password: plaintext } = await resolvePasswordInput(
+            `keys.create:${name}:${purpose}`,
+            body.pqc_encrypted_secret,
+            null,
+          );
+          if (!plaintext) {
+            throw validation('decrypted secret value must be non-empty');
+          }
+        }
+        const hexRe = /^[0-9a-fA-F]+$/;
+        if (
+          body.ciphertext_hex != null &&
+          (body.ciphertext_hex.length % 2 !== 0 || !hexRe.test(body.ciphertext_hex))
+        ) {
+          throw validation('invalid hex ciphertext');
+        }
+        if (
+          body.wrapped_dek_hex != null &&
+          (body.wrapped_dek_hex.length % 2 !== 0 || !hexRe.test(body.wrapped_dek_hex))
+        ) {
+          throw validation('invalid hex wrapped_dek');
+        }
       }
       if (state.secrets.some((s) => s.name === name)) {
         throw conflict(`secret "${name}" already exists`);
@@ -6085,8 +6508,10 @@ export const handlers: HttpHandler[] = [
         id: nextMockId(MOCK_ID_KIND.secret),
         name,
         purpose,
+        storage_backend: storageBackend,
+        external_ref: isExternal ? externalRef : null,
         kek_id: kekId,
-        algorithm: 'AES-256-GCM',
+        algorithm: isExternal ? 'EXTERNAL' : 'AES-256-GCM',
         version: 1,
         created_by: caller.id,
         created_at: new Date().toISOString(),
@@ -6126,6 +6551,11 @@ export const handlers: HttpHandler[] = [
     }
     const secret = state.secrets.find((s) => s.id === params.id);
     if (!secret) throw notFound('secret', params.id ?? '');
+    if (secret.storage_backend && secret.storage_backend !== 'internal_envelope') {
+      throw validation(
+        'external secret references are rotated in the external secret store, not via Unbak KEK rotation',
+      );
+    }
     secret.kek_id = body.kek_id.trim();
     secret.version += 1;
     secret.rotated_at = new Date().toISOString();
@@ -8309,6 +8739,80 @@ export const handlers: HttpHandler[] = [
       };
     });
 
+    const geoPreviews: NonNullable<PolicyPreviewResponse['geo_previews']> = [];
+    const geoGroups = new Map<
+      string,
+      {
+        latCol?: PolicyColumnRule;
+        lonCol?: PolicyColumnRule;
+      }
+    >();
+    for (const col of tableRule.columns) {
+      if (col.action !== 'geo') continue;
+      const group = col.transform_params?.geo_group?.trim();
+      if (!group) continue;
+      const entry = geoGroups.get(group) ?? {};
+      if (col.transform_params?.role === 'latitude') entry.latCol = col;
+      if (col.transform_params?.role === 'longitude') entry.lonCol = col;
+      geoGroups.set(group, entry);
+    }
+    for (const [groupName, pair] of geoGroups.entries()) {
+      if (!pair.latCol || !pair.lonCol) continue;
+      const minCell = pair.latCol.transform_params?.min_cell_count ?? 15;
+      const gridKm = pair.latCol.transform_params?.grid_size_km ?? 4.9;
+      const consistent = Boolean(pair.latCol.transform_params?.consistent);
+      const seedPrefix = consistent
+        ? `${policy.id}|${pair.latCol.key_name ?? 'geo-hmac-v1'}|${groupName}|${gridKm}|${minCell}`
+        : `${policy.id}|${groupName}|${gridKm}|${minCell}`;
+      const samplePoints: Array<{
+        lat: number;
+        lon: number;
+        sourceCount: number;
+        targetCount: number;
+        isFallback: boolean;
+      }> = [
+        { lat: 37.7749, lon: -122.4194, sourceCount: 142, targetCount: 142, isFallback: false },
+        {
+          lat: 37.6512,
+          lon: -122.4705,
+          sourceCount: Math.max(1, Math.min(4, minCell - 1)),
+          targetCount: Math.max(38, minCell + 12),
+          isFallback: minCell > 4,
+        },
+        { lat: 37.8044, lon: -122.2712, sourceCount: 96, targetCount: 96, isFallback: false },
+        {
+          lat: 37.5485,
+          lon: -121.9886,
+          sourceCount: Math.max(1, Math.min(7, minCell - 1)),
+          targetCount: Math.max(54, minCell + 20),
+          isFallback: minCell > 7,
+        },
+      ];
+      for (const [idx, pt] of samplePoints.entries()) {
+        const h1 = Number.parseInt(deterministicHex(`${seedPrefix}|lat|${idx}`, 6), 16) / 0xffffff;
+        const h2 = Number.parseInt(deterministicHex(`${seedPrefix}|lon|${idx}`, 6), 16) / 0xffffff;
+        const dLat = (gridKm / 111.32) * (h1 - 0.5);
+        const dLon = (gridKm / (111.32 * Math.cos((pt.lat * Math.PI) / 180))) * (h2 - 0.5);
+        const baseLat = pt.isFallback ? 37.7749 : pt.lat;
+        const baseLon = pt.isFallback ? -122.4194 : pt.lon;
+        geoPreviews.push({
+          geo_group: groupName,
+          lat_column: pair.latCol.column,
+          lon_column: pair.lonCol.column,
+          original_lat: pt.lat.toFixed(6),
+          original_lon: pt.lon.toFixed(6),
+          masked_lat: Math.max(-90, Math.min(90, baseLat + dLat)).toFixed(6),
+          masked_lon: (baseLon + dLon).toFixed(6),
+          source_cell_count: pt.sourceCount,
+          target_cell_count: pt.targetCount,
+          is_fallback: pt.isFallback,
+          cell_status: pt.isFallback
+            ? `Nearest grid fallback (${pt.sourceCount} rows → ${pt.targetCount} rows)`
+            : `Qualifying cell (${pt.targetCount} rows)`,
+        });
+      }
+    }
+
     const response: PolicyPreviewResponse = {
       policy_id: policy.id,
       snapshot_id: snapshotId,
@@ -8319,6 +8823,7 @@ export const handlers: HttpHandler[] = [
       matched_rows: matchedRows,
       rows: previewRows,
       columns: responseColumns,
+      ...(geoPreviews.length > 0 ? { geo_previews: geoPreviews } : {}),
       audit_entry_id: auditEntryId,
     };
     return response;
@@ -10453,6 +10958,7 @@ export const handlers: HttpHandler[] = [
         destination_namespace_mode: pipe.destination_namespace_mode,
         destination_namespace_format: pipe.destination_namespace_format ?? null,
         destination_table_prefix: pipe.destination_table_prefix ?? null,
+        include_destination_metadata_columns: Boolean(pipe.include_destination_metadata_columns),
         tag_ids: (pipe.tags ?? []).map((t) => t.id),
       },
       references: {
@@ -10692,6 +11198,7 @@ export const handlers: HttpHandler[] = [
         destination_namespace_mode: cfg.destination_namespace_mode ?? 'destination_defined',
         destination_namespace_format: cfg.destination_namespace_format ?? null,
         destination_table_prefix: cfg.destination_table_prefix ?? null,
+        include_destination_metadata_columns: Boolean(cfg.include_destination_metadata_columns),
         tags: resolvedTags,
         created_by: existing?.created_by ?? caller.id,
         created_at: existing?.created_at ?? nowIso,
@@ -10963,6 +11470,9 @@ export const handlers: HttpHandler[] = [
         destination_namespace_mode: nextDestMode,
         destination_namespace_format: nextDestMode === 'custom' ? nextDestFormat : null,
         destination_table_prefix: nextDestPrefix,
+        include_destination_metadata_columns:
+          body.include_destination_metadata_columns ??
+          Boolean(source.include_destination_metadata_columns),
         tags: resolveMockPipelineTags(state, body.tag_ids ?? source.tags.map((t) => t.id)),
         created_by: caller.id,
         created_at: new Date().toISOString(),
@@ -11192,6 +11702,7 @@ export const handlers: HttpHandler[] = [
         destination_namespace_mode: destMode,
         destination_namespace_format: destFormat,
         destination_table_prefix: destPrefix,
+        include_destination_metadata_columns: Boolean(body.include_destination_metadata_columns),
         tags: resolveMockPipelineTags(state, body.tag_ids ?? []),
         created_by: caller.id,
         created_at: new Date().toISOString(),
@@ -11539,6 +12050,9 @@ export const handlers: HttpHandler[] = [
     existing.destination_namespace_mode = nextDestMode;
     existing.destination_namespace_format = nextDestMode === 'custom' ? nextDestFormat : null;
     existing.destination_table_prefix = nextDestPrefix;
+    if (body.include_destination_metadata_columns !== undefined) {
+      existing.include_destination_metadata_columns = body.include_destination_metadata_columns;
+    }
     if (body.tag_ids !== undefined) {
       existing.tags = resolveMockPipelineTags(state, body.tag_ids);
     }
@@ -12931,6 +13445,9 @@ export const handlers: HttpHandler[] = [
         destination_namespace_mode: pipeline.destination_namespace_mode,
         destination_namespace_format: pipeline.destination_namespace_format ?? null,
         destination_table_prefix: pipeline.destination_table_prefix ?? null,
+        include_destination_metadata_columns: Boolean(
+          pipeline.include_destination_metadata_columns,
+        ),
         destination_targets: destinationTargets,
         ...(rawSelected !== null ? { selected_tables: [...rawSelected] } : {}),
         policy_tables_total: policyTablesTotal,
@@ -13082,6 +13599,9 @@ export const handlers: HttpHandler[] = [
         destination_namespace_mode: pipeline.destination_namespace_mode,
         destination_namespace_format: pipeline.destination_namespace_format ?? null,
         destination_table_prefix: pipeline.destination_table_prefix ?? null,
+        include_destination_metadata_columns: Boolean(
+          pipeline.include_destination_metadata_columns,
+        ),
         destination_targets: destinationTargets,
         ...(rawSelected !== null ? { selected_tables: [...rawSelected] } : {}),
         policy_tables_total: policyTablesTotal,
@@ -15468,6 +15988,16 @@ function mockTransformSamples(
         const dt = new Date(baseEpochMs + cumulativeMins * 60_000);
         const iso = dt.toISOString().replace('T', ' ').slice(0, 19);
         return { input, output: iso };
+      }
+      case 'geo': {
+        const gridKm = params?.grid_size_km ?? 4.9;
+        const role = params?.role ?? 'latitude';
+        const parsed = Number.parseFloat(input);
+        const base = Number.isFinite(parsed) ? parsed : role === 'latitude' ? 37.7749 : -122.4194;
+        const seed = `${policyId}|${keyName}|${tableRef}|${params?.geo_group ?? column}|${role}|${idx}`;
+        const u = Number.parseInt(deterministicHex(seed, 6), 16) / 0xffffff;
+        const delta = (gridKm / 111.32) * (u - 0.5);
+        return { input, output: (base + delta).toFixed(6) };
       }
       case 'custom_categorical': {
         const entries = params?.values ?? [];

@@ -258,6 +258,13 @@ const NumericRuleDrawer = lazyWithRetry(
     })),
   { id: 'numeric-rule-drawer' },
 );
+const GeoRuleDrawer = lazyWithRetry(
+  () =>
+    import('../components/GeoRuleDrawer').then((m) => ({
+      default: m.GeoRuleDrawer,
+    })),
+  { id: 'geo-rule-drawer' },
+);
 const TransformPresetDrawer = lazyWithRetry(
   () =>
     import('../components/TransformPresetDrawer').then((m) => ({
@@ -3568,6 +3575,31 @@ function PolicyVersionEditor({
     [activeKey, editable, editorViewMode, paramTarget, tableRuleByKey, update],
   );
 
+  const applyParamColumnRulePairPatch = useCallback(
+    (updates: readonly { column: string; patch: Partial<PolicyColumnRule> }[]) => {
+      if (!editable || !paramTarget || updates.length === 0) return;
+      if (editorViewMode !== 'all-columns' && paramTarget.tableKey !== activeKey) return;
+      const targetTable = tableRuleByKey.get(paramTarget.tableKey);
+      if (!targetTable || targetTable.mode === 'preserve_destination') return;
+      const targetTableKey = tableKey(targetTable);
+      const patchByColumn = new Map(updates.map((u) => [u.column, u.patch]));
+      update((tables) =>
+        tables.map((t) =>
+          tableKey(t) === targetTableKey && t.mode !== 'preserve_destination'
+            ? {
+                ...t,
+                columns: t.columns.map((c) => {
+                  const patch = patchByColumn.get(c.column);
+                  return patch ? { ...c, ...patch } : c;
+                }),
+              }
+            : t,
+        ),
+      );
+    },
+    [activeKey, editable, editorViewMode, paramTarget, tableRuleByKey, update],
+  );
+
   const saveDisabledReason = !canAuthor
     ? 'Saving policy versions requires the Data Steward or Admin role.'
     : isArchived
@@ -5312,11 +5344,40 @@ function PolicyVersionEditor({
           </LazyPolicyDialog>
         )}
 
+      {paramRule && activeParamColumn && activeParamColumn.action === 'geo' && (
+        <LazyPolicyDialog
+          loader={GeoRuleDrawer}
+          title="Unable to open Geo rule editor"
+          description="Something went wrong while opening the Geo rule drawer. Your unsaved policy edits are still intact."
+          chunkDescription="The Geo rule drawer could not be loaded after a brief network interruption. Your unsaved policy edits are still intact."
+          loadingLabel="Loading Geo rule editor…"
+          returnFocusRef={paramTriggerRef}
+          onClose={handleCloseParams}
+        >
+          <GeoRuleDrawer
+            key={`${policy.id}:${tableKey(paramRule)}:${activeParamColumn.column}:geo`}
+            policyId={policy.id}
+            snapshotId={snapshot?.id ?? null}
+            environment={policy.environment}
+            tableRule={paramRule}
+            columnRule={activeParamColumn}
+            catalogTable={catalogTableByKey.get(tableKey(paramRule))}
+            catalogClassifications={paramCatalogClassifications}
+            editable={editable && paramRule.mode !== 'preserve_destination'}
+            canPreview={canPreview}
+            onApplyPair={applyParamColumnRulePairPatch}
+            onClose={handleCloseParams}
+            returnFocusRef={paramTriggerRef}
+          />
+        </LazyPolicyDialog>
+      )}
+
       {paramRule &&
         activeParamColumn &&
         activeParamColumn.action !== 'template' &&
         activeParamColumn.action !== 'algebraic' &&
-        activeParamColumn.action !== 'cross_table_sum' && (
+        activeParamColumn.action !== 'cross_table_sum' &&
+        activeParamColumn.action !== 'geo' && (
           <LazyPolicyDialog
             loader={TransformPresetDrawer}
             title="Unable to open Transform parameters"

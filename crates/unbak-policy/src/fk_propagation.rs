@@ -809,6 +809,7 @@ const fn rule_kind_label(rule: &ColumnRule) -> &'static str {
         ColumnRule::Algebraic { .. } => "algebraic",
         ColumnRule::CrossTableSum { .. } => "cross_table_sum",
         ColumnRule::EventTimestamps { .. } => "event_timestamps",
+        ColumnRule::Geo { .. } => "geo",
     }
 }
 

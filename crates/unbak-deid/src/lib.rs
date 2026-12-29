@@ -34,6 +34,7 @@ pub mod error;
 pub mod event_timestamps;
 pub mod fake;
 pub mod find_and_replace;
+pub mod geo;
 pub mod noise;
 mod numeric_clamp;
 mod path_automaton;
@@ -76,10 +77,10 @@ pub use entity::{
     DOMAIN_CATEGORICAL, DOMAIN_CATEGORICAL_DP, DOMAIN_CHAR_SCRAMBLE, DOMAIN_CONTINUOUS,
     DOMAIN_CONTINUOUS_LINKED, DOMAIN_CONTINUOUS_LINKED_REF, DOMAIN_CONTINUOUS_REF,
     DOMAIN_CUSTOM_CATEGORICAL, DOMAIN_DATE_SHIFT, DOMAIN_EVENT_TIMESTAMPS,
-    DOMAIN_EVENT_TIMESTAMPS_REF, DOMAIN_FAKE, DOMAIN_FAKE_LINKED, DOMAIN_FPE, DOMAIN_NOISE,
-    DOMAIN_RANDOM_NUMBER, DOMAIN_RANDOM_NUMBER_REF, DOMAIN_RANDOM_TIMESTAMP,
-    DOMAIN_RANDOM_TIMESTAMP_REF, DOMAIN_TOKENIZE, ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG,
-    EntityLinkMap, hmac_sha256_framed,
+    DOMAIN_EVENT_TIMESTAMPS_REF, DOMAIN_FAKE, DOMAIN_FAKE_LINKED, DOMAIN_FPE, DOMAIN_GEO,
+    DOMAIN_GEO_REF, DOMAIN_NOISE, DOMAIN_RANDOM_NUMBER, DOMAIN_RANDOM_NUMBER_REF,
+    DOMAIN_RANDOM_TIMESTAMP, DOMAIN_RANDOM_TIMESTAMP_REF, DOMAIN_TOKENIZE, ENTITY_KEY_ABSENT_TAG,
+    ENTITY_KEY_PRESENT_TAG, EntityLinkMap, hmac_sha256_framed,
 };
 pub use error::{DeidError, Result};
 pub use event_timestamps::{
@@ -92,6 +93,11 @@ pub use fake::{fake_array_with_link_group, fake_array_with_options};
 pub use fake::{generate_fake, generate_fake_opt};
 pub use find_and_replace::{
     CompiledFindAndReplacePlan, find_and_replace_array, find_and_replace_array_compiled,
+};
+pub use geo::{
+    DEFAULT_GEO_PROFILER_BUDGET_BYTES, GeoCellBounds, GeoCellKey, GeoCellResolution, GeoProfile,
+    GeoProfiler, cell_bounds, cell_key_for_point, clamp_latitude, geo_pair_arrays, haversine_km,
+    wrap_longitude,
 };
 pub use noise::noise_array;
 pub use random_number::random_number_array;

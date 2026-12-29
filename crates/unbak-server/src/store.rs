@@ -68,20 +68,20 @@ use crate::models::{
     RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
     RevokeSessionResponse, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
     RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogMode,
-    RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
-    SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary, SecretRef,
-    SeedSampleDatasetResponse, SetTableWatermarkRequest, SinkPolicyTablesEntry, SinkRecord,
-    SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TableWatermark,
-    TableWatermarkListResponse, TimeoutWatchdogOutcome, TransformParams,
-    TransformPresetExportBundle, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
-    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
-    UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
-    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
-    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UsageExportResult, UsageSummaryResponse,
-    UserInvitation, UserProfile, ValidateInvitationResponse, ValidatePasswordResetResponse,
-    WebhookCustomHeader, WebhookPayloadProperty, WorkerActivityKind, WorkerFleetSummary,
-    WorkerFleetTransition, WorkerMemoryTelemetry, WorkerStatus,
+    RunLogsResponse, RunPartition, RunStatus, RuntimeEnvironmentSettingOverride,
+    ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
+    SchemaChangesSummary, SecretRef, SeedSampleDatasetResponse, SetTableWatermarkRequest,
+    SinkPolicyTablesEntry, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
+    SuggestionStatus, TableWatermark, TableWatermarkListResponse, TimeoutWatchdogOutcome,
+    TransformParams, TransformPresetExportBundle, TransformPresetRecord, TransformPresetUsage,
+    UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
+    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
+    UpdatePipelineScheduleRequest, UpdatePipelineTagRequest, UpdatePolicyRequest,
+    UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest,
+    UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UsageExportResult,
+    UsageSummaryResponse, UserInvitation, UserProfile, ValidateInvitationResponse,
+    ValidatePasswordResetResponse, WebhookCustomHeader, WebhookPayloadProperty, WorkerActivityKind,
+    WorkerFleetSummary, WorkerFleetTransition, WorkerMemoryTelemetry, WorkerStatus,
     WorkspacePipelineHealthSummaryResponse, WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
@@ -2737,6 +2737,17 @@ pub trait MetadataStore: Send + Sync {
     /// Return the server's currently active external KEK identifier (ADR 0008; never key bytes).
     async fn active_kek_id(&self) -> Result<String>;
 
+    /// Return non-sensitive configuration and health status for supported external secret backends.
+    async fn external_secret_backend_statuses(
+        &self,
+    ) -> Result<Vec<crate::models::ExternalBackendHealth>>;
+
+    /// Validate an external secret reference's syntax and read access without exposing plaintext.
+    async fn validate_external_secret_ref(
+        &self,
+        req: crate::models::ValidateExternalSecretRefRequest,
+    ) -> Result<crate::models::ValidateExternalSecretRefResponse>;
+
     /// List envelope-encrypted secret references (never returns plaintext).
     async fn list_secrets(&self) -> Result<Vec<SecretRef>>;
 
@@ -4035,6 +4046,24 @@ pub trait MetadataStore: Send + Sync {
     /// entry.
     async fn clear_smtp_settings(&self, actor: &AuthUser) -> Result<WorkspaceSmtpSettings>;
 
+    /// List all persisted live runtime environment setting overrides keyed by setting name.
+    async fn list_runtime_setting_overrides(
+        &self,
+    ) -> Result<BTreeMap<String, RuntimeEnvironmentSettingOverride>>;
+
+    /// Persist a validated live runtime environment setting override and append an
+    /// `ML-DSA-65`-signed audit entry.
+    async fn upsert_runtime_setting_override(
+        &self,
+        actor: &AuthUser,
+        key: &str,
+        value: serde_json::Value,
+    ) -> Result<RuntimeEnvironmentSettingOverride>;
+
+    /// Delete a persisted live runtime environment setting override (restoring startup/default
+    /// behavior) and append an `ML-DSA-65`-signed audit entry. Returns `true` if an override existed.
+    async fn delete_runtime_setting_override(&self, actor: &AuthUser, key: &str) -> Result<bool>;
+
     /// Validate that `actor` is authorized to bind or reuse `secret_id` for a draft SMTP relay
     /// test targeting `(host, port)` without persisting any changes.
     async fn validate_smtp_secret_binding(
@@ -4160,6 +4189,7 @@ pub(crate) const fn is_lower_env_action_forbidden(
                 | ColumnAction::Categorical
                 | ColumnAction::Continuous
                 | ColumnAction::EventTimestamps
+                | ColumnAction::Geo
                 | ColumnAction::Noise
                 | ColumnAction::FindAndReplace
         ),
@@ -4205,6 +4235,12 @@ pub(crate) fn is_lower_env_action_forbidden_with_params(
             let eps = params.and_then(|p| p.dp_epsilon);
             let min_count = params.and_then(|p| p.dp_min_category_count);
             return !unbak_policy::is_categorical_dp_lower_env_safe(dp, eps, min_count);
+        }
+        if action == ColumnAction::Geo {
+            let min_cell_count = params
+                .and_then(|p| p.min_cell_count)
+                .unwrap_or(unbak_policy::DEFAULT_GEO_MIN_CELL_COUNT);
+            return !unbak_policy::is_lower_env_geo_allowed(min_cell_count);
         }
     }
     false
@@ -4481,6 +4517,7 @@ pub(crate) fn validate_policy_definition_with_lookup(
                     | ColumnAction::RandomTimestamp
                     | ColumnAction::Continuous
                     | ColumnAction::EventTimestamps
+                    | ColumnAction::Geo
             ) && let Some(key) = col.key_name.as_deref()
                 && !key.trim().is_empty()
                 && !action_supports_key_name_with_params(col.action, col.transform_params.as_ref())
@@ -4739,6 +4776,11 @@ pub(crate) fn validate_policy_definition_with_lookup(
                         "row rule override on `{table_key}.{col_name}` cannot use `event_timestamps`; configure `event_timestamps` on the base column rule"
                     )));
                 }
+                if override_action == ColumnAction::Geo {
+                    return Err(ServerError::Validation(format!(
+                        "row rule override on `{table_key}.{col_name}` cannot use `geo`; configure `geo` on the base column rule"
+                    )));
+                }
                 if environment == PolicyEnvironment::LowerEnv
                     && let Some(label) = label_opt
                     && is_lower_env_action_forbidden_with_params(
@@ -4826,6 +4868,7 @@ pub(crate) fn validate_policy_definition_with_lookup(
 
         validate_table_template_dag(table, &table_key, &col_info, environment)?;
         validate_table_event_timestamps(table, &table_key, &col_info, environment)?;
+        validate_table_geo_groups(table, &table_key)?;
     }
 
     if let Some(ref sub) = definition.subsetting {
@@ -5102,6 +5145,135 @@ fn validate_table_template_dag(
 
 /// Validate `event_timestamps` sequence groups, unique `sequence_order` values, and `partition_by`
 /// sibling column rules (including `lower-env` sensitivity guardrails) for `table`.
+fn validate_table_geo_groups(
+    table: &crate::models::PolicyTableRule,
+    table_key: &str,
+) -> Result<()> {
+    type GeoColInfo<'a> = (
+        &'a crate::models::PolicyColumnRule,
+        f64,
+        usize,
+        bool,
+        Option<&'a str>,
+        Option<&'a str>,
+        bool,
+    );
+    struct GeoGroupPair<'a> {
+        lat: Option<GeoColInfo<'a>>,
+        lon: Option<GeoColInfo<'a>>,
+    }
+
+    let mut groups: BTreeMap<String, GeoGroupPair<'_>> = BTreeMap::new();
+    for col in &table.columns {
+        if col.action != ColumnAction::Geo {
+            continue;
+        }
+        let Some(params) = col.transform_params.as_ref() else {
+            return Err(ServerError::Validation(format!(
+                "column `{table_key}.{}` `geo` requires `transform_params` with `role` and `geo_group`",
+                col.column
+            )));
+        };
+        let Some(role) = params.role else {
+            return Err(ServerError::Validation(format!(
+                "column `{table_key}.{}` `geo` requires `role` (`latitude` or `longitude`)",
+                col.column
+            )));
+        };
+        let Some(raw_group) = params.geo_group.as_deref() else {
+            return Err(ServerError::Validation(format!(
+                "column `{table_key}.{}` `geo` requires `geo_group`",
+                col.column
+            )));
+        };
+        let group = unbak_policy::validate_geo_group(raw_group).map_err(|reason| {
+            ServerError::Validation(format!("column `{table_key}.{}` {reason}", col.column))
+        })?;
+        let grid_size_km = params.grid_size_km.map_or(
+            unbak_policy::DEFAULT_GEO_GRID_SIZE_KM,
+            unbak_policy::FiniteF64::get,
+        );
+        let min_cell_count = params
+            .min_cell_count
+            .unwrap_or(unbak_policy::DEFAULT_GEO_MIN_CELL_COUNT);
+        let consistent = params.consistent.unwrap_or(false);
+        let key_name = col
+            .key_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let consistent_with = params
+            .consistent_with
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let preserve_nulls = params.preserve_nulls.unwrap_or(true);
+
+        let entry = groups.entry(group.clone()).or_insert(GeoGroupPair {
+            lat: None,
+            lon: None,
+        });
+        let slot = match role {
+            unbak_policy::GeoRole::Latitude => &mut entry.lat,
+            unbak_policy::GeoRole::Longitude => &mut entry.lon,
+        };
+        if let Some((prev_col, ..)) = slot {
+            return Err(ServerError::Validation(format!(
+                "table `{table_key}` geo_group `{group}` has duplicate `{}` columns `{}` and `{}`",
+                role.as_str(),
+                prev_col.column,
+                col.column
+            )));
+        }
+        *slot = Some((
+            col,
+            grid_size_km,
+            min_cell_count,
+            consistent,
+            key_name,
+            consistent_with,
+            preserve_nulls,
+        ));
+    }
+
+    for (group, pair) in groups {
+        match (pair.lat, pair.lon) {
+            (
+                Some((lat_col, lat_grid, lat_min, lat_cons, lat_key, lat_cw, lat_nulls)),
+                Some((lon_col, lon_grid, lon_min, lon_cons, lon_key, lon_cw, lon_nulls)),
+            ) => {
+                if (lat_grid - lon_grid).abs() > f64::EPSILON
+                    || lat_min != lon_min
+                    || lat_cons != lon_cons
+                    || lat_key != lon_key
+                    || lat_cw != lon_cw
+                    || lat_nulls != lon_nulls
+                {
+                    return Err(ServerError::Validation(format!(
+                        "table `{table_key}` geo_group `{group}` paired columns `{}` and `{}` must have identical `grid_size_km`, `min_cell_count`, `consistent`, `key_name`, `consistent_with`, and `preserve_nulls`",
+                        lat_col.column, lon_col.column
+                    )));
+                }
+            }
+            (Some((lat_col, ..)), None) => {
+                return Err(ServerError::Validation(format!(
+                    "table `{table_key}` geo_group `{group}` has `latitude` column `{}` without a paired `longitude` column",
+                    lat_col.column
+                )));
+            }
+            (None, Some((lon_col, ..))) => {
+                return Err(ServerError::Validation(format!(
+                    "table `{table_key}` geo_group `{group}` has `longitude` column `{}` without a paired `latitude` column",
+                    lon_col.column
+                )));
+            }
+            (None, None) => {}
+        }
+    }
+
+    Ok(())
+}
+
 fn validate_table_event_timestamps(
     table: &crate::models::PolicyTableRule,
     table_key: &str,
@@ -5267,6 +5439,7 @@ pub fn validate_transform_params(
         CrossTableSum,
         Continuous,
         EventTimestamps,
+        Geo,
     }
 
     let allowed_group = match action {
@@ -5296,6 +5469,7 @@ pub fn validate_transform_params(
         ColumnAction::CrossTableSum => Some(ParamGroup::CrossTableSum),
         ColumnAction::Continuous => Some(ParamGroup::Continuous),
         ColumnAction::EventTimestamps => Some(ParamGroup::EventTimestamps),
+        ColumnAction::Geo => Some(ParamGroup::Geo),
     };
 
     let link_group_disallowed = params.link_group.is_some()
@@ -5317,7 +5491,7 @@ pub fn validate_transform_params(
         (false, false, true) => Some("email_domain"),
         (false, false, false) => None,
     };
-    let set_groups: [(ParamGroup, Option<&'static str>); 22] = [
+    let set_groups: [(ParamGroup, Option<&'static str>); 23] = [
         (
             ParamGroup::Redact,
             (params.mask_char.is_some() || params.keep_last.is_some())
@@ -5440,6 +5614,14 @@ pub fn validate_transform_params(
                 .then_some("sequence_group/sequence_order"),
         ),
         (
+            ParamGroup::Geo,
+            (params.role.is_some()
+                || params.geo_group.is_some()
+                || params.grid_size_km.is_some()
+                || params.min_cell_count.is_some())
+            .then_some("role/geo_group/grid_size_km/min_cell_count"),
+        ),
+        (
             ParamGroup::RandomTimestamp,
             (params.start_timestamp.is_some() || params.end_timestamp.is_some())
                 .then_some("start_timestamp/end_timestamp"),
@@ -5486,6 +5668,7 @@ pub fn validate_transform_params(
                             | ParamGroup::RandomTimestamp
                             | ParamGroup::Continuous
                             | ParamGroup::EventTimestamps
+                            | ParamGroup::Geo
                     ))
                 .then_some("consistent")
             })
@@ -5503,6 +5686,7 @@ pub fn validate_transform_params(
                             | ParamGroup::Fake
                             | ParamGroup::Continuous
                             | ParamGroup::EventTimestamps
+                            | ParamGroup::Geo
                     ))
                 .then_some("consistent_with")
             })
@@ -5520,6 +5704,7 @@ pub fn validate_transform_params(
                             | ParamGroup::Algebraic
                             | ParamGroup::CrossTableSum
                             | ParamGroup::EventTimestamps
+                            | ParamGroup::Geo
                     ))
                 .then_some("preserve_nulls")
             }),
@@ -5656,6 +5841,7 @@ pub fn validate_transform_params(
                 | ColumnAction::RandomTimestamp
                 | ColumnAction::Continuous
                 | ColumnAction::EventTimestamps
+                | ColumnAction::Geo
         ) && params.consistent != Some(true)
         {
             return Err(ServerError::Validation(format!(
@@ -5707,6 +5893,42 @@ pub fn validate_transform_params(
             )));
         }
         (None, None) => {}
+    }
+
+    if action == ColumnAction::Geo {
+        if params.role.is_none() {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `geo` requires `role` (`latitude` or `longitude`)"
+            )));
+        }
+        let Some(raw_group) = params.geo_group.as_deref() else {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `geo` requires `geo_group`"
+            )));
+        };
+        if let Err(reason) = unbak_policy::validate_geo_group(raw_group) {
+            return Err(ServerError::Validation(format!("{target_desc} {reason}")));
+        }
+        if let Some(grid_size) = params.grid_size_km {
+            let v = grid_size.get();
+            if !(unbak_policy::MIN_GEO_GRID_SIZE_KM..=unbak_policy::MAX_GEO_GRID_SIZE_KM)
+                .contains(&v)
+            {
+                return Err(ServerError::Validation(format!(
+                    "{target_desc} `geo` `grid_size_km` must be between {} and {} km (got {v})",
+                    unbak_policy::MIN_GEO_GRID_SIZE_KM,
+                    unbak_policy::MAX_GEO_GRID_SIZE_KM
+                )));
+            }
+        }
+        if let Some(min_count) = params.min_cell_count
+            && !(1..=unbak_policy::MAX_GEO_MIN_CELL_COUNT).contains(&min_count)
+        {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `geo` `min_cell_count` must be between 1 and {} (got {min_count})",
+                unbak_policy::MAX_GEO_MIN_CELL_COUNT
+            )));
+        }
     }
 
     if let Some(target_type) = params.target_type.as_ref()
@@ -6220,6 +6442,7 @@ const fn semi_structured_leaf_action(
         }
         ColumnAction::Continuous => SemiStructuredLeafAction::Continuous,
         ColumnAction::EventTimestamps => SemiStructuredLeafAction::EventTimestamps,
+        ColumnAction::Geo => SemiStructuredLeafAction::Geo,
     }
 }
 
@@ -6376,6 +6599,15 @@ fn map_semi_structured_validation_error(
         } => {
             format!(
                 "{target_desc} path_rules[{index}] cannot use `event_timestamps` inside `{}`",
+                outer_format.rule_label()
+            )
+        }
+        SemiStructuredValidationError::NestedGeoForbidden {
+            outer_format,
+            index,
+        } => {
+            format!(
+                "{target_desc} path_rules[{index}] cannot use `geo` inside `{}`",
                 outer_format.rule_label()
             )
         }
@@ -8668,7 +8900,8 @@ pub const fn action_supports_key_name_with_params(
         | ColumnAction::RandomNumber
         | ColumnAction::RandomTimestamp
         | ColumnAction::Continuous
-        | ColumnAction::EventTimestamps => match params {
+        | ColumnAction::EventTimestamps
+        | ColumnAction::Geo => match params {
             Some(p) => matches!(p.consistent, Some(true)),
             None => false,
         },
@@ -8885,7 +9118,8 @@ pub fn action_supports_consistent_with(
         | ColumnAction::RandomNumber
         | ColumnAction::RandomTimestamp
         | ColumnAction::Continuous
-        | ColumnAction::EventTimestamps => params.is_some_and(|p| p.consistent == Some(true)),
+        | ColumnAction::EventTimestamps
+        | ColumnAction::Geo => params.is_some_and(|p| p.consistent == Some(true)),
         _ => false,
     }
 }
@@ -12064,6 +12298,10 @@ mod tests {
             default_rule: None,
             sequence_group: None,
             sequence_order: None,
+            role: None,
+            geo_group: None,
+            grid_size_km: None,
+            min_cell_count: None,
             start_timestamp: None,
             end_timestamp: None,
         };
@@ -12635,8 +12873,40 @@ mod tests {
                 ColumnAction::Categorical,
                 ColumnAction::Continuous,
                 ColumnAction::EventTimestamps,
+                ColumnAction::Geo,
             ]
         );
+
+        // Parameter-aware lower-env guardrails for `geo`:
+        // min_cell_count >= 15 allowed on phi.direct / free_text_possible_phi; < 15 forbidden;
+        // always forbidden on secret.
+        let safe_geo = TransformParams {
+            role: Some(unbak_policy::GeoRole::Latitude),
+            geo_group: Some("patient_home".to_owned()),
+            min_cell_count: Some(15),
+            ..Default::default()
+        };
+        let weak_geo = TransformParams {
+            role: Some(unbak_policy::GeoRole::Latitude),
+            geo_group: Some("patient_home".to_owned()),
+            min_cell_count: Some(14),
+            ..Default::default()
+        };
+        assert!(!is_lower_env_action_forbidden_with_params(
+            ClassificationLabel::PhiDirect,
+            ColumnAction::Geo,
+            Some(&safe_geo)
+        ));
+        assert!(is_lower_env_action_forbidden_with_params(
+            ClassificationLabel::PhiDirect,
+            ColumnAction::Geo,
+            Some(&weak_geo)
+        ));
+        assert!(is_lower_env_action_forbidden_with_params(
+            ClassificationLabel::Secret,
+            ColumnAction::Geo,
+            Some(&safe_geo)
+        ));
 
         // Parameter-aware lower-env guardrails for `categorical`:
         // blocked without DP or with weak DP bounds; allowed with DP enabled,

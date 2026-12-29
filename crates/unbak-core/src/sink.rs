@@ -2,9 +2,11 @@
 //! validation/commit helpers.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::time::Duration;
 
-use arrow_schema::SchemaRef;
+use arrow_schema::{Field, Schema, SchemaRef};
+use unbak_types::LogicalType;
 
 use crate::catalog::TableId;
 use crate::ctx::Ctx;
@@ -17,6 +19,73 @@ pub const MAX_IDENT_LEN: usize = 255;
 /// Interpolation placeholder supported in [`DestinationNamingConfig::namespace_format`] when
 /// [`DestinationNamespaceMode::Custom`] is active.
 pub const SOURCE_NAMESPACE_TOKEN: &str = "${SOURCE_NAMESPACE}";
+
+/// Destination metadata column name storing the pipeline run identifier (`LogicalType::Utf8`).
+pub const DESTINATION_METADATA_RUN_ID_COLUMN: &str = "_unbak_run_id";
+
+/// Destination metadata column name storing the UTC row extraction timestamp
+/// (`LogicalType::TimestampMicrosecond`).
+pub const DESTINATION_METADATA_EXTRACTED_AT_COLUMN: &str = "_unbak_extracted_at";
+
+/// Ordered list of reserved destination metadata column names appended when a pipeline enables
+/// `include_destination_metadata_columns`.
+pub const DESTINATION_METADATA_COLUMNS: [&str; 2] = [
+    DESTINATION_METADATA_RUN_ID_COLUMN,
+    DESTINATION_METADATA_EXTRACTED_AT_COLUMN,
+];
+
+/// Construct the canonical Arrow [`Field`] definitions for the opt-in destination metadata
+/// columns (`_unbak_run_id` and `_unbak_extracted_at`).
+///
+/// Both fields are marked non-nullable at the Arrow layer; sinks in [`WriteMode::Lake`] and
+/// [`WriteMode::Incremental`] automatically widen non-primary-key columns to nullable/optional so
+/// enabling metadata columns on an existing destination table evolves cleanly across historical
+/// rows.
+///
+/// # Errors
+/// Returns [`Error::Type`] if canonical Arrow field construction fails.
+pub fn destination_metadata_fields() -> Result<[Field; 2]> {
+    let run_id_field =
+        LogicalType::Utf8.to_arrow_field(DESTINATION_METADATA_RUN_ID_COLUMN, false)?;
+    let extracted_at_field = LogicalType::TimestampMicrosecond
+        .to_arrow_field(DESTINATION_METADATA_EXTRACTED_AT_COLUMN, false)?;
+    Ok([run_id_field, extracted_at_field])
+}
+
+/// Return a copy of `schema` with [`DESTINATION_METADATA_RUN_ID_COLUMN`] (`_unbak_run_id`) and
+/// [`DESTINATION_METADATA_EXTRACTED_AT_COLUMN`] (`_unbak_extracted_at`) appended.
+///
+/// Preserves existing field definitions and top-level schema metadata.
+///
+/// # Errors
+/// Returns [`Error::InvalidInput`] if `schema` already contains a column named `_unbak_run_id`
+/// or `_unbak_extracted_at`, or [`Error::Type`] if canonical field construction fails.
+pub fn append_destination_metadata_fields(schema: &SchemaRef) -> Result<SchemaRef> {
+    for reserved in DESTINATION_METADATA_COLUMNS {
+        if schema.index_of(reserved).is_ok() {
+            return Err(Error::data(
+                "append_destination_metadata_fields",
+                format!(
+                    "schema already contains reserved destination metadata column `{reserved}`"
+                ),
+            ));
+        }
+    }
+
+    let [run_id_field, extracted_at_field] = destination_metadata_fields()?;
+    let mut fields: Vec<Field> = schema
+        .fields()
+        .iter()
+        .map(|field| field.as_ref().clone())
+        .collect();
+    fields.push(run_id_field);
+    fields.push(extracted_at_field);
+
+    Ok(Arc::new(Schema::new_with_metadata(
+        fields,
+        schema.metadata().clone(),
+    )))
+}
 
 /// Airbyte-style destination namespace routing mode configured per pipeline.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -1601,5 +1670,55 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn append_destination_metadata_fields_appends_provenance_columns() {
+        let base = Arc::new(Schema::new(vec![
+            LogicalType::Int64
+                .to_arrow_field("id", false)
+                .expect("id field"),
+            LogicalType::Utf8
+                .to_arrow_field("email", true)
+                .expect("email field"),
+        ]));
+
+        let extended = append_destination_metadata_fields(&base).expect("append metadata fields");
+        assert_eq!(extended.fields().len(), 4);
+        assert_eq!(extended.field(2).name(), DESTINATION_METADATA_RUN_ID_COLUMN);
+        assert_eq!(
+            LogicalType::from_arrow_field(extended.field(2)).expect("run_id logical type"),
+            LogicalType::Utf8
+        );
+        assert!(!extended.field(2).is_nullable());
+        assert_eq!(
+            extended.field(3).name(),
+            DESTINATION_METADATA_EXTRACTED_AT_COLUMN
+        );
+        assert_eq!(
+            LogicalType::from_arrow_field(extended.field(3)).expect("extracted_at logical type"),
+            LogicalType::TimestampMicrosecond
+        );
+        assert!(!extended.field(3).is_nullable());
+    }
+
+    #[test]
+    fn append_destination_metadata_fields_rejects_collisions() {
+        for reserved in DESTINATION_METADATA_COLUMNS {
+            let colliding = Arc::new(Schema::new(vec![
+                LogicalType::Int64
+                    .to_arrow_field("id", false)
+                    .expect("id field"),
+                LogicalType::Utf8
+                    .to_arrow_field(reserved, true)
+                    .expect("reserved field"),
+            ]));
+            let err = append_destination_metadata_fields(&colliding)
+                .expect_err("colliding metadata column must be rejected");
+            assert!(
+                err.to_string().contains(reserved),
+                "error should mention colliding column `{reserved}`: {err}"
+            );
+        }
     }
 }

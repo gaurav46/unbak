@@ -33,9 +33,10 @@ use unbak_core::{
     resolve_destination_target, validate_destination_naming_config, validate_post_commit_sql,
 };
 use unbak_keys::{
-    EnvelopeCipher, FileKekProvider, KEK_LEN, KekMaterial, KekProvider, KeyError, MlDsa65Keypair,
-    MlDsa65VerifyingKey, MlKem768Keypair, PQC_KEM_ALGORITHM, PQC_SIG_ALGORITHM, WrappedSecret,
-    decapsulate_open,
+    EnvelopeCipher, ExternalBackendHealth, ExternalSecretStoreRegistry, FileKekProvider, KEK_LEN,
+    KekMaterial, KekProvider, KeyError, MlDsa65Keypair, MlDsa65VerifyingKey, MlKem768Keypair,
+    PQC_KEM_ALGORITHM, PQC_SIG_ALGORITHM, SecretStorageBackend, WrappedSecret, decapsulate_open,
+    validate_external_ref_syntax,
 };
 use unbak_types::LogicalType;
 use uuid::Uuid;
@@ -80,15 +81,16 @@ use crate::models::{
     DeleteRoleResponse, DeleteSampleDatasetResponse, DeleteSecretResponse, DeleteSinkResponse,
     DeleteTransformPresetResponse, DeleteUserResponse, DiscoveryJob, DiscoveryJobStatus,
     DiscoveryJobTrigger, DocEntry, DocObjectKind, DriftPolicy, DriftPreviewRow, DryRunResponse,
-    EntityType, ExportedTransformPreset, FailDiscoveryJobRequest, FailPartitionOutcome,
-    FailPartitionRequest, FailProbeJobRequest, GovernanceReadiness, HeartbeatDiscoveryJobRequest,
-    HeartbeatRequest, ImportPipelineRequest, ImportTransformPresetItemResult,
-    ImportTransformPresetStatus, ImportTransformPresetsRequest, ImportTransformPresetsResponse,
-    InvitationDeliveryStatus, InvitationStatus, LeaseDiscoveryJobRequest, LeasePartitionRequest,
-    LeaseProbeJobRequest, LeaseWorkRequest, LeasedDiscoveryJob, LeasedProbeJob, LeasedWork,
-    LineageEdge, LoginResponse, LogoutOtherSessionsResponse, LogoutResponse,
-    MAX_INVITATION_EXPIRY_HOURS, MAX_PARTITION_ATTEMPT_HISTORY, MAX_PIPELINE_SCHEDULES,
-    MAX_PIPELINE_TAG_NAME_LEN, MAX_POST_JOB_SCRIPT_SQL_BYTES, MAX_POST_JOB_SCRIPT_TIMEOUT_SECS,
+    EntityType, ExportedTransformPreset, ExternalSecretLeaseRef, FailDiscoveryJobRequest,
+    FailPartitionOutcome, FailPartitionRequest, FailProbeJobRequest, GovernanceReadiness,
+    HeartbeatDiscoveryJobRequest, HeartbeatRequest, ImportPipelineRequest,
+    ImportTransformPresetItemResult, ImportTransformPresetStatus, ImportTransformPresetsRequest,
+    ImportTransformPresetsResponse, InvitationDeliveryStatus, InvitationStatus,
+    LeaseDiscoveryJobRequest, LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest,
+    LeasedDiscoveryJob, LeasedProbeJob, LeasedWork, LineageEdge, LoginResponse,
+    LogoutOtherSessionsResponse, LogoutResponse, MAX_INVITATION_EXPIRY_HOURS,
+    MAX_PARTITION_ATTEMPT_HISTORY, MAX_PIPELINE_SCHEDULES, MAX_PIPELINE_TAG_NAME_LEN,
+    MAX_POST_JOB_SCRIPT_SQL_BYTES, MAX_POST_JOB_SCRIPT_TIMEOUT_SECS,
     MAX_POST_JOB_SCRIPTS_PER_PIPELINE, MAX_PRE_RUN_FRESHNESS_LIMIT_SECS,
     MAX_RETRY_BACKOFF_MULTIPLIER, MAX_RETRY_INITIAL_DELAY_SECS, MAX_RETRY_MAX_ATTEMPTS,
     MAX_RETRY_MAX_DELAY_SECS, MAX_SCHEDULE_LABEL_LEN, MAX_TAGS_PER_PIPELINE,
@@ -117,10 +119,10 @@ use crate::models::{
     RevokeApiTokenResponse, RevokeSessionResponse, RevokeSessionsResponse, Role, RoleRecord,
     RotatePqcKeysRequest, RotateSecretRequest, RowColumnOverride, RulePack, Run,
     RunDestinationTarget, RunListResponse, RunLogEntry, RunLogLevel, RunLogMode, RunLogsResponse,
-    RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
-    SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary, SecretRef, SecretUsageRef,
-    SeedSampleDatasetResponse, SetTableWatermarkRequest, SinkPolicyTablesEntry, SinkRecord,
-    SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TableMode,
+    RunPartition, RunStatus, RuntimeEnvironmentSettingOverride, ScheduledTickOutcome, SchemaChange,
+    SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary, SecretRef,
+    SecretUsageRef, SeedSampleDatasetResponse, SetTableWatermarkRequest, SinkPolicyTablesEntry,
+    SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TableMode,
     TableSyncStatus, TableUsageRollup, TableWatermark, TableWatermarkListResponse, TargetMode,
     TimeoutWatchdogOutcome, TransformParams, TransformPresetExportBundle,
     TransformPresetOccurrence, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest,
@@ -129,9 +131,10 @@ use crate::models::{
     UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
     UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
     UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UsageExportResult, UsageExportRow,
-    UsageSummaryResponse, UserInvitation, UserProfile, ValidateInvitationResponse,
-    ValidatePasswordResetResponse, WorkerActivityKind, WorkerFleetStatus, WorkerFleetSummary,
-    WorkerFleetTransition, WorkerHealthStatus, WorkerMemoryTelemetry, WorkerStatus,
+    UsageSummaryResponse, UserInvitation, UserProfile, ValidateExternalSecretRefRequest,
+    ValidateExternalSecretRefResponse, ValidateInvitationResponse, ValidatePasswordResetResponse,
+    WorkerActivityKind, WorkerFleetStatus, WorkerFleetSummary, WorkerFleetTransition,
+    WorkerHealthStatus, WorkerMemoryTelemetry, WorkerStatus,
     WorkspacePipelineHealthSummaryResponse, WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
@@ -2666,6 +2669,11 @@ enum StoredSecretMaterial {
     Envelope(Box<Sensitive<WrappedSecret>>),
     /// Pre-wrapped ciphertext + wrapped DEK uploaded directly by a CLI or external KMS caller.
     PreWrapped,
+    /// Pointer to a secret stored in an external secret manager (no secret material stored in Unbak).
+    ExternalReference {
+        backend: SecretStorageBackend,
+        external_ref: String,
+    },
 }
 
 struct StoredSecret {
@@ -2754,6 +2762,20 @@ fn map_key_error(err: KeyError) -> ServerError {
             ServerError::Validation(format!("unknown kek_id `{kek_id}`"))
         }
         KeyError::InvalidMetadata { reason } => ServerError::Validation(reason.to_owned()),
+        KeyError::InvalidExternalRef { reason, .. } => ServerError::Validation(reason),
+        KeyError::ExternalBackendNotConfigured { backend, hint } => ServerError::Validation(
+            format!("external secret backend `{backend}` is not configured: {hint}"),
+        ),
+        KeyError::ExternalSecretNotFound { backend, .. } => ServerError::NotFound {
+            resource: "external_secret",
+            id: backend.to_string(),
+        },
+        KeyError::ExternalAccessDenied { backend, hint } => {
+            ServerError::Forbidden(format!("access denied reading from {backend}: {hint}"))
+        }
+        KeyError::ExternalStoreError { backend, reason } => {
+            ServerError::Internal(format!("external secret store `{backend}` error: {reason}"))
+        }
         other => ServerError::Crypto(other.to_string()),
     }
 }
@@ -4122,6 +4144,7 @@ struct StoreInner {
     compliance_reports: BTreeMap<Uuid, ComplianceReport>,
     notification_channels: BTreeMap<Uuid, NotificationChannel>,
     smtp_settings: WorkspaceSmtpSettings,
+    runtime_setting_overrides: BTreeMap<String, RuntimeEnvironmentSettingOverride>,
 }
 
 #[derive(Debug, Default)]
@@ -4596,6 +4619,7 @@ impl StoreInner {
             compliance_reports: BTreeMap::new(),
             notification_channels: BTreeMap::new(),
             smtp_settings: WorkspaceSmtpSettings::default(),
+            runtime_setting_overrides: BTreeMap::new(),
         }
     }
 
@@ -6772,6 +6796,7 @@ impl StoreInner {
             destination_namespace_mode: Some(pipeline.destination_namespace_mode),
             destination_namespace_format: pipeline.destination_namespace_format.clone(),
             destination_table_prefix: pipeline.destination_table_prefix.clone(),
+            include_destination_metadata_columns: pipeline.include_destination_metadata_columns,
             destination_targets: destination_targets.clone(),
             selected_tables: selected_tables.clone(),
             policy_tables_total: Some(policy_tables_total),
@@ -6792,6 +6817,7 @@ impl StoreInner {
             "destination_namespace_mode": pipeline.destination_namespace_mode.as_str(),
             "destination_namespace_format": pipeline.destination_namespace_format,
             "destination_table_prefix": pipeline.destination_table_prefix,
+            "include_destination_metadata_columns": pipeline.include_destination_metadata_columns,
             "destination_targets": destination_targets,
             "selected_tables": selected_tables,
             "policy_tables_total": policy_tables_total,
@@ -7043,6 +7069,8 @@ impl StoreInner {
             destination_namespace_mode: Some(pipeline_snapshot.destination_namespace_mode),
             destination_namespace_format: pipeline_snapshot.destination_namespace_format.clone(),
             destination_table_prefix: pipeline_snapshot.destination_table_prefix.clone(),
+            include_destination_metadata_columns: pipeline_snapshot
+                .include_destination_metadata_columns,
             destination_targets,
             selected_tables: None,
             policy_tables_total: Some(policy_tables_total),
@@ -8015,83 +8043,112 @@ impl StoreInner {
         }
         self.probe_lease_expiries.insert((new_exp, job_id));
 
-        // Deliver ONLY the KEK-wrapped envelope payload required for this probe job (never plaintext),
-        // and only when the secret's purpose is permitted for this connector target.
-        let wrapped_secret = target.secret_id.and_then(|sid| {
-            self.secrets
-                .get(&sid)
-                .filter(|stored| {
-                    is_allowed_credential_secret_purpose_for_target(
+        // Deliver ONLY the KEK-wrapped envelope payload OR external secret reference pointer
+        // required for this probe job (never plaintext), and only when the secret's purpose is
+        // permitted for this connector target.
+        let mut wrapped_secret = None;
+        let mut external_secret = None;
+        if let Some(sid) = target.secret_id
+            && let Some(stored) = self.secrets.get(&sid)
+            && is_allowed_credential_secret_purpose_for_target(
+                target.target_kind,
+                &target.connector_kind,
+                &stored.meta.purpose,
+            )
+        {
+            match &stored.material {
+                StoredSecretMaterial::Envelope(wrapped)
+                    if is_allowed_credential_secret_purpose_for_target(
                         target.target_kind,
                         &target.connector_kind,
-                        &stored.meta.purpose,
-                    )
-                })
-                .and_then(|stored| match &stored.material {
-                    StoredSecretMaterial::Envelope(wrapped)
-                        if is_allowed_credential_secret_purpose_for_target(
-                            target.target_kind,
-                            &target.connector_kind,
-                            &wrapped.expose_secret().purpose,
-                        ) =>
-                    {
-                        Some(wrapped.expose_secret().clone())
-                    }
-                    StoredSecretMaterial::Envelope(_) | StoredSecretMaterial::PreWrapped => None,
-                })
-        });
+                        &wrapped.expose_secret().purpose,
+                    ) =>
+                {
+                    wrapped_secret = Some(wrapped.expose_secret().clone());
+                }
+                StoredSecretMaterial::ExternalReference {
+                    backend,
+                    external_ref,
+                } => {
+                    external_secret = Some(ExternalSecretLeaseRef {
+                        secret_id: sid,
+                        storage_backend: *backend,
+                        external_ref: external_ref.clone(),
+                        purpose: stored.meta.purpose.clone(),
+                    });
+                }
+                StoredSecretMaterial::Envelope(_) | StoredSecretMaterial::PreWrapped => {}
+            }
+        }
 
-        let wrapped_ssh_tunnel_secret = target.ssh_tunnel_secret_id.and_then(|sid| {
-            self.secrets
-                .get(&sid)
-                .filter(|stored| is_allowed_ssh_tunnel_secret_purpose(&stored.meta.purpose))
-                .and_then(|stored| match &stored.material {
-                    StoredSecretMaterial::Envelope(wrapped)
-                        if is_allowed_ssh_tunnel_secret_purpose(
-                            &wrapped.expose_secret().purpose,
-                        ) =>
-                    {
-                        Some(wrapped.expose_secret().clone())
-                    }
-                    StoredSecretMaterial::Envelope(_) | StoredSecretMaterial::PreWrapped => None,
-                })
-        });
+        let mut wrapped_ssh_tunnel_secret = None;
+        let mut external_ssh_tunnel_secret = None;
+        if let Some(sid) = target.ssh_tunnel_secret_id
+            && let Some(stored) = self.secrets.get(&sid)
+            && is_allowed_ssh_tunnel_secret_purpose(&stored.meta.purpose)
+        {
+            match &stored.material {
+                StoredSecretMaterial::Envelope(wrapped)
+                    if is_allowed_ssh_tunnel_secret_purpose(&wrapped.expose_secret().purpose) =>
+                {
+                    wrapped_ssh_tunnel_secret = Some(wrapped.expose_secret().clone());
+                }
+                StoredSecretMaterial::ExternalReference {
+                    backend,
+                    external_ref,
+                } => {
+                    external_ssh_tunnel_secret = Some(ExternalSecretLeaseRef {
+                        secret_id: sid,
+                        storage_backend: *backend,
+                        external_ref: external_ref.clone(),
+                        purpose: stored.meta.purpose.clone(),
+                    });
+                }
+                StoredSecretMaterial::Envelope(_) | StoredSecretMaterial::PreWrapped => {}
+            }
+        }
 
-        let wrapped_tls_secret = if target.target_kind == ProbeJobTargetKind::Connection
+        let mut wrapped_tls_secret = None;
+        let mut external_tls_secret = None;
+        if target.target_kind == ProbeJobTargetKind::Connection
             && target
                 .connector_kind
                 .trim()
                 .eq_ignore_ascii_case("postgres")
+            && let Ok(Some(tls_sid)) = extract_tls_client_secret_id(&target.config)
+            && let Some(stored) = self.secrets.get(&tls_sid)
+            && is_allowed_tls_client_secret_purpose(&stored.meta.purpose)
         {
-            extract_tls_client_secret_id(&target.config)
-                .ok()
-                .flatten()
-                .and_then(|tls_sid| {
-                    self.secrets
-                        .get(&tls_sid)
-                        .filter(|stored| is_allowed_tls_client_secret_purpose(&stored.meta.purpose))
-                        .and_then(|stored| match &stored.material {
-                            StoredSecretMaterial::Envelope(wrapped)
-                                if is_allowed_tls_client_secret_purpose(
-                                    &wrapped.expose_secret().purpose,
-                                ) =>
-                            {
-                                Some(wrapped.expose_secret().clone())
-                            }
-                            StoredSecretMaterial::Envelope(_)
-                            | StoredSecretMaterial::PreWrapped => None,
-                        })
-                })
-        } else {
-            None
-        };
+            match &stored.material {
+                StoredSecretMaterial::Envelope(wrapped)
+                    if is_allowed_tls_client_secret_purpose(&wrapped.expose_secret().purpose) =>
+                {
+                    wrapped_tls_secret = Some(wrapped.expose_secret().clone());
+                }
+                StoredSecretMaterial::ExternalReference {
+                    backend,
+                    external_ref,
+                } => {
+                    external_tls_secret = Some(ExternalSecretLeaseRef {
+                        secret_id: tls_sid,
+                        storage_backend: *backend,
+                        external_ref: external_ref.clone(),
+                        purpose: stored.meta.purpose.clone(),
+                    });
+                }
+                StoredSecretMaterial::Envelope(_) | StoredSecretMaterial::PreWrapped => {}
+            }
+        }
 
         Ok(Some(LeasedProbeJob {
             job,
             target,
             wrapped_secret,
+            external_secret,
             wrapped_ssh_tunnel_secret,
+            external_ssh_tunnel_secret,
             wrapped_tls_secret,
+            external_tls_secret,
         }))
     }
 
@@ -10309,6 +10366,7 @@ pub struct InMemoryStore {
     pqc_replay: Arc<StdMutex<PqcReplayState>>,
     pqc_rotate_lock: Arc<AsyncMutex<()>>,
     kek_provider: Arc<dyn KekProvider>,
+    external_secret_stores: Arc<ExternalSecretStoreRegistry>,
     audit_log: Arc<RwLock<AuditLogState>>,
     run_logs: Arc<RwLock<BTreeMap<Uuid, RunLogBuffer<RunLogEntry>>>>,
     diagnostic_run_logs: Arc<RwLock<BTreeMap<Uuid, RunLogBuffer<DiagnosticRunLogEntry>>>>,
@@ -10520,11 +10578,13 @@ impl InMemoryStore {
     /// [`KeyError::InvalidKekLength`], and [`KeyError::Io`].
     pub fn try_from_env() -> unbak_keys::Result<Self> {
         let kek_provider = try_default_kek_provider()?;
-        Ok(Self::with_limits_and_kek(
+        let external_secret_stores = ExternalSecretStoreRegistry::from_env()?;
+        Ok(Self::with_limits_kek_and_external_stores(
             Argon2Limiter::default(),
             MAX_CONCURRENT_AUDIT_VERIFICATIONS,
             AUDIT_VERIFY_ACQUIRE_TIMEOUT,
             kek_provider,
+            Arc::new(external_secret_stores),
         ))
     }
 
@@ -10545,6 +10605,22 @@ impl InMemoryStore {
         timeout: Duration,
         kek_provider: Arc<dyn KekProvider>,
     ) -> Self {
+        Self::with_limits_kek_and_external_stores(
+            argon2_limiter,
+            max_concurrent,
+            timeout,
+            kek_provider,
+            Arc::new(ExternalSecretStoreRegistry::new()),
+        )
+    }
+
+    fn with_limits_kek_and_external_stores(
+        argon2_limiter: Argon2Limiter,
+        max_concurrent: usize,
+        timeout: Duration,
+        kek_provider: Arc<dyn KekProvider>,
+        external_secret_stores: Arc<ExternalSecretStoreRegistry>,
+    ) -> Self {
         let (audit_tx, audit_rx) = mpsc::channel(AUDIT_QUEUE_CAPACITY);
         let initial_routing = Arc::new(NotificationRoutingSnapshot::empty());
         let (notification_routing_tx, _initial_routing_rx) = watch::channel(initial_routing);
@@ -10554,6 +10630,7 @@ impl InMemoryStore {
             pqc_replay: Arc::new(StdMutex::new(PqcReplayState::new())),
             pqc_rotate_lock: Arc::new(AsyncMutex::new(())),
             kek_provider,
+            external_secret_stores,
             audit_log: Arc::new(RwLock::new(AuditLogState::default())),
             run_logs: Arc::new(RwLock::new(BTreeMap::new())),
             diagnostic_run_logs: Arc::new(RwLock::new(BTreeMap::new())),
@@ -10622,6 +10699,17 @@ impl InMemoryStore {
         self
     }
 
+    /// Override the [`ExternalSecretStoreRegistry`] used to validate and resolve external secret
+    /// references.
+    #[must_use]
+    pub fn with_external_secret_stores(
+        mut self,
+        external_secret_stores: Arc<ExternalSecretStoreRegistry>,
+    ) -> Self {
+        self.external_secret_stores = external_secret_stores;
+        self
+    }
+
     /// Configure an explicit allowed backup directory prefix for absolute `mssql-bak` paths.
     #[must_use]
     pub fn with_allowed_backup_dir(mut self, dir: PathBuf) -> Self {
@@ -10677,6 +10765,8 @@ impl InMemoryStore {
                 id,
                 name: "startup-smtp-relay-credential".to_owned(),
                 purpose: "smtp_credential".to_owned(),
+                storage_backend: SecretStorageBackend::InternalEnvelope,
+                external_ref: None,
                 kek_id,
                 algorithm: "AES-256-GCM".to_owned(),
                 version: 1,
@@ -10709,17 +10799,34 @@ impl InMemoryStore {
         Ok(settings)
     }
 
-    /// Test helper: unwrap a stored ADR 0008 envelope secret using the store's [`KekProvider`].
+    /// Test helper: unwrap a stored ADR 0008 envelope secret or resolve an external secret
+    /// reference.
     #[cfg(test)]
     pub(crate) async fn unwrap_secret_for_test(&self, secret_id: Uuid) -> Result<SecretBytes> {
-        let wrapped = {
+        enum ResolutionPlan {
+            Envelope(WrappedSecret),
+            External {
+                backend: SecretStorageBackend,
+                external_ref: String,
+            },
+        }
+        let plan = {
             let guard = self.read()?;
             let stored = guard.secrets.get(&secret_id).ok_or(ServerError::NotFound {
                 resource: "secret",
                 id: secret_id.to_string(),
             })?;
             match &stored.material {
-                StoredSecretMaterial::Envelope(w) => w.expose_secret().clone(),
+                StoredSecretMaterial::Envelope(w) => {
+                    ResolutionPlan::Envelope(w.expose_secret().clone())
+                }
+                StoredSecretMaterial::ExternalReference {
+                    backend,
+                    external_ref,
+                } => ResolutionPlan::External {
+                    backend: *backend,
+                    external_ref: external_ref.clone(),
+                },
                 StoredSecretMaterial::PreWrapped => {
                     return Err(ServerError::Validation(
                         "secret was uploaded pre-wrapped without server-managed envelope metadata"
@@ -10728,8 +10835,20 @@ impl InMemoryStore {
                 }
             }
         };
-        let cipher = EnvelopeCipher::new(Arc::clone(&self.kek_provider));
-        cipher.unwrap_secret(&wrapped).await.map_err(map_key_error)
+        match plan {
+            ResolutionPlan::Envelope(wrapped) => {
+                let cipher = EnvelopeCipher::new(Arc::clone(&self.kek_provider));
+                cipher.unwrap_secret(&wrapped).await.map_err(map_key_error)
+            }
+            ResolutionPlan::External {
+                backend,
+                external_ref,
+            } => self
+                .external_secret_stores
+                .resolve_secret(backend, &external_ref)
+                .await
+                .map_err(map_key_error),
+        }
     }
 
     /// Test helper: create a store with custom audit verification concurrency limits.
@@ -11234,6 +11353,8 @@ impl InMemoryStore {
             id,
             name,
             purpose,
+            storage_backend: SecretStorageBackend::InternalEnvelope,
+            external_ref: None,
             kek_id: "local-dev-kek".to_owned(),
             algorithm: "AES-256-GCM".to_owned(),
             version,
@@ -11476,6 +11597,7 @@ impl InMemoryStore {
                 destination_namespace_mode: DestinationNamespaceMode::DestinationDefined,
                 destination_namespace_format: None,
                 destination_table_prefix: None,
+                include_destination_metadata_columns: false,
                 tags: Vec::new(),
                 created_by: actor_id,
                 created_at: now,
@@ -11535,6 +11657,7 @@ impl InMemoryStore {
             destination_namespace_mode: None,
             destination_namespace_format: None,
             destination_table_prefix: None,
+            include_destination_metadata_columns: false,
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
@@ -17895,6 +18018,96 @@ impl MetadataStore for InMemoryStore {
             .map_err(map_key_error)
     }
 
+    async fn external_secret_backend_statuses(&self) -> Result<Vec<ExternalBackendHealth>> {
+        Ok(self.external_secret_stores.backend_statuses().await)
+    }
+
+    async fn validate_external_secret_ref(
+        &self,
+        req: ValidateExternalSecretRefRequest,
+    ) -> Result<ValidateExternalSecretRefResponse> {
+        if !req.storage_backend.is_external() {
+            return Err(ServerError::Validation(
+                "storage_backend must be an external secret store backend".to_owned(),
+            ));
+        }
+        let trimmed = req.external_ref.trim();
+        if let Err(err) = validate_external_ref_syntax(req.storage_backend, trimmed) {
+            return Ok(ValidateExternalSecretRefResponse {
+                storage_backend: req.storage_backend,
+                valid: false,
+                syntax_valid: false,
+                readable: false,
+                message: err.to_string(),
+                hint: Some(
+                    "Check the reference format required by the selected secret manager provider."
+                        .to_owned(),
+                ),
+            });
+        }
+        if !self
+            .external_secret_stores
+            .is_configured(req.storage_backend)
+        {
+            return Ok(ValidateExternalSecretRefResponse {
+                storage_backend: req.storage_backend,
+                valid: false,
+                syntax_valid: true,
+                readable: false,
+                message: format!(
+                    "{} is not configured on this server",
+                    req.storage_backend.label()
+                ),
+                hint: Some(req.storage_backend.configuration_hint().to_owned()),
+            });
+        }
+        match self
+            .external_secret_stores
+            .validate_ref(req.storage_backend, trimmed)
+            .await
+        {
+            Ok(()) => Ok(ValidateExternalSecretRefResponse {
+                storage_backend: req.storage_backend,
+                valid: true,
+                syntax_valid: true,
+                readable: true,
+                message: format!(
+                    "Read access verified against {} — Unbak can resolve this reference at runtime without storing secret bytes.",
+                    req.storage_backend.label()
+                ),
+                hint: None,
+            }),
+            Err(KeyError::ExternalAccessDenied { hint, .. }) => {
+                Ok(ValidateExternalSecretRefResponse {
+                    storage_backend: req.storage_backend,
+                    valid: false,
+                    syntax_valid: true,
+                    readable: false,
+                    message: format!("Access denied reading from {}", req.storage_backend.label()),
+                    hint: Some(hint),
+                })
+            }
+            Err(KeyError::ExternalSecretNotFound { hint, .. }) => {
+                Ok(ValidateExternalSecretRefResponse {
+                    storage_backend: req.storage_backend,
+                    valid: false,
+                    syntax_valid: true,
+                    readable: false,
+                    message: format!("Secret not found in {}", req.storage_backend.label()),
+                    hint: Some(hint),
+                })
+            }
+            Err(other) => Ok(ValidateExternalSecretRefResponse {
+                storage_backend: req.storage_backend,
+                valid: false,
+                syntax_valid: true,
+                readable: false,
+                message: other.to_string(),
+                hint: Some(req.storage_backend.configuration_hint().to_owned()),
+            }),
+        }
+    }
+
     async fn list_secrets(&self) -> Result<Vec<SecretRef>> {
         self.list_secrets_matching(|_| true)
     }
@@ -17916,131 +18129,190 @@ impl MetadataStore for InMemoryStore {
                 "secret name and purpose must be non-empty".to_owned(),
             ));
         }
-        let kek_id = match req
-            .kek_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|k| !k.is_empty())
-        {
-            Some(explicit) => explicit.to_owned(),
-            None => self.active_kek_id().await?,
-        };
 
+        let storage_backend = req.storage_backend;
         let has_pqc = req.pqc_encrypted_secret.is_some();
         let has_ct = req.ciphertext_hex.is_some();
         let has_dek = req.wrapped_dek_hex.is_some();
-        if has_pqc && (has_ct || has_dek) {
-            return Err(ServerError::Validation(
-                "pqc_encrypted_secret cannot be combined with ciphertext_hex or wrapped_dek_hex"
-                    .to_owned(),
-            ));
-        }
-        if has_ct != has_dek {
-            return Err(ServerError::Validation(
-                "ciphertext_hex and wrapped_dek_hex must either both be provided or both be omitted"
-                    .to_owned(),
-            ));
-        }
 
         let secret_id = Uuid::new_v4();
         let secret_id_str = secret_id.to_string();
 
-        let material = if let Some(envelope) = req.pqc_encrypted_secret.as_ref() {
-            let challenge = envelope
-                .challenge
+        let (kek_id, algorithm, external_ref, material) = if storage_backend.is_external() {
+            if is_server_generated_secret_purpose(&purpose) {
+                return Err(ServerError::Validation(format!(
+                    "secret purpose `{purpose}` must use internal_envelope storage (ADR 0008)"
+                )));
+            }
+            if has_pqc || has_ct || has_dek {
+                return Err(ServerError::Validation(
+                    "external secret references cannot include pqc_encrypted_secret, ciphertext_hex, or wrapped_dek_hex"
+                        .to_owned(),
+                ));
+            }
+            let raw_ref = req
+                .external_ref
                 .as_deref()
                 .map(str::trim)
-                .filter(|c| !c.is_empty())
+                .filter(|r| !r.is_empty())
                 .ok_or_else(|| {
                     ServerError::Validation(
-                        "pqc_encrypted_secret requires a single-use challenge from POST /api/crypto/pqc-challenge"
+                        "external_ref must be provided when storage_backend is an external secret store"
                             .to_owned(),
                     )
                 })?;
-            let aad = format!("keys.create:{name}:{purpose}:{challenge}");
-            let decrypted = self
-                .decrypt_pqc_credential(&aad, challenge, envelope)
-                .await?;
-            if decrypted.expose_secret().is_empty() {
-                return Err(ServerError::Validation(
-                    "decrypted secret value must be non-empty".to_owned(),
-                ));
-            }
-            let cipher = EnvelopeCipher::new(Arc::new(RequestedKekProvider {
-                inner: Arc::clone(&self.kek_provider),
-                kek_id: kek_id.clone(),
-            }));
-            let wrapped = cipher
-                .wrap_secret(
-                    &secret_id_str,
-                    &purpose,
-                    decrypted.expose_secret().as_bytes(),
-                )
-                .await
-                .map_err(map_key_error)?;
-            StoredSecretMaterial::Envelope(Box::new(Sensitive::new(wrapped)))
-        } else if let (Some(ct_hex), Some(dek_hex)) = (req.ciphertext_hex, req.wrapped_dek_hex) {
-            let ciphertext = Zeroizing::new(
-                hex::decode(ct_hex)
-                    .map_err(|_| ServerError::Validation("invalid hex ciphertext".to_owned()))?,
-            );
-            let wrapped_dek = Zeroizing::new(
-                hex::decode(dek_hex)
-                    .map_err(|_| ServerError::Validation("invalid hex wrapped_dek".to_owned()))?,
-            );
-            if ciphertext.is_empty() || wrapped_dek.is_empty() {
-                return Err(ServerError::Validation(
-                    "ciphertext_hex and wrapped_dek_hex must be non-empty".to_owned(),
-                ));
-            }
-            StoredSecretMaterial::PreWrapped
+            validate_external_ref_syntax(storage_backend, raw_ref).map_err(map_key_error)?;
+            let ext_ref = raw_ref.to_owned();
+            (
+                String::new(),
+                "EXTERNAL".to_owned(),
+                Some(ext_ref.clone()),
+                StoredSecretMaterial::ExternalReference {
+                    backend: storage_backend,
+                    external_ref: ext_ref,
+                },
+            )
         } else {
-            let cipher = EnvelopeCipher::new(Arc::new(RequestedKekProvider {
-                inner: Arc::clone(&self.kek_provider),
-                kek_id: kek_id.clone(),
-            }));
-            let wrapped = cipher
-                .generate_and_wrap_key(&secret_id_str, &purpose)
-                .await
-                .map_err(map_key_error)?;
-            StoredSecretMaterial::Envelope(Box::new(Sensitive::new(wrapped)))
+            if req
+                .external_ref
+                .as_deref()
+                .is_some_and(|r| !r.trim().is_empty())
+            {
+                return Err(ServerError::Validation(
+                    "external_ref is only allowed when storage_backend is an external secret store"
+                        .to_owned(),
+                ));
+            }
+            let kek_id = match req
+                .kek_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+            {
+                Some(explicit) => explicit.to_owned(),
+                None => self.active_kek_id().await?,
+            };
+            if has_pqc && (has_ct || has_dek) {
+                return Err(ServerError::Validation(
+                    "pqc_encrypted_secret cannot be combined with ciphertext_hex or wrapped_dek_hex"
+                        .to_owned(),
+                ));
+            }
+            if has_ct != has_dek {
+                return Err(ServerError::Validation(
+                    "ciphertext_hex and wrapped_dek_hex must either both be provided or both be omitted"
+                        .to_owned(),
+                ));
+            }
+
+            let material = if let Some(envelope) = req.pqc_encrypted_secret.as_ref() {
+                let challenge = envelope
+                    .challenge
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())
+                    .ok_or_else(|| {
+                        ServerError::Validation(
+                            "pqc_encrypted_secret requires a single-use challenge from POST /api/crypto/pqc-challenge"
+                                .to_owned(),
+                        )
+                    })?;
+                let aad = format!("keys.create:{name}:{purpose}:{challenge}");
+                let decrypted = self
+                    .decrypt_pqc_credential(&aad, challenge, envelope)
+                    .await?;
+                if decrypted.expose_secret().is_empty() {
+                    return Err(ServerError::Validation(
+                        "decrypted secret value must be non-empty".to_owned(),
+                    ));
+                }
+                let cipher = EnvelopeCipher::new(Arc::new(RequestedKekProvider {
+                    inner: Arc::clone(&self.kek_provider),
+                    kek_id: kek_id.clone(),
+                }));
+                let wrapped = cipher
+                    .wrap_secret(
+                        &secret_id_str,
+                        &purpose,
+                        decrypted.expose_secret().as_bytes(),
+                    )
+                    .await
+                    .map_err(map_key_error)?;
+                StoredSecretMaterial::Envelope(Box::new(Sensitive::new(wrapped)))
+            } else if let (Some(ct_hex), Some(dek_hex)) = (req.ciphertext_hex, req.wrapped_dek_hex)
+            {
+                let ciphertext =
+                    Zeroizing::new(hex::decode(ct_hex).map_err(|_| {
+                        ServerError::Validation("invalid hex ciphertext".to_owned())
+                    })?);
+                let wrapped_dek =
+                    Zeroizing::new(hex::decode(dek_hex).map_err(|_| {
+                        ServerError::Validation("invalid hex wrapped_dek".to_owned())
+                    })?);
+                if ciphertext.is_empty() || wrapped_dek.is_empty() {
+                    return Err(ServerError::Validation(
+                        "ciphertext_hex and wrapped_dek_hex must be non-empty".to_owned(),
+                    ));
+                }
+                StoredSecretMaterial::PreWrapped
+            } else {
+                let cipher = EnvelopeCipher::new(Arc::new(RequestedKekProvider {
+                    inner: Arc::clone(&self.kek_provider),
+                    kek_id: kek_id.clone(),
+                }));
+                let wrapped = cipher
+                    .generate_and_wrap_key(&secret_id_str, &purpose)
+                    .await
+                    .map_err(map_key_error)?;
+                StoredSecretMaterial::Envelope(Box::new(Sensitive::new(wrapped)))
+            };
+            (kek_id, "AES-256-GCM".to_owned(), None, material)
         };
 
         self.audited_write(|guard| {
-                if guard.secret_by_name(&name).is_some() {
-                    return Err(ServerError::Conflict(format!(
-                        "secret `{name}` already exists",
-                    )));
-                }
+            if guard.secret_by_name(&name).is_some() {
+                return Err(ServerError::Conflict(format!(
+                    "secret `{name}` already exists",
+                )));
+            }
 
-                let meta = SecretRef {
-                    id: secret_id,
-                    name,
-                    purpose,
-                    kek_id,
-                    algorithm: "AES-256-GCM".to_owned(),
-                    version: 1,
-                    created_by: Some(actor.id()),
-                    created_at: Timestamp::now(),
-                    rotated_at: None,
-                    used_by: Vec::new(),
-                };
-                guard.insert_secret(StoredSecret {
-                    meta: meta.clone(),
-                    material,
-                    bound_target: None,
-                });
-                let audit_event = AuditEvent {
-                    actor_id: Some(actor.id()),
-                    actor_role: actor.primary_role_label(),
-                    action: "key.create".to_owned(),
-                    resource_kind: "secret".to_owned(),
-                    resource_id: meta.id.to_string(),
-                    metadata: json!({"name": meta.name, "purpose": meta.purpose, "kek_id": meta.kek_id, "version": meta.version}),
-                    ..Default::default()
-                };
-                Ok((meta, audit_event))
-}).await
+            let meta = SecretRef {
+                id: secret_id,
+                name,
+                purpose,
+                storage_backend,
+                external_ref,
+                kek_id,
+                algorithm,
+                version: 1,
+                created_by: Some(actor.id()),
+                created_at: Timestamp::now(),
+                rotated_at: None,
+                used_by: Vec::new(),
+            };
+            guard.insert_secret(StoredSecret {
+                meta: meta.clone(),
+                material,
+                bound_target: None,
+            });
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "key.create".to_owned(),
+                resource_kind: "secret".to_owned(),
+                resource_id: meta.id.to_string(),
+                metadata: json!({
+                    "name": meta.name,
+                    "purpose": meta.purpose,
+                    "storage_backend": meta.storage_backend,
+                    "kek_id": meta.kek_id,
+                    "version": meta.version,
+                }),
+                ..Default::default()
+            };
+            Ok((meta, audit_event))
+        })
+        .await
     }
 
     async fn update_secret(
@@ -18082,9 +18354,79 @@ impl MetadataStore for InMemoryStore {
             None => None,
         };
 
-        if next_name.is_none() && requested_kek_id.is_none() && req.pqc_encrypted_secret.is_none() {
+        let requested_external_ref = match req.external_ref.as_deref() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(ServerError::Validation(
+                        "external_ref must be non-empty when provided".to_owned(),
+                    ));
+                }
+                Some(trimmed.to_owned())
+            }
+            None => None,
+        };
+        let requested_storage_backend = req.storage_backend;
+
+        if next_name.is_none()
+            && requested_kek_id.is_none()
+            && req.pqc_encrypted_secret.is_none()
+            && requested_external_ref.is_none()
+            && requested_storage_backend.is_none()
+        {
             return Err(ServerError::Validation(
-                "at least one of name, kek_id, or pqc_encrypted_secret must be provided".to_owned(),
+                "at least one of name, kek_id, pqc_encrypted_secret, storage_backend, or external_ref must be provided"
+                    .to_owned(),
+            ));
+        }
+
+        let existing_backend = {
+            let guard = self.read()?;
+            let stored = guard.secrets.get(&secret_id).ok_or(ServerError::NotFound {
+                resource: "secret",
+                id: secret_id.to_string(),
+            })?;
+            stored.meta.storage_backend
+        };
+
+        let mut prepared_external_update: Option<(SecretStorageBackend, String)> = None;
+        if existing_backend.is_external() {
+            if requested_kek_id.is_some() || req.pqc_encrypted_secret.is_some() {
+                return Err(ServerError::Validation(
+                    "external secret references do not accept kek_id or pqc_encrypted_secret updates; update external_ref instead"
+                        .to_owned(),
+                ));
+            }
+            let target_backend = requested_storage_backend.unwrap_or(existing_backend);
+            if !target_backend.is_external() {
+                return Err(ServerError::Validation(
+                    "cannot convert an external secret reference to internal_envelope storage"
+                        .to_owned(),
+                ));
+            }
+            if requested_external_ref.is_some() || requested_storage_backend.is_some() {
+                let target_ref = match requested_external_ref {
+                    Some(r) => r,
+                    None => {
+                        let guard = self.read()?;
+                        guard
+                            .secrets
+                            .get(&secret_id)
+                            .and_then(|s| s.meta.external_ref.clone())
+                            .ok_or_else(|| {
+                                ServerError::Validation("external_ref must be provided".to_owned())
+                            })?
+                    }
+                };
+                validate_external_ref_syntax(target_backend, &target_ref).map_err(map_key_error)?;
+                prepared_external_update = Some((target_backend, target_ref));
+            }
+        } else if requested_external_ref.is_some()
+            || requested_storage_backend.is_some_and(SecretStorageBackend::is_external)
+        {
+            return Err(ServerError::Validation(
+                "internal_envelope secrets cannot be converted to external secret references"
+                    .to_owned(),
             ));
         }
 
@@ -18130,7 +18472,8 @@ impl MetadataStore for InMemoryStore {
                 }
                 let envelope = match &stored.material {
                     StoredSecretMaterial::Envelope(w) => Some(w.expose_secret().clone()),
-                    StoredSecretMaterial::PreWrapped => None,
+                    StoredSecretMaterial::PreWrapped
+                    | StoredSecretMaterial::ExternalReference { .. } => None,
                 };
                 (
                     stored.meta.purpose.clone(),
@@ -18252,13 +18595,26 @@ impl MetadataStore for InMemoryStore {
                 }
             }
 
-            let value_updated = prepared_crypto.as_ref().is_some_and(|p| p.value_updated);
+            let value_updated = prepared_crypto.as_ref().is_some_and(|p| p.value_updated)
+                || prepared_external_update.is_some();
 
             let previous_name = {
                 let stored = guard.secrets.get_mut(&secret_id).ok_or(ServerError::NotFound {
                     resource: "secret",
                     id: secret_id.to_string(),
                 })?;
+                if let Some((next_backend, next_ref)) = prepared_external_update {
+                    stored.meta.storage_backend = next_backend;
+                    stored.meta.external_ref = Some(next_ref.clone());
+                    stored.meta.version = stored.meta.version.checked_add(1).ok_or_else(|| {
+                        ServerError::Internal("secret version overflow".to_owned())
+                    })?;
+                    stored.meta.rotated_at = Some(Timestamp::now());
+                    stored.material = StoredSecretMaterial::ExternalReference {
+                        backend: next_backend,
+                        external_ref: next_ref,
+                    };
+                }
                 if let Some(crypto) = prepared_crypto
                     && (crypto.value_updated || crypto.kek_changed)
                 {
@@ -18411,9 +18767,16 @@ impl MetadataStore for InMemoryStore {
                 resource: "secret",
                 id: secret_id.to_string(),
             })?;
+            if stored.meta.storage_backend.is_external() {
+                return Err(ServerError::Validation(
+                    "external secret references are rotated in the external secret store, not via Unbak KEK rotation"
+                        .to_owned(),
+                ));
+            }
             let envelope = match &stored.material {
                 StoredSecretMaterial::Envelope(w) => Some(w.expose_secret().clone()),
-                StoredSecretMaterial::PreWrapped => None,
+                StoredSecretMaterial::PreWrapped
+                | StoredSecretMaterial::ExternalReference { .. } => None,
             };
             (stored.meta.version, envelope)
         };
@@ -22631,6 +22994,7 @@ impl MetadataStore for InMemoryStore {
         let req_destination_namespace_mode = req.destination_namespace_mode;
         let req_destination_namespace_format = &req.destination_namespace_format;
         let req_destination_table_prefix = &req.destination_table_prefix;
+        let req_include_destination_metadata_columns = req.include_destination_metadata_columns;
         let req_tag_ids = &req.tag_ids;
         let post_job_scripts_ref = &post_job_scripts_input;
         let schedules_ref = &schedules;
@@ -22792,6 +23156,8 @@ impl MetadataStore for InMemoryStore {
                             destination_namespace_mode: naming.namespace_mode,
                             destination_namespace_format: naming.namespace_format,
                             destination_table_prefix: naming.table_prefix,
+                            include_destination_metadata_columns:
+                                req_include_destination_metadata_columns,
                             post_job_scripts,
                             tags: resolved_tags,
                             created_by: actor.id(),
@@ -22831,6 +23197,7 @@ impl MetadataStore for InMemoryStore {
                                 "destination_namespace_mode": pipeline.destination_namespace_mode.as_str(),
                                 "destination_namespace_format": pipeline.destination_namespace_format,
                                 "destination_table_prefix": pipeline.destination_table_prefix,
+                                "include_destination_metadata_columns": pipeline.include_destination_metadata_columns,
                                 "post_job_script_count": pipeline.post_job_scripts.len(),
                             }),
                             ..Default::default()
@@ -22912,6 +23279,7 @@ impl MetadataStore for InMemoryStore {
         let req_destination_namespace_mode = req.destination_namespace_mode;
         let req_destination_namespace_format = &req.destination_namespace_format;
         let req_destination_table_prefix = &req.destination_table_prefix;
+        let req_include_destination_metadata_columns = req.include_destination_metadata_columns;
         let req_tag_ids = &req.tag_ids;
 
         self.run_pipeline_mutation_with_precompute(
@@ -23190,6 +23558,9 @@ impl MetadataStore for InMemoryStore {
                         destination_namespace_mode: naming.namespace_mode,
                         destination_namespace_format: naming.namespace_format,
                         destination_table_prefix: naming.table_prefix,
+                        include_destination_metadata_columns:
+                            req_include_destination_metadata_columns
+                                .unwrap_or(source.include_destination_metadata_columns),
                         tags: resolved_tags,
                         created_by: actor.id(),
                         created_at: now,
@@ -23221,6 +23592,7 @@ impl MetadataStore for InMemoryStore {
                             "destination_namespace_mode": pipeline.destination_namespace_mode.as_str(),
                             "destination_namespace_format": pipeline.destination_namespace_format,
                             "destination_table_prefix": pipeline.destination_table_prefix,
+                            "include_destination_metadata_columns": pipeline.include_destination_metadata_columns,
                         }),
                         ..Default::default()
                     };
@@ -23275,6 +23647,7 @@ impl MetadataStore for InMemoryStore {
         let req_destination_namespace_mode = req.destination_namespace_mode;
         let req_destination_namespace_format = req.destination_namespace_format;
         let req_destination_table_prefix = req.destination_table_prefix;
+        let req_include_destination_metadata_columns = req.include_destination_metadata_columns;
         let req_tag_ids = req.tag_ids;
 
         let now = Timestamp::now();
@@ -23736,6 +24109,9 @@ impl MetadataStore for InMemoryStore {
                             destination_namespace_mode: ready.naming.namespace_mode,
                             destination_namespace_format: ready.naming.namespace_format,
                             destination_table_prefix: ready.naming.table_prefix,
+                            include_destination_metadata_columns:
+                                req_include_destination_metadata_columns
+                                    .unwrap_or(existing.include_destination_metadata_columns),
                             post_job_scripts: next_post_job_scripts,
                             tags: next_tags,
                             created_by: existing.created_by,
@@ -23776,6 +24152,7 @@ impl MetadataStore for InMemoryStore {
                                 "run_timeout_secs": updated.run_timeout_secs,
                                 "partition_timeout_secs": updated.partition_timeout_secs,
                                 "memory_limit_bytes": updated.memory_limit_bytes,
+                                "include_destination_metadata_columns": updated.include_destination_metadata_columns,
                                 "post_job_script_count": updated.post_job_scripts.len(),
                             }),
                             ..Default::default()
@@ -23880,6 +24257,7 @@ impl MetadataStore for InMemoryStore {
                 destination_namespace_mode: pipeline.destination_namespace_mode,
                 destination_namespace_format: pipeline.destination_namespace_format.clone(),
                 destination_table_prefix: pipeline.destination_table_prefix.clone(),
+                include_destination_metadata_columns: pipeline.include_destination_metadata_columns,
                 tag_ids,
             },
             references: PipelineExportReferences {
@@ -24073,6 +24451,7 @@ impl MetadataStore for InMemoryStore {
         let cfg_destination_namespace_mode = cfg.destination_namespace_mode;
         let cfg_destination_namespace_format = &cfg.destination_namespace_format;
         let cfg_destination_table_prefix = &cfg.destination_table_prefix;
+        let cfg_include_destination_metadata_columns = cfg.include_destination_metadata_columns;
         let post_job_scripts_ref = &post_job_scripts_input;
         let next_name_ref = &next_name;
         let next_tag_ids_ref = &next_tag_ids;
@@ -24335,6 +24714,8 @@ impl MetadataStore for InMemoryStore {
                                     destination_namespace_mode: naming.namespace_mode,
                                     destination_namespace_format: naming.namespace_format,
                                     destination_table_prefix: naming.table_prefix,
+                                    include_destination_metadata_columns:
+                                        cfg_include_destination_metadata_columns,
                                     tags: resolved_tags,
                                     created_by: prev.created_by,
                                     created_at: prev.created_at,
@@ -24395,6 +24776,8 @@ impl MetadataStore for InMemoryStore {
                                     destination_namespace_mode: naming.namespace_mode,
                                     destination_namespace_format: naming.namespace_format,
                                     destination_table_prefix: naming.table_prefix,
+                                    include_destination_metadata_columns:
+                                        cfg_include_destination_metadata_columns,
                                     tags: resolved_tags,
                                     created_by: actor.id(),
                                     created_at: now,
@@ -26786,6 +27169,7 @@ impl MetadataStore for InMemoryStore {
                                 ctx.pipeline.destination_namespace_mode,
                                 ctx.pipeline.destination_namespace_format.clone(),
                                 ctx.pipeline.destination_table_prefix.clone(),
+                                ctx.pipeline.include_destination_metadata_columns,
                                 destination_targets,
                                 policy_tables_total,
                             ))
@@ -26802,6 +27186,7 @@ impl MetadataStore for InMemoryStore {
                         destination_namespace_mode,
                         destination_namespace_format,
                         destination_table_prefix,
+                        include_destination_metadata_columns,
                         destination_targets,
                         policy_tables_total,
                     )) = commit_meta
@@ -26879,6 +27264,7 @@ impl MetadataStore for InMemoryStore {
                         destination_namespace_mode: Some(destination_namespace_mode),
                         destination_namespace_format: destination_namespace_format.clone(),
                         destination_table_prefix: destination_table_prefix.clone(),
+                        include_destination_metadata_columns,
                         destination_targets: destination_targets.clone(),
                         selected_tables: validated_selected_tables.clone(),
                         policy_tables_total: Some(policy_tables_total),
@@ -26899,6 +27285,7 @@ impl MetadataStore for InMemoryStore {
                         "destination_namespace_mode": destination_namespace_mode.as_str(),
                         "destination_namespace_format": destination_namespace_format,
                         "destination_table_prefix": destination_table_prefix,
+                        "include_destination_metadata_columns": include_destination_metadata_columns,
                         "destination_targets": destination_targets,
                         "selected_tables": validated_selected_tables,
                         "policy_tables_total": policy_tables_total,
@@ -31832,7 +32219,14 @@ impl MetadataStore for InMemoryStore {
         secret_id: Uuid,
         is_allowed_purpose: for<'a> fn(&'a str) -> bool,
     ) -> Result<SecretBytes> {
-        let wrapped = {
+        enum ResolutionPlan {
+            Envelope(WrappedSecret),
+            External {
+                backend: SecretStorageBackend,
+                external_ref: String,
+            },
+        }
+        let plan = {
             let guard = self.read()?;
             let stored = guard
                 .secrets
@@ -31847,7 +32241,16 @@ impl MetadataStore for InMemoryStore {
                 ));
             }
             match &stored.material {
-                StoredSecretMaterial::Envelope(w) => w.expose_secret().clone(),
+                StoredSecretMaterial::Envelope(w) => {
+                    ResolutionPlan::Envelope(w.expose_secret().clone())
+                }
+                StoredSecretMaterial::ExternalReference {
+                    backend,
+                    external_ref,
+                } => ResolutionPlan::External {
+                    backend: *backend,
+                    external_ref: external_ref.clone(),
+                },
                 StoredSecretMaterial::PreWrapped => {
                     return Err(ServerError::Validation(
                         "secret was uploaded pre-wrapped without server-managed envelope metadata"
@@ -31856,8 +32259,20 @@ impl MetadataStore for InMemoryStore {
                 }
             }
         };
-        let cipher = EnvelopeCipher::new(Arc::clone(&self.kek_provider));
-        cipher.unwrap_secret(&wrapped).await.map_err(map_key_error)
+        match plan {
+            ResolutionPlan::Envelope(wrapped) => {
+                let cipher = EnvelopeCipher::new(Arc::clone(&self.kek_provider));
+                cipher.unwrap_secret(&wrapped).await.map_err(map_key_error)
+            }
+            ResolutionPlan::External {
+                backend,
+                external_ref,
+            } => self
+                .external_secret_stores
+                .resolve_secret(backend, &external_ref)
+                .await
+                .map_err(map_key_error),
+        }
     }
 
     async fn get_smtp_settings(&self) -> Result<WorkspaceSmtpSettings> {
@@ -31938,6 +32353,76 @@ impl MetadataStore for InMemoryStore {
                 ..Default::default()
             };
             Ok((cleared, audit_event))
+        })
+        .await
+    }
+
+    async fn list_runtime_setting_overrides(
+        &self,
+    ) -> Result<BTreeMap<String, RuntimeEnvironmentSettingOverride>> {
+        let guard = self.read()?;
+        Ok(guard.runtime_setting_overrides.clone())
+    }
+
+    async fn upsert_runtime_setting_override(
+        &self,
+        actor: &AuthUser,
+        key: &str,
+        value: serde_json::Value,
+    ) -> Result<RuntimeEnvironmentSettingOverride> {
+        let key_owned = key.to_owned();
+        self.audited_write(|guard| {
+            let previous_override = guard
+                .runtime_setting_overrides
+                .get(&key_owned)
+                .map(|entry| entry.value.clone());
+            let record = RuntimeEnvironmentSettingOverride {
+                key: key_owned.clone(),
+                value: value.clone(),
+                updated_at: Timestamp::now(),
+                updated_by: Some(actor.id()),
+            };
+            guard
+                .runtime_setting_overrides
+                .insert(key_owned.clone(), record.clone());
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "system.settings.override".to_owned(),
+                resource_kind: "runtime_setting".to_owned(),
+                resource_id: key_owned,
+                metadata: json!({
+                    "key": record.key,
+                    "value": record.value,
+                    "previous_override": previous_override,
+                }),
+                ..Default::default()
+            };
+            Ok((record, audit_event))
+        })
+        .await
+    }
+
+    async fn delete_runtime_setting_override(&self, actor: &AuthUser, key: &str) -> Result<bool> {
+        let key_owned = key.to_owned();
+        self.audited_write(|guard| {
+            let removed = guard.runtime_setting_overrides.remove(&key_owned);
+            let had_override = removed.is_some();
+            let previous_override = removed.map(|entry| entry.value);
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "system.settings.reset".to_owned(),
+                resource_kind: "runtime_setting".to_owned(),
+                resource_id: key_owned,
+                metadata: json!({
+                    "key": key,
+                    "had_override": had_override,
+                    "previous_override": previous_override,
+                }),
+                ..Default::default()
+            };
+            Ok((had_override, audit_event))
         })
         .await
     }
@@ -33402,6 +33887,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -35836,6 +36322,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -35921,6 +36408,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -37056,6 +37544,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -37467,6 +37956,8 @@ mod tests {
             .create_secret(
                 &auth,
                 CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
                     name: "pg-cred".to_owned(),
                     purpose: "connection_credential".to_owned(),
                     kek_id: Some("kek-2026-q1".to_owned()),
@@ -38325,6 +38816,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -39320,6 +39812,7 @@ mod tests {
             destination_namespace_mode: None,
             destination_namespace_format: None,
             destination_table_prefix: None,
+            include_destination_metadata_columns: false,
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
@@ -39715,6 +40208,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -39929,6 +40423,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -40033,6 +40528,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -40189,6 +40685,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -42800,6 +43297,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -46324,6 +46822,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -47561,6 +48060,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -48088,6 +48588,8 @@ mod tests {
             .create_secret(
                 &admin,
                 CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
                     name: "pg-cred".to_owned(),
                     purpose: "connection_credential".to_owned(),
                     kek_id: Some("default".to_owned()),
@@ -48122,6 +48624,8 @@ mod tests {
         env2.challenge = Some(ch2.challenge);
 
         let req = UpdateSecretRequest {
+            storage_backend: None,
+            external_ref: None,
             name: Some("pg-cred-v2".to_owned()),
             kek_id: None,
             pqc_encrypted_secret: Some(env2.clone()),
@@ -48158,6 +48662,8 @@ mod tests {
             .create_secret(
                 &admin,
                 CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
                     name: "sample-mask-key".to_owned(),
                     purpose: "tokenization".to_owned(),
                     kek_id: Some("default".to_owned()),
@@ -48334,6 +48840,8 @@ mod tests {
                 &admin,
                 created.id,
                 UpdateSecretRequest {
+                    storage_backend: None,
+                    external_ref: None,
                     name: Some("renamed-mask-key".to_owned()),
                     kek_id: None,
                     pqc_encrypted_secret: None,
@@ -48513,6 +49021,8 @@ mod tests {
             .create_secret(
                 &admin,
                 CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
                     name: "tok-key-alpha".to_owned(),
                     purpose: "tokenization".to_owned(),
                     kek_id: Some("default".to_owned()),
@@ -48527,6 +49037,8 @@ mod tests {
             .create_secret(
                 &admin,
                 CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
                     name: "pg-cred-key".to_owned(),
                     purpose: "connection_auth".to_owned(),
                     kek_id: Some("default".to_owned()),
@@ -48541,6 +49053,8 @@ mod tests {
             .create_secret(
                 &admin,
                 CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
                     name: "ch-sink-key".to_owned(),
                     purpose: "sink_credential".to_owned(),
                     kek_id: Some("default".to_owned()),
@@ -48555,6 +49069,8 @@ mod tests {
             .create_secret(
                 &admin,
                 CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
                     name: "webhook-sign-key".to_owned(),
                     purpose: "webhook_signing".to_owned(),
                     kek_id: Some("default".to_owned()),
@@ -48569,6 +49085,8 @@ mod tests {
             .create_secret(
                 &admin,
                 CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
                     name: "unused-conn-cred".to_owned(),
                     purpose: "connection_credential".to_owned(),
                     kek_id: Some("default".to_owned()),
@@ -48968,6 +49486,8 @@ mod tests {
                 .create_secret(
                     &admin,
                     CreateSecretRequest {
+                        storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                        external_ref: None,
                         name: format!("scale-secret-{i:02}"),
                         purpose: purpose.to_owned(),
                         kek_id: Some("default".to_owned()),
@@ -49115,6 +49635,8 @@ mod tests {
             .create_secret(
                 &admin,
                 CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
                     name: "key-alpha".to_owned(),
                     purpose: "tokenization".to_owned(),
                     kek_id: Some("default".to_owned()),
@@ -49129,6 +49651,8 @@ mod tests {
             .create_secret(
                 &admin,
                 CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
                     name: "key-beta".to_owned(),
                     purpose: "tokenization".to_owned(),
                     kek_id: Some("default".to_owned()),
@@ -49143,6 +49667,8 @@ mod tests {
             .create_secret(
                 &admin,
                 CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
                     name: "key-gamma".to_owned(),
                     purpose: "tokenization".to_owned(),
                     kek_id: Some("default".to_owned()),
@@ -49282,6 +49808,8 @@ mod tests {
                 &admin,
                 Uuid::new_v4(),
                 UpdateSecretRequest {
+                    storage_backend: None,
+                    external_ref: None,
                     name: Some("missing-key".to_owned()),
                     kek_id: None,
                     pqc_encrypted_secret: None,
@@ -49304,6 +49832,8 @@ mod tests {
                 &admin,
                 key_alpha.id,
                 UpdateSecretRequest {
+                    storage_backend: None,
+                    external_ref: None,
                     name: Some(key_gamma.name.clone()),
                     kek_id: None,
                     pqc_encrypted_secret: None,
@@ -49322,6 +49852,8 @@ mod tests {
                 &admin,
                 key_beta.id,
                 UpdateSecretRequest {
+                    storage_backend: None,
+                    external_ref: None,
                     name: Some("key-beta-renamed".to_owned()),
                     kek_id: None,
                     pqc_encrypted_secret: None,
@@ -49340,6 +49872,8 @@ mod tests {
                 &admin,
                 key_beta.id,
                 UpdateSecretRequest {
+                    storage_backend: None,
+                    external_ref: None,
                     name: Some(key_beta.name.clone()),
                     kek_id: None,
                     pqc_encrypted_secret: None,
@@ -49358,6 +49892,8 @@ mod tests {
                 &admin,
                 key_alpha.id,
                 UpdateSecretRequest {
+                    storage_backend: None,
+                    external_ref: None,
                     name: Some("key-alpha-renamed".to_owned()),
                     kek_id: None,
                     pqc_encrypted_secret: None,
@@ -50309,6 +50845,8 @@ mod tests {
                 .create_secret(
                     &admin,
                     CreateSecretRequest {
+                        storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                        external_ref: None,
                         name: format!("bench-ref-key-{i:02}"),
                         purpose: "tokenization".to_owned(),
                         kek_id: Some("default".to_owned()),
@@ -50326,6 +50864,8 @@ mod tests {
             .create_secret(
                 &admin,
                 CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
                     name: "bench-rename-key".to_owned(),
                     purpose: "tokenization".to_owned(),
                     kek_id: Some("default".to_owned()),
@@ -50341,6 +50881,8 @@ mod tests {
             .create_secret(
                 &admin,
                 CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
                     name: "bench-rotate-key".to_owned(),
                     purpose: "tokenization".to_owned(),
                     kek_id: Some("default".to_owned()),
@@ -50359,6 +50901,8 @@ mod tests {
                 .create_secret(
                     &admin,
                     CreateSecretRequest {
+                        storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                        external_ref: None,
                         name: format!("bench-delete-key-{i:02}"),
                         purpose: "tokenization".to_owned(),
                         kek_id: Some("default".to_owned()),
@@ -50484,6 +51028,8 @@ mod tests {
                 &admin,
                 rename_target.id,
                 UpdateSecretRequest {
+                    storage_backend: None,
+                    external_ref: None,
                     name: Some("bench-rename-key-next".to_owned()),
                     kek_id: None,
                     pqc_encrypted_secret: None,
@@ -52253,6 +52799,8 @@ mod tests {
             .create_secret(
                 &admin,
                 CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
                     name: "ch-tls-cred".to_owned(),
                     purpose: "sink_credential".to_owned(),
                     kek_id: Some("kek-synthetic-01".to_owned()),
@@ -52267,6 +52815,8 @@ mod tests {
             .create_secret(
                 &admin,
                 CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
                     name: "pg-tls-cred".to_owned(),
                     purpose: "connection_credential".to_owned(),
                     kek_id: Some("kek-synthetic-01".to_owned()),
@@ -52444,6 +52994,8 @@ mod tests {
             .create_secret(
                 &admin,
                 CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
                     name: "pg-ssh-tunnel-cred".to_owned(),
                     purpose: "ssh_tunnel_credential".to_owned(),
                     kek_id: Some("kek-synthetic-01".to_owned()),
@@ -52458,6 +53010,8 @@ mod tests {
             .create_secret(
                 &admin,
                 CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
                     name: "ch-ssh-tunnel-cred".to_owned(),
                     purpose: "ssh_tunnel_credential".to_owned(),
                     kek_id: Some("kek-synthetic-01".to_owned()),
@@ -52472,6 +53026,8 @@ mod tests {
             .create_secret(
                 &admin,
                 CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
                     name: "wrong-purpose-cred".to_owned(),
                     purpose: "connection_credential".to_owned(),
                     kek_id: Some("kek-synthetic-01".to_owned()),
@@ -53014,6 +53570,7 @@ mod tests {
             destination_namespace_mode: None,
             destination_namespace_format: None,
             destination_table_prefix: None,
+            include_destination_metadata_columns: false,
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
@@ -53540,6 +54097,7 @@ mod tests {
             destination_namespace_mode: None,
             destination_namespace_format: None,
             destination_table_prefix: None,
+            include_destination_metadata_columns: false,
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
@@ -54118,6 +54676,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -54163,6 +54722,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: None,
                     tag_ids: None,
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -54262,6 +54822,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: None,
                     tag_ids: None,
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -54473,6 +55034,7 @@ mod tests {
                         destination_namespace_mode: None,
                         destination_namespace_format: None,
                         destination_table_prefix: None,
+                        include_destination_metadata_columns: false,
                         post_job_scripts: vec![PostJobScriptInput {
                             id: None,
                             name: "Bad Script".to_owned(),
@@ -54524,6 +55086,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     post_job_scripts: Vec::new(),
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
@@ -55489,6 +56052,7 @@ mod tests {
                         destination_namespace_mode: None,
                         destination_namespace_format: None,
                         destination_table_prefix: None,
+                        include_destination_metadata_columns: false,
                         tag_ids: Vec::new(),
                         max_concurrent_partitions: None,
                         run_timeout_secs: None,
@@ -55618,6 +56182,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -55840,6 +56405,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -55873,6 +56439,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -56372,6 +56939,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -56459,6 +57027,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -57163,6 +57732,7 @@ mod tests {
             destination_namespace_mode: None,
             destination_namespace_format: None,
             destination_table_prefix: None,
+            include_destination_metadata_columns: false,
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
@@ -57430,6 +58000,7 @@ mod tests {
             destination_namespace_mode: None,
             destination_namespace_format: None,
             destination_table_prefix: None,
+            include_destination_metadata_columns: false,
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
@@ -57726,6 +58297,7 @@ mod tests {
                 destination_namespace_mode: None,
                 destination_namespace_format: None,
                 destination_table_prefix: None,
+                include_destination_metadata_columns: false,
                 destination_targets: Vec::new(),
                 selected_tables: None,
                 policy_tables_total: None,
@@ -57868,6 +58440,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     post_job_scripts: vec![PostJobScriptInput {
                         id: None,
                         name: "Post-job check".to_owned(),
@@ -58228,6 +58801,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     post_job_scripts: Vec::new(),
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
@@ -58408,6 +58982,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -58612,6 +59187,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -58784,6 +59360,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -59019,6 +59596,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -59304,6 +59882,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -59513,6 +60092,7 @@ mod tests {
                 destination_namespace_mode: None,
                 destination_namespace_format: None,
                 destination_table_prefix: None,
+                include_destination_metadata_columns: false,
                 destination_targets: Vec::new(),
                 selected_tables: None,
                 policy_tables_total: None,
@@ -59597,6 +60177,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -60129,6 +60710,7 @@ mod tests {
             destination_namespace_mode: None,
             destination_namespace_format: None,
             destination_table_prefix: None,
+            include_destination_metadata_columns: false,
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
@@ -60672,6 +61254,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -60738,6 +61321,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: None,
                     tag_ids: None,
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -60995,6 +61579,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: Some(60),
@@ -61248,6 +61833,7 @@ mod tests {
             destination_namespace_mode: None,
             destination_namespace_format: None,
             destination_table_prefix: None,
+            include_destination_metadata_columns: false,
             tag_ids: Vec::new(),
             max_concurrent_partitions: None,
             run_timeout_secs: None,
@@ -61585,6 +62171,7 @@ mod tests {
             destination_namespace_mode: None,
             destination_namespace_format: None,
             destination_table_prefix: None,
+            include_destination_metadata_columns: false,
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
@@ -62021,6 +62608,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -62178,6 +62766,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -63430,6 +64019,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -63664,6 +64254,8 @@ mod tests {
             .create_secret(
                 &admin,
                 CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
                     name: "mask-alpha".to_owned(),
                     purpose: "hmac_key".to_owned(),
                     kek_id: Some("local-dev-kek".to_owned()),
@@ -63680,6 +64272,8 @@ mod tests {
             .create_secret(
                 &admin,
                 CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
                     name: "mask-alpha".to_owned(),
                     purpose: "hmac_key".to_owned(),
                     kek_id: Some("local-dev-kek".to_owned()),
@@ -63700,6 +64294,8 @@ mod tests {
             .create_secret(
                 &admin,
                 CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
                     name: "mask-beta".to_owned(),
                     purpose: "hmac_key".to_owned(),
                     kek_id: Some("local-dev-kek".to_owned()),
@@ -63718,6 +64314,8 @@ mod tests {
                 &admin,
                 created.id,
                 UpdateSecretRequest {
+                    storage_backend: None,
+                    external_ref: None,
                     name: Some("mask-beta".to_owned()),
                     kek_id: None,
                     pqc_encrypted_secret: None,
@@ -63737,6 +64335,8 @@ mod tests {
                 &admin,
                 created.id,
                 UpdateSecretRequest {
+                    storage_backend: None,
+                    external_ref: None,
                     name: Some("mask-alpha-v2".to_owned()),
                     kek_id: None,
                     pqc_encrypted_secret: None,
@@ -63762,6 +64362,8 @@ mod tests {
                 &admin,
                 created.id,
                 UpdateSecretRequest {
+                    storage_backend: None,
+                    external_ref: None,
                     name: Some("mask-alpha-v2".to_owned()),
                     kek_id: Some("local-dev-kek-2".to_owned()),
                     pqc_encrypted_secret: None,
@@ -63840,6 +64442,8 @@ mod tests {
             let now = Timestamp::now();
             guard.insert_secret(StoredSecret {
                 meta: SecretRef {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
                     id,
                     name: "superseded-old-name".to_owned(),
                     purpose: "hmac_key".to_owned(),
@@ -63856,6 +64460,8 @@ mod tests {
             });
             guard.insert_secret(StoredSecret {
                 meta: SecretRef {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
                     id,
                     name: "superseded-new-name".to_owned(),
                     purpose: "hmac_key".to_owned(),
@@ -63890,6 +64496,8 @@ mod tests {
             .create_secret(
                 &admin,
                 CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
                     name: "key-v1".to_owned(),
                     purpose: "hmac_key".to_owned(),
                     kek_id: Some("local-dev-kek".to_owned()),
@@ -63904,6 +64512,8 @@ mod tests {
             .create_secret(
                 &admin,
                 CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
                     name: "key-rotated".to_owned(),
                     purpose: "hmac_key".to_owned(),
                     kek_id: Some("local-dev-kek".to_owned()),
@@ -64217,6 +64827,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -64635,6 +65246,7 @@ mod tests {
             destination_namespace_mode: None,
             destination_namespace_format: None,
             destination_table_prefix: None,
+            include_destination_metadata_columns: false,
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
@@ -65187,6 +65799,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -65351,6 +65964,7 @@ mod tests {
                 destination_namespace_mode: None,
                 destination_namespace_format: None,
                 destination_table_prefix: None,
+                include_destination_metadata_columns: false,
                 tag_ids: Vec::new(),
                 max_concurrent_partitions: None,
                 run_timeout_secs: None,
@@ -65505,6 +66119,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -66038,6 +66653,8 @@ mod tests {
             .create_secret(
                 &admin,
                 CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
                     name: "wh-hmac-signing".to_owned(),
                     purpose: "webhook_signing".to_owned(),
                     kek_id: Some("default".to_owned()),
@@ -66052,6 +66669,8 @@ mod tests {
             .create_secret(
                 &admin,
                 CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
                     name: "wh-bearer-header".to_owned(),
                     purpose: "webhook_signing".to_owned(),
                     kek_id: Some("default".to_owned()),
@@ -66291,7 +66910,7 @@ mod tests {
             .find(|e| e.resource_id == run.id.to_string())
             .expect("clear audit entry");
         let obj = entry.metadata.as_object().expect("metadata object");
-        assert_eq!(obj.len(), 10);
+        assert_eq!(obj.len(), 11);
         assert_eq!(obj.get("clear_only"), Some(&json!(true)));
         assert_eq!(obj.get("pipeline_id"), Some(&json!(pipeline.id)));
         assert_eq!(
@@ -66304,6 +66923,7 @@ mod tests {
             "destination_namespace_mode",
             "destination_namespace_format",
             "destination_table_prefix",
+            "include_destination_metadata_columns",
             "destination_targets",
             "selected_tables",
         ] {
@@ -66843,6 +67463,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -67539,6 +68160,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -68484,6 +69106,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -68646,6 +69269,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: vec![tag.id],
                 },
             )
@@ -69009,6 +69633,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -69359,6 +69984,7 @@ mod tests {
                         destination_namespace_mode: None,
                         destination_namespace_format: None,
                         destination_table_prefix: None,
+                        include_destination_metadata_columns: false,
                         tag_ids: Vec::new(),
                         max_concurrent_partitions: None,
                         run_timeout_secs: None,
@@ -69621,6 +70247,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -69789,6 +70416,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                 },
             )
@@ -70809,6 +71437,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     post_job_scripts: mk_post_job_script_inputs(
                         "create",
                         MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
@@ -70864,6 +71493,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: None,
                     post_job_scripts: Some(mk_post_job_script_inputs(
                         "replace",
                         MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
@@ -71095,6 +71725,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     post_job_scripts: mk_post_job_script_inputs(
                         "init-a",
                         MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
@@ -71131,6 +71762,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     post_job_scripts: Vec::new(),
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
@@ -71171,6 +71803,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: None,
                     post_job_scripts: Some(mk_post_job_script_inputs(
                         "updated-a",
                         MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
@@ -71283,6 +71916,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     post_job_scripts: mk_post_job_script_inputs(
                         "before-cancel",
                         MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
@@ -71319,6 +71953,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     post_job_scripts: Vec::new(),
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
@@ -71382,6 +72017,7 @@ mod tests {
                         destination_namespace_mode: None,
                         destination_namespace_format: None,
                         destination_table_prefix: None,
+                        include_destination_metadata_columns: None,
                         post_job_scripts: Some(mk_post_job_script_inputs(
                             "after-cancel",
                             MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
@@ -71510,6 +72146,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     post_job_scripts: mk_post_job_script_inputs(
                         "bench-init",
                         MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
@@ -71546,6 +72183,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     post_job_scripts: Vec::new(),
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
@@ -71625,6 +72263,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: None,
                     post_job_scripts: Some(mk_post_job_script_inputs(
                         "bench-replaced",
                         MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
@@ -71799,6 +72438,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                 },
             )
@@ -71833,6 +72473,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                 },
             )
@@ -71950,6 +72591,7 @@ mod tests {
                         destination_namespace_mode: None,
                         destination_namespace_format: None,
                         destination_table_prefix: Some("v1_".to_owned()),
+                        include_destination_metadata_columns: false,
                         tag_ids: Vec::new(),
                     },
                 )
@@ -72038,6 +72680,7 @@ mod tests {
                             "Europe/London",
                         )]),
                         destination_table_prefix: Some(Some("cl_".to_owned())),
+                        include_destination_metadata_columns: None,
                         ..Default::default()
                     },
                 )
@@ -72109,6 +72752,7 @@ mod tests {
                         )]),
                         post_job_scripts: Some(vec![mk_clickhouse_script_input("opt", "ch_alpha")]),
                         destination_table_prefix: Some(Some("up_".to_owned())),
+                        include_destination_metadata_columns: None,
                         ..Default::default()
                     },
                 )
@@ -72339,6 +72983,7 @@ mod tests {
                         destination_namespace_mode: None,
                         destination_namespace_format: None,
                         destination_table_prefix: None,
+                        include_destination_metadata_columns: false,
                         tag_ids: Vec::new(),
                     },
                 )
@@ -72715,6 +73360,7 @@ mod tests {
                 base_id,
                 UpdatePipelineRequest {
                     destination_table_prefix: Some(Some("raced_".to_owned())),
+                    include_destination_metadata_columns: None,
                     ..Default::default()
                 },
             )
@@ -74263,6 +74909,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -74733,6 +75380,7 @@ mod tests {
                 destination_namespace_mode: None,
                 destination_namespace_format: None,
                 destination_table_prefix: None,
+                include_destination_metadata_columns: false,
                 destination_targets: Vec::new(),
                 selected_tables: None,
                 policy_tables_total: None,
@@ -74892,6 +75540,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -75133,6 +75782,270 @@ mod tests {
             matches!(clear_err, ServerError::Validation(_)),
             "expected Validation error when clearing object_store_url, got {clear_err:?}"
         );
+    }
+
+    struct StubExternalStore {
+        backend: SecretStorageBackend,
+        secrets: BTreeMap<String, Vec<u8>>,
+        denied_refs: BTreeSet<String>,
+    }
+
+    #[async_trait]
+    impl unbak_keys::ExternalSecretStore for StubExternalStore {
+        fn backend(&self) -> SecretStorageBackend {
+            self.backend
+        }
+
+        async fn resolve_secret(&self, external_ref: &str) -> unbak_keys::Result<SecretBytes> {
+            if self.denied_refs.contains(external_ref) {
+                return Err(KeyError::ExternalAccessDenied {
+                    backend: self.backend.as_str(),
+                    hint: "IAM role lacks secretsmanager:GetSecretValue".to_owned(),
+                });
+            }
+            self.secrets
+                .get(external_ref)
+                .map(|bytes| SecretBytes::new(bytes.clone()))
+                .ok_or_else(|| KeyError::ExternalSecretNotFound {
+                    backend: self.backend.as_str(),
+                    hint: "verify ARN exists".to_owned(),
+                })
+        }
+
+        async fn health_check(&self) -> ExternalBackendHealth {
+            ExternalBackendHealth {
+                backend: self.backend,
+                label: self.backend.label().to_owned(),
+                configured: true,
+                healthy: true,
+                message: Some("stub configured".to_owned()),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn external_secret_crud_validation_and_probe_lease() {
+        let mut registry = ExternalSecretStoreRegistry::new();
+        let aws_arn = "arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/pg-read-AbCdEf";
+        let aws_arn_v2 = "arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/pg-read-ZyXwVu";
+        let denied_arn = "arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/denied-AbCdEf";
+        registry.register(Arc::new(StubExternalStore {
+            backend: SecretStorageBackend::AwsSecretsManager,
+            secrets: BTreeMap::from([(
+                aws_arn.to_owned(),
+                b"{\"password\":\"super-secret-value-never-leaked\"}".to_vec(),
+            )]),
+            denied_refs: BTreeSet::from([denied_arn.to_owned()]),
+        }));
+
+        let store = InMemoryStore::new().with_external_secret_stores(Arc::new(registry));
+        let admin = mk_fast_user(&store, "admin-ext-sec", vec![Role::Admin]).await;
+
+        // 1. Metadata backend statuses report configured AWS + unconfigured others
+        let statuses = store
+            .external_secret_backend_statuses()
+            .await
+            .expect("statuses");
+        assert_eq!(statuses.len(), 4);
+        assert!(
+            statuses
+                .iter()
+                .any(|s| s.backend == SecretStorageBackend::AwsSecretsManager
+                    && s.configured
+                    && s.healthy)
+        );
+        assert!(
+            statuses
+                .iter()
+                .any(|s| s.backend == SecretStorageBackend::HashiCorpVault && !s.configured)
+        );
+
+        // 2. Validate external ref: valid readable secret never leaks secret bytes
+        let valid_resp = store
+            .validate_external_secret_ref(ValidateExternalSecretRefRequest {
+                storage_backend: SecretStorageBackend::AwsSecretsManager,
+                external_ref: aws_arn.to_owned(),
+            })
+            .await
+            .expect("validate ok");
+        assert!(valid_resp.valid);
+        assert!(valid_resp.syntax_valid);
+        assert!(valid_resp.readable);
+        assert!(
+            !valid_resp
+                .message
+                .contains("super-secret-value-never-leaked")
+        );
+
+        // 3. Validate external ref: denied secret reports readable=false with hint
+        let denied_resp = store
+            .validate_external_secret_ref(ValidateExternalSecretRefRequest {
+                storage_backend: SecretStorageBackend::AwsSecretsManager,
+                external_ref: denied_arn.to_owned(),
+            })
+            .await
+            .expect("validate denied");
+        assert!(!denied_resp.valid);
+        assert!(denied_resp.syntax_valid);
+        assert!(!denied_resp.readable);
+        assert!(denied_resp.hint.as_deref().unwrap_or("").contains("IAM"));
+
+        // 4. Validate external ref: unconfigured backend reports syntax_valid=true, readable=false
+        let uncfg_resp = store
+            .validate_external_secret_ref(ValidateExternalSecretRefRequest {
+                storage_backend: SecretStorageBackend::HashiCorpVault,
+                external_ref: "secret/data/unbak/prod".to_owned(),
+            })
+            .await
+            .expect("validate unconfigured");
+        assert!(!uncfg_resp.valid);
+        assert!(uncfg_resp.syntax_valid);
+        assert!(!uncfg_resp.readable);
+        assert!(uncfg_resp.hint.is_some());
+
+        // 5. Reject external storage for ADR 0008 server-generated tokenization purpose
+        let tok_err = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "bad-tok-ext".to_owned(),
+                    purpose: "tokenization".to_owned(),
+                    storage_backend: SecretStorageBackend::AwsSecretsManager,
+                    external_ref: Some(aws_arn.to_owned()),
+                    kek_id: None,
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect_err("tokenization must reject external backend");
+        assert!(tok_err.to_string().contains("internal_envelope"));
+
+        // 6. Create external connector credential secret
+        let created = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "prod-pg-external".to_owned(),
+                    purpose: "connection_credential".to_owned(),
+                    storage_backend: SecretStorageBackend::AwsSecretsManager,
+                    external_ref: Some(aws_arn.to_owned()),
+                    kek_id: None,
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create external secret");
+        assert_eq!(
+            created.storage_backend,
+            SecretStorageBackend::AwsSecretsManager
+        );
+        assert_eq!(created.external_ref.as_deref(), Some(aws_arn));
+        assert_eq!(created.algorithm, "EXTERNAL");
+        assert!(created.kek_id.is_empty());
+        assert_eq!(created.version, 1);
+
+        // 7. Resolve via server helper returns the exact bytes in SecretBytes
+        let resolved = store
+            .unwrap_secret_for_test(created.id)
+            .await
+            .expect("resolve external secret");
+        assert_eq!(
+            resolved.expose_secret(),
+            b"{\"password\":\"super-secret-value-never-leaked\"}"
+        );
+
+        // 8. Rotate is rejected for external secrets
+        let rot_err = store
+            .rotate_secret(
+                &admin,
+                created.id,
+                RotateSecretRequest {
+                    kek_id: "default".to_owned(),
+                    reason: "test rotate".to_owned(),
+                },
+            )
+            .await
+            .expect_err("rotate must fail for external secret");
+        assert!(rot_err.to_string().contains("external secret store"));
+
+        // 9. Update external_ref bumps version
+        let updated = store
+            .update_secret(
+                &admin,
+                created.id,
+                UpdateSecretRequest {
+                    name: None,
+                    storage_backend: None,
+                    external_ref: Some(aws_arn_v2.to_owned()),
+                    kek_id: None,
+                    pqc_encrypted_secret: None,
+                    reason: "point to rotated ARN".to_owned(),
+                },
+            )
+            .await
+            .expect("update external_ref");
+        assert_eq!(updated.version, 2);
+        assert_eq!(updated.external_ref.as_deref(), Some(aws_arn_v2));
+
+        // 10. Probe job lease delivers external_secret (not wrapped_secret)
+        let conn = store
+            .create_connection(
+                &admin,
+                CreateConnectionRequest {
+                    name: "ext-pg-conn".to_owned(),
+                    kind: "postgres".to_owned(),
+                    config: json!({
+                        "host": "db.internal",
+                        "port": 5432,
+                        "database": "app",
+                        "username": "readonly"
+                    }),
+                    secret_id: Some(created.id),
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("create connection");
+        let _probe = store
+            .enqueue_probe_job(
+                &admin,
+                ProbeJobTargetSpec {
+                    target_kind: ProbeJobTargetKind::Connection,
+                    target_id: Some(conn.id),
+                    connector_kind: conn.kind.clone(),
+                    config: conn.config.clone(),
+                    object_store_url: None,
+                    secret_id: conn.secret_id,
+                    ssh_tunnel_secret_id: conn.ssh_tunnel_secret_id,
+                },
+                Vec::new(),
+            )
+            .await
+            .expect("enqueue probe");
+        let leased = store
+            .lease_next_probe_job(
+                LeaseProbeJobRequest {
+                    worker_id: "worker-ext-1".to_owned(),
+                    lease_ttl_secs: Some(60),
+                },
+                Timestamp::now(),
+            )
+            .await
+            .expect("lease probe")
+            .expect("probe leased");
+        assert!(leased.wrapped_secret.is_none());
+        let ext_lease = leased.external_secret.expect("external_secret delivered");
+        assert_eq!(ext_lease.secret_id, created.id);
+        assert_eq!(
+            ext_lease.storage_backend,
+            SecretStorageBackend::AwsSecretsManager
+        );
+        assert_eq!(ext_lease.external_ref, aws_arn_v2);
+        assert_eq!(ext_lease.purpose, "connection_credential");
     }
 }
 

@@ -5,6 +5,7 @@ export type AccessTab = 'users' | 'roles';
 export type CatalogView = 'tree' | 'changes';
 export type ClassificationTab = 'queue' | 'rules';
 export type KeysTab = 'secrets' | 'pqc';
+export type SystemTab = 'status' | 'settings';
 export type PolicyPanel = 'recommendations';
 export type KeysUnusedParam = 'true';
 export type PipelineWizardParam = 'setup';
@@ -29,7 +30,7 @@ interface RouteParams {
   unused?: KeysUnusedParam;
   userId?: string;
   roleId?: string;
-  tab?: AccessTab | ClassificationTab | KeysTab;
+  tab?: AccessTab | ClassificationTab | KeysTab | SystemTab;
   view?: CatalogView;
   panel?: PolicyPanel;
   wizard?: PipelineWizardParam;
@@ -142,7 +143,7 @@ const ALLOWED_PARAMS_BY_SCREEN: Record<ScreenId, readonly (keyof RouteParams)[]>
   users: ['tab', 'userId', 'roleId'],
   alerts: [],
   security: [],
-  system: [],
+  system: ['tab'],
   account: [],
 };
 
@@ -166,6 +167,7 @@ const VALID_SCREENS = new Set<ScreenId>([
 const VALID_ACCESS_TABS = new Set<AccessTab>(['users', 'roles']);
 const VALID_CLASSIFICATION_TABS = new Set<ClassificationTab>(['queue', 'rules']);
 const VALID_KEYS_TABS = new Set<KeysTab>(['secrets', 'pqc']);
+const VALID_SYSTEM_TABS = new Set<SystemTab>(['status', 'settings']);
 const VALID_CATALOG_VIEWS = new Set<CatalogView>(['tree', 'changes']);
 const VALID_POLICY_PANELS = new Set<PolicyPanel>(['recommendations']);
 const VALID_KEYS_UNUSED = new Set<KeysUnusedParam>(['true']);
@@ -217,6 +219,8 @@ function setValidatedParam(
       params.tab = raw as ClassificationTab;
     } else if (screen === 'keys' && VALID_KEYS_TABS.has(raw as KeysTab)) {
       params.tab = raw as KeysTab;
+    } else if (screen === 'system' && VALID_SYSTEM_TABS.has(raw as SystemTab)) {
+      params.tab = raw as SystemTab;
     }
   } else if (key === 'view') {
     if (VALID_CATALOG_VIEWS.has(raw as CatalogView)) {

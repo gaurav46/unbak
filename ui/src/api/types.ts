@@ -7,6 +7,13 @@ export type SystemStatusResponse = Schemas['SystemStatusResponse'];
 export type WorkerHealthStatus = Schemas['WorkerHealthStatus'];
 export type WorkerFleetStatus = Schemas['WorkerFleetStatus'];
 export type WorkerStatus = Schemas['WorkerStatus'];
+export type RuntimeEnvironmentSettingCategory = Schemas['RuntimeEnvironmentSettingCategory'];
+export type RuntimeEnvironmentSettingSource = Schemas['RuntimeEnvironmentSettingSource'];
+export type RuntimeEnvironmentSettingReloadMode = Schemas['RuntimeEnvironmentSettingReloadMode'];
+export type RuntimeEnvironmentSettingEntry = Schemas['RuntimeEnvironmentSettingEntry'];
+export type RuntimeEnvironmentSettingsResponse = Schemas['RuntimeEnvironmentSettingsResponse'];
+export type UpdateRuntimeEnvironmentSettingRequest =
+  Schemas['UpdateRuntimeEnvironmentSettingRequest'];
 export type UserProfile = Schemas['UserProfile'];
 export type LoginRequest = Schemas['LoginRequest'];
 export type LoginResponse = Schemas['LoginResponse'];
@@ -94,6 +101,7 @@ export type PolicyVirtualForeignKey = Schemas['PolicyVirtualForeignKey'];
 export type PolicySubsetTarget = Schemas['PolicySubsetTarget'];
 export type PolicySubsettingConfig = Schemas['PolicySubsettingConfig'];
 export type ColumnAction = Schemas['ColumnAction'];
+export type GeoRole = Schemas['GeoRole'];
 export type ParseErrorFallback = Schemas['ParseErrorFallback'];
 export type NoMatchFallback = Schemas['NoMatchFallback'];
 export type PathRuleParam = Schemas['PathRuleParam'];
@@ -137,6 +145,7 @@ export type CategoricalDpPreviewSummary = Schemas['CategoricalDpPreviewSummary']
 export type CategoricalPartitionPreviewSummary = Schemas['CategoricalPartitionPreviewSummary'];
 export type ContinuousDistributionPreviewSummary = Schemas['ContinuousDistributionPreviewSummary'];
 export type ColumnPreviewResult = Schemas['ColumnPreviewResult'];
+export type GeoPreviewRow = Schemas['GeoPreviewRow'];
 export type PolicyPreviewResponse = Schemas['PolicyPreviewResponse'];
 export type PolicyPrivacySummaryRequest = Schemas['PolicyPrivacySummaryRequest'];
 export type TablePrivacySummary = Schemas['TablePrivacySummary'];
@@ -243,10 +252,13 @@ export type PqcPublicKeysResponse = Schemas['PqcPublicKeysResponse'];
 export type RotatePqcKeysRequest = Schemas['RotatePqcKeysRequest'];
 
 export type SecretUsageRef = Schemas['SecretUsageRef'];
+export type SecretStorageBackend = Schemas['SecretStorageBackend'];
 export type SecretRef = Schemas['SecretRef'];
 export type CreateSecretRequest = Schemas['CreateSecretRequest'];
 export type UpdateSecretRequest = Schemas['UpdateSecretRequest'];
 export type RotateSecretRequest = Schemas['RotateSecretRequest'];
+export type ValidateExternalSecretRefRequest = Schemas['ValidateExternalSecretRefRequest'];
+export type ValidateExternalSecretRefResponse = Schemas['ValidateExternalSecretRefResponse'];
 
 export type AuditEntry = Schemas['AuditEntry'];
 

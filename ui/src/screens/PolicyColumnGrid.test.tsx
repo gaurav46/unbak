@@ -735,6 +735,7 @@ describe('PolicyColumnGrid keyNameColumn query status states', () => {
           version: 2,
           algorithm: 'hmac-sha256',
           kek_id: 'kek-1',
+          storage_backend: 'internal_envelope',
           used_by: [],
           created_at: '2026-01-01T00:00:00Z',
         },

@@ -1505,4 +1505,111 @@ describe('CreateSecretDialog active KEK discovery and secret preservation', () =
       expect(createRequests).toBe(2);
     });
   });
+
+  describe('external secret store references', () => {
+    it('validates and saves an AWS Secrets Manager reference without sealing plaintext', async () => {
+      const user = userEvent.setup();
+      const capturedCreateBodies: Array<Record<string, unknown>> = [];
+      const capturedValidateBodies: Array<Record<string, unknown>> = [];
+
+      server.use(
+        http.get(`${API_BASE}/keys/metadata`, () =>
+          HttpResponse.json({
+            active_kek_id: 'dev-kek-01',
+            external_backends: [
+              {
+                backend: 'aws_secrets_manager',
+                configured: true,
+                detail: 'AWS Secrets Manager (region: us-east-1)',
+              },
+            ],
+          }),
+        ),
+        http.post(`${API_BASE}/keys/validate-external-ref`, async ({ request }) => {
+          const body = (await request.json()) as Record<string, unknown>;
+          capturedValidateBodies.push(body);
+          return HttpResponse.json({
+            valid: true,
+            syntax_valid: true,
+            reachable: true,
+            message: 'Reference verified and reachable.',
+            hint: null,
+          });
+        }),
+        http.post(`${API_BASE}/keys`, async ({ request }) => {
+          const body = (await request.json()) as Record<string, unknown>;
+          capturedCreateBodies.push(body);
+          return HttpResponse.json(
+            {
+              id: 'sec-ext-aws-1',
+              name: String(body.name),
+              purpose: String(body.purpose),
+              kek_id: 'external:aws_secrets_manager',
+              algorithm: 'external-ref',
+              storage_backend: body.storage_backend,
+              external_ref: body.external_ref,
+              version: 1,
+              created_by: 'u-admin',
+              created_at: new Date().toISOString(),
+              rotated_at: null,
+              used_by: [],
+            },
+            { status: 201 },
+          );
+        }),
+      );
+
+      render(<CreateSecretHarness defaultPurpose="connection_credential" />);
+      await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
+      const dialog = screen.getByRole('dialog');
+
+      // Switch to External Secret Store.
+      await user.click(within(dialog).getByRole('button', { name: /external secret store/i }));
+      expect(
+        within(dialog).getByRole('button', { name: /external secret store/i }),
+      ).toHaveAttribute('aria-pressed', 'true');
+
+      const arn = 'arn:aws:secretsmanager:us-east-1:123456789012:secret:unbak/prod/postgres-AbCdEf';
+      await user.click(within(dialog).getByLabelText(/secret name/i));
+      await user.paste('prod-pg-aws-ref');
+      await user.click(within(dialog).getByLabelText(/external secret reference/i));
+      await user.paste(arn);
+
+      // Test Reference verifies against POST /api/keys/validate-external-ref.
+      await user.click(within(dialog).getByRole('button', { name: /test reference/i }));
+      expect(
+        await within(dialog).findByText(/reference verified and reachable/i),
+      ).toBeInTheDocument();
+      expect(capturedValidateBodies).toHaveLength(1);
+      expect(capturedValidateBodies[0]).toEqual({
+        storage_backend: 'aws_secrets_manager',
+        external_ref: arn,
+      });
+
+      // Submit saves pointer without PQC sealing.
+      await user.click(within(dialog).getByRole('button', { name: /save secret reference/i }));
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      });
+      expect(capturedCreateBodies).toHaveLength(1);
+      expect(capturedCreateBodies[0]).toMatchObject({
+        name: 'prod-pg-aws-ref',
+        purpose: 'connection_credential',
+        storage_backend: 'aws_secrets_manager',
+        external_ref: arn,
+      });
+      expect(capturedCreateBodies[0]?.pqc_encrypted_secret).toBeNull();
+    });
+
+    it('does not offer External Secret Store for tokenization purpose', async () => {
+      const user = userEvent.setup();
+      render(<CreateSecretHarness defaultPurpose="tokenization" />);
+      await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
+      const dialog = screen.getByRole('dialog');
+
+      expect(
+        within(dialog).queryByRole('button', { name: /external secret store/i }),
+      ).not.toBeInTheDocument();
+    });
+  });
 });
