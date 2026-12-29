@@ -31,6 +31,7 @@ import {
   getConsistentWithFromParams,
   getFindAndReplaceValidationError,
   inspectRegexPattern,
+  isEmailFakeKind,
   isLowerEnvLeafActionBlocked,
   isRegexGroupActionBlockedInLowerEnv,
   LEAF_COLUMN_ACTIONS,
@@ -43,6 +44,7 @@ import {
   validateCsvDelimiter,
   validateCsvMaskParams,
   validateCsvQuoteChar,
+  validateEmailDomain,
   validateFindAndReplaceParams,
   validateLinkGroupName,
   validateRustRegexPattern,
@@ -1092,8 +1094,9 @@ describe('policyJson and policyDiff with transform_params', () => {
     expect(parsePolicyImportJson(badScaleJson).ok).toBe(false);
   });
 
-  it('supports categorical, custom_categorical, and all 19 fake kinds', () => {
-    expect(FAKE_KINDS).toHaveLength(19);
+  it('supports categorical, custom_categorical, and all 20 fake kinds', () => {
+    expect(FAKE_KINDS).toHaveLength(20);
+    expect(FAKE_KINDS).toContain('unique_email');
     expect(FAKE_KINDS).toContain('ssn');
     expect(FAKE_KINDS).toContain('credit_card');
     expect(FAKE_KINDS).toContain('ip_address');
@@ -1842,6 +1845,121 @@ describe('policyJson and policyDiff with transform_params', () => {
         'secret',
         { min: 0, max: 100, consistent: true, preserve_nulls: true },
         'risk_score',
+      ),
+    ).toBeNull();
+  });
+
+  it('supports random_timestamp labels, seeding, sanitization, summary, and validation', () => {
+    expect(LEAF_COLUMN_ACTIONS).toContain('random_timestamp');
+    expect(formatColumnActionLabel('random_timestamp')).toBe('Random timestamp');
+
+    expect(actionSupportsKeyName('random_timestamp')).toBe(false);
+    expect(actionSupportsKeyName('random_timestamp', { consistent: true })).toBe(true);
+
+    expect(seedTransformParamsForAction('random_timestamp', null)).toEqual({
+      start_timestamp: '2024-01-01T00:00:00Z',
+      end_timestamp: '2026-01-01T00:00:00Z',
+      preserve_nulls: true,
+    });
+
+    expect(
+      sanitizeTransformParamsForAction('random_timestamp', {
+        start_timestamp: ' 2024-01-01T00:00:00Z ',
+        end_timestamp: ' 2026-01-01T00:00:00Z ',
+        consistent: true,
+        consistent_with: '  patient_mrn  ',
+        preserve_nulls: true,
+        min: 0,
+      }),
+    ).toEqual({
+      start_timestamp: '2024-01-01T00:00:00Z',
+      end_timestamp: '2026-01-01T00:00:00Z',
+      consistent: true,
+      consistent_with: 'patient_mrn',
+      preserve_nulls: true,
+    });
+
+    expect(
+      summarizeColumnParams({
+        column: 'admitted_at',
+        action: 'random_timestamp',
+        key_name: 'prod-phi-hmac-v2',
+        transform_params: {
+          start_timestamp: '2024-01-01T00:00:00Z',
+          end_timestamp: '2026-01-01T00:00:00Z',
+          consistent: true,
+          consistent_with: 'patient_mrn',
+          preserve_nulls: true,
+        },
+      }),
+    ).toBe(
+      '2024-01-01T00:00:00Z .. 2026-01-01T00:00:00Z, keyed · prod-phi-hmac-v2 · keyed by patient_mrn',
+    );
+
+    expect(
+      validateTransformParams(
+        'random_timestamp',
+        'lower-env',
+        'phi.direct',
+        {
+          start_timestamp: '2026-01-01T00:00:00Z',
+          end_timestamp: '2024-01-01T00:00:00Z',
+        },
+        'admitted_at',
+      ),
+    ).toMatch(/strictly earlier/i);
+
+    expect(
+      validateTransformParams(
+        'random_timestamp',
+        'lower-env',
+        'phi.direct',
+        {
+          start_timestamp: '2024-01-01',
+          end_timestamp: '2026-01-01T00:00:00Z',
+        },
+        'admitted_at',
+      ),
+    ).toMatch(/same temporal format/i);
+
+    expect(
+      validateTransformParams(
+        'random_timestamp',
+        'lower-env',
+        'secret',
+        {
+          start_timestamp: '2024-01-01T00:00:00Z',
+          end_timestamp: '2026-01-01T00:00:00Z',
+          consistent: true,
+          preserve_nulls: true,
+        },
+        'admitted_at',
+      ),
+    ).toBeNull();
+
+    expect(
+      validateTransformParams(
+        'random_timestamp',
+        'lower-env',
+        'phi.direct',
+        {
+          start_timestamp: '2024-01-01',
+          end_timestamp: '2026-01-01',
+        },
+        'birth_date',
+      ),
+    ).toBeNull();
+
+    expect(
+      validateTransformParams(
+        'random_timestamp',
+        'lower-env',
+        'phi.direct',
+        {
+          start_timestamp: '08:00:00',
+          end_timestamp: '17:30:00',
+        },
+        'shift_start',
       ),
     ).toBeNull();
   });
@@ -2729,5 +2847,105 @@ describe('policyJson and policyDiff with transform_params', () => {
     expect(matchingQuote.valid).toBe(false);
     expect(matchingQuote.quoteError).toMatch(/differ from delimiter/i);
     expect(matchingQuote.firstError).toBe(matchingQuote.quoteError);
+  });
+
+  it('supports unique_email fake kind and custom email_domain validation, sanitization, summary, and diff', () => {
+    expect(FAKE_KINDS).toContain('unique_email');
+    expect(formatFakeKind('unique_email')).toBe('Unique email');
+    expect(isEmailFakeKind('email')).toBe(true);
+    expect(isEmailFakeKind('unique_email')).toBe(true);
+    expect(isEmailFakeKind('full_name')).toBe(false);
+    expect(isEmailFakeKind(undefined)).toBe(false);
+
+    expect(validateEmailDomain('qa.example.test')).toBeNull();
+    expect(validateEmailDomain('  QA.Example.Test  ')).toBeNull();
+    expect(validateEmailDomain('sub-1.corp.example.com')).toBeNull();
+    expect(validateEmailDomain('')).not.toBeNull();
+    expect(validateEmailDomain('   ')).not.toBeNull();
+    expect(validateEmailDomain('bad domain')).not.toBeNull();
+    expect(validateEmailDomain('user@example.com')).not.toBeNull();
+    expect(validateEmailDomain('localhost')).not.toBeNull();
+    expect(validateEmailDomain('-bad.example.com')).not.toBeNull();
+    expect(validateEmailDomain('bad..example.com')).not.toBeNull();
+    expect(validateEmailDomain(`${'a'.repeat(250)}.com`)).not.toBeNull();
+
+    expect(
+      sanitizeTransformParamsForAction('fake', {
+        kind: 'unique_email',
+        email_domain: '  QA.Example.Test  ',
+        link_group: 'patient_identity',
+      }),
+    ).toEqual({
+      kind: 'unique_email',
+      email_domain: 'qa.example.test',
+      link_group: 'patient_identity',
+    });
+
+    expect(
+      sanitizeTransformParamsForAction('fake', {
+        kind: 'full_name',
+        email_domain: 'qa.example.test',
+      }),
+    ).toEqual({
+      kind: 'full_name',
+    });
+
+    expect(
+      summarizeColumnParams({
+        column: 'email',
+        action: 'fake',
+        transform_params: {
+          kind: 'unique_email',
+          email_domain: 'qa.example.test',
+        },
+      }),
+    ).toBe('Unique email · qa.example.test');
+
+    expect(
+      summarizeColumnParams({
+        column: 'email',
+        action: 'fake',
+        transform_params: {
+          kind: 'email',
+          email_domain: 'qa.example.test',
+          link_group: 'patient_identity',
+        },
+      }),
+    ).toBe('Email · qa.example.test · patient_identity');
+
+    expect(
+      formatTransformParamsForDiff({
+        kind: 'unique_email',
+        email_domain: 'qa.example.test',
+      }),
+    ).toEqual(['kind=unique_email', 'email_domain=qa.example.test']);
+
+    expect(
+      validateTransformParams(
+        'fake',
+        'lower-env',
+        'phi.direct',
+        { kind: 'unique_email', email_domain: 'qa.example.test' },
+        'dbo.Patients.email',
+      ),
+    ).toBeNull();
+    expect(
+      validateTransformParams(
+        'fake',
+        'lower-env',
+        'phi.direct',
+        { kind: 'unique_email', email_domain: 'bad domain' },
+        'dbo.Patients.email',
+      ),
+    ).toMatch(/email_domain|valid/i);
+    expect(
+      validateTransformParams(
+        'fake',
+        'lower-env',
+        'phi.direct',
+        { kind: 'full_name', email_domain: 'qa.example.test' },
+        'dbo.Patients.name',
+      ),
+    ).toMatch(/email_domain/i);
   });
 });
