@@ -5,7 +5,6 @@ import { useUpdateWorkspaceSignupSettings, useWorkspaceSignupSettings } from '..
 import type { PermissionInfo, RoleRecord, WorkspaceSignupSettings } from '../../api/types';
 import {
   ActionButton,
-  focusFieldById,
   FormErrorSummary,
   FormField,
   Heading,
@@ -127,13 +126,13 @@ export function SignupSettingsCard({
     const result = normalizeAndValidateDomain(domainDraft);
     if (result.error || !result.domain) {
       setDomainError(result.error ?? 'Enter a valid email domain.');
-      focusFieldById('signup-new-domain');
+      domainInputRef.current?.focus();
       return;
     }
     const nextDomain = result.domain;
     if (allowedDomains.includes(nextDomain)) {
       setDomainError(`${nextDomain} is already in the allowlist.`);
-      focusFieldById('signup-new-domain');
+      domainInputRef.current?.focus();
       return;
     }
     updateDraft((prev) => ({
@@ -176,7 +175,7 @@ export function SignupSettingsCard({
       const pendingDomain = normalizeAndValidateDomain(domainDraft);
       if (pendingDomain.error || !pendingDomain.domain) {
         setDomainError(pendingDomain.error ?? 'Enter a valid email domain.');
-        focusFieldById('signup-new-domain');
+        domainInputRef.current?.focus();
         return;
       }
       if (!domainsToSave.includes(pendingDomain.domain)) {
@@ -191,7 +190,7 @@ export function SignupSettingsCard({
       setDomainError(
         'Add at least one allowed email domain before enabling self-service registration.',
       );
-      focusFieldById('signup-new-domain');
+      domainInputRef.current?.focus();
       return;
     }
 
