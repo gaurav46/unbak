@@ -2363,10 +2363,11 @@ describe('IncrementalTableModeConfig WAL CDC (pgoutput) mode', () => {
       });
       const alert = screen.getByTestId('wal-cdc-probe-error');
       expect(alert).toHaveAttribute('role', 'alert');
-      expect(alert).toHaveTextContent('PostgreSQL `wal_level` is `replica` (required: `logical`)');
       expect(alert).toHaveTextContent(
-        'Set `wal_level = logical` in postgresql.conf and restart PostgreSQL.',
+        'PostgreSQL `wal_level` is `replica` (required: `logical`). Set `wal_level = logical` in postgresql.conf and restart PostgreSQL.',
       );
+      expect(alert).toHaveClass('rounded-lg', 'px-3', 'py-1.5', 'text-xs', 'font-semibold');
+      expect(alert).not.toHaveClass('rounded-xl', 'text-sm', 'font-normal');
       expect(screen.getByTestId('wal-cdc-verification-status')).toBe(statusNode);
       expect(statusNode).toBeEmptyDOMElement();
     });

@@ -205,6 +205,16 @@ export function LiveStatusRegion({
         ? 'min-w-0 wrap-break-word'
         : undefined;
 
+  const alertContainerClass =
+    variant === 'compact'
+      ? `w-full rounded-lg border px-3 py-1.5 flex flex-wrap items-start justify-between gap-2 text-xs font-semibold ${styles.container} ${className ?? ''}`
+      : `w-full rounded-xl border px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-sm font-medium ${styles.container} ${className ?? ''}`;
+
+  const alertContentClass =
+    variant === 'compact'
+      ? 'flex items-start gap-1.5 min-w-0'
+      : 'flex items-center gap-2.5 min-w-0';
+
   return (
     <>
       <div
@@ -258,9 +268,9 @@ export function LiveStatusRegion({
           id={isError ? id : undefined}
           role="alert"
           data-testid={alertTestId}
-          className={`w-full rounded-xl border px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-sm font-medium ${styles.container} ${className ?? ''}`}
+          className={alertContainerClass}
         >
-          <div className="flex items-center gap-2.5 min-w-0">
+          <div className={alertContentClass}>
             {icon === null ? null : icon !== undefined ? icon : <ToneIcon tone="error" />}
             <span className="wrap-break-word">{alertMessage}</span>
           </div>

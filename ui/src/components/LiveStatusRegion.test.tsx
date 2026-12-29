@@ -391,6 +391,21 @@ describe('LiveStatusRegion', () => {
     expect(screen.getByTestId('compact-inline-status')).toBe(status);
     expect(status).toHaveTextContent('Four-eyes blocked');
     expect(screen.getByTestId('custom-status-icon')).toBeInTheDocument();
+
+    rerender(
+      <LiveStatusRegion
+        message="Probe failed."
+        tone="error"
+        variant="compact"
+        testId="compact-inline-status"
+        alertTestId="compact-error-alert"
+      />,
+    );
+
+    const compactAlert = screen.getByTestId('compact-error-alert');
+    expect(compactAlert).toHaveAttribute('role', 'alert');
+    expect(compactAlert).toHaveClass('rounded-lg', 'px-3', 'py-1.5', 'text-xs', 'font-semibold');
+    expect(compactAlert).not.toHaveClass('rounded-xl', 'px-4', 'py-2.5', 'text-sm');
   });
 
   it('supports fallbackRef and fallbackToMainContent={false} for modal/drawer focus containment', async () => {

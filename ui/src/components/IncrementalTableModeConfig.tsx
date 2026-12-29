@@ -481,6 +481,15 @@ function evaluateWalProbeSteps(
   };
 }
 
+function formatWalProbeFailureMessage(message: string, hint: string | null): string {
+  const trimmedMessage = message.trim();
+  const trimmedHint = hint?.trim();
+  if (!trimmedHint) return trimmedMessage;
+  if (!trimmedMessage) return trimmedHint;
+  const separator = /[.!?:;]$/.test(trimmedMessage) ? ' ' : '. ';
+  return `${trimmedMessage}${separator}${trimmedHint}`;
+}
+
 interface PrimaryKeyErrorCalloutProps {
   id: string;
   error: string;
@@ -1071,7 +1080,7 @@ export function IncrementalTableModeConfig({
           tone: 'warning',
           variant: 'compact',
           bannerTestId: 'wal-cdc-setup-notice',
-          className: 'w-full flex-wrap items-center justify-between gap-2 text-[11px] font-normal',
+          className: 'w-full flex-wrap justify-between',
           action: onOpenConnection
             ? {
                 label: 'Configure replication settings in Connections',
@@ -1089,13 +1098,13 @@ export function IncrementalTableModeConfig({
         };
       case 'failed':
         return {
-          message: walVerificationState.hint
-            ? `${walVerificationState.message} ${walVerificationState.hint}`
-            : walVerificationState.message,
+          message: formatWalProbeFailureMessage(
+            walVerificationState.message,
+            walVerificationState.hint,
+          ),
           tone: 'error',
           variant: 'compact',
           alertTestId: 'wal-cdc-probe-error',
-          className: 'rounded-md px-2.5 py-2 text-[11px] font-normal',
         };
       default: {
         const _exhaustive: never = walVerificationState;
