@@ -11,10 +11,11 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use arrow_array::{Date32Array, StringArray};
+use arrow_array::{Date32Array, Float64Array, StringArray};
 use unbak_core::{SecretBytes, Sensitive};
 use unbak_deid::{
-    DEFAULT_REFERENCE_DATE_DAYS, character_scramble_array, date_shift_array, days_from_civil,
+    ContinuousProfiler, ContinuousProfilerConfig, DEFAULT_REFERENCE_DATE_DAYS,
+    character_scramble_array, continuous_arrays_partitioned, date_shift_array, days_from_civil,
     fake_array_with_link_group, tokenize_array,
 };
 use unbak_policy::{EntityType, FakeKind};
@@ -116,14 +117,122 @@ fn main() {
     );
     let scramble_ms = t4.elapsed().as_secs_f64() * 1000.0;
 
+    let cont_dense = Float64Array::from_iter_values((0..ROWS).map(|i| 100.0 + (i % 1_000) as f64));
+    let cont_sparse = Float64Array::from_iter((0..ROWS).map(|i| {
+        if i % 10 == 0 {
+            Some(100.0 + (i % 1_000) as f64)
+        } else {
+            None
+        }
+    }));
+    let cont_parts = StringArray::from_iter_values((0..ROWS).map(|i| match i % 8 {
+        0 => "p0",
+        1 => "p1",
+        2 => "p2",
+        3 => "p3",
+        4 => "p4",
+        5 => "p5",
+        6 => "p6",
+        _ => "p7",
+    }));
+
+    let t5 = Instant::now();
+    let mut prof_unpart = ContinuousProfiler::new(ContinuousProfilerConfig::univariate(
+        "amount".to_owned(),
+        Some(0.0),
+        Some(10_000.0),
+        Some(64),
+        false,
+        None,
+        None,
+    ));
+    prof_unpart
+        .observe_arrays_with_partitions(&[&cont_dense], &[])
+        .unwrap();
+    let prof_unpart_ms = t5.elapsed().as_secs_f64() * 1000.0;
+    let profile_unpart = prof_unpart.finish().unwrap();
+
+    let t6 = Instant::now();
+    let mut prof_part = ContinuousProfiler::new(ContinuousProfilerConfig::univariate(
+        "amount".to_owned(),
+        Some(0.0),
+        Some(10_000.0),
+        Some(64),
+        false,
+        None,
+        None,
+    ));
+    prof_part
+        .observe_arrays_with_partitions(&[&cont_dense], &[&cont_parts])
+        .unwrap();
+    let prof_part_ms = t6.elapsed().as_secs_f64() * 1000.0;
+    let profile_part = prof_part.finish().unwrap();
+
+    let t7 = Instant::now();
+    let cont_unpart_out = black_box(
+        continuous_arrays_partitioned(
+            "amount",
+            &[&cont_dense],
+            &profile_unpart,
+            &[],
+            &[(Some(0.0), Some(10_000.0))],
+            &[true],
+            &ent,
+            Some(&entity_keys),
+            Some(&key),
+        )
+        .unwrap(),
+    );
+    let cont_unpart_ms = t7.elapsed().as_secs_f64() * 1000.0;
+
+    let t8 = Instant::now();
+    let cont_part_out = black_box(
+        continuous_arrays_partitioned(
+            "amount",
+            &[&cont_dense],
+            &profile_part,
+            &[&cont_parts],
+            &[(Some(0.0), Some(10_000.0))],
+            &[true],
+            &ent,
+            Some(&entity_keys),
+            Some(&key),
+        )
+        .unwrap(),
+    );
+    let cont_part_ms = t8.elapsed().as_secs_f64() * 1000.0;
+
+    let t9 = Instant::now();
+    let cont_sparse_out = black_box(
+        continuous_arrays_partitioned(
+            "amount",
+            &[&cont_sparse],
+            &profile_unpart,
+            &[],
+            &[(Some(0.0), Some(10_000.0))],
+            &[true],
+            &ent,
+            Some(&entity_keys),
+            Some(&key),
+        )
+        .unwrap(),
+    );
+    let cont_sparse_ms = t9.elapsed().as_secs_f64() * 1000.0;
+
     let total_ms = tok_ms + fpe_ms + fake_ms + shift_ms + scramble_ms;
     assert_eq!(tok_out.len(), ROWS);
     assert_eq!(fpe_out.len(), ROWS);
     assert_eq!(fake_out.len(), ROWS);
     assert_eq!(shift_out.len(), ROWS);
     assert_eq!(scramble_out.len(), ROWS);
+    assert_eq!(cont_unpart_out[0].len(), ROWS);
+    assert_eq!(cont_part_out[0].len(), ROWS);
+    assert_eq!(cont_sparse_out[0].len(), ROWS);
 
     println!(
         "50k-row benchmark: tokenize={tok_ms:.2}ms, fpe={fpe_ms:.2}ms, fake_email={fake_ms:.2}ms, date_shift={shift_ms:.2}ms, scramble_unkeyed={scramble_ms:.2}ms, total={total_ms:.2}ms"
+    );
+    println!(
+        "50k-row continuous: pass1_unpart={prof_unpart_ms:.2}ms, pass1_part={prof_part_ms:.2}ms, pass2_unpart_keyed={cont_unpart_ms:.2}ms, pass2_part_keyed={cont_part_ms:.2}ms, pass2_sparse_null_keyed={cont_sparse_ms:.2}ms"
     );
 }
