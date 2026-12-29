@@ -152,6 +152,8 @@ async fn run_suite(suite_label: &str, kek_delay_us: usize) {
                 worker_id: "bench-worker-0".to_owned(),
                 run_id: Some(run.id),
                 lease_ttl_secs: Some(3600),
+                default_memory_limit_bytes: None,
+                effective_memory_ceiling_bytes: None,
             },
             t0,
         )

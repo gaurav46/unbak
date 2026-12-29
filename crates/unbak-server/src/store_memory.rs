@@ -50776,6 +50776,8 @@ mod tests {
                     worker_id: "w-1".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(3600),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
@@ -50788,6 +50790,8 @@ mod tests {
                     worker_id: "w-2".to_owned(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(3600),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
