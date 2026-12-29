@@ -106,6 +106,17 @@ describe('WorkerFleetStatus and System Status', () => {
     expect(
       within(popover).queryByTestId('worker-memory-telemetry-worker-legacy-2'),
     ).not.toBeInTheDocument();
+
+    // Open System Status and verify the Worker Instances table shows matching Memory Limits column.
+    await user.click(within(popover).getByRole('button', { name: /open system status/i }));
+    const panel = await screen.findByTestId('system-status-panel');
+    expect(within(panel).getByRole('columnheader', { name: 'Memory Limits' })).toBeInTheDocument();
+    expect(
+      await within(panel).findByTestId('system-status-worker-memory-worker-high-mem-1'),
+    ).toHaveTextContent('64 MiB default · 512 MiB ceiling');
+    expect(
+      within(panel).getByTestId('system-status-worker-memory-worker-legacy-2'),
+    ).toHaveTextContent('—');
   });
 
   it('displays non-blocking offline warning banner on Connections and Pipelines when zero workers are active', async () => {
@@ -465,7 +476,11 @@ describe('WorkerFleetStatus and System Status', () => {
     expect(await within(panel).findByText('worker-offline-9')).toBeInTheDocument();
     const row = within(panel).getByText('worker-offline-9').closest('tr');
     expect(row).not.toBeNull();
-    expect(within(row!).getByText('—')).toBeInTheDocument();
+    const cells = within(row!).getAllByRole('cell');
+    expect(cells[2]).toHaveTextContent('—');
+    expect(
+      within(row!).getByTestId('system-status-worker-memory-worker-offline-9'),
+    ).toHaveTextContent('—');
 
     await user.click(pill);
     const popover = await screen.findByTestId('system-status-popover');
