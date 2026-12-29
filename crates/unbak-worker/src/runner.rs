@@ -38,6 +38,7 @@ use crate::discovery::{
 };
 use crate::error::{FailureOrigin, Result, WorkerError};
 use crate::lineage::{PartitionExecutionReport, PartitionStats};
+use crate::metrics::WorkerMetrics;
 use crate::probes::{
     DEFAULT_MAX_CONCURRENT_PROBES, WorkerProbeRuntime, execute_leased_probe, poll_probe_once,
 };
@@ -649,6 +650,7 @@ impl Stream for BudgetedBatchStream {
 #[derive(Debug, Clone)]
 pub struct WorkerRunner {
     config: WorkerConfig,
+    metrics: WorkerMetrics,
 }
 
 impl WorkerRunner {
@@ -712,7 +714,24 @@ impl WorkerRunner {
                 )));
             }
         }
-        Ok(Self { config })
+        Ok(Self {
+            config,
+            metrics: WorkerMetrics::new(),
+        })
+    }
+
+    /// Attach a shared [`WorkerMetrics`] registry to this runner so the lease loop and a
+    /// dedicated `/metrics` listener report the same counters and `ByteBudget` gauges.
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: WorkerMetrics) -> Self {
+        self.metrics = metrics;
+        self
+    }
+
+    /// Borrow the [`WorkerMetrics`] registry associated with this runner.
+    #[must_use]
+    pub fn metrics(&self) -> &WorkerMetrics {
+        &self.metrics
     }
 
     /// Borrow the active [`WorkerConfig`].
@@ -1517,6 +1536,9 @@ impl WorkerRunner {
             log_shipper.flush(client).await;
         }
 
+        self.metrics.inc_partitions_leased();
+        self.metrics.update_byte_budget(partition_budget.stats());
+
         let partition_cancel = cancel.child_token();
         let heartbeat_interval = self.effective_heartbeat_interval();
         let grace_period = self.config.cancel_grace_period;
@@ -1602,6 +1624,7 @@ impl WorkerRunner {
                         }
                     }
                     _ = ticker.tick(), if pending_hb.is_none() => {
+                        self.metrics.update_byte_budget(partition_budget.stats());
                         let checkpoint_json = checkpoint_tracker
                             .latest_checkpoint()
                             .and_then(|cp| serde_json::to_value(cp).ok());
@@ -1626,6 +1649,8 @@ impl WorkerRunner {
             };
             (reason, unwound)
         };
+
+        self.metrics.update_byte_budget(worker_budget.stats());
 
         let outcome = match stop_reason {
             PartitionStopReason::Completed(outcome) => outcome,
@@ -1729,7 +1754,10 @@ impl WorkerRunner {
                     )
                     .await
                 {
-                    Ok(_) => Ok(true),
+                    Ok(_) => {
+                        self.metrics.inc_partitions_completed();
+                        Ok(true)
+                    }
                     Err(err) if err.is_fatal_auth() => {
                         tracing::error!(
                             worker_id = %self.config.worker_id,
@@ -1774,6 +1802,7 @@ impl WorkerRunner {
                 Ok(false)
             }
             Err(err) => {
+                self.metrics.inc_partitions_failed();
                 let sanitized_err = sanitize_run_log_message(&err.to_string());
                 let retry_note = if err.is_retryable() && attempt < max_attempts {
                     format!(
@@ -2074,6 +2103,7 @@ impl WorkerRunner {
     {
         let budget =
             Arc::new(ByteBudget::new(self.config.byte_budget_bytes).map_err(WorkerError::Core)?);
+        self.metrics.update_byte_budget(budget.stats());
         let probe_runtime = WorkerProbeRuntime::new(
             self.config.kek_provider.clone(),
             self.config.probe_policy,
@@ -2089,7 +2119,9 @@ impl WorkerRunner {
         );
 
         while !cancel.is_cancelled() {
-            match self
+            self.metrics.inc_poll_iterations();
+            self.metrics.update_byte_budget(budget.stats());
+            let poll_outcome = self
                 .poll_once(
                     client,
                     run_id,
@@ -2098,8 +2130,9 @@ impl WorkerRunner {
                     &mut state,
                     &mut executor,
                 )
-                .await?
-            {
+                .await?;
+            self.metrics.update_byte_budget(budget.stats());
+            match poll_outcome {
                 PollStepOutcome::Worked(true) => {
                     completed = completed.saturating_add(1);
                 }

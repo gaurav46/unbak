@@ -307,42 +307,51 @@ describe('LeafTransformParamsEditor', () => {
     });
   });
 
-  describe('preserve_nulls checkbox for noise, constant, sequential_integer, and random_number', () => {
-    it.each(['noise', 'constant', 'sequential_integer', 'random_number'] as const)(
-      'defaults to checked and toggles preserve_nulls for %s',
-      async (action) => {
-        const user = userEvent.setup();
-        const { onChange, rerender } = renderEditor({ action, params: null });
+  describe('preserve_nulls checkbox for noise, constant, sequential_integer, random_number, and random_timestamp', () => {
+    it.each([
+      'noise',
+      'constant',
+      'sequential_integer',
+      'random_number',
+      'random_timestamp',
+    ] as const)('defaults to checked and toggles preserve_nulls for %s', async (action) => {
+      const user = userEvent.setup();
+      const { onChange, rerender } = renderEditor({ action, params: null });
 
-        const checkbox = screen.getByLabelText('Preserve NULL values');
-        expect(checkbox).toBeChecked();
+      const checkbox = screen.getByLabelText('Preserve NULL values');
+      expect(checkbox).toBeChecked();
 
-        await user.click(checkbox);
-        expect(onChange).toHaveBeenLastCalledWith({ preserve_nulls: false });
+      await user.click(checkbox);
+      expect(onChange).toHaveBeenLastCalledWith({ preserve_nulls: false });
 
-        rerender(
-          <LeafTransformParamsEditor
-            action={action}
-            params={{ preserve_nulls: false }}
-            editable
-            maxKeepLast={4}
-            draftSourceKey="test-draft"
-            compact
-            tableColumns={SAMPLE_COLUMNS}
-            currentColumnName="target_col"
-            onChange={onChange}
-          />,
-        );
+      rerender(
+        <LeafTransformParamsEditor
+          action={action}
+          params={{ preserve_nulls: false }}
+          editable
+          maxKeepLast={4}
+          draftSourceKey="test-draft"
+          compact
+          tableColumns={SAMPLE_COLUMNS}
+          currentColumnName="target_col"
+          onChange={onChange}
+        />,
+      );
 
-        const compactCheckbox = screen.getByLabelText('Preserve NULL values');
-        expect(compactCheckbox).not.toBeChecked();
+      const compactCheckbox = screen.getByLabelText('Preserve NULL values');
+      expect(compactCheckbox).not.toBeChecked();
 
-        await user.click(compactCheckbox);
-        expect(onChange).toHaveBeenLastCalledWith({ preserve_nulls: true });
-      },
-    );
+      await user.click(compactCheckbox);
+      expect(onChange).toHaveBeenLastCalledWith({ preserve_nulls: true });
+    });
 
-    it.each(['noise', 'constant', 'sequential_integer', 'random_number'] as const)(
+    it.each([
+      'noise',
+      'constant',
+      'sequential_integer',
+      'random_number',
+      'random_timestamp',
+    ] as const)(
       'disables Preserve NULL values checkbox when editable is false for %s',
       (action) => {
         renderEditor({ action, editable: false });
@@ -420,6 +429,67 @@ describe('LeafTransformParamsEditor', () => {
       expect(onChange).toHaveBeenLastCalledWith({
         min: 0,
         max: 100,
+        consistent: true,
+        consistent_with: 'patient_id',
+        preserve_nulls: true,
+      });
+    });
+
+    it('edits random_timestamp bounds, validates start < end, and toggles consistent_with', async () => {
+      const user = userEvent.setup();
+      const { onChange, rerender } = renderEditor({
+        action: 'random_timestamp',
+        params: {
+          start_timestamp: '2024-01-01T00:00:00Z',
+          end_timestamp: '2026-01-01T00:00:00Z',
+          preserve_nulls: true,
+        },
+      });
+
+      expect(
+        screen.getByText('Data-free generator permitted on sensitive lower-env columns.'),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText('Auto-adapts to Date, Time, or Timestamp column precision.'),
+      ).toBeInTheDocument();
+
+      const startInput = screen.getByLabelText('Start (inclusive)');
+      await user.clear(startInput);
+      await user.type(startInput, '2027-01-01T00:00:00Z');
+      expect(
+        screen.getByText('Start (inclusive) must be strictly earlier than End (exclusive).'),
+      ).toBeInTheDocument();
+
+      await user.click(screen.getByLabelText('Consistent output (keyed)'));
+      expect(onChange).toHaveBeenLastCalledWith({
+        start_timestamp: '2024-01-01T00:00:00Z',
+        end_timestamp: '2026-01-01T00:00:00Z',
+        preserve_nulls: true,
+        consistent: true,
+      });
+
+      rerender(
+        <LeafTransformParamsEditor
+          action="random_timestamp"
+          params={{
+            start_timestamp: '2024-01-01T00:00:00Z',
+            end_timestamp: '2026-01-01T00:00:00Z',
+            consistent: true,
+            preserve_nulls: true,
+          }}
+          editable
+          maxKeepLast={4}
+          draftSourceKey="test-draft"
+          tableColumns={SAMPLE_COLUMNS}
+          currentColumnName="target_col"
+          onChange={onChange}
+        />,
+      );
+
+      await user.selectOptions(screen.getByLabelText('Consistent with'), 'patient_id');
+      expect(onChange).toHaveBeenLastCalledWith({
+        start_timestamp: '2024-01-01T00:00:00Z',
+        end_timestamp: '2026-01-01T00:00:00Z',
         consistent: true,
         consistent_with: 'patient_id',
         preserve_nulls: true,
@@ -1520,6 +1590,72 @@ describe('LeafTransformParamsEditor', () => {
 
       expect(screen.queryByTestId('event-timestamps-partition-by-error')).not.toBeInTheDocument();
       expect(within(list).getAllByRole('listitem')).toHaveLength(1);
+    });
+  });
+
+  describe('fake unique_email and email_domain editor', () => {
+    it('shows Email domain for unique_email and email, validates inline, clears via button, and strips on kind change', async () => {
+      const user = userEvent.setup();
+      const onChange = vi.fn();
+
+      function FakeEmailHarness() {
+        const [params, setParams] = useState<TransformParams | null>(null);
+        return (
+          <LeafTransformParamsEditor
+            action="fake"
+            params={params}
+            editable
+            maxKeepLast={4}
+            draftSourceKey="fake-email-domain-test"
+            tableColumns={SAMPLE_COLUMNS}
+            currentColumnName="target_col"
+            onChange={(next) => {
+              onChange(next);
+              setParams(next);
+            }}
+          />
+        );
+      }
+
+      render(<FakeEmailHarness />);
+
+      const kindSelect = screen.getByLabelText(/^synthetic kind$/i);
+      expect(within(kindSelect).getByRole('option', { name: 'Unique email' })).toBeInTheDocument();
+      expect(screen.queryByLabelText(/^email domain$/i)).not.toBeInTheDocument();
+
+      await user.selectOptions(kindSelect, 'unique_email');
+      expect(onChange).toHaveBeenLastCalledWith({ kind: 'unique_email' });
+
+      const domainInput = screen.getByLabelText(/^email domain$/i);
+      expect(domainInput).toHaveAttribute('placeholder', 'synthetic.invalid');
+
+      await user.type(domainInput, 'qa.example.test');
+      expect(onChange).toHaveBeenLastCalledWith({
+        kind: 'unique_email',
+        email_domain: 'qa.example.test',
+      });
+      expect(domainInput).toHaveValue('qa.example.test');
+
+      const clearBtn = screen.getByRole('button', { name: /clear email domain/i });
+      await user.click(clearBtn);
+      expect(onChange).toHaveBeenLastCalledWith({ kind: 'unique_email' });
+      expect(screen.getByLabelText(/^email domain$/i)).toHaveValue('');
+
+      await user.type(screen.getByLabelText(/^email domain$/i), 'bad domain');
+      expect(screen.getByRole('alert')).toHaveTextContent(/valid|domain|hostname/i);
+
+      await user.clear(screen.getByLabelText(/^email domain$/i));
+      await user.type(screen.getByLabelText(/^email domain$/i), 'qa.example.test');
+      await user.selectOptions(screen.getByLabelText(/^synthetic kind$/i), 'email');
+      expect(onChange).toHaveBeenLastCalledWith({
+        kind: 'email',
+        email_domain: 'qa.example.test',
+      });
+      expect(screen.getByLabelText(/^email domain$/i)).toHaveValue('qa.example.test');
+
+      await user.selectOptions(screen.getByLabelText(/^synthetic kind$/i), 'full_name');
+      expect(onChange).toHaveBeenLastCalledWith({ kind: 'full_name' });
+      expect(screen.queryByLabelText(/^email domain$/i)).not.toBeInTheDocument();
     });
   });
 });

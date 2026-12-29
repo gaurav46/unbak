@@ -14435,6 +14435,132 @@ describe('PipelinesRunsScreen', () => {
     ).not.toBeInTheDocument();
   });
 
+  it('shows loading state instead of false empty message while worker memory telemetry is loading', async () => {
+    const user = userEvent.setup();
+    let releaseWorkers!: () => void;
+    const workersGate = new Promise<void>((resolve) => {
+      releaseWorkers = resolve;
+    });
+
+    server.use(
+      http.get(`${API_BASE}/system/workers`, async () => {
+        await workersGate;
+        return HttpResponse.json([
+          {
+            worker_id: 'worker-loaded-1',
+            status: 'online',
+            first_seen_at: new Date(Date.now() - 3600_000).toISOString(),
+            last_seen_at: new Date(Date.now() - 2_000).toISOString(),
+            uptime_secs: 3600,
+            activity_kind: 'idle',
+            active_job_id: null,
+            default_memory_limit_bytes: 64 * 1024 * 1024,
+            effective_memory_ceiling_bytes: 128 * 1024 * 1024,
+          },
+        ]);
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    await user.click(screen.getByRole('button', { name: /edit clinical-lowerenv-to-clickhouse/i }));
+    const editForm = await screen.findByRole('form', {
+      name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
+    });
+    const limitsSection = within(editForm).getByTestId(
+      `edit-pipeline-execution-limits-${PIPELINE_CLINICAL}`,
+    );
+
+    const telemetry = within(limitsSection).getByTestId(
+      `edit-pipeline-${PIPELINE_CLINICAL}-memory-ceiling-telemetry`,
+    );
+    expect(telemetry).toHaveTextContent('Loading worker memory limits...');
+    expect(telemetry).not.toHaveTextContent('No online workers reported a memory ceiling');
+
+    releaseWorkers();
+
+    await waitFor(() => {
+      expect(
+        within(limitsSection).getByTestId(
+          `edit-pipeline-${PIPELINE_CLINICAL}-memory-ceiling-telemetry`,
+        ),
+      ).toHaveTextContent('Fleet default: 64 MiB · Active ceiling: 128 MiB (1 online worker)');
+    });
+  });
+
+  it('shows inline error warning with working Retry button when worker memory telemetry fails', async () => {
+    const user = userEvent.setup();
+    let shouldFail = true;
+
+    server.use(
+      http.get(`${API_BASE}/system/workers`, () => {
+        if (shouldFail) {
+          return HttpResponse.json({ message: 'workers endpoint unavailable' }, { status: 503 });
+        }
+        return HttpResponse.json([
+          {
+            worker_id: 'worker-recovered-1',
+            status: 'online',
+            first_seen_at: new Date(Date.now() - 3600_000).toISOString(),
+            last_seen_at: new Date(Date.now() - 2_000).toISOString(),
+            uptime_secs: 3600,
+            activity_kind: 'idle',
+            active_job_id: null,
+            default_memory_limit_bytes: 64 * 1024 * 1024,
+            effective_memory_ceiling_bytes: 128 * 1024 * 1024,
+          },
+        ]);
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    await user.click(screen.getByRole('button', { name: /edit clinical-lowerenv-to-clickhouse/i }));
+    const editForm = await screen.findByRole('form', {
+      name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
+    });
+    const limitsSection = within(editForm).getByTestId(
+      `edit-pipeline-execution-limits-${PIPELINE_CLINICAL}`,
+    );
+
+    await waitFor(() => {
+      const telemetry = within(limitsSection).getByTestId(
+        `edit-pipeline-${PIPELINE_CLINICAL}-memory-ceiling-telemetry`,
+      );
+      expect(telemetry).toHaveTextContent(
+        'Unable to load worker memory limits. Clamp checks are unavailable.',
+      );
+      expect(telemetry).not.toHaveTextContent('No online workers reported a memory ceiling');
+    });
+
+    await user.type(within(limitsSection).getByLabelText(/memory budget \(mib\)/i), '256');
+    expect(
+      within(limitsSection).queryByTestId(
+        `edit-pipeline-${PIPELINE_CLINICAL}-memory-clamp-warning`,
+      ),
+    ).not.toBeInTheDocument();
+
+    shouldFail = false;
+    await user.click(
+      within(limitsSection).getByTestId(
+        `edit-pipeline-${PIPELINE_CLINICAL}-memory-telemetry-retry`,
+      ),
+    );
+
+    await waitFor(() => {
+      expect(
+        within(limitsSection).getByTestId(
+          `edit-pipeline-${PIPELINE_CLINICAL}-memory-ceiling-telemetry`,
+        ),
+      ).toHaveTextContent('Fleet default: 64 MiB · Active ceiling: 128 MiB (1 online worker)');
+    });
+    expect(
+      within(limitsSection).getByTestId(`edit-pipeline-${PIPELINE_CLINICAL}-memory-clamp-warning`),
+    ).toHaveTextContent('Exceeds active worker ceiling (128 MiB)');
+  });
+
   it('preserves non-MiB-aligned memory_limit_bytes when saving unrelated fields in InlineScheduleEditor', async () => {
     const user = userEvent.setup();
     const exactNonAlignedBytes = 1_500_000;
@@ -14484,6 +14610,136 @@ describe('PipelinesRunsScreen', () => {
       expect(savedBodies).toHaveLength(1);
     });
     expect(savedBodies[0]?.memory_limit_bytes).toBe(exactNonAlignedBytes);
+  });
+
+  it('preserves untouched non-minute run_timeout_secs in InlineScheduleEditor', async () => {
+    const user = userEvent.setup();
+    const savedBodies: Array<Record<string, unknown>> = [];
+    const seededPipelines = createInitialMockState().pipelines.map((p) =>
+      p.id === PIPELINE_CLINICAL ? { ...p, run_timeout_secs: 90, partition_timeout_secs: null } : p,
+    );
+    const clinicalPipe = seededPipelines.find((p) => p.id === PIPELINE_CLINICAL)!;
+
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json(seededPipelines)),
+      http.patch(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}/schedule`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        savedBodies.push(body);
+        return HttpResponse.json({
+          ...clinicalPipe,
+          memory_limit_bytes: body.memory_limit_bytes ?? null,
+          max_concurrent_partitions: body.max_concurrent_partitions ?? null,
+          run_timeout_secs: body.run_timeout_secs ?? null,
+          partition_timeout_secs: body.partition_timeout_secs ?? null,
+          schedule_cron: body.schedule_cron ?? null,
+          schedule_timezone: body.schedule_timezone ?? null,
+          schedule_enabled: Boolean(body.schedule_enabled),
+          schedules: body.schedules ?? [],
+        });
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+    await user.click(
+      screen.getByRole('button', { name: /add schedule for clinical-lowerenv-to-clickhouse/i }),
+    );
+    const form = screen.getByRole('form', {
+      name: /edit schedule for clinical-lowerenv-to-clickhouse/i,
+    });
+    const runTimeoutInput = within(form).getByLabelText(/run timeout \(min\)/i);
+    expect(runTimeoutInput).toHaveValue(2);
+    expect(
+      within(form).getByTestId(`inline-schedule-execution-limits-preview-${PIPELINE_CLINICAL}`),
+    ).toHaveTextContent('90s run timeout');
+
+    const maxConcurrentInput = within(form).getByLabelText(/max concurrent partitions/i);
+    await user.clear(maxConcurrentInput);
+    await user.type(maxConcurrentInput, '6');
+    await user.click(within(form).getByRole('button', { name: /save schedule/i }));
+
+    await waitFor(() => {
+      expect(savedBodies).toHaveLength(1);
+    });
+    expect(savedBodies[0]?.run_timeout_secs).toBe(90);
+  });
+
+  it('preserves untouched 80s run_timeout_secs with 75s partition_timeout_secs in EditPipelineForm and submits edited minutes', async () => {
+    const user = userEvent.setup();
+    const savedBodies: Array<Record<string, unknown>> = [];
+    let currentPipeline: ReturnType<typeof createInitialMockState>['pipelines'][number] = {
+      ...createInitialMockState().pipelines.find((p) => p.id === PIPELINE_CLINICAL)!,
+      run_timeout_secs: 80,
+      partition_timeout_secs: 75,
+    };
+
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () =>
+        HttpResponse.json(
+          createInitialMockState().pipelines.map((p) =>
+            p.id === PIPELINE_CLINICAL ? currentPipeline : p,
+          ),
+        ),
+      ),
+      http.patch(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        savedBodies.push(body);
+        currentPipeline = {
+          ...currentPipeline,
+          max_concurrent_partitions:
+            typeof body.max_concurrent_partitions === 'number'
+              ? body.max_concurrent_partitions
+              : null,
+          run_timeout_secs:
+            typeof body.run_timeout_secs === 'number' ? body.run_timeout_secs : null,
+          partition_timeout_secs:
+            typeof body.partition_timeout_secs === 'number' ? body.partition_timeout_secs : null,
+        };
+        return HttpResponse.json(currentPipeline);
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+    await user.click(screen.getByRole('button', { name: /edit clinical-lowerenv-to-clickhouse/i }));
+
+    const editForm = await screen.findByRole('form', {
+      name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
+    });
+    expect(within(editForm).getByLabelText(/run timeout \(min\)/i)).toHaveValue(1);
+    expect(within(editForm).getByLabelText(/partition timeout \(sec\)/i)).toHaveValue(75);
+    expect(
+      within(editForm).getByTestId(`edit-pipeline-execution-limits-preview-${PIPELINE_CLINICAL}`),
+    ).toHaveTextContent('80s run / 75s partition');
+
+    const saveBtn = within(editForm).getByRole('button', { name: /save changes/i });
+    expect(saveBtn).toBeEnabled();
+
+    const maxConcurrentInput = within(editForm).getByLabelText(/max concurrent partitions/i);
+    await user.clear(maxConcurrentInput);
+    await user.type(maxConcurrentInput, '3');
+    await user.click(saveBtn);
+
+    await waitFor(() => {
+      expect(savedBodies).toHaveLength(1);
+    });
+    expect(savedBodies[0]?.run_timeout_secs).toBe(80);
+    expect(savedBodies[0]?.partition_timeout_secs).toBe(75);
+
+    // Reopen and edit run timeout minutes from 1 to 2 -> submits 120 seconds.
+    await user.click(screen.getByRole('button', { name: /edit clinical-lowerenv-to-clickhouse/i }));
+    const editForm2 = await screen.findByRole('form', {
+      name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
+    });
+    const runTimeoutInput2 = within(editForm2).getByLabelText(/run timeout \(min\)/i);
+    await user.clear(runTimeoutInput2);
+    await user.type(runTimeoutInput2, '2');
+    await user.click(within(editForm2).getByRole('button', { name: /save changes/i }));
+
+    await waitFor(() => {
+      expect(savedBodies).toHaveLength(2);
+    });
+    expect(savedBodies[1]?.run_timeout_secs).toBe(120);
   });
 
   it('displays explicit timeout failure_reason on failed run rows and in RunDetail', async () => {
