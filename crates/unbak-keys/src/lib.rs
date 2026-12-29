@@ -32,7 +32,7 @@ pub mod provider;
 
 pub use envelope::{
     DEK_LEN, ENVELOPE_ALGORITHM_AES_256_GCM, ENVELOPE_VERSION_V1, EnvelopeCipher, NONCE_LEN,
-    WrappedSecret,
+    UnwrapBatch, WrapBatch, WrappedSecret,
 };
 pub use error::{KeyError, Result};
 pub use external::{

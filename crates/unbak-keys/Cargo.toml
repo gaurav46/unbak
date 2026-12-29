@@ -40,3 +40,7 @@ zeroize.workspace = true
 proptest.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
 unbak-keys = { path = ".", features = ["test-support"] }
+
+[[bench]]
+name = "batch_rotation"
+harness = false

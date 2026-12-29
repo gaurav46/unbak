@@ -104,7 +104,7 @@ npm run format:check  # Prettier formatting check
 npm run lint          # Batched ESLint via scripts/lint-batched.mjs (chunks by file count and byte size with --max-warnings 0; typescript-eslint, react-hooks, jsx-a11y, prefer-object-has-own, no-restricted-imports for 25 deprecated lucide-react icon aliases, and custom no-restricted-syntax guardrails in ui/eslint.config.js including NO_LEGACY_CONTEXT_PROVIDER_RULE banning React 19 <Context.Provider>, plus ScrollableRegion, label aria-label, Tailwind palettes, dark: variants, legacy v3 utilities, aria-controls, focus-visible, Array.at(-1), and button primitives)
 npm run check:unused  # Knip unused files/exports/dependencies check (knip && knip --production via ui/knip.json; ignores src/api/generated/schema.ts and @testOnly exports via -testOnly)
 npm run typecheck     # TypeScript strict + noUncheckedIndexedAccess check
-npm test              # Vitest + Testing Library + MSW single run
+npm test              # Vitest + Testing Library + MSW single run across the `node` and `jsdom` projects (CI shards 4 ways with `--shard=<1..4>/4 --maxWorkers=2`)
 npm run build         # Production bundle in ui/dist/ (including bundled SharedWorker chunk)
 npm run test:e2e      # 18 Playwright E2E suites in e2e/ (a11y-navigation.spec.ts, catalog-a11y.spec.ts, contrast.spec.ts, error-boundary-focus.spec.ts, focus-scroll-padding.spec.ts, form-validation-a11y.spec.ts, governance-flows.spec.ts, modal-focus-trap.spec.ts, programmatic-focus-ring.spec.ts, realtime-sync.spec.ts, responsive.spec.ts, review-focus-status.spec.ts, router-and-drafts.spec.ts, scrollable-region-a11y.spec.ts, self-service-password-logout.spec.ts, smoke.spec.ts, text-spacing.spec.ts, user-management-pqc.spec.ts)
 ```
