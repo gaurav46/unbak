@@ -2679,3 +2679,209 @@ async fn pipeline_export_import_preserves_multi_schedules_and_enforces_paused_up
     assert!(!legacy_updated.schedules[0].enabled);
     assert!(legacy_updated.next_run_at.is_none());
 }
+
+#[tokio::test]
+async fn pipeline_destination_metadata_columns_lifecycle_and_run_snapshot() {
+    let fx = setup_fixture().await;
+
+    // 1. Default-off when omitted on POST /api/pipelines.
+    let (st, default_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "meta-default-off",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": fx.policy_id,
+            "policy_version": 1,
+            "target_mode": "raw"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "default create: {default_body}");
+    let default_pipe: Pipeline = serde_json::from_value(default_body).expect("default pipeline");
+    assert!(!default_pipe.include_destination_metadata_columns);
+
+    // 2. Opt-in creation with include_destination_metadata_columns = true.
+    let (st, opt_in_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "meta-opt-in",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": fx.policy_id,
+            "policy_version": 1,
+            "target_mode": "raw",
+            "include_destination_metadata_columns": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "opt-in create: {opt_in_body}");
+    let opt_in_pipe: Pipeline = serde_json::from_value(opt_in_body).expect("opt-in pipeline");
+    assert!(opt_in_pipe.include_destination_metadata_columns);
+
+    // 3. PATCH omitting the field preserves true; PATCH false disables it; PATCH true re-enables.
+    let (st, patched_preserve) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}", opt_in_pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "destination_table_prefix": "stg_" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "patch preserve: {patched_preserve}");
+    let patched_preserve: Pipeline =
+        serde_json::from_value(patched_preserve).expect("patched preserve");
+    assert!(patched_preserve.include_destination_metadata_columns);
+
+    let (st, patched_off) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}", opt_in_pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "include_destination_metadata_columns": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "patch off: {patched_off}");
+    let patched_off: Pipeline = serde_json::from_value(patched_off).expect("patched off");
+    assert!(!patched_off.include_destination_metadata_columns);
+
+    let (st, patched_on) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}", opt_in_pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "include_destination_metadata_columns": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "patch on: {patched_on}");
+    let patched_on: Pipeline = serde_json::from_value(patched_on).expect("patched on");
+    assert!(patched_on.include_destination_metadata_columns);
+
+    // 4. Clone inherits true when omitted, and overrides to false when explicitly passed.
+    let (st, cloned_inherit_body) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/clone", opt_in_pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "name": "meta-cloned-inherit" })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "clone inherit: {cloned_inherit_body}"
+    );
+    let cloned_inherit: Pipeline =
+        serde_json::from_value(cloned_inherit_body).expect("cloned inherit");
+    assert!(cloned_inherit.include_destination_metadata_columns);
+
+    let (st, cloned_override_body) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/clone", opt_in_pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "meta-cloned-override",
+            "include_destination_metadata_columns": false
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "clone override: {cloned_override_body}"
+    );
+    let cloned_override: Pipeline =
+        serde_json::from_value(cloned_override_body).expect("cloned override");
+    assert!(!cloned_override.include_destination_metadata_columns);
+
+    // 5. Export / import round-trip preserves include_destination_metadata_columns = true.
+    let (st, export_body) = send_json(
+        &fx.app,
+        Method::GET,
+        &format!("/api/pipelines/{}/export", opt_in_pipe.id),
+        Some(&fx.operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "export: {export_body}");
+    assert_eq!(
+        export_body["pipeline"]["include_destination_metadata_columns"],
+        json!(true)
+    );
+
+    let (st, imported_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines/import",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "mode": "create",
+            "export": export_body,
+            "overrides": { "name": "meta-imported" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "import: {imported_body}");
+    let imported: Pipeline = serde_json::from_value(imported_body).expect("imported");
+    assert!(imported.include_destination_metadata_columns);
+
+    // 6. Triggering a run snapshots include_destination_metadata_columns = true,
+    // and remains true on the run even after the pipeline is toggled off.
+    let (st, run_body) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/runs", opt_in_pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "start run: {run_body}");
+    let run_id = run_body["id"].as_str().expect("run id");
+    assert_eq!(
+        run_body["include_destination_metadata_columns"],
+        json!(true)
+    );
+
+    // Abort the active run so the pipeline can be edited, then verify the run snapshot stays true.
+    let (st, abort_body) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/runs/{run_id}/abort"),
+        Some(&fx.operator_tok),
+        Some(json!({ "reason": "test snapshot persistence" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "abort run: {abort_body}");
+
+    let (st, _) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}", opt_in_pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "include_destination_metadata_columns": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, fetched_run) = send_json(
+        &fx.app,
+        Method::GET,
+        &format!("/api/runs/{run_id}"),
+        Some(&fx.operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "get run: {fetched_run}");
+    assert_eq!(
+        fetched_run["include_destination_metadata_columns"],
+        json!(true),
+        "historical run must preserve snapshotted include_destination_metadata_columns"
+    );
+}

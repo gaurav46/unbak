@@ -26,6 +26,7 @@ import {
   type RouteHistoryMode,
   type RouteParamsPatch,
   type RouteTransitionKind,
+  type SystemTab,
 } from './lib/router';
 import { getScreenMeta, type ScreenId } from './lib/screenMeta';
 import type { RequestNavigation, WorkspaceDirtyGuard } from './lib/dirtyGuard';
@@ -811,6 +812,13 @@ function AuthenticatedWorkspaceContent({
     [updateScreenParams],
   );
 
+  const handleSelectSystemTab = useCallback(
+    (tab: SystemTab) => {
+      updateScreenParams('system', { tab }, { transition: 'tab' });
+    },
+    [updateScreenParams],
+  );
+
   const handleSelectSecret = useCallback(
     (secretId: string | null) => {
       updateScreenParams(
@@ -1045,7 +1053,17 @@ function AuthenticatedWorkspaceContent({
               onFiltersChange={handleUpdateUsageFilters}
             />
           )}
-          {activeScreen === 'system' && <SystemStatusScreen onNavigate={navigate} />}
+          {activeScreen === 'system' && (
+            <SystemStatusScreen
+              selectedTab={
+                route.params.tab === 'status' || route.params.tab === 'settings'
+                  ? route.params.tab
+                  : null
+              }
+              onSelectTab={handleSelectSystemTab}
+              onNavigate={navigate}
+            />
+          )}
           {activeScreen === 'account' && (
             <AccountScreen onRegisterDirtyGuard={registerDirtyGuard} />
           )}

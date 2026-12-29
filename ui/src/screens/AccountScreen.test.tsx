@@ -1093,8 +1093,8 @@ describe('AccountScreen', () => {
     await user.click(screen.getByRole('button', { name: /create api token/i }));
     const dialog = screen.getByRole('dialog', { name: /create personal api token/i });
 
-    // Defaults to All my permissions (16 scopes for mock Admin).
-    expect(within(dialog).getByText('16 scopes selected')).toBeInTheDocument();
+    // Defaults to All my permissions (17 scopes for mock Admin).
+    expect(within(dialog).getByText('17 scopes selected')).toBeInTheDocument();
     expect(within(dialog).getByRole('button', { name: /^all my permissions$/i })).toHaveAttribute(
       'aria-pressed',
       'true',

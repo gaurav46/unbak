@@ -68,20 +68,20 @@ use crate::models::{
     RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
     RevokeSessionResponse, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
     RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogMode,
-    RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
-    SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary, SecretRef,
-    SeedSampleDatasetResponse, SetTableWatermarkRequest, SinkPolicyTablesEntry, SinkRecord,
-    SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TableWatermark,
-    TableWatermarkListResponse, TimeoutWatchdogOutcome, TransformParams,
-    TransformPresetExportBundle, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
-    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
-    UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
-    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
-    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UsageExportResult, UsageSummaryResponse,
-    UserInvitation, UserProfile, ValidateInvitationResponse, ValidatePasswordResetResponse,
-    WebhookCustomHeader, WebhookPayloadProperty, WorkerActivityKind, WorkerFleetSummary,
-    WorkerFleetTransition, WorkerMemoryTelemetry, WorkerStatus,
+    RunLogsResponse, RunPartition, RunStatus, RuntimeEnvironmentSettingOverride,
+    ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
+    SchemaChangesSummary, SecretRef, SeedSampleDatasetResponse, SetTableWatermarkRequest,
+    SinkPolicyTablesEntry, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
+    SuggestionStatus, TableWatermark, TableWatermarkListResponse, TimeoutWatchdogOutcome,
+    TransformParams, TransformPresetExportBundle, TransformPresetRecord, TransformPresetUsage,
+    UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
+    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
+    UpdatePipelineScheduleRequest, UpdatePipelineTagRequest, UpdatePolicyRequest,
+    UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest,
+    UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UsageExportResult,
+    UsageSummaryResponse, UserInvitation, UserProfile, ValidateInvitationResponse,
+    ValidatePasswordResetResponse, WebhookCustomHeader, WebhookPayloadProperty, WorkerActivityKind,
+    WorkerFleetSummary, WorkerFleetTransition, WorkerMemoryTelemetry, WorkerStatus,
     WorkspacePipelineHealthSummaryResponse, WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
@@ -4045,6 +4045,24 @@ pub trait MetadataStore: Send + Sync {
     /// Clear the workspace-level SMTP relay configuration and append an `ML-DSA-65`-signed audit
     /// entry.
     async fn clear_smtp_settings(&self, actor: &AuthUser) -> Result<WorkspaceSmtpSettings>;
+
+    /// List all persisted live runtime environment setting overrides keyed by setting name.
+    async fn list_runtime_setting_overrides(
+        &self,
+    ) -> Result<BTreeMap<String, RuntimeEnvironmentSettingOverride>>;
+
+    /// Persist a validated live runtime environment setting override and append an
+    /// `ML-DSA-65`-signed audit entry.
+    async fn upsert_runtime_setting_override(
+        &self,
+        actor: &AuthUser,
+        key: &str,
+        value: serde_json::Value,
+    ) -> Result<RuntimeEnvironmentSettingOverride>;
+
+    /// Delete a persisted live runtime environment setting override (restoring startup/default
+    /// behavior) and append an `ML-DSA-65`-signed audit entry. Returns `true` if an override existed.
+    async fn delete_runtime_setting_override(&self, actor: &AuthUser, key: &str) -> Result<bool>;
 
     /// Validate that `actor` is authorized to bind or reuse `secret_id` for a draft SMTP relay
     /// test targeting `(host, port)` without persisting any changes.
