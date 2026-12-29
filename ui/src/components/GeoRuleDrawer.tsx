@@ -1,12 +1,5 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
-import {
-  CircleExclamationPoint,
-  LinkHorizontal,
-  MapPin,
-  RefreshCw,
-  ShieldCheck,
-  X,
-} from 'lucide-react';
+import { LinkHorizontal, MapPin, RefreshCw, ShieldCheck, X } from 'lucide-react';
 import { previewPolicyColumns } from '../api/hooks';
 import type {
   CatalogTable,
@@ -32,6 +25,8 @@ import {
 import {
   ActionButton,
   Checkbox,
+  FormErrorSummary,
+  FormField,
   Heading,
   OutlinedButton,
   Select,
@@ -143,12 +138,8 @@ export function GeoRuleDrawer({
 }: GeoRuleDrawerProps) {
   const titleId = useId();
   const roleId = useId();
-  const siblingId = useId();
-  const groupId = useId();
-  const gridSizeId = useId();
-  const minCellId = useId();
   const consistentId = useId();
-  const keyNameId = useId();
+  const consistentHintId = useId();
   const consistentWithId = useId();
   const preserveNullsId = useId();
 
@@ -246,43 +237,64 @@ export function GeoRuleDrawer({
     pairedClassification === 'free_text_possible_phi';
   const hasSecret = effectiveClassification === 'secret' || pairedClassification === 'secret';
 
-  const validationError = useMemo(() => {
-    if (!pairedColumn) {
-      return `Select a paired ${role === 'latitude' ? 'longitude' : 'latitude'} column in ${tableRule.table_name}.`;
-    }
-    if (pairedColumn === columnRule.column) {
-      return 'Latitude and longitude must be distinct columns.';
-    }
-    const groupErr = validateGeoGroupName(geoGroup);
-    if (groupErr) return groupErr;
-    if (
+  const {
+    pairedColumnError,
+    geoGroupError,
+    gridSizeError,
+    minCellError,
+    keyNameError,
+    secretColumnError,
+    firstValidationError,
+  } = useMemo(() => {
+    const nextPairedColumnError = !pairedColumn
+      ? `Select a paired ${role === 'latitude' ? 'longitude' : 'latitude'} column in ${tableRule.table_name}.`
+      : pairedColumn === columnRule.column
+        ? 'Latitude and longitude must be distinct columns.'
+        : null;
+    const nextGeoGroupError = validateGeoGroupName(geoGroup);
+    const nextGridSizeError =
       !Number.isFinite(parsedGridSize) ||
       parsedGridSize < MIN_GEO_GRID_SIZE_KM ||
       parsedGridSize > MAX_GEO_GRID_SIZE_KM
-    ) {
-      return `Grid cell size must be between ${MIN_GEO_GRID_SIZE_KM} and ${MAX_GEO_GRID_SIZE_KM} km.`;
-    }
-    if (
+        ? `Grid cell size must be between ${MIN_GEO_GRID_SIZE_KM} and ${MAX_GEO_GRID_SIZE_KM} km.`
+        : null;
+    const nextMinCellRangeError =
       !Number.isInteger(parsedMinCell) ||
       parsedMinCell < 1 ||
       parsedMinCell > MAX_GEO_MIN_CELL_COUNT
-    ) {
-      return `Minimum records per cell must be an integer between 1 and ${MAX_GEO_MIN_CELL_COUNT.toLocaleString()}.`;
-    }
-    if (environment === 'lower-env' && hasSecret) {
-      return 'Blocked in lower-env: Geo coordinate resampling is not allowed on secret columns.';
-    }
-    if (
-      environment === 'lower-env' &&
-      hasPhiDirect &&
-      parsedMinCell < MIN_LOWER_ENV_GEO_CELL_COUNT
-    ) {
-      return `Lower-env requires minimum records per cell >= ${MIN_LOWER_ENV_GEO_CELL_COUNT} on direct PHI columns.`;
-    }
-    if (consistent && !keyName.trim()) {
-      return 'Provide a key name when consistent deterministic mode is enabled.';
-    }
-    return null;
+        ? `Minimum records per cell must be an integer between 1 and ${MAX_GEO_MIN_CELL_COUNT.toLocaleString()}.`
+        : null;
+    const nextSecretColumnError =
+      environment === 'lower-env' && hasSecret
+        ? 'Blocked in lower-env: Geo coordinate resampling is not allowed on secret columns.'
+        : null;
+    const nextMinCellPhiError =
+      environment === 'lower-env' && hasPhiDirect && parsedMinCell < MIN_LOWER_ENV_GEO_CELL_COUNT
+        ? `Lower-env requires minimum records per cell >= ${MIN_LOWER_ENV_GEO_CELL_COUNT} on direct PHI columns.`
+        : null;
+    const nextMinCellError = nextMinCellRangeError ?? nextMinCellPhiError;
+    const nextKeyNameError =
+      consistent && !keyName.trim()
+        ? 'Provide a key name when consistent deterministic mode is enabled.'
+        : null;
+    const nextFirstValidationError =
+      nextPairedColumnError ??
+      nextGeoGroupError ??
+      nextGridSizeError ??
+      nextMinCellRangeError ??
+      nextSecretColumnError ??
+      nextMinCellPhiError ??
+      nextKeyNameError;
+
+    return {
+      pairedColumnError: nextPairedColumnError,
+      geoGroupError: nextGeoGroupError,
+      gridSizeError: nextGridSizeError,
+      minCellError: nextMinCellError,
+      keyNameError: nextKeyNameError,
+      secretColumnError: nextSecretColumnError,
+      firstValidationError: nextFirstValidationError,
+    };
   }, [
     columnRule.column,
     consistent,
@@ -385,7 +397,7 @@ export function GeoRuleDrawer({
   ]);
 
   const previewRequest = useMemo<PolicyPreviewRequest | null>(() => {
-    if (!canPreview || validationError || !pairedColumn) return null;
+    if (!canPreview || firstValidationError || !pairedColumn) return null;
     const updates = buildPairUpdates();
     const patchByCol = new Map(updates.map((u) => [u.column, u.patch]));
     const nextColumns = tableRule.columns.map((col) => {
@@ -405,10 +417,10 @@ export function GeoRuleDrawer({
     buildPairUpdates,
     canPreview,
     columnRule.column,
+    firstValidationError,
     pairedColumn,
     snapshotId,
     tableRule,
-    validationError,
   ]);
 
   const previewReqRef = useRef(0);
@@ -453,6 +465,38 @@ export function GeoRuleDrawer({
 
   const activePreview = previewRequest ? preview : INITIAL_PREVIEW;
 
+  const previewStatusMessage = useMemo(() => {
+    if (!canPreview || firstValidationError || !pairedColumn || activePreview.error) {
+      return '';
+    }
+    if (activePreview.fetching) {
+      return 'Refreshing paired coordinate preview…';
+    }
+    if (activePreview.rows === null) {
+      return '';
+    }
+    const rowCount = activePreview.rows.length;
+    const warningCount = activePreview.warnings.length;
+    const warningSuffix =
+      warningCount > 0
+        ? ` with ${warningCount} ${warningCount === 1 ? 'warning' : 'warnings'}`
+        : '';
+    if (rowCount === 0) {
+      return `Preview loaded with 0 sample rows${warningSuffix}.`;
+    }
+    const rowLabel =
+      rowCount === 1 ? '1 paired coordinate row' : `${rowCount} paired coordinate rows`;
+    return `Preview loaded: ${rowLabel}${warningSuffix}.`;
+  }, [
+    activePreview.error,
+    activePreview.fetching,
+    activePreview.rows,
+    activePreview.warnings.length,
+    canPreview,
+    firstValidationError,
+    pairedColumn,
+  ]);
+
   const handleRequestClose = useCallback(() => {
     if (editable && isDirty) {
       setConfirmDiscardOpen(true);
@@ -462,10 +506,10 @@ export function GeoRuleDrawer({
   }, [editable, isDirty, onClose]);
 
   const handleApply = useCallback(() => {
-    if (!editable || validationError) return;
+    if (!editable || firstValidationError) return;
     onApplyPair(buildPairUpdates());
     onClose();
-  }, [buildPairUpdates, editable, onApplyPair, onClose, validationError]);
+  }, [buildPairUpdates, editable, firstValidationError, onApplyPair, onClose]);
 
   const siblingColumnsForConsistentWith = useMemo(
     () =>
@@ -510,7 +554,7 @@ export function GeoRuleDrawer({
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto px-6 py-5">
+        <ScrollableRegion axis="y" ariaLabelledBy={titleId} className="flex-1 px-6 py-5">
           <div className="space-y-6">
             {/* 1. Paired Coordinate Linking */}
             <section aria-labelledby="geo-section-linking" className="space-y-3">
@@ -550,48 +594,56 @@ export function GeoRuleDrawer({
                   </Select>
                 </div>
 
-                <div>
-                  <label
-                    htmlFor={siblingId}
-                    className="mb-1 block text-xs font-medium text-on-surface"
-                  >
-                    {pairedLabel}
-                  </label>
-                  <Select
-                    id={siblingId}
-                    value={pairedColumn}
-                    disabled={!editable}
-                    className="w-full rounded-md px-3 py-2 font-mono text-xs"
-                    onChange={(e) => setPairedColumn(e.target.value)}
-                  >
-                    <option value="">Select column…</option>
-                    {candidateSiblings.map((colName) => (
-                      <option key={colName} value={colName}>
-                        {colName}
-                      </option>
-                    ))}
-                  </Select>
-                </div>
+                <FormField
+                  label={pairedLabel}
+                  labelClassName="mb-1 text-on-surface"
+                  error={pairedColumnError}
+                  errorLive="polite"
+                >
+                  {(controlProps) => (
+                    <Select
+                      {...controlProps}
+                      value={pairedColumn}
+                      disabled={!editable}
+                      className="w-full rounded-md px-3 py-2 font-mono text-xs"
+                      onChange={(e) => setPairedColumn(e.target.value)}
+                    >
+                      <option value="">Select column…</option>
+                      {candidateSiblings.map((colName) => (
+                        <option key={colName} value={colName}>
+                          {colName}
+                        </option>
+                      ))}
+                    </Select>
+                  )}
+                </FormField>
               </div>
 
-              <div>
-                <label htmlFor={groupId} className="mb-1 block text-xs font-medium text-on-surface">
-                  Geo group name
-                </label>
-                <TextInput
-                  id={groupId}
-                  value={geoGroup}
-                  disabled={!editable}
-                  placeholder="patient_home"
-                  className="w-full rounded-md px-3 py-2 font-mono text-xs"
-                  onChange={(e) => setGeoGroup(e.target.value)}
-                />
-                <p className="mt-1 text-xs text-on-surface-variant">
-                  Links this {role} column with{' '}
-                  <span className="font-mono">{pairedColumn || 'its paired column'}</span> into one
-                  two-pass spatial grid.
-                </p>
-              </div>
+              <FormField
+                label="Geo group name"
+                labelClassName="mb-1 text-on-surface"
+                error={geoGroupError}
+                errorLive="polite"
+                hint={
+                  <>
+                    Links this {role} column with{' '}
+                    <span className="font-mono">{pairedColumn || 'its paired column'}</span> into
+                    one two-pass spatial grid.
+                  </>
+                }
+                hintClassName="text-xs text-on-surface-variant"
+              >
+                {(controlProps) => (
+                  <TextInput
+                    {...controlProps}
+                    value={geoGroup}
+                    disabled={!editable}
+                    placeholder="patient_home"
+                    className="w-full rounded-md px-3 py-2 font-mono text-xs"
+                    onChange={(e) => setGeoGroup(e.target.value)}
+                  />
+                )}
+              </FormField>
             </section>
 
             {/* 2. Two-Pass Spatial Grid Privacy */}
@@ -607,59 +659,52 @@ export function GeoRuleDrawer({
               </h3>
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div>
-                  <label
-                    htmlFor={gridSizeId}
-                    className="mb-1 block text-xs font-medium text-on-surface"
-                  >
-                    Grid cell size (km)
-                  </label>
-                  <TextInput
-                    id={gridSizeId}
-                    type="number"
-                    step="0.1"
-                    min={MIN_GEO_GRID_SIZE_KM}
-                    max={MAX_GEO_GRID_SIZE_KM}
-                    value={gridSizeInput}
-                    disabled={!editable}
-                    className="w-full rounded-md px-3 py-2 font-mono text-xs"
-                    onChange={(e) => setGridSizeInput(e.target.value)}
-                  />
-                </div>
+                <FormField
+                  label="Grid cell size (km)"
+                  labelClassName="mb-1 text-on-surface"
+                  error={gridSizeError}
+                  errorLive="polite"
+                >
+                  {(controlProps) => (
+                    <TextInput
+                      {...controlProps}
+                      type="number"
+                      step="0.1"
+                      min={MIN_GEO_GRID_SIZE_KM}
+                      max={MAX_GEO_GRID_SIZE_KM}
+                      value={gridSizeInput}
+                      disabled={!editable}
+                      className="w-full rounded-md px-3 py-2 font-mono text-xs"
+                      onChange={(e) => setGridSizeInput(e.target.value)}
+                    />
+                  )}
+                </FormField>
 
-                <div>
-                  <label
-                    htmlFor={minCellId}
-                    className="mb-1 block text-xs font-medium text-on-surface"
-                  >
-                    Minimum records per cell
-                  </label>
-                  <TextInput
-                    id={minCellId}
-                    type="number"
-                    step="1"
-                    min={1}
-                    max={MAX_GEO_MIN_CELL_COUNT}
-                    value={minCellInput}
-                    disabled={!editable}
-                    className="w-full rounded-md px-3 py-2 font-mono text-xs"
-                    onChange={(e) => setMinCellInput(e.target.value)}
-                  />
-                </div>
+                <FormField
+                  label="Minimum records per cell"
+                  labelClassName="mb-1 text-on-surface"
+                  error={minCellError}
+                  errorLive="polite"
+                >
+                  {(controlProps) => (
+                    <TextInput
+                      {...controlProps}
+                      type="number"
+                      step="1"
+                      min={1}
+                      max={MAX_GEO_MIN_CELL_COUNT}
+                      value={minCellInput}
+                      disabled={!editable}
+                      className="w-full rounded-md px-3 py-2 font-mono text-xs"
+                      onChange={(e) => setMinCellInput(e.target.value)}
+                    />
+                  )}
+                </FormField>
               </div>
 
-              {validationError ? (
-                <div
-                  role="alert"
-                  className="flex items-start gap-2.5 rounded-lg border border-error/40 bg-error-container/40 px-3.5 py-2.5 text-xs text-on-error-container"
-                >
-                  <CircleExclamationPoint
-                    className="mt-0.5 h-4 w-4 shrink-0 text-error"
-                    aria-hidden="true"
-                  />
-                  <span>{validationError}</span>
-                </div>
-              ) : (
+              {secretColumnError ? (
+                <FormErrorSummary error={secretColumnError} />
+              ) : !firstValidationError ? (
                 <div className="flex items-start gap-2.5 rounded-lg border border-primary/25 bg-primary-container/35 px-3.5 py-2.5 text-xs text-on-primary-container">
                   <ShieldCheck
                     className="mt-0.5 h-4 w-4 shrink-0 text-primary"
@@ -670,7 +715,7 @@ export function GeoRuleDrawer({
                     from the nearest qualifying {parsedGridSize} km grid.
                   </span>
                 </div>
-              )}
+              ) : null}
             </section>
 
             {/* 3. Consistency & Nulls */}
@@ -693,7 +738,7 @@ export function GeoRuleDrawer({
                   >
                     Consistent (deterministic HMAC-SHA256)
                   </label>
-                  <p className="text-[11px] text-on-surface-variant">
+                  <p id={consistentHintId} className="text-[11px] text-on-surface-variant">
                     Repeat the same resampled coordinate pair across runs for identical entity keys.
                   </p>
                 </div>
@@ -701,28 +746,30 @@ export function GeoRuleDrawer({
                   id={consistentId}
                   checked={consistent}
                   disabled={!editable}
+                  aria-describedby={consistentHintId}
                   onClick={() => setConsistent((prev) => !prev)}
                 />
               </div>
 
               {consistent && (
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <div>
-                    <label
-                      htmlFor={keyNameId}
-                      className="mb-1 block text-xs font-medium text-on-surface"
-                    >
-                      Key name
-                    </label>
-                    <TextInput
-                      id={keyNameId}
-                      value={keyName}
-                      disabled={!editable}
-                      placeholder="geo-hmac-v1"
-                      className="w-full rounded-md px-3 py-2 font-mono text-xs"
-                      onChange={(e) => setKeyName(e.target.value)}
-                    />
-                  </div>
+                  <FormField
+                    label="Key name"
+                    labelClassName="mb-1 text-on-surface"
+                    error={keyNameError}
+                    errorLive="polite"
+                  >
+                    {(controlProps) => (
+                      <TextInput
+                        {...controlProps}
+                        value={keyName}
+                        disabled={!editable}
+                        placeholder="geo-hmac-v1"
+                        className="w-full rounded-md px-3 py-2 font-mono text-xs"
+                        onChange={(e) => setKeyName(e.target.value)}
+                      />
+                    )}
+                  </FormField>
                   <div>
                     <label
                       htmlFor={consistentWithId}
@@ -778,7 +825,9 @@ export function GeoRuleDrawer({
                   <OutlinedButton
                     type="button"
                     size="sm"
-                    disabled={Boolean(validationError) || activePreview.fetching}
+                    disabled={Boolean(firstValidationError)}
+                    pending={activePreview.fetching}
+                    pendingAriaLabel="Refreshing preview"
                     onClick={() => setPreviewNonce((n) => n + 1)}
                   >
                     <RefreshCw
@@ -791,7 +840,10 @@ export function GeoRuleDrawer({
               </div>
 
               <LiveStatusRegion
-                message={activePreview.fetching ? 'Refreshing paired coordinate preview…' : ''}
+                variant="inline"
+                tone="info"
+                message={previewStatusMessage}
+                className="text-xs text-on-surface-variant"
               />
 
               {!canPreview ? (
@@ -799,20 +851,21 @@ export function GeoRuleDrawer({
                   Preview permission is required to inspect live resampled coordinate pairs.
                 </p>
               ) : activePreview.error ? (
-                <div
-                  role="alert"
-                  className="rounded-lg border border-error/40 bg-error-container/30 px-3.5 py-2.5 text-xs text-on-error-container"
-                >
-                  {activePreview.error}
-                </div>
+                <FormErrorSummary error={activePreview.error} />
               ) : activePreview.rows && activePreview.rows.length > 0 ? (
                 <ScrollableRegion ariaLabel="Live paired coordinate preview">
                   <table className="w-full border-collapse text-left text-xs">
                     <thead>
                       <tr className="border-b border-outline-variant bg-surface-container-low text-[11px] font-medium text-on-surface-variant">
-                        <th className="px-3 py-2">Original (lat, lon)</th>
-                        <th className="px-3 py-2">Masked (lat, lon)</th>
-                        <th className="px-3 py-2">Cell Status</th>
+                        <th scope="col" className="px-3 py-2">
+                          Original (lat, lon)
+                        </th>
+                        <th scope="col" className="px-3 py-2">
+                          Masked (lat, lon)
+                        </th>
+                        <th scope="col" className="px-3 py-2">
+                          Cell Status
+                        </th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-outline-variant/60">
@@ -850,16 +903,18 @@ export function GeoRuleDrawer({
                 </p>
               )}
 
-              {activePreview.warnings.length > 0 && (
-                <ul className="space-y-1 text-xs text-on-tertiary-container">
-                  {activePreview.warnings.map((w) => (
-                    <li key={w}>• {w}</li>
-                  ))}
-                </ul>
-              )}
+              <div aria-live="polite" aria-atomic="true">
+                {activePreview.warnings.length > 0 && (
+                  <ul className="space-y-1 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                    {activePreview.warnings.map((w) => (
+                      <li key={w}>• {w}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
             </section>
           </div>
-        </div>
+        </ScrollableRegion>
 
         {/* Footer */}
         <div className="flex items-center justify-end gap-2.5 border-t border-outline bg-surface-container-lowest px-6 py-3.5">
@@ -868,7 +923,7 @@ export function GeoRuleDrawer({
           </OutlinedButton>
           <ActionButton
             type="button"
-            disabled={!editable || Boolean(validationError)}
+            disabled={!editable || Boolean(firstValidationError)}
             onClick={handleApply}
           >
             Apply to both columns
@@ -880,8 +935,8 @@ export function GeoRuleDrawer({
         open={confirmDiscardOpen}
         title="Discard Geo rule changes?"
         description="You have unsaved changes to this paired Geo coordinate configuration."
-        canSave={editable && !validationError}
-        saveDisabledReason={validationError ?? undefined}
+        canSave={editable && !firstValidationError}
+        saveDisabledReason={firstValidationError ?? undefined}
         saving={false}
         saveError={null}
         onStay={() => setConfirmDiscardOpen(false)}

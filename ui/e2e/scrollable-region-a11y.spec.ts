@@ -498,4 +498,109 @@ test.describe('ScrollableRegion keyboard scrolling and accessibility', () => {
       'TransformPresetDrawer json_mask payload preview (Dark, 1280x800)',
     );
   });
+
+  test('supports keyboard Tab focus, ArrowDown/PageDown vertical scrolling, and passes axe-core on GuidedPipelineSetupWizard Step 3 overflowing ineligible table allow-list', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+
+    const connId = '00000000-0000-4000-8002-000000000001';
+    const snapshotId = '00000000-0000-4000-8003-000000000001';
+    const sinkId = '00000000-0000-4000-8003-000000000001';
+    const ineligibleTables = Array.from({ length: 14 }, (_, index) => ({
+      id: `tbl-ineligible-${index + 1}`,
+      schema_name: 'dbo',
+      table_name: `legacy_blob_${String(index + 1).padStart(2, '0')}`,
+      estimated_rows: 10,
+      primary_key: [],
+      foreign_keys: [],
+      columns: [
+        {
+          id: `col-ineligible-${index + 1}`,
+          ordinal: 1,
+          name: 'raw_blob',
+          logical_type: 'binary',
+          native_type: 'image',
+          nullable: true,
+          is_primary_key: false,
+          unsupported_reason: 'Binary column unsupported',
+        },
+      ],
+    }));
+
+    await page.addInitScript(
+      ({ targetSnapshotId, tables }) => {
+        const originalFetch = window.fetch.bind(window);
+        window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url =
+            typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+          if (/\/api\/snapshots\/[^/]+\/catalog(?:$|\?)/.test(url)) {
+            return new Response(
+              JSON.stringify({
+                snapshot_id: targetSnapshotId,
+                tables,
+              }),
+              {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+              },
+            );
+          }
+          return originalFetch(input, init);
+        };
+      },
+      { targetSnapshotId: snapshotId, tables: ineligibleTables },
+    );
+
+    await page.goto(
+      `/pipelines?wizard=setup&step=3&connectionId=${connId}&snapshotId=${snapshotId}&sinkId=${sinkId}`,
+    );
+    await expect(page.getByRole('heading', { name: /sign in to unbak/i })).toBeVisible();
+    await page.getByLabel('Username').fill('casey.admin');
+    await page.getByLabel('Password').fill(PASSWORD);
+    await page.getByRole('button', { name: /^sign in$/i }).click();
+    await expect(page.getByRole('region', { name: /signed-in user/i })).toContainText(
+      'casey.admin',
+    );
+
+    const wizard = page.getByTestId('guided-pipeline-setup-wizard');
+    await expect(wizard).toBeVisible();
+    await wizard.getByRole('button', { name: /new deny-by-default draft/i }).click();
+    await expect(wizard.getByText('dbo.legacy_blob_01')).toBeVisible();
+
+    const allowListRegion = wizard.getByRole('region', {
+      name: 'Discovered tables allow-list',
+    });
+    await expect(allowListRegion).toBeVisible();
+    await expect(allowListRegion).toHaveAttribute('tabindex', '0');
+
+    const checkboxes = allowListRegion.getByRole('checkbox');
+    await expect(checkboxes).toHaveCount(ineligibleTables.length);
+    for (let i = 0; i < ineligibleTables.length; i += 1) {
+      await expect(checkboxes.nth(i)).toBeDisabled();
+    }
+
+    const initialMetrics = await allowListRegion.evaluate((el) => ({
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+      scrollTop: el.scrollTop,
+    }));
+    expect(initialMetrics.scrollHeight).toBeGreaterThan(initialMetrics.clientHeight);
+    expect(initialMetrics.scrollTop).toBe(0);
+
+    // Focus the preceding Back to Step 1 button in the zero-eligible-tables banner and Tab into the region.
+    const backToStep1Button = wizard.getByRole('button', { name: /^back to step 1$/i });
+    await backToStep1Button.focus();
+    await tabUntilFocused(page, allowListRegion, 5);
+    await expect(allowListRegion).toBeFocused();
+
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('PageDown');
+    await expect.poll(() => allowListRegion.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+
+    await expectNoScrollableRegionViolations(
+      page,
+      'GuidedPipelineSetupWizard Step 3 overflowing ineligible tables (1280x800)',
+    );
+  });
 });

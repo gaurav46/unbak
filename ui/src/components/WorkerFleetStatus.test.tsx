@@ -1135,21 +1135,74 @@ describe('WorkerFleetStatus and System Status', () => {
       '--allowed-backup-dir',
     );
 
-    // Control characters or newlines render role="alert" and disable copying.
+    // Control characters or newlines render in stably mounted polite live regions without role="alert".
+    const kekHintId = `${kekInput.id}-hint`;
+    const kekErrorId = `${kekInput.id}-error`;
+    const backupDirHintId = `${backupDirInput.id}-hint`;
+    const backupDirErrorId = `${backupDirInput.id}-error`;
+
+    const kekHintNode = document.getElementById(kekHintId);
+    const kekErrorNode = document.getElementById(kekErrorId);
+    const backupDirHintNode = document.getElementById(backupDirHintId);
+    const backupDirErrorNode = document.getElementById(backupDirErrorId);
+
+    expect(kekHintNode).toBeInTheDocument();
+    expect(kekHintNode).not.toHaveAttribute('role');
+    expect(kekErrorNode).toBeInTheDocument();
+    expect(kekErrorNode).toHaveAttribute('aria-live', 'polite');
+    expect(kekErrorNode).toHaveAttribute('aria-atomic', 'true');
+    expect(kekErrorNode).not.toHaveAttribute('role', 'alert');
+    expect(kekErrorNode).toBeEmptyDOMElement();
+
+    expect(backupDirHintNode).toBeInTheDocument();
+    expect(backupDirHintNode).not.toHaveAttribute('role');
+    expect(backupDirErrorNode).toBeInTheDocument();
+    expect(backupDirErrorNode).toHaveAttribute('aria-live', 'polite');
+    expect(backupDirErrorNode).toHaveAttribute('aria-atomic', 'true');
+    expect(backupDirErrorNode).not.toHaveAttribute('role', 'alert');
+    expect(backupDirErrorNode).toBeEmptyDOMElement();
+
     fireEvent.change(kekInput, { target: { value: '/etc/unbak/kek\t.json' } });
-    expect(within(remediation).getByRole('alert')).toHaveTextContent(
+    expect(within(remediation).queryByRole('alert')).not.toBeInTheDocument();
+    expect(document.getElementById(kekErrorId)).toBe(kekErrorNode);
+    expect(kekErrorNode).toHaveTextContent(
       'KEK file path must not contain control characters or newlines.',
     );
+    expect(document.getElementById(kekHintId)).toBe(kekHintNode);
+    expect(kekHintNode).not.toHaveAttribute('role');
     expect(kekInput).toHaveAttribute('aria-invalid', 'true');
+    expect(kekInput).toHaveAttribute('aria-describedby', `${kekHintId} ${kekErrorId}`);
     expect(within(remediation).getByRole('button', { name: /copy command/i })).toBeDisabled();
 
     fireEvent.change(kekInput, { target: { value: '/path/to/kek.json' } });
+    expect(kekInput).not.toHaveAttribute('aria-invalid');
+    expect(kekInput).toHaveAttribute('aria-describedby', kekHintId);
+    expect(document.getElementById(kekErrorId)).toBe(kekErrorNode);
+    expect(kekErrorNode).toBeEmptyDOMElement();
+    expect(document.getElementById(kekHintId)).toBe(kekHintNode);
+
     fireEvent.change(backupDirInput, { target: { value: '/var/backups\0/sql' } });
-    expect(within(remediation).getByRole('alert')).toHaveTextContent(
+    expect(within(remediation).queryByRole('alert')).not.toBeInTheDocument();
+    expect(document.getElementById(backupDirErrorId)).toBe(backupDirErrorNode);
+    expect(backupDirErrorNode).toHaveTextContent(
       'Allowed backup directory must not contain control characters or newlines.',
     );
+    expect(document.getElementById(backupDirHintId)).toBe(backupDirHintNode);
+    expect(backupDirHintNode).not.toHaveAttribute('role');
     expect(backupDirInput).toHaveAttribute('aria-invalid', 'true');
+    expect(backupDirInput).toHaveAttribute(
+      'aria-describedby',
+      `${backupDirHintId} ${backupDirErrorId}`,
+    );
     expect(within(remediation).getByRole('button', { name: /copy command/i })).toBeDisabled();
+
+    fireEvent.change(backupDirInput, { target: { value: '/path/to/backups' } });
+    expect(backupDirInput).not.toHaveAttribute('aria-invalid');
+    expect(backupDirInput).toHaveAttribute('aria-describedby', backupDirHintId);
+    expect(document.getElementById(backupDirErrorId)).toBe(backupDirErrorNode);
+    expect(backupDirErrorNode).toBeEmptyDOMElement();
+    expect(document.getElementById(backupDirHintId)).toBe(backupDirHintNode);
+    expect(within(remediation).getByRole('button', { name: /copy command/i })).toBeEnabled();
 
     // Clicking Account Settings navigates to the Account screen.
     const accountLink = within(remediation).getByRole('button', { name: /account settings/i });

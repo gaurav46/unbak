@@ -2731,15 +2731,12 @@ export function LeafTransformParamsEditor({
                     className={inputClass}
                   />
                 </label>
-                {dpEpsilonError && (
-                  <p
-                    id={dpEpsilonErrorId}
-                    role="alert"
-                    className="mt-1 text-[11px] font-medium text-rose-700"
-                  >
-                    {dpEpsilonError}
-                  </p>
-                )}
+                <FieldError
+                  id={dpEpsilonErrorId}
+                  error={dpEpsilonError}
+                  live="polite"
+                  className="mt-1 text-[11px]"
+                />
               </div>
 
               <div>
@@ -2802,15 +2799,12 @@ export function LeafTransformParamsEditor({
                     className={inputClass}
                   />
                 </label>
-                {dpMinCountError && (
-                  <p
-                    id={dpMinCountErrorId}
-                    role="alert"
-                    className="mt-1 text-[11px] font-medium text-rose-700"
-                  >
-                    {dpMinCountError}
-                  </p>
-                )}
+                <FieldError
+                  id={dpMinCountErrorId}
+                  error={dpMinCountError}
+                  live="polite"
+                  className="mt-1 text-[11px]"
+                />
               </div>
             </div>
           )}
@@ -2939,15 +2933,12 @@ export function LeafTransformParamsEditor({
                 className={inputClass}
               />
             </label>
-            {maxCategoriesError && (
-              <p
-                id={maxCategoriesErrorId}
-                role="alert"
-                className="mt-1 text-[11px] font-medium text-rose-700"
-              >
-                {maxCategoriesError}
-              </p>
-            )}
+            <FieldError
+              id={maxCategoriesErrorId}
+              error={maxCategoriesError}
+              live="polite"
+              className="mt-1 text-[11px]"
+            />
           </div>
 
           <MaxPartitionsField
@@ -3183,15 +3174,12 @@ export function LeafTransformParamsEditor({
                     className={`${inputClass} font-mono`}
                   />
                 </label>
-                {epsilonError && (
-                  <p
-                    id={epsilonErrorId}
-                    role="alert"
-                    className="mt-1 text-[11px] font-medium text-rose-700"
-                  >
-                    {epsilonError}
-                  </p>
-                )}
+                <FieldError
+                  id={epsilonErrorId}
+                  error={epsilonError}
+                  live="polite"
+                  className="mt-1 text-[11px]"
+                />
               </div>
 
               <div>
@@ -3245,116 +3233,116 @@ export function LeafTransformParamsEditor({
                     className={`${inputClass} font-mono`}
                   />
                 </label>
-                {minPartSizeError && (
-                  <p
-                    id={minPartSizeErrorId}
-                    role="alert"
-                    className="mt-1 text-[11px] font-medium text-rose-700"
-                  >
-                    {minPartSizeError}
-                  </p>
-                )}
+                <FieldError
+                  id={minPartSizeErrorId}
+                  error={minPartSizeError}
+                  live="polite"
+                  className="mt-1 text-[11px]"
+                />
               </div>
             </div>
           )}
 
-          <div className={compact ? 'space-y-2' : 'grid grid-cols-1 gap-3 sm:grid-cols-2'}>
-            <div>
-              <label className={labelClass}>
-                {dpEnabled ? 'Min clip' : 'Min bound'}
-                <TextInput
-                  disabled={!editable}
-                  invalid={Boolean(boundsError)}
-                  aria-describedby={boundsError ? boundsErrorId : undefined}
-                  type="number"
-                  step="any"
-                  placeholder={dpEnabled ? '30000' : 'Optional'}
-                  value={displayedContinuousMin}
-                  onChange={(e) => {
-                    const raw = e.target.value;
-                    setContinuousMinDraft({ source: fullDraftSourceKey, value: raw });
-                    const trimmed = raw.trim();
-                    if (!trimmed) {
-                      const next: TransformParams = { ...params };
-                      delete next.min;
-                      onChange(Object.keys(next).length > 0 ? next : null);
-                      return;
-                    }
-                    const parsed = parseFiniteNumberDraft(trimmed);
-                    if (parsed !== null) {
-                      onChange({ ...params, min: parsed });
-                    }
-                  }}
-                  onBlur={() => {
-                    const trimmed = displayedContinuousMin.trim();
-                    if (!trimmed) {
-                      setContinuousMinDraft(null);
-                      return;
-                    }
-                    const parsed = parseFiniteNumberDraft(trimmed);
-                    if (parsed !== null) {
-                      setContinuousMinDraft(null);
-                      if (parsed !== params?.min) {
+          <div>
+            <div className={compact ? 'space-y-2' : 'grid grid-cols-1 gap-3 sm:grid-cols-2'}>
+              <div>
+                <label className={labelClass}>
+                  {dpEnabled ? 'Min clip' : 'Min bound'}
+                  <TextInput
+                    disabled={!editable}
+                    invalid={Boolean(boundsError)}
+                    aria-describedby={boundsError ? boundsErrorId : undefined}
+                    type="number"
+                    step="any"
+                    placeholder={dpEnabled ? '30000' : 'Optional'}
+                    value={displayedContinuousMin}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setContinuousMinDraft({ source: fullDraftSourceKey, value: raw });
+                      const trimmed = raw.trim();
+                      if (!trimmed) {
+                        const next: TransformParams = { ...params };
+                        delete next.min;
+                        onChange(Object.keys(next).length > 0 ? next : null);
+                        return;
+                      }
+                      const parsed = parseFiniteNumberDraft(trimmed);
+                      if (parsed !== null) {
                         onChange({ ...params, min: parsed });
                       }
-                    }
-                  }}
-                  className={`${inputClass} font-mono`}
-                />
-              </label>
-            </div>
+                    }}
+                    onBlur={() => {
+                      const trimmed = displayedContinuousMin.trim();
+                      if (!trimmed) {
+                        setContinuousMinDraft(null);
+                        return;
+                      }
+                      const parsed = parseFiniteNumberDraft(trimmed);
+                      if (parsed !== null) {
+                        setContinuousMinDraft(null);
+                        if (parsed !== params?.min) {
+                          onChange({ ...params, min: parsed });
+                        }
+                      }
+                    }}
+                    className={`${inputClass} font-mono`}
+                  />
+                </label>
+              </div>
 
-            <div>
-              <label className={labelClass}>
-                {dpEnabled ? 'Max clip' : 'Max bound'}
-                <TextInput
-                  disabled={!editable}
-                  invalid={Boolean(boundsError)}
-                  aria-describedby={boundsError ? boundsErrorId : undefined}
-                  type="number"
-                  step="any"
-                  placeholder={dpEnabled ? '400000' : 'Optional'}
-                  value={displayedContinuousMax}
-                  onChange={(e) => {
-                    const raw = e.target.value;
-                    setContinuousMaxDraft({ source: fullDraftSourceKey, value: raw });
-                    const trimmed = raw.trim();
-                    if (!trimmed) {
-                      const next: TransformParams = { ...params };
-                      delete next.max;
-                      onChange(Object.keys(next).length > 0 ? next : null);
-                      return;
-                    }
-                    const parsed = parseFiniteNumberDraft(trimmed);
-                    if (parsed !== null) {
-                      onChange({ ...params, max: parsed });
-                    }
-                  }}
-                  onBlur={() => {
-                    const trimmed = displayedContinuousMax.trim();
-                    if (!trimmed) {
-                      setContinuousMaxDraft(null);
-                      return;
-                    }
-                    const parsed = parseFiniteNumberDraft(trimmed);
-                    if (parsed !== null) {
-                      setContinuousMaxDraft(null);
-                      if (parsed !== params?.max) {
+              <div>
+                <label className={labelClass}>
+                  {dpEnabled ? 'Max clip' : 'Max bound'}
+                  <TextInput
+                    disabled={!editable}
+                    invalid={Boolean(boundsError)}
+                    aria-describedby={boundsError ? boundsErrorId : undefined}
+                    type="number"
+                    step="any"
+                    placeholder={dpEnabled ? '400000' : 'Optional'}
+                    value={displayedContinuousMax}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setContinuousMaxDraft({ source: fullDraftSourceKey, value: raw });
+                      const trimmed = raw.trim();
+                      if (!trimmed) {
+                        const next: TransformParams = { ...params };
+                        delete next.max;
+                        onChange(Object.keys(next).length > 0 ? next : null);
+                        return;
+                      }
+                      const parsed = parseFiniteNumberDraft(trimmed);
+                      if (parsed !== null) {
                         onChange({ ...params, max: parsed });
                       }
-                    }
-                  }}
-                  className={`${inputClass} font-mono`}
-                />
-              </label>
+                    }}
+                    onBlur={() => {
+                      const trimmed = displayedContinuousMax.trim();
+                      if (!trimmed) {
+                        setContinuousMaxDraft(null);
+                        return;
+                      }
+                      const parsed = parseFiniteNumberDraft(trimmed);
+                      if (parsed !== null) {
+                        setContinuousMaxDraft(null);
+                        if (parsed !== params?.max) {
+                          onChange({ ...params, max: parsed });
+                        }
+                      }
+                    }}
+                    className={`${inputClass} font-mono`}
+                  />
+                </label>
+              </div>
             </div>
-          </div>
 
-          {boundsError && (
-            <p id={boundsErrorId} role="alert" className="text-[11px] font-medium text-rose-700">
-              {boundsError}
-            </p>
-          )}
+            <FieldError
+              id={boundsErrorId}
+              error={boundsError}
+              live="polite"
+              className="mt-1 text-[11px]"
+            />
+          </div>
         </div>
 
         <div className="flex flex-wrap items-start gap-x-5 gap-y-2 pt-0.5">
@@ -4332,9 +4320,10 @@ export function LeafTransformParamsEditor({
                 `${col.name}${col.action ? ` (${col.action})` : ''}${col.dataType ? ` · ${col.dataType}` : ''}`
               }
               errorTestId="event-timestamps-partition-by-error"
-              renderHint={(excludedPartitionColumnCount) =>
+              renderHint={(excludedPartitionColumnCount, hintId) =>
                 excludedPartitionColumnCount > 0 ? (
                   <p
+                    id={hintId}
                     data-testid="event-timestamps-partition-by-hint"
                     className="text-[11px] text-slate-500"
                   >

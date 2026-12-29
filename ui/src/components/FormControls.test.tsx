@@ -1099,6 +1099,24 @@ describe('FormControls', () => {
     expect(document.getElementById('polite-err')).toHaveTextContent('Invalid cron expression.');
   });
 
+  it('supports compact density in FieldError for both alert and polite modes', () => {
+    render(
+      <div>
+        <FieldError id="compact-alert" compact error="Compact alert error" />
+        <FieldError id="compact-polite" live="polite" compact error="Compact polite error" />
+      </div>,
+    );
+
+    const compactAlert = document.getElementById('compact-alert');
+    expect(compactAlert).toHaveClass('mt-0.5', 'gap-1', 'text-[10px]', 'leading-tight');
+    expect(compactAlert?.querySelector('svg')).toHaveClass('h-3', 'w-3');
+
+    const compactPolite = document.getElementById('compact-polite');
+    expect(compactPolite).toHaveAttribute('aria-live', 'polite');
+    expect(compactPolite).toHaveClass('mt-0.5', 'gap-1', 'text-[10px]', 'leading-tight');
+    expect(compactPolite?.querySelector('svg')).toHaveClass('h-3', 'w-3');
+  });
+
   it('renders FormErrorSummary only when an error is present and focuses controls via focusFieldById', () => {
     const { rerender } = render(
       <div>
@@ -1224,6 +1242,40 @@ describe('FormControls', () => {
       />,
     );
     expect(screen.queryByRole('button', { name: 'Clear run ID search' })).not.toBeInTheDocument();
+  });
+
+  it('supports showClear override and clearButtonSize="sm" (28x28px) in ClearableTextInput', () => {
+    const { rerender } = render(
+      <ClearableTextInput
+        id="output-name-input"
+        aria-label="Output name"
+        value="   "
+        showClear={false}
+        clearButtonSize="sm"
+        onChange={() => {}}
+        onClear={() => {}}
+        clearLabel="Reset output name"
+      />,
+    );
+
+    expect(screen.queryByRole('button', { name: 'Reset output name' })).not.toBeInTheDocument();
+
+    rerender(
+      <ClearableTextInput
+        id="output-name-input"
+        aria-label="Output name"
+        value="patient_id"
+        showClear={true}
+        clearButtonSize="sm"
+        onChange={() => {}}
+        onClear={() => {}}
+        clearLabel="Reset output name"
+      />,
+    );
+
+    const clearBtn = screen.getByRole('button', { name: 'Reset output name' });
+    expect(clearBtn).toHaveClass('h-7', 'w-7', 'min-h-7', 'min-w-7', 'shrink-0');
+    expect(clearBtn).not.toHaveClass('min-h-8', 'min-w-8');
   });
 
   it('restores keyboard focus to the input when ClearableTextInput clear button is activated by click or keyboard', async () => {

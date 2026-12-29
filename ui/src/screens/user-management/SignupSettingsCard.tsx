@@ -1,10 +1,11 @@
-import { useId, useMemo, useState, type KeyboardEvent, type SubmitEvent } from 'react';
+import { useId, useMemo, useRef, useState, type KeyboardEvent, type SubmitEvent } from 'react';
 import { CircleCheck, Plus, X } from 'lucide-react';
 import { errorMessage } from '../../api/client';
 import { useUpdateWorkspaceSignupSettings, useWorkspaceSignupSettings } from '../../api/hooks';
 import type { PermissionInfo, RoleRecord, WorkspaceSignupSettings } from '../../api/types';
 import {
   ActionButton,
+  focusFieldById,
   FormErrorSummary,
   FormField,
   Heading,
@@ -13,8 +14,10 @@ import {
   Switch,
   TextInput,
 } from '../../components/FormControls';
-import { LoadingStatus } from '../../components/LiveStatusRegion';
+import { LiveStatusRegion, LoadingStatus } from '../../components/LiveStatusRegion';
 import { QueryErrorBanner } from '../../components/QueryErrorBanner';
+import { useLiveAnnounce } from '../../context/LiveAnnouncerContext';
+import { useListRemovalFocus } from '../../lib/useDismissFocusRestore';
 
 const DOMAIN_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/;
 
@@ -69,6 +72,8 @@ export function SignupSettingsCard({
 }: SignupSettingsCardProps) {
   const headingId = useId();
   const toggleLabelId = useId();
+  const domainInputRef = useRef<HTMLInputElement | null>(null);
+  const announce = useLiveAnnounce();
   const signupQuery = useWorkspaceSignupSettings(true);
   const updateSignup = useUpdateWorkspaceSignupSettings();
 
@@ -86,6 +91,11 @@ export function SignupSettingsCard({
       default_role: 'viewer',
     };
   const { enabled, allowed_domains: allowedDomains, default_role: defaultRole } = currentSettings;
+
+  const { armRemovalFocus, getItemRef } = useListRemovalFocus({
+    itemCount: allowedDomains.length,
+    fallbackRef: domainInputRef,
+  });
 
   const updateDraft = (updater: (prev: WorkspaceSignupSettings) => WorkspaceSignupSettings) => {
     setDraft((prev) =>
@@ -117,11 +127,13 @@ export function SignupSettingsCard({
     const result = normalizeAndValidateDomain(domainDraft);
     if (result.error || !result.domain) {
       setDomainError(result.error ?? 'Enter a valid email domain.');
+      focusFieldById('signup-new-domain');
       return;
     }
     const nextDomain = result.domain;
     if (allowedDomains.includes(nextDomain)) {
       setDomainError(`${nextDomain} is already in the allowlist.`);
+      focusFieldById('signup-new-domain');
       return;
     }
     updateDraft((prev) => ({
@@ -132,6 +144,7 @@ export function SignupSettingsCard({
     setDomainError(undefined);
     setSubmitError(null);
     setSavedNotice(null);
+    announce(`Added ${nextDomain} to allowed email domains.`);
   };
 
   const handleDomainKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
@@ -141,13 +154,15 @@ export function SignupSettingsCard({
     }
   };
 
-  const handleRemoveDomain = (domainToRemove: string) => {
+  const handleRemoveDomain = (domainToRemove: string, index: number) => {
+    armRemovalFocus(index);
     updateDraft((prev) => ({
       ...prev,
       allowed_domains: prev.allowed_domains.filter((d) => d !== domainToRemove),
     }));
     setSubmitError(null);
     setSavedNotice(null);
+    announce(`Removed ${domainToRemove} from allowed email domains.`);
   };
 
   const handleSubmit = async (event: SubmitEvent<HTMLFormElement>) => {
@@ -161,6 +176,7 @@ export function SignupSettingsCard({
       const pendingDomain = normalizeAndValidateDomain(domainDraft);
       if (pendingDomain.error || !pendingDomain.domain) {
         setDomainError(pendingDomain.error ?? 'Enter a valid email domain.');
+        focusFieldById('signup-new-domain');
         return;
       }
       if (!domainsToSave.includes(pendingDomain.domain)) {
@@ -175,6 +191,7 @@ export function SignupSettingsCard({
       setDomainError(
         'Add at least one allowed email domain before enabling self-service registration.',
       );
+      focusFieldById('signup-new-domain');
       return;
     }
 
@@ -249,17 +266,18 @@ export function SignupSettingsCard({
                 <div className="space-y-2.5 mt-1">
                   {allowedDomains.length > 0 && (
                     <div className="flex flex-wrap gap-2" data-testid="signup-domain-chips">
-                      {allowedDomains.map((domain) => (
+                      {allowedDomains.map((domain, index) => (
                         <span
                           key={domain}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono text-xs text-slate-900"
+                          className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono text-xs text-slate-900"
                         >
-                          <span>{domain}</span>
+                          <span className="min-w-0 break-all">{domain}</span>
                           <button
+                            ref={getItemRef(index)}
                             type="button"
                             aria-label={`Remove ${domain}`}
-                            onClick={() => handleRemoveDomain(domain)}
-                            className="focus-ring-visible rounded text-slate-500 hover:text-slate-900"
+                            onClick={() => handleRemoveDomain(domain, index)}
+                            className="shrink-0 focus-ring-visible rounded text-slate-500 hover:text-slate-900"
                           >
                             <X className="h-3.5 w-3.5" aria-hidden="true" />
                           </button>
@@ -267,9 +285,10 @@ export function SignupSettingsCard({
                       ))}
                     </div>
                   )}
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <TextInput
                       {...controlProps}
+                      ref={domainInputRef}
                       type="text"
                       placeholder="e.g. corp.acme.com"
                       value={domainDraft}
@@ -279,7 +298,7 @@ export function SignupSettingsCard({
                         if (savedNotice) setSavedNotice(null);
                       }}
                       onKeyDown={handleDomainKeyDown}
-                      className="flex-1 rounded-lg px-3 py-2 font-mono text-sm"
+                      className="flex-1 min-w-0 basis-44 rounded-lg px-3 py-2 font-mono text-sm"
                     />
                     <OutlinedButton
                       type="button"
@@ -334,16 +353,16 @@ export function SignupSettingsCard({
           {/* Bottom-right Save button + feedback */}
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-4">
             <div className="min-h-5">
-              {savedNotice && (
-                <span
-                  role="status"
-                  aria-live="polite"
-                  className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700"
-                >
-                  <CircleCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>{savedNotice}</span>
-                </span>
-              )}
+              <LiveStatusRegion
+                message={savedNotice}
+                tone="success"
+                variant="inline"
+                icon={
+                  <CircleCheck className="h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
+                }
+                className="text-xs font-medium text-emerald-700"
+                testId="signup-policy-status"
+              />
             </div>
             <ActionButton
               type="submit"
