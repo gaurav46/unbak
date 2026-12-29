@@ -307,42 +307,51 @@ describe('LeafTransformParamsEditor', () => {
     });
   });
 
-  describe('preserve_nulls checkbox for noise, constant, sequential_integer, and random_number', () => {
-    it.each(['noise', 'constant', 'sequential_integer', 'random_number'] as const)(
-      'defaults to checked and toggles preserve_nulls for %s',
-      async (action) => {
-        const user = userEvent.setup();
-        const { onChange, rerender } = renderEditor({ action, params: null });
+  describe('preserve_nulls checkbox for noise, constant, sequential_integer, random_number, and random_timestamp', () => {
+    it.each([
+      'noise',
+      'constant',
+      'sequential_integer',
+      'random_number',
+      'random_timestamp',
+    ] as const)('defaults to checked and toggles preserve_nulls for %s', async (action) => {
+      const user = userEvent.setup();
+      const { onChange, rerender } = renderEditor({ action, params: null });
 
-        const checkbox = screen.getByLabelText('Preserve NULL values');
-        expect(checkbox).toBeChecked();
+      const checkbox = screen.getByLabelText('Preserve NULL values');
+      expect(checkbox).toBeChecked();
 
-        await user.click(checkbox);
-        expect(onChange).toHaveBeenLastCalledWith({ preserve_nulls: false });
+      await user.click(checkbox);
+      expect(onChange).toHaveBeenLastCalledWith({ preserve_nulls: false });
 
-        rerender(
-          <LeafTransformParamsEditor
-            action={action}
-            params={{ preserve_nulls: false }}
-            editable
-            maxKeepLast={4}
-            draftSourceKey="test-draft"
-            compact
-            tableColumns={SAMPLE_COLUMNS}
-            currentColumnName="target_col"
-            onChange={onChange}
-          />,
-        );
+      rerender(
+        <LeafTransformParamsEditor
+          action={action}
+          params={{ preserve_nulls: false }}
+          editable
+          maxKeepLast={4}
+          draftSourceKey="test-draft"
+          compact
+          tableColumns={SAMPLE_COLUMNS}
+          currentColumnName="target_col"
+          onChange={onChange}
+        />,
+      );
 
-        const compactCheckbox = screen.getByLabelText('Preserve NULL values');
-        expect(compactCheckbox).not.toBeChecked();
+      const compactCheckbox = screen.getByLabelText('Preserve NULL values');
+      expect(compactCheckbox).not.toBeChecked();
 
-        await user.click(compactCheckbox);
-        expect(onChange).toHaveBeenLastCalledWith({ preserve_nulls: true });
-      },
-    );
+      await user.click(compactCheckbox);
+      expect(onChange).toHaveBeenLastCalledWith({ preserve_nulls: true });
+    });
 
-    it.each(['noise', 'constant', 'sequential_integer', 'random_number'] as const)(
+    it.each([
+      'noise',
+      'constant',
+      'sequential_integer',
+      'random_number',
+      'random_timestamp',
+    ] as const)(
       'disables Preserve NULL values checkbox when editable is false for %s',
       (action) => {
         renderEditor({ action, editable: false });
@@ -420,6 +429,67 @@ describe('LeafTransformParamsEditor', () => {
       expect(onChange).toHaveBeenLastCalledWith({
         min: 0,
         max: 100,
+        consistent: true,
+        consistent_with: 'patient_id',
+        preserve_nulls: true,
+      });
+    });
+
+    it('edits random_timestamp bounds, validates start < end, and toggles consistent_with', async () => {
+      const user = userEvent.setup();
+      const { onChange, rerender } = renderEditor({
+        action: 'random_timestamp',
+        params: {
+          start_timestamp: '2024-01-01T00:00:00Z',
+          end_timestamp: '2026-01-01T00:00:00Z',
+          preserve_nulls: true,
+        },
+      });
+
+      expect(
+        screen.getByText('Data-free generator permitted on sensitive lower-env columns.'),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText('Auto-adapts to Date, Time, or Timestamp column precision.'),
+      ).toBeInTheDocument();
+
+      const startInput = screen.getByLabelText('Start (inclusive)');
+      await user.clear(startInput);
+      await user.type(startInput, '2027-01-01T00:00:00Z');
+      expect(
+        screen.getByText('Start (inclusive) must be strictly earlier than End (exclusive).'),
+      ).toBeInTheDocument();
+
+      await user.click(screen.getByLabelText('Consistent output (keyed)'));
+      expect(onChange).toHaveBeenLastCalledWith({
+        start_timestamp: '2024-01-01T00:00:00Z',
+        end_timestamp: '2026-01-01T00:00:00Z',
+        preserve_nulls: true,
+        consistent: true,
+      });
+
+      rerender(
+        <LeafTransformParamsEditor
+          action="random_timestamp"
+          params={{
+            start_timestamp: '2024-01-01T00:00:00Z',
+            end_timestamp: '2026-01-01T00:00:00Z',
+            consistent: true,
+            preserve_nulls: true,
+          }}
+          editable
+          maxKeepLast={4}
+          draftSourceKey="test-draft"
+          tableColumns={SAMPLE_COLUMNS}
+          currentColumnName="target_col"
+          onChange={onChange}
+        />,
+      );
+
+      await user.selectOptions(screen.getByLabelText('Consistent with'), 'patient_id');
+      expect(onChange).toHaveBeenLastCalledWith({
+        start_timestamp: '2024-01-01T00:00:00Z',
+        end_timestamp: '2026-01-01T00:00:00Z',
         consistent: true,
         consistent_with: 'patient_id',
         preserve_nulls: true,

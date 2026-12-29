@@ -58,6 +58,7 @@ export const POLICY_COLUMN_ACTIONS: readonly ColumnAction[] = [
   'custom_categorical',
   'sequential_integer',
   'random_number',
+  'random_timestamp',
   'template',
   'algebraic',
   'cross_table_sum',
@@ -122,6 +123,8 @@ const ALLOWED_TRANSFORM_PARAM_KEYS: ReadonlySet<string> = new Set([
   'scale',
   'min',
   'max',
+  'start_timestamp',
+  'end_timestamp',
   'value',
   'preserve_nulls',
   'values',
@@ -1131,6 +1134,24 @@ function validateTransformParams(
       };
     }
     params.sequence_order = raw.sequence_order;
+  }
+  if (raw.start_timestamp !== undefined && raw.start_timestamp !== null) {
+    if (typeof raw.start_timestamp !== 'string' || raw.start_timestamp.trim().length === 0) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.start_timestamp for ${context}: expected a non-empty ISO 8601 date, time, or timestamp string.`,
+      };
+    }
+    params.start_timestamp = raw.start_timestamp.trim();
+  }
+  if (raw.end_timestamp !== undefined && raw.end_timestamp !== null) {
+    if (typeof raw.end_timestamp !== 'string' || raw.end_timestamp.trim().length === 0) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.end_timestamp for ${context}: expected a non-empty ISO 8601 date, time, or timestamp string.`,
+      };
+    }
+    params.end_timestamp = raw.end_timestamp.trim();
   }
   return { ok: true, value: Object.keys(params).length > 0 ? params : null };
 }

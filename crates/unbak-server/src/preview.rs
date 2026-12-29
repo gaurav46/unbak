@@ -23,8 +23,9 @@ use unbak_deid::{
     character_scramble_array, civil_from_days, constant_array, continuous_arrays_partitioned,
     custom_categorical_array, date_shift_array, days_from_civil, evaluate_template_row,
     event_timestamps_sequence_arrays, fake_array_with_options, generalize_array, mask_csv_array,
-    mask_semi_structured_array, noise_array, null_array, random_number_array, redact_array,
-    regex_mask_array, sequential_integer_array, tokenize_array,
+    mask_semi_structured_array, noise_array, null_array, random_number_array,
+    random_timestamp_array, redact_array, regex_mask_array, sequential_integer_array,
+    tokenize_array,
 };
 use unbak_keys::derive_hybrid_kek;
 use unbak_policy::{
@@ -302,6 +303,10 @@ fn derive_sub_rule_preview_keys<'a>(
                 ..
             }
             | ColumnRule::RandomNumber {
+                key_ref: Some(key_ref),
+                ..
+            }
+            | ColumnRule::RandomTimestamp {
                 key_ref: Some(key_ref),
                 ..
             } => Some(key_ref.as_str()),
@@ -3358,6 +3363,7 @@ fn effective_key_name_for_parts(
         | ColumnAction::Categorical
         | ColumnAction::CustomCategorical
         | ColumnAction::RandomNumber
+        | ColumnAction::RandomTimestamp
         | ColumnAction::Continuous
         | ColumnAction::EventTimestamps => params.and_then(|p| p.consistent).unwrap_or(false),
         _ => false,
@@ -3666,6 +3672,21 @@ fn to_policy_scalar_rule(
             ColumnRule::RandomNumber {
                 min: params.and_then(|p| p.min).unwrap_or(default_min),
                 max: params.and_then(|p| p.max).unwrap_or(default_max),
+                consistent,
+                key_ref: consistent.then_some(key_ref),
+                preserve_nulls: params.and_then(|p| p.preserve_nulls).unwrap_or(true),
+                consistent_with: if consistent { consistent_with } else { None },
+            }
+        }
+        ColumnAction::RandomTimestamp => {
+            let consistent = params.and_then(|p| p.consistent).unwrap_or(false);
+            ColumnRule::RandomTimestamp {
+                start_timestamp: params
+                    .and_then(|p| p.start_timestamp.clone())
+                    .unwrap_or_else(|| "2024-01-01T00:00:00Z".to_owned()),
+                end_timestamp: params
+                    .and_then(|p| p.end_timestamp.clone())
+                    .unwrap_or_else(|| "2026-01-01T00:00:00Z".to_owned()),
                 consistent,
                 key_ref: consistent.then_some(key_ref),
                 preserve_nulls: params.and_then(|p| p.preserve_nulls).unwrap_or(true),
@@ -4979,6 +5000,34 @@ fn apply_preview_transform_with_entity_keys(
                 Ok(out) => Ok(pair_inputs_and_outputs(inputs, out.as_ref())),
                 Err(err) => {
                     warnings.push(format!("preview random_number failed: {err}"));
+                    Ok(pair_inputs_with_null_outputs(inputs))
+                }
+            }
+        }
+        ColumnRule::RandomTimestamp {
+            start_timestamp,
+            end_timestamp,
+            consistent: _,
+            key_ref,
+            preserve_nulls,
+            ..
+        } => {
+            let key =
+                derive_optional_preview_key(policy_id, table_ref, column, key_ref.as_deref())?;
+            let arr = build_typed_array_best_effort(inputs, logical_type);
+            match random_timestamp_array(
+                column,
+                arr.as_ref(),
+                start_timestamp,
+                end_timestamp,
+                *preserve_nulls,
+                entity_type,
+                key.as_ref(),
+                None,
+            ) {
+                Ok(out) => Ok(pair_inputs_and_outputs(inputs, out.as_ref())),
+                Err(err) => {
+                    warnings.push(format!("preview random_timestamp failed: {err}"));
                     Ok(pair_inputs_with_null_outputs(inputs))
                 }
             }
@@ -9413,6 +9462,117 @@ mod tests {
         assert_eq!(
             v0, v2,
             "consistent=true preview must repeat identical output for identical input"
+        );
+    }
+
+    #[test]
+    fn preview_random_timestamp_stateless() {
+        use crate::models::TableMode;
+
+        let policy_id = Uuid::new_v4();
+        let table_rule = PolicyTableRule {
+            schema_name: "public".to_owned(),
+            table_name: "encounters".to_owned(),
+            mode: TableMode::DeIdentify,
+            incremental: None,
+            entity_type: None,
+            entity_key_column: None,
+            columns: vec![PolicyColumnRule {
+                column: "admitted_at".to_owned(),
+                action: ColumnAction::RandomTimestamp,
+                classification: Some(ClassificationLabel::PhiDirect),
+                key_name: Some("clinical-staging-hmac".to_owned()),
+                entity_type: None,
+                comment: None,
+                transform_params: Some(TransformParams {
+                    start_timestamp: Some("2024-01-01T00:00:00Z".to_owned()),
+                    end_timestamp: Some("2026-01-01T00:00:00Z".to_owned()),
+                    consistent: Some(true),
+                    preserve_nulls: Some(true),
+                    ..Default::default()
+                }),
+                preset_id: None,
+                fk_override: false,
+            }],
+            rows: vec![],
+        };
+
+        let mut catalog_columns = BTreeMap::new();
+        catalog_columns.insert(
+            "admitted_at".to_owned(),
+            CatalogColumnDto {
+                id: Uuid::new_v4(),
+                ordinal: 0,
+                name: "admitted_at".to_owned(),
+                native_type: "timestamptz".to_owned(),
+                logical_type: "timestamp[us]".to_owned(),
+                nullable: true,
+                is_primary_key: false,
+                unsupported_reason: None,
+                classification_label: Some("phi.direct".to_owned()),
+                description: None,
+            },
+        );
+
+        let mut column_samples = BTreeMap::new();
+        column_samples.insert(
+            "admitted_at".to_owned(),
+            ColumnCachedSamples {
+                source: PreviewSampleSource::Synthetic,
+                values: Sensitive::new(Zeroizing::new(vec![
+                    "2025-07-14T09:18:42Z".to_owned(),
+                    "2025-11-02T16:44:10Z".to_owned(),
+                    "2025-07-14T09:18:42Z".to_owned(),
+                ])),
+            },
+        );
+
+        let ctx = PolicyPreviewContext {
+            policy_id,
+            environment: PolicyEnvironment::LowerEnv,
+            snapshot_id: None,
+            audit_entry_id: None,
+            catalog_columns,
+            catalog_classifications: BTreeMap::new(),
+            column_samples,
+            table_rows: None,
+        };
+
+        let req = PolicyPreviewRequest {
+            table_rule,
+            column: None,
+            row_rule_index: None,
+            row_filter: None,
+            snapshot_id: None,
+            use_unmasked: false,
+            reason: None,
+        };
+
+        let resp = execute_policy_preview(&req, &ctx).expect("preview must succeed");
+        let ts_col = resp
+            .columns
+            .iter()
+            .find(|c| c.column == "admitted_at")
+            .expect("admitted_at preview");
+        assert!(
+            ts_col.warnings.is_empty(),
+            "unexpected warnings: {:?}",
+            ts_col.warnings
+        );
+        let o0 = ts_col.samples[0].output.as_deref().unwrap();
+        let o1 = ts_col.samples[1].output.as_deref().unwrap();
+        let o2 = ts_col.samples[2].output.as_deref().unwrap();
+        assert!(
+            o0.starts_with("2024-") || o0.starts_with("2025-"),
+            "output {o0} outside [2024, 2026)"
+        );
+        assert!(
+            o1.starts_with("2024-") || o1.starts_with("2025-"),
+            "output {o1} outside [2024, 2026)"
+        );
+        assert_eq!(
+            o0, o2,
+            "consistent=true preview must repeat identical timestamp for identical input"
         );
     }
 

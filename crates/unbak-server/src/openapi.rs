@@ -4267,7 +4267,7 @@ fn build_schemas() -> Value {
     );
     add(
         "ColumnAction",
-        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "html_mask", "csv_mask", "character_scramble", "regex_mask", "find_and_replace", "noise", "constant", "categorical", "custom_categorical", "sequential_integer", "random_number", "template", "algebraic", "cross_table_sum", "continuous", "event_timestamps"] }),
+        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "html_mask", "csv_mask", "character_scramble", "regex_mask", "find_and_replace", "noise", "constant", "categorical", "custom_categorical", "sequential_integer", "random_number", "random_timestamp", "template", "algebraic", "cross_table_sum", "continuous", "event_timestamps"] }),
     );
     add(
         "NoiseMode",
@@ -4521,6 +4521,8 @@ fn build_schemas() -> Value {
             "scale": { "type": ["number", "null"], "exclusiveMinimum": 0 },
             "min": { "type": ["number", "null"] },
             "max": { "type": ["number", "null"] },
+            "start_timestamp": { "type": ["string", "null"], "minLength": 1 },
+            "end_timestamp": { "type": ["string", "null"], "minLength": 1 },
             "value": { "type": ["string", "null"] },
             "preserve_nulls": { "type": ["boolean", "null"] },
             "values": {

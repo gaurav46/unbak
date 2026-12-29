@@ -48,6 +48,189 @@ pub enum ParsedConstant {
     TimestampNanosecond(i64),
 }
 
+/// Parsed, validated `[start, end)` bounds for [`crate::ColumnRule::RandomTimestamp`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TemporalBounds {
+    /// Calendar date bounds as signed days since Unix epoch (`start < end`).
+    Date32 {
+        /// Inclusive lower bound.
+        start: i32,
+        /// Exclusive upper bound.
+        end: i32,
+    },
+    /// Time-of-day bounds as nanoseconds since midnight (`start < end`).
+    Time64Nanosecond {
+        /// Inclusive lower bound.
+        start: i64,
+        /// Exclusive upper bound.
+        end: i64,
+    },
+    /// Timestamp bounds as microseconds since Unix epoch (`start < end`).
+    TimestampMicrosecond {
+        /// Inclusive lower bound.
+        start: i64,
+        /// Exclusive upper bound.
+        end: i64,
+    },
+    /// Timestamp bounds as nanoseconds since Unix epoch (`start < end`).
+    TimestampNanosecond {
+        /// Inclusive lower bound.
+        start: i64,
+        /// Exclusive upper bound.
+        end: i64,
+    },
+}
+
+/// Parse and validate `[start, end)` bounds for a specific temporal [`LogicalType`] using
+/// [`parse_constant_literal`].
+///
+/// # Errors
+/// Returns an actionable, cell-value-free description when `logical_type` is not a supported
+/// temporal type, either literal fails to parse, or `start >= end`.
+pub fn parse_temporal_bounds_for_type(
+    logical_type: &LogicalType,
+    start_raw: &str,
+    end_raw: &str,
+) -> std::result::Result<TemporalBounds, String> {
+    let start_parsed = parse_constant_literal(logical_type, start_raw)
+        .map_err(|err| format!("invalid `start_timestamp`: {err}"))?;
+    let end_parsed = parse_constant_literal(logical_type, end_raw)
+        .map_err(|err| format!("invalid `end_timestamp`: {err}"))?;
+    match (start_parsed, end_parsed) {
+        (ParsedConstant::Date32(start), ParsedConstant::Date32(end)) => {
+            if start >= end {
+                return Err(
+                    "`start_timestamp` must be strictly less than `end_timestamp`".to_owned(),
+                );
+            }
+            Ok(TemporalBounds::Date32 { start, end })
+        }
+        (ParsedConstant::Time64Nanosecond(start), ParsedConstant::Time64Nanosecond(end)) => {
+            if start >= end {
+                return Err(
+                    "`start_timestamp` must be strictly less than `end_timestamp`".to_owned(),
+                );
+            }
+            Ok(TemporalBounds::Time64Nanosecond { start, end })
+        }
+        (
+            ParsedConstant::TimestampMicrosecond(start),
+            ParsedConstant::TimestampMicrosecond(end),
+        ) => {
+            if start >= end {
+                return Err(
+                    "`start_timestamp` must be strictly less than `end_timestamp`".to_owned(),
+                );
+            }
+            Ok(TemporalBounds::TimestampMicrosecond { start, end })
+        }
+        (ParsedConstant::TimestampNanosecond(start), ParsedConstant::TimestampNanosecond(end)) => {
+            if start >= end {
+                return Err(
+                    "`start_timestamp` must be strictly less than `end_timestamp`".to_owned(),
+                );
+            }
+            Ok(TemporalBounds::TimestampNanosecond { start, end })
+        }
+        _ => Err(format!(
+            "expected a temporal column (Date32, Time64Nanosecond, TimestampMicrosecond, or TimestampNanosecond), got `{logical_type}`"
+        )),
+    }
+}
+
+/// Parse and validate `[start, end)` bounds when the column's concrete temporal [`LogicalType`]
+/// is not statically known (e.g., semi-structured JSON/XML leaf rules or catalog-free API validation).
+///
+/// Tries `Date32`, `Time64Nanosecond`, `TimestampMicrosecond`, and `TimestampNanosecond` in order
+/// and requires both literals to parse as the same temporal kind with `start < end`.
+///
+/// # Errors
+/// Returns an actionable, cell-value-free description when neither literal parses as a matching
+/// ISO 8601 date, time, or timestamp pair or when `start >= end`.
+pub fn parse_temporal_bounds_any(
+    start_raw: &str,
+    end_raw: &str,
+) -> std::result::Result<TemporalBounds, String> {
+    let start_trimmed = start_raw.trim();
+    let end_trimmed = end_raw.trim();
+    if start_trimmed.is_empty() || end_trimmed.is_empty() {
+        return Err("both `start_timestamp` and `end_timestamp` must be non-empty".to_owned());
+    }
+    let needs_nanos =
+        has_sub_microsecond_fraction(start_trimmed) || has_sub_microsecond_fraction(end_trimmed);
+    for ty in [
+        LogicalType::Date32,
+        LogicalType::Time64Nanosecond,
+        LogicalType::TimestampMicrosecond,
+        LogicalType::TimestampNanosecond,
+    ] {
+        if needs_nanos && matches!(ty, LogicalType::TimestampMicrosecond) {
+            continue;
+        }
+        if let (Ok(s), Ok(e)) = (
+            parse_constant_literal(&ty, start_trimmed),
+            parse_constant_literal(&ty, end_trimmed),
+        ) {
+            return match (s, e) {
+                (ParsedConstant::Date32(start), ParsedConstant::Date32(end)) => {
+                    if start >= end {
+                        Err(
+                            "`start_timestamp` must be strictly less than `end_timestamp`"
+                                .to_owned(),
+                        )
+                    } else {
+                        Ok(TemporalBounds::Date32 { start, end })
+                    }
+                }
+                (
+                    ParsedConstant::Time64Nanosecond(start),
+                    ParsedConstant::Time64Nanosecond(end),
+                ) => {
+                    if start >= end {
+                        Err(
+                            "`start_timestamp` must be strictly less than `end_timestamp`"
+                                .to_owned(),
+                        )
+                    } else {
+                        Ok(TemporalBounds::Time64Nanosecond { start, end })
+                    }
+                }
+                (
+                    ParsedConstant::TimestampMicrosecond(start),
+                    ParsedConstant::TimestampMicrosecond(end),
+                ) => {
+                    if start >= end {
+                        Err(
+                            "`start_timestamp` must be strictly less than `end_timestamp`"
+                                .to_owned(),
+                        )
+                    } else {
+                        Ok(TemporalBounds::TimestampMicrosecond { start, end })
+                    }
+                }
+                (
+                    ParsedConstant::TimestampNanosecond(start),
+                    ParsedConstant::TimestampNanosecond(end),
+                ) => {
+                    if start >= end {
+                        Err(
+                            "`start_timestamp` must be strictly less than `end_timestamp`"
+                                .to_owned(),
+                        )
+                    } else {
+                        Ok(TemporalBounds::TimestampNanosecond { start, end })
+                    }
+                }
+                _ => unreachable!(),
+            };
+        }
+    }
+    Err(
+        "expected matching ISO 8601 date (`YYYY-MM-DD`), time (`HH:MM:SS[.fraction]`), or timestamp (`YYYY-MM-DDTHH:MM:SS[.fraction][Z|±HH:MM]`) literals"
+            .to_owned(),
+    )
+}
+
 /// Parse and validate a constant literal string against `logical_type`.
 ///
 /// # Errors
@@ -382,27 +565,84 @@ fn parse_subsecond_nanos(frac: &str) -> std::result::Result<i64, String> {
     Ok(nanos)
 }
 
+fn has_sub_microsecond_fraction(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let without_tz = strip_iso_tz_offset(trimmed)
+        .map(|(body, _)| body)
+        .unwrap_or(trimmed);
+    let Some((_, time_s)) = without_tz
+        .split_once('T')
+        .or_else(|| without_tz.split_once('t'))
+        .or_else(|| without_tz.split_once(' '))
+    else {
+        return false;
+    };
+    let Some((_, frac)) = time_s.split_once('.') else {
+        return false;
+    };
+    frac.len() > 6 && frac.len() <= 9 && frac.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn strip_iso_tz_offset(raw: &str) -> std::result::Result<(&str, i64), String> {
+    if let Some(stripped) = raw.strip_suffix('Z').or_else(|| raw.strip_suffix('z')) {
+        return Ok((stripped, 0));
+    }
+    if raw.len() >= 6 {
+        let split_at = raw.len() - 6;
+        let tail = raw.as_bytes();
+        let sign_b = tail[split_at];
+        if (sign_b == b'+' || sign_b == b'-') && tail[split_at + 3] == b':' {
+            let hh_s = &raw[split_at + 1..split_at + 3];
+            let mm_s = &raw[split_at + 4..split_at + 6];
+            if hh_s.bytes().all(|b| b.is_ascii_digit()) && mm_s.bytes().all(|b| b.is_ascii_digit())
+            {
+                let off_hours: i64 = hh_s
+                    .parse()
+                    .map_err(|_| "invalid timezone offset hours in timestamp literal".to_owned())?;
+                let off_mins: i64 = mm_s.parse().map_err(|_| {
+                    "invalid timezone offset minutes in timestamp literal".to_owned()
+                })?;
+                if !(0..24).contains(&off_hours) || !(0..60).contains(&off_mins) {
+                    return Err("out-of-range timezone offset in timestamp literal".to_owned());
+                }
+                let sign: i64 = if sign_b == b'+' { 1 } else { -1 };
+                let offset_secs = sign * (off_hours * 3_600 + off_mins * 60);
+                return Ok((&raw[..split_at], offset_secs));
+            }
+        }
+    }
+    Ok((raw, 0))
+}
+
 fn parse_timestamp(raw: &str, nanos_precision: bool) -> std::result::Result<i64, String> {
-    let stripped = raw
-        .strip_suffix('Z')
-        .or_else(|| raw.strip_suffix('z'))
-        .unwrap_or(raw);
+    let (stripped, offset_secs) = strip_iso_tz_offset(raw)?;
     let (date_s, time_s) = stripped
         .split_once('T')
         .or_else(|| stripped.split_once('t'))
         .or_else(|| stripped.split_once(' '))
         .ok_or_else(|| {
-            "expected timestamp literal in YYYY-MM-DDTHH:MM:SS[.fraction][Z] format".to_owned()
+            "expected timestamp literal in YYYY-MM-DDTHH:MM:SS[.fraction][Z|±HH:MM] format"
+                .to_owned()
         })?;
     let days = i64::from(parse_date32(date_s)?);
     let time_nanos = parse_time64_nanos(time_s)?;
     if nanos_precision {
         days.checked_mul(86_400_000_000_000)
             .and_then(|d| d.checked_add(time_nanos))
+            .and_then(|ns| {
+                offset_secs
+                    .checked_mul(1_000_000_000)
+                    .and_then(|off| ns.checked_sub(off))
+            })
             .ok_or_else(|| "timestamp literal overflows TimestampNanosecond".to_owned())
     } else {
         days.checked_mul(86_400_000_000)
             .and_then(|d| d.checked_add(time_nanos / 1_000))
+            .and_then(|us| {
+                offset_secs
+                    .checked_mul(1_000_000)
+                    .and_then(|off| us.checked_sub(off))
+            })
             .ok_or_else(|| "timestamp literal overflows TimestampMicrosecond".to_owned())
     }
 }

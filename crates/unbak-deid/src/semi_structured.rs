@@ -43,8 +43,8 @@ use crate::date_shift::DateShiftRef;
 use crate::date_shift::{DateOffsetCacheKey, DateShiftPrefixes, civil_from_days, days_from_civil};
 use crate::entity::{
     DOMAIN_CHAR_SCRAMBLE, DOMAIN_CUSTOM_CATEGORICAL, DOMAIN_FAKE, DOMAIN_FAKE_LINKED, DOMAIN_FPE,
-    DOMAIN_NOISE, DOMAIN_RANDOM_NUMBER, DOMAIN_TOKENIZE, ENTITY_KEY_ABSENT_TAG,
-    ENTITY_KEY_PRESENT_TAG, EntityLinkMap, FramedHmacPrefix,
+    DOMAIN_NOISE, DOMAIN_RANDOM_NUMBER, DOMAIN_RANDOM_TIMESTAMP, DOMAIN_TOKENIZE,
+    ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG, EntityLinkMap, FramedHmacPrefix,
 };
 use crate::error::{DeidError, Result};
 use crate::fake::{LinkedFakeSeedCacheKey, format_fake_into};
@@ -53,6 +53,7 @@ use crate::path_automaton::{
     CompiledJsonPlan, CompiledXmlPlan, XmlPlanOutcome, apply_json_plan, apply_xml_plan,
 };
 use crate::random_number::random_number_scalar_f64;
+use crate::random_timestamp::{parse_leaf_temporal_bounds, random_timestamp_scalar_str};
 use crate::redact::{generalize_zip3_bytes, redact_str, redact_str_into};
 use crate::sequential::SequentialCounter;
 use crate::tokenize::{fpe_tokenize_str_into, tokenize_str_into};
@@ -341,6 +342,11 @@ pub(crate) enum CompiledLeafRule {
         consistent_prefix: Option<FramedHmacPrefix>,
         preserve_nulls: bool,
     },
+    RandomTimestamp {
+        bounds: unbak_policy::TemporalBounds,
+        consistent_prefix: Option<FramedHmacPrefix>,
+        preserve_nulls: bool,
+    },
 }
 
 impl CompiledLeafRule {
@@ -545,6 +551,33 @@ impl CompiledLeafRule {
                 Ok(Self::RandomNumber {
                     min: min.get(),
                     max: max.get(),
+                    consistent_prefix,
+                    preserve_nulls: *preserve_nulls,
+                })
+            }
+            ColumnRule::RandomTimestamp {
+                start_timestamp,
+                end_timestamp,
+                consistent,
+                key_ref,
+                preserve_nulls,
+                ..
+            } => {
+                let bounds = parse_leaf_temporal_bounds(column, start_timestamp, end_timestamp)?;
+                let consistent_prefix = if *consistent {
+                    let kr = key_ref.as_deref().unwrap_or("");
+                    let key = lookup_key(keys, kr)?;
+                    let entity_tag = column_entity_type.domain_tag().as_bytes();
+                    Some(
+                        FramedHmacPrefix::new(key, DOMAIN_RANDOM_TIMESTAMP)
+                            .with_part(entity_tag)
+                            .with_part(column.as_bytes()),
+                    )
+                } else {
+                    None
+                };
+                Ok(Self::RandomTimestamp {
+                    bounds,
                     consistent_prefix,
                     preserve_nulls: *preserve_nulls,
                 })
@@ -1145,6 +1178,23 @@ pub(crate) fn apply_leaf_rule<'a>(
             } else {
                 let _ = write!(&mut ctx.scratch.out_buf, "{sample}");
             }
+            Ok(LeafActionResult::ReplaceOutBuf)
+        }
+        CompiledLeafRule::RandomTimestamp {
+            bounds,
+            consistent_prefix,
+            ..
+        } => {
+            let trimmed = raw_value.trim();
+            let generated = random_timestamp_scalar_str(
+                ctx.column,
+                trimmed.as_bytes(),
+                *bounds,
+                consistent_prefix.as_ref(),
+                &mut ctx.scratch.categorical_rng,
+            )?;
+            ctx.scratch.out_buf.clear();
+            ctx.scratch.out_buf.push_str(&generated);
             Ok(LeafActionResult::ReplaceOutBuf)
         }
     }
@@ -1861,6 +1911,27 @@ pub(crate) fn mutate_json_leaf<'a>(
             return Ok(LeafMutation::Modified);
         }
         return Ok(LeafMutation::Unmodified);
+    }
+
+    if let CompiledLeafRule::RandomTimestamp {
+        bounds,
+        consistent_prefix,
+        preserve_nulls,
+    } = rule
+        && matches!(val, Value::Null)
+    {
+        if *preserve_nulls {
+            return Ok(LeafMutation::Unmodified);
+        }
+        let generated = random_timestamp_scalar_str(
+            ctx.column,
+            ENTITY_KEY_ABSENT_TAG,
+            *bounds,
+            consistent_prefix.as_ref(),
+            &mut ctx.scratch.categorical_rng,
+        )?;
+        *val = Value::String(generated);
+        return Ok(LeafMutation::Modified);
     }
 
     let action = match val {

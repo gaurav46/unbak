@@ -26,7 +26,10 @@ pub use compiler::{
     MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST, MAX_REDACT_KEEP_LAST, PolicyCompiler,
     is_orderable_watermark_type,
 };
-pub use constant_literal::{ParsedConstant, parse_constant_literal};
+pub use constant_literal::{
+    ParsedConstant, TemporalBounds, parse_constant_literal, parse_temporal_bounds_any,
+    parse_temporal_bounds_for_type,
+};
 pub use error::{PolicyError, Result};
 pub use fk_propagation::{
     FkColumnRuleState, FkPropagationColumn, FkPropagationConflict, FkPropagationDiagnostics,

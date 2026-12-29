@@ -29,7 +29,7 @@ includes it can be approved.
 A policy version is immutable once approved. It holds:
 
 - **Table and column selection.** An allow-list. Anything not listed is excluded.
-- **Column rules**: `keep | drop | null | redact(mask) | character_scramble | tokenize | fake | date_shift | generalize | cast | json_mask | xml_mask | html_mask | csv_mask | regex_mask | find_and_replace | noise | constant | categorical | custom_categorical | sequential_integer | random_number | continuous | template | algebraic | cross_table_sum | event_timestamps`.
+- **Column rules**: `keep | drop | null | redact(mask) | character_scramble | tokenize | fake | date_shift | generalize | cast | json_mask | xml_mask | html_mask | csv_mask | regex_mask | find_and_replace | noise | constant | categorical | custom_categorical | sequential_integer | random_number | random_timestamp | continuous | template | algebraic | cross_table_sum | event_timestamps`.
 - **Row rules**: an exclusion predicate, or a conditional column rule. Example for a feature-key table:
 
 ```yaml
