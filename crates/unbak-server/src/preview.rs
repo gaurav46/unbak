@@ -18,12 +18,12 @@ use sha2::{Digest, Sha256};
 use unbak_core::{ColumnMeta, SecretBytes, Sensitive, TableId, TableMeta, Zeroizing};
 use unbak_deid::{
     CategoricalDpConfig, CategoricalDpStats, CategoricalProfiler, ContinuousProfiler,
-    ContinuousProfilerConfig, DEFAULT_REFERENCE_DATE_DAYS, DeidError, MICROS_PER_DAY,
+    ContinuousProfilerConfig, DEFAULT_REFERENCE_DATE_DAYS, DeidError, GeoProfiler, MICROS_PER_DAY,
     SemiStructuredFormat, cast_array, categorical_array, categorical_array_partitioned,
     character_scramble_array, civil_from_days, constant_array, continuous_arrays_partitioned,
     custom_categorical_array, date_shift_array, days_from_civil, evaluate_template_row,
-    event_timestamps_sequence_arrays, fake_array_with_options, generalize_array, mask_csv_array,
-    mask_semi_structured_array, noise_array, null_array, random_number_array,
+    event_timestamps_sequence_arrays, fake_array_with_options, generalize_array, geo_pair_arrays,
+    mask_csv_array, mask_semi_structured_array, noise_array, null_array, random_number_array,
     random_timestamp_array, redact_array, regex_mask_array, sequential_integer_array,
     tokenize_array,
 };
@@ -31,11 +31,11 @@ use unbak_keys::derive_hybrid_kek;
 use unbak_policy::{
     ColumnPolicy, ColumnRule, CsvIndexMaskRule, DEFAULT_CATEGORICAL_DP_EPSILON,
     DEFAULT_CATEGORICAL_DP_MIN_CATEGORY_COUNT, DEFAULT_CONTINUOUS_EPSILON,
-    DEFAULT_CONTINUOUS_MIN_PARTITION_SIZE, DEFAULT_MAX_CATEGORICAL_DISTINCT,
-    DEFAULT_MAX_CATEGORICAL_PARTITIONS, EntityBinding, EntityType, EnvironmentTag, FakeKind,
-    FiniteF64, GeneralizeMode, NoMatchFallback, NoiseMode, ParseErrorFallback, ParsedConstant,
-    PathMaskRule, PolicyCompiler, PolicySpec, PolicyState, RegexMaskRule, RowPredicate, RowRule,
-    TablePolicy, parse_constant_literal,
+    DEFAULT_CONTINUOUS_MIN_PARTITION_SIZE, DEFAULT_GEO_GRID_SIZE_KM, DEFAULT_GEO_MIN_CELL_COUNT,
+    DEFAULT_MAX_CATEGORICAL_DISTINCT, DEFAULT_MAX_CATEGORICAL_PARTITIONS, EntityBinding,
+    EntityType, EnvironmentTag, FakeKind, FiniteF64, GeneralizeMode, GeoRole, NoMatchFallback,
+    NoiseMode, ParseErrorFallback, ParsedConstant, PathMaskRule, PolicyCompiler, PolicySpec,
+    PolicyState, RegexMaskRule, RowPredicate, RowRule, TablePolicy, parse_constant_literal,
 };
 use unbak_types::LogicalType;
 use uuid::Uuid;
@@ -44,7 +44,7 @@ use crate::error::{Result, ServerError};
 use crate::models::{
     CatalogColumnDto, CategoricalDpPreviewSummary, CategoricalPartitionPreviewSummary,
     ClassificationLabel, ColumnAction, ColumnPreviewResult, ContinuousCorrelationSummary,
-    ContinuousDistributionPreviewSummary, CsvDefaultRuleParam, CsvIndexRuleParam,
+    ContinuousDistributionPreviewSummary, CsvDefaultRuleParam, CsvIndexRuleParam, GeoPreviewRow,
     MAX_PREVIEW_COLUMNS, MAX_PREVIEW_IDENTIFIER_BYTES, MAX_PREVIEW_REASON_BYTES,
     MAX_PREVIEW_ROW_FILTER_BYTES, MAX_PREVIEW_ROWS, MAX_PREVIEW_SAMPLES, PathRuleParam,
     PolicyColumnRule, PolicyEnvironment, PolicyPreviewRequest, PolicyPreviewResponse,
@@ -728,15 +728,17 @@ pub fn execute_policy_preview(
                 .map(str::trim)
                 .is_some_and(|s| !s.is_empty())
     });
+    let has_geo_target = target_columns.iter().any(|c| c.action == ColumnAction::Geo);
 
     // Preserve legacy single-column behavior when `req.column` is set, no `row_filter` is active,
     // no `partition_by` sibling columns are required, no row-aligned `table_rows` are cached,
-    // per-column `column_samples` are available, and no target column uses `template` or a linked
-    // `event_timestamps` sequence group.
+    // per-column `column_samples` are available, and no target column uses `template`, `geo`, or a
+    // linked `event_timestamps` sequence group.
     if let Some(filter_col) = req.column.as_deref()
         && !target_has_partition_by
         && !has_template_target
         && !has_event_sequence_target
+        && !has_geo_target
         && row_filter_trimmed.is_none()
         && ctx.table_rows.as_ref().is_none_or(|t| t.rows().is_empty())
         && ctx.column_samples.contains_key(filter_col)
@@ -788,6 +790,7 @@ pub fn execute_policy_preview(
             matched_rows: row_count,
             rows,
             columns: results,
+            geo_previews: Vec::new(),
             audit_entry_id: ctx.audit_entry_id,
         });
     }
@@ -968,6 +971,17 @@ fn execute_row_aligned_preview(
         &row_entity_keys,
         req.row_rule_index,
     )?;
+    let (mut precomputed_geo_cols, geo_previews) = precompute_geo_groups(
+        ctx,
+        table_rule,
+        table_ref,
+        &eval_columns,
+        matched_rows,
+        &filtered_rows,
+        &source_col_index,
+        &row_entity_keys,
+        req.row_rule_index,
+    )?;
     #[cfg(test)]
     reset_continuous_group_compute_count();
     let mut continuous_group_cache = ContinuousLinkGroupCache::default();
@@ -995,6 +1009,59 @@ fn execute_row_aligned_preview(
 
         // Gather raw optional cell inputs for this column across all filtered rows.
         let col_idx_opt = source_col_index.get(col_rule.column.as_str()).copied();
+
+        if let Some(precomputed) = precomputed_geo_cols.remove(&col_rule.column) {
+            resolved.warnings.extend(precomputed.warnings);
+            let raw_opt_inputs = precomputed.raw_inputs;
+            let cell_outputs = precomputed.outputs;
+
+            evaluated_outputs.insert(col_rule.column.clone(), cell_outputs.clone());
+
+            let mut col_samples = Vec::with_capacity(matched_rows);
+            for (r, preview_row) in preview_rows.iter_mut().enumerate().take(matched_rows) {
+                let input_opt = raw_opt_inputs.get(r).cloned().flatten();
+                let output_opt = cell_outputs.get(r).cloned().flatten();
+                preview_row.cells.insert(
+                    col_rule.column.clone(),
+                    PreviewRowCell {
+                        input: input_opt.clone(),
+                        output: output_opt.clone(),
+                        overridden: false,
+                        dropped: false,
+                    },
+                );
+                col_samples.push(PreviewSamplePair {
+                    input: input_opt.unwrap_or_else(|| "NULL".to_owned()),
+                    output: output_opt,
+                });
+            }
+
+            if target_col_set.contains(col_rule.column.as_str()) {
+                let col_sample_source = if ctx.table_rows.is_some() && col_idx_opt.is_some() {
+                    sample_source
+                } else {
+                    PreviewSampleSource::Synthetic
+                };
+                results_by_col.insert(
+                    col_rule.column.clone(),
+                    ColumnPreviewResult {
+                        column: col_rule.column.clone(),
+                        action: resolved.action,
+                        classification: resolved.effective_classification,
+                        logical_type: resolved.raw_logical_type.to_owned(),
+                        key_name: resolved.key_name,
+                        sample_source: col_sample_source,
+                        samples: col_samples,
+                        dropped: false,
+                        warnings: resolved.warnings,
+                        partition_summary: None,
+                        dp_summary: None,
+                        continuous_summary: None,
+                    },
+                );
+            }
+            continue;
+        }
 
         if let Some(precomputed) = precomputed_event_sequences.remove(&col_rule.column) {
             resolved.warnings.extend(precomputed.warnings);
@@ -1501,8 +1568,327 @@ fn execute_row_aligned_preview(
         matched_rows,
         rows: preview_rows,
         columns: column_results,
+        geo_previews,
         audit_entry_id: ctx.audit_entry_id,
     })
+}
+
+struct PrecomputedGeoCol {
+    raw_inputs: Vec<Option<String>>,
+    outputs: Vec<Option<String>>,
+    warnings: Vec<String>,
+}
+
+/// Synthesize realistic clustered + sparse `(lat, lon)` coordinate pairs for previewing `geo`
+/// rules when cached table samples are unavailable.
+///
+/// Guarantees at least one dense qualifying cell (`>= min_cell_count` rows in San Francisco)
+/// plus a secondary dense cluster (Oakland) and a sparse rural outlier (~14 km south) so the
+/// preview demonstrates both in-cell resampling and nearest-grid fallback.
+fn synthesize_geo_preview_pairs(min_cell_count: usize) -> (Vec<Option<f64>>, Vec<Option<f64>>) {
+    const MAX_SYNTHETIC_CLUSTER: usize = 256;
+    let effective_min = min_cell_count.clamp(15, MAX_SYNTHETIC_CLUSTER);
+    let dense_sf = effective_min + 5;
+    let dense_oak = effective_min + 3;
+    let mut lats = Vec::with_capacity(dense_sf + dense_oak + 5);
+    let mut lons = Vec::with_capacity(dense_sf + dense_oak + 5);
+
+    // Put a representative mix in the first rows so preview rows immediately show both dense and sparse.
+    // Row 0: Dense SF point
+    lats.push(Some(37.7749));
+    lons.push(Some(-122.4194));
+    // Row 1: Sparse rural outlier (~14 km south of SF)
+    lats.push(Some(37.6512));
+    lons.push(Some(-122.4705));
+    // Row 2: Dense Oakland point
+    lats.push(Some(37.8044));
+    lons.push(Some(-122.2712));
+    // Row 3: Second dense SF point
+    lats.push(Some(37.7792));
+    lons.push(Some(-122.4148));
+    // Row 4: Paired NULL example
+    lats.push(None);
+    lons.push(Some(-122.4194));
+
+    for i in 0..dense_sf {
+        #[expect(clippy::cast_precision_loss)]
+        let offset = ((i % 20) as f64) * 0.0002;
+        lats.push(Some(37.7740 + offset));
+        lons.push(Some(-122.4200 + offset));
+    }
+    for i in 0..dense_oak {
+        #[expect(clippy::cast_precision_loss)]
+        let offset = ((i % 20) as f64) * 0.0002;
+        lats.push(Some(37.8035 + offset));
+        lons.push(Some(-122.2720 + offset));
+    }
+
+    (lats, lons)
+}
+
+#[expect(clippy::too_many_arguments, clippy::too_many_lines)]
+fn precompute_geo_groups(
+    ctx: &PolicyPreviewContext,
+    table_rule: &PolicyTableRule,
+    table_ref: &str,
+    eval_columns: &[&PolicyColumnRule],
+    matched_rows: usize,
+    filtered_rows: &[&Vec<Option<String>>],
+    source_col_index: &BTreeMap<&str, usize>,
+    row_entity_keys: &[Option<Sensitive<String>>],
+    row_rule_index: Option<usize>,
+) -> Result<(BTreeMap<String, PrecomputedGeoCol>, Vec<GeoPreviewRow>)> {
+    let mut result = BTreeMap::new();
+    let mut geo_previews = Vec::new();
+    if matched_rows == 0 {
+        return Ok((result, geo_previews));
+    }
+
+    let mut active_groups: BTreeSet<String> = BTreeSet::new();
+    for col in eval_columns {
+        if col.action == ColumnAction::Geo
+            && let Some(group) = col
+                .transform_params
+                .as_ref()
+                .and_then(|p| p.geo_group.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            active_groups.insert(group.to_owned());
+        }
+    }
+
+    for group_name in active_groups {
+        let mut lat_col_rule: Option<&PolicyColumnRule> = None;
+        let mut lon_col_rule: Option<&PolicyColumnRule> = None;
+        for col in &table_rule.columns {
+            if col.action != ColumnAction::Geo {
+                continue;
+            }
+            let Some(params) = col.transform_params.as_ref() else {
+                continue;
+            };
+            if params.geo_group.as_deref().map(str::trim) != Some(group_name.as_str()) {
+                continue;
+            }
+            match params.role {
+                Some(GeoRole::Latitude) => lat_col_rule = Some(col),
+                Some(GeoRole::Longitude) => lon_col_rule = Some(col),
+                None => {}
+            }
+        }
+
+        let (Some(lat_col), Some(lon_col)) = (lat_col_rule, lon_col_rule) else {
+            continue;
+        };
+
+        let lat_resolved =
+            resolve_preview_column(ctx, table_rule, table_ref, lat_col, row_rule_index);
+        let (grid_size_km, min_cell_count, consistent, key_ref, preserve_nulls) =
+            match &lat_resolved.rule {
+                ColumnRule::Geo {
+                    grid_size_km,
+                    min_cell_count,
+                    consistent,
+                    key_ref,
+                    preserve_nulls,
+                    ..
+                } => (
+                    grid_size_km.get(),
+                    *min_cell_count,
+                    *consistent,
+                    key_ref.clone(),
+                    *preserve_nulls,
+                ),
+                _ => (
+                    DEFAULT_GEO_GRID_SIZE_KM,
+                    DEFAULT_GEO_MIN_CELL_COUNT,
+                    false,
+                    None,
+                    true,
+                ),
+            };
+
+        let lat_ci = source_col_index.get(lat_col.column.as_str()).copied();
+        let lon_ci = source_col_index.get(lon_col.column.as_str()).copied();
+
+        let cached_pairs = if ctx.table_rows.is_some()
+            && let (Some(lci), Some(nci)) = (lat_ci, lon_ci)
+        {
+            let lats: Vec<Option<f64>> = (0..matched_rows)
+                .map(|r| {
+                    filtered_rows[r]
+                        .get(lci)
+                        .and_then(|v| v.as_deref())
+                        .and_then(|s| s.trim().parse::<f64>().ok())
+                })
+                .collect();
+            let lons: Vec<Option<f64>> = (0..matched_rows)
+                .map(|r| {
+                    filtered_rows[r]
+                        .get(nci)
+                        .and_then(|v| v.as_deref())
+                        .and_then(|s| s.trim().parse::<f64>().ok())
+                })
+                .collect();
+            let has_numeric_pair = lats
+                .iter()
+                .zip(lons.iter())
+                .any(|(la, lo)| la.is_some() && lo.is_some());
+            has_numeric_pair.then_some((lats, lons))
+        } else {
+            None
+        };
+
+        let use_cached = cached_pairs.is_some();
+        let (profile_lats, profile_lons, display_len) = if let Some((lats, lons)) = cached_pairs {
+            (lats, lons, matched_rows)
+        } else {
+            let (lats, lons) = synthesize_geo_preview_pairs(min_cell_count);
+            let disp = matched_rows.min(lats.len());
+            (lats, lons, disp)
+        };
+
+        let lat_arr = Float64Array::from(profile_lats.clone());
+        let lon_arr = Float64Array::from(profile_lons.clone());
+
+        let mut profiler = GeoProfiler::new(group_name.clone(), grid_size_km, min_cell_count);
+        let mut group_warnings = Vec::new();
+        if let Err(err) =
+            profiler.observe_pair_arrays(&lat_col.column, &lat_arr, &lon_col.column, &lon_arr)
+        {
+            group_warnings.push(format!("preview geo profiling failed: {err}"));
+        }
+        let profile = profiler.finish();
+
+        let key = if consistent {
+            derive_optional_preview_key(ctx.policy_id, table_ref, &group_name, key_ref.as_deref())?
+        } else {
+            None
+        };
+        let entity_keys_vec: Vec<Option<String>> = (0..profile_lats.len())
+            .map(|i| {
+                row_entity_keys
+                    .get(i)
+                    .and_then(|opt| opt.as_ref().map(|s| s.expose_secret().to_owned()))
+                    .or_else(|| Some(format!("preview-geo-{i}")))
+            })
+            .collect();
+        let entity_keys_arr = StringArray::from(entity_keys_vec);
+
+        let (out_lat_opt, out_lon_opt) = match geo_pair_arrays(
+            &lat_col.column,
+            &lat_arr,
+            &lon_col.column,
+            &lon_arr,
+            &profile,
+            preserve_nulls,
+            consistent,
+            Some(&lat_resolved.entity_type),
+            key.as_ref(),
+            Some(&entity_keys_arr),
+        ) {
+            Ok((out_lat, out_lon)) => {
+                let lat_f = out_lat.as_any().downcast_ref::<Float64Array>().cloned();
+                let lon_f = out_lon.as_any().downcast_ref::<Float64Array>().cloned();
+                (lat_f, lon_f)
+            }
+            Err(err) => {
+                group_warnings.push(format!("preview geo failed: {err}"));
+                (None, None)
+            }
+        };
+
+        let fmt_coord = |v: Option<f64>| v.map(|x| format!("{x:.6}"));
+        let mut lat_raw_inputs = Vec::with_capacity(matched_rows);
+        let mut lon_raw_inputs = Vec::with_capacity(matched_rows);
+        let mut lat_outputs = Vec::with_capacity(matched_rows);
+        let mut lon_outputs = Vec::with_capacity(matched_rows);
+
+        for r in 0..matched_rows {
+            let idx = if use_cached {
+                r
+            } else {
+                r % display_len.max(1)
+            };
+            let in_lat = profile_lats.get(idx).copied().flatten();
+            let in_lon = profile_lons.get(idx).copied().flatten();
+            let o_lat = out_lat_opt
+                .as_ref()
+                .and_then(|a| (!a.is_null(idx)).then(|| a.value(idx)));
+            let o_lon = out_lon_opt
+                .as_ref()
+                .and_then(|a| (!a.is_null(idx)).then(|| a.value(idx)));
+
+            lat_raw_inputs.push(fmt_coord(in_lat));
+            lon_raw_inputs.push(fmt_coord(in_lon));
+            lat_outputs.push(fmt_coord(o_lat));
+            lon_outputs.push(fmt_coord(o_lon));
+
+            if r < MAX_PREVIEW_SAMPLES {
+                let (source_cell_count, target_cell_count, is_fallback, cell_status) =
+                    match (in_lat, in_lon) {
+                        (Some(lat), Some(lon)) => match profile.resolve_point(lat, lon) {
+                            Ok(res) if res.is_fallback => (
+                                res.source_cell_count,
+                                res.target_cell_count,
+                                true,
+                                format!(
+                                    "Nearest grid fallback ({} rows → {} rows)",
+                                    res.source_cell_count, res.target_cell_count
+                                ),
+                            ),
+                            Ok(res) => (
+                                res.source_cell_count,
+                                res.target_cell_count,
+                                false,
+                                format!("Qualifying cell ({} rows)", res.target_cell_count),
+                            ),
+                            Err(_) => (
+                                0,
+                                0,
+                                true,
+                                format!("No qualifying cell (< {min_cell_count} rows)"),
+                            ),
+                        },
+                        _ => (0, 0, false, "Null preserved".to_owned()),
+                    };
+
+                geo_previews.push(GeoPreviewRow {
+                    geo_group: group_name.clone(),
+                    lat_column: lat_col.column.clone(),
+                    lon_column: lon_col.column.clone(),
+                    original_lat: fmt_coord(in_lat),
+                    original_lon: fmt_coord(in_lon),
+                    masked_lat: fmt_coord(o_lat),
+                    masked_lon: fmt_coord(o_lon),
+                    source_cell_count: usize::try_from(source_cell_count).unwrap_or(usize::MAX),
+                    target_cell_count: usize::try_from(target_cell_count).unwrap_or(usize::MAX),
+                    is_fallback,
+                    cell_status,
+                });
+            }
+        }
+
+        result.insert(
+            lat_col.column.clone(),
+            PrecomputedGeoCol {
+                raw_inputs: lat_raw_inputs,
+                outputs: lat_outputs,
+                warnings: group_warnings.clone(),
+            },
+        );
+        result.insert(
+            lon_col.column.clone(),
+            PrecomputedGeoCol {
+                raw_inputs: lon_raw_inputs,
+                outputs: lon_outputs,
+                warnings: group_warnings,
+            },
+        );
+    }
+
+    Ok((result, geo_previews))
 }
 
 struct PrecomputedEventTimestampCol {
@@ -3372,7 +3758,8 @@ fn effective_key_name_for_parts(
         | ColumnAction::RandomNumber
         | ColumnAction::RandomTimestamp
         | ColumnAction::Continuous
-        | ColumnAction::EventTimestamps => params.and_then(|p| p.consistent).unwrap_or(false),
+        | ColumnAction::EventTimestamps
+        | ColumnAction::Geo => params.and_then(|p| p.consistent).unwrap_or(false),
         _ => false,
     };
     if keyed {
@@ -3794,6 +4181,28 @@ fn to_policy_scalar_rule(
                 sequence_order: params.and_then(|p| p.sequence_order),
                 partition_by,
                 max_partitions: params.and_then(|p| p.max_partitions),
+                consistent,
+                key_ref: consistent.then_some(key_ref),
+                consistent_with: if consistent { consistent_with } else { None },
+                preserve_nulls: params.and_then(|p| p.preserve_nulls).unwrap_or(true),
+            }
+        }
+        ColumnAction::Geo => {
+            let consistent = params.and_then(|p| p.consistent).unwrap_or(false);
+            ColumnRule::Geo {
+                role: params.and_then(|p| p.role).unwrap_or(GeoRole::Latitude),
+                geo_group: params
+                    .and_then(|p| p.geo_group.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("geo_group")
+                    .to_owned(),
+                grid_size_km: params.and_then(|p| p.grid_size_km).unwrap_or_else(|| {
+                    FiniteF64::new(DEFAULT_GEO_GRID_SIZE_KM).unwrap_or_else(|| unreachable!())
+                }),
+                min_cell_count: params
+                    .and_then(|p| p.min_cell_count)
+                    .unwrap_or(DEFAULT_GEO_MIN_CELL_COUNT),
                 consistent,
                 key_ref: consistent.then_some(key_ref),
                 consistent_with: if consistent { consistent_with } else { None },
@@ -5071,6 +5480,13 @@ fn apply_preview_transform_with_entity_keys(
                     output: None,
                 })
                 .collect())
+        }
+        ColumnRule::Geo { .. } => {
+            warnings.push(
+                "preview `geo` requires paired latitude and longitude columns in the same table"
+                    .to_owned(),
+            );
+            Ok(pair_inputs_with_null_outputs(inputs))
         }
         ColumnRule::EventTimestamps {
             key_ref,
@@ -10291,6 +10707,89 @@ mod tests {
                 .any(|w| w.contains("suppressed all categories") && w.contains("tokenize")),
             "expected all-suppressed warning, got {:?}",
             col.warnings
+        );
+    }
+
+    #[test]
+    fn preview_geo_paired_columns_returns_qualifying_and_fallback_rows() {
+        let ctx = sample_context(PolicyEnvironment::LowerEnv);
+        let req = PolicyPreviewRequest {
+            snapshot_id: None,
+            table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                entity_type: Some("patient".to_owned()),
+                entity_key_column: None,
+                columns: vec![
+                    PolicyColumnRule {
+                        column: "home_lat".to_owned(),
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        action: ColumnAction::Geo,
+                        entity_type: None,
+                        key_name: Some("geo-hmac-v1".to_owned()),
+                        transform_params: Some(TransformParams {
+                            role: Some(GeoRole::Latitude),
+                            geo_group: Some("patient_home".to_owned()),
+                            grid_size_km: Some(FiniteF64::new(4.9).expect("finite")),
+                            min_cell_count: Some(15),
+                            consistent: Some(true),
+                            preserve_nulls: Some(true),
+                            ..Default::default()
+                        }),
+                        preset_id: None,
+                        comment: None,
+                        fk_override: false,
+                    },
+                    PolicyColumnRule {
+                        column: "home_lon".to_owned(),
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        action: ColumnAction::Geo,
+                        entity_type: None,
+                        key_name: Some("geo-hmac-v1".to_owned()),
+                        transform_params: Some(TransformParams {
+                            role: Some(GeoRole::Longitude),
+                            geo_group: Some("patient_home".to_owned()),
+                            grid_size_km: Some(FiniteF64::new(4.9).expect("finite")),
+                            min_cell_count: Some(15),
+                            consistent: Some(true),
+                            preserve_nulls: Some(true),
+                            ..Default::default()
+                        }),
+                        preset_id: None,
+                        comment: None,
+                        fk_override: false,
+                    },
+                ],
+                rows: Vec::new(),
+            },
+            column: Some("home_lat".to_owned()),
+            row_rule_index: None,
+            row_filter: None,
+            use_unmasked: false,
+            reason: None,
+        };
+
+        let resp1 = execute_policy_preview(&req, &ctx).expect("geo preview 1 succeeds");
+        let resp2 = execute_policy_preview(&req, &ctx).expect("geo preview 2 succeeds");
+        assert_eq!(resp1.geo_previews, resp2.geo_previews);
+        assert!(!resp1.geo_previews.is_empty());
+        assert!(
+            resp1
+                .geo_previews
+                .iter()
+                .any(|r| !r.is_fallback && r.cell_status.starts_with("Qualifying cell")),
+            "expected qualifying cell row, got {:?}",
+            resp1.geo_previews
+        );
+        assert!(
+            resp1
+                .geo_previews
+                .iter()
+                .any(|r| r.is_fallback && r.cell_status.starts_with("Nearest grid fallback")),
+            "expected fallback row, got {:?}",
+            resp1.geo_previews
         );
     }
 

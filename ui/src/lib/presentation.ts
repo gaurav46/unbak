@@ -52,6 +52,7 @@ const COLUMN_ACTION_LABELS: Record<ColumnAction, string> = {
   cross_table_sum: 'Cross-Table Sum',
   continuous: 'Continuous',
   event_timestamps: 'Event Timestamps',
+  geo: 'Geo',
 };
 
 const TABLE_MODE_LABELS: Record<TableMode, string> = {

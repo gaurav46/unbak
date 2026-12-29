@@ -96,7 +96,7 @@ use crate::models::{
     MAX_RETRY_MAX_DELAY_SECS, MAX_SCHEDULE_LABEL_LEN, MAX_TAGS_PER_PIPELINE,
     MIN_PRE_RUN_FRESHNESS_LIMIT_SECS, MIN_RETRY_BACKOFF_MULTIPLIER, MIN_RETRY_INITIAL_DELAY_SECS,
     MIN_RETRY_MAX_ATTEMPTS, NotificationChannel, NotificationChannelKind, NotificationDelivery,
-    PASSWORD_RESET_EXPIRY_SECS, PIPELINE_EXPORT_VERSION, PartitionAttemptInterval,
+    OidcUserUpsert, PASSWORD_RESET_EXPIRY_SECS, PIPELINE_EXPORT_VERSION, PartitionAttemptInterval,
     PartitionAttemptOutcome, PartitionStatus, Permission, PermissionEffect, PermissionOverride,
     Pipeline, PipelineExport, PipelineExportConfig, PipelineExportReferences, PipelineExportTagRef,
     PipelineFailureAlert, PipelineHealthCounts, PipelineHealthItem, PipelineHealthRunOutcome,
@@ -2411,6 +2411,64 @@ fn sanitize_discovery_error_detail(raw: &str) -> String {
     }
 }
 
+fn derive_unique_oidc_username(
+    state: &StoreInner,
+    preferred_username: Option<&str>,
+    email: Option<&str>,
+    issuer: &str,
+    subject: &str,
+) -> String {
+    let raw_candidate = preferred_username
+        .or_else(|| email.and_then(|e| e.split('@').next()))
+        .unwrap_or(subject);
+    let mut sanitized: String = raw_candidate
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    while sanitized.len() > 56 {
+        sanitized.pop();
+    }
+    if sanitized.len() < 2 {
+        let mut hasher = Sha256::new();
+        hasher.update(issuer.as_bytes());
+        hasher.update(b":");
+        hasher.update(subject.as_bytes());
+        let digest = hex::encode(hasher.finalize());
+        sanitized = format!("sso_{}", &digest[..12]);
+    }
+
+    let exists = |candidate: &str| {
+        state
+            .users
+            .values()
+            .any(|u| u.username.eq_ignore_ascii_case(candidate))
+    };
+    if !exists(&sanitized) {
+        return sanitized;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(issuer.as_bytes());
+    hasher.update(b":");
+    hasher.update(subject.as_bytes());
+    let suffix = hex::encode(hasher.finalize());
+    let base = if sanitized.len() > 54 {
+        &sanitized[..54]
+    } else {
+        sanitized.as_str()
+    };
+    let with_hash = format!("{base}_{}", &suffix[..8]);
+    if !exists(&with_hash) {
+        return with_hash;
+    }
+    format!("sso_{}", Uuid::new_v4().simple())
+}
+
 struct StoredUser {
     id: Uuid,
     username: String,
@@ -2421,6 +2479,8 @@ struct StoredUser {
     active: bool,
     created_at: Timestamp,
     password_hash: ZeroizingSecret,
+    oidc_subject: Option<(String, String)>,
+    is_service_account: bool,
 }
 
 const INVITE_TOKEN_PREFIX: &str = "unbak_inv_";
@@ -4060,6 +4120,7 @@ struct StoreInner {
     role_ids_by_name: HashMap<String, Uuid>,
     users: BTreeMap<Uuid, StoredUser>,
     users_by_role: HashMap<String, HashSet<Uuid>>,
+    users_by_oidc_subject: HashMap<(String, String), Uuid>,
     user_invitations: BTreeMap<Uuid, StoredUserInvitation>,
     password_resets: BTreeMap<Uuid, StoredPasswordReset>,
     tokens_by_hash: HashMap<TokenHashKey, StoredToken>,
@@ -4536,6 +4597,7 @@ impl StoreInner {
             role_ids_by_name,
             users: BTreeMap::new(),
             users_by_role: HashMap::new(),
+            users_by_oidc_subject: HashMap::new(),
             user_invitations: BTreeMap::new(),
             password_resets: BTreeMap::new(),
             tokens_by_hash: HashMap::new(),
@@ -4923,12 +4985,18 @@ impl StoreInner {
 
     fn insert_user(&mut self, user: StoredUser) {
         self.index_user_roles(user.id, &user.roles);
+        if let Some(ref key) = user.oidc_subject {
+            self.users_by_oidc_subject.insert(key.clone(), user.id);
+        }
         self.users.insert(user.id, user);
     }
 
     fn remove_user(&mut self, user_id: Uuid) -> Option<StoredUser> {
         let removed = self.users.remove(&user_id)?;
         self.unindex_user_roles(user_id, &removed.roles);
+        if let Some(ref key) = removed.oidc_subject {
+            self.users_by_oidc_subject.remove(key);
+        }
         Some(removed)
     }
 
@@ -16841,10 +16909,93 @@ impl MetadataStore for InMemoryStore {
             active: true,
             created_at: Timestamp::now(),
             password_hash: secret_string(user.password_hash),
+            oidc_subject: None,
+            is_service_account: false,
         };
         let profile = guard.user_profile(&stored);
         guard.insert_user(stored);
         Ok(profile)
+    }
+
+    async fn upsert_oidc_user(&self, input: OidcUserUpsert) -> Result<UserProfile> {
+        let mut guard = self.write()?;
+        let validated_roles = guard.validate_roles_exist(&input.roles)?;
+        let key = (input.issuer.clone(), input.subject.clone());
+
+        if let Some(&existing_id) = guard.users_by_oidc_subject.get(&key) {
+            let old_roles = {
+                let existing = guard.users.get_mut(&existing_id).ok_or_else(|| {
+                    ServerError::Internal("OIDC user index out of sync with user table".to_owned())
+                })?;
+                if !existing.active {
+                    return Err(ServerError::Unauthorized(
+                        "user account is deactivated".to_owned(),
+                    ));
+                }
+                let prev = existing.roles.clone();
+                existing.roles = validated_roles;
+                if !input.display_name.trim().is_empty() {
+                    existing.display_name = input.display_name.trim().to_owned();
+                }
+                if let Some(ref email) = input.email {
+                    existing.email = Some(email.trim().to_owned());
+                }
+                prev
+            };
+            guard.reindex_user_roles(existing_id, &old_roles);
+            let updated = guard.users.get(&existing_id).ok_or_else(|| {
+                ServerError::Internal("OIDC user vanished during role sync".to_owned())
+            })?;
+            return Ok(guard.user_profile(updated));
+        }
+
+        let username = derive_unique_oidc_username(
+            &guard,
+            input.preferred_username.as_deref(),
+            input.email.as_deref(),
+            &input.issuer,
+            &input.subject,
+        );
+        // Generate an unmatchable non-PHC sentinel so local Argon2id password login can never succeed
+        // for an OIDC-provisioned account.
+        let unmatchable_hash = format!("oidc-only:{}", Uuid::new_v4());
+        let stored = StoredUser {
+            id: Uuid::new_v4(),
+            username,
+            display_name: input.display_name.trim().to_owned(),
+            email: input.email.map(|e| e.trim().to_owned()),
+            roles: validated_roles,
+            permission_overrides: Vec::new(),
+            active: true,
+            created_at: Timestamp::now(),
+            password_hash: secret_string(unmatchable_hash),
+            oidc_subject: Some(key),
+            is_service_account: false,
+        };
+        let profile = guard.user_profile(&stored);
+        guard.insert_user(stored);
+        Ok(profile)
+    }
+
+    async fn mark_service_account(&self, user_id: Uuid) -> Result<()> {
+        let mut guard = self.write()?;
+        let user = guard
+            .users
+            .get_mut(&user_id)
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "user",
+                id: user_id.to_string(),
+            })?;
+        user.is_service_account = true;
+        Ok(())
+    }
+
+    async fn is_service_account_username(&self, username: &str) -> Result<bool> {
+        let guard = self.read()?;
+        Ok(guard
+            .users
+            .values()
+            .any(|u| u.username == username && u.active && u.is_service_account))
     }
 
     async fn authenticate_password(
@@ -30491,6 +30642,8 @@ impl MetadataStore for InMemoryStore {
                 active: true,
                 created_at: Timestamp::now(),
                 password_hash: secret_string(password_hash),
+                oidc_subject: None,
+                is_service_account: false,
             };
             let profile = guard.user_profile(&stored);
             let high_risk = profile.permissions.iter().any(|p| p.is_high_risk());
@@ -30873,6 +31026,8 @@ impl MetadataStore for InMemoryStore {
                     active: true,
                     created_at: now,
                     password_hash: secret_string(password_hash),
+                    oidc_subject: None,
+                    is_service_account: false,
                 };
                 let profile = guard.user_profile(&stored);
                 let high_risk = profile.permissions.iter().any(|p| p.is_high_risk());
@@ -32522,6 +32677,8 @@ impl MetadataStore for InMemoryStore {
                     active: true,
                     created_at: now,
                     password_hash: secret_string(password_hash),
+                    oidc_subject: None,
+                    is_service_account: false,
                 };
                 let profile = guard.user_profile(&stored);
                 guard.insert_user(stored);
@@ -65965,6 +66122,8 @@ mod tests {
                         permission_overrides: Vec::new(),
                         active: true,
                         created_at: base_ts,
+                        oidc_subject: None,
+                        is_service_account: false,
                     },
                 );
             }

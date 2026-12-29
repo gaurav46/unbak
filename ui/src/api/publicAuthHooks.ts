@@ -3,6 +3,7 @@ import { apiCall } from './client';
 import type {
   AcceptInvitationRequest,
   ConfirmPasswordResetRequest,
+  OidcExchangeRequest,
   RequestPasswordResetRequest,
   SignupRequest,
 } from './types';
@@ -24,6 +25,29 @@ export function useSignup() {
   return useMutation({
     mutationFn: (body: SignupRequest) =>
       apiCall('post', '/auth/signup', {
+        body,
+        skipUnauthorizedHandler: true,
+      }),
+  });
+}
+
+export function useOidcStatus(enabled = true) {
+  return useQuery({
+    queryKey: ['auth', 'oidc', 'status'],
+    enabled,
+    retry: false,
+    queryFn: ({ signal }) =>
+      apiCall('get', '/auth/oidc/status', {
+        signal,
+        skipUnauthorizedHandler: true,
+      }),
+  });
+}
+
+export function useExchangeOidcCode() {
+  return useMutation({
+    mutationFn: (body: OidcExchangeRequest) =>
+      apiCall('post', '/auth/oidc/exchange', {
         body,
         skipUnauthorizedHandler: true,
       }),

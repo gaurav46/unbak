@@ -398,6 +398,97 @@ fn build_paths() -> Value {
     }
     add("/api/auth/login", json!({ "post": login_op }));
     add(
+        "/api/auth/oidc/status",
+        json!({
+            "get": op(
+                "getOidcStatus",
+                "auth",
+                "Return public OIDC SSO capability flags (enabled state, provider label, and SSO-only enforcement)",
+                false,
+                json!([]),
+                None,
+                "200",
+                ref_schema("OidcStatusResponse")
+            )
+        }),
+    );
+    add(
+        "/api/auth/oidc/authorize",
+        json!({
+            "get": {
+                "operationId": "oidcAuthorize",
+                "tags": ["auth"],
+                "summary": "Redirect the browser to the configured OIDC identity provider with PKCE (S256), state, nonce, and a browser-bound CSRF cookie",
+                "security": [],
+                "parameters": [
+                    {
+                        "name": "return_to",
+                        "in": "query",
+                        "required": false,
+                        "schema": { "type": "string" },
+                        "description": "Optional safe relative console path to restore after callback exchange"
+                    }
+                ],
+                "responses": {
+                    "302": { "description": "Redirect to OIDC identity provider authorization endpoint" },
+                    "404": { "description": "OIDC SSO is not enabled", "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } } }
+                }
+            }
+        }),
+    );
+    add(
+        "/api/auth/oidc/callback",
+        json!({
+            "get": {
+                "operationId": "oidcCallback",
+                "tags": ["auth"],
+                "summary": "Validate OIDC callback state/nonce/PKCE, verify ID token against issuer JWKS, sync RBAC roles, mint an ML-DSA-65 session, and redirect with a single-use exchange code",
+                "security": [],
+                "parameters": [
+                    { "name": "code", "in": "query", "required": false, "schema": { "type": "string" } },
+                    { "name": "state", "in": "query", "required": false, "schema": { "type": "string" } },
+                    { "name": "error", "in": "query", "required": false, "schema": { "type": "string" } },
+                    { "name": "error_description", "in": "query", "required": false, "schema": { "type": "string" } }
+                ],
+                "responses": {
+                    "302": { "description": "Redirect to /auth/oidc/callback with a short-lived single-use exchange code" },
+                    "401": { "description": "Invalid state, nonce, cookie, PKCE verifier, ID token signature, or unmapped groups", "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } } },
+                    "404": { "description": "OIDC SSO is not enabled", "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } } }
+                }
+            }
+        }),
+    );
+    add(
+        "/api/auth/oidc/exchange",
+        json!({
+            "post": op(
+                "oidcExchange",
+                "auth",
+                "Exchange a short-lived single-use OIDC callback code for a LoginResponse containing the ML-DSA-65 bearer token",
+                false,
+                json!([]),
+                Some(req_body("OidcExchangeRequest")),
+                "200",
+                ref_schema("LoginResponse")
+            )
+        }),
+    );
+    add(
+        "/api/auth/oidc/config",
+        json!({
+            "get": op(
+                "getOidcAdminConfig",
+                "auth",
+                "Return read-only active OIDC SSO deployment configuration (issuer URL, callback URI, enforcement state, and group-to-role mappings; never exposes client secrets; requires users:manage)",
+                true,
+                json!([]),
+                None,
+                "200",
+                ref_schema("OidcAdminConfigResponse")
+            )
+        }),
+    );
+    add(
         "/api/auth/me",
         json!({ "get": op("getMe", "auth", "Return current authenticated user profile, assigned roles, and effective permissions", true, json!([]), None, "200", ref_schema("UserProfile")) }),
     );
@@ -3543,6 +3634,54 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "OidcStatusResponse",
+        json!({
+            "type": "object",
+            "required": ["enabled", "require_sso_auth"],
+            "properties": {
+                "enabled": { "type": "boolean" },
+                "provider_label": { "type": ["string", "null"] },
+                "require_sso_auth": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
+        "OidcAdminConfigResponse",
+        json!({
+            "type": "object",
+            "required": ["enabled", "scopes", "role_mapping", "require_sso_auth", "cookie_secure", "session_ttl_hours"],
+            "properties": {
+                "enabled": { "type": "boolean" },
+                "provider_label": { "type": ["string", "null"] },
+                "issuer_url": { "type": ["string", "null"] },
+                "client_id": { "type": ["string", "null"] },
+                "redirect_url": { "type": ["string", "null"] },
+                "scopes": { "type": "array", "items": { "type": "string" } },
+                "groups_claim": { "type": ["string", "null"] },
+                "role_mapping": {
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                    }
+                },
+                "require_sso_auth": { "type": "boolean" },
+                "cookie_secure": { "type": "boolean" },
+                "session_ttl_hours": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    );
+    add(
+        "OidcExchangeRequest",
+        json!({
+            "type": "object",
+            "required": ["code"],
+            "properties": {
+                "code": { "type": "string", "minLength": 1 }
+            }
+        }),
+    );
+    add(
         "ApiTokenStatus",
         json!({
             "type": "string",
@@ -4535,7 +4674,11 @@ fn build_schemas() -> Value {
     );
     add(
         "ColumnAction",
-        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "html_mask", "csv_mask", "character_scramble", "regex_mask", "find_and_replace", "noise", "constant", "categorical", "custom_categorical", "sequential_integer", "random_number", "random_timestamp", "template", "algebraic", "cross_table_sum", "continuous", "event_timestamps"] }),
+        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "html_mask", "csv_mask", "character_scramble", "regex_mask", "find_and_replace", "noise", "constant", "categorical", "custom_categorical", "sequential_integer", "random_number", "random_timestamp", "template", "algebraic", "cross_table_sum", "continuous", "event_timestamps", "geo"] }),
+    );
+    add(
+        "GeoRole",
+        json!({ "type": "string", "enum": ["latitude", "longitude"] }),
     );
     add(
         "NoiseMode",
@@ -4935,6 +5078,22 @@ fn build_schemas() -> Value {
         props.insert(
             "sequence_order".to_owned(),
             json!({ "type": ["integer", "null"], "minimum": 1, "maximum": 65535 }),
+        );
+        props.insert(
+            "role".to_owned(),
+            json!({ "anyOf": [ref_schema("GeoRole"), { "type": "null" }] }),
+        );
+        props.insert(
+            "geo_group".to_owned(),
+            json!({ "type": ["string", "null"], "minLength": 1, "maxLength": 64 }),
+        );
+        props.insert(
+            "grid_size_km".to_owned(),
+            json!({ "type": ["number", "null"], "minimum": 0.01, "maximum": 1000.0 }),
+        );
+        props.insert(
+            "min_cell_count".to_owned(),
+            json!({ "type": ["integer", "null"], "minimum": 1, "maximum": 100000 }),
         );
     }
     if let Some(props) = transform_params_schema
@@ -5820,6 +5979,38 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "GeoPreviewRow",
+        json!({
+            "type": "object",
+            "required": [
+                "geo_group",
+                "lat_column",
+                "lon_column",
+                "original_lat",
+                "original_lon",
+                "masked_lat",
+                "masked_lon",
+                "source_cell_count",
+                "target_cell_count",
+                "is_fallback",
+                "cell_status"
+            ],
+            "properties": {
+                "geo_group": { "type": "string" },
+                "lat_column": { "type": "string" },
+                "lon_column": { "type": "string" },
+                "original_lat": { "type": ["string", "null"] },
+                "original_lon": { "type": ["string", "null"] },
+                "masked_lat": { "type": ["string", "null"] },
+                "masked_lon": { "type": ["string", "null"] },
+                "source_cell_count": { "type": "integer", "minimum": 0 },
+                "target_cell_count": { "type": "integer", "minimum": 0 },
+                "is_fallback": { "type": "boolean" },
+                "cell_status": { "type": "string" }
+            }
+        }),
+    );
+    add(
         "PolicyPreviewResponse",
         json!({
             "type": "object",
@@ -5845,6 +6036,7 @@ fn build_schemas() -> Value {
                 "matched_rows": { "type": "integer", "minimum": 0 },
                 "rows": { "type": "array", "items": ref_schema("PreviewRow") },
                 "columns": { "type": "array", "items": ref_schema("ColumnPreviewResult") },
+                "geo_previews": { "type": "array", "items": ref_schema("GeoPreviewRow") },
                 "audit_entry_id": { "type": ["string", "null"], "format": "uuid" }
             }
         }),

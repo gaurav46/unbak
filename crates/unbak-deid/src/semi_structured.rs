@@ -608,6 +608,14 @@ impl CompiledLeafRule {
                             .to_owned(),
                 },
             )),
+            ColumnRule::Geo { .. } => Err(DeidError::Policy(
+                unbak_policy::PolicyError::InvalidRule {
+                    table: "<runtime>".to_owned(),
+                    column: column.to_owned(),
+                    reason: "`geo` cannot be nested inside semi-structured or regex masks"
+                        .to_owned(),
+                },
+            )),
         }
     }
 

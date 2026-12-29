@@ -62,12 +62,13 @@ use crate::models::{
     LeasePartitionResponse, LeaseProbeJobRequest, LeaseProbeJobResponse, LeaseWorkRequest,
     LeasedWork, LineageEdge, ListUserInvitationsResponse, LoginRequest, LoginResponse,
     LogoutOtherSessionsResponse, LogoutResponse, NotificationChannel, NotificationDelivery,
-    PIPELINE_EXPORT_VERSION, PartitionStatus, PasswordResetStatusResponse, Permission,
-    PermissionInfo, Pipeline, PipelineExport, PipelineFailureAlert, PipelineHealthStatus,
-    PipelineImportMode, PipelineScheduleStatus, PipelineSyncSummaryResponse, PipelineTag,
-    PipelineTimelineCategory, PipelineTimelineResponse, Policy, PolicyDecisionResponse,
-    PolicyExport, PolicyVersion, PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse,
-    PqcEncryptedEnvelope, PqcPublicKeysResponse, PreviewSchemaChangesForDraftRequest,
+    OidcAdminConfigResponse, OidcExchangeRequest, OidcStatusResponse, PIPELINE_EXPORT_VERSION,
+    PartitionStatus, PasswordResetStatusResponse, Permission, PermissionInfo, Pipeline,
+    PipelineExport, PipelineFailureAlert, PipelineHealthStatus, PipelineImportMode,
+    PipelineScheduleStatus, PipelineSyncSummaryResponse, PipelineTag, PipelineTimelineCategory,
+    PipelineTimelineResponse, Policy, PolicyDecisionResponse, PolicyExport, PolicyVersion,
+    PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse, PqcEncryptedEnvelope,
+    PqcPublicKeysResponse, PreviewSchemaChangesForDraftRequest,
     PreviewSchemaChangesForDraftResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind,
     ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus, PropagatePolicyDraftOutcome,
     PropagateTransformPresetRequest, PropagateTransformPresetResponse, PushPartitionLogsRequest,
@@ -104,6 +105,7 @@ use crate::notifications::{
     replay_notification_delivery, send_test_notification, send_transactional_email,
     test_notification_channel_draft, test_workspace_smtp_settings,
 };
+use crate::oidc::{OIDC_TX_COOKIE_NAME, OidcRuntime, extract_cookie_value};
 use crate::openapi::openapi_json_bytes;
 use crate::probes::{
     ProbePolicy, finalize_response_with_meta, partial_leased_timeout_response_for_target,
@@ -240,6 +242,8 @@ pub struct AppState {
     probe_notify: Arc<broadcast::Sender<Uuid>>,
     /// Runtime storage status exposed by `GET /healthz` and `GET /api/system/status`.
     pub storage_status: SystemStatusResponse,
+    /// Optional validated OIDC SSO runtime loaded from `UNBAK_OIDC_*` environment variables.
+    pub oidc: Option<Arc<OidcRuntime>>,
     /// Shared live-reloadable operational settings snapshot updated by `/api/system/settings/{key}`.
     pub runtime_settings: Arc<std::sync::RwLock<RuntimeEnvironmentSettings>>,
     /// Immutable startup configuration baseline captured at process launch.
@@ -291,6 +295,7 @@ impl AppState {
             probe_long_poll_timeout: DEFAULT_PROBE_LONG_POLL_TIMEOUT,
             probe_notify: Arc::new(broadcast::channel(256).0),
             storage_status: SystemStatusResponse::in_memory(false),
+            oidc: None,
             runtime_settings: Arc::new(std::sync::RwLock::new(RuntimeEnvironmentSettings {
                 public_url: None,
                 probe_allow_private_networks: false,
@@ -417,6 +422,13 @@ impl AppState {
         startup.probe_allow_loopback = policy.allow_loopback;
         startup.probe_allow_loopback_from_startup = policy.allow_loopback;
         self.startup_settings = Arc::new(startup);
+        self
+    }
+
+    /// Attach an active OIDC SSO runtime for `/api/auth/oidc/*` endpoints and SSO-only enforcement.
+    #[must_use]
+    pub fn with_oidc(mut self, oidc: Arc<OidcRuntime>) -> Self {
+        self.oidc = Some(oidc);
         self
     }
 
@@ -741,6 +753,11 @@ pub fn build_router(mut state: AppState) -> Router {
         .route("/api/auth/signup/status", get(get_signup_status))
         .route("/api/auth/signup", post(signup))
         .route("/api/auth/change-password", post(change_password))
+        .route("/api/auth/oidc/status", get(get_oidc_status))
+        .route("/api/auth/oidc/authorize", get(oidc_authorize))
+        .route("/api/auth/oidc/callback", get(oidc_callback))
+        .route("/api/auth/oidc/exchange", post(oidc_exchange))
+        .route("/api/auth/oidc/config", get(get_oidc_admin_config))
         .route("/api/invitations/{token}", get(validate_user_invitation))
         .route(
             "/api/invitations/{token}/accept",
@@ -1951,6 +1968,19 @@ async fn login(
             "login concurrency limit exceeded; retry shortly".to_owned(),
         ));
     };
+    if state
+        .oidc
+        .as_ref()
+        .is_some_and(|oidc| oidc.config.require_sso_auth)
+        && !state
+            .store
+            .is_service_account_username(&req.username)
+            .await?
+    {
+        return Err(ServerError::Forbidden(
+            "local password sign-in is disabled; sign in with corporate SSO".to_owned(),
+        ));
+    }
     let aad = format!("auth.login:{}", req.username);
     let (password, pqc_transport) = resolve_credential_password(
         &state,
@@ -1998,6 +2028,237 @@ async fn login(
         token_signature_algorithm: PQC_SIG_ALGORITHM.to_owned(),
         user,
     }))
+}
+
+#[derive(Debug, Deserialize)]
+struct OidcAuthorizeQuery {
+    #[serde(default)]
+    return_to: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OidcCallbackQuery {
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    error_description: Option<String>,
+}
+
+async fn get_oidc_status(State(state): State<AppState>) -> Json<OidcStatusResponse> {
+    match state.oidc.as_ref() {
+        Some(oidc) => Json(oidc.config.status_response()),
+        None => Json(OidcStatusResponse::default()),
+    }
+}
+
+async fn get_oidc_admin_config(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<OidcAdminConfigResponse>> {
+    user.require_permission(Permission::UsersManage)?;
+    match state.oidc.as_ref() {
+        Some(oidc) => Ok(Json(oidc.config.admin_config_response())),
+        None => Ok(Json(OidcAdminConfigResponse::default())),
+    }
+}
+
+async fn oidc_authorize(
+    State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<OidcAuthorizeQuery>,
+) -> Result<Response> {
+    let oidc = state.oidc.as_ref().ok_or_else(|| ServerError::NotFound {
+        resource: "oidc",
+        id: "sso".to_owned(),
+    })?;
+    let redirect = oidc.begin_authorize(query.return_to.as_deref()).await?;
+
+    let location = HeaderValue::from_str(&redirect.authorize_url)
+        .map_err(|_| ServerError::Internal("invalid OIDC authorize redirect header".to_owned()))?;
+    let set_cookie = HeaderValue::from_str(&redirect.set_cookie_header)
+        .map_err(|_| ServerError::Internal("invalid OIDC transaction cookie header".to_owned()))?;
+
+    let mut resp = StatusCode::FOUND.into_response();
+    resp.headers_mut().insert(header::LOCATION, location);
+    resp.headers_mut().insert(header::SET_COOKIE, set_cookie);
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
+}
+
+async fn append_oidc_rejected_audit(
+    state: &AppState,
+    issuer: &str,
+    reason: &str,
+    subject: Option<&str>,
+) {
+    let mut metadata = json!({
+        "outcome": "rejected",
+        "issuer": issuer,
+        "reason": reason,
+    });
+    if let Some(sub) = subject
+        && let Some(obj) = metadata.as_object_mut()
+    {
+        obj.insert("sub".to_owned(), json!(sub));
+    }
+    let _ = state
+        .store
+        .append_audit(AuditEvent {
+            actor_id: None,
+            actor_role: "anonymous".to_owned(),
+            action: "auth.oidc.login".to_owned(),
+            resource_kind: "user".to_owned(),
+            resource_id: subject.unwrap_or("oidc").to_owned(),
+            metadata,
+            ..Default::default()
+        })
+        .await;
+}
+
+async fn oidc_callback(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    OptionalConnectInfo(connect_info): OptionalConnectInfo,
+    ApiQuery(query): ApiQuery<OidcCallbackQuery>,
+) -> Result<Response> {
+    let oidc = state.oidc.as_ref().ok_or_else(|| ServerError::NotFound {
+        resource: "oidc",
+        id: "sso".to_owned(),
+    })?;
+
+    if let Some(idp_error) = query.error.as_deref() {
+        let detail = query
+            .error_description
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map_or_else(
+                || format!("identity provider rejected sign-in ({idp_error})"),
+                |desc| format!("identity provider rejected sign-in ({idp_error}: {desc})"),
+            );
+        append_oidc_rejected_audit(&state, &oidc.config.issuer_url, &detail, None).await;
+        return Err(ServerError::Unauthorized(detail));
+    }
+
+    let code = query.code.as_deref().unwrap_or("");
+    let state_param = query.state.as_deref().unwrap_or("");
+    let tx_cookie = headers
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| extract_cookie_value(raw, OIDC_TX_COOKIE_NAME));
+
+    let verified = match oidc.verify_callback(code, state_param, tx_cookie).await {
+        Ok(v) => v,
+        Err(err) => {
+            append_oidc_rejected_audit(&state, &oidc.config.issuer_url, &err.to_string(), None)
+                .await;
+            return Err(err);
+        }
+    };
+
+    let user = match state
+        .store
+        .upsert_oidc_user(verified.user_upsert.clone())
+        .await
+    {
+        Ok(u) => u,
+        Err(err) => {
+            append_oidc_rejected_audit(
+                &state,
+                &oidc.config.issuer_url,
+                &err.to_string(),
+                Some(&verified.user_upsert.subject),
+            )
+            .await;
+            return Err(err);
+        }
+    };
+
+    let ttl_hours = i64::try_from(oidc.config.session_ttl_hours).unwrap_or(8);
+    let expires_at = Timestamp::now() + SignedDuration::from_hours(ttl_hours);
+    let session_meta = extract_session_client_metadata(&headers, connect_info);
+    let token = state
+        .store
+        .mint_pqc_session_token_with_metadata(user.id, "oidc_session", expires_at, session_meta)
+        .await?;
+
+    let refreshed_user = state.store.get_user(user.id).await?;
+    let primary_role = AuthUser::interactive(refreshed_user.clone()).primary_role_label();
+    state
+        .store
+        .append_audit(AuditEvent {
+            actor_id: Some(refreshed_user.id),
+            actor_role: primary_role,
+            action: "auth.oidc.login".to_owned(),
+            resource_kind: "user".to_owned(),
+            resource_id: refreshed_user.id.to_string(),
+            metadata: json!({
+                "outcome": "success",
+                "issuer": verified.user_upsert.issuer,
+                "sub": verified.user_upsert.subject,
+                "username": refreshed_user.username,
+                "groups": verified.groups,
+                "roles": refreshed_user.roles,
+                "token_signature_algorithm": PQC_SIG_ALGORITHM,
+            }),
+            ..Default::default()
+        })
+        .await?;
+
+    let login_response = LoginResponse {
+        access_token: token.expose_secret().as_str().to_owned(),
+        token_type: "Bearer".to_owned(),
+        expires_at,
+        pqc_transport: "oidc-pkce-s256".to_owned(),
+        token_signature_algorithm: PQC_SIG_ALGORITHM.to_owned(),
+        user: refreshed_user,
+    };
+
+    let exchange_code = oidc.store_exchange_code(login_response)?;
+    let mut callback_url = format!(
+        "{}/auth/oidc/callback",
+        state.public_url.as_deref().unwrap_or("")
+    );
+    let mut serializer = reqwest::Url::parse("https://placeholder.invalid")
+        .map_err(|_| ServerError::Internal("failed to build OIDC callback query".to_owned()))?;
+    {
+        let mut pairs = serializer.query_pairs_mut();
+        pairs.append_pair("code", &exchange_code);
+        if let Some(ref return_to) = verified.return_to {
+            pairs.append_pair("return_to", return_to);
+        }
+    }
+    if let Some(q) = serializer.query() {
+        callback_url.push('?');
+        callback_url.push_str(q);
+    }
+
+    let location = HeaderValue::from_str(&callback_url)
+        .map_err(|_| ServerError::Internal("invalid OIDC callback redirect URL".to_owned()))?;
+    let clear_cookie = HeaderValue::from_str(&oidc.clear_tx_cookie_header())
+        .map_err(|_| ServerError::Internal("invalid clear-cookie header".to_owned()))?;
+
+    let mut resp = StatusCode::FOUND.into_response();
+    resp.headers_mut().insert(header::LOCATION, location);
+    resp.headers_mut().insert(header::SET_COOKIE, clear_cookie);
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
+}
+
+async fn oidc_exchange(
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<OidcExchangeRequest>,
+) -> Result<Json<LoginResponse>> {
+    let oidc = state.oidc.as_ref().ok_or_else(|| ServerError::NotFound {
+        resource: "oidc",
+        id: "sso".to_owned(),
+    })?;
+    let response = oidc.consume_exchange_code(&req.code)?;
+    Ok(Json(response))
 }
 
 async fn get_me(user: AuthUser) -> Json<UserProfile> {
@@ -2484,6 +2745,16 @@ async fn accept_user_invitation(
     ApiPath(token): ApiPath<String>,
     ApiJson(req): ApiJson<AcceptInvitationRequest>,
 ) -> Result<Json<LoginResponse>> {
+    if state
+        .oidc
+        .as_ref()
+        .is_some_and(|oidc| oidc.config.require_sso_auth)
+    {
+        return Err(ServerError::Forbidden(
+            "local invitation activation is disabled because SSO authentication is required"
+                .to_owned(),
+        ));
+    }
     let _permit = state.login_semaphore.try_acquire().map_err(|_| {
         ServerError::TooManyRequests(
             "authentication concurrency limit reached; retry shortly".to_owned(),
@@ -2692,6 +2963,15 @@ async fn confirm_password_reset(
     ApiPath(token): ApiPath<String>,
     ApiJson(req): ApiJson<ConfirmPasswordResetRequest>,
 ) -> Result<Json<ConfirmPasswordResetResponse>> {
+    if state
+        .oidc
+        .as_ref()
+        .is_some_and(|oidc| oidc.config.require_sso_auth)
+    {
+        return Err(ServerError::Forbidden(
+            "local password reset is disabled because SSO authentication is required".to_owned(),
+        ));
+    }
     let _permit = state.login_semaphore.try_acquire().map_err(|_| {
         ServerError::TooManyRequests(
             "authentication concurrency limit reached; retry shortly".to_owned(),

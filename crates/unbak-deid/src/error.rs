@@ -168,6 +168,17 @@ pub enum DeidError {
         max_total_bins: usize,
     },
 
+    /// Geographic density profiling found zero cells meeting `min_cell_count`.
+    #[error(
+        "geo group `{geo_group}` has zero grid cells with at least {min_cell_count} non-null coordinate pairs; lower `min_cell_count` or increase `grid_size_km` instead of emitting raw coordinates"
+    )]
+    GeoNoQualifyingCells {
+        /// Geo group name.
+        geo_group: String,
+        /// Configured minimum records per cell threshold.
+        min_cell_count: usize,
+    },
+
     /// Template rendering or intermediate filter expansion exceeded the per-row byte limit.
     #[error(
         "template output byte limit ({max_bytes}) exceeded on column `{column}` at row {row_index}"

@@ -1,0 +1,696 @@
+//! End-to-end OIDC SSO integration tests with a local mock OIDC identity provider.
+
+#![forbid(unsafe_code)]
+#![expect(clippy::expect_used)]
+
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::sync::{Arc, Mutex};
+
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+use axum::extract::{Query, State};
+use axum::http::{HeaderValue, Request, StatusCode, header};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use jiff::Timestamp;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::net::TcpListener;
+use tower::ServiceExt as _;
+use unbak_server::models::{LoginResponse, OidcAdminConfigResponse, OidcStatusResponse, Role};
+use unbak_server::{
+    AppState, InMemoryStore, MetadataStore, NewUser, OIDC_TX_COOKIE_NAME, OidcConfig, OidcEnvInput,
+    OidcRuntime, PQC_TOKEN_PREFIX, build_router, hash_password_async, secret_string,
+};
+
+struct MockAuthCode {
+    code_challenge: String,
+    nonce: String,
+    sub: String,
+    email: String,
+    name: String,
+    groups: Vec<String>,
+    override_nonce: Option<String>,
+    tamper_signature: bool,
+    wrong_aud: bool,
+}
+
+#[derive(Clone)]
+struct MockIdpState {
+    issuer: String,
+    client_id: String,
+    client_secret: String,
+    keypair: Arc<EcdsaKeyPair>,
+    kid: String,
+    jwk_x: String,
+    jwk_y: String,
+    codes: Arc<Mutex<HashMap<String, MockAuthCode>>>,
+    next_groups: Arc<Mutex<Vec<String>>>,
+    next_override_nonce: Arc<Mutex<Option<String>>>,
+    next_tamper_signature: Arc<Mutex<bool>>,
+    next_wrong_aud: Arc<Mutex<bool>>,
+    reject_pkce: Arc<Mutex<bool>>,
+}
+
+impl MockIdpState {
+    fn new(issuer: String, client_id: String, client_secret: String) -> Self {
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
+            .expect("generate P-256 keypair");
+        let keypair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref())
+            .expect("load P-256 keypair");
+        let pub_bytes = keypair.public_key().as_ref();
+        assert_eq!(pub_bytes.len(), 65);
+        assert_eq!(pub_bytes[0], 0x04);
+        let jwk_x = URL_SAFE_NO_PAD.encode(&pub_bytes[1..33]);
+        let jwk_y = URL_SAFE_NO_PAD.encode(&pub_bytes[33..65]);
+        Self {
+            issuer,
+            client_id,
+            client_secret,
+            keypair: Arc::new(keypair),
+            kid: "test-es256-key-1".to_owned(),
+            jwk_x,
+            jwk_y,
+            codes: Arc::new(Mutex::new(HashMap::new())),
+            next_groups: Arc::new(Mutex::new(vec!["corp-admins".to_owned()])),
+            next_override_nonce: Arc::new(Mutex::new(None)),
+            next_tamper_signature: Arc::new(Mutex::new(false)),
+            next_wrong_aud: Arc::new(Mutex::new(false)),
+            reject_pkce: Arc::new(Mutex::new(false)),
+        }
+    }
+
+    fn sign_id_token(&self, claims: &Value, tamper_signature: bool) -> String {
+        let header = json!({
+            "alg": "ES256",
+            "typ": "JWT",
+            "kid": self.kid,
+        });
+        let header_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).expect("header json"));
+        let payload_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).expect("payload json"));
+        let signing_input = format!("{header_b64}.{payload_b64}");
+        let rng = SystemRandom::new();
+        let sig = self
+            .keypair
+            .sign(&rng, signing_input.as_bytes())
+            .expect("sign JWT");
+        let mut sig_bytes = sig.as_ref().to_vec();
+        if tamper_signature {
+            sig_bytes[0] ^= 0xff;
+        }
+        let sig_b64 = URL_SAFE_NO_PAD.encode(&sig_bytes);
+        format!("{signing_input}.{sig_b64}")
+    }
+}
+
+async fn idp_discovery(State(state): State<MockIdpState>) -> Json<Value> {
+    Json(json!({
+        "issuer": state.issuer,
+        "authorization_endpoint": format!("{}/authorize", state.issuer),
+        "token_endpoint": format!("{}/token", state.issuer),
+        "jwks_uri": format!("{}/jwks", state.issuer),
+    }))
+}
+
+async fn idp_jwks(State(state): State<MockIdpState>) -> Json<Value> {
+    Json(json!({
+        "keys": [{
+            "kty": "EC",
+            "crv": "P-256",
+            "use": "sig",
+            "alg": "ES256",
+            "kid": state.kid,
+            "x": state.jwk_x,
+            "y": state.jwk_y,
+        }]
+    }))
+}
+
+#[derive(Deserialize)]
+struct MockTokenBody {
+    grant_type: String,
+    code: String,
+    client_id: String,
+    client_secret: String,
+    code_verifier: String,
+}
+
+async fn idp_token(State(state): State<MockIdpState>, body: String) -> (StatusCode, Json<Value>) {
+    let parsed: HashMap<String, String> = reqwest::Url::parse(&format!("https://x.invalid?{body}"))
+        .expect("parse form body")
+        .query_pairs()
+        .into_owned()
+        .collect();
+    let req = MockTokenBody {
+        grant_type: parsed.get("grant_type").cloned().unwrap_or_default(),
+        code: parsed.get("code").cloned().unwrap_or_default(),
+        client_id: parsed.get("client_id").cloned().unwrap_or_default(),
+        client_secret: parsed.get("client_secret").cloned().unwrap_or_default(),
+        code_verifier: parsed.get("code_verifier").cloned().unwrap_or_default(),
+    };
+    if req.grant_type != "authorization_code"
+        || req.client_id != state.client_id
+        || req.client_secret != state.client_secret
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "invalid_client" })),
+        );
+    }
+
+    let auth_code = state.codes.lock().expect("lock codes").remove(&req.code);
+    let Some(entry) = auth_code else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid_grant" })),
+        );
+    };
+
+    let computed_challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(req.code_verifier.as_bytes()));
+    let force_reject_pkce = *state.reject_pkce.lock().expect("lock reject_pkce");
+    if force_reject_pkce || computed_challenge != entry.code_challenge {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(
+                json!({ "error": "invalid_grant", "error_description": "PKCE verification failed" }),
+            ),
+        );
+    }
+
+    let now = Timestamp::now().as_second();
+    let aud = if entry.wrong_aud {
+        "different-client-id"
+    } else {
+        state.client_id.as_str()
+    };
+    let nonce = entry.override_nonce.unwrap_or(entry.nonce);
+    let claims = json!({
+        "iss": state.issuer,
+        "sub": entry.sub,
+        "aud": aud,
+        "exp": now + 300,
+        "iat": now,
+        "nonce": nonce,
+        "email": entry.email,
+        "name": entry.name,
+        "preferred_username": "alice.corp",
+        "groups": entry.groups,
+    });
+    let id_token = state.sign_id_token(&claims, entry.tamper_signature);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "access_token": "idp-access-token",
+            "token_type": "Bearer",
+            "id_token": id_token,
+        })),
+    )
+}
+
+#[derive(Deserialize)]
+struct MockAuthorizeQuery {
+    state: String,
+    nonce: String,
+    code_challenge: String,
+    code_challenge_method: String,
+}
+
+async fn idp_authorize(
+    State(state): State<MockIdpState>,
+    Query(q): Query<MockAuthorizeQuery>,
+) -> Json<Value> {
+    assert_eq!(q.code_challenge_method, "S256");
+    let code = format!("authcode-{}", uuid::Uuid::new_v4().simple());
+    let groups = state.next_groups.lock().expect("lock groups").clone();
+    let override_nonce = state
+        .next_override_nonce
+        .lock()
+        .expect("lock nonce")
+        .clone();
+    let tamper_signature = *state.next_tamper_signature.lock().expect("lock tamper");
+    let wrong_aud = *state.next_wrong_aud.lock().expect("lock aud");
+    state.codes.lock().expect("lock codes").insert(
+        code.clone(),
+        MockAuthCode {
+            code_challenge: q.code_challenge,
+            nonce: q.nonce,
+            sub: "idp-user-42".to_owned(),
+            email: "alice@example.com".to_owned(),
+            name: "Alice Example".to_owned(),
+            groups,
+            override_nonce,
+            tamper_signature,
+            wrong_aud,
+        },
+    );
+    Json(json!({ "code": code, "state": q.state }))
+}
+
+async fn spawn_mock_idp() -> (String, MockIdpState) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind idp");
+    let addr = listener.local_addr().expect("local addr");
+    let issuer = format!("http://{addr}");
+    let idp_state = MockIdpState::new(
+        issuer.clone(),
+        "unbak-test-client".to_owned(),
+        "super-secret-oidc-client-secret".to_owned(),
+    );
+    let router = Router::new()
+        .route("/.well-known/openid-configuration", get(idp_discovery))
+        .route("/jwks", get(idp_jwks))
+        .route("/authorize", get(idp_authorize))
+        .route("/token", post(idp_token))
+        .with_state(idp_state.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (issuer, idp_state)
+}
+
+fn build_oidc_runtime(issuer: &str, require_sso_auth: bool) -> Arc<OidcRuntime> {
+    let env = OidcEnvInput {
+        enabled: Some(OsString::from("true")),
+        issuer_url: Some(OsString::from(issuer)),
+        client_id: Some(OsString::from("unbak-test-client")),
+        client_secret: Some(OsString::from("super-secret-oidc-client-secret")),
+        redirect_url: Some(OsString::from(
+            "http://127.0.0.1:8080/api/auth/oidc/callback",
+        )),
+        scopes: Some(OsString::from("openid profile email groups")),
+        groups_claim: Some(OsString::from("groups")),
+        role_mapping_json: Some(OsString::from(
+            r#"{"viewer":["corp-viewers"],"steward":["corp-stewards"],"admin":["corp-admins"]}"#,
+        )),
+        cookie_secure: Some(OsString::from("false")),
+        legacy_cookie_secure: None,
+        session_ttl_hours: Some(OsString::from("8")),
+        legacy_session_ttl_hours: None,
+        require_sso_auth: Some(OsString::from(if require_sso_auth {
+            "true"
+        } else {
+            "false"
+        })),
+    };
+    let config = OidcConfig::from_env_input(&env)
+        .expect("valid oidc config")
+        .expect("oidc enabled");
+    Arc::new(OidcRuntime::new(config).expect("oidc runtime"))
+}
+
+fn extract_cookie_pair(resp: &axum::http::Response<axum::body::Body>) -> String {
+    let set_cookie = resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .expect("Set-Cookie header")
+        .to_str()
+        .expect("utf8 cookie");
+    let first = set_cookie.split(';').next().expect("cookie pair");
+    assert!(first.starts_with(&format!("{OIDC_TX_COOKIE_NAME}=")));
+    first.to_owned()
+}
+
+async fn run_authorize_and_idp(app: &Router, return_to: Option<&str>) -> (String, String, String) {
+    let uri = match return_to {
+        Some(path) => format!("/api/auth/oidc/authorize?return_to={path}"),
+        None => "/api/auth/oidc/authorize".to_owned(),
+    };
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get(&uri)
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("authorize resp");
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    let cookie = extract_cookie_pair(&resp);
+    let location = resp
+        .headers()
+        .get(header::LOCATION)
+        .expect("location")
+        .to_str()
+        .expect("utf8")
+        .to_owned();
+
+    // Simulate browser visiting the IdP authorization endpoint.
+    let idp_json: Value = reqwest::get(&location)
+        .await
+        .expect("call mock idp authorize")
+        .json()
+        .await
+        .expect("idp authorize json");
+    let code = idp_json["code"].as_str().expect("code").to_owned();
+    let state = idp_json["state"].as_str().expect("state").to_owned();
+    (code, state, cookie)
+}
+
+#[tokio::test]
+async fn oidc_full_pkce_login_syncs_roles_issues_pqc_token_and_writes_audit() {
+    let (issuer, idp) = spawn_mock_idp().await;
+    let store = Arc::new(InMemoryStore::new());
+    let oidc = build_oidc_runtime(&issuer, false);
+    let app = build_router(AppState::new(store.clone()).with_oidc(oidc));
+
+    // 1. Public status endpoint reports enabled=true.
+    let status_resp = app
+        .clone()
+        .oneshot(
+            Request::get("/api/auth/oidc/status")
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("status");
+    assert_eq!(status_resp.status(), StatusCode::OK);
+    let status_bytes = axum::body::to_bytes(status_resp.into_body(), usize::MAX)
+        .await
+        .expect("bytes");
+    let status: OidcStatusResponse = serde_json::from_slice(&status_bytes).expect("status json");
+    assert!(status.enabled);
+    assert!(!status.require_sso_auth);
+
+    // 2. Authorize + callback + one-time exchange provisions user with mapped `admin` role.
+    let (code, state, cookie) = run_authorize_and_idp(&app, Some("/pipelines")).await;
+    let cb_resp = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/auth/oidc/callback?code={code}&state={state}"))
+                .header(header::COOKIE, &cookie)
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("callback");
+    assert_eq!(cb_resp.status(), StatusCode::FOUND);
+    let cb_location = cb_resp
+        .headers()
+        .get(header::LOCATION)
+        .expect("callback location")
+        .to_str()
+        .expect("utf8");
+    // Raw bearer token must NEVER appear in the redirect URL.
+    assert!(!cb_location.contains(PQC_TOKEN_PREFIX));
+    assert!(cb_location.starts_with("/auth/oidc/callback?"));
+    let parsed_cb = reqwest::Url::parse(&format!("https://console.invalid{cb_location}"))
+        .expect("parse callback url");
+    let cb_params: HashMap<String, String> = parsed_cb.query_pairs().into_owned().collect();
+    let exchange_code = cb_params.get("code").expect("exchange code");
+    assert_eq!(
+        cb_params.get("return_to").map(String::as_str),
+        Some("/pipelines")
+    );
+
+    // 3. Exchange one-time code for LoginResponse with ML-DSA-65 token.
+    let ex_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/auth/oidc/exchange")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({ "code": exchange_code })).expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("exchange");
+    assert_eq!(ex_resp.status(), StatusCode::OK);
+    let ex_bytes = axum::body::to_bytes(ex_resp.into_body(), usize::MAX)
+        .await
+        .expect("bytes");
+    let login_resp: LoginResponse = serde_json::from_slice(&ex_bytes).expect("login resp");
+    assert!(login_resp.access_token.starts_with(PQC_TOKEN_PREFIX));
+    assert_eq!(login_resp.user.roles, vec!["admin".to_owned()]);
+    assert_eq!(login_resp.user.email.as_deref(), Some("alice@example.com"));
+
+    // Reusing the single-use exchange code must return 401.
+    let replay_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/auth/oidc/exchange")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({ "code": exchange_code })).expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("replay");
+    assert_eq!(replay_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 4. Admin read-only config endpoint returns issuer/mappings without exposing client_secret.
+    let cfg_resp = app
+        .clone()
+        .oneshot(
+            Request::get("/api/auth/oidc/config")
+                .header(
+                    header::AUTHORIZATION,
+                    HeaderValue::from_str(&format!("Bearer {}", login_resp.access_token))
+                        .expect("auth header"),
+                )
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("config");
+    assert_eq!(cfg_resp.status(), StatusCode::OK);
+    let cfg_bytes = axum::body::to_bytes(cfg_resp.into_body(), usize::MAX)
+        .await
+        .expect("bytes");
+    let cfg_text = String::from_utf8(cfg_bytes.to_vec()).expect("utf8");
+    assert!(!cfg_text.contains("super-secret-oidc-client-secret"));
+    let cfg: OidcAdminConfigResponse = serde_json::from_slice(&cfg_bytes).expect("cfg json");
+    assert!(cfg.enabled);
+    assert_eq!(cfg.issuer_url.as_deref(), Some(issuer.as_str()));
+    assert_eq!(
+        cfg.role_mapping.get("data_steward"),
+        Some(&vec!["corp-stewards".to_owned()])
+    );
+
+    // 5. Subsequent login with updated IdP groups syncs roles on the same user ID.
+    *idp.next_groups.lock().expect("lock groups") =
+        vec!["corp-viewers".to_owned(), "corp-stewards".to_owned()];
+    let (code2, state2, cookie2) = run_authorize_and_idp(&app, None).await;
+    let cb2 = app
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/api/auth/oidc/callback?code={code2}&state={state2}"
+            ))
+            .header(header::COOKIE, &cookie2)
+            .body(axum::body::Body::empty())
+            .expect("req"),
+        )
+        .await
+        .expect("cb2");
+    assert_eq!(cb2.status(), StatusCode::FOUND);
+    let cb2_loc = cb2
+        .headers()
+        .get(header::LOCATION)
+        .expect("loc2")
+        .to_str()
+        .expect("utf8");
+    let parsed_cb2 =
+        reqwest::Url::parse(&format!("https://console.invalid{cb2_loc}")).expect("parse cb2");
+    let code2_ex = parsed_cb2
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .expect("ex2")
+        .1
+        .into_owned();
+    let ex2 = app
+        .clone()
+        .oneshot(
+            Request::post("/api/auth/oidc/exchange")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({ "code": code2_ex })).expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("ex2");
+    assert_eq!(ex2.status(), StatusCode::OK);
+    let ex2_bytes = axum::body::to_bytes(ex2.into_body(), usize::MAX)
+        .await
+        .expect("bytes");
+    let login2: LoginResponse = serde_json::from_slice(&ex2_bytes).expect("login2");
+    assert_eq!(login2.user.id, login_resp.user.id);
+    assert_eq!(
+        login2.user.roles,
+        vec!["viewer".to_owned(), "data_steward".to_owned()]
+    );
+
+    // 6. Verify hash-chained audit log recorded `auth.oidc.login` success events.
+    let audit = store.list_audit(Default::default()).await.expect("audit");
+    let oidc_events: Vec<_> = audit
+        .entries
+        .iter()
+        .filter(|e| e.action == "auth.oidc.login")
+        .collect();
+    assert_eq!(oidc_events.len(), 2);
+    assert!(
+        oidc_events
+            .iter()
+            .all(|e| e.metadata["outcome"] == "success")
+    );
+}
+
+#[tokio::test]
+async fn oidc_rejects_invalid_state_nonce_pkce_and_signature_with_401_and_audit() {
+    let (issuer, idp) = spawn_mock_idp().await;
+    let store = Arc::new(InMemoryStore::new());
+    let oidc = build_oidc_runtime(&issuer, false);
+    let app = build_router(AppState::new(store.clone()).with_oidc(oidc));
+
+    // 1. Invalid state returns 401.
+    let bad_state = app
+        .clone()
+        .oneshot(
+            Request::get("/api/auth/oidc/callback?code=abc&state=bogus-state")
+                .header(header::COOKIE, format!("{OIDC_TX_COOKIE_NAME}=bogus"))
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("bad state");
+    assert_eq!(bad_state.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Invalid nonce returns 401.
+    *idp.next_override_nonce.lock().expect("lock") = Some("wrong-nonce".to_owned());
+    let (code, state, cookie) = run_authorize_and_idp(&app, None).await;
+    let bad_nonce = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/auth/oidc/callback?code={code}&state={state}"))
+                .header(header::COOKIE, &cookie)
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("bad nonce");
+    assert_eq!(bad_nonce.status(), StatusCode::UNAUTHORIZED);
+    *idp.next_override_nonce.lock().expect("lock") = None;
+
+    // 3. Invalid ID token signature returns 401.
+    *idp.next_tamper_signature.lock().expect("lock") = true;
+    let (code, state, cookie) = run_authorize_and_idp(&app, None).await;
+    let bad_sig = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/auth/oidc/callback?code={code}&state={state}"))
+                .header(header::COOKIE, &cookie)
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("bad sig");
+    assert_eq!(bad_sig.status(), StatusCode::UNAUTHORIZED);
+    *idp.next_tamper_signature.lock().expect("lock") = false;
+
+    // 4. PKCE verifier rejection at token endpoint returns 401.
+    *idp.reject_pkce.lock().expect("lock") = true;
+    let (code, state, cookie) = run_authorize_and_idp(&app, None).await;
+    let bad_pkce = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/auth/oidc/callback?code={code}&state={state}"))
+                .header(header::COOKIE, &cookie)
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("bad pkce");
+    assert_eq!(bad_pkce.status(), StatusCode::UNAUTHORIZED);
+
+    // All 4 rejections must be recorded in the hash-chained audit log as `auth.oidc.login` rejected.
+    let audit = store.list_audit(Default::default()).await.expect("audit");
+    let rejected: Vec<_> = audit
+        .entries
+        .iter()
+        .filter(|e| e.action == "auth.oidc.login" && e.metadata["outcome"] == "rejected")
+        .collect();
+    assert_eq!(rejected.len(), 4);
+}
+
+#[tokio::test]
+async fn require_sso_auth_blocks_human_password_login_but_allows_worker_service_account() {
+    let (issuer, _idp) = spawn_mock_idp().await;
+    let store = Arc::new(InMemoryStore::new());
+
+    let admin_hash = hash_password_async(secret_string("admin-pass-12345"))
+        .await
+        .expect("hash");
+    store
+        .create_user(NewUser {
+            username: "admin".to_owned(),
+            display_name: "Admin".to_owned(),
+            password_hash: admin_hash,
+            roles: vec![Role::Admin],
+        })
+        .await
+        .expect("create admin");
+
+    let worker_hash = hash_password_async(secret_string("worker-pass-12345"))
+        .await
+        .expect("hash");
+    let worker = store
+        .create_user(NewUser {
+            username: "worker".to_owned(),
+            display_name: "Worker".to_owned(),
+            password_hash: worker_hash,
+            roles: vec![Role::Operator],
+        })
+        .await
+        .expect("create worker");
+    store
+        .mark_service_account(worker.id)
+        .await
+        .expect("mark worker");
+
+    let oidc = build_oidc_runtime(&issuer, true);
+    let app = build_router(AppState::new(store).with_oidc(oidc));
+
+    // Human local password login is blocked with 403 Forbidden.
+    let human_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({
+                        "username": "admin",
+                        "password": "admin-pass-12345"
+                    }))
+                    .expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("human login");
+    assert_eq!(human_resp.status(), StatusCode::FORBIDDEN);
+
+    // Worker service account continues to authenticate cleanly.
+    let worker_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({
+                        "username": "worker",
+                        "password": "worker-pass-12345"
+                    }))
+                    .expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("worker login");
+    assert_eq!(worker_resp.status(), StatusCode::OK);
+}
