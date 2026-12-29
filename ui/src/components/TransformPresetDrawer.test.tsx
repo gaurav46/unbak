@@ -6448,20 +6448,25 @@ describe('TransformPresetDrawer', () => {
       // Clearing the expression disables Apply Override and does NOT substitute REDACTED
       await user.clear(exprInput);
       expect(exprInput).toHaveValue('');
-      expect(within(drawer).getByRole('alert')).toHaveTextContent(
-        /template expression cannot be empty/i,
+      const validationRegion = drawer.querySelector(
+        '[id$="-validation-error"][aria-live="polite"][aria-atomic="true"]',
       );
+      expect(validationRegion).toBeInTheDocument();
+      expect(validationRegion).toHaveTextContent(/template expression cannot be empty/i);
+      expect(within(drawer).queryByRole('alert')).not.toBeInTheDocument();
       expect(applyBtn).toBeDisabled();
 
       // Referencing a lower-env blocked sibling disables Apply Override
       await user.type(exprInput, '{{{{ ssn }}@internal.test');
-      expect(within(drawer).getByRole('alert')).toHaveTextContent(/lower-env guardrail/i);
+      expect(validationRegion).toHaveTextContent(/lower-env guardrail/i);
+      expect(within(drawer).queryByRole('alert')).not.toBeInTheDocument();
       expect(applyBtn).toBeDisabled();
 
       // Referencing first_name (which overrides with {{ email }}) triggers cyclic dependency error
       await user.clear(exprInput);
       await user.type(exprInput, '{{{{ first_name }}@internal.test');
-      expect(within(drawer).getByRole('alert')).toHaveTextContent(/cyclic template dependency/i);
+      expect(validationRegion).toHaveTextContent(/cyclic template dependency/i);
+      expect(within(drawer).queryByRole('alert')).not.toBeInTheDocument();
       expect(applyBtn).toBeDisabled();
     });
 

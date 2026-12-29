@@ -1176,8 +1176,11 @@ describe('TablePreviewPanel', () => {
     await user.click(screen.getByTestId('table-preview-col-header-display_label'));
     const dockedDrawer = await screen.findByTestId('transform-preset-drawer');
 
-    expect(within(dockedDrawer).getByRole('alert')).toHaveTextContent(
-      /lower-env guardrail.*ssn.*phi\.direct/i,
+    const validationRegion = dockedDrawer.querySelector(
+      '[id$="-validation-error"][aria-live="polite"][aria-atomic="true"]',
     );
+    expect(validationRegion).toBeInTheDocument();
+    expect(validationRegion).toHaveTextContent(/lower-env guardrail.*ssn.*phi\.direct/i);
+    expect(within(dockedDrawer).queryByRole('alert')).not.toBeInTheDocument();
   });
 });
