@@ -26,7 +26,10 @@ pub use compiler::{
     MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST, MAX_REDACT_KEEP_LAST, PolicyCompiler,
     is_orderable_watermark_type,
 };
-pub use constant_literal::{ParsedConstant, parse_constant_literal};
+pub use constant_literal::{
+    ParsedConstant, TemporalBounds, parse_constant_literal, parse_temporal_bounds_any,
+    parse_temporal_bounds_for_type,
+};
 pub use error::{PolicyError, Result};
 pub use fk_propagation::{
     FkColumnRuleState, FkPropagationColumn, FkPropagationConflict, FkPropagationDiagnostics,
@@ -37,26 +40,27 @@ pub use model::{
     AlgebraicNullPolicy, ClassificationLabel, ColumnPolicy, ColumnRule, CsvIndexMaskRule,
     CustomCategoryValue, CycleBreakEdge, DEFAULT_CATEGORICAL_DP_EPSILON,
     DEFAULT_CATEGORICAL_DP_MIN_CATEGORY_COUNT, DEFAULT_CONTINUOUS_EPSILON,
-    DEFAULT_CONTINUOUS_MIN_PARTITION_SIZE, DEFAULT_EVENT_TIMESTAMP_BINS, DEFAULT_GEO_GRID_SIZE_KM,
-    DEFAULT_GEO_MIN_CELL_COUNT, DEFAULT_MAX_CATEGORICAL_DISTINCT,
+    DEFAULT_CONTINUOUS_MIN_PARTITION_SIZE, DEFAULT_EVENT_TIMESTAMP_BINS, DEFAULT_FAKE_EMAIL_DOMAIN,
+    DEFAULT_GEO_GRID_SIZE_KM, DEFAULT_GEO_MIN_CELL_COUNT, DEFAULT_MAX_CATEGORICAL_DISTINCT,
     DEFAULT_MAX_CATEGORICAL_PARTITIONS, DivisionByZeroBehavior, EmptyGroupFallback, EntityBinding,
     EntityType, EnvironmentTag, FakeKind, FiniteF64, GeneralizeMode, GeoRole,
     IncrementalReplicationMethod, IncrementalTableConfig, IncrementalWriteStrategy,
     LookupTableMode, MAX_CATEGORICAL_DISTINCT_LIMIT, MAX_CATEGORICAL_DP_EPSILON,
     MAX_CATEGORICAL_DP_MIN_CATEGORY_COUNT, MAX_CATEGORICAL_PARTITIONS_LIMIT,
     MAX_CONTINUOUS_EPSILON, MAX_CONTINUOUS_PARTITION_SIZE, MAX_CSV_FIELD_INDEX,
-    MAX_CSV_INDEX_RULES, MAX_CUSTOM_CATEGORIES, MAX_GEO_GRID_SIZE_KM, MAX_GEO_MIN_CELL_COUNT,
-    MAX_LINK_GROUP_LEN, MAX_LOWER_ENV_CATEGORICAL_DP_EPSILON, MAX_LOWER_ENV_CONTINUOUS_EPSILON,
-    MIN_CATEGORICAL_DP_EPSILON, MIN_CATEGORICAL_DP_MIN_CATEGORY_COUNT, MIN_CONTINUOUS_EPSILON,
-    MIN_CONTINUOUS_PARTITION_SIZE, MIN_GEO_GRID_SIZE_KM,
-    MIN_LOWER_ENV_CATEGORICAL_DP_MIN_CATEGORY_COUNT, MIN_LOWER_ENV_CONTINUOUS_PARTITION_SIZE,
-    MIN_LOWER_ENV_GEO_CELL_COUNT, NoMatchFallback, NoiseMode, NullReferenceBehavior,
-    OutOfSubsetTableMode, ParseErrorFallback, PathMaskRule, PolicySpec, PolicyState, RegexMaskRule,
-    RowRule, SubsetTarget, SubsettingConfig, TableMode, TablePolicy, VirtualForeignKey,
-    WalDeleteMode, is_categorical_dp_lower_env_safe, is_lower_env_continuous_dp_allowed,
-    is_lower_env_geo_allowed, validate_categorical_dp, validate_continuous_dp_params,
-    validate_custom_categories, validate_geo_group, validate_link_group, validate_max_categories,
-    validate_max_partitions, validate_sequence_group,
+    MAX_CSV_INDEX_RULES, MAX_CUSTOM_CATEGORIES, MAX_EMAIL_DOMAIN_LEN, MAX_GEO_GRID_SIZE_KM,
+    MAX_GEO_MIN_CELL_COUNT, MAX_LINK_GROUP_LEN, MAX_LOWER_ENV_CATEGORICAL_DP_EPSILON,
+    MAX_LOWER_ENV_CONTINUOUS_EPSILON, MIN_CATEGORICAL_DP_EPSILON,
+    MIN_CATEGORICAL_DP_MIN_CATEGORY_COUNT, MIN_CONTINUOUS_EPSILON, MIN_CONTINUOUS_PARTITION_SIZE,
+    MIN_GEO_GRID_SIZE_KM, MIN_LOWER_ENV_CATEGORICAL_DP_MIN_CATEGORY_COUNT,
+    MIN_LOWER_ENV_CONTINUOUS_PARTITION_SIZE, MIN_LOWER_ENV_GEO_CELL_COUNT, NoMatchFallback,
+    NoiseMode, NullReferenceBehavior, OutOfSubsetTableMode, ParseErrorFallback, PathMaskRule,
+    PolicySpec, PolicyState, RegexMaskRule, RowRule, SubsetTarget, SubsettingConfig, TableMode,
+    TablePolicy, VirtualForeignKey, WalDeleteMode, is_categorical_dp_lower_env_safe,
+    is_lower_env_continuous_dp_allowed, is_lower_env_geo_allowed, validate_categorical_dp,
+    validate_continuous_dp_params, validate_custom_categories, validate_email_domain,
+    validate_geo_group, validate_link_group, validate_max_categories, validate_max_partitions,
+    validate_sequence_group,
 };
 pub use path::{
     JsonPath, JsonPathSegment, MAX_PATH_EXPRESSION_BYTES, MAX_PATH_RULES, MAX_PATH_SEGMENTS,

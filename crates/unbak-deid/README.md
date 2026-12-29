@@ -18,7 +18,7 @@ Arrow `RecordBatch`es with 18 de-identification techniques:
    `[entity_type, ENTITY_KEY_PRESENT_TAG, entity_key, column_name]`, or `ENTITY_KEY_ABSENT_TAG`
    when the key is `NULL`, using `consistency_key_column` when `consistent_with` is set, otherwise
    `entity_key_column`), or by an optional `link_group` via `fake_array_with_link_group` and
-   `DOMAIN_FAKE_LINKED` so correlated columns share a synthetic persona, covering all 19
+   `DOMAIN_FAKE_LINKED` so correlated columns share a synthetic persona, covering all 20
    `FakeKind` generators: `FirstName`, `LastName`, `FullName`, `Email` (RFC 2606
    `@synthetic.invalid`), `Phone` (NANP `555-01xx`), `Address`, `Mrn` (`SYN-MRN-...`), `City`,
    `Company`, `Ssn` (non-issued SSA `900..=999` area range), `CreditCard` (Luhn-valid 16-digit test

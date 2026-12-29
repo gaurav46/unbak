@@ -1011,4 +1011,62 @@ describe('parsePolicyImportJson', () => {
       expect(res.ok).toBe(false);
     }
   });
+
+  it('parses fake unique_email with email_domain and rejects invalid email_domain combinations', () => {
+    const valid = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'Patients',
+            columns: [
+              {
+                column: 'email',
+                action: 'fake',
+                classification: 'phi.direct',
+                transform_params: {
+                  kind: 'unique_email',
+                  email_domain: '  QA.Example.Test  ',
+                },
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    expect(valid.ok).toBe(true);
+    if (valid.ok) {
+      expect(valid.definition.tables[0]?.columns[0]?.transform_params).toEqual({
+        kind: 'unique_email',
+        email_domain: 'qa.example.test',
+      });
+    }
+
+    const rejected = [
+      { kind: 'unique_email', email_domain: 'bad domain' },
+      { kind: 'unique_email', email_domain: 'user@example.com' },
+      { kind: 'full_name', email_domain: 'qa.example.test' },
+      { email_domain: 'qa.example.test' },
+    ];
+    for (const badParams of rejected) {
+      const res = parsePolicyImportJson(
+        JSON.stringify({
+          tables: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Patients',
+              columns: [
+                {
+                  column: 'email',
+                  action: 'fake',
+                  transform_params: badParams,
+                },
+              ],
+            },
+          ],
+        }),
+      );
+      expect(res.ok).toBe(false);
+    }
+  });
 });
