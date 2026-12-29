@@ -654,6 +654,9 @@ export function EnvironmentSettingsPanel() {
                                   onKeyDown={(event) =>
                                     handleEditKeyDown(event, entry, isSavingThis)
                                   }
+                                  onMouseDown={(event) => {
+                                    if (isSavingThis) event.preventDefault();
+                                  }}
                                   aria-label={`Edit ${entry.key}`}
                                   invalid={Boolean(inlineError)}
                                   aria-describedby={inlineError ? errorFieldId : undefined}

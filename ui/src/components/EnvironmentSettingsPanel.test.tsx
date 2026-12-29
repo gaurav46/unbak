@@ -403,10 +403,9 @@ describe('EnvironmentSettingsPanel accessibility', () => {
     await user.click(
       within(loopbackRow).getByRole('button', { name: 'Edit probe_allow_loopback' }),
     );
-    await user.selectOptions(
-      within(loopbackRow).getByLabelText('Edit probe_allow_loopback'),
-      'true',
-    );
+    const loopbackSelect = within(loopbackRow).getByLabelText('Edit probe_allow_loopback');
+    expect(fireEvent.mouseDown(loopbackSelect)).toBe(true);
+    await user.selectOptions(loopbackSelect, 'true');
     await user.click(
       within(loopbackRow).getByRole('button', { name: 'Save probe_allow_loopback' }),
     );
@@ -420,7 +419,9 @@ describe('EnvironmentSettingsPanel accessibility', () => {
       expect(enableBtn).toHaveAttribute('aria-busy', 'true');
       expect(enableBtn).not.toBeDisabled();
       expect(enableBtn).toHaveFocus();
+      expect(loopbackSelect).toHaveAttribute('aria-disabled', 'true');
     });
+    expect(fireEvent.mouseDown(loopbackSelect)).toBe(false);
 
     resolveLoopback();
     await waitFor(() => {
