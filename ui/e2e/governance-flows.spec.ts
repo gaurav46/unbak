@@ -76,7 +76,7 @@ test.describe('unbak governance UI: end-to-end feature flows', () => {
     const ssn = page.getByRole('article', { name: /dbo\.Patients\.ssn/i });
     await expect(ssn).toContainText(/samples are not shown for your role/i);
     await expect(ssn.getByRole('button', { name: /unmask \(audited\)/i })).toHaveCount(0);
-    await expect(ssn.getByRole('button', { name: /^accept$/i })).toHaveCount(0);
+    await expect(ssn.getByRole('button', { name: /^accept /i })).toHaveCount(0);
 
     // Policy Editor: authoring disabled.
     await page.getByRole('link', { name: /policy editor/i }).click();
@@ -194,7 +194,7 @@ test.describe('unbak governance UI: end-to-end feature flows', () => {
 
     const zipCard = page.getByRole('article', { name: /dbo\.Patients\.zip_code/i });
     await zipCard.getByLabel(/override label for dbo\.Patients\.zip_code/i).selectOption('pii');
-    await zipCard.getByRole('button', { name: /^override$/i }).click();
+    await zipCard.getByRole('button', { name: /^override dbo\.Patients\.zip_code$/i }).click();
     await expect(zipCard.getByText('overridden')).toBeVisible();
 
     const filterGroup = page.getByRole('group', { name: /filter by status/i });
