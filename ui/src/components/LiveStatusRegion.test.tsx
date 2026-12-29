@@ -469,6 +469,57 @@ describe('LiveStatusRegion', () => {
     expect(alert).toHaveAttribute('id', 'custom-range-err');
     expect(container.querySelectorAll('#custom-range-err')).toHaveLength(1);
   });
+
+  it('renders optional detail as a separate regular-weight line inside role="status" and role="alert"', () => {
+    const { rerender } = render(
+      <LiveStatusRegion
+        message={null}
+        detail="Ignored while idle."
+        variant="compact"
+        testId="detail-status"
+        alertTestId="detail-alert"
+      />,
+    );
+
+    const status = screen.getByTestId('detail-status');
+    expect(status).toBeEmptyDOMElement();
+
+    rerender(
+      <LiveStatusRegion
+        message="Backend could not reach the secret."
+        detail="Verify IAM permissions for secretsmanager:GetSecretValue."
+        tone="warning"
+        variant="compact"
+        testId="detail-status"
+        alertTestId="detail-alert"
+      />,
+    );
+
+    expect(screen.getByTestId('detail-status')).toBe(status);
+    const primaryLine = within(status).getByText('Backend could not reach the secret.');
+    const detailLine = within(status).getByText(
+      'Verify IAM permissions for secretsmanager:GetSecretValue.',
+    );
+    expect(primaryLine).not.toBe(detailLine);
+    expect(detailLine).toHaveClass('font-normal');
+
+    rerender(
+      <LiveStatusRegion
+        message="Validation request failed."
+        detail="Check network connectivity."
+        tone="error"
+        testId="detail-status"
+        alertTestId="detail-alert"
+      />,
+    );
+
+    expect(status).toBeEmptyDOMElement();
+    const alert = screen.getByTestId('detail-alert');
+    const alertPrimary = within(alert).getByText('Validation request failed.');
+    const alertDetail = within(alert).getByText('Check network connectivity.');
+    expect(alertPrimary).not.toBe(alertDetail);
+    expect(alertDetail).toHaveClass('font-normal');
+  });
 });
 
 describe('LoadingStatus', () => {

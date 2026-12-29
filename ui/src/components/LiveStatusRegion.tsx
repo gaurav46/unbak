@@ -18,6 +18,8 @@ export interface LiveStatusRegionProps {
   id?: string;
   /** Current status or error message. Pass `null` or `""` when idle. */
   message: string | null;
+  /** Optional secondary detail or hint line rendered beneath `message` in regular weight. */
+  detail?: string | null;
   /** Visual and semantic tone. `'error'` uses `role="alert"`; others use `role="status"`. */
   tone?: LiveStatusTone;
   /** Visual layout variant. Defaults to `'banner'`. */
@@ -111,6 +113,7 @@ function ToneIcon({ tone }: { tone: LiveStatusTone }) {
 export function LiveStatusRegion({
   id,
   message,
+  detail,
   tone = 'success',
   variant = 'banner',
   icon,
@@ -128,6 +131,7 @@ export function LiveStatusRegion({
   statusRef,
 }: LiveStatusRegionProps) {
   const text = message?.trim() ? message : null;
+  const detailText = detail?.trim() ? detail : null;
   const isVisible = text !== null;
   const isError = tone === 'error';
   const politeMessage = !isError ? text : null;
@@ -225,7 +229,15 @@ export function LiveStatusRegion({
             data-testid={testId}
             className={statusClassName}
           >
-            {politeMessage}
+            {politeMessage &&
+              (detailText ? (
+                <div className="space-y-0.5">
+                  <p>{politeMessage}</p>
+                  <p className="text-[11px] font-normal opacity-90">{detailText}</p>
+                </div>
+              ) : (
+                politeMessage
+              ))}
           </div>
         </div>
         {politeMessage && (action || onDismiss) && (
@@ -262,7 +274,14 @@ export function LiveStatusRegion({
         >
           <div className="flex items-center gap-2.5 min-w-0">
             {icon === null ? null : icon !== undefined ? icon : <ToneIcon tone="error" />}
-            <span className="wrap-break-word">{alertMessage}</span>
+            {detailText ? (
+              <div className="min-w-0 space-y-0.5 wrap-break-word">
+                <p>{alertMessage}</p>
+                <p className="text-xs font-normal opacity-90">{detailText}</p>
+              </div>
+            ) : (
+              <span className="wrap-break-word">{alertMessage}</span>
+            )}
           </div>
           {(action || onDismiss) && (
             <div className="flex flex-wrap items-center gap-2 shrink-0">

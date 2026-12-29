@@ -606,11 +606,8 @@ export function CreateSecretDialog({
           </FormField>
 
           <LiveStatusRegion
-            message={
-              validationResult
-                ? [validationResult.message, validationResult.hint].filter(Boolean).join(' ')
-                : null
-            }
+            message={validationResult?.message ?? null}
+            detail={validationResult?.hint ?? null}
             tone={validationResult?.valid ? 'success' : 'warning'}
             variant="compact"
             bannerTestId="external-ref-validation-banner"

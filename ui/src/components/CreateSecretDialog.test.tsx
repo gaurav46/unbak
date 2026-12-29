@@ -1700,11 +1700,14 @@ describe('CreateSecretDialog active KEK discovery and secret preservation', () =
         expect(within(dialog).getByTestId('external-ref-validation-banner')).toBeInTheDocument();
       });
 
-      // Same persistent role="status" node now announces the combined message and hint.
+      // Same persistent role="status" node now announces the primary message and secondary hint on separate lines.
       expect(within(dialog).getByRole('status')).toBe(statusRegion);
-      expect(statusRegion).toHaveTextContent(
-        'Backend could not reach the secret. Verify IAM permissions for secretsmanager:GetSecretValue.',
+      const messageLine = within(statusRegion).getByText('Backend could not reach the secret.');
+      const hintLine = within(statusRegion).getByText(
+        'Verify IAM permissions for secretsmanager:GetSecretValue.',
       );
+      expect(messageLine).not.toBe(hintLine);
+      expect(hintLine).toHaveClass('font-normal');
       expect(testButton).not.toHaveAttribute('aria-busy');
       expect(testButton).not.toHaveAttribute('aria-disabled');
       expect(testButton).toHaveFocus();
