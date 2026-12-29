@@ -2295,18 +2295,18 @@ describe('Schema drift ledger UI', () => {
     await user.selectOptions(pronounsSelect, 'redact');
     expect(pronounsSelect).toHaveValue('redact');
     expect(
-      within(dialog).queryByTestId('apply-drift-policies-snapshot-warning'),
-    ).not.toBeInTheDocument();
+      within(dialog).getByTestId('apply-drift-policies-snapshot-warning'),
+    ).toBeEmptyDOMElement();
 
     // Background policy refresh fails while the drawer is open.
     failPolicies = true;
     await queryClient.invalidateQueries({ queryKey: ['policies'] });
 
     // Drawer remains mounted on its snapshot, preserves operator overrides, and warns about refresh failure.
-    const snapshotWarning = await within(dialog).findByTestId(
-      'apply-drift-policies-snapshot-warning',
-    );
-    expect(snapshotWarning).toHaveTextContent(/policy list refresh failed/i);
+    const snapshotWarning = within(dialog).getByTestId('apply-drift-policies-snapshot-warning');
+    await waitFor(() => {
+      expect(snapshotWarning).toHaveTextContent(/policy list refresh failed/i);
+    });
     expect(
       within(dialog).getByLabelText<HTMLSelectElement>(
         /^default transform for dbo\.patients\.preferred_pronouns$/i,

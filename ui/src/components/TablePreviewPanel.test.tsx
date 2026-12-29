@@ -556,17 +556,23 @@ describe('TablePreviewPanel', () => {
       'link_group "person" should include all direct identifiers',
     );
 
-    // 3. Empty filter cell keeps native <td> semantics and wraps the message in a polite status span.
+    // 3. Empty filter cell keeps native <td> semantics as plain text while a persistent polite status region outside <table> announces the empty filter state.
     const emptyCell = screen.getByTestId('table-preview-no-matching-rows');
     expect(emptyCell.tagName).toBe('TD');
     expect(emptyCell).not.toHaveAttribute('role');
     expect(emptyCell).not.toHaveAttribute('aria-live');
+    expect(emptyCell).toHaveTextContent('No cached rows match the current filter predicate.');
+    expect(within(emptyCell).queryByRole('status')).not.toBeInTheDocument();
 
-    const emptyStatus = within(emptyCell).getByRole('status');
-    expect(emptyStatus.tagName).toBe('SPAN');
+    const emptyStatus = screen
+      .getAllByRole('status')
+      .find((el) =>
+        /no cached rows match the current filter predicate\./i.test(el.textContent ?? ''),
+      );
+    expect(emptyStatus).toBeDefined();
     expect(emptyStatus).toHaveAttribute('aria-live', 'polite');
     expect(emptyStatus).toHaveAttribute('aria-atomic', 'true');
-    expect(emptyStatus).toHaveTextContent('No cached rows match the current filter predicate.');
+    expect(emptyStatus?.closest('table')).toBeNull();
   });
 
   it('wires aria-invalid and aria-describedby on the row filter input only when a filter error is active', async () => {
