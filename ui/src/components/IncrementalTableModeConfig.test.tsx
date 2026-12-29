@@ -323,7 +323,7 @@ describe('IncrementalTableModeConfig validation ARIA associations and live annou
       table_name: 'Notes',
       mode: 'incremental',
       incremental: { watermark_column: '', write_strategy: 'upsert', lookback_seconds: 300 },
-      columns: [],
+      columns: [{ column: 'note_text', action: 'keep', classification: 'public' }],
       rows: [],
     };
 
@@ -534,7 +534,7 @@ describe('IncrementalTableModeConfig validation ARIA associations and live annou
       table_name: 'patients',
       mode: 'incremental',
       incremental: defaultIncrementalConfig(catalog),
-      columns: [],
+      columns: [{ column: 'patient_id', action: 'keep', classification: 'public' }],
       rows: [],
     };
 
@@ -619,7 +619,7 @@ describe('IncrementalTableModeConfig validation ARIA associations and live annou
         write_strategy: 'upsert',
         lookback_seconds: 300,
       },
-      columns: [],
+      columns: [{ column: 'patient_id', action: 'keep', classification: 'public' }],
       rows: [],
     };
 
@@ -2115,6 +2115,188 @@ describe('IncrementalTableModeConfig WAL CDC (pgoutput) mode', () => {
     expect(safeValidation.isMissingPrimaryKeyForUpsert).toBe(false);
     expect(safeValidation.isMissingPrimaryKeyForHardDelete).toBe(false);
     expect(safeValidation.isReady).toBe(true);
+  });
+
+  it('treats primary key columns omitted from rule.columns as unusable (deny-by-default parity with compiler)', async () => {
+    const user = userEvent.setup();
+    server.use(http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])));
+
+    const compositePkCatalog: CatalogTable = {
+      id: 'tbl-tenant-orders-omitted',
+      schema_name: 'public',
+      table_name: 'tenant_orders',
+      estimated_rows: 1000,
+      estimated_bytes: 32768,
+      primary_key: ['tenant_id', 'order_id'],
+      foreign_keys: [],
+      columns: [
+        {
+          id: 'c-tenant',
+          name: 'tenant_id',
+          ordinal: 0,
+          logical_type: 'int64',
+          native_type: 'bigint',
+          nullable: false,
+          is_primary_key: true,
+          classification_label: 'public',
+        },
+        {
+          id: 'c-order',
+          name: 'order_id',
+          ordinal: 1,
+          logical_type: 'int64',
+          native_type: 'bigint',
+          nullable: false,
+          is_primary_key: true,
+          classification_label: 'public',
+        },
+        {
+          id: 'c-updated',
+          name: 'updated_at',
+          ordinal: 2,
+          logical_type: 'timestamp_microsecond',
+          native_type: 'timestamptz',
+          nullable: false,
+          is_primary_key: false,
+          classification_label: 'public',
+        },
+      ],
+    };
+
+    // 1. Single PK column omitted from rule.columns in watermark upsert mode -> invalid.
+    const singleOmittedRule: PolicyTableRule = {
+      schema_name: 'public',
+      table_name: 'tenant_orders',
+      mode: 'incremental',
+      incremental: {
+        replication_method: 'watermark',
+        watermark_column: 'updated_at',
+        write_strategy: 'upsert',
+        lookback_seconds: 300,
+      },
+      columns: [
+        { column: 'tenant_id', action: 'keep', classification: 'public' },
+        { column: 'updated_at', action: 'keep', classification: 'public' },
+      ],
+    };
+    const singleOmittedValidation = evaluateIncrementalWatermarkValidation(
+      singleOmittedRule,
+      compositePkCatalog,
+      CONFIGURED_PG_SOURCE,
+    );
+    expect(singleOmittedValidation.droppedPrimaryKeyColumns).toEqual([]);
+    expect(singleOmittedValidation.omittedPrimaryKeyColumns).toEqual(['order_id']);
+    expect(singleOmittedValidation.isMissingPrimaryKeyForUpsert).toBe(true);
+    expect(singleOmittedValidation.isReady).toBe(false);
+    expect(singleOmittedValidation.upsertPrimaryKeyError).toMatch(
+      /Primary key column "order_id" is not included in column rules/i,
+    );
+
+    const singleView = renderBoundIncrementalConfig(
+      'policy-wm-omitted-pk',
+      singleOmittedRule,
+      compositePkCatalog,
+      { sourceConnection: CONFIGURED_PG_SOURCE },
+    );
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      /Primary key column "order_id" is not included in column rules.*Append only/i,
+    );
+    await user.click(screen.getByRole('button', { name: 'Switch to Append only' }));
+    expect(singleView.onChange).toHaveBeenCalledWith(
+      expect.objectContaining({ write_strategy: 'append_only' }),
+    );
+    singleView.unmount();
+
+    // 2. All PK columns omitted in WAL CDC upsert + hard_delete -> both errors reported.
+    const allOmittedWalRule: PolicyTableRule = {
+      schema_name: 'public',
+      table_name: 'tenant_orders',
+      mode: 'incremental',
+      incremental: {
+        replication_method: 'wal_cdc',
+        watermark_column: '',
+        write_strategy: 'upsert',
+        delete_mode: 'hard_delete',
+      },
+      columns: [{ column: 'updated_at', action: 'keep', classification: 'public' }],
+    };
+    const allOmittedValidation = evaluateIncrementalWatermarkValidation(
+      allOmittedWalRule,
+      compositePkCatalog,
+      CONFIGURED_PG_SOURCE,
+    );
+    expect(allOmittedValidation.droppedPrimaryKeyColumns).toEqual([]);
+    expect(allOmittedValidation.omittedPrimaryKeyColumns).toEqual(['tenant_id', 'order_id']);
+    expect(allOmittedValidation.isMissingPrimaryKeyForUpsert).toBe(true);
+    expect(allOmittedValidation.isMissingPrimaryKeyForHardDelete).toBe(true);
+    expect(allOmittedValidation.isReady).toBe(false);
+    expect(allOmittedValidation.upsertPrimaryKeyError).toMatch(
+      /Primary key columns "tenant_id", "order_id" are not included in column rules.*Append only/i,
+    );
+    expect(allOmittedValidation.hardDeletePrimaryKeyError).toMatch(
+      /Primary key columns "tenant_id", "order_id" are not included in column rules.*Soft delete tombstone/i,
+    );
+
+    // 3. Mixed dropped + omitted composite PK -> reports both in catalog order.
+    const mixedWalRule: PolicyTableRule = {
+      ...allOmittedWalRule,
+      columns: [
+        { column: 'tenant_id', action: 'drop', classification: 'public' },
+        { column: 'updated_at', action: 'keep', classification: 'public' },
+      ],
+    };
+    const mixedValidation = evaluateIncrementalWatermarkValidation(
+      mixedWalRule,
+      compositePkCatalog,
+      CONFIGURED_PG_SOURCE,
+    );
+    expect(mixedValidation.droppedPrimaryKeyColumns).toEqual(['tenant_id']);
+    expect(mixedValidation.omittedPrimaryKeyColumns).toEqual(['order_id']);
+    expect(mixedValidation.isMissingPrimaryKeyForUpsert).toBe(true);
+    expect(mixedValidation.isMissingPrimaryKeyForHardDelete).toBe(true);
+    expect(mixedValidation.isReady).toBe(false);
+    expect(mixedValidation.upsertPrimaryKeyError).toMatch(
+      /Primary key columns "tenant_id", "order_id" are dropped or omitted from column rules.*Append only/i,
+    );
+
+    // 4. Omitted PK columns with append_only + tombstone is valid.
+    const safeOmittedWalRule: PolicyTableRule = {
+      ...allOmittedWalRule,
+      incremental: {
+        replication_method: 'wal_cdc',
+        watermark_column: '',
+        write_strategy: 'append_only',
+        delete_mode: 'tombstone',
+      },
+    };
+    const safeOmittedValidation = evaluateIncrementalWatermarkValidation(
+      safeOmittedWalRule,
+      compositePkCatalog,
+      CONFIGURED_PG_SOURCE,
+    );
+    expect(safeOmittedValidation.isMissingPrimaryKeyForUpsert).toBe(false);
+    expect(safeOmittedValidation.isMissingPrimaryKeyForHardDelete).toBe(false);
+    expect(safeOmittedValidation.isReady).toBe(true);
+
+    // 5. All PK columns included with non-drop actions (e.g. keep + tokenize) -> usable and ready.
+    const includedTransformedRule: PolicyTableRule = {
+      ...allOmittedWalRule,
+      columns: [
+        { column: 'tenant_id', action: 'keep', classification: 'public' },
+        { column: 'order_id', action: 'tokenize', classification: 'public' },
+        { column: 'updated_at', action: 'keep', classification: 'public' },
+      ],
+    };
+    const includedValidation = evaluateIncrementalWatermarkValidation(
+      includedTransformedRule,
+      compositePkCatalog,
+      CONFIGURED_PG_SOURCE,
+    );
+    expect(includedValidation.droppedPrimaryKeyColumns).toEqual([]);
+    expect(includedValidation.omittedPrimaryKeyColumns).toEqual([]);
+    expect(includedValidation.isMissingPrimaryKeyForUpsert).toBe(false);
+    expect(includedValidation.isMissingPrimaryKeyForHardDelete).toBe(false);
+    expect(includedValidation.isReady).toBe(true);
   });
 
   it('disables WAL CDC on non-PostgreSQL policies in PolicyEditorScreen and shows WAL CDC setup needed on unconfigured PostgreSQL policies', async () => {

@@ -174,6 +174,7 @@ export interface IncrementalWatermarkValidation {
   selectedClassification: ClassificationLabel | null;
   watermarkError: string | null;
   droppedPrimaryKeyColumns: readonly string[];
+  omittedPrimaryKeyColumns: readonly string[];
   isMissingPrimaryKeyForUpsert: boolean;
   isMissingPrimaryKeyForHardDelete: boolean;
   upsertPrimaryKeyError: string | null;
@@ -184,10 +185,18 @@ export interface IncrementalWatermarkValidation {
 function formatPrimaryKeyError(
   hasPrimaryKey: boolean,
   droppedPrimaryKeyColumns: readonly string[],
+  omittedPrimaryKeyColumns: readonly string[],
+  excludedPrimaryKeyColumns: readonly string[],
   fallbackOptionLabel: 'Append only' | 'Soft delete tombstone',
 ): string | null {
   if (!hasPrimaryKey) {
     return `Table has no primary key. Switch to ${fallbackOptionLabel} or declare a primary key.`;
+  }
+  const hasDropped = droppedPrimaryKeyColumns.length > 0;
+  const hasOmitted = omittedPrimaryKeyColumns.length > 0;
+  if (hasDropped && hasOmitted) {
+    const formattedNames = excludedPrimaryKeyColumns.map((col) => `"${col}"`).join(', ');
+    return `Primary key columns ${formattedNames} are dropped or omitted from column rules. Include them in column rules or switch to ${fallbackOptionLabel}.`;
   }
   if (droppedPrimaryKeyColumns.length === 1) {
     return `Primary key column "${droppedPrimaryKeyColumns[0]}" is set to Drop. Restore it in column rules or switch to ${fallbackOptionLabel}.`;
@@ -195,6 +204,13 @@ function formatPrimaryKeyError(
   if (droppedPrimaryKeyColumns.length > 1) {
     const formattedNames = droppedPrimaryKeyColumns.map((col) => `"${col}"`).join(', ');
     return `Primary key columns ${formattedNames} are set to Drop. Restore them in column rules or switch to ${fallbackOptionLabel}.`;
+  }
+  if (omittedPrimaryKeyColumns.length === 1) {
+    return `Primary key column "${omittedPrimaryKeyColumns[0]}" is not included in column rules. Include it in column rules or switch to ${fallbackOptionLabel}.`;
+  }
+  if (omittedPrimaryKeyColumns.length > 1) {
+    const formattedNames = omittedPrimaryKeyColumns.map((col) => `"${col}"`).join(', ');
+    return `Primary key columns ${formattedNames} are not included in column rules. Include them in column rules or switch to ${fallbackOptionLabel}.`;
   }
   return null;
 }
@@ -317,21 +333,43 @@ export function evaluateIncrementalWatermarkValidation(
 
   const primaryKey = catalog?.primary_key ?? [];
   const hasPrimaryKey = primaryKey.length > 0;
-  const droppedColumnNames = new Set(
-    rule.columns.filter((c) => c.action === 'drop').map((c) => c.column),
-  );
-  const droppedPrimaryKeyColumns = primaryKey.filter((pk) => droppedColumnNames.has(pk));
-  const hasUsablePrimaryKey = hasPrimaryKey && droppedPrimaryKeyColumns.length === 0;
+  const ruleActionByColumn = new Map(rule.columns.map((c) => [c.column, c.action]));
+  const droppedPrimaryKeyColumns: string[] = [];
+  const omittedPrimaryKeyColumns: string[] = [];
+  const excludedPrimaryKeyColumns: string[] = [];
+  for (const pk of primaryKey) {
+    const action = ruleActionByColumn.get(pk);
+    if (action === 'drop') {
+      droppedPrimaryKeyColumns.push(pk);
+      excludedPrimaryKeyColumns.push(pk);
+    } else if (action === undefined) {
+      omittedPrimaryKeyColumns.push(pk);
+      excludedPrimaryKeyColumns.push(pk);
+    }
+  }
+  const hasUsablePrimaryKey = hasPrimaryKey && excludedPrimaryKeyColumns.length === 0;
 
   const isMissingPrimaryKeyForUpsert = writeStrategy === 'upsert' && !hasUsablePrimaryKey;
   const isMissingPrimaryKeyForHardDelete =
     replicationMethod === 'wal_cdc' && deleteMode === 'hard_delete' && !hasUsablePrimaryKey;
 
   const upsertPrimaryKeyError = isMissingPrimaryKeyForUpsert
-    ? formatPrimaryKeyError(hasPrimaryKey, droppedPrimaryKeyColumns, 'Append only')
+    ? formatPrimaryKeyError(
+        hasPrimaryKey,
+        droppedPrimaryKeyColumns,
+        omittedPrimaryKeyColumns,
+        excludedPrimaryKeyColumns,
+        'Append only',
+      )
     : null;
   const hardDeletePrimaryKeyError = isMissingPrimaryKeyForHardDelete
-    ? formatPrimaryKeyError(hasPrimaryKey, droppedPrimaryKeyColumns, 'Soft delete tombstone')
+    ? formatPrimaryKeyError(
+        hasPrimaryKey,
+        droppedPrimaryKeyColumns,
+        omittedPrimaryKeyColumns,
+        excludedPrimaryKeyColumns,
+        'Soft delete tombstone',
+      )
     : null;
 
   return {
@@ -351,6 +389,7 @@ export function evaluateIncrementalWatermarkValidation(
     selectedClassification,
     watermarkError,
     droppedPrimaryKeyColumns,
+    omittedPrimaryKeyColumns,
     isMissingPrimaryKeyForUpsert,
     isMissingPrimaryKeyForHardDelete,
     upsertPrimaryKeyError,
