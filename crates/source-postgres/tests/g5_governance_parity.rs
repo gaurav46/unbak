@@ -437,6 +437,7 @@ async fn g5_full_governance_and_deid_parity_zero_canaries_survive() {
                             kind: FakeKind::FirstName,
                             link_group: None,
                             consistent_with: None,
+                            email_domain: None,
                         },
                     ),
                     ColumnPolicy::new(
@@ -446,6 +447,7 @@ async fn g5_full_governance_and_deid_parity_zero_canaries_survive() {
                             kind: FakeKind::LastName,
                             link_group: None,
                             consistent_with: None,
+                            email_domain: None,
                         },
                     ),
                     ColumnPolicy::new(
@@ -472,6 +474,7 @@ async fn g5_full_governance_and_deid_parity_zero_canaries_survive() {
                             kind: FakeKind::Mrn,
                             link_group: None,
                             consistent_with: None,
+                            email_domain: None,
                         },
                     ),
                     ColumnPolicy::new(
@@ -481,6 +484,7 @@ async fn g5_full_governance_and_deid_parity_zero_canaries_survive() {
                             kind: FakeKind::Email,
                             link_group: None,
                             consistent_with: None,
+                            email_domain: None,
                         },
                     ),
                     ColumnPolicy::new(

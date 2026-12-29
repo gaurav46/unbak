@@ -786,6 +786,7 @@ async fn deid_transform_covers_null_cast_empty_batch_conditional_entity_and_erro
                         kind: FakeKind::City,
                         link_group: None,
                         consistent_with: None,
+                        email_domain: None,
                     },
                 },
             ],
@@ -869,6 +870,7 @@ async fn deid_transform_covers_null_cast_empty_batch_conditional_entity_and_erro
             kind: FakeKind::City,
             link_group: None,
             consistent_with: None,
+            email_domain: None,
         },
     };
     let bad_plan = PolicyCompiler::compile(&bad_key_policy, &table, &cls).unwrap();
@@ -1341,6 +1343,7 @@ async fn linked_fake_columns_emit_coherent_identities_and_separate_groups() {
                         kind: FakeKind::FirstName,
                         link_group: Some("patient_identity".to_owned()),
                         consistent_with: None,
+                        email_domain: None,
                     },
                 ),
                 ColumnPolicy::new(
@@ -1350,6 +1353,7 @@ async fn linked_fake_columns_emit_coherent_identities_and_separate_groups() {
                         kind: FakeKind::LastName,
                         link_group: Some("patient_identity".to_owned()),
                         consistent_with: None,
+                        email_domain: None,
                     },
                 ),
                 ColumnPolicy::new(
@@ -1359,6 +1363,7 @@ async fn linked_fake_columns_emit_coherent_identities_and_separate_groups() {
                         kind: FakeKind::FullName,
                         link_group: Some("patient_identity".to_owned()),
                         consistent_with: None,
+                        email_domain: None,
                     },
                 ),
                 ColumnPolicy::new(
@@ -1368,6 +1373,7 @@ async fn linked_fake_columns_emit_coherent_identities_and_separate_groups() {
                         kind: FakeKind::Email,
                         link_group: Some("patient_identity".to_owned()),
                         consistent_with: None,
+                        email_domain: None,
                     },
                 ),
                 ColumnPolicy::new(
@@ -1377,6 +1383,7 @@ async fn linked_fake_columns_emit_coherent_identities_and_separate_groups() {
                         kind: FakeKind::FullName,
                         link_group: Some("emergency_contact".to_owned()),
                         consistent_with: None,
+                        email_domain: None,
                     },
                 ),
             ],
