@@ -41,11 +41,15 @@ Streams governed, projected, filtered snapshots from PostgreSQL using `COPY (SEL
 - **Logical replication WAL CDC decoder (`wal_cdc`):** parses PostgreSQL `pgoutput` v1 logical
   replication messages via `decode_pgoutput_message` and builds `ByteBudget`-bounded Arrow
   `RecordBatch`es via `WalCdcBatchDecoder`, attaching synthetic `CDC_VERSION_COLUMN` (`_version`)
-  and `CDC_IS_DELETED_COLUMN` (`_is_deleted`) metadata columns. Exports `WalCdcConfig`,
-  `WalPreflightReport`, `WalRunSummary`, and `WalSlotInfo` for LSN-checkpointed streaming and
-  logical replication preflight checks. The `pgoutput` wire encoders (`encode_pgoutput_relation`,
-  `encode_pgoutput_insert`, `encode_pgoutput_update`, and `encode_pgoutput_delete`) require
-  `features = ["test-support"]` (or crate unit tests).
+  and `CDC_IS_DELETED_COLUMN` (`_is_deleted`) metadata columns. `WalCdcBatchDecoder::push_message`
+  decodes borrowed wire slices via `TupleColSpan` and `BorrowedTupleColumn` into reusable scratch
+  buffers and Arrow builders to avoid per-row heap allocations. Exports `WalCdcConfig`,
+  `WalPreflightReport` (whose `validate` method quotes publication names with
+  `crate::query::quote_ident` in `CREATE PUBLICATION` remediation hints), `WalRunSummary`, and
+  `WalSlotInfo` for LSN-checkpointed streaming and logical replication preflight checks. The
+  `pgoutput` wire encoders (`encode_pgoutput_relation`, `encode_pgoutput_insert`,
+  `encode_pgoutput_update`, and `encode_pgoutput_delete`) require `features = ["test-support"]`
+  (or crate unit tests).
 
 ## Cargo Features
 

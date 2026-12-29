@@ -32,6 +32,7 @@ import {
   getConsistentWithFromParams,
   inspectRegexPattern,
   normalizeRowOverride,
+  parseTemporalLiteral,
   stripConsistentWithFromParams,
 } from '../lib/transformParams';
 import type {
@@ -15155,10 +15156,22 @@ function mockTransformSamples(
           if (inferredKind === 'full_name') {
             return { input, output: `${first} ${last}` };
           }
+          const emailDomain = params?.email_domain?.trim().toLowerCase() || 'synthetic.invalid';
           if (inferredKind === 'email') {
             return {
               input,
-              output: `${first.toLowerCase()}.${last.toLowerCase()}.${hex.slice(8, 12)}@synthetic.invalid`,
+              output: `${first.toLowerCase()}.${last.toLowerCase()}.${hex.slice(8, 12)}@${emailDomain}`,
+            };
+          }
+          if (inferredKind === 'unique_email') {
+            const uuidHex = deterministicHex(
+              `unique-email|${policyId}|${keyName}|${entityType}|${linkGroup}|${idx}`,
+              32,
+            );
+            const uuid = `${uuidHex.slice(0, 8)}-${uuidHex.slice(8, 12)}-4${uuidHex.slice(13, 16)}-8${uuidHex.slice(17, 20)}-${uuidHex.slice(20, 32)}`;
+            return {
+              input,
+              output: `${uuid}@${emailDomain}`,
             };
           }
           if (inferredKind === 'phone') {
@@ -15196,8 +15209,17 @@ function mockTransformSamples(
         if (kind === 'full_name') {
           return { input, output: fakeNames[(num + idx) % fakeNames.length] ?? 'Avery Chen' };
         }
+        const emailDomain = params?.email_domain?.trim().toLowerCase() || 'synthetic.invalid';
         if (kind === 'email') {
-          return { input, output: `user.${hex.slice(0, 6)}@synthetic.invalid` };
+          return { input, output: `user.${hex.slice(0, 6)}@${emailDomain}` };
+        }
+        if (kind === 'unique_email') {
+          const uuidHex = deterministicHex(
+            `unique-email|${policyId}|${keyName}|${entityType}|${column}|${input}`,
+            32,
+          );
+          const uuid = `${uuidHex.slice(0, 8)}-${uuidHex.slice(8, 12)}-4${uuidHex.slice(13, 16)}-8${uuidHex.slice(17, 20)}-${uuidHex.slice(20, 32)}`;
+          return { input, output: `${uuid}@${emailDomain}` };
         }
         if (kind === 'phone') {
           return { input, output: `555-01${String(num % 100).padStart(2, '0')}` };
@@ -15817,6 +15839,39 @@ function mockTransformSamples(
         const decimals = input.includes('.') ? (input.split('.')[1]?.length ?? 2) : 0;
         const formatted = decimals > 0 ? rawVal.toFixed(decimals) : String(Math.floor(rawVal));
         return { input, output: formatted };
+      }
+      case 'random_timestamp': {
+        const startLit = parseTemporalLiteral(params?.start_timestamp ?? '');
+        const endLit = parseTemporalLiteral(params?.end_timestamp ?? '');
+        if (
+          !startLit ||
+          !endLit ||
+          startLit.kind !== endLit.kind ||
+          startLit.value >= endLit.value
+        ) {
+          return { input, output: null };
+        }
+        const consistent = Boolean(params?.consistent);
+        const seed = consistent
+          ? `${policyId}|${keyName}|${tableRef}|${column}|${input}`
+          : `${policyId}|${tableRef}|${column}|${input}|row-${idx}`;
+        const hashBig = BigInt(`0x${deterministicHex(seed, 16)}`);
+        const span = endLit.value - startLit.value;
+        const sampled = startLit.value + (hashBig % span);
+        if (startLit.kind === 'date') {
+          const dt = new Date(Number(sampled) * 86_400_000);
+          return { input, output: dt.toISOString().slice(0, 10) };
+        }
+        if (startLit.kind === 'time') {
+          const totalSecs = Number(sampled / 1_000_000_000n);
+          const hh = String(Math.floor(totalSecs / 3600)).padStart(2, '0');
+          const mm = String(Math.floor((totalSecs % 3600) / 60)).padStart(2, '0');
+          const ss = String(totalSecs % 60).padStart(2, '0');
+          return { input, output: `${hh}:${mm}:${ss}` };
+        }
+        const ms = Number(sampled / 1_000_000n);
+        const dt = new Date(ms);
+        return { input, output: dt.toISOString().replace('.000Z', 'Z') };
       }
       case 'find_and_replace': {
         const find = params?.find ?? '';

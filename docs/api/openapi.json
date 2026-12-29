@@ -1358,6 +1358,7 @@
           "custom_categorical",
           "sequential_integer",
           "random_number",
+          "random_timestamp",
           "template",
           "algebraic",
           "cross_table_sum",
@@ -3618,6 +3619,7 @@
           "last_name",
           "full_name",
           "email",
+          "unique_email",
           "phone",
           "address",
           "mrn",
@@ -10945,6 +10947,21 @@
               "null"
             ]
           },
+          "email_domain": {
+            "maxLength": 253,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "end_timestamp": {
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "epsilon": {
             "maximum": 10.0,
             "minimum": 0.1,
@@ -11271,6 +11288,13 @@
             "format": "int64",
             "type": [
               "integer",
+              "null"
+            ]
+          },
+          "start_timestamp": {
+            "minLength": 1,
+            "type": [
+              "string",
               "null"
             ]
           },
