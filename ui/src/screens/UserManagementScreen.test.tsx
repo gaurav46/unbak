@@ -3352,4 +3352,54 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     expect(announcer).toHaveTextContent(/showing \d+ of \d+ users\./i);
     expect(searchInput).toHaveFocus();
   });
+
+  it('exposes permission override reasons via keyboard-accessible DetailPopover triggers', async () => {
+    server.use(
+      http.get(`${API_BASE}/users`, () =>
+        HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8001-000000000099',
+            username: 'override.user',
+            display_name: 'Override User',
+            email: null,
+            roles: ['viewer'],
+            permission_overrides: [
+              {
+                permission: 'samples:unmask',
+                effect: 'grant',
+                reason: 'Temporary clinical QA audit window',
+              },
+            ],
+            permissions: ['catalog:read', 'samples:unmask'],
+            active: true,
+            active_sessions: 1,
+            created_at: '2026-04-01T00:00:00Z',
+          },
+        ]),
+      ),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'users');
+
+    const userCard = await screen.findByRole('article', { name: /user override\.user/i });
+    const overrideBtn = within(userCard).getByRole('button', { name: /\+samples:unmask/i });
+    expect(overrideBtn).not.toHaveAttribute('title');
+    expect(overrideBtn).toHaveAttribute('aria-expanded', 'false');
+
+    overrideBtn.focus();
+    await user.keyboard('{Enter}');
+    const dialog = screen.getByRole('dialog', {
+      name: /permission override details for samples:unmask on override\.user/i,
+    });
+    expect(dialog).toHaveTextContent('Temporary clinical QA audit window');
+
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('dialog', {
+        name: /permission override details for samples:unmask on override\.user/i,
+      }),
+    ).not.toBeInTheDocument();
+    expect(overrideBtn).toHaveFocus();
+  });
 });

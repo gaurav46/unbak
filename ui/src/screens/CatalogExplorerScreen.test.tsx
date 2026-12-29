@@ -251,6 +251,22 @@ describe('CatalogExplorerScreen and SnapshotPicker', () => {
     expect(within(patientRowCells[5]!).queryByRole('button')).not.toBeInTheDocument();
     expect(patientRowCells[5]).toHaveTextContent('—');
 
+    // Keyboard open/dismiss of the Column name popover.
+    const columnNameButton = within(table).getByRole('button', { name: /^org_node$/i });
+    expect(columnNameButton).not.toHaveAttribute('title');
+    expect(columnNameButton).toHaveAttribute('aria-expanded', 'false');
+    columnNameButton.focus();
+    await user.keyboard('{Enter}');
+    expect(columnNameButton).toHaveAttribute('aria-expanded', 'true');
+    const columnNameDialog = screen.getByRole('dialog', { name: /^column name org_node$/i });
+    expect(columnNameDialog).toHaveTextContent('Column name');
+    expect(columnNameDialog).toHaveTextContent('org_node');
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('dialog', { name: /^column name org_node$/i }),
+    ).not.toBeInTheDocument();
+    expect(columnNameButton).toHaveFocus();
+
     // Keyboard open/dismiss of the Unsupported badge popover.
     const unsupportedButton = within(table).getByRole('button', { name: /^unsupported$/i });
     expect(unsupportedButton).toHaveAttribute('aria-expanded', 'false');

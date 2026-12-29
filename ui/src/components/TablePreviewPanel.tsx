@@ -21,6 +21,7 @@ import type {
 } from '../api/types';
 import { useSession } from '../context/SessionContext';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
+import { DetailPopover } from './DetailPopover';
 import {
   ActionButton,
   ClearableTextInput,
@@ -457,13 +458,15 @@ export function TablePreviewPanel({
                 Unmask samples
               </OutlinedButton>
             ) : (
-              <span
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs text-slate-500"
-                title="Requires samples:unmask permission"
+              <DetailPopover
+                heading="Masked samples"
+                content="Requires samples:unmask permission"
+                ariaLabel="Masked samples permission details"
+                triggerClassName="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs text-slate-500 hover:bg-slate-100 hover:text-slate-700 cursor-pointer"
               >
                 <Lock className="h-3.5 w-3.5" aria-hidden="true" />
                 Masked samples
-              </span>
+              </DetailPopover>
             )}
           </div>
         </div>

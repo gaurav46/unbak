@@ -3422,6 +3422,7 @@ const RunsHistorySection = memo(function RunsHistorySection({
   );
 
   const runDetailRef = useRef<HTMLDivElement | null>(null);
+  const runHistoryScrollRef = useRef<HTMLDivElement | null>(null);
   const lastScrolledExternalSeqRef = useRef(0);
 
   const [runsOffset, setRunsOffset] = useState(0);
@@ -3862,7 +3863,7 @@ const RunsHistorySection = memo(function RunsHistorySection({
           }
         >
           <div className="rounded-xl border border-slate-200 bg-white shadow-xs overflow-hidden print:hidden">
-            <ScrollableRegion ariaLabel="Run history table">
+            <ScrollableRegion ref={runHistoryScrollRef} ariaLabel="Run history table">
               <table className="min-w-full text-left text-xs" aria-label="Run history">
                 <thead className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-600">
                   <tr>
@@ -3955,18 +3956,22 @@ const RunsHistorySection = memo(function RunsHistorySection({
                             {(() => {
                               const scopeLabel = formatRunTableScope(run);
                               if (!scopeLabel) return null;
+                              const scopeContent = run.selected_tables?.length
+                                ? run.selected_tables.join(', ')
+                                : scopeLabel;
                               return (
-                                <span
-                                  data-testid={`run-scope-badge-${run.id}`}
-                                  title={
-                                    run.selected_tables?.length
-                                      ? `Selective run: ${run.selected_tables.join(', ')}`
-                                      : undefined
-                                  }
-                                  className="inline-flex items-center rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 font-sans text-[11px] font-medium text-indigo-800"
+                                <DetailPopover
+                                  heading="Selective run"
+                                  content={scopeContent}
+                                  ariaLabel={`Selective run tables for run ${run.id}`}
+                                  triggerTestId={`run-scope-badge-${run.id}`}
+                                  contentMonospace={Boolean(run.selected_tables?.length)}
+                                  scrollContainerRef={runHistoryScrollRef}
+                                  resetKey={`${runsOffset}|${pipelineFilter}|${statusFilter}|${startDate}|${endDate}|${submittedLookupId ?? ''}`}
+                                  triggerClassName="inline-flex items-center rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 font-sans text-[11px] font-medium text-indigo-800 hover:bg-indigo-100 cursor-pointer"
                                 >
                                   {scopeLabel}
-                                </span>
+                                </DetailPopover>
                               );
                             })()}
                           </div>
@@ -3975,13 +3980,17 @@ const RunsHistorySection = memo(function RunsHistorySection({
                           <div className="flex flex-col items-start gap-0.5">
                             <RunStatusBadge status={run.status} />
                             {run.status === 'failed' && run.failure_reason && (
-                              <span
-                                data-testid={`run-failure-reason-${run.id}`}
-                                title={run.failure_reason}
-                                className="max-w-[240px] truncate text-[11px] text-rose-700"
+                              <DetailPopover
+                                heading="Failure reason"
+                                content={run.failure_reason}
+                                ariaLabel={`Failure reason for run ${run.id}`}
+                                triggerTestId={`run-failure-reason-${run.id}`}
+                                scrollContainerRef={runHistoryScrollRef}
+                                resetKey={`${runsOffset}|${pipelineFilter}|${statusFilter}|${startDate}|${endDate}|${submittedLookupId ?? ''}`}
+                                triggerClassName="block max-w-[240px] truncate rounded-xs text-left text-[11px] text-rose-700 hover:text-rose-900 cursor-pointer"
                               >
                                 {run.failure_reason}
-                              </span>
+                              </DetailPopover>
                             )}
                           </div>
                         </td>
@@ -11010,24 +11019,29 @@ function RunDetail({
             </span>
             <RunStatusBadge status={run.status} />
             {diagnosticEnabled && (
-              <span
-                data-testid="run-detail-diagnostic-badge"
-                title={
+              <DetailPopover
+                heading={
+                  diagnosticExpired ? 'Diagnostic logging expired' : 'Diagnostic logging enabled'
+                }
+                content={
                   run.diagnostic_reason
                     ? `Diagnostic logging reason: ${run.diagnostic_reason}`
                     : diagnosticExpired
                       ? 'Diagnostic logs expired after 24-hour retention window'
                       : 'Diagnostic logging enabled (24-hour TTL)'
                 }
-                className={
+                ariaLabel={`Diagnostic logging details for run ${run.id}`}
+                triggerTestId="run-detail-diagnostic-badge"
+                resetKey={run.id}
+                triggerClassName={
                   diagnosticExpired
-                    ? 'inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-[11px] font-medium text-amber-900'
-                    : 'inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-medium text-emerald-800'
+                    ? 'inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-[11px] font-medium text-amber-900 hover:bg-amber-100 cursor-pointer'
+                    : 'inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-medium text-emerald-800 hover:bg-emerald-100 cursor-pointer'
                 }
               >
                 <ShieldCheck className="h-3 w-3 shrink-0" aria-hidden="true" />
                 {diagnosticExpired ? 'Diagnostic Expired' : 'Diagnostic Enabled'}
-              </span>
+              </DetailPopover>
             )}
             {run.clear_only && (
               <span
@@ -11040,18 +11054,21 @@ function RunDetail({
             {(() => {
               const scopeLabel = formatRunTableScope(run);
               if (!scopeLabel) return null;
+              const scopeContent = run.selected_tables?.length
+                ? run.selected_tables.join(', ')
+                : scopeLabel;
               return (
-                <span
-                  data-testid="run-detail-scope-badge"
-                  title={
-                    run.selected_tables?.length
-                      ? `Selective run: ${run.selected_tables.join(', ')}`
-                      : undefined
-                  }
-                  className="inline-flex items-center rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-[11px] font-medium text-indigo-800"
+                <DetailPopover
+                  heading="Selective run"
+                  content={scopeContent}
+                  ariaLabel={`Selective run tables for run ${run.id}`}
+                  triggerTestId="run-detail-scope-badge"
+                  contentMonospace={Boolean(run.selected_tables?.length)}
+                  resetKey={run.id}
+                  triggerClassName="inline-flex items-center rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-[11px] font-medium text-indigo-800 hover:bg-indigo-100 cursor-pointer"
                 >
                   {scopeLabel}
-                </span>
+                </DetailPopover>
               );
             })()}
             <OutlinedButton onClick={() => onCopyId(run.id)} size="sm">

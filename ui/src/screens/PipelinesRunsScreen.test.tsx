@@ -9339,9 +9339,28 @@ describe('PipelinesRunsScreen', () => {
 
     // The newly started selective run should show a compact scope badge in Run Details and Run History.
     const detailBadge = await screen.findByTestId('run-detail-scope-badge');
+    expect(detailBadge.tagName).toBe('BUTTON');
+    expect(detailBadge).not.toHaveAttribute('title');
     expect(detailBadge.textContent).toBe('1 of 2 tables');
+    detailBadge.focus();
+    await user.keyboard('{Enter}');
+    expect(screen.getByRole('dialog', { name: /selective run tables for run/i })).toHaveTextContent(
+      'dbo.Patients',
+    );
+    await user.keyboard('{Escape}');
+    expect(detailBadge).toHaveFocus();
+
     const historyBadge = await screen.findByTestId(`run-scope-badge-${selectiveRunId}`);
+    expect(historyBadge.tagName).toBe('BUTTON');
+    expect(historyBadge).not.toHaveAttribute('title');
     expect(historyBadge.textContent).toBe('1 of 2 tables');
+    historyBadge.focus();
+    await user.keyboard(' ');
+    expect(screen.getByRole('dialog', { name: /selective run tables for run/i })).toHaveTextContent(
+      'dbo.Patients',
+    );
+    await user.keyboard('{Escape}');
+    expect(historyBadge).toHaveFocus();
   });
 
   it('uses shared Switch with high-contrast Material 3 classes for Pre-run schema check across create, edit, and clone forms', async () => {
@@ -14790,7 +14809,17 @@ describe('PipelinesRunsScreen', () => {
 
     renderAppAs('riley.operator', 'pipelines');
     const rowReason = await screen.findByTestId(`run-failure-reason-${timedOutRunId}`);
+    expect(rowReason.tagName).toBe('BUTTON');
+    expect(rowReason).not.toHaveAttribute('title');
     expect(rowReason).toHaveTextContent('Run timed out after exceeding 3600s execution timeout');
+
+    rowReason.focus();
+    await user.keyboard('{Enter}');
+    expect(screen.getByRole('dialog', { name: /failure reason for run/i })).toHaveTextContent(
+      'Run timed out after exceeding 3600s execution timeout',
+    );
+    await user.keyboard('{Escape}');
+    expect(rowReason).toHaveFocus();
 
     await user.click(rowReason);
     const detailReason = await screen.findByTestId('run-detail-failure-reason');

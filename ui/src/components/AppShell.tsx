@@ -25,6 +25,7 @@ import { Suspense, useEffect, useLayoutEffect, useRef, useState, type ReactNode 
 import { useSchemaChangesSummary, useSystemStatus } from '../api/shellHooks';
 import { COMMAND_PALETTE_DIALOG_ID } from './commandPaletteConstants';
 import { CountBadge } from './CountBadge';
+import { DetailPopover } from './DetailPopover';
 import { DialogErrorBoundary } from './DialogErrorBoundary';
 import { LiveStatusRegion } from './LiveStatusRegion';
 import { hasOpenModalDialog, ModalDialog } from './ModalDialog';
@@ -480,52 +481,64 @@ export function AppShell({
     </nav>
   );
 
-  const renderStatusFooter = (includeTestIds: boolean) => (
-    <div className="pt-3 border-t border-slate-200 flex flex-col gap-1.5">
-      <div
-        className="flex items-center gap-2 px-3 py-1 text-xs font-medium text-on-surface-variant"
-        title="Deny-by-default is active: server-enforced RBAC and four-eyes approval"
-      >
-        <Lock className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
-        <span>Deny-by-default</span>
-      </div>
-      {isEphemeralStorage && (
-        <div
-          data-testid={includeTestIds ? 'rail-storage-mode-indicator' : undefined}
-          className="flex items-center gap-2 px-3 py-1 text-xs font-medium text-amber-700"
-          title="Temporary storage mode: connections, policies, and keys clear when the server restarts."
+  const renderStatusFooter = (includeTestIds: boolean) => {
+    const statusPopoverResetKey = `${activeScreen}:${String(navDrawerOpen)}`;
+    return (
+      <div className="pt-3 border-t border-slate-200 flex flex-col gap-1.5">
+        <DetailPopover
+          heading="Deny-by-default"
+          content="Deny-by-default is active: server-enforced RBAC and four-eyes approval"
+          ariaLabel="Deny-by-default details"
+          resetKey={statusPopoverResetKey}
+          triggerClassName="w-full flex items-center gap-2 rounded-lg px-3 py-1 text-left text-xs font-medium text-on-surface-variant hover:bg-surface-container cursor-pointer"
         >
-          <Database className="h-3.5 w-3.5 shrink-0 text-amber-600" aria-hidden="true" />
-          <span>In-memory</span>
-        </div>
-      )}
-      {hasSystemStatus && (
-        <div
-          data-testid={includeTestIds ? 'rail-worker-fleet-indicator' : undefined}
-          className={`flex items-center gap-2 px-3 py-1 text-xs font-medium ${
-            workerFleetStatus === 'healthy' && activeWorkersCount > 0
-              ? 'text-emerald-700'
-              : 'text-amber-700'
-          }`}
-          title={
-            activeWorkersCount > 0
-              ? `${activeWorkersCount} active unbak-worker ${activeWorkersCount === 1 ? 'instance' : 'instances'} online`
-              : 'No active unbak-worker instances online'
-          }
-        >
-          <Server
-            className={`h-3.5 w-3.5 shrink-0 ${
+          <Lock className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
+          <span>Deny-by-default</span>
+        </DetailPopover>
+        {isEphemeralStorage && (
+          <DetailPopover
+            heading="Temporary storage mode"
+            content="Temporary storage mode: connections, policies, and keys clear when the server restarts."
+            ariaLabel="Storage mode details"
+            triggerTestId={includeTestIds ? 'rail-storage-mode-indicator' : undefined}
+            resetKey={statusPopoverResetKey}
+            triggerClassName="w-full flex items-center gap-2 rounded-lg px-3 py-1 text-left text-xs font-medium text-amber-700 hover:bg-amber-50 cursor-pointer"
+          >
+            <Database className="h-3.5 w-3.5 shrink-0 text-amber-600" aria-hidden="true" />
+            <span>In-memory</span>
+          </DetailPopover>
+        )}
+        {hasSystemStatus && (
+          <DetailPopover
+            heading="Worker fleet status"
+            content={
+              activeWorkersCount > 0
+                ? `${activeWorkersCount} active unbak-worker ${activeWorkersCount === 1 ? 'instance' : 'instances'} online`
+                : 'No active unbak-worker instances online'
+            }
+            ariaLabel="Worker fleet status details"
+            triggerTestId={includeTestIds ? 'rail-worker-fleet-indicator' : undefined}
+            resetKey={statusPopoverResetKey}
+            triggerClassName={`w-full flex items-center gap-2 rounded-lg px-3 py-1 text-left text-xs font-medium cursor-pointer ${
               workerFleetStatus === 'healthy' && activeWorkersCount > 0
-                ? 'text-emerald-600'
-                : 'text-amber-600'
+                ? 'text-emerald-700 hover:bg-emerald-50'
+                : 'text-amber-700 hover:bg-amber-50'
             }`}
-            aria-hidden="true"
-          />
-          <span>{activeWorkersCount === 1 ? '1 worker' : `${activeWorkersCount} workers`}</span>
-        </div>
-      )}
-    </div>
-  );
+          >
+            <Server
+              className={`h-3.5 w-3.5 shrink-0 ${
+                workerFleetStatus === 'healthy' && activeWorkersCount > 0
+                  ? 'text-emerald-600'
+                  : 'text-amber-600'
+              }`}
+              aria-hidden="true"
+            />
+            <span>{activeWorkersCount === 1 ? '1 worker' : `${activeWorkersCount} workers`}</span>
+          </DetailPopover>
+        )}
+      </div>
+    );
+  };
 
   return (
     <div className="min-h-screen bg-surface text-on-surface flex flex-col lg:flex-row">

@@ -1,7 +1,8 @@
 import { fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DetailPopover } from './DetailPopover';
+import { ModalDialog } from './ModalDialog';
 
 describe('DetailPopover', () => {
   afterEach(() => {
@@ -189,6 +190,68 @@ describe('DetailPopover', () => {
     expect(
       screen.queryByRole('dialog', { name: 'All schedules for demo-pipeline' }),
     ).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+  });
+
+  it('applies focus-ring-visible by default and supports optional contentMonospace formatting', async () => {
+    const user = userEvent.setup();
+    render(
+      <DetailPopover
+        heading="External reference"
+        content="00000000-0000-4000-8014-000000000901"
+        ariaLabel="External reference details"
+        contentMonospace
+      >
+        00000000…0901
+      </DetailPopover>,
+    );
+
+    const trigger = screen.getByRole('button', { name: '00000000…0901' });
+    expect(trigger).toHaveClass('focus-ring-visible');
+
+    trigger.focus();
+    await user.keyboard('{Enter}');
+    const dialog = screen.getByRole('dialog', { name: 'External reference details' });
+    expect(dialog).toHaveClass('z-[70]');
+    const contentEl = dialog.querySelector('.font-mono');
+    expect(contentEl).not.toBeNull();
+    expect(contentEl).toHaveTextContent('00000000-0000-4000-8014-000000000901');
+  });
+
+  it('keeps popover open when moving pointer into popover and dismisses only the popover on Escape inside a ModalDialog', async () => {
+    const user = userEvent.setup();
+    const onModalClose = vi.fn();
+    render(
+      <ModalDialog open onClose={onModalClose} labelledBy="drawer-title">
+        <h2 id="drawer-title">Drawer</h2>
+        <DetailPopover
+          heading="Temporary storage mode"
+          content="Data clears on restart"
+          ariaLabel="Storage mode details"
+        >
+          In-memory
+        </DetailPopover>
+      </ModalDialog>,
+    );
+
+    const trigger = screen.getByRole('button', { name: 'In-memory' });
+    await user.hover(trigger);
+    const popover = screen.getByRole('dialog', { name: 'Storage mode details' });
+    await user.hover(popover);
+    expect(popover).toBeInTheDocument();
+
+    // Pressing Escape dismisses the popover without closing the enclosing ModalDialog.
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog', { name: 'Storage mode details' })).not.toBeInTheDocument();
+    expect(onModalClose).not.toHaveBeenCalled();
+
+    // Opening via keyboard and pressing Escape restores focus to trigger while keeping ModalDialog open.
+    trigger.focus();
+    await user.keyboard('{Enter}');
+    expect(screen.getByRole('dialog', { name: 'Storage mode details' })).toBeInTheDocument();
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog', { name: 'Storage mode details' })).not.toBeInTheDocument();
+    expect(onModalClose).not.toHaveBeenCalled();
     expect(trigger).toHaveFocus();
   });
 });
