@@ -30,11 +30,11 @@ use unbak_deid::{
 };
 use unbak_keys::{EnvelopeKeyProvider, FileKekProvider};
 use unbak_policy::{
-    AlgebraicNullPolicy, ClassificationLabel, ColumnPolicy, ColumnRule, CustomCategoryValue,
-    DivisionByZeroBehavior, EntityBinding, EntityType, EnvironmentTag, FakeKind, FiniteF64,
-    GeneralizeMode, NoMatchFallback, NoiseMode, NullReferenceBehavior, ParseErrorFallback,
-    PathMaskRule, PolicyCompiler, PolicySpec, PolicyState, RegexMaskRule, RowPredicate, RowRule,
-    TablePolicy,
+    AlgebraicNullPolicy, ClassificationLabel, ColumnPolicy, ColumnRule, CsvIndexMaskRule,
+    CustomCategoryValue, DivisionByZeroBehavior, EntityBinding, EntityType, EnvironmentTag,
+    FakeKind, FiniteF64, GeneralizeMode, NoMatchFallback, NoiseMode, NullReferenceBehavior,
+    ParseErrorFallback, PathMaskRule, PolicyCompiler, PolicySpec, PolicyState, RegexMaskRule,
+    RowPredicate, RowRule, TablePolicy,
 };
 use unbak_types::{LogicalType, NativeType};
 
@@ -4015,7 +4015,8 @@ async fn run_continuous_benches(keys: &EnvelopeKeyProvider) {
     ] {
         let mut t = build_continuous_transform(meta, keys, partitioned, consistent).await;
         t.profile_batch(batch).expect("profile continuous");
-        t.finalize_profiles().expect("finalize continuous");
+        t.finalize_continuous_profiles()
+            .expect("finalize continuous");
         bench_scenario(label, &t, batch);
     }
 }
