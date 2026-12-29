@@ -67,6 +67,7 @@ pub enum SecretStorageBackend {
     /// Azure Key Vault referenced by secret URL or `<vault>/<secret>[/<version>]`.
     AzureKeyVault,
     /// `HashiCorp` Vault KV engine referenced by `<mount>/<path>[#<field>]`.
+    #[serde(rename = "hashicorp_vault")]
     HashiCorpVault,
 }
 
