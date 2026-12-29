@@ -617,8 +617,17 @@ describe('PolicyEditorScreen', () => {
     expect(within(conflictAlert).queryByRole('button')).not.toBeInTheDocument();
     expect(screen.getByText(/exclude when facility_code = 'LOCAL01'/i)).toBeInTheDocument();
 
-    await user.click(within(banner).getByRole('button', { name: /compare changes/i }));
+    const compareBtn = within(banner).getByRole('button', { name: /compare changes/i });
+    expect(compareBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(compareBtn).not.toHaveAttribute('aria-controls');
+
+    await user.click(compareBtn);
     const diff = screen.getByTestId('policy-conflict-diff');
+    expect(diff.id).toBeTruthy();
+    expect(within(banner).getByRole('button', { name: /hide comparison/i })).toHaveAttribute(
+      'aria-controls',
+      diff.id,
+    );
     expect(diff).toHaveTextContent(/exclude when facility_code = 'LOCAL01'/i);
 
     // Save my edits as v5 resolves conflict, reuses the persistent status node, and clears unsaved badge.
@@ -4730,20 +4739,36 @@ describe('PolicyEditorScreen', () => {
     await within(tableList).findByRole('button', { name: 'registry.WideClinicalRegistry' });
 
     // Schema headers sorted alphabetically with matching table counts.
+    const filteredTablesRegion = within(tableList).getByRole('region', {
+      name: /filtered tables/i,
+    });
+    const virtualizedUl = within(filteredTablesRegion).getByRole('list');
+    expect(virtualizedUl.id).toBeTruthy();
+
     const dboCollapseBtn = within(tableList).getByRole('button', { name: /collapse schema dbo/i });
+    const dboNameBtn = within(tableList).getByRole('button', { name: 'dbo' });
     const registryCollapseBtn = within(tableList).getByRole('button', {
       name: /collapse schema registry/i,
     });
+    const registryNameBtn = within(tableList).getByRole('button', { name: 'registry' });
     expect(dboCollapseBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(dboCollapseBtn).toHaveAttribute('aria-controls', virtualizedUl.id);
+    expect(dboNameBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(dboNameBtn).toHaveAttribute('aria-controls', virtualizedUl.id);
     expect(registryCollapseBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(registryCollapseBtn).toHaveAttribute('aria-controls', virtualizedUl.id);
+    expect(registryNameBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(registryNameBtn).toHaveAttribute('aria-controls', virtualizedUl.id);
     expect(within(tableList).getByText('3 tables')).toBeInTheDocument();
     expect(within(tableList).getByText('1 table')).toBeInTheDocument();
 
     // Collapse dbo schema hides its rows while keeping registry visible.
     await user.click(dboCollapseBtn);
-    expect(within(tableList).getByRole('button', { name: /expand schema dbo/i })).toHaveAttribute(
-      'aria-expanded',
-      'false',
+    const dboExpandBtn = within(tableList).getByRole('button', { name: /expand schema dbo/i });
+    expect(dboExpandBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(dboExpandBtn).not.toHaveAttribute('aria-controls');
+    expect(within(tableList).getByRole('button', { name: 'dbo' })).not.toHaveAttribute(
+      'aria-controls',
     );
     expect(
       within(tableList).queryByRole('button', { name: 'dbo.Patients' }),
@@ -4753,7 +4778,15 @@ describe('PolicyEditorScreen', () => {
     ).toBeInTheDocument();
 
     // Expand dbo schema again.
-    await user.click(within(tableList).getByRole('button', { name: /expand schema dbo/i }));
+    await user.click(dboExpandBtn);
+    expect(within(tableList).getByRole('button', { name: /collapse schema dbo/i })).toHaveAttribute(
+      'aria-controls',
+      virtualizedUl.id,
+    );
+    expect(within(tableList).getByRole('button', { name: 'dbo' })).toHaveAttribute(
+      'aria-controls',
+      virtualizedUl.id,
+    );
     expect(within(tableList).getByRole('button', { name: 'dbo.Patients' })).toBeInTheDocument();
 
     // Tri-state schema checkbox: selecting one row marks schema indeterminate, schema click selects all, second click clears all.

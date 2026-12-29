@@ -3352,4 +3352,68 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     expect(announcer).toHaveTextContent(/showing \d+ of \d+ users\./i);
     expect(searchInput).toHaveFocus();
   });
+
+  it('soft-disables Delete role with a focusable aria-describedby reason when a custom role has assigned users', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'users');
+
+    await screen.findByText('Casey Morales');
+    await user.click(screen.getByRole('tab', { name: /roles & permissions/i }));
+    await screen.findByText(/role definitions & permission matrix/i);
+
+    // Create a custom role, then assign it to an existing user so user_count > 0.
+    await user.click(screen.getByRole('button', { name: /new custom role/i }));
+    const createRoleForm = screen.getByRole('form', { name: /create custom role/i });
+    await user.type(within(createRoleForm).getByLabelText(/role slug/i), 'assigned_auditor');
+    await user.type(within(createRoleForm).getByLabelText(/display name/i), 'Assigned Auditor');
+    await user.click(within(createRoleForm).getByRole('button', { name: /^create role$/i }));
+
+    const unassignedEditor = await screen.findByRole('form', {
+      name: /edit role assigned_auditor/i,
+    });
+    const enabledDeleteBtn = within(unassignedEditor).getByRole('button', { name: /delete role/i });
+    expect(enabledDeleteBtn).not.toHaveAttribute('aria-disabled');
+    expect(enabledDeleteBtn).toHaveAttribute('title', 'Delete custom role');
+
+    // Assign assigned_auditor to alex.steward on the Users tab.
+    await user.click(screen.getByRole('tab', { name: /^users$/i }));
+    const alexCard = await screen.findByRole('article', { name: /user alex\.steward/i });
+    await user.click(within(alexCard).getByRole('button', { name: /edit access/i }));
+    const alexForm = within(alexCard).getByRole('form', {
+      name: /edit access for alex\.steward/i,
+    });
+    await user.click(within(alexForm).getByRole('checkbox', { name: /assigned auditor/i }));
+    await user.click(within(alexForm).getByRole('button', { name: /^save user access$/i }));
+    await screen.findByText(/updated access for alex\.steward/i);
+
+    // Return to Roles & Permissions and select the assigned custom role.
+    await user.click(screen.getByRole('tab', { name: /roles & permissions/i }));
+    const roleList = await screen.findByLabelText(/role list/i);
+    await user.click(within(roleList).getByRole('button', { name: /assigned auditor/i }));
+
+    const assignedEditor = await screen.findByRole('form', {
+      name: /edit role assigned_auditor/i,
+    });
+    const guardedDeleteBtn = within(assignedEditor).getByRole('button', { name: /delete role/i });
+    expect(guardedDeleteBtn).not.toBeDisabled();
+    expect(guardedDeleteBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(guardedDeleteBtn).toHaveAttribute('aria-describedby');
+    expect(guardedDeleteBtn).toHaveAccessibleDescription(
+      'Reassign users from this role before deleting',
+    );
+    act(() => {
+      guardedDeleteBtn.focus();
+    });
+    expect(guardedDeleteBtn).toHaveFocus();
+    expect(screen.getByRole('tooltip')).toHaveTextContent(
+      'Reassign users from this role before deleting',
+    );
+
+    await user.click(guardedDeleteBtn);
+    expect(
+      within(assignedEditor).queryByRole('group', {
+        name: /confirm delete role assigned_auditor/i,
+      }),
+    ).not.toBeInTheDocument();
+  });
 });
