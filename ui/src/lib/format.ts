@@ -41,6 +41,17 @@ export function formatQualifiedTableName(schemaName: string, tableName: string):
   return schemaName ? `${schemaName}.${tableName}` : tableName;
 }
 
+/**
+ * Formats an accessible name (`aria-label`) for a repeated row-level control using the
+ * `<visible label> for <subject>` pattern so assistive technology users can distinguish
+ * rows while preserving the visible label prefix for WCAG 2.2 SC 2.5.3 (Label in Name).
+ */
+export function formatRowActionLabel(action: string, subject: string): string {
+  const trimmedAction = action.trim();
+  const trimmedSubject = subject.trim();
+  return trimmedSubject ? `${trimmedAction} for ${trimmedSubject}` : trimmedAction;
+}
+
 interface FormatRelativeTimeOptions {
   /** Current epoch timestamp in ms. When `null`, returns `subSecondLabel`. Defaults to `Date.now()`. */
   nowMs?: number | null;

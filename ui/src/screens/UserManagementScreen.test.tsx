@@ -2555,22 +2555,29 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     const marcusRow = within(section).getByText('Marcus Chen').closest('li')!;
 
     // Inline revoke confirmation: Cancel keeps the invitation without calling revoke.
-    await user.click(within(marcusRow).getByRole('button', { name: /^revoke$/i }));
+    await user.click(
+      within(marcusRow).getByRole('button', { name: 'Revoke for marcus.chen@acme.io' }),
+    );
     expect(within(marcusRow).getByText(/revoke invitation\?/i)).toBeInTheDocument();
     await user.click(within(marcusRow).getByRole('button', { name: /^cancel$/i }));
     expect(within(marcusRow).queryByText(/revoke invitation\?/i)).not.toBeInTheDocument();
     expect(within(section).getByText('Marcus Chen')).toBeInTheDocument();
 
     // Start resending Elena (stays in flight) while confirming revoke on Marcus concurrently.
-    const elenaResendBtn = within(elenaRow).getByRole('button', { name: /resend/i });
+    const elenaResendBtn = within(elenaRow).getByRole('button', {
+      name: 'Resend for elena.rostova@acme.io',
+    });
     elenaResendBtn.focus();
     await user.keyboard('{Enter}');
     expect(elenaResendBtn).toHaveTextContent('Resending…');
+    expect(elenaResendBtn).toHaveAccessibleName('Resending… for elena.rostova@acme.io');
     expect(elenaResendBtn).not.toBeDisabled();
     expect(elenaResendBtn).toHaveAttribute('aria-disabled', 'true');
     expect(elenaResendBtn).toHaveAttribute('aria-busy', 'true');
     expect(elenaResendBtn).toHaveFocus();
-    expect(within(elenaRow).getByRole('button', { name: /^revoke$/i })).toBeDisabled();
+    expect(
+      within(elenaRow).getByRole('button', { name: 'Revoke for elena.rostova@acme.io' }),
+    ).toBeDisabled();
 
     // Duplicate activations while resending must be suppressed without losing focus.
     await user.click(elenaResendBtn);
@@ -2579,9 +2586,15 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     expect(elenaResendBtn).toHaveFocus();
 
     // Marcus row remains independently interactive while Elena is resending.
-    await user.click(within(marcusRow).getByRole('button', { name: /^revoke$/i }));
-    await user.click(within(marcusRow).getByRole('button', { name: /confirm revoke/i }));
-    const marcusRevokingBtn = within(marcusRow).getByRole('button', { name: /revoking/i });
+    await user.click(
+      within(marcusRow).getByRole('button', { name: 'Revoke for marcus.chen@acme.io' }),
+    );
+    await user.click(
+      within(marcusRow).getByRole('button', { name: 'Confirm revoke for marcus.chen@acme.io' }),
+    );
+    const marcusRevokingBtn = within(marcusRow).getByRole('button', {
+      name: 'Revoking… for marcus.chen@acme.io',
+    });
     expect(marcusRevokingBtn).not.toBeDisabled();
     expect(marcusRevokingBtn).toHaveAttribute('aria-disabled', 'true');
     expect(marcusRevokingBtn).toHaveAttribute('aria-busy', 'true');
@@ -2593,6 +2606,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
       expect(within(section).queryByText('Marcus Chen')).not.toBeInTheDocument();
     });
     expect(elenaResendBtn).toHaveTextContent('Resending…');
+    expect(elenaResendBtn).toHaveAccessibleName('Resending… for elena.rostova@acme.io');
     expect(elenaResendBtn).not.toBeDisabled();
     expect(elenaResendBtn).toHaveAttribute('aria-disabled', 'true');
     expect(elenaResendBtn).toHaveAttribute('aria-busy', 'true');
@@ -2600,7 +2614,9 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     // Complete Elena's resend; Elena's controls re-enable.
     resolveResendElena();
     await waitFor(() => {
-      expect(within(elenaRow).getByRole('button', { name: /^resend$/i })).toBeEnabled();
+      expect(
+        within(elenaRow).getByRole('button', { name: 'Resend for elena.rostova@acme.io' }),
+      ).toBeEnabled();
     });
     expect(elenaResendBtn).not.toHaveAttribute('aria-disabled');
     expect(elenaResendBtn).not.toHaveAttribute('aria-busy');
@@ -3465,5 +3481,27 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
         name: /confirm delete role assigned_auditor/i,
       }),
     ).not.toBeInTheDocument();
+  });
+
+  it('exposes username-scoped Edit access and Close editor accessible names on each user row toggle', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'users');
+
+    const alexCard = await screen.findByRole('article', { name: /user alex\.steward/i });
+    const editBtn = within(alexCard).getByRole('button', {
+      name: 'Edit access for alex.steward',
+    });
+    expect(editBtn).toHaveTextContent('Edit access');
+
+    await user.click(editBtn);
+    const closeBtn = within(alexCard).getByRole('button', {
+      name: 'Close editor for alex.steward',
+    });
+    expect(closeBtn).toHaveTextContent('Close editor');
+
+    await user.click(closeBtn);
+    expect(
+      within(alexCard).getByRole('button', { name: 'Edit access for alex.steward' }),
+    ).toBeInTheDocument();
   });
 });

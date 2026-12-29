@@ -45,6 +45,7 @@ import type {
 } from '../api/types';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
+import { formatRowActionLabel } from '../lib/format';
 import { lazyWithRetry } from '../lib/lazyWithRetry';
 import { formatChangeKindLabel } from '../lib/presentation';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
@@ -1818,7 +1819,12 @@ const SchemaChangeRow = memo(function SchemaChangeRow({
   const rowRef = useRef<HTMLTableRowElement | null>(null);
   const isBreaking = change.severity === 'breaking';
   const tableKey = `${change.schema_name}.${change.table_name}`;
+  const rowActionSubject = change.column_name ? `${tableKey}.${change.column_name}` : tableKey;
   const targetLabel = change.column_name ?? tableKey;
+  const applyToDraftLabel = 'Apply to Draft';
+  const openInPolicyLabel = 'Open in Policy';
+  const acknowledgeLabel = 'Acknowledge';
+  const markResolvedLabel = 'Mark Resolved';
   const primaryPolicy = change.affected_policies[0];
   const isTriageable = change.status !== 'resolved';
 
@@ -1962,6 +1968,7 @@ const SchemaChangeRow = memo(function SchemaChangeRow({
                 <OutlinedButton
                   ref={(el) => onRegisterActionRef(`${change.id}:apply-draft`, el)}
                   tone="primary"
+                  aria-label={formatRowActionLabel(applyToDraftLabel, rowActionSubject)}
                   disabled={isBulkPending || applyToDraftState !== 'ready'}
                   disabledReason={
                     applyToDraftState === 'loading'
@@ -1975,19 +1982,20 @@ const SchemaChangeRow = memo(function SchemaChangeRow({
                   className="whitespace-nowrap"
                 >
                   <FilePlusCorner className="h-3 w-3" aria-hidden="true" />
-                  Apply to Draft
+                  {applyToDraftLabel}
                 </OutlinedButton>
               )}
               {primaryPolicy && onOpenPolicy && (
                 <OutlinedButton
                   ref={(el) => onRegisterActionRef(`${change.id}:open-policy`, el)}
                   tone="primary"
+                  aria-label={formatRowActionLabel(openInPolicyLabel, rowActionSubject)}
                   onClick={() => onOpenPolicy(primaryPolicy.policy_id, tableKey)}
                   size="sm"
                   className="whitespace-nowrap"
                 >
                   <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                  Open in Policy
+                  {openInPolicyLabel}
                 </OutlinedButton>
               )}
             </div>
@@ -1997,23 +2005,25 @@ const SchemaChangeRow = memo(function SchemaChangeRow({
                   <OutlinedButton
                     ref={(el) => onRegisterActionRef(`${change.id}:acknowledged`, el)}
                     tone="neutral"
+                    aria-label={formatRowActionLabel(acknowledgeLabel, rowActionSubject)}
                     disabled={isBulkPending}
                     onClick={() => onStartRowTriage(change.id, 'acknowledged')}
                     size="sm"
                     className="whitespace-nowrap"
                   >
-                    Acknowledge
+                    {acknowledgeLabel}
                   </OutlinedButton>
                 )}
                 <OutlinedButton
                   ref={(el) => onRegisterActionRef(`${change.id}:resolved`, el)}
                   tone="neutral"
+                  aria-label={formatRowActionLabel(markResolvedLabel, rowActionSubject)}
                   disabled={isBulkPending}
                   onClick={() => onStartRowTriage(change.id, 'resolved')}
                   size="sm"
                   className="whitespace-nowrap"
                 >
-                  Mark Resolved
+                  {markResolvedLabel}
                 </OutlinedButton>
               </div>
             )}

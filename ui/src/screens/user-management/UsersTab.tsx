@@ -77,7 +77,7 @@ import {
   type RegisterDirtyGuard,
   type RequestNavigation,
 } from '../../lib/dirtyGuard';
-import { formatTimestamp } from '../../lib/format';
+import { formatRowActionLabel, formatTimestamp } from '../../lib/format';
 import { InviteUserForm, PendingInvitationsCard, type FreshInviteLink } from './InvitationsSection';
 import { SignupSettingsCard } from './SignupSettingsCard';
 import { validateEmailAddress, validateUsername } from './rbacValidation';
@@ -1071,17 +1071,23 @@ export function UsersTab({
                           />
                         ) : (
                           <div className="flex flex-wrap items-center gap-2">
-                            <OutlinedButton
-                              {...editDisclosure.triggerProps}
-                              tone={isEditing ? 'primary' : 'neutral'}
-                              onClick={editDisclosure.toggle}
-                              className={`${isEditing ? 'bg-indigo-50! text-indigo-900' : ''}`}
-                            >
-                              {isEditing && (
-                                <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
-                              )}
-                              {isEditing ? 'Close editor' : 'Edit access'}
-                            </OutlinedButton>
+                            {(() => {
+                              const editToggleLabel = isEditing ? 'Close editor' : 'Edit access';
+                              return (
+                                <OutlinedButton
+                                  {...editDisclosure.triggerProps}
+                                  aria-label={formatRowActionLabel(editToggleLabel, u.username)}
+                                  tone={isEditing ? 'primary' : 'neutral'}
+                                  onClick={editDisclosure.toggle}
+                                  className={`${isEditing ? 'bg-indigo-50! text-indigo-900' : ''}`}
+                                >
+                                  {isEditing && (
+                                    <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+                                  )}
+                                  {editToggleLabel}
+                                </OutlinedButton>
+                              );
+                            })()}
 
                             {!isDeletedCard && (
                               <UserRowActionMenu

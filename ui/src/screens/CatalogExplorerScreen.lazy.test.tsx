@@ -171,7 +171,9 @@ describe('CatalogExplorerScreen two-stage lazy split', () => {
 
     const legacyRow = (await screen.findByText('legacy_mrn')).closest('tr');
     expect(legacyRow).not.toBeNull();
-    const applyBtn = within(legacyRow!).getByRole('button', { name: /^apply to draft$/i });
+    const applyBtn = within(legacyRow!).getByRole('button', {
+      name: /^apply to draft for dbo\.patients\.legacy_mrn$/i,
+    });
     await user.click(applyBtn);
 
     const dialog = await screen.findByRole('dialog', {
@@ -225,7 +227,9 @@ describe('CatalogExplorerScreen two-stage lazy split', () => {
 
     const legacyRow = (await screen.findByText('legacy_mrn')).closest('tr');
     expect(legacyRow).not.toBeNull();
-    const applyBtn = within(legacyRow!).getByRole('button', { name: /^apply to draft$/i });
+    const applyBtn = within(legacyRow!).getByRole('button', {
+      name: /^apply to draft for dbo\.patients\.legacy_mrn$/i,
+    });
     await user.click(applyBtn);
 
     const loadingDialog = await screen.findByRole('dialog', {
