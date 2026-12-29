@@ -17,6 +17,7 @@ const MOCK_KEYS: readonly SecretRef[] = [
     name: 'hipaa-token-key',
     purpose: 'tokenization',
     algorithm: 'hmac_sha256',
+    storage_backend: 'internal_envelope',
     kek_id: 'dev-kek-01',
     version: 1,
     created_at: '2026-04-01T00:00:00Z',

@@ -388,6 +388,9 @@ fn make_probe_lease(
     let now = jiff::Timestamp::now();
     let job_id = Uuid::new_v4();
     LeasedProbeJob {
+        external_secret: None,
+        external_ssh_tunnel_secret: None,
+        external_tls_secret: None,
         job: ProbeJob {
             id: job_id,
             target_kind,
