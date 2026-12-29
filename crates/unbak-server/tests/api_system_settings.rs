@@ -112,27 +112,17 @@ async fn list_override_reset_and_audit_live_runtime_settings() {
         });
     let app = build_router(state.clone());
 
-    let admin_tok = create_and_login(
-        &app,
-        &store,
-        "sys.admin",
-        "AdminPass!2026",
-        vec![Role::Admin],
-    )
-    .await;
-    let viewer_tok = create_and_login(
-        &app,
-        &store,
-        "sys.viewer",
-        "ViewerPass!2026",
-        vec![Role::Viewer],
-    )
-    .await;
+    let admin_pw = format!("Adm!{}", uuid::Uuid::new_v4().simple());
+    let admin_tok = create_and_login(&app, &store, "sys.admin", &admin_pw, vec![Role::Admin]).await;
+    let viewer_pw = format!("Vwr!{}", uuid::Uuid::new_v4().simple());
+    let viewer_tok =
+        create_and_login(&app, &store, "sys.viewer", &viewer_pw, vec![Role::Viewer]).await;
+    let operator_pw = format!("Opr!{}", uuid::Uuid::new_v4().simple());
     let operator_tok = create_and_login(
         &app,
         &store,
         "sys.operator",
-        "OperatorPass!2026",
+        &operator_pw,
         vec![Role::Operator],
     )
     .await;
