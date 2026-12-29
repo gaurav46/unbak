@@ -155,6 +155,8 @@ export interface FieldErrorProps {
    *   keystroke-time validation errors without interrupting typing.
    */
   live?: 'alert' | 'polite';
+  /** Compact density for narrow table/grid cells (`mt-0.5 gap-1 text-[10px] leading-tight` and `h-3 w-3` icon). */
+  compact?: boolean;
   className?: string;
 }
 
@@ -162,9 +164,22 @@ export interface FieldErrorProps {
  * Inline field validation error with a non-color icon indicator (WCAG 2.2 SC 1.4.1 & SC 3.3.1)
  * and assistive-technology live announcement (SC 4.1.3).
  */
-export function FieldError({ id, error, children, live = 'alert', className }: FieldErrorProps) {
+export function FieldError({
+  id,
+  error,
+  children,
+  live = 'alert',
+  compact = false,
+  className,
+}: FieldErrorProps) {
   const content = children ?? error;
   const hasContent = Boolean(content);
+  const layoutClass = compact
+    ? 'mt-0.5 flex items-start gap-1 text-[10px] font-medium leading-tight text-rose-700'
+    : 'mt-1.5 flex items-start gap-1.5 text-xs font-medium text-rose-700';
+  const iconClass = compact
+    ? 'mt-0.5 h-3 w-3 shrink-0 text-rose-600'
+    : 'mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600';
 
   if (live === 'polite') {
     return (
@@ -172,19 +187,12 @@ export function FieldError({ id, error, children, live = 'alert', className }: F
         id={id}
         aria-live="polite"
         aria-atomic="true"
-        className={
-          hasContent
-            ? cx('mt-1.5 flex items-start gap-1.5 text-xs font-medium text-rose-700', className)
-            : undefined
-        }
+        className={hasContent ? cx(layoutClass, className) : undefined}
       >
         {hasContent && (
           <>
-            <CircleExclamationPoint
-              className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600"
-              aria-hidden="true"
-            />
-            <span>{content}</span>
+            <CircleExclamationPoint className={iconClass} aria-hidden="true" />
+            <span className="min-w-0 wrap-break-word">{content}</span>
           </>
         )}
       </div>
@@ -194,16 +202,9 @@ export function FieldError({ id, error, children, live = 'alert', className }: F
   if (!hasContent) return null;
 
   return (
-    <p
-      id={id}
-      role="alert"
-      className={cx('mt-1.5 flex items-start gap-1.5 text-xs font-medium text-rose-700', className)}
-    >
-      <CircleExclamationPoint
-        className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600"
-        aria-hidden="true"
-      />
-      <span>{content}</span>
+    <p id={id} role="alert" className={cx(layoutClass, className)}>
+      <CircleExclamationPoint className={iconClass} aria-hidden="true" />
+      <span className="min-w-0 wrap-break-word">{content}</span>
     </p>
   );
 }
@@ -995,6 +996,10 @@ export interface ClearableTextInputProps extends Omit<TextInputProps, 'value'> {
   clearLabel: string;
   /** Called when the operator activates the clear button. */
   onClear: () => void;
+  /** Optional override controlling whether the clear button renders when editable. Defaults to `value.length > 0`. */
+  showClear?: boolean;
+  /** Size of the side-by-side clear button (`'sm'` = 28x28px, `'md'` = 32x32px). Defaults to `'sm'` when `clearButtonContent` is set, otherwise `'md'`. */
+  clearButtonSize?: 'sm' | 'md';
   /** Optional decorative leading icon rendered inside the left side of the input (e.g. `Search`). */
   leadingIcon?: ReactNode;
   /** Optional visible label or icon inside the clear button. Defaults to an `X` icon. */
@@ -1016,6 +1021,8 @@ export function ClearableTextInput({
   value,
   clearLabel,
   onClear,
+  showClear,
+  clearButtonSize,
   leadingIcon,
   clearButtonContent,
   containerClassName,
@@ -1040,7 +1047,8 @@ export function ClearableTextInput({
     [ref],
   );
 
-  const showClearButton = value.length > 0 && !disabled && !readOnly;
+  const showClearButton = (showClear ?? value.length > 0) && !disabled && !readOnly;
+  const resolvedClearButtonSize = clearButtonSize ?? (clearButtonContent ? 'sm' : 'md');
   const armFocusRestore = useDismissFocusRestore({
     isVisible: showClearButton,
     returnFocusRef: internalInputRef,
@@ -1082,11 +1090,15 @@ export function ClearableTextInput({
       )}
       {showClearButton && (
         <OutlinedButton
-          size={clearButtonContent ? 'sm' : 'md'}
+          size={resolvedClearButtonSize}
           iconOnly={!clearButtonContent}
           onClick={handleClear}
           aria-label={clearLabel}
-          className={cx('shrink-0 min-h-8 min-w-8', clearButtonClassName)}
+          className={cx(
+            'shrink-0',
+            resolvedClearButtonSize === 'sm' ? 'min-h-7 min-w-7' : 'min-h-8 min-w-8',
+            clearButtonClassName,
+          )}
         >
           {clearButtonContent ?? <X className="h-3.5 w-3.5" aria-hidden="true" />}
         </OutlinedButton>

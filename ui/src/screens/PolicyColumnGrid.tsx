@@ -22,7 +22,6 @@ import {
   Search,
   SlidersHorizontal,
   TriangleExclamationPoint,
-  X,
 } from 'lucide-react';
 import type {
   ClassificationLabel,
@@ -38,6 +37,8 @@ import { ActionGuardrailField } from '../components/ActionGuardrailField';
 import {
   ActionButton,
   Checkbox,
+  ClearableTextInput,
+  FieldError,
   FormField,
   Select,
   TextArea,
@@ -173,7 +174,7 @@ export function computePolicyColumnRowHeight(
   } else if (hasLowerEnvGuardrail) {
     base = isForbidden ? Math.max(base, 84) : Math.max(base, 68);
   }
-  return hasOutputNameConflict ? Math.max(base, 72) : base;
+  return hasOutputNameConflict ? Math.max(base, 88) : base;
 }
 
 export function defaultColumnAction(
@@ -465,70 +466,53 @@ function OutputNameCell({
 
   return (
     <div className="min-w-0 flex flex-col gap-0.5">
-      <div className="relative">
-        <input
-          type="text"
-          value={displayedValue}
-          placeholder={sourceName}
-          disabled={!editable}
-          aria-label={`Output name for ${ariaLabelName}`}
-          aria-invalid={errorMessage ? true : undefined}
-          aria-describedby={errorMessage ? errorId : undefined}
-          title={errorMessage ?? (!editable ? readOnlyTitle : undefined)}
-          onFocus={() => {
-            setDraft(propValue);
-            setFocused(true);
-          }}
-          onBlur={() => {
-            setFocused(false);
-            setDraft(propValue);
-          }}
-          onChange={(e) => {
-            const raw = e.target.value;
-            setDraft(raw);
-            const trimmed = raw.trim();
-            const next = !trimmed || trimmed === sourceName ? undefined : trimmed;
-            onChangeOutputName(next);
-          }}
-          className={`w-full h-7 rounded-md border pl-2 ${
-            editable && isRenamed ? 'pr-6' : 'pr-2'
-          } font-mono text-[11px] transition-colors focus:outline-hidden focus:ring-2 ${
-            errorMessage
-              ? 'border-rose-600 bg-rose-50/70 text-rose-950 focus:border-rose-600 focus:ring-rose-600/20'
-              : !editable
-                ? 'border-slate-200 bg-slate-50 text-slate-600 placeholder:text-slate-400 cursor-not-allowed'
-                : isRenamed
-                  ? 'border-primary bg-indigo-50/40 text-slate-900 focus:border-primary focus:ring-indigo-500/25'
-                  : 'border-outline bg-white text-slate-900 placeholder:text-placeholder placeholder:opacity-100 focus:border-primary focus:ring-indigo-500/25'
-          }`}
-        />
-        {editable && isRenamed && (
-          <button
-            type="button"
-            aria-label={`Reset output name for ${ariaLabelName}`}
-            title="Reset output name"
-            onClick={() => {
-              setDraft('');
-              onChangeOutputName(undefined);
-            }}
-            className="absolute right-1 top-1/2 -translate-y-1/2 inline-flex h-5 w-5 items-center justify-center rounded text-slate-400 hover:bg-slate-200/60 hover:text-slate-700"
-          >
-            <X className="h-3 w-3" aria-hidden="true" />
-          </button>
-        )}
-      </div>
-      {errorMessage && (
-        <span
-          id={errorId}
-          role="alert"
-          data-testid={`output-name-conflict-${tableKey}-${sourceName}`}
-          className="inline-flex items-center gap-1 text-[10px] font-medium leading-tight text-rose-700 truncate"
-          title={errorMessage}
-        >
-          <TriangleExclamationPoint className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
-          <span className="truncate">{errorMessage}</span>
-        </span>
-      )}
+      <ClearableTextInput
+        type="text"
+        value={displayedValue}
+        placeholder={sourceName}
+        disabled={!editable}
+        showClear={isRenamed}
+        clearButtonSize="sm"
+        clearLabel={`Reset output name for ${ariaLabelName}`}
+        onClear={() => {
+          setDraft('');
+          onChangeOutputName(undefined);
+        }}
+        containerClassName="gap-1"
+        aria-label={`Output name for ${ariaLabelName}`}
+        aria-invalid={errorMessage ? true : undefined}
+        aria-describedby={errorMessage ? errorId : undefined}
+        title={!editable ? readOnlyTitle : undefined}
+        onFocus={() => {
+          setDraft(propValue);
+          setFocused(true);
+        }}
+        onBlur={() => {
+          setFocused(false);
+          setDraft(propValue);
+        }}
+        onChange={(e) => {
+          const raw = e.target.value;
+          setDraft(raw);
+          const trimmed = raw.trim();
+          const next = !trimmed || trimmed === sourceName ? undefined : trimmed;
+          onChangeOutputName(next);
+        }}
+        className={`h-7 rounded-md px-2 font-mono text-[11px] transition-colors focus:outline-hidden focus:ring-2 ${
+          errorMessage
+            ? 'bg-rose-50/70 text-rose-950 focus:ring-rose-600/20'
+            : !editable
+              ? 'border-slate-200 bg-slate-50 text-slate-600 placeholder:text-slate-400 cursor-not-allowed'
+              : isRenamed
+                ? 'border-primary bg-indigo-50/40 text-slate-900 focus:border-primary focus:ring-indigo-500/25'
+                : 'focus:border-primary focus:ring-indigo-500/25'
+        }`}
+      />
+      <FieldError id={errorId} live="polite" compact>
+        {errorMessage ? (
+          <span data-testid={`output-name-conflict-${tableKey}-${sourceName}`}>{errorMessage}</span>
+        ) : null}
+      </FieldError>
     </div>
   );
 }

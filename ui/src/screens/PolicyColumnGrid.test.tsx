@@ -1039,6 +1039,29 @@ describe('PolicyColumnGrid FK row heights and formatted inherited action labels'
           makeFk('inherited', 'keep'),
         ),
       ).toBe(96);
+
+      // Output-name conflicts expand row height to 88px so wrapped compact FieldError lines fit without clipping.
+      expect(
+        computePolicyColumnRowHeight(baseHeight, 'prod-analytics', publicRule, undefined, true),
+      ).toBe(88);
+      expect(
+        computePolicyColumnRowHeight(
+          baseHeight,
+          'prod-analytics',
+          publicRule,
+          makeFk('inherited'),
+          true,
+        ),
+      ).toBe(88);
+      expect(
+        computePolicyColumnRowHeight(
+          baseHeight,
+          'lower-env',
+          phiForbiddenRule,
+          makeFk('overridden'),
+          true,
+        ),
+      ).toBe(96);
     }
   });
 
@@ -1283,18 +1306,42 @@ describe('PolicyColumnGrid FK row heights and formatted inherited action labels'
     expect(balInput).toHaveAttribute('placeholder', 'AcctBalAmt');
     expect(ssnInput).toBeDisabled();
 
-    // Typing a case-insensitive colliding alias on AcctBalAmt triggers onPatchColumn and renders inline duplicate alerts on both rows.
+    // Renamed column exposes a side-by-side 28x28px reset button following the input in DOM order (WCAG 2.2 SC 2.5.8 / SC 2.4.3).
+    const patIdResetBtn = screen.getByRole('button', { name: 'Reset output name for PatID' });
+    expect(patIdResetBtn).toHaveClass('h-7', 'w-7', 'min-h-7', 'min-w-7', 'shrink-0');
+    expect(
+      Boolean(patIdInput.compareDocumentPosition(patIdResetBtn) & Node.DOCUMENT_POSITION_FOLLOWING),
+    ).toBe(true);
+
+    // Unrenamed or whitespace-only draft hides the reset button via showClear={isRenamed}.
+    expect(
+      screen.queryByRole('button', { name: 'Reset output name for AcctBalAmt' }),
+    ).not.toBeInTheDocument();
+    fireEvent.change(balInput, { target: { value: '   ' } });
+    expect(
+      screen.queryByRole('button', { name: 'Reset output name for AcctBalAmt' }),
+    ).not.toBeInTheDocument();
+
+    // Typing a case-insensitive colliding alias on AcctBalAmt triggers onPatchColumn and renders polite wrapped errors on both rows without role="alert" or truncate.
     fireEvent.change(balInput, { target: { value: 'PATIENT_ID' } });
     expect(patchSpy).toHaveBeenCalledWith('dbo.Patients', 'AcctBalAmt', {
       output_name: 'PATIENT_ID',
     });
-    expect(screen.getByTestId('output-name-conflict-dbo.Patients-PatID')).toHaveTextContent(
-      'Duplicate output name "patient_id"',
-    );
-    expect(screen.getByTestId('output-name-conflict-dbo.Patients-AcctBalAmt')).toHaveTextContent(
-      'Duplicate output name "PATIENT_ID"',
-    );
+    const patIdConflict = screen.getByTestId('output-name-conflict-dbo.Patients-PatID');
+    const balConflict = screen.getByTestId('output-name-conflict-dbo.Patients-AcctBalAmt');
+    expect(patIdConflict).toHaveTextContent('Duplicate output name "patient_id"');
+    expect(balConflict).toHaveTextContent('Duplicate output name "PATIENT_ID"');
     expect(balInput).toHaveAttribute('aria-invalid', 'true');
+    const balErrorId = balInput.getAttribute('aria-describedby');
+    expect(balErrorId).toBeTruthy();
+    const balLiveRegion = balErrorId ? document.getElementById(balErrorId) : null;
+    expect(balLiveRegion).toHaveAttribute('aria-live', 'polite');
+    expect(balLiveRegion).toHaveAttribute('aria-atomic', 'true');
+    expect(balLiveRegion).not.toHaveAttribute('role', 'alert');
+    expect(balLiveRegion).not.toHaveClass('truncate');
+    expect(balLiveRegion).not.toHaveAttribute('title');
+    expect(balConflict).not.toHaveClass('truncate');
+    expect(balConflict).not.toHaveAttribute('title');
 
     // Inline identifier format and reserved `_unbak_` prefix feedback renders before save.
     fireEvent.change(balInput, { target: { value: '1bad-name' } });
@@ -1309,19 +1356,28 @@ describe('PolicyColumnGrid FK row heights and formatted inherited action labels'
     );
     expect(balInput).toHaveAttribute('aria-invalid', 'true');
 
-    // Clicking the inline reset button clears the alias back to undefined and clears the alert.
-    await user.click(screen.getByRole('button', { name: 'Reset output name for AcctBalAmt' }));
+    // Clicking the side-by-side reset button clears the alias, empties the persistent polite live region, and restores keyboard focus to the input.
+    const balResetBtn = screen.getByRole('button', { name: 'Reset output name for AcctBalAmt' });
+    expect(balResetBtn).toHaveClass('h-7', 'w-7', 'min-h-7', 'min-w-7', 'shrink-0');
+    await user.click(balResetBtn);
     expect(patchSpy).toHaveBeenCalledWith('dbo.Patients', 'AcctBalAmt', {
       output_name: undefined,
     });
     expect(screen.queryByTestId('output-name-conflict-dbo.Patients-PatID')).toBeNull();
     expect(screen.queryByTestId('output-name-conflict-dbo.Patients-AcctBalAmt')).toBeNull();
     expect(balInput.value).toBe('');
+    expect(balInput).not.toHaveAttribute('aria-describedby');
+    expect(balLiveRegion).toBeInTheDocument();
+    expect(balLiveRegion).toBeEmptyDOMElement();
+    expect(balInput).toHaveFocus();
 
-    // Entering the source column name normalizes output_name to undefined.
+    // Entering the source column name normalizes output_name to undefined and keeps the reset button hidden.
     fireEvent.change(balInput, { target: { value: 'AcctBalAmt' } });
     expect(patchSpy).toHaveBeenLastCalledWith('dbo.Patients', 'AcctBalAmt', {
       output_name: undefined,
     });
+    expect(
+      screen.queryByRole('button', { name: 'Reset output name for AcctBalAmt' }),
+    ).not.toBeInTheDocument();
   });
 });
