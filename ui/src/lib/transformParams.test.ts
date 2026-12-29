@@ -46,6 +46,7 @@ import {
   validateFindAndReplaceParams,
   validateLinkGroupName,
   validateRustRegexPattern,
+  validateTableLinkGroupConflicts,
 } from './transformParams';
 
 const SAMPLE_PRESET: TransformPresetRecord = {
@@ -210,6 +211,175 @@ describe('transformParams helpers', () => {
     expect(
       formatTransformParamsForDiff({ kind: 'full_name', link_group: 'patient_identity' }),
     ).toEqual(['kind=full_name', 'link_group=patient_identity']);
+  });
+
+  it('validateTableLinkGroupConflicts returns no conflicts for valid separate fake and continuous groups', () => {
+    const columns: PolicyColumnRule[] = [
+      {
+        column: 'first_name',
+        action: 'fake',
+        transform_params: { kind: 'first_name', link_group: 'patient_identity' },
+      },
+      {
+        column: 'email',
+        action: 'fake',
+        transform_params: { kind: 'email', link_group: ' patient_identity ' },
+      },
+      {
+        column: 'salary',
+        action: 'continuous',
+        key_name: 'comp_key',
+        transform_params: {
+          link_group: 'comp_pair',
+          partition_by: ['dept', ' region '],
+          differential_privacy: true,
+          epsilon: 1.5,
+          min_partition_size: 25,
+          consistent: true,
+          consistent_with: 'employee_id',
+        },
+      },
+      {
+        column: 'bonus',
+        action: 'continuous',
+        key_name: ' comp_key ',
+        transform_params: {
+          link_group: ' comp_pair ',
+          partition_by: ['dept', 'region', ''],
+          differential_privacy: true,
+          epsilon: 1.5,
+          min_partition_size: 25,
+          consistent: true,
+          consistent_with: ' employee_id ',
+        },
+      },
+      {
+        column: 'notes',
+        action: 'redact',
+        transform_params: { link_group: 'comp_pair' },
+      },
+    ];
+
+    const result = validateTableLinkGroupConflicts(columns);
+    expect(result.crossActionCollisions).toEqual([]);
+    expect(result.continuousMismatches).toEqual([]);
+    expect(result.byLinkGroup).toEqual({});
+  });
+
+  it('validateTableLinkGroupConflicts detects cross-action fake/continuous collisions', () => {
+    const columns: PolicyColumnRule[] = [
+      {
+        column: 'first_name',
+        action: 'fake',
+        transform_params: { kind: 'first_name', link_group: 'shared_group' },
+      },
+      {
+        column: 'salary',
+        action: 'continuous',
+        transform_params: { link_group: 'shared_group' },
+      },
+    ];
+
+    const result = validateTableLinkGroupConflicts(columns);
+    expect(result.crossActionCollisions).toHaveLength(1);
+    expect(result.crossActionCollisions[0]).toEqual({
+      linkGroup: 'shared_group',
+      fakeColumns: ['first_name'],
+      continuousColumns: ['salary'],
+      message:
+        'Link group "shared_group" cannot mix fake (first_name) and continuous (salary) columns.',
+    });
+    expect(result.byLinkGroup.shared_group?.crossActionCollision).toEqual(
+      result.crossActionCollisions[0],
+    );
+  });
+
+  it('validateTableLinkGroupConflicts detects all continuous parameter mismatches across linked columns', () => {
+    const columns: PolicyColumnRule[] = [
+      {
+        column: 'salary',
+        action: 'continuous',
+        key_name: 'key_a',
+        transform_params: {
+          link_group: 'comp_pair',
+          partition_by: ['dept', 'region'],
+          differential_privacy: true,
+          epsilon: 1.0,
+          min_partition_size: 25,
+          consistent: true,
+          consistent_with: 'emp_id',
+        },
+      },
+      {
+        column: 'bonus',
+        action: 'continuous',
+        key_name: 'key_b',
+        transform_params: {
+          link_group: 'comp_pair',
+          partition_by: ['region', 'dept'],
+          differential_privacy: false,
+          epsilon: 2.0,
+          min_partition_size: 50,
+          consistent: false,
+          consistent_with: 'person_id',
+        },
+      },
+    ];
+
+    const result = validateTableLinkGroupConflicts(columns);
+    expect(result.crossActionCollisions).toEqual([]);
+    expect(result.continuousMismatches).toEqual([
+      {
+        linkGroup: 'comp_pair',
+        column: 'salary',
+        otherColumn: 'bonus',
+        mismatchedFields: [
+          'partition_by',
+          'differential_privacy',
+          'epsilon',
+          'min_partition_size',
+          'consistent',
+          'key_name',
+          'consistent_with',
+        ],
+      },
+    ]);
+  });
+
+  it('validateTableLinkGroupConflicts compares all continuous pairs in 3-column groups', () => {
+    const columns: PolicyColumnRule[] = [
+      {
+        column: 'salary',
+        action: 'continuous',
+        transform_params: { link_group: 'comp_trio', partition_by: ['dept'] },
+      },
+      {
+        column: 'bonus',
+        action: 'continuous',
+        transform_params: { link_group: 'comp_trio', partition_by: ['dept'] },
+      },
+      {
+        column: 'equity',
+        action: 'continuous',
+        transform_params: { link_group: 'comp_trio', partition_by: ['region'] },
+      },
+    ];
+
+    const result = validateTableLinkGroupConflicts(columns);
+    expect(result.continuousMismatches).toEqual([
+      {
+        linkGroup: 'comp_trio',
+        column: 'salary',
+        otherColumn: 'equity',
+        mismatchedFields: ['partition_by'],
+      },
+      {
+        linkGroup: 'comp_trio',
+        column: 'bonus',
+        otherColumn: 'equity',
+        mismatchedFields: ['partition_by'],
+      },
+    ]);
   });
 
   it('sanitizes transform params when switching actions', () => {

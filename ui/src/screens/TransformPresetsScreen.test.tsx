@@ -2270,4 +2270,134 @@ describe('TransformPresetsScreen', () => {
     });
     expect(within(inspector).getByText(/epsilon=1\.5/i)).toBeInTheDocument();
   });
+
+  it('supports viewing, action-scoped autocomplete, validating, editing, and clearing link_group on continuous presets', async () => {
+    const user = userEvent.setup();
+    let presets: TransformPresetRecord[] = [
+      {
+        id: '00000000-0000-0000-0000-000000000971',
+        name: 'Linked Fake Persona',
+        description: 'Fake preset with fake link group',
+        action: 'fake',
+        key_name: null,
+        transform_params: { kind: 'first_name', link_group: 'fake_persona_group' },
+        built_in: false,
+        created_by: 'u-steward',
+        updated_by: 'u-steward',
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      },
+      {
+        id: '00000000-0000-0000-0000-000000000972',
+        name: 'Compensation Continuous',
+        description: 'Continuous preset with link group',
+        action: 'continuous',
+        key_name: null,
+        transform_params: { link_group: 'comp_pair', max_partitions: 100 },
+        built_in: false,
+        created_by: 'u-steward',
+        updated_by: 'u-steward',
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      },
+      {
+        id: '00000000-0000-0000-0000-000000000973',
+        name: 'Vitals Continuous',
+        description: 'Second continuous preset with link group',
+        action: 'continuous',
+        key_name: null,
+        transform_params: { link_group: 'vitals_pair', max_partitions: 50 },
+        built_in: false,
+        created_by: 'u-steward',
+        updated_by: 'u-steward',
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      },
+    ];
+    const updatedBodies: Array<Record<string, unknown>> = [];
+
+    server.use(
+      http.get(`${API_BASE}/transform-presets`, () => HttpResponse.json(presets)),
+      http.get(`${API_BASE}/transform-presets/usage`, () => HttpResponse.json([])),
+      http.patch(`${API_BASE}/transform-presets/:presetId`, async ({ params, request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        updatedBodies.push(body);
+        presets = presets.map((p) =>
+          p.id === params.presetId
+            ? {
+                ...p,
+                name: (body.name as string) ?? p.name,
+                description: (body.description as string) ?? p.description,
+                transform_params:
+                  (body.transform_params as TransformPresetRecord['transform_params']) ?? null,
+              }
+            : p,
+        );
+        const updated = presets.find((p) => p.id === params.presetId);
+        return HttpResponse.json(updated);
+      }),
+    );
+
+    renderAppAs('alex.steward', 'presets');
+
+    // Select the continuous preset and open Edit modal.
+    await user.click(await screen.findByRole('button', { name: /Compensation Continuous/i }));
+    const inspector = screen.getByRole('complementary', {
+      name: /preset details and usage audit/i,
+    });
+    expect(within(inspector).getByText(/link_group=comp_pair/i)).toBeInTheDocument();
+
+    await user.click(within(inspector).getByRole('button', { name: /^edit$/i }));
+    const editDialog = await screen.findByRole('dialog');
+    const linkGroupInput = within(editDialog).getByLabelText(/^link group$/i);
+    expect(linkGroupInput).toHaveValue('comp_pair');
+
+    // Autocomplete datalist includes continuous link groups and excludes fake link groups.
+    const datalistId = linkGroupInput.getAttribute('list');
+    expect(datalistId).toBeTruthy();
+    const datalist = document.getElementById(datalistId!);
+    expect(datalist).not.toBeNull();
+    const optionValues = Array.from(datalist!.querySelectorAll('option')).map((opt) =>
+      opt.getAttribute('value'),
+    );
+    expect(optionValues).toEqual(['comp_pair', 'vitals_pair']);
+    expect(optionValues).not.toContain('fake_persona_group');
+
+    // Invalid link_group shows inline error, blocks submit, and focuses Link group input.
+    await user.clear(linkGroupInput);
+    await user.type(linkGroupInput, 'bad continuous!');
+    expect(linkGroupInput).toHaveAttribute('aria-invalid', 'true');
+    expect(
+      within(editDialog).getByText(/ascii letters, numbers, underscores, and hyphens/i),
+    ).toBeInTheDocument();
+    await user.click(within(editDialog).getByRole('button', { name: /save changes/i }));
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(linkGroupInput).toHaveFocus();
+    expect(updatedBodies).toHaveLength(0);
+
+    // Clear link_group and save -> clears link_group in persisted preset.
+    await user.click(within(editDialog).getByRole('button', { name: /clear link group/i }));
+    expect(linkGroupInput).toHaveValue('');
+    expect(linkGroupInput).toHaveFocus();
+    await user.click(within(editDialog).getByRole('button', { name: /save changes/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    expect(updatedBodies).toHaveLength(1);
+    expect(
+      (updatedBodies[0]?.transform_params as Record<string, unknown> | null)?.link_group,
+    ).toBeUndefined();
+    expect(within(inspector).queryByText(/link_group=comp_pair/i)).not.toBeInTheDocument();
+
+    // Verify editing the fake preset scopes autocomplete to fake link groups only.
+    await user.click(screen.getByRole('button', { name: /Linked Fake Persona/i }));
+    await user.click(within(inspector).getByRole('button', { name: /^edit$/i }));
+    const fakeEditDialog = await screen.findByRole('dialog');
+    const fakeLinkInput = within(fakeEditDialog).getByLabelText(/^link group$/i);
+    const fakeDatalist = document.getElementById(fakeLinkInput.getAttribute('list')!);
+    expect(
+      Array.from(fakeDatalist!.querySelectorAll('option')).map((opt) => opt.getAttribute('value')),
+    ).toEqual(['fake_persona_group']);
+  });
 });

@@ -26,7 +26,7 @@ export const MAX_LINK_GROUP_LEN = 64;
 const LINK_GROUP_PATTERN = /^[A-Za-z0-9_-]+$/;
 
 /**
- * Validate a `fake` transform `link_group` name.
+ * Validate a `fake` or `continuous` transform `link_group` name.
  * Returns `null` when valid, or an actionable error message when invalid.
  */
 export function validateLinkGroupName(raw: string): string | null {
@@ -41,6 +41,191 @@ export function validateLinkGroupName(raw: string): string | null {
     return 'Link group may only contain ASCII letters, numbers, underscores, and hyphens.';
   }
   return null;
+}
+
+export type ContinuousLinkGroupMismatchField =
+  | 'partition_by'
+  | 'differential_privacy'
+  | 'epsilon'
+  | 'min_partition_size'
+  | 'consistent'
+  | 'key_name'
+  | 'consistent_with';
+
+export interface LinkGroupCrossActionCollision {
+  linkGroup: string;
+  fakeColumns: string[];
+  continuousColumns: string[];
+  message: string;
+}
+
+export interface ContinuousLinkGroupMismatch {
+  linkGroup: string;
+  column: string;
+  otherColumn: string;
+  mismatchedFields: ContinuousLinkGroupMismatchField[];
+}
+
+export interface TableLinkGroupConflictEntry {
+  crossActionCollision: LinkGroupCrossActionCollision | null;
+  continuousMismatches: ContinuousLinkGroupMismatch[];
+}
+
+export interface TableLinkGroupConflictResult {
+  crossActionCollisions: LinkGroupCrossActionCollision[];
+  continuousMismatches: ContinuousLinkGroupMismatch[];
+  byLinkGroup: Record<string, TableLinkGroupConflictEntry>;
+}
+
+interface NormalizedContinuousLinkSettings {
+  partitionBy: string[];
+  differentialPrivacy: boolean;
+  epsilon: number | null;
+  minPartitionSize: number | null;
+  consistent: boolean;
+  keyName: string | null;
+  consistentWith: string | null;
+}
+
+function normalizeContinuousLinkSettings(col: PolicyColumnRule): NormalizedContinuousLinkSettings {
+  const params = col.transform_params;
+  const partitionBy = (params?.partition_by ?? [])
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  return {
+    partitionBy,
+    differentialPrivacy: params?.differential_privacy === true,
+    epsilon: params?.epsilon ?? null,
+    minPartitionSize: params?.min_partition_size ?? null,
+    consistent: params?.consistent === true,
+    keyName: col.key_name?.trim() || null,
+    consistentWith: params?.consistent_with?.trim() || null,
+  };
+}
+
+function stringArraysEqual(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function diffContinuousLinkSettings(
+  a: NormalizedContinuousLinkSettings,
+  b: NormalizedContinuousLinkSettings,
+): ContinuousLinkGroupMismatchField[] {
+  const mismatched: ContinuousLinkGroupMismatchField[] = [];
+  if (!stringArraysEqual(a.partitionBy, b.partitionBy)) {
+    mismatched.push('partition_by');
+  }
+  if (a.differentialPrivacy !== b.differentialPrivacy) {
+    mismatched.push('differential_privacy');
+  }
+  if (a.epsilon !== b.epsilon) {
+    mismatched.push('epsilon');
+  }
+  if (a.minPartitionSize !== b.minPartitionSize) {
+    mismatched.push('min_partition_size');
+  }
+  if (a.consistent !== b.consistent) {
+    mismatched.push('consistent');
+  }
+  if (a.keyName !== b.keyName) {
+    mismatched.push('key_name');
+  }
+  if (a.consistentWith !== b.consistentWith) {
+    mismatched.push('consistent_with');
+  }
+  return mismatched;
+}
+
+/**
+ * Validate cross-column `link_group` conflicts within a single table rule.
+ * Mirrors `register_continuous_link_group` in `crates/unbak-policy/src/compiler.rs`
+ * and policy save validation in `crates/unbak-server/src/store.rs`:
+ * - detects cross-action collisions (`fake` mixed with `continuous`) as hard errors,
+ * - detects `continuous` parameter mismatches (`partition_by`, `differential_privacy`,
+ *   `epsilon`, `min_partition_size`, `consistent`, `key_name`, `consistent_with`)
+ *   between linked `continuous` columns.
+ */
+export function validateTableLinkGroupConflicts(
+  columns: readonly PolicyColumnRule[],
+): TableLinkGroupConflictResult {
+  const grouped = new Map<string, { fake: PolicyColumnRule[]; continuous: PolicyColumnRule[] }>();
+
+  for (const col of columns) {
+    if (col.action !== 'fake' && col.action !== 'continuous') continue;
+    const group = col.transform_params?.link_group?.trim();
+    if (!group) continue;
+    let bucket = grouped.get(group);
+    if (!bucket) {
+      bucket = { fake: [], continuous: [] };
+      grouped.set(group, bucket);
+    }
+    if (col.action === 'fake') {
+      bucket.fake.push(col);
+    } else {
+      bucket.continuous.push(col);
+    }
+  }
+
+  const crossActionCollisions: LinkGroupCrossActionCollision[] = [];
+  const continuousMismatches: ContinuousLinkGroupMismatch[] = [];
+  const byLinkGroup: Record<string, TableLinkGroupConflictEntry> = {};
+
+  for (const [linkGroup, bucket] of grouped.entries()) {
+    let crossActionCollision: LinkGroupCrossActionCollision | null = null;
+    if (bucket.fake.length > 0 && bucket.continuous.length > 0) {
+      const fakeColumns = bucket.fake.map((c) => c.column);
+      const continuousColumns = bucket.continuous.map((c) => c.column);
+      crossActionCollision = {
+        linkGroup,
+        fakeColumns,
+        continuousColumns,
+        message: `Link group "${linkGroup}" cannot mix fake (${fakeColumns.join(', ')}) and continuous (${continuousColumns.join(', ')}) columns.`,
+      };
+      crossActionCollisions.push(crossActionCollision);
+    }
+
+    const groupMismatches: ContinuousLinkGroupMismatch[] = [];
+    if (bucket.continuous.length > 1) {
+      const normalized = bucket.continuous.map((col) => ({
+        column: col.column,
+        settings: normalizeContinuousLinkSettings(col),
+      }));
+      for (let i = 0; i < normalized.length; i += 1) {
+        const left = normalized[i]!;
+        for (let j = i + 1; j < normalized.length; j += 1) {
+          const right = normalized[j]!;
+          const mismatchedFields = diffContinuousLinkSettings(left.settings, right.settings);
+          if (mismatchedFields.length > 0) {
+            const entry: ContinuousLinkGroupMismatch = {
+              linkGroup,
+              column: left.column,
+              otherColumn: right.column,
+              mismatchedFields,
+            };
+            groupMismatches.push(entry);
+            continuousMismatches.push(entry);
+          }
+        }
+      }
+    }
+
+    if (crossActionCollision !== null || groupMismatches.length > 0) {
+      byLinkGroup[linkGroup] = {
+        crossActionCollision,
+        continuousMismatches: groupMismatches,
+      };
+    }
+  }
+
+  return {
+    crossActionCollisions,
+    continuousMismatches,
+    byLinkGroup,
+  };
 }
 
 /**

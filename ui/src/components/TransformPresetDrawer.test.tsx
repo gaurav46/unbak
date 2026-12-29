@@ -7599,4 +7599,263 @@ describe('TransformPresetDrawer', () => {
       screen.queryByText(/must be a single non-control character \(or tab\)/i),
     ).not.toBeInTheDocument();
   });
+
+  it('flags cross-action fake/continuous link_group collisions inline and blocks preset and override submission', async () => {
+    const user = userEvent.setup();
+    const initialColumns: PolicyColumnRule[] = [
+      {
+        column: 'first_name',
+        action: 'fake',
+        classification: 'phi.direct',
+        key_name: null,
+        preset_id: null,
+        transform_params: { kind: 'first_name', link_group: 'patient_identity' },
+      },
+      {
+        column: 'salary',
+        action: 'continuous',
+        classification: 'phi.quasi',
+        key_name: null,
+        preset_id: null,
+        transform_params: { max_partitions: 100 },
+      },
+    ];
+
+    function CollisionHarness() {
+      const [columns, setColumns] = useState<PolicyColumnRule[]>(initialColumns);
+      const tableRule: PolicyTableRule = {
+        schema_name: 'dbo',
+        table_name: 'employees',
+        mode: 'de_identify',
+        columns,
+      };
+      const salaryRule = columns.find((c) => c.column === 'salary')!;
+      return (
+        <TransformPresetDrawer
+          policyId={POLICY_CLINICAL}
+          snapshotId={SNAP_CLINICAL_FULL}
+          environment="prod-analytics"
+          tableRule={tableRule}
+          columnRule={salaryRule}
+          presets={SAMPLE_PRESETS}
+          editable
+          canAuthor
+          canPreview={false}
+          onUpdateColumn={(patch) =>
+            setColumns((prev) =>
+              prev.map((col) => (col.column === 'salary' ? { ...col, ...patch } : col)),
+            )
+          }
+          onClose={vi.fn()}
+        />
+      );
+    }
+
+    const queryClient = createQueryClient();
+    const session = issueMockSession('alex.steward');
+    render(
+      <QueryClientProvider client={queryClient}>
+        <LiveAnnouncerProvider>
+          <SessionProvider initialSession={session}>
+            <CollisionHarness />
+          </SessionProvider>
+        </LiveAnnouncerProvider>
+      </QueryClientProvider>,
+    );
+
+    const dialog = screen.getByRole('dialog', { name: /transform & preset/i });
+    const linkGroupInput = within(dialog).getByLabelText('Link group');
+
+    // Typing a fake column's link_group on a continuous column triggers an inline collision error naming first_name.
+    await user.type(linkGroupInput, 'patient_identity');
+    expect(linkGroupInput).toHaveAttribute('aria-invalid', 'true');
+    expect(
+      within(dialog).getByText(
+        /link group "patient_identity" cannot mix fake \(first_name\) and continuous \(salary\) columns/i,
+      ),
+    ).toBeInTheDocument();
+
+    // Preset creation is blocked while the cross-action collision is active.
+    await user.click(within(dialog).getByRole('button', { name: /save as preset/i }));
+    const createBtn = within(dialog).getByRole('button', { name: /create preset/i });
+    expect(createBtn).toBeDisabled();
+
+    // Clearing the colliding link_group clears the error, re-enables Create preset, and restores focus.
+    await user.click(within(dialog).getByRole('button', { name: /clear link group/i }));
+    expect(linkGroupInput).toHaveValue('');
+    expect(linkGroupInput).toHaveFocus();
+    expect(linkGroupInput).not.toHaveAttribute('aria-invalid', 'true');
+    expect(createBtn).toBeEnabled();
+  });
+
+  it('blocks conditional override Apply when assigning a continuous link_group onto a fake column', async () => {
+    const user = userEvent.setup();
+    const onApply = vi.fn();
+    const tableRule: PolicyTableRule = {
+      schema_name: 'dbo',
+      table_name: 'employees',
+      mode: 'de_identify',
+      columns: [
+        {
+          column: 'salary',
+          action: 'continuous',
+          classification: 'phi.quasi',
+          key_name: null,
+          preset_id: null,
+          transform_params: { link_group: 'comp_pair', max_partitions: 100 },
+        },
+        {
+          column: 'first_name',
+          action: 'fake',
+          classification: 'phi.direct',
+          key_name: null,
+          preset_id: null,
+          transform_params: { kind: 'first_name' },
+        },
+      ],
+    };
+
+    const queryClient = createQueryClient();
+    const session = issueMockSession('alex.steward');
+    render(
+      <QueryClientProvider client={queryClient}>
+        <LiveAnnouncerProvider>
+          <SessionProvider initialSession={session}>
+            <TransformPresetDrawer
+              policyId={POLICY_CLINICAL}
+              snapshotId={SNAP_CLINICAL_FULL}
+              environment="prod-analytics"
+              tableRule={tableRule}
+              columnRule={tableRule.columns[1]!}
+              presets={SAMPLE_PRESETS}
+              editable
+              canAuthor
+              canPreview={false}
+              conditionalOverride={{
+                rowRuleIndex: 0,
+                predicate: "region = 'US'",
+                override: { action: 'fake', transform_params: { kind: 'first_name' } },
+                siblingColumns: ['salary'],
+                onApply,
+              }}
+              onUpdateColumn={vi.fn()}
+              onClose={vi.fn()}
+            />
+          </SessionProvider>
+        </LiveAnnouncerProvider>
+      </QueryClientProvider>,
+    );
+
+    const dialog = screen.getByRole('dialog');
+    const linkGroupInput = within(dialog).getByLabelText('Link group');
+    await user.type(linkGroupInput, 'comp_pair');
+
+    expect(linkGroupInput).toHaveAttribute('aria-invalid', 'true');
+    expect(
+      within(dialog).getByText(
+        /link group "comp_pair" cannot mix fake \(first_name\) and continuous \(salary\) columns/i,
+      ),
+    ).toBeInTheDocument();
+    expect(within(dialog).getByTestId('apply-override-button')).toBeDisabled();
+    expect(onApply).not.toHaveBeenCalled();
+  });
+
+  it('displays warning sibling badges naming mismatched continuous settings and neutral indigo badges when aligned', () => {
+    const queryClient = createQueryClient();
+    const session = issueMockSession('alex.steward');
+    const tableRule: PolicyTableRule = {
+      schema_name: 'dbo',
+      table_name: 'compensation',
+      mode: 'de_identify',
+      columns: [
+        {
+          column: 'salary',
+          action: 'continuous',
+          classification: 'phi.quasi',
+          key_name: 'comp_key',
+          preset_id: null,
+          transform_params: {
+            link_group: 'comp_pair',
+            partition_by: ['dept'],
+            differential_privacy: true,
+            epsilon: 1.0,
+            min_partition_size: 25,
+            consistent: true,
+            consistent_with: 'emp_id',
+          },
+        },
+        {
+          column: 'bonus',
+          action: 'continuous',
+          classification: 'phi.quasi',
+          key_name: 'comp_key',
+          preset_id: null,
+          transform_params: {
+            link_group: 'comp_pair',
+            partition_by: ['dept'],
+            differential_privacy: true,
+            epsilon: 1.0,
+            min_partition_size: 25,
+            consistent: true,
+            consistent_with: 'emp_id',
+          },
+        },
+        {
+          column: 'equity',
+          action: 'continuous',
+          classification: 'phi.quasi',
+          key_name: 'other_key',
+          preset_id: null,
+          transform_params: {
+            link_group: 'comp_pair',
+            partition_by: ['region'],
+            differential_privacy: false,
+            consistent: false,
+          },
+        },
+      ],
+    };
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <LiveAnnouncerProvider>
+          <SessionProvider initialSession={session}>
+            <TransformPresetDrawer
+              policyId={POLICY_CLINICAL}
+              snapshotId={SNAP_CLINICAL_FULL}
+              environment="prod-analytics"
+              tableRule={tableRule}
+              columnRule={tableRule.columns[0]!}
+              presets={SAMPLE_PRESETS}
+              editable
+              canAuthor
+              canPreview={false}
+              onUpdateColumn={vi.fn()}
+              onClose={vi.fn()}
+            />
+          </SessionProvider>
+        </LiveAnnouncerProvider>
+      </QueryClientProvider>,
+    );
+
+    const dialog = screen.getByRole('dialog', { name: /transform & preset/i });
+    const linkGroupInput = within(dialog).getByLabelText('Link group');
+    // Continuous mismatch is a warning, not a hard error on the input (allows intermediate edits).
+    expect(linkGroupInput).not.toHaveAttribute('aria-invalid', 'true');
+
+    const siblings = within(dialog).getByTestId('link-group-siblings');
+    const bonusBadge = within(siblings).getByText('bonus');
+    expect(bonusBadge.className).toContain('bg-indigo-50');
+    expect(bonusBadge.className).toContain('border-indigo-200');
+
+    const equityLabel = within(siblings).getByText('equity');
+    const equityBadge = equityLabel.parentElement!;
+    expect(equityBadge.className).toContain('bg-amber-50');
+    expect(equityBadge.className).toContain('border-amber-300');
+    expect(equityBadge).toHaveTextContent(/partition_by/i);
+    expect(equityBadge).toHaveTextContent(/differential_privacy/i);
+    expect(equityBadge).toHaveTextContent(/consistent/i);
+    expect(equityBadge).toHaveTextContent(/key_name/i);
+    expect(equityBadge).toHaveTextContent(/consistent_with/i);
+  });
 });
