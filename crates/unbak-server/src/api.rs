@@ -94,7 +94,8 @@ use crate::models::{
     UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
     UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UsageExportRow, UsageSummaryResponse,
     UserProfile, ValidateInvitationResponse, ValidatePasswordResetResponse, WorkerActivityKind,
-    WorkerStatus, WorkspacePipelineHealthSummaryResponse, WorkspaceSmtpSettings,
+    WorkerMemoryTelemetry, WorkerStatus, WorkspacePipelineHealthSummaryResponse,
+    WorkspaceSmtpSettings,
 };
 use crate::notifications::{
     NotificationDispatcherConfig, TransactionalEmailOutcome, build_invitation_email_content,
@@ -1745,9 +1746,34 @@ async fn record_worker_heartbeat_and_publish(
     active_job_id: Option<String>,
     now: Timestamp,
 ) -> Result<()> {
+    record_worker_heartbeat_with_telemetry_and_publish(
+        state,
+        worker_id,
+        activity_kind,
+        active_job_id,
+        WorkerMemoryTelemetry::default(),
+        now,
+    )
+    .await
+}
+
+async fn record_worker_heartbeat_with_telemetry_and_publish(
+    state: &AppState,
+    worker_id: &str,
+    activity_kind: WorkerActivityKind,
+    active_job_id: Option<String>,
+    memory_telemetry: WorkerMemoryTelemetry,
+    now: Timestamp,
+) -> Result<()> {
     if let Some(transition) = state
         .store
-        .record_worker_activity(worker_id, activity_kind, active_job_id, now)
+        .record_worker_activity_with_telemetry(
+            worker_id,
+            activity_kind,
+            active_job_id,
+            memory_telemetry,
+            now,
+        )
         .await?
     {
         publish_worker_fleet_transition(&state.events, &transition);
@@ -6042,6 +6068,10 @@ async fn lease_work(
     user.require_permission(Permission::RunsExecute)?;
     let now = Timestamp::now();
     let worker_id = req.worker_id.clone();
+    let memory_telemetry = WorkerMemoryTelemetry {
+        default_memory_limit_bytes: req.default_memory_limit_bytes,
+        effective_memory_ceiling_bytes: req.effective_memory_ceiling_bytes,
+    };
     let work = state.store.lease_next_work(req, now).await?;
     let (activity_kind, active_job_id) = match &work {
         LeasedWork::Probe { lease } => (WorkerActivityKind::Probe, Some(lease.job.id.to_string())),
@@ -6055,8 +6085,15 @@ async fn lease_work(
         ),
         LeasedWork::None => (WorkerActivityKind::Idle, None),
     };
-    record_worker_heartbeat_and_publish(&state, &worker_id, activity_kind, active_job_id, now)
-        .await?;
+    record_worker_heartbeat_with_telemetry_and_publish(
+        &state,
+        &worker_id,
+        activity_kind,
+        active_job_id,
+        memory_telemetry,
+        now,
+    )
+    .await?;
     match &work {
         LeasedWork::Probe { lease } => {
             emit_event(
@@ -6122,13 +6159,24 @@ async fn lease_partition(
     user.require_permission(Permission::RunsExecute)?;
     let now = Timestamp::now();
     let worker_id = req.worker_id.clone();
+    let memory_telemetry = WorkerMemoryTelemetry {
+        default_memory_limit_bytes: req.default_memory_limit_bytes,
+        effective_memory_ceiling_bytes: req.effective_memory_ceiling_bytes,
+    };
     let partition = state.store.lease_next_partition(req, now).await?;
     let (activity_kind, active_job_id) = match &partition {
         Some(leased) => (WorkerActivityKind::Partition, Some(leased.id.to_string())),
         None => (WorkerActivityKind::Idle, None),
     };
-    record_worker_heartbeat_and_publish(&state, &worker_id, activity_kind, active_job_id, now)
-        .await?;
+    record_worker_heartbeat_with_telemetry_and_publish(
+        &state,
+        &worker_id,
+        activity_kind,
+        active_job_id,
+        memory_telemetry,
+        now,
+    )
+    .await?;
     if let Some(ref leased) = partition {
         emit_event(
             &state,

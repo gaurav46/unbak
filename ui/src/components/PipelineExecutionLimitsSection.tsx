@@ -1,0 +1,402 @@
+import { TriangleExclamationPoint } from 'lucide-react';
+import type { Pipeline } from '../api/types';
+import {
+  BYTES_PER_MIB,
+  MAX_MEMORY_BUDGET_MIB,
+  bytesToPipelineMemoryMib,
+  getMemoryBudgetClampState,
+  type OnlineWorkerMemorySummary,
+} from '../lib/workerMemory';
+import { TextInput } from './FormControls';
+
+export interface ExecutionLimitsDraft {
+  maxConcurrentInput: string;
+  memoryBudgetMibInput: string;
+  runTimeoutMinsInput: string;
+  partitionTimeoutSecsInput: string;
+}
+
+export interface ExecutionLimitsValidation {
+  parsedMaxConcurrent: number | null;
+  parsedMemoryBudgetMib: number | null;
+  parsedMemoryLimitBytes: number | null;
+  parsedRunTimeoutSecs: number | null;
+  parsedPartitionTimeoutSecs: number | null;
+  maxConcurrentInvalid: boolean;
+  memoryBudgetInvalid: boolean;
+  runTimeoutInvalid: boolean;
+  partitionTimeoutInvalid: boolean;
+  error: string | null;
+  preview: string;
+}
+
+function formatExecutionTimeoutCompact(secs: number): string {
+  if (secs < 60 || secs % 60 !== 0) {
+    return `${secs}s`;
+  }
+  if (secs <= 7200) {
+    return `${secs / 60}m`;
+  }
+  if (secs % 3600 === 0) {
+    return `${secs / 3600}h`;
+  }
+  return `${secs / 60}m`;
+}
+
+export function createExecutionLimitsDraft(
+  pipeline: Pick<
+    Pipeline,
+    | 'max_concurrent_partitions'
+    | 'memory_limit_bytes'
+    | 'run_timeout_secs'
+    | 'partition_timeout_secs'
+  > | null,
+): ExecutionLimitsDraft {
+  if (!pipeline) {
+    return {
+      maxConcurrentInput: '',
+      memoryBudgetMibInput: '',
+      runTimeoutMinsInput: '',
+      partitionTimeoutSecsInput: '',
+    };
+  }
+  return {
+    maxConcurrentInput:
+      pipeline.max_concurrent_partitions != null ? String(pipeline.max_concurrent_partitions) : '',
+    memoryBudgetMibInput:
+      pipeline.memory_limit_bytes != null
+        ? String(bytesToPipelineMemoryMib(pipeline.memory_limit_bytes))
+        : '',
+    runTimeoutMinsInput:
+      pipeline.run_timeout_secs != null
+        ? String(Math.max(1, Math.round(pipeline.run_timeout_secs / 60)))
+        : '',
+    partitionTimeoutSecsInput:
+      pipeline.partition_timeout_secs != null ? String(pipeline.partition_timeout_secs) : '',
+  };
+}
+
+export function formatExecutionLimitsPreview(
+  maxConcurrent: number | null,
+  memoryBudgetMib: number | null,
+  runTimeoutSecs: number | null,
+  partitionTimeoutSecs: number | null,
+): string {
+  const workerPart =
+    maxConcurrent !== null
+      ? maxConcurrent === 1
+        ? 'Up to 1 worker'
+        : `Up to ${maxConcurrent} workers`
+      : 'Unlimited workers';
+  const memoryPart = memoryBudgetMib !== null ? `${memoryBudgetMib} MiB memory` : null;
+  let timeoutPart = 'no timeout';
+  if (runTimeoutSecs !== null && partitionTimeoutSecs !== null) {
+    timeoutPart = `${formatExecutionTimeoutCompact(runTimeoutSecs)} run / ${formatExecutionTimeoutCompact(partitionTimeoutSecs)} partition`;
+  } else if (runTimeoutSecs !== null) {
+    timeoutPart = `${formatExecutionTimeoutCompact(runTimeoutSecs)} run timeout`;
+  } else if (partitionTimeoutSecs !== null) {
+    timeoutPart = `${formatExecutionTimeoutCompact(partitionTimeoutSecs)} partition timeout`;
+  }
+  return [workerPart, memoryPart, timeoutPart]
+    .filter((part): part is string => part !== null)
+    .join(' · ');
+}
+
+export function validateExecutionLimitsDraft(
+  draft: ExecutionLimitsDraft,
+  initialMemoryLimitBytes: number | null,
+): ExecutionLimitsValidation {
+  const initialMemoryBudgetMibInput =
+    initialMemoryLimitBytes != null
+      ? String(bytesToPipelineMemoryMib(initialMemoryLimitBytes))
+      : '';
+
+  const trimmedMaxConcurrent = draft.maxConcurrentInput.trim();
+  const parsedMaxConcurrent =
+    trimmedMaxConcurrent === ''
+      ? null
+      : /^\d+$/.test(trimmedMaxConcurrent)
+        ? Number.parseInt(trimmedMaxConcurrent, 10)
+        : Number.NaN;
+
+  const trimmedMemoryBudgetMib = draft.memoryBudgetMibInput.trim();
+  const parsedMemoryBudgetMib =
+    trimmedMemoryBudgetMib === ''
+      ? null
+      : /^\d+$/.test(trimmedMemoryBudgetMib)
+        ? Number.parseInt(trimmedMemoryBudgetMib, 10)
+        : Number.NaN;
+
+  const parsedMemoryLimitBytes =
+    trimmedMemoryBudgetMib === initialMemoryBudgetMibInput
+      ? initialMemoryLimitBytes
+      : parsedMemoryBudgetMib === null
+        ? null
+        : Number.isInteger(parsedMemoryBudgetMib)
+          ? parsedMemoryBudgetMib * BYTES_PER_MIB
+          : Number.NaN;
+
+  const trimmedRunTimeoutMins = draft.runTimeoutMinsInput.trim();
+  const parsedRunTimeoutMins =
+    trimmedRunTimeoutMins === ''
+      ? null
+      : /^\d+$/.test(trimmedRunTimeoutMins)
+        ? Number.parseInt(trimmedRunTimeoutMins, 10)
+        : Number.NaN;
+  const parsedRunTimeoutSecs =
+    parsedRunTimeoutMins === null
+      ? null
+      : Number.isInteger(parsedRunTimeoutMins)
+        ? parsedRunTimeoutMins * 60
+        : Number.NaN;
+
+  const trimmedPartitionTimeoutSecs = draft.partitionTimeoutSecsInput.trim();
+  const parsedPartitionTimeoutSecs =
+    trimmedPartitionTimeoutSecs === ''
+      ? null
+      : /^\d+$/.test(trimmedPartitionTimeoutSecs)
+        ? Number.parseInt(trimmedPartitionTimeoutSecs, 10)
+        : Number.NaN;
+
+  const maxConcurrentInvalid =
+    parsedMaxConcurrent !== null &&
+    (!Number.isInteger(parsedMaxConcurrent) ||
+      parsedMaxConcurrent < 1 ||
+      parsedMaxConcurrent > 1000);
+  const memoryBudgetInvalid =
+    parsedMemoryBudgetMib !== null &&
+    (!Number.isInteger(parsedMemoryBudgetMib) ||
+      parsedMemoryBudgetMib < 1 ||
+      parsedMemoryBudgetMib > MAX_MEMORY_BUDGET_MIB);
+  const runTimeoutInvalid =
+    parsedRunTimeoutMins !== null &&
+    (!Number.isInteger(parsedRunTimeoutMins) ||
+      parsedRunTimeoutMins < 1 ||
+      parsedRunTimeoutMins > 10080);
+  const partitionTimeoutRangeInvalid =
+    parsedPartitionTimeoutSecs !== null &&
+    (!Number.isInteger(parsedPartitionTimeoutSecs) ||
+      parsedPartitionTimeoutSecs < 30 ||
+      parsedPartitionTimeoutSecs > 86400);
+  const partitionExceedsRunTimeout =
+    !runTimeoutInvalid &&
+    !partitionTimeoutRangeInvalid &&
+    parsedRunTimeoutSecs !== null &&
+    parsedPartitionTimeoutSecs !== null &&
+    parsedPartitionTimeoutSecs > parsedRunTimeoutSecs;
+  const partitionTimeoutInvalid = partitionTimeoutRangeInvalid || partitionExceedsRunTimeout;
+
+  let error: string | null = null;
+  if (maxConcurrentInvalid) {
+    error = 'Max concurrent partitions must be an integer between 1 and 1000.';
+  } else if (memoryBudgetInvalid) {
+    error = `Memory budget must be an integer between 1 and ${MAX_MEMORY_BUDGET_MIB} MiB.`;
+  } else if (runTimeoutInvalid) {
+    error = 'Run timeout must be between 1 and 10080 minutes (7 days).';
+  } else if (partitionTimeoutRangeInvalid) {
+    error = 'Partition timeout must be between 30 and 86400 seconds (24 hours).';
+  } else if (partitionExceedsRunTimeout) {
+    error = 'Partition timeout must not exceed run timeout.';
+  }
+
+  const preview = formatExecutionLimitsPreview(
+    maxConcurrentInvalid ? null : parsedMaxConcurrent,
+    memoryBudgetInvalid ? null : parsedMemoryBudgetMib,
+    runTimeoutInvalid ? null : parsedRunTimeoutSecs,
+    partitionTimeoutRangeInvalid ? null : parsedPartitionTimeoutSecs,
+  );
+
+  return {
+    parsedMaxConcurrent: maxConcurrentInvalid ? null : parsedMaxConcurrent,
+    parsedMemoryBudgetMib: memoryBudgetInvalid ? null : parsedMemoryBudgetMib,
+    parsedMemoryLimitBytes: memoryBudgetInvalid ? null : parsedMemoryLimitBytes,
+    parsedRunTimeoutSecs: runTimeoutInvalid ? null : parsedRunTimeoutSecs,
+    parsedPartitionTimeoutSecs: partitionTimeoutInvalid ? null : parsedPartitionTimeoutSecs,
+    maxConcurrentInvalid,
+    memoryBudgetInvalid,
+    runTimeoutInvalid,
+    partitionTimeoutInvalid,
+    error,
+    preview,
+  };
+}
+
+export interface PipelineExecutionLimitsSectionProps {
+  idPrefix: string;
+  testId?: string;
+  previewTestId?: string;
+  draft: ExecutionLimitsDraft;
+  validation: ExecutionLimitsValidation;
+  workerMemory: OnlineWorkerMemorySummary;
+  errorSummaryId?: string;
+  disabled?: boolean;
+  onChange: (patch: Partial<ExecutionLimitsDraft>) => void;
+}
+
+export function PipelineExecutionLimitsSection({
+  idPrefix,
+  testId,
+  previewTestId,
+  draft,
+  validation,
+  workerMemory,
+  errorSummaryId,
+  disabled = false,
+  onChange,
+}: PipelineExecutionLimitsSectionProps) {
+  const maxConcurrentId = `${idPrefix}-max-concurrent`;
+  const memoryBudgetMibId = `${idPrefix}-memory-budget-mib`;
+  const memoryBudgetHintId = `${idPrefix}-memory-budget-hint`;
+  const memoryClampWarnId = `${idPrefix}-memory-clamp-warning`;
+  const runTimeoutMinsId = `${idPrefix}-run-timeout-mins`;
+  const partitionTimeoutSecsId = `${idPrefix}-partition-timeout-secs`;
+
+  const clampState = validation.memoryBudgetInvalid
+    ? { clamped: false, ceilingMib: workerMemory.lowestCeilingMib }
+    : getMemoryBudgetClampState(validation.parsedMemoryLimitBytes, workerMemory);
+
+  const showClampWarning = clampState.clamped && clampState.ceilingMib !== null;
+  const memoryDescribedBy = [
+    memoryBudgetHintId,
+    showClampWarning ? memoryClampWarnId : null,
+    validation.memoryBudgetInvalid && errorSummaryId ? errorSummaryId : null,
+  ]
+    .filter((id): id is string => id !== null)
+    .join(' ');
+
+  return (
+    <div
+      data-testid={testId ?? `${idPrefix}-execution-limits`}
+      className="rounded-lg border border-slate-200 bg-white p-3.5 space-y-2.5 flex flex-col justify-between"
+    >
+      <div className="space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[11px] font-bold uppercase tracking-wide text-slate-700">
+            Execution Limits
+          </span>
+          <span className="text-[11px] text-emerald-700 font-medium">
+            Worker cap, memory &amp; timeouts
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          <label className="flex flex-col justify-start gap-1">
+            <span className="text-slate-600 font-medium">Max concurrent partitions</span>
+            <TextInput
+              id={maxConcurrentId}
+              type="number"
+              min={1}
+              max={1000}
+              placeholder="Unlimited"
+              disabled={disabled}
+              invalid={validation.maxConcurrentInvalid}
+              aria-describedby={
+                validation.maxConcurrentInvalid && errorSummaryId ? errorSummaryId : undefined
+              }
+              value={draft.maxConcurrentInput}
+              onChange={(e) => onChange({ maxConcurrentInput: e.target.value })}
+              className="w-full rounded-md px-2.5 py-1.5 text-xs tabular-nums"
+            />
+          </label>
+
+          <label className="flex flex-col justify-start gap-1" htmlFor={memoryBudgetMibId}>
+            <span className="text-slate-600 font-medium">Memory budget (MiB)</span>
+            <TextInput
+              id={memoryBudgetMibId}
+              type="number"
+              min={1}
+              max={MAX_MEMORY_BUDGET_MIB}
+              placeholder="Worker default"
+              disabled={disabled}
+              invalid={validation.memoryBudgetInvalid}
+              aria-describedby={memoryDescribedBy}
+              value={draft.memoryBudgetMibInput}
+              onChange={(e) => onChange({ memoryBudgetMibInput: e.target.value })}
+              className={`w-full rounded-md px-2.5 py-1.5 text-xs tabular-nums ${
+                showClampWarning
+                  ? 'border-2! border-amber-400! focus:border-amber-500! focus:ring-amber-500!'
+                  : ''
+              }`}
+            />
+          </label>
+
+          <div className="sm:col-span-2 space-y-1.5">
+            <p
+              id={memoryBudgetHintId}
+              data-testid={`${idPrefix}-memory-ceiling-telemetry`}
+              className="text-[11px] text-slate-500"
+            >
+              {workerMemory.telemetryLabel}
+            </p>
+            {showClampWarning && (
+              <div
+                id={memoryClampWarnId}
+                role="status"
+                data-testid={`${idPrefix}-memory-clamp-warning`}
+                className="flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-900 leading-snug"
+              >
+                <TriangleExclamationPoint
+                  className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600"
+                  aria-hidden="true"
+                />
+                <span>
+                  Exceeds active worker ceiling ({clampState.ceilingMib} MiB). Workers will clamp
+                  runs to {clampState.ceilingMib} MiB until restarted with{' '}
+                  <code className="font-mono text-[10px] rounded bg-amber-100/80 px-1 py-0.5">
+                    --max-memory-limit-bytes
+                  </code>
+                  .
+                </span>
+              </div>
+            )}
+          </div>
+
+          <label className="flex flex-col justify-between gap-1">
+            <span className="text-slate-600 font-medium">Run timeout (min)</span>
+            <TextInput
+              id={runTimeoutMinsId}
+              type="number"
+              min={1}
+              max={10080}
+              placeholder="Unlimited"
+              disabled={disabled}
+              invalid={validation.runTimeoutInvalid}
+              aria-describedby={
+                validation.runTimeoutInvalid && errorSummaryId ? errorSummaryId : undefined
+              }
+              value={draft.runTimeoutMinsInput}
+              onChange={(e) => onChange({ runTimeoutMinsInput: e.target.value })}
+              className="w-full rounded-md px-2.5 py-1.5 text-xs tabular-nums"
+            />
+          </label>
+
+          <label className="flex flex-col justify-between gap-1">
+            <span className="text-slate-600 font-medium">Partition timeout (sec)</span>
+            <TextInput
+              id={partitionTimeoutSecsId}
+              type="number"
+              min={30}
+              max={86400}
+              placeholder="Unlimited"
+              disabled={disabled}
+              invalid={validation.partitionTimeoutInvalid}
+              aria-describedby={
+                validation.partitionTimeoutInvalid && errorSummaryId ? errorSummaryId : undefined
+              }
+              value={draft.partitionTimeoutSecsInput}
+              onChange={(e) => onChange({ partitionTimeoutSecsInput: e.target.value })}
+              className="w-full rounded-md px-2.5 py-1.5 text-xs tabular-nums"
+            />
+          </label>
+        </div>
+      </div>
+
+      <p
+        data-testid={previewTestId ?? `${idPrefix}-execution-limits-preview`}
+        className="text-[11px] font-mono text-emerald-800 bg-emerald-50/70 rounded px-2 py-1 border border-emerald-100"
+      >
+        {validation.preview}
+      </p>
+    </div>
+  );
+}

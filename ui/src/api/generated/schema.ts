@@ -3455,6 +3455,8 @@ export interface components {
             lease: components["schemas"]["LeasedDiscoveryJob"] | null;
         };
         LeasePartitionRequest: {
+            default_memory_limit_bytes?: number | null;
+            effective_memory_ceiling_bytes?: number | null;
             lease_ttl_secs?: number | null;
             /** Format: uuid */
             run_id?: string | null;
@@ -3471,6 +3473,8 @@ export interface components {
             lease?: components["schemas"]["LeasedProbeJob"] | null;
         };
         LeaseWorkRequest: {
+            default_memory_limit_bytes?: number | null;
+            effective_memory_ceiling_bytes?: number | null;
             lease_ttl_secs?: number | null;
             /** Format: uuid */
             run_id?: string | null;
@@ -5426,6 +5430,8 @@ export interface components {
         WorkerStatus: {
             active_job_id?: string | null;
             activity_kind: components["schemas"]["WorkerActivityKind"];
+            default_memory_limit_bytes?: number | null;
+            effective_memory_ceiling_bytes?: number | null;
             /** Format: date-time */
             first_seen_at: string;
             /** Format: date-time */
