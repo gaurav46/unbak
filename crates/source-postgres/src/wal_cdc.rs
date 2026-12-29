@@ -181,7 +181,7 @@ impl WalPreflightReport {
         if !self.publication_exists {
             return Err(PgSourceError::WalPreflightFailed {
                 reason: format!(
-                    "PostgreSQL publication `{publication_name}` does not exist; create it with `CREATE PUBLICATION {publication_name} FOR TABLE ...`"
+                    "PostgreSQL publication `{publication_name}` does not exist; create it with `CREATE PUBLICATION \"{publication_name}\" FOR TABLE ...`"
                 ),
             });
         }
@@ -1567,13 +1567,13 @@ mod tests {
             publication_exists: false,
             slot_exists: false,
         };
-        assert!(
-            no_pub
-                .validate("unbak_pub")
-                .unwrap_err()
-                .to_string()
-                .contains("unbak_pub")
-        );
+        let no_pub_err = no_pub.validate("unbak_pub").unwrap_err().to_string();
+        assert!(no_pub_err.contains("unbak_pub"));
+        assert!(no_pub_err.contains("CREATE PUBLICATION \"unbak_pub\" FOR TABLE ..."));
+
+        let mixed_pub_err = no_pub.validate("MyPub").unwrap_err().to_string();
+        assert!(mixed_pub_err.contains("MyPub"));
+        assert!(mixed_pub_err.contains("CREATE PUBLICATION \"MyPub\" FOR TABLE ..."));
 
         let ok = WalPreflightReport {
             wal_level: "logical".to_owned(),

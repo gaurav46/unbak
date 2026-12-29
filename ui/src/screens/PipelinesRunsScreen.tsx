@@ -154,10 +154,7 @@ import type {
 import type { ScreenId } from '../components/AppShell';
 import { AsyncSection } from '../components/AsyncSection';
 import { DeleteResourceDialog } from '../components/DeleteResourceDialog';
-import {
-  GuidedPipelineSetupWizard,
-  type PipelineWizardParamsUpdate,
-} from '../components/GuidedPipelineSetupWizard';
+import type { PipelineWizardParamsUpdate } from '../components/GuidedPipelineSetupWizard';
 import type { PipelineWizardRouteParams } from '../lib/pipelineSetupWizard';
 import { DialogErrorBoundary } from '../components/DialogErrorBoundary';
 import { EmptyState } from '../components/EmptyState';
@@ -309,6 +306,14 @@ const PostJobScriptsEditor = lazyWithRetry(
       default: m.PostJobScriptsEditor,
     })),
   { id: 'post-job-scripts-editor' },
+);
+
+const GuidedPipelineSetupWizard = lazyWithRetry(
+  () =>
+    import('../components/GuidedPipelineSetupWizard').then((m) => ({
+      default: m.GuidedPipelineSetupWizard,
+    })),
+  { id: 'guided-pipeline-setup-wizard' },
 );
 
 const RUN_STATUS_OPTIONS: readonly RunStatus[] = [
@@ -1399,19 +1404,25 @@ export function PipelinesRunsScreen({
         action={stageAction}
       />
       {isWizardOpen ? (
-        <GuidedPipelineSetupWizard
-          routeParams={wizardRouteParams ?? {}}
-          hasApprover={governanceReadiness.hasApprover}
-          onUpdateRouteParams={onUpdateWizardParams ? handleUpdateWizardRouteParams : undefined}
-          onRegisterDirtyGuard={onRegisterDirtyGuard}
-          onRequestNavigation={onRequestNavigation}
-          onNavigate={onNavigate}
-          onExit={handleCloseWizard}
-          onCreated={(created) => {
-            handleCloseWizard();
-            onSelectPipeline?.(created.id);
-          }}
-        />
+        <LazyInlineSection
+          loader={GuidedPipelineSetupWizard}
+          title="Unable to load Guided Pipeline Setup."
+          loadingLabel="Loading guided pipeline setup…"
+        >
+          <GuidedPipelineSetupWizard
+            routeParams={wizardRouteParams ?? {}}
+            hasApprover={governanceReadiness.hasApprover}
+            onUpdateRouteParams={onUpdateWizardParams ? handleUpdateWizardRouteParams : undefined}
+            onRegisterDirtyGuard={onRegisterDirtyGuard}
+            onRequestNavigation={onRequestNavigation}
+            onNavigate={onNavigate}
+            onExit={handleCloseWizard}
+            onCreated={(created) => {
+              handleCloseWizard();
+              onSelectPipeline?.(created.id);
+            }}
+          />
+        </LazyInlineSection>
       ) : (
         <>
           <WorkerOfflineBanner
