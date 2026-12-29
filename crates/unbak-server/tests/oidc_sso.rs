@@ -694,3 +694,195 @@ async fn require_sso_auth_blocks_human_password_login_but_allows_worker_service_
         .expect("worker login");
     assert_eq!(worker_resp.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn oidc_provisioned_user_cannot_bypass_sso_via_password_reset_or_local_login() {
+    let (issuer, _idp) = spawn_mock_idp().await;
+    let store = Arc::new(InMemoryStore::new());
+
+    // Seed a local admin account to exercise admin password reset and SMTP configuration.
+    let admin_hash = hash_password_async(secret_string("AdminPass!20260101"))
+        .await
+        .expect("hash admin");
+    store
+        .create_user(NewUser {
+            username: "local.admin".to_owned(),
+            display_name: "Local Admin".to_owned(),
+            password_hash: admin_hash,
+            roles: vec![Role::Admin],
+        })
+        .await
+        .expect("create admin");
+
+    // Default mode: UNBAK_OIDC_REQUIRE_SSO_AUTH=false.
+    let oidc = build_oidc_runtime(&issuer, false);
+    let app = build_router(AppState::new(store.clone()).with_oidc(oidc));
+
+    // 1. Provision an OIDC user via authorize + callback + exchange.
+    let (code, state, cookie) = run_authorize_and_idp(&app, None).await;
+    let cb_resp = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/auth/oidc/callback?code={code}&state={state}"))
+                .header(header::COOKIE, &cookie)
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("callback");
+    assert_eq!(cb_resp.status(), StatusCode::FOUND);
+    let cb_location = cb_resp
+        .headers()
+        .get(header::LOCATION)
+        .expect("location")
+        .to_str()
+        .expect("utf8");
+    let parsed_cb = reqwest::Url::parse(&format!("https://console.invalid{cb_location}"))
+        .expect("parse callback url");
+    let cb_params: HashMap<String, String> = parsed_cb.query_pairs().into_owned().collect();
+    let exchange_code = cb_params.get("code").expect("exchange code");
+
+    let ex_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/auth/oidc/exchange")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({ "code": exchange_code })).expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("exchange");
+    assert_eq!(ex_resp.status(), StatusCode::OK);
+    let ex_bytes = axum::body::to_bytes(ex_resp.into_body(), usize::MAX)
+        .await
+        .expect("bytes");
+    let oidc_login: LoginResponse = serde_json::from_slice(&ex_bytes).expect("login json");
+    let oidc_user_id = oidc_login.user.id;
+    let oidc_username = oidc_login.user.username.clone();
+    let oidc_email = oidc_login
+        .user
+        .email
+        .clone()
+        .expect("OIDC user should have email");
+
+    // Log in as local admin (local accounts still work when require_sso_auth=false).
+    let admin_login_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({
+                        "username": "local.admin",
+                        "password": "AdminPass!20260101"
+                    }))
+                    .expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("admin login");
+    assert_eq!(admin_login_resp.status(), StatusCode::OK);
+    let admin_login_bytes = axum::body::to_bytes(admin_login_resp.into_body(), usize::MAX)
+        .await
+        .expect("bytes");
+    let admin_login: LoginResponse =
+        serde_json::from_slice(&admin_login_bytes).expect("admin login json");
+
+    // Configure SMTP so POST /api/auth/password-reset/request runs its user lookup path.
+    let smtp_resp = app
+        .clone()
+        .oneshot(
+            Request::put("/api/notifications/smtp")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", admin_login.access_token),
+                )
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({
+                        "host": "127.0.0.1",
+                        "port": 2525,
+                        "tls_mode": "starttls",
+                        "from_address": "noreply@unbak.local"
+                    }))
+                    .expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("configure smtp");
+    assert_eq!(smtp_resp.status(), StatusCode::OK);
+
+    // 2. Request self-service password reset for the OIDC account (by email and by username):
+    //    returns uniform 200 anti-enumeration response, but creates 0 audit entries.
+    for identifier in [&oidc_email, &oidc_username] {
+        let reset_req_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/auth/password-reset/request")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::to_vec(&json!({ "identifier": identifier })).expect("json"),
+                    ))
+                    .expect("req"),
+            )
+            .await
+            .expect("password reset request");
+        assert_eq!(reset_req_resp.status(), StatusCode::OK);
+    }
+    let audit = store.list_audit(Default::default()).await.expect("audit");
+    let reset_req_events: Vec<_> = audit
+        .entries
+        .iter()
+        .filter(|e| e.action == "auth.password_reset.request")
+        .collect();
+    assert!(
+        reset_req_events.is_empty(),
+        "expected 0 auth.password_reset.request audit entries for OIDC user, found {}",
+        reset_req_events.len()
+    );
+
+    // 3. Admin password reset against the OIDC user fails with 403 Forbidden.
+    let admin_reset_resp = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/users/{oidc_user_id}/reset-password"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", admin_login.access_token),
+                )
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({
+                        "password": "InertTestPassword!2026"
+                    }))
+                    .expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("admin reset password");
+    assert_eq!(admin_reset_resp.status(), StatusCode::FORBIDDEN);
+
+    // 4. Local password login for the OIDC user fails with 401 Unauthorized.
+    let oidc_local_login_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({
+                        "username": oidc_username,
+                        "password": "InertTestPassword!2026"
+                    }))
+                    .expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("oidc local login");
+    assert_eq!(oidc_local_login_resp.status(), StatusCode::UNAUTHORIZED);
+}
