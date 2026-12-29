@@ -308,7 +308,7 @@ export interface ApplyDriftToDraftDrawerProps {
   onStaged: (result: ApplySchemaChangesToDraftResponse, firstTableKey: string | undefined) => void;
 }
 
-type DriftPreviewStatus = 'loading' | 'error' | 'ready';
+type DriftPreviewStatus = 'loading' | 'refreshing' | 'error' | 'ready';
 
 function ApplyDriftUnavailableDrawer({
   returnFocusRef,
@@ -469,12 +469,10 @@ function ApplyDriftToDraftDrawerContent({
     ? 'error'
     : isPreviewLoading || !previewQuery.data
       ? 'loading'
-      : 'ready';
-  const canSubmit =
-    Boolean(previewQuery.data) &&
-    baseVersionNum !== null &&
-    !hasPreviewError &&
-    !previewQuery.isFetching;
+      : previewQuery.isFetching
+        ? 'refreshing'
+        : 'ready';
+  const canSubmit = previewStatus === 'ready' && baseVersionNum !== null;
 
   const armRetryFocusRestore = useDismissFocusRestore({
     isVisible: hasPreviewError,
@@ -540,9 +538,9 @@ function ApplyDriftToDraftDrawerContent({
   const submitDisabledReason =
     baseVersionNum === null
       ? 'Target policy must have an existing version before staging drift changes.'
-      : hasPreviewError
+      : previewStatus === 'error'
         ? 'Resolve the preview error before staging drift changes.'
-        : isPreviewLoading || previewQuery.isFetching
+        : previewStatus === 'loading' || previewStatus === 'refreshing'
           ? 'Waiting for authoritative drift preview from server.'
           : undefined;
 
@@ -655,6 +653,7 @@ function ApplyDriftToDraftDrawerContent({
             {(() => {
               switch (previewStatus) {
                 case 'loading':
+                case 'refreshing':
                   return (
                     <>
                       <LoaderCircle

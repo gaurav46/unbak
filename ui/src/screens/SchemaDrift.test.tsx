@@ -9,13 +9,7 @@ import type { SchemaChange } from '../api/types';
 import { SchemaChangesPanel } from '../components/SchemaChangesPanel';
 import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
 import { SessionProvider } from '../context/SessionContext';
-import {
-  CONN_CLINICAL,
-  POLICY_CLINICAL,
-  SINK_CLICKHOUSE,
-  SNAP_CLINICAL_DIFF,
-  SNAP_CLINICAL_FULL,
-} from '../mocks/data';
+import { CONN_CLINICAL, POLICY_CLINICAL, SINK_CLICKHOUSE, SNAP_CLINICAL_FULL } from '../mocks/data';
 import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
@@ -2034,7 +2028,7 @@ describe('Schema drift ledger UI', () => {
       <QueryClientProvider client={queryClient}>
         <SessionProvider initialSession={session}>
           <LiveAnnouncerProvider>
-            <SchemaChangesPanel connectionId={CONN_CLINICAL} snapshotId={SNAP_CLINICAL_DIFF} />
+            <SchemaChangesPanel connectionId={CONN_CLINICAL} snapshotId={null} />
           </LiveAnnouncerProvider>
         </SessionProvider>
       </QueryClientProvider>,

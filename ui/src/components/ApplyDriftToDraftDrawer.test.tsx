@@ -314,7 +314,7 @@ function renderDrawer(options?: {
       />
     </QueryClientProvider>,
   );
-  return { ...utils, onClose, onStaged };
+  return { ...utils, queryClient, onClose, onStaged };
 }
 
 function disabledOptionValues(select: HTMLSelectElement): string[] {
@@ -923,5 +923,70 @@ describe('ApplyDriftToDraftDrawer (server-authoritative preview rules)', () => {
       expect(screen.queryByRole('dialog', { name: /apply drift to draft policy/i })).toBeNull();
     });
     expect(trigger).toHaveFocus();
+  });
+
+  it('shows syncing status and disables submit while a background preview refetch is in flight without unmounting rows', async () => {
+    const user = userEvent.setup();
+    let attempt = 0;
+    let releaseRefetch: (() => void) | null = null;
+
+    server.use(
+      http.post(`${API_BASE}/schema-changes/preview-draft`, async ({ request }) => {
+        attempt += 1;
+        const body = (await request.json()) as PreviewSchemaChangesForDraftRequest;
+        if (attempt === 2) {
+          await new Promise<void>((resolve) => {
+            releaseRefetch = resolve;
+          });
+        }
+        return HttpResponse.json(buildServerPreview(LOWER_POLICY, body.schema_change_ids));
+      }),
+    );
+
+    const { queryClient } = renderDrawer({ changes: [SAMPLE_CHANGES[0]!] });
+    const dialog = await screen.findByRole('dialog', { name: /apply drift to draft policy/i });
+    const ssnSelect = await within(dialog).findByLabelText<HTMLSelectElement>(
+      /^default transform for public\.patients\.ssn$/i,
+    );
+    const syncBar = within(dialog).getByTestId('apply-drift-rules-sync-bar');
+    const stageBtn = within(dialog).getByRole('button', { name: /^stage draft v4$/i });
+
+    expect(syncBar).toHaveTextContent(/lower-env rules synced from server/i);
+    expect(stageBtn).toBeEnabled();
+
+    await user.selectOptions(ssnSelect, 'redact');
+    expect(ssnSelect).toHaveValue('redact');
+
+    // Trigger a background refetch while cached preview data is already present.
+    void queryClient.invalidateQueries({ queryKey: ['schema-changes', 'preview-draft'] });
+
+    await waitFor(() => {
+      expect(syncBar).toHaveTextContent(/syncing lower-env rules from server/i);
+    });
+    expect(syncBar).not.toHaveTextContent(/synced from server/i);
+    expect(syncBar.querySelector('.lucide-shield-check')).toBeNull();
+    expect(stageBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(stageBtn).toHaveAttribute(
+      'title',
+      'Waiting for authoritative drift preview from server.',
+    );
+    // Preview rows stay mounted and preserve operator overrides during background refetch.
+    expect(
+      within(dialog).getByLabelText<HTMLSelectElement>(
+        /^default transform for public\.patients\.ssn$/i,
+      ),
+    ).toHaveValue('redact');
+
+    releaseRefetch!();
+
+    await waitFor(() => {
+      expect(syncBar).toHaveTextContent(/lower-env rules synced from server/i);
+    });
+    expect(stageBtn).toBeEnabled();
+    expect(
+      within(dialog).getByLabelText<HTMLSelectElement>(
+        /^default transform for public\.patients\.ssn$/i,
+      ),
+    ).toHaveValue('redact');
   });
 });
