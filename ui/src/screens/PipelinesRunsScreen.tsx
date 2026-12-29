@@ -4,6 +4,7 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -180,6 +181,7 @@ import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion'
 import { ModalDialog } from '../components/ModalDialog';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import { PermissionNotice } from '../components/PermissionNotice';
+import { useMenuButton } from '../lib/useMenuButton';
 import {
   draftsToPostJobScriptInputs,
   getPostJobListErrorId,
@@ -10379,8 +10381,17 @@ function RunDetail({
   const [rerunError, setRerunError] = useState<string | null>(null);
   const [retryError, setRetryError] = useState<string | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
-  const [downloadMenuOpen, setDownloadMenuOpen] = useState(false);
-  const downloadMenuRef = useRef<HTMLDivElement | null>(null);
+  const downloadMenuId = useId();
+  const {
+    open: downloadMenuOpen,
+    close: closeDownloadMenu,
+    containerRef: downloadMenuContainerRef,
+    triggerRef: downloadMenuTriggerRef,
+    menuRef: downloadMenuPanelRef,
+    handleTriggerClick: handleDownloadMenuTriggerClick,
+    handleTriggerKeyDown: handleDownloadMenuTriggerKeyDown,
+    handleMenuKeyDown: handleDownloadMenuKeyDown,
+  } = useMenuButton();
   const [retryingPartitionId, setRetryingPartitionId] = useState<string | null>(null);
   const [resettingPartitionId, setResettingPartitionId] = useState<string | null>(null);
   const [confirmingResetPartitionId, setConfirmingResetPartitionId] = useState<string | null>(null);
@@ -10716,30 +10727,6 @@ function RunDetail({
     window.print();
   }, []);
 
-  useEffect(() => {
-    if (!downloadMenuOpen) return;
-    const handlePointerDown = (event: MouseEvent) => {
-      if (
-        downloadMenuRef.current &&
-        event.target instanceof Node &&
-        !downloadMenuRef.current.contains(event.target)
-      ) {
-        setDownloadMenuOpen(false);
-      }
-    };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setDownloadMenuOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [downloadMenuOpen]);
-
   if (runQuery.isLoading) {
     return (
       <LoadingStatus as="p" className="text-sm text-slate-500">
@@ -10870,9 +10857,16 @@ function RunDetail({
     );
   };
 
-  const handleDownloadLogs = (format: 'text' | 'jsonl', mode: RunLogMode) => {
+  const handleDownloadLogs = (
+    format: 'text' | 'jsonl',
+    mode: RunLogMode,
+    source: 'primary' | 'menu' = 'primary',
+  ) => {
     if (downloadLogs.isPending) return;
-    setDownloadMenuOpen(false);
+    closeDownloadMenu();
+    if (source === 'menu') {
+      downloadMenuTriggerRef.current?.focus();
+    }
     setDownloadError(null);
     downloadLogs.mutate(
       { runId: run.id, format, mode },
@@ -11008,7 +11002,7 @@ function RunDetail({
                 </>
               )}
             </OutlinedButton>
-            <div ref={downloadMenuRef} className="relative inline-flex items-center gap-1">
+            <div ref={downloadMenuContainerRef} className="relative inline-flex items-center gap-1">
               <ActionButton
                 tone={diagnosticEnabled ? 'primary' : 'outlined'}
                 pending={downloadLogs.isPending}
@@ -11021,23 +11015,30 @@ function RunDetail({
                 Download Logs
               </ActionButton>
               <ActionButton
+                ref={downloadMenuTriggerRef}
                 tone={diagnosticEnabled ? 'primary' : 'outlined'}
-                disabled={downloadLogs.isPending}
+                pending={downloadLogs.isPending}
+                preserveFocusWhenPending
                 aria-label="Download log options"
                 aria-haspopup="menu"
                 aria-expanded={downloadMenuOpen}
+                aria-controls={downloadMenuOpen ? downloadMenuId : undefined}
                 data-testid="download-logs-menu-btn"
-                onClick={() => setDownloadMenuOpen((prev) => !prev)}
+                onClick={handleDownloadMenuTriggerClick}
+                onKeyDown={handleDownloadMenuTriggerKeyDown}
+                icon={<ChevronDown className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
                 iconOnly
                 size="sm"
-              >
-                <ChevronDown className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              </ActionButton>
+              />
               {downloadMenuOpen && (
                 <div
+                  ref={downloadMenuPanelRef}
+                  id={downloadMenuId}
                   role="menu"
+                  tabIndex={-1}
                   aria-label="Download run logs"
                   data-testid="download-logs-menu"
+                  onKeyDown={handleDownloadMenuKeyDown}
                   className="absolute right-0 top-full z-30 mt-1.5 w-64 rounded-xl border border-slate-200 bg-white py-1.5 shadow-lg"
                 >
                   <div className="px-3 py-1 text-[11px] font-semibold text-slate-500">
@@ -11047,7 +11048,7 @@ function RunDetail({
                     type="button"
                     role="menuitem"
                     data-testid="download-redacted-log-btn"
-                    onClick={() => handleDownloadLogs('text', 'redacted')}
+                    onClick={() => handleDownloadLogs('text', 'redacted', 'menu')}
                     className="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs text-slate-800 hover:bg-slate-50 focus-ring-visible"
                   >
                     <span>Download redacted.log</span>
@@ -11057,7 +11058,7 @@ function RunDetail({
                     type="button"
                     role="menuitem"
                     data-testid="download-redacted-jsonl-btn"
-                    onClick={() => handleDownloadLogs('jsonl', 'redacted')}
+                    onClick={() => handleDownloadLogs('jsonl', 'redacted', 'menu')}
                     className="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs text-slate-800 hover:bg-slate-50 focus-ring-visible"
                   >
                     <span>Download redacted.jsonl</span>
@@ -11066,7 +11067,7 @@ function RunDetail({
 
                   {canDiagnosticLogs && diagnosticEnabled && (
                     <>
-                      <div className="my-1.5 border-t border-slate-200" />
+                      <div role="separator" className="my-1.5 border-t border-slate-200" />
                       <div className="flex items-center gap-1.5 px-3 py-1 text-[11px] font-semibold text-amber-900">
                         <ShieldCheck
                           className="h-3.5 w-3.5 shrink-0 text-amber-700"
@@ -11087,7 +11088,7 @@ function RunDetail({
                             type="button"
                             role="menuitem"
                             data-testid="download-diagnostic-log-btn"
-                            onClick={() => handleDownloadLogs('text', 'diagnostic')}
+                            onClick={() => handleDownloadLogs('text', 'diagnostic', 'menu')}
                             className="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs text-slate-800 hover:bg-amber-50/70 focus-ring-visible"
                           >
                             <span>Download diagnostic.log</span>
@@ -11097,7 +11098,7 @@ function RunDetail({
                             type="button"
                             role="menuitem"
                             data-testid="download-diagnostic-jsonl-btn"
-                            onClick={() => handleDownloadLogs('jsonl', 'diagnostic')}
+                            onClick={() => handleDownloadLogs('jsonl', 'diagnostic', 'menu')}
                             className="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs text-slate-800 hover:bg-amber-50/70 focus-ring-visible"
                           >
                             <span>Download diagnostic.jsonl</span>

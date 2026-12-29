@@ -1151,6 +1151,7 @@ export function ActionButton({
   ...props
 }: ActionButtonProps) {
   const resolvedAriaLabel = pending && pendingLabel && !pendingAriaLabel ? undefined : ariaLabel;
+  const labelContent = pending && pendingLabel ? pendingLabel : children;
 
   return (
     <SoftDisabledButton
@@ -1170,7 +1171,9 @@ export function ActionButton({
       ) : (
         icon
       )}
-      <span>{pending && pendingLabel ? pendingLabel : children}</span>
+      {labelContent !== undefined && labelContent !== null && labelContent !== false && (
+        <span>{labelContent}</span>
+      )}
     </SoftDisabledButton>
   );
 }
