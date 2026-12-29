@@ -246,6 +246,9 @@ export type CreateUserInvitationRequest = Schemas['CreateUserInvitationRequest']
 export type AcceptInvitationRequest = Schemas['AcceptInvitationRequest'];
 export type RequestPasswordResetRequest = Schemas['RequestPasswordResetRequest'];
 export type ConfirmPasswordResetRequest = Schemas['ConfirmPasswordResetRequest'];
+export type WorkspaceSignupSettings = Schemas['WorkspaceSignupSettings'];
+export type UpdateWorkspaceSignupSettingsRequest = Schemas['UpdateWorkspaceSignupSettingsRequest'];
+export type SignupRequest = Schemas['SignupRequest'];
 
 export type PqcChallengeResponse = Schemas['PqcChallengeResponse'];
 export type PqcEncryptedEnvelope = Schemas['PqcEncryptedEnvelope'];

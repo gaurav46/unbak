@@ -78,11 +78,12 @@ use crate::models::{
     UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
     UpdatePipelineScheduleRequest, UpdatePipelineTagRequest, UpdatePolicyRequest,
     UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest,
-    UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UsageExportResult,
-    UsageSummaryResponse, UserInvitation, UserProfile, ValidateInvitationResponse,
-    ValidatePasswordResetResponse, WebhookCustomHeader, WebhookPayloadProperty, WorkerActivityKind,
-    WorkerFleetSummary, WorkerFleetTransition, WorkerMemoryTelemetry, WorkerStatus,
-    WorkspacePipelineHealthSummaryResponse, WorkspaceSmtpSettings,
+    UpdateUserRequest, UpdateWorkspaceSignupSettingsRequest, UpdateWorkspaceSmtpSettingsRequest,
+    UpsertDocRequest, UsageExportResult, UsageSummaryResponse, UserInvitation, UserProfile,
+    ValidateInvitationResponse, ValidatePasswordResetResponse, WebhookCustomHeader,
+    WebhookPayloadProperty, WorkerActivityKind, WorkerFleetSummary, WorkerFleetTransition,
+    WorkerMemoryTelemetry, WorkerStatus, WorkspacePipelineHealthSummaryResponse,
+    WorkspaceSignupSettings, WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
 
@@ -4041,6 +4042,30 @@ pub trait MetadataStore: Send + Sync {
             .await
     }
 
+    /// Fetch the current workspace-level self-service signup policy.
+    async fn get_signup_settings(&self) -> Result<WorkspaceSignupSettings>;
+
+    /// Update the workspace-level self-service signup policy and append an `ML-DSA-65`-signed
+    /// audit entry.
+    async fn update_signup_settings(
+        &self,
+        actor: &AuthUser,
+        req: UpdateWorkspaceSignupSettingsRequest,
+    ) -> Result<WorkspaceSignupSettings>;
+
+    /// Complete opt-in self-service registration for a new user whose email domain matches the
+    /// workspace allowlist, binding the configured default least-privilege role, recording a
+    /// signed audit event, and minting an `ML-DSA-65` session token.
+    async fn signup_user(
+        &self,
+        username: String,
+        display_name: String,
+        email: String,
+        password_hash: String,
+        pqc_transport: &str,
+        device: &str,
+    ) -> Result<LoginResponse>;
+
     /// Fetch the current workspace-level SMTP relay configuration (never returns raw passwords).
     async fn get_smtp_settings(&self) -> Result<WorkspaceSmtpSettings>;
 
@@ -4096,6 +4121,114 @@ pub trait MetadataStore: Send + Sync {
         secret_id: Option<Uuid>,
         custom_headers: &[WebhookCustomHeader],
     ) -> Result<()>;
+}
+
+/// Maximum number of allowed email domains that may be configured for self-service signup.
+pub const MAX_SIGNUP_ALLOWED_DOMAINS: usize = 100;
+
+/// Maximum UTF-8 byte length of a user display name.
+pub const MAX_DISPLAY_NAME_LEN: usize = 128;
+
+/// Validate and normalize a single self-service signup email domain (e.g. `acme.com`).
+///
+/// Trims whitespace, strips a single optional leading `@`, lowercases ASCII, and enforces
+/// RFC-style DNS hostname labels (`[a-z0-9-]`, no leading/trailing `-`, at least one dot,
+/// no wildcards, total length `<= 253`, label length `1..=63`).
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if the domain is empty, malformed, or contains wildcards
+/// or control/whitespace characters.
+pub fn validate_signup_domain(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_prefix('@').unwrap_or(trimmed).trim();
+    if stripped.is_empty() {
+        return Err(ServerError::Validation(
+            "allowed email domain must be non-empty".to_owned(),
+        ));
+    }
+    if stripped.len() > 253 {
+        return Err(ServerError::Validation(
+            "allowed email domain must be at most 253 characters".to_owned(),
+        ));
+    }
+    if stripped
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(ServerError::Validation(
+            "allowed email domain must not contain whitespace or control characters".to_owned(),
+        ));
+    }
+    let normalized = stripped.to_ascii_lowercase();
+    let labels: Vec<&str> = normalized.split('.').collect();
+    if labels.len() < 2 {
+        return Err(ServerError::Validation(format!(
+            "allowed email domain `{normalized}` must include a dot (e.g. acme.com)"
+        )));
+    }
+    for label in &labels {
+        if label.is_empty() || label.len() > 63 {
+            return Err(ServerError::Validation(format!(
+                "allowed email domain `{normalized}` contains an invalid DNS label"
+            )));
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return Err(ServerError::Validation(format!(
+                "allowed email domain `{normalized}` labels must not start or end with `-`"
+            )));
+        }
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(ServerError::Validation(format!(
+                "allowed email domain `{normalized}` may only contain ASCII letters, digits, hyphens, and dots"
+            )));
+        }
+    }
+    Ok(normalized)
+}
+
+/// Validate, normalize, and case-insensitively deduplicate the workspace signup domain allowlist.
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if any domain is invalid or the list exceeds
+/// [`MAX_SIGNUP_ALLOWED_DOMAINS`].
+pub fn validate_signup_allowed_domains(domains: &[String]) -> Result<Vec<String>> {
+    let mut deduped = Vec::with_capacity(domains.len().min(MAX_SIGNUP_ALLOWED_DOMAINS));
+    for raw in domains {
+        let normalized = validate_signup_domain(raw)?;
+        if !deduped.contains(&normalized) {
+            if deduped.len() >= MAX_SIGNUP_ALLOWED_DOMAINS {
+                return Err(ServerError::Validation(format!(
+                    "self-service signup allowlist may contain at most {MAX_SIGNUP_ALLOWED_DOMAINS} domains"
+                )));
+            }
+            deduped.push(normalized);
+        }
+    }
+    Ok(deduped)
+}
+
+/// Extract the lowercase domain portion of a normalized email address (`local@domain`).
+pub fn email_domain(normalized_email: &str) -> Option<String> {
+    let (_, domain) = normalized_email.rsplit_once('@')?;
+    let trimmed = domain.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+/// Returns `true` when `role_name` or its granted `permissions` are considered high-risk and
+/// therefore forbidden as the automatic default role for self-service signup.
+///
+/// Blocks `admin`, `approver`, and any custom role containing at least one high-risk permission
+/// ([`Permission::is_high_risk`]).
+pub fn is_high_risk_signup_role(role_name: &str, permissions: &[Permission]) -> bool {
+    role_name == Role::Admin.as_str()
+        || role_name == Role::Approver.as_str()
+        || permissions.iter().any(|p| p.is_high_risk())
 }
 
 /// Validate a local login username (`^[A-Za-z0-9._-]{2,64}$`).

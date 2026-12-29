@@ -46,6 +46,7 @@ import type {
   TransformPresetRecord,
   UserInvitation,
   UserProfile,
+  WorkspaceSignupSettings,
   WorkspaceSmtpSettings,
 } from '../api/types';
 import {
@@ -1264,6 +1265,7 @@ export interface MockState {
   smtpSettings: WorkspaceSmtpSettings;
   oidcConfig: OidcAdminConfigResponse;
   oidcExchangeCodes: Map<string, string>;
+  signupSettings: WorkspaceSignupSettings;
   auditCount: number;
 }
 
@@ -3455,6 +3457,12 @@ export function createInitialMockState(): MockState {
       require_sso_auth: false,
     },
     oidcExchangeCodes: new Map(),
+    signupSettings: {
+      enabled: false,
+      allowed_domains: [],
+      default_role: 'viewer',
+      updated_at: null,
+    },
     auditCount: 0,
   };
 }

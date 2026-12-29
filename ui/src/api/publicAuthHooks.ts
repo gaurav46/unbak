@@ -5,6 +5,7 @@ import type {
   ConfirmPasswordResetRequest,
   OidcExchangeRequest,
   RequestPasswordResetRequest,
+  SignupRequest,
 } from './types';
 
 export function useOidcStatus(enabled = true) {
@@ -24,6 +25,29 @@ export function useExchangeOidcCode() {
   return useMutation({
     mutationFn: (body: OidcExchangeRequest) =>
       apiCall('post', '/auth/oidc/exchange', {
+        body,
+        skipUnauthorizedHandler: true,
+      }),
+  });
+}
+
+export function useSignupStatus(enabled = true) {
+  return useQuery({
+    queryKey: ['auth', 'signup', 'status'],
+    enabled,
+    retry: false,
+    queryFn: ({ signal }) =>
+      apiCall('get', '/auth/signup/status', {
+        signal,
+        skipUnauthorizedHandler: true,
+      }),
+  });
+}
+
+export function useSignup() {
+  return useMutation({
+    mutationFn: (body: SignupRequest) =>
+      apiCall('post', '/auth/signup', {
         body,
         skipUnauthorizedHandler: true,
       }),
