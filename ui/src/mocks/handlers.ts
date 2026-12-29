@@ -151,6 +151,8 @@ import type {
   RunLogLevel,
   RunLogsResponse,
   RunPartition,
+  RuntimeEnvironmentSettingEntry,
+  RuntimeEnvironmentSettingsResponse,
   SecretRef,
   SecretUsageRef,
   SensitivityRecommendationGroup,
@@ -180,6 +182,7 @@ import type {
   UpdatePipelineTagRequest,
   UpdatePolicyRequest,
   UpdateRoleRequest,
+  UpdateRuntimeEnvironmentSettingRequest,
   UpdateSecretRequest,
   UpdateSinkRequest,
   UpdateTransformPresetRequest,
@@ -664,6 +667,270 @@ function createDefaultMockWorkers(): WorkerStatus[] {
 
 let mockWorkers: WorkerStatus[] = createDefaultMockWorkers();
 
+interface MockRuntimeSettingOverride {
+  value: unknown;
+  updated_at: string;
+  updated_by: string | null;
+}
+
+const MAX_MOCK_EXPORT_BYTES = 100 * 1024 * 1024;
+const MAX_MOCK_LONG_POLL_TIMEOUT_SECS = 300;
+
+let mockRuntimeSettingOverrides = new Map<string, MockRuntimeSettingOverride>();
+
+function buildMockRuntimeSettingsResponse(): RuntimeEnvironmentSettingsResponse {
+  const mkLive = (
+    base: Omit<
+      RuntimeEnvironmentSettingEntry,
+      'effective_value' | 'source' | 'reload_mode' | 'updated_at' | 'updated_by'
+    >,
+  ): RuntimeEnvironmentSettingEntry => {
+    const override = mockRuntimeSettingOverrides.get(base.key);
+    if (override) {
+      return {
+        ...base,
+        effective_value: override.value,
+        source: 'override',
+        reload_mode: 'live',
+        updated_at: override.updated_at,
+        updated_by: override.updated_by,
+      };
+    }
+    if (base.startup_value !== null && base.startup_value !== undefined) {
+      return {
+        ...base,
+        effective_value: base.startup_value,
+        source: 'startup',
+        reload_mode: 'live',
+        updated_at: null,
+        updated_by: null,
+      };
+    }
+    return {
+      ...base,
+      effective_value: base.default_value,
+      source: 'default',
+      reload_mode: 'live',
+      updated_at: null,
+      updated_by: null,
+    };
+  };
+
+  const mkStartup = (
+    base: Omit<
+      RuntimeEnvironmentSettingEntry,
+      'effective_value' | 'source' | 'reload_mode' | 'updated_at' | 'updated_by'
+    >,
+  ): RuntimeEnvironmentSettingEntry => ({
+    ...base,
+    effective_value:
+      base.startup_value !== null && base.startup_value !== undefined
+        ? base.startup_value
+        : base.default_value,
+    source: base.startup_value !== null && base.startup_value !== undefined ? 'startup' : 'default',
+    reload_mode: 'restart_only',
+    updated_at: null,
+    updated_by: null,
+  });
+
+  return {
+    settings: [
+      mkLive({
+        key: 'public_url',
+        category: 'security',
+        description:
+          'Canonical public origin used when generating invitation and password-reset email links.',
+        value_type: 'string',
+        dev_only: false,
+        unit: null,
+        default_value: null,
+        startup_value: null,
+      }),
+      mkLive({
+        key: 'probe_allow_private_networks',
+        category: 'network',
+        description:
+          'Allow outbound connection/sink/webhook probes to reach RFC1918 and RFC4193 private network addresses.',
+        value_type: 'boolean',
+        dev_only: false,
+        unit: null,
+        default_value: false,
+        startup_value: null,
+      }),
+      mkLive({
+        key: 'probe_allow_loopback',
+        category: 'network',
+        description:
+          'Allow outbound probes to target loopback (127.0.0.0/8, ::1) addresses. Dev-only; never enable in production.',
+        value_type: 'boolean',
+        dev_only: true,
+        unit: null,
+        default_value: false,
+        startup_value: null,
+      }),
+      mkLive({
+        key: 'audit_export_max_bytes',
+        category: 'audit',
+        description: 'Maximum response payload size in bytes for audit log export downloads.',
+        value_type: 'integer',
+        dev_only: false,
+        unit: 'bytes',
+        default_value: 10_485_760,
+        startup_value: null,
+      }),
+      mkLive({
+        key: 'usage_export_max_bytes',
+        category: 'audit',
+        description: 'Maximum response payload size in bytes for usage report export downloads.',
+        value_type: 'integer',
+        dev_only: false,
+        unit: 'bytes',
+        default_value: 10_485_760,
+        startup_value: null,
+      }),
+      mkLive({
+        key: 'probe_long_poll_timeout_secs',
+        category: 'network',
+        description:
+          'Maximum duration in seconds that worker probe long-poll requests wait before returning.',
+        value_type: 'integer',
+        dev_only: false,
+        unit: 'seconds',
+        default_value: 30,
+        startup_value: null,
+      }),
+      mkStartup({
+        key: 'cors_origins',
+        category: 'security',
+        description: 'Allowed CORS origins bound at router startup (restart required to change).',
+        value_type: 'string_list',
+        dev_only: false,
+        unit: null,
+        default_value: [],
+        startup_value: ['https://console.acme.io'],
+      }),
+      mkStartup({
+        key: 'bind',
+        category: 'network',
+        description:
+          'Socket address that the HTTP listener is bound to (restart required to change).',
+        value_type: 'string',
+        dev_only: false,
+        unit: null,
+        default_value: '0.0.0.0:8080',
+        startup_value: '0.0.0.0:8080',
+      }),
+      mkStartup({
+        key: 'allowed_backup_dir',
+        category: 'security',
+        description:
+          'Filesystem root permitted for local backup files (restart required to change).',
+        value_type: 'string',
+        dev_only: false,
+        unit: null,
+        default_value: null,
+        startup_value: '/var/lib/unbak/backups',
+      }),
+      mkStartup({
+        key: 'request_timeout',
+        category: 'network',
+        description:
+          'HTTP request timeout in seconds bound in router middleware (restart required to change).',
+        value_type: 'integer',
+        dev_only: false,
+        unit: 'seconds',
+        default_value: 30,
+        startup_value: 30,
+      }),
+      mkStartup({
+        key: 'login_request_timeout',
+        category: 'security',
+        description:
+          'HTTP request timeout in seconds for authentication endpoints (restart required to change).',
+        value_type: 'integer',
+        dev_only: false,
+        unit: 'seconds',
+        default_value: 10,
+        startup_value: 10,
+      }),
+    ],
+  };
+}
+
+function validateAndNormalizeMockRuntimeSetting(key: string, raw: unknown): unknown {
+  switch (key) {
+    case 'public_url': {
+      if (raw === null || raw === undefined) return null;
+      if (typeof raw !== 'string') {
+        throw badRequest('public_url must be a string or null');
+      }
+      const trimmed = raw.trim().replace(/\/+$/, '');
+      if (!trimmed) return null;
+      let parsed: URL;
+      try {
+        parsed = new URL(trimmed);
+      } catch {
+        throw badRequest(
+          'public_url must be a valid http:// or https:// origin (for example https://console.example.com)',
+        );
+      }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw badRequest('public_url must use http:// or https://');
+      }
+      if (parsed.username || parsed.password) {
+        throw badRequest('public_url must not contain embedded credentials');
+      }
+      if ((parsed.pathname && parsed.pathname !== '/') || parsed.search || parsed.hash) {
+        throw badRequest('public_url must be an origin without a path, query string, or fragment');
+      }
+      return parsed.origin;
+    }
+    case 'probe_allow_private_networks':
+    case 'probe_allow_loopback': {
+      if (typeof raw === 'boolean') return raw;
+      if (typeof raw === 'string') {
+        const normalized = raw.trim().toLowerCase();
+        if (normalized === 'true') return true;
+        if (normalized === 'false') return false;
+      }
+      throw badRequest(`${key} must be a boolean`);
+    }
+    case 'audit_export_max_bytes':
+    case 'usage_export_max_bytes': {
+      const parsed =
+        typeof raw === 'number'
+          ? raw
+          : typeof raw === 'string' && /^\d+$/.test(raw.trim())
+            ? Number(raw.trim())
+            : Number.NaN;
+      if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_MOCK_EXPORT_BYTES) {
+        throw badRequest(`${key} must be between 1 and ${MAX_MOCK_EXPORT_BYTES} bytes`);
+      }
+      return parsed;
+    }
+    case 'probe_long_poll_timeout_secs': {
+      const parsed =
+        typeof raw === 'number'
+          ? raw
+          : typeof raw === 'string' && /^\d+$/.test(raw.trim())
+            ? Number(raw.trim())
+            : Number.NaN;
+      if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_MOCK_LONG_POLL_TIMEOUT_SECS) {
+        throw badRequest(`${key} must be between 1 and ${MAX_MOCK_LONG_POLL_TIMEOUT_SECS} seconds`);
+      }
+      return parsed;
+    }
+    case 'bind':
+    case 'cors_origins':
+    case 'allowed_backup_dir':
+    case 'request_timeout':
+    case 'login_request_timeout':
+      throw badRequest(`setting \`${key}\` is restart-only and cannot be modified at runtime`);
+    default:
+      throw notFound('runtime_setting', key);
+  }
+}
+
 /**
  * Override the mock worker fleet list in unit tests.
  * @testOnly
@@ -684,6 +951,7 @@ export function resetMockState(): void {
   clearAllMockRunTimers();
   state = createInitialMockState();
   mockWorkers = createDefaultMockWorkers();
+  mockRuntimeSettingOverrides = new Map();
   mockEventSeq = 0;
 }
 
@@ -3262,6 +3530,53 @@ export const handlers: HttpHandler[] = [
     };
   }),
   route('get', '/system/workers', () => mockWorkers.map((w) => ({ ...w }))),
+  route('get', '/system/settings', () => buildMockRuntimeSettingsResponse()),
+  route('put', '/system/settings/{key}', async ({ params, request, caller }) => {
+    requirePermission(caller, 'system:settings_manage');
+    const key = params.key ?? '';
+    const body = await jsonBody<UpdateRuntimeEnvironmentSettingRequest>(request);
+    const normalized = validateAndNormalizeMockRuntimeSetting(key, body.value ?? null);
+    mockRuntimeSettingOverrides.set(key, {
+      value: normalized,
+      updated_at: new Date().toISOString(),
+      updated_by: caller.id,
+    });
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'system.settings.override',
+      resource_kind: 'runtime_setting',
+      resource_id: key,
+      metadata: { key, value: normalized },
+    });
+    const entry = buildMockRuntimeSettingsResponse().settings.find((item) => item.key === key);
+    if (!entry) throw notFound('runtime_setting', key);
+    return entry;
+  }),
+  route('delete', '/system/settings/{key}', async ({ params, caller }) => {
+    requirePermission(caller, 'system:settings_manage');
+    const key = params.key ?? '';
+    const snapshot = buildMockRuntimeSettingsResponse();
+    const entry = snapshot.settings.find((item) => item.key === key);
+    if (!entry) {
+      throw notFound('runtime_setting', key);
+    }
+    if (entry.reload_mode === 'restart_only') {
+      throw badRequest(`setting \`${key}\` is restart-only and cannot be modified at runtime`);
+    }
+    mockRuntimeSettingOverrides.delete(key);
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'system.settings.reset',
+      resource_kind: 'runtime_setting',
+      resource_id: key,
+      metadata: { key },
+    });
+    const updated = buildMockRuntimeSettingsResponse().settings.find((item) => item.key === key);
+    if (!updated) throw notFound('runtime_setting', key);
+    return updated;
+  }),
   route('get', '/auth/tokens', ({ caller }) => {
     const nowMs = Date.now();
     return state.personalTokens
@@ -10568,6 +10883,7 @@ export const handlers: HttpHandler[] = [
         destination_namespace_mode: pipe.destination_namespace_mode,
         destination_namespace_format: pipe.destination_namespace_format ?? null,
         destination_table_prefix: pipe.destination_table_prefix ?? null,
+        include_destination_metadata_columns: Boolean(pipe.include_destination_metadata_columns),
         tag_ids: (pipe.tags ?? []).map((t) => t.id),
       },
       references: {
@@ -10807,6 +11123,7 @@ export const handlers: HttpHandler[] = [
         destination_namespace_mode: cfg.destination_namespace_mode ?? 'destination_defined',
         destination_namespace_format: cfg.destination_namespace_format ?? null,
         destination_table_prefix: cfg.destination_table_prefix ?? null,
+        include_destination_metadata_columns: Boolean(cfg.include_destination_metadata_columns),
         tags: resolvedTags,
         created_by: existing?.created_by ?? caller.id,
         created_at: existing?.created_at ?? nowIso,
@@ -11078,6 +11395,9 @@ export const handlers: HttpHandler[] = [
         destination_namespace_mode: nextDestMode,
         destination_namespace_format: nextDestMode === 'custom' ? nextDestFormat : null,
         destination_table_prefix: nextDestPrefix,
+        include_destination_metadata_columns:
+          body.include_destination_metadata_columns ??
+          Boolean(source.include_destination_metadata_columns),
         tags: resolveMockPipelineTags(state, body.tag_ids ?? source.tags.map((t) => t.id)),
         created_by: caller.id,
         created_at: new Date().toISOString(),
@@ -11307,6 +11627,7 @@ export const handlers: HttpHandler[] = [
         destination_namespace_mode: destMode,
         destination_namespace_format: destFormat,
         destination_table_prefix: destPrefix,
+        include_destination_metadata_columns: Boolean(body.include_destination_metadata_columns),
         tags: resolveMockPipelineTags(state, body.tag_ids ?? []),
         created_by: caller.id,
         created_at: new Date().toISOString(),
@@ -11654,6 +11975,9 @@ export const handlers: HttpHandler[] = [
     existing.destination_namespace_mode = nextDestMode;
     existing.destination_namespace_format = nextDestMode === 'custom' ? nextDestFormat : null;
     existing.destination_table_prefix = nextDestPrefix;
+    if (body.include_destination_metadata_columns !== undefined) {
+      existing.include_destination_metadata_columns = body.include_destination_metadata_columns;
+    }
     if (body.tag_ids !== undefined) {
       existing.tags = resolveMockPipelineTags(state, body.tag_ids);
     }
@@ -13046,6 +13370,9 @@ export const handlers: HttpHandler[] = [
         destination_namespace_mode: pipeline.destination_namespace_mode,
         destination_namespace_format: pipeline.destination_namespace_format ?? null,
         destination_table_prefix: pipeline.destination_table_prefix ?? null,
+        include_destination_metadata_columns: Boolean(
+          pipeline.include_destination_metadata_columns,
+        ),
         destination_targets: destinationTargets,
         ...(rawSelected !== null ? { selected_tables: [...rawSelected] } : {}),
         policy_tables_total: policyTablesTotal,
@@ -13197,6 +13524,9 @@ export const handlers: HttpHandler[] = [
         destination_namespace_mode: pipeline.destination_namespace_mode,
         destination_namespace_format: pipeline.destination_namespace_format ?? null,
         destination_table_prefix: pipeline.destination_table_prefix ?? null,
+        include_destination_metadata_columns: Boolean(
+          pipeline.include_destination_metadata_columns,
+        ),
         destination_targets: destinationTargets,
         ...(rawSelected !== null ? { selected_tables: [...rawSelected] } : {}),
         policy_tables_total: policyTablesTotal,

@@ -1215,6 +1215,9 @@
           "drift_policy": {
             "$ref": "#/components/schemas/DriftPolicy"
           },
+          "include_destination_metadata_columns": {
+            "type": "boolean"
+          },
           "name": {
             "type": "string"
           },
@@ -2406,6 +2409,9 @@
           },
           "drift_policy": {
             "$ref": "#/components/schemas/DriftPolicy"
+          },
+          "include_destination_metadata_columns": {
+            "type": "boolean"
           },
           "max_concurrent_partitions": {
             "maximum": 1000,
@@ -4949,7 +4955,8 @@
           "audit:read",
           "users:manage",
           "roles:manage",
-          "notifications:manage"
+          "notifications:manage",
+          "system:settings_manage"
         ],
         "type": "string"
       },
@@ -5094,6 +5101,9 @@
           "id": {
             "format": "uuid",
             "type": "string"
+          },
+          "include_destination_metadata_columns": {
+            "type": "boolean"
           },
           "last_scheduled_at": {
             "format": "date-time",
@@ -5338,6 +5348,9 @@
           "failure_warning_window_hours": {
             "minimum": 1,
             "type": "integer"
+          },
+          "include_destination_metadata_columns": {
+            "type": "boolean"
           },
           "max_concurrent_partitions": {
             "maximum": 1000,
@@ -8957,6 +8970,9 @@
             "format": "uuid",
             "type": "string"
           },
+          "include_destination_metadata_columns": {
+            "type": "boolean"
+          },
           "key_versions": {
             "additionalProperties": {
               "type": "integer"
@@ -9452,6 +9468,113 @@
           "aborted"
         ],
         "type": "string"
+      },
+      "RuntimeEnvironmentSettingCategory": {
+        "enum": [
+          "network",
+          "security",
+          "audit"
+        ],
+        "type": "string"
+      },
+      "RuntimeEnvironmentSettingEntry": {
+        "properties": {
+          "category": {
+            "$ref": "#/components/schemas/RuntimeEnvironmentSettingCategory"
+          },
+          "default_value": {},
+          "description": {
+            "type": "string"
+          },
+          "dev_only": {
+            "type": "boolean"
+          },
+          "effective_value": {},
+          "key": {
+            "type": "string"
+          },
+          "reload_mode": {
+            "$ref": "#/components/schemas/RuntimeEnvironmentSettingReloadMode"
+          },
+          "source": {
+            "$ref": "#/components/schemas/RuntimeEnvironmentSettingSource"
+          },
+          "startup_value": {},
+          "unit": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updated_by": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "value_type": {
+            "$ref": "#/components/schemas/RuntimeEnvironmentSettingValueType"
+          }
+        },
+        "required": [
+          "key",
+          "category",
+          "description",
+          "value_type",
+          "effective_value",
+          "default_value",
+          "startup_value",
+          "source",
+          "reload_mode",
+          "dev_only"
+        ],
+        "type": "object"
+      },
+      "RuntimeEnvironmentSettingReloadMode": {
+        "enum": [
+          "live",
+          "restart_only"
+        ],
+        "type": "string"
+      },
+      "RuntimeEnvironmentSettingSource": {
+        "enum": [
+          "default",
+          "startup",
+          "override"
+        ],
+        "type": "string"
+      },
+      "RuntimeEnvironmentSettingValueType": {
+        "enum": [
+          "string",
+          "boolean",
+          "integer",
+          "string_list"
+        ],
+        "type": "string"
+      },
+      "RuntimeEnvironmentSettingsResponse": {
+        "properties": {
+          "settings": {
+            "items": {
+              "$ref": "#/components/schemas/RuntimeEnvironmentSettingEntry"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "settings"
+        ],
+        "type": "object"
       },
       "SchemaChange": {
         "properties": {
@@ -11730,6 +11853,9 @@
           "drift_policy": {
             "$ref": "#/components/schemas/DriftPolicy"
           },
+          "include_destination_metadata_columns": {
+            "type": "boolean"
+          },
           "max_concurrent_partitions": {
             "maximum": 1000,
             "minimum": 1,
@@ -12034,6 +12160,15 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "UpdateRuntimeEnvironmentSettingRequest": {
+        "properties": {
+          "value": {}
+        },
+        "required": [
+          "value"
+        ],
         "type": "object"
       },
       "UpdateSecretRequest": {
@@ -26313,6 +26448,293 @@
         "summary": "List paginated, server-filtered classification suggestions (catalog:read; masked samples require samples:view_masked)",
         "tags": [
           "classification"
+        ]
+      }
+    },
+    "/api/system/settings": {
+      "get": {
+        "operationId": "listSystemSettings",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimeEnvironmentSettingsResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List effective live-reloadable and restart-only runtime environment settings with provenance and reload metadata",
+        "tags": [
+          "system"
+        ]
+      }
+    },
+    "/api/system/settings/{key}": {
+      "delete": {
+        "operationId": "resetSystemSetting",
+        "parameters": [
+          {
+            "description": "Canonical runtime environment setting key (e.g. public_url, probe_allow_private_networks)",
+            "in": "path",
+            "name": "key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimeEnvironmentSettingEntry"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error (setting is restart-only)"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Delete a live runtime environment setting override and restore the startup flag or built-in default immediately (system:settings_manage)",
+        "tags": [
+          "system"
+        ]
+      },
+      "put": {
+        "operationId": "updateSystemSetting",
+        "parameters": [
+          {
+            "description": "Canonical runtime environment setting key (e.g. public_url, probe_allow_private_networks)",
+            "in": "path",
+            "name": "key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateRuntimeEnvironmentSettingRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimeEnvironmentSettingEntry"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error (malformed value, out-of-range limit, or restart-only setting)"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Save a validated live override for a reloadable runtime environment setting without restarting (system:settings_manage)",
+        "tags": [
+          "system"
         ]
       }
     },
