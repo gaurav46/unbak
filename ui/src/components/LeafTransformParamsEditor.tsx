@@ -36,16 +36,25 @@ import {
   validateRandomTimestampBounds,
   validateSequenceGroupName,
 } from '../lib/transformParams';
+import { TriangleExclamationPoint } from 'lucide-react';
 import {
   DEFAULT_CATEGORICAL_DP_EPSILON,
   DEFAULT_CATEGORICAL_DP_MIN_CATEGORY_COUNT,
+  DEFAULT_CONTINUOUS_DP_EPSILON,
+  DEFAULT_CONTINUOUS_DP_MIN_PARTITION_SIZE,
   getEventTimestampsPartitionColumnBlockReason,
   MAX_CATEGORICAL_DP_EPSILON,
   MAX_CATEGORICAL_DP_MIN_CATEGORY_COUNT,
+  MAX_CONTINUOUS_DP_EPSILON,
+  MAX_CONTINUOUS_DP_MIN_PARTITION_SIZE,
   MAX_LOWER_ENV_CATEGORICAL_DP_EPSILON,
+  MAX_LOWER_ENV_CONTINUOUS_DP_EPSILON,
   MIN_CATEGORICAL_DP_EPSILON,
   MIN_CATEGORICAL_DP_MIN_CATEGORY_COUNT,
+  MIN_CONTINUOUS_DP_EPSILON,
+  MIN_CONTINUOUS_DP_MIN_PARTITION_SIZE,
   MIN_LOWER_ENV_CATEGORICAL_DP_MIN_CATEGORY_COUNT,
+  MIN_LOWER_ENV_CONTINUOUS_DP_MIN_PARTITION_SIZE,
 } from '../lib/lowerEnvGuardrails';
 import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import {
@@ -324,6 +333,8 @@ export interface LeafTransformParamsEditorProps {
   extraFakeContent?: ReactNode;
   /** Optional extra content rendered inside the `continuous` section (e.g., top-level link group controls). */
   extraContinuousContent?: ReactNode;
+  /** Reports invalid live numeric drafts for `continuous` transforms (e.g. non-finite or unparseable values that are not yet committed to `params`). */
+  onContinuousDraftErrorChange?: (error: string | null) => void;
   /** Optional ref populated with a flush callback that resolves & clears pending numeric drafts. */
   flushRef?: RefObject<(() => TransformParams | null) | null>;
   /** All columns in the current table (including hidden/catalog columns) for `consistent_with` and `partition_by` selection. */
@@ -979,7 +990,7 @@ function computeFlushedLeafTransformParams({
         nextParams = clearOptionalParam(nextParams, 'epsilon');
       } else {
         const parsed = parseFiniteNumberDraft(trimmed);
-        if (parsed !== null && parsed >= 0.1 && parsed <= 10.0 && parsed !== params?.epsilon) {
+        if (parsed !== null && parsed !== params?.epsilon) {
           nextParams = { ...nextParams, epsilon: parsed };
         }
       }
@@ -993,13 +1004,8 @@ function computeFlushedLeafTransformParams({
       if (!trimmed) {
         nextParams = clearOptionalParam(nextParams, 'min_partition_size');
       } else {
-        const parsed = parseIntegerDraft(trimmed);
-        if (
-          parsed !== null &&
-          parsed >= 2 &&
-          parsed <= 10000 &&
-          parsed !== params?.min_partition_size
-        ) {
+        const parsed = parseFiniteNumberDraft(trimmed);
+        if (parsed !== null && parsed !== params?.min_partition_size) {
           nextParams = { ...nextParams, min_partition_size: parsed };
         }
       }
@@ -1043,6 +1049,7 @@ export function LeafTransformParamsEditor({
   onChange,
   extraFakeContent,
   extraContinuousContent,
+  onContinuousDraftErrorChange,
   flushRef,
   tableColumns = [],
   currentColumnName,
@@ -1209,6 +1216,35 @@ export function LeafTransformParamsEditor({
       : params?.max !== undefined && params?.max !== null
         ? String(params.max)
         : '';
+  const continuousLiveDraftError = (() => {
+    if (action !== 'continuous') return null;
+    const dpEnabled = Boolean(params?.differential_privacy);
+    const trimmedEpsilon = displayedContinuousEpsilon.trim();
+    if (dpEnabled && trimmedEpsilon !== '' && parseFiniteNumberDraft(trimmedEpsilon) === null) {
+      return `Epsilon must be a finite number between ${MIN_CONTINUOUS_DP_EPSILON} and ${MAX_CONTINUOUS_DP_EPSILON}.`;
+    }
+    const trimmedMinPart = displayedContinuousMinPartitionSize.trim();
+    if (dpEnabled && trimmedMinPart !== '' && parseIntegerDraft(trimmedMinPart) === null) {
+      return `Min partition size must be a whole number between ${MIN_CONTINUOUS_DP_MIN_PARTITION_SIZE} and ${MAX_CONTINUOUS_DP_MIN_PARTITION_SIZE}.`;
+    }
+    const trimmedMin = displayedContinuousMin.trim();
+    if (trimmedMin !== '' && parseFiniteNumberDraft(trimmedMin) === null) {
+      return 'Min bound must be a finite number.';
+    }
+    const trimmedMax = displayedContinuousMax.trim();
+    if (trimmedMax !== '' && parseFiniteNumberDraft(trimmedMax) === null) {
+      return 'Max bound must be a finite number.';
+    }
+    return null;
+  })();
+  useEffect(() => {
+    onContinuousDraftErrorChange?.(continuousLiveDraftError);
+  }, [onContinuousDraftErrorChange, continuousLiveDraftError]);
+  useEffect(() => {
+    return () => {
+      onContinuousDraftErrorChange?.(null);
+    };
+  }, [onContinuousDraftErrorChange]);
   const displayedDpEpsilon =
     dpEpsilonDraft && dpEpsilonDraft.source === fullDraftSourceKey
       ? dpEpsilonDraft.value
@@ -2846,6 +2882,7 @@ export function LeafTransformParamsEditor({
             selectClassName={selectClass}
             showOptionalBadge
             helperText="Resamples within each unique tuple of sibling Keep, Categorical, or hidden columns."
+            errorTestId="categorical-partition-by-error"
             onAddColumn={handleAddPartitionColumn}
             onRemoveColumn={handleRemovePartitionColumn}
           />
@@ -2942,22 +2979,33 @@ export function LeafTransformParamsEditor({
 
     const trimmedEpsilon = displayedContinuousEpsilon.trim();
     const parsedEpsilon = parseFiniteNumberDraft(displayedContinuousEpsilon);
-    const epsilonError =
-      dpEnabled &&
-      trimmedEpsilon !== '' &&
-      (parsedEpsilon === null || parsedEpsilon < 0.1 || parsedEpsilon > 10.0)
-        ? 'Epsilon must be a finite number between 0.1 and 10.'
-        : null;
+    const epsilonError = !dpEnabled
+      ? null
+      : trimmedEpsilon !== '' &&
+          (parsedEpsilon === null ||
+            parsedEpsilon < MIN_CONTINUOUS_DP_EPSILON ||
+            parsedEpsilon > MAX_CONTINUOUS_DP_EPSILON)
+        ? `Epsilon must be a finite number between ${MIN_CONTINUOUS_DP_EPSILON} and ${MAX_CONTINUOUS_DP_EPSILON}.`
+        : isLowerEnvPhiDirect &&
+            (parsedEpsilon ?? DEFAULT_CONTINUOUS_DP_EPSILON) > MAX_LOWER_ENV_CONTINUOUS_DP_EPSILON
+          ? `Lower-env PHI requires epsilon <= ${MAX_LOWER_ENV_CONTINUOUS_DP_EPSILON}.`
+          : null;
     const epsilonErrorId = `${editorIdPrefix}-continuous-epsilon-error`;
 
     const trimmedMinPartSize = displayedContinuousMinPartitionSize.trim();
     const parsedMinPartSize = parseIntegerDraft(displayedContinuousMinPartitionSize);
-    const minPartSizeError =
-      dpEnabled &&
-      trimmedMinPartSize !== '' &&
-      (parsedMinPartSize === null || parsedMinPartSize < 2 || parsedMinPartSize > 10000)
-        ? 'Min partition size must be a whole number between 2 and 10000.'
-        : null;
+    const minPartSizeError = !dpEnabled
+      ? null
+      : trimmedMinPartSize !== '' &&
+          (parsedMinPartSize === null ||
+            parsedMinPartSize < MIN_CONTINUOUS_DP_MIN_PARTITION_SIZE ||
+            parsedMinPartSize > MAX_CONTINUOUS_DP_MIN_PARTITION_SIZE)
+        ? `Min partition size must be a whole number between ${MIN_CONTINUOUS_DP_MIN_PARTITION_SIZE} and ${MAX_CONTINUOUS_DP_MIN_PARTITION_SIZE}.`
+        : isLowerEnvPhiDirect &&
+            (parsedMinPartSize ?? DEFAULT_CONTINUOUS_DP_MIN_PARTITION_SIZE) <
+              MIN_LOWER_ENV_CONTINUOUS_DP_MIN_PARTITION_SIZE
+          ? `Lower-env PHI requires min partition size >= ${MIN_LOWER_ENV_CONTINUOUS_DP_MIN_PARTITION_SIZE}.`
+          : null;
     const minPartSizeErrorId = `${editorIdPrefix}-continuous-min-part-size-error`;
 
     const trimmedMin = displayedContinuousMin.trim();
@@ -2979,12 +3027,22 @@ export function LeafTransformParamsEditor({
       boundsError = 'Min bound must be strictly less than max bound.';
     } else if (dpEnabled && (trimmedMin === '' || trimmedMax === '')) {
       boundsError = 'Differential privacy requires finite min clip and max clip bounds.';
+    } else if (
+      dpEnabled &&
+      parsedMin !== null &&
+      parsedMax !== null &&
+      (!Number.isFinite(parsedMax - parsedMin) ||
+        !Number.isFinite((parsedMax - parsedMin) * (parsedMax - parsedMin)))
+    ) {
+      boundsError = 'Clip bound span (max - min) overflows finite DP sensitivity.';
     }
     const boundsErrorId = `${editorIdPrefix}-continuous-bounds-error`;
     const dpSwitchId = `${editorIdPrefix}-continuous-dp-switch`;
 
     const handleToggleDp = () => {
       if (!editable) return;
+      setContinuousEpsilonDraft(null);
+      setContinuousMinPartitionSizeDraft(null);
       if (dpEnabled) {
         const next: TransformParams = { ...params };
         delete next.differential_privacy;
@@ -2995,8 +3053,9 @@ export function LeafTransformParamsEditor({
         onChange({
           ...params,
           differential_privacy: true,
-          epsilon: params?.epsilon ?? 1.0,
-          min_partition_size: params?.min_partition_size ?? 25,
+          epsilon: params?.epsilon ?? DEFAULT_CONTINUOUS_DP_EPSILON,
+          min_partition_size:
+            params?.min_partition_size ?? DEFAULT_CONTINUOUS_DP_MIN_PARTITION_SIZE,
         });
       }
     };
@@ -3025,6 +3084,7 @@ export function LeafTransformParamsEditor({
               selectId={`${editorIdPrefix}-continuous-partition-by-add`}
               labelClassName={labelClass}
               selectClassName={selectClass}
+              errorTestId="continuous-partition-by-error"
               onAddColumn={handleAddPartitionColumn}
               onRemoveColumn={handleRemovePartitionColumn}
             />
@@ -3058,6 +3118,20 @@ export function LeafTransformParamsEditor({
             />
           </div>
 
+          {isLowerEnvPhiDirect && (
+            <div className="flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50/90 px-2.5 py-2 text-[11px] leading-snug text-amber-950">
+              <TriangleExclamationPoint
+                className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
+                aria-hidden="true"
+              />
+              <p>
+                Lower-env PHI guardrail: requires epsilon &lt;={' '}
+                {MAX_LOWER_ENV_CONTINUOUS_DP_EPSILON.toFixed(1)}, min partition size &gt;={' '}
+                {MIN_LOWER_ENV_CONTINUOUS_DP_MIN_PARTITION_SIZE}, and finite min/max clip bounds.
+              </p>
+            </div>
+          )}
+
           {dpEnabled && (
             <div className={compact ? 'space-y-2' : 'grid grid-cols-1 gap-3 sm:grid-cols-2'}>
               <div>
@@ -3069,9 +3143,13 @@ export function LeafTransformParamsEditor({
                     aria-describedby={epsilonError ? epsilonErrorId : undefined}
                     type="number"
                     step="any"
-                    min={0.1}
-                    max={10}
-                    placeholder="1.0"
+                    min={MIN_CONTINUOUS_DP_EPSILON}
+                    max={
+                      isLowerEnvPhiDirect
+                        ? MAX_LOWER_ENV_CONTINUOUS_DP_EPSILON
+                        : MAX_CONTINUOUS_DP_EPSILON
+                    }
+                    placeholder={DEFAULT_CONTINUOUS_DP_EPSILON.toFixed(1)}
                     value={displayedContinuousEpsilon}
                     onChange={(e) => {
                       const raw = e.target.value;
@@ -3084,7 +3162,7 @@ export function LeafTransformParamsEditor({
                         return;
                       }
                       const parsed = parseFiniteNumberDraft(trimmed);
-                      if (parsed !== null && parsed >= 0.1 && parsed <= 10.0) {
+                      if (parsed !== null) {
                         onChange({ ...params, epsilon: parsed });
                       }
                     }}
@@ -3095,7 +3173,7 @@ export function LeafTransformParamsEditor({
                         return;
                       }
                       const parsed = parseFiniteNumberDraft(trimmed);
-                      if (parsed !== null && parsed >= 0.1 && parsed <= 10.0) {
+                      if (parsed !== null) {
                         setContinuousEpsilonDraft(null);
                         if (parsed !== params?.epsilon) {
                           onChange({ ...params, epsilon: parsed });
@@ -3124,9 +3202,13 @@ export function LeafTransformParamsEditor({
                     invalid={Boolean(minPartSizeError)}
                     aria-describedby={minPartSizeError ? minPartSizeErrorId : undefined}
                     type="number"
-                    min={2}
-                    max={10000}
-                    placeholder="25"
+                    min={
+                      isLowerEnvPhiDirect
+                        ? MIN_LOWER_ENV_CONTINUOUS_DP_MIN_PARTITION_SIZE
+                        : MIN_CONTINUOUS_DP_MIN_PARTITION_SIZE
+                    }
+                    max={MAX_CONTINUOUS_DP_MIN_PARTITION_SIZE}
+                    placeholder={String(DEFAULT_CONTINUOUS_DP_MIN_PARTITION_SIZE)}
                     value={displayedContinuousMinPartitionSize}
                     onChange={(e) => {
                       const raw = e.target.value;
@@ -3141,8 +3223,8 @@ export function LeafTransformParamsEditor({
                         onChange(Object.keys(next).length > 0 ? next : null);
                         return;
                       }
-                      const parsed = parseIntegerDraft(trimmed);
-                      if (parsed !== null && parsed >= 2 && parsed <= 10000) {
+                      const parsed = parseFiniteNumberDraft(trimmed);
+                      if (parsed !== null) {
                         onChange({ ...params, min_partition_size: parsed });
                       }
                     }}
@@ -3152,8 +3234,8 @@ export function LeafTransformParamsEditor({
                         setContinuousMinPartitionSizeDraft(null);
                         return;
                       }
-                      const parsed = parseIntegerDraft(trimmed);
-                      if (parsed !== null && parsed >= 2 && parsed <= 10000) {
+                      const parsed = parseFiniteNumberDraft(trimmed);
+                      if (parsed !== null) {
                         setContinuousMinPartitionSizeDraft(null);
                         if (parsed !== params?.min_partition_size) {
                           onChange({ ...params, min_partition_size: parsed });
