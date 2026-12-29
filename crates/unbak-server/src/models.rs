@@ -80,11 +80,14 @@ pub enum Permission {
     /// Create, edit, test, toggle, and delete outbound Slack and webhook alert channels and inspect deliveries.
     #[serde(rename = "notifications:manage")]
     NotificationsManage,
+    /// Override and reset live runtime environment settings without restarting the control plane (high-risk).
+    #[serde(rename = "system:settings_manage")]
+    SystemSettingsManage,
 }
 
 impl Permission {
-    /// All 19 control-plane permissions in canonical display order.
-    pub const ALL: [Self; 19] = [
+    /// All 20 control-plane permissions in canonical display order.
+    pub const ALL: [Self; 20] = [
         Self::CatalogRead,
         Self::ConnectionsManage,
         Self::DocsWrite,
@@ -104,6 +107,7 @@ impl Permission {
         Self::UsersManage,
         Self::RolesManage,
         Self::NotificationsManage,
+        Self::SystemSettingsManage,
     ];
 
     /// Canonical colon-namespaced permission identifier persisted in PostgreSQL and OpenAPI.
@@ -128,6 +132,7 @@ impl Permission {
             Self::UsersManage => "users:manage",
             Self::RolesManage => "roles:manage",
             Self::NotificationsManage => "notifications:manage",
+            Self::SystemSettingsManage => "system:settings_manage",
         }
     }
 
@@ -147,7 +152,7 @@ impl Permission {
             Self::KeysRead | Self::KeysManage | Self::AuditRead | Self::NotificationsManage => {
                 "Keys & Audit"
             }
-            Self::UsersManage | Self::RolesManage => "Administration",
+            Self::UsersManage | Self::RolesManage | Self::SystemSettingsManage => "Administration",
         }
     }
 
@@ -173,6 +178,7 @@ impl Permission {
             Self::UsersManage => "Manage Users & Sessions",
             Self::RolesManage => "Manage Roles & Permissions",
             Self::NotificationsManage => "Manage Alert Channels",
+            Self::SystemSettingsManage => "Manage System Settings",
         }
     }
 
@@ -232,6 +238,9 @@ impl Permission {
             Self::NotificationsManage => {
                 "Create, edit, test, toggle, and delete outbound Slack and HTTPS webhook alert channels and inspect delivery logs."
             }
+            Self::SystemSettingsManage => {
+                "Override and reset live runtime environment settings without restarting the control plane."
+            }
         }
     }
 
@@ -245,6 +254,7 @@ impl Permission {
                 | Self::KeysManage
                 | Self::UsersManage
                 | Self::RolesManage
+                | Self::SystemSettingsManage
         )
     }
 
@@ -431,6 +441,7 @@ impl Role {
                 Permission::UsersManage,
                 Permission::RolesManage,
                 Permission::NotificationsManage,
+                Permission::SystemSettingsManage,
             ],
         }
     }
@@ -8601,6 +8612,175 @@ pub struct UsageExportResult {
     pub to: Timestamp,
 }
 
+/// Functional category for grouping runtime environment settings in the API and System UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeEnvironmentSettingCategory {
+    /// Network endpoints, timeouts, and worker/control-plane probe settings.
+    Network,
+    /// Security boundaries, CORS allow-list, and local backup path guardrails.
+    Security,
+    /// Audit and usage export payload limits.
+    Audit,
+}
+
+/// Effective value provenance for a runtime environment setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeEnvironmentSettingSource {
+    /// Built-in compiled default value.
+    Default,
+    /// Explicitly configured at server startup via CLI flag or environment variable.
+    Startup,
+    /// Overridden live via `PUT /api/system/settings/{key}`.
+    Override,
+}
+
+/// Whether a setting can be updated live without restarting `unbak-server`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeEnvironmentSettingReloadMode {
+    /// Takes effect immediately on subsequent requests without restart.
+    Live,
+    /// Bound at startup (listener or middleware layer); requires a server restart to change.
+    RestartOnly,
+}
+
+/// Primitive JSON value type for a runtime environment setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeEnvironmentSettingValueType {
+    /// UTF-8 string (or `null` when optional and unset).
+    String,
+    /// Strict JSON boolean.
+    Boolean,
+    /// Positive integer (bytes or seconds).
+    Integer,
+    /// Array of UTF-8 strings (e.g. `cors_origins`).
+    StringList,
+}
+
+/// Shared live-reloadable operational settings snapshot held behind an `RwLock` on `AppState`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeEnvironmentSettings {
+    /// Canonical public console origin used for transactional email links (invitations, password resets).
+    pub public_url: Option<String>,
+    /// Allow control-plane pre-flight checks and outbound webhooks to target private networks.
+    pub probe_allow_private_networks: bool,
+    /// DEV-ONLY: allow control-plane pre-flight checks and outbound webhooks to target loopback addresses.
+    pub probe_allow_loopback: bool,
+    /// Maximum serialized payload size (bytes) returned by `GET /api/audit/export`.
+    pub audit_export_max_bytes: usize,
+    /// Maximum serialized payload size (bytes) returned by `GET /api/usage/export`.
+    pub usage_export_max_bytes: usize,
+    /// Bounded long-poll duration waiting for a worker to finish a dispatched probe job.
+    pub probe_long_poll_timeout: std::time::Duration,
+}
+
+/// Immutable startup configuration baseline captured when `unbak-server` starts.
+///
+/// Used to compute `Default` vs `Startup` provenance, restore startup values on override reset,
+/// and expose restart-only parameters transparently in `GET /api/system/settings`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeEnvironmentStartupConfig {
+    /// Startup `public_url` value (from `--public-url` or `UNBAK_PUBLIC_URL`), if configured.
+    pub public_url: Option<String>,
+    /// Startup value for `probe_allow_private_networks`.
+    pub probe_allow_private_networks: bool,
+    /// Whether `probe_allow_private_networks` was explicitly configured at startup.
+    pub probe_allow_private_networks_from_startup: bool,
+    /// Startup value for `probe_allow_loopback`.
+    pub probe_allow_loopback: bool,
+    /// Whether `probe_allow_loopback` was explicitly configured at startup.
+    pub probe_allow_loopback_from_startup: bool,
+    /// Startup value for `audit_export_max_bytes`.
+    pub audit_export_max_bytes: usize,
+    /// Whether `audit_export_max_bytes` was explicitly configured at startup.
+    pub audit_export_max_bytes_from_startup: bool,
+    /// Startup value for `usage_export_max_bytes`.
+    pub usage_export_max_bytes: usize,
+    /// Whether `usage_export_max_bytes` was explicitly configured at startup.
+    pub usage_export_max_bytes_from_startup: bool,
+    /// Startup value for `probe_long_poll_timeout`.
+    pub probe_long_poll_timeout: std::time::Duration,
+    /// Whether `probe_long_poll_timeout` was explicitly configured at startup.
+    pub probe_long_poll_timeout_from_startup: bool,
+    /// Read-only startup socket address (`--bind`).
+    pub bind: String,
+    /// Whether `--bind` was explicitly configured (always shown as startup in the catalog).
+    pub bind_from_startup: bool,
+    /// Read-only startup CORS origin allow-list (`--cors-origin`).
+    pub cors_origins: Vec<String>,
+    /// Read-only startup local backup directory guardrail (`--allowed-backup-dir`).
+    pub allowed_backup_dir: Option<String>,
+    /// Read-only startup HTTP request timeout in seconds.
+    pub request_timeout_secs: u64,
+    /// Read-only startup login/PQC request timeout in seconds.
+    pub login_request_timeout_secs: u64,
+}
+
+/// Persisted live override record stored in `MetadataStore`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RuntimeEnvironmentSettingOverride {
+    /// Canonical setting key (for example `"public_url"`).
+    pub key: String,
+    /// Validated override value.
+    pub value: serde_json::Value,
+    /// Timestamp when this override was last written.
+    pub updated_at: Timestamp,
+    /// Actor user ID that last updated this override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_by: Option<Uuid>,
+}
+
+/// Single effective runtime environment setting returned by `/api/system/settings`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RuntimeEnvironmentSettingEntry {
+    /// Canonical setting key.
+    pub key: String,
+    /// Functional grouping category.
+    pub category: RuntimeEnvironmentSettingCategory,
+    /// Human-readable operational description.
+    pub description: String,
+    /// Value primitive type.
+    pub value_type: RuntimeEnvironmentSettingValueType,
+    /// Current effective value active in the server.
+    pub effective_value: serde_json::Value,
+    /// Built-in default value when neither startup nor override is set.
+    pub default_value: serde_json::Value,
+    /// Startup baseline value (either built-in default or CLI/env value).
+    pub startup_value: serde_json::Value,
+    /// Provenance of `effective_value` (`default`, `startup`, or `override`).
+    pub source: RuntimeEnvironmentSettingSource,
+    /// Whether this setting can be changed live or requires a restart.
+    pub reload_mode: RuntimeEnvironmentSettingReloadMode,
+    /// Whether this setting is flagged as development-only (requires confirmation before enabling).
+    pub dev_only: bool,
+    /// Optional unit hint for numeric values (`"bytes"` or `"seconds"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    /// Timestamp when an active live override was last updated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<Timestamp>,
+    /// User ID that applied the active live override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_by: Option<Uuid>,
+}
+
+/// Response body returned by `GET /api/system/settings`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RuntimeEnvironmentSettingsResponse {
+    /// Ordered catalog of live-reloadable and restart-only runtime environment settings.
+    pub settings: Vec<RuntimeEnvironmentSettingEntry>,
+}
+
+/// Request body accepted by `PUT /api/system/settings/{key}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateRuntimeEnvironmentSettingRequest {
+    /// New value for the target live-reloadable setting.
+    pub value: serde_json::Value,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8620,8 +8800,8 @@ mod tests {
             assert!(!role.default_permissions().is_empty());
         }
 
-        // All 19 permissions serialize with colon namespace and expose rich metadata.
-        assert_eq!(Permission::ALL.len(), 19);
+        // All 20 permissions serialize with colon namespace and expose rich metadata.
+        assert_eq!(Permission::ALL.len(), 20);
         for perm in Permission::ALL {
             let info = perm.info();
             assert_eq!(info.permission, perm);
@@ -8635,6 +8815,7 @@ mod tests {
         assert!(Permission::RolesManage.is_high_risk());
         assert!(Permission::SamplesUnmask.is_high_risk());
         assert!(Permission::RunsDiagnosticLogs.is_high_risk());
+        assert!(Permission::SystemSettingsManage.is_high_risk());
         assert!(!Permission::CatalogRead.is_high_risk());
 
         for (label, expected) in [

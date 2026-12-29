@@ -1932,6 +1932,41 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/system/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List effective live-reloadable and restart-only runtime environment settings with provenance and reload metadata */
+        get: operations["listSystemSettings"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/system/settings/{key}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Save a validated live override for a reloadable runtime environment setting without restarting (system:settings_manage) */
+        put: operations["updateSystemSetting"];
+        post?: never;
+        /** Delete a live runtime environment setting override and restore the startup flag or built-in default immediately (system:settings_manage) */
+        delete: operations["resetSystemSetting"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/system/status": {
         parameters: {
             query?: never;
@@ -3622,7 +3657,7 @@ export interface components {
             transform_params?: components["schemas"]["TransformParams"] | null;
         };
         /** @enum {string} */
-        Permission: "catalog:read" | "connections:manage" | "docs:write" | "classifications:review" | "classifications:rules_manage" | "samples:view_masked" | "samples:unmask" | "policies:author" | "policies:approve" | "pipelines:manage" | "pipelines:dry_run" | "runs:execute" | "runs:diagnostic_logs" | "keys:read" | "keys:manage" | "audit:read" | "users:manage" | "roles:manage" | "notifications:manage";
+        Permission: "catalog:read" | "connections:manage" | "docs:write" | "classifications:review" | "classifications:rules_manage" | "samples:view_masked" | "samples:unmask" | "policies:author" | "policies:approve" | "pipelines:manage" | "pipelines:dry_run" | "runs:execute" | "runs:diagnostic_logs" | "keys:read" | "keys:manage" | "audit:read" | "users:manage" | "roles:manage" | "notifications:manage" | "system:settings_manage";
         /** @enum {string} */
         PermissionEffect: "grant" | "deny";
         PermissionInfo: {
@@ -4680,6 +4715,34 @@ export interface components {
         };
         /** @enum {string} */
         RunStatus: "planned" | "running" | "committing" | "post_job" | "committed" | "failed" | "aborted";
+        /** @enum {string} */
+        RuntimeEnvironmentSettingCategory: "network" | "security" | "audit";
+        RuntimeEnvironmentSettingEntry: {
+            category: components["schemas"]["RuntimeEnvironmentSettingCategory"];
+            default_value: unknown;
+            description: string;
+            dev_only: boolean;
+            effective_value: unknown;
+            key: string;
+            reload_mode: components["schemas"]["RuntimeEnvironmentSettingReloadMode"];
+            source: components["schemas"]["RuntimeEnvironmentSettingSource"];
+            startup_value: unknown;
+            unit?: string | null;
+            /** Format: date-time */
+            updated_at?: string | null;
+            /** Format: uuid */
+            updated_by?: string | null;
+            value_type: components["schemas"]["RuntimeEnvironmentSettingValueType"];
+        };
+        /** @enum {string} */
+        RuntimeEnvironmentSettingReloadMode: "live" | "restart_only";
+        /** @enum {string} */
+        RuntimeEnvironmentSettingSource: "default" | "startup" | "override";
+        /** @enum {string} */
+        RuntimeEnvironmentSettingValueType: "string" | "boolean" | "integer" | "string_list";
+        RuntimeEnvironmentSettingsResponse: {
+            settings: components["schemas"]["RuntimeEnvironmentSettingEntry"][];
+        };
         SchemaChange: {
             affected_policies: components["schemas"]["AffectedPolicyRef"][];
             affected_policy_ids: string[];
@@ -5220,6 +5283,9 @@ export interface components {
             description?: string | null;
             display_name?: string | null;
             permissions?: components["schemas"]["Permission"][] | null;
+        };
+        UpdateRuntimeEnvironmentSettingRequest: {
+            value: unknown;
         };
         UpdateSecretRequest: {
             kek_id?: string | null;
@@ -16021,6 +16087,250 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ClassificationListResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    listSystemSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RuntimeEnvironmentSettingsResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    updateSystemSetting: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Canonical runtime environment setting key (e.g. public_url, probe_allow_private_networks) */
+                key: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateRuntimeEnvironmentSettingRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RuntimeEnvironmentSettingEntry"];
+                };
+            };
+            /** @description Validation error (malformed value, out-of-range limit, or restart-only setting) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    resetSystemSetting: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Canonical runtime environment setting key (e.g. public_url, probe_allow_private_networks) */
+                key: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RuntimeEnvironmentSettingEntry"];
+                };
+            };
+            /** @description Validation error (setting is restart-only) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
             /** @description Unauthorized */

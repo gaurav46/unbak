@@ -259,6 +259,14 @@ export const PERMISSION_CATALOG: readonly PermissionInfo[] = [
       'Configure outbound Slack and HTTPS webhook alert channels, send test notifications, and inspect delivery logs.',
     high_risk: false,
   },
+  {
+    permission: 'system:settings_manage',
+    category: 'Administration',
+    label: 'Manage System Settings',
+    description:
+      'Update and reset live-reloadable server runtime environment settings without restarting the control plane.',
+    high_risk: true,
+  },
 ];
 
 const PERMISSION_ORDER = new Map<Permission, number>(
@@ -292,6 +300,7 @@ function createInitialRoles(): RoleRecord[] {
         'users:manage',
         'roles:manage',
         'notifications:manage',
+        'system:settings_manage',
       ],
       user_count: 1,
       created_at: created,

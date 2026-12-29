@@ -7,6 +7,13 @@ export type SystemStatusResponse = Schemas['SystemStatusResponse'];
 export type WorkerHealthStatus = Schemas['WorkerHealthStatus'];
 export type WorkerFleetStatus = Schemas['WorkerFleetStatus'];
 export type WorkerStatus = Schemas['WorkerStatus'];
+export type RuntimeEnvironmentSettingCategory = Schemas['RuntimeEnvironmentSettingCategory'];
+export type RuntimeEnvironmentSettingSource = Schemas['RuntimeEnvironmentSettingSource'];
+export type RuntimeEnvironmentSettingReloadMode = Schemas['RuntimeEnvironmentSettingReloadMode'];
+export type RuntimeEnvironmentSettingEntry = Schemas['RuntimeEnvironmentSettingEntry'];
+export type RuntimeEnvironmentSettingsResponse = Schemas['RuntimeEnvironmentSettingsResponse'];
+export type UpdateRuntimeEnvironmentSettingRequest =
+  Schemas['UpdateRuntimeEnvironmentSettingRequest'];
 export type UserProfile = Schemas['UserProfile'];
 export type LoginRequest = Schemas['LoginRequest'];
 export type LoginResponse = Schemas['LoginResponse'];
