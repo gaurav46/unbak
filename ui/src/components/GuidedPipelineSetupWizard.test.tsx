@@ -1248,6 +1248,83 @@ describe('GuidedPipelineSetupWizard', () => {
     );
   });
 
+  it('renders Step 3 discovered tables allow-list inside a keyboard-focusable ScrollableRegion when all table checkboxes are disabled', async () => {
+    const ineligibleTables = Array.from({ length: 6 }, (_, index) => ({
+      id: `tbl-ineligible-${index + 1}`,
+      schema_name: 'dbo',
+      table_name: `legacy_blob_${index + 1}`,
+      estimated_rows: 10,
+      primary_key: [],
+      foreign_keys: [],
+      columns: [
+        {
+          id: `col-ineligible-${index + 1}`,
+          ordinal: 1,
+          name: 'raw_blob',
+          logical_type: 'binary',
+          native_type: 'image',
+          nullable: true,
+          is_primary_key: false,
+          unsupported_reason: 'Binary column unsupported',
+        },
+      ],
+    }));
+
+    server.use(
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections/${CONN_CLINICAL}/snapshots`, () =>
+        HttpResponse.json([
+          {
+            id: SNAP_CLINICAL,
+            connection_id: CONN_CLINICAL,
+            snapshot_key: 'clinical-2026-12-20.bak',
+            database_name: 'clinical',
+            discovered_at: '2026-12-20T00:00:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/snapshots/${SNAP_CLINICAL}/catalog`, () =>
+        HttpResponse.json({
+          snapshot_id: SNAP_CLINICAL,
+          tables: ineligibleTables,
+        }),
+      ),
+      http.get(`${API_BASE}/snapshots/${SNAP_CLINICAL}/classifications`, () =>
+        HttpResponse.json({
+          items: [],
+          total: 0,
+          snapshot_total: 0,
+          limit: 100,
+          offset: 0,
+          has_more: false,
+          has_reviewed: false,
+          tables: [],
+        }),
+      ),
+    );
+
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=3&connectionId=${CONN_CLINICAL}&snapshotId=${SNAP_CLINICAL}&sinkId=${SINK_CH}`,
+    );
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    expect(await within(wizard).findByText('dbo.legacy_blob_1')).toBeInTheDocument();
+
+    const allowListRegion = within(wizard).getByRole('region', {
+      name: /discovered tables allow-list/i,
+    });
+    expect(allowListRegion).toHaveAttribute('tabindex', '0');
+
+    const checkboxes = within(allowListRegion).getAllByRole('checkbox');
+    expect(checkboxes).toHaveLength(ineligibleTables.length);
+    for (const checkbox of checkboxes) {
+      expect(checkbox).toBeDisabled();
+    }
+  });
+
   it('preserves focus during classification review mutations, hands off focus on removal, and keeps focus on failure', async () => {
     const user = userEvent.setup();
     const SUGGESTION_1 = '00000000-0000-4000-8007-000000000911';
