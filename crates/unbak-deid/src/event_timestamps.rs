@@ -10,7 +10,8 @@
 //!   histogram and adding freshly sampled non-negative inter-stage durations, breaking exact
 //!   source `b - a` intervals while preserving each column's Arrow temporal type and timezone.
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::fmt;
 use std::sync::Arc;
 
@@ -39,7 +40,7 @@ pub(crate) fn default_profiler_budget() -> ByteBudget {
         .expect("default event timestamps profiler budget fits in u32::MAX")
 }
 
-use crate::categorical::{PartitionKeyColumn, encode_partition_key_into};
+use crate::categorical::{EncodedPartitionKeys, PartitionKeyColumn, encode_partition_key_into};
 use crate::csprng::CsprngStream;
 use crate::date_shift::NANOS_PER_DAY;
 use crate::downcast;
@@ -91,123 +92,157 @@ impl TemporalKind {
     }
 }
 
-fn extract_temporal_ns(
-    column: &str,
-    array: &dyn Array,
-) -> Result<(Vec<Option<i128>>, TemporalKind)> {
-    let kind = TemporalKind::from_data_type(column, array.data_type())?;
-    let mut out = Vec::with_capacity(array.len());
-    match &kind {
-        TemporalKind::Date32 => {
-            let arr = downcast::<Date32Array>(array, column, "event_timestamps")?;
-            for i in 0..arr.len() {
-                if arr.is_null(i) {
-                    out.push(None);
-                } else {
-                    out.push(Some(i128::from(arr.value(i)) * NANOS_PER_DAY_I128));
-                }
-            }
-        }
-        TemporalKind::TimestampMicrosecond(_) => {
-            let arr = downcast::<PrimitiveArray<TimestampMicrosecondType>>(
+/// Zero-allocation typed reader over a temporal Arrow column used in Pass 1 profiling.
+enum TemporalColumn<'a> {
+    Date32(&'a Date32Array),
+    TimestampMicrosecond(&'a PrimitiveArray<TimestampMicrosecondType>),
+    TimestampNanosecond(&'a PrimitiveArray<TimestampNanosecondType>),
+}
+
+impl<'a> TemporalColumn<'a> {
+    fn new(column: &str, array: &'a dyn Array) -> Result<Self> {
+        match array.data_type() {
+            DataType::Date32 => Ok(Self::Date32(downcast::<Date32Array>(
                 array,
                 column,
                 "event_timestamps",
-            )?;
-            for i in 0..arr.len() {
-                if arr.is_null(i) {
-                    out.push(None);
-                } else {
-                    out.push(Some(i128::from(arr.value(i)) * NANOS_PER_MICRO));
-                }
+            )?)),
+            DataType::Timestamp(TimeUnit::Microsecond, _) => {
+                Ok(Self::TimestampMicrosecond(downcast::<
+                    PrimitiveArray<TimestampMicrosecondType>,
+                >(
+                    array,
+                    column,
+                    "event_timestamps",
+                )?))
             }
+            DataType::Timestamp(TimeUnit::Nanosecond, _) => {
+                Ok(Self::TimestampNanosecond(downcast::<
+                    PrimitiveArray<TimestampNanosecondType>,
+                >(
+                    array,
+                    column,
+                    "event_timestamps",
+                )?))
+            }
+            other => Err(DeidError::UnsupportedType {
+                column: column.to_owned(),
+                operation: "event_timestamps",
+                data_type: format!("{other:?}"),
+            }),
         }
-        TemporalKind::TimestampNanosecond(_) => {
-            let arr = downcast::<PrimitiveArray<TimestampNanosecondType>>(
-                array,
-                column,
-                "event_timestamps",
-            )?;
-            for i in 0..arr.len() {
-                if arr.is_null(i) {
-                    out.push(None);
-                } else {
-                    out.push(Some(i128::from(arr.value(i))));
-                }
+    }
+
+    #[inline]
+    fn get_ns(&self, row: usize) -> Option<i128> {
+        match self {
+            Self::Date32(arr) => {
+                (!arr.is_null(row)).then(|| i128::from(arr.value(row)) * NANOS_PER_DAY_I128)
+            }
+            Self::TimestampMicrosecond(arr) => {
+                (!arr.is_null(row)).then(|| i128::from(arr.value(row)) * NANOS_PER_MICRO)
+            }
+            Self::TimestampNanosecond(arr) => {
+                (!arr.is_null(row)).then(|| i128::from(arr.value(row)))
             }
         }
     }
-    Ok((out, kind))
 }
 
-fn build_temporal_array(
-    column: &str,
-    kind: &TemporalKind,
-    values: &[Option<i128>],
-) -> Result<ArrayRef> {
-    match kind {
-        TemporalKind::Date32 => {
-            let mut builder = Date32Builder::with_capacity(values.len());
-            for &val in values {
-                match val {
-                    Some(ns) => {
-                        let days_i128 = ns.div_euclid(NANOS_PER_DAY_I128);
-                        let days =
-                            i32::try_from(days_i128).map_err(|_| DeidError::DateOverflow {
-                                column: column.to_owned(),
-                            })?;
-                        builder.append_value(days);
-                    }
-                    None => builder.append_null(),
-                }
-            }
-            Ok(Arc::new(builder.finish()))
+/// Direct Arrow builder writing synthesized nanosecond timestamps without an intermediate `Vec`.
+enum TemporalBuilder {
+    Date32(Date32Builder),
+    TimestampMicrosecond(PrimitiveBuilder<TimestampMicrosecondType>),
+    TimestampNanosecond(PrimitiveBuilder<TimestampNanosecondType>),
+}
+
+impl TemporalBuilder {
+    fn with_capacity(kind: &TemporalKind, capacity: usize) -> Self {
+        match kind {
+            TemporalKind::Date32 => Self::Date32(Date32Builder::with_capacity(capacity)),
+            TemporalKind::TimestampMicrosecond(tz) => Self::TimestampMicrosecond(
+                PrimitiveBuilder::<TimestampMicrosecondType>::with_capacity(capacity)
+                    .with_timezone_opt(tz.clone()),
+            ),
+            TemporalKind::TimestampNanosecond(tz) => Self::TimestampNanosecond(
+                PrimitiveBuilder::<TimestampNanosecondType>::with_capacity(capacity)
+                    .with_timezone_opt(tz.clone()),
+            ),
         }
-        TemporalKind::TimestampMicrosecond(tz) => {
-            let mut builder =
-                PrimitiveBuilder::<TimestampMicrosecondType>::with_capacity(values.len())
-                    .with_timezone_opt(tz.clone());
-            for &val in values {
-                match val {
-                    Some(ns) => {
-                        let micros_i128 = ns.div_euclid(NANOS_PER_MICRO);
-                        let micros =
-                            i64::try_from(micros_i128).map_err(|_| DeidError::DateOverflow {
-                                column: column.to_owned(),
-                            })?;
-                        builder.append_value(micros);
-                    }
-                    None => builder.append_null(),
-                }
-            }
-            Ok(Arc::new(builder.finish()))
+    }
+
+    #[inline]
+    fn append_null(&mut self) {
+        match self {
+            Self::Date32(builder) => builder.append_null(),
+            Self::TimestampMicrosecond(builder) => builder.append_null(),
+            Self::TimestampNanosecond(builder) => builder.append_null(),
         }
-        TemporalKind::TimestampNanosecond(tz) => {
-            let mut builder =
-                PrimitiveBuilder::<TimestampNanosecondType>::with_capacity(values.len())
-                    .with_timezone_opt(tz.clone());
-            for &val in values {
-                match val {
-                    Some(ns) => {
-                        let nanos = i64::try_from(ns).map_err(|_| DeidError::DateOverflow {
-                            column: column.to_owned(),
-                        })?;
-                        builder.append_value(nanos);
-                    }
-                    None => builder.append_null(),
-                }
+    }
+
+    #[inline]
+    fn append_ns(&mut self, column: &str, ns: i128) -> Result<()> {
+        match self {
+            Self::Date32(builder) => {
+                let days_i128 = ns.div_euclid(NANOS_PER_DAY_I128);
+                let days = i32::try_from(days_i128).map_err(|_| DeidError::DateOverflow {
+                    column: column.to_owned(),
+                })?;
+                builder.append_value(days);
+                Ok(())
             }
-            Ok(Arc::new(builder.finish()))
+            Self::TimestampMicrosecond(builder) => {
+                let micros_i128 = ns.div_euclid(NANOS_PER_MICRO);
+                let micros = i64::try_from(micros_i128).map_err(|_| DeidError::DateOverflow {
+                    column: column.to_owned(),
+                })?;
+                builder.append_value(micros);
+                Ok(())
+            }
+            Self::TimestampNanosecond(builder) => {
+                let nanos = i64::try_from(ns).map_err(|_| DeidError::DateOverflow {
+                    column: column.to_owned(),
+                })?;
+                builder.append_value(nanos);
+                Ok(())
+            }
+        }
+    }
+
+    fn finish(self) -> ArrayRef {
+        match self {
+            Self::Date32(mut builder) => Arc::new(builder.finish()),
+            Self::TimestampMicrosecond(mut builder) => Arc::new(builder.finish()),
+            Self::TimestampNanosecond(mut builder) => Arc::new(builder.finish()),
         }
     }
 }
 
 /// Single sorted bin inside a [`BoundedHistogram`].
+///
+/// `cumulative_count` occupies the 8 bytes of trailing alignment padding after `count`, keeping
+/// `size_of::<HistogramBin>() == 48` bytes while enabling `O(log B)` binary-search sampling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct HistogramBin {
     min: i128,
     max: i128,
     count: u64,
+    cumulative_count: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<HistogramBin>() == 48);
+
+/// Min-heap entry `(gap, combined_weight, left_idx, left_ver, right_ver)` for pair compression.
+type MergeHeapEntry = Reverse<(i128, u64, usize, u32, u32)>;
+
+/// Reusable scratch buffers for `O(B log B)` amortized batch compression in [`BoundedHistogram`].
+#[derive(Default)]
+struct HistogramMergeScratch {
+    merged: Vec<HistogramBin>,
+    prev: Vec<usize>,
+    next: Vec<usize>,
+    version: Vec<u32>,
+    heap: BinaryHeap<MergeHeapEntry>,
 }
 
 /// Fixed-capacity online bin-merging histogram over `i128` nanosecond timestamps or durations.
@@ -218,7 +253,14 @@ struct HistogramBin {
 pub struct BoundedHistogram {
     max_bins: usize,
     bins: Vec<HistogramBin>,
+    pending: Vec<i128>,
     total_count: u64,
+    prefix_valid: bool,
+}
+
+enum HistogramAllocKind {
+    NewBin,
+    PendingBuffer(usize),
 }
 
 impl BoundedHistogram {
@@ -229,19 +271,10 @@ impl BoundedHistogram {
         Self {
             max_bins: cap,
             bins: Vec::new(),
+            pending: Vec::new(),
             total_count: 0,
+            prefix_valid: false,
         }
-    }
-
-    /// Returns `true` if observing `value` will allocate a new [`HistogramBin`] slot (rather than
-    /// incrementing an existing bin or merging back to `max_bins`).
-    #[must_use]
-    fn will_allocate_new_bin(&self, value: i128) -> bool {
-        if self.bins.len() >= self.max_bins {
-            return false;
-        }
-        let idx = self.bins.partition_point(|bin| bin.max < value);
-        self.bins.get(idx).is_none_or(|bin| bin.min > value)
     }
 
     /// Total number of observed values.
@@ -252,28 +285,101 @@ impl BoundedHistogram {
 
     /// Observe a single `i128` nanosecond value in streaming Pass 1.
     pub fn observe(&mut self, value: i128) {
-        self.total_count = self.total_count.saturating_add(1);
+        let mut scratch = HistogramMergeScratch::default();
+        let _ = self.observe_with_budget(value, &mut scratch, |_| Ok(true));
+    }
+
+    /// Single-binary-search observation that invokes `on_alloc` only when a new bin slot will
+    /// be allocated (`bins.len() < max_bins`) or when a saturated histogram allocates its
+    /// bounded pending merge buffer.
+    fn observe_with_budget<F>(
+        &mut self,
+        value: i128,
+        scratch: &mut HistogramMergeScratch,
+        on_alloc: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(HistogramAllocKind) -> Result<bool>,
+    {
+        if self.bins.len() >= self.max_bins {
+            let out_of_range = self.bins.last().is_some_and(|last| value > last.max)
+                || self.bins.first().is_some_and(|first| value < first.min);
+            if !out_of_range {
+                let idx = self.bins.partition_point(|bin| bin.max < value);
+                if let Some(bin) = self.bins.get_mut(idx)
+                    && bin.min <= value
+                {
+                    bin.count = bin.count.saturating_add(1);
+                    self.total_count = self.total_count.saturating_add(1);
+                    self.prefix_valid = false;
+                    return Ok(());
+                }
+            }
+
+            self.total_count = self.total_count.saturating_add(1);
+            self.prefix_valid = false;
+            if self.max_bins == 1 {
+                if let Some(bin) = self.bins.first_mut() {
+                    bin.min = bin.min.min(value);
+                    bin.max = bin.max.max(value);
+                    bin.count = bin.count.saturating_add(1);
+                }
+                return Ok(());
+            }
+
+            let pending_cap = self.max_bins;
+            if self.pending.capacity() == 0 {
+                let pending_bytes = pending_cap.saturating_mul(std::mem::size_of::<i128>());
+                if on_alloc(HistogramAllocKind::PendingBuffer(pending_bytes))? {
+                    self.pending.reserve_exact(pending_cap);
+                } else {
+                    let idx = self.bins.partition_point(|bin| bin.max < value);
+                    self.insert_and_merge_closest_pair_in_place(idx, value);
+                    return Ok(());
+                }
+            }
+            self.pending.push(value);
+            if self.pending.len() >= pending_cap {
+                self.flush_pending_with_scratch(scratch);
+            }
+            return Ok(());
+        }
+
         let idx = self.bins.partition_point(|bin| bin.max < value);
         if let Some(bin) = self.bins.get_mut(idx)
             && bin.min <= value
         {
             bin.count = bin.count.saturating_add(1);
-            return;
+            self.total_count = self.total_count.saturating_add(1);
+            self.prefix_valid = false;
+            return Ok(());
         }
+
+        on_alloc(HistogramAllocKind::NewBin)?;
+        self.total_count = self.total_count.saturating_add(1);
+        self.prefix_valid = false;
         self.bins.insert(
             idx,
             HistogramBin {
                 min: value,
                 max: value,
                 count: 1,
+                cumulative_count: 0,
             },
         );
-        if self.bins.len() > self.max_bins {
-            self.merge_closest_pair();
-        }
+        Ok(())
     }
 
-    fn merge_closest_pair(&mut self) {
+    fn insert_and_merge_closest_pair_in_place(&mut self, idx: usize, value: i128) {
+        self.bins.insert(
+            idx,
+            HistogramBin {
+                min: value,
+                max: value,
+                count: 1,
+                cumulative_count: 0,
+            },
+        );
         if self.bins.len() < 2 {
             return;
         }
@@ -295,24 +401,137 @@ impl BoundedHistogram {
         left.count = left.count.saturating_add(right.count);
     }
 
+    /// Flush buffered pending values into `self.bins` and compress back to `<= max_bins` using
+    /// gap-bounded linear coalescing followed by min-heap pair compression for any remaining
+    /// excess bins.
+    fn flush_pending_with_scratch(&mut self, scratch: &mut HistogramMergeScratch) {
+        if self.pending.is_empty() {
+            return;
+        }
+        self.merge_pending_into_scratch(scratch);
+        let m = scratch.merged.len();
+        if m <= self.max_bins {
+            self.bins.clear();
+            self.bins.extend_from_slice(&scratch.merged);
+            return;
+        }
+        if m - self.max_bins <= 8 {
+            compress_scratch_bins_direct(&mut scratch.merged, self.max_bins);
+            self.bins.clear();
+            self.bins.extend_from_slice(&scratch.merged);
+            return;
+        }
+        compress_scratch_bins_with_heap(scratch, self.max_bins, &mut self.bins);
+    }
+
+    fn merge_pending_into_scratch(&mut self, scratch: &mut HistogramMergeScratch) {
+        self.pending.sort_unstable();
+        scratch.merged.clear();
+
+        let target_weight = (self.total_count / (self.max_bins as u64)).max(1);
+        let max_coalesce_gap = match (self.bins.first(), self.bins.last()) {
+            (Some(first), Some(last)) => {
+                last.max.saturating_sub(first.min) / i128::try_from(self.max_bins).unwrap_or(1)
+            }
+            _ => 0,
+        };
+
+        let mut bin_idx = 0usize;
+        let mut pend_idx = 0usize;
+        while bin_idx < self.bins.len() || pend_idx < self.pending.len() {
+            if pend_idx < self.pending.len()
+                && (bin_idx == self.bins.len() || self.pending[pend_idx] < self.bins[bin_idx].min)
+            {
+                let upper_bound = self.bins.get(bin_idx).map(|b| b.min);
+                let min_v = self.pending[pend_idx];
+                let mut max_v = min_v;
+                let mut count = 1u64;
+                pend_idx += 1;
+                while pend_idx < self.pending.len() {
+                    let next_v = self.pending[pend_idx];
+                    if upper_bound.is_some_and(|ub| next_v >= ub) {
+                        break;
+                    }
+                    if next_v == max_v {
+                        count = count.saturating_add(1);
+                        pend_idx += 1;
+                    } else if count < target_weight
+                        && next_v.saturating_sub(max_v) <= max_coalesce_gap
+                    {
+                        max_v = next_v;
+                        count = count.saturating_add(1);
+                        pend_idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+                scratch.merged.push(HistogramBin {
+                    min: min_v,
+                    max: max_v,
+                    count,
+                    cumulative_count: 0,
+                });
+            } else {
+                let mut bin = self.bins[bin_idx];
+                bin_idx += 1;
+                while pend_idx < self.pending.len() && self.pending[pend_idx] <= bin.max {
+                    bin.count = bin.count.saturating_add(1);
+                    pend_idx += 1;
+                }
+                scratch.merged.push(bin);
+            }
+        }
+        self.pending.clear();
+    }
+
+    /// Flush any pending observations, release pending buffer capacity, and precompute cumulative
+    /// bin weights so [`Self::sample`] executes in `O(log B)` via binary search.
+    fn finalize_with_scratch(&mut self, scratch: &mut HistogramMergeScratch) {
+        self.flush_pending_with_scratch(scratch);
+        self.pending = Vec::new();
+        let mut cumulative = 0u64;
+        for bin in &mut self.bins {
+            cumulative = cumulative.saturating_add(bin.count);
+            bin.cumulative_count = cumulative;
+        }
+        self.prefix_valid = true;
+    }
+
     /// Sample a value from the histogram using two independent uniform `u64` draws (`u_bin` for
     /// weighted bin selection, `u_offset` for uniform intra-bin interpolation quantized to
     /// `step_ns`).
     #[must_use]
     pub fn sample(&self, u_bin: u64, u_offset: u64, step_ns: i128) -> Option<i128> {
-        if self.total_count == 0 || self.bins.is_empty() {
+        if self.total_count == 0 {
+            return None;
+        }
+        if !self.pending.is_empty() {
+            let mut materialized = self.clone();
+            let mut scratch = HistogramMergeScratch::default();
+            materialized.finalize_with_scratch(&mut scratch);
+            return materialized.sample(u_bin, u_offset, step_ns);
+        }
+        if self.bins.is_empty() {
             return None;
         }
         let target = scale_u64_to_range(u_bin, self.total_count);
-        let mut cumulative = 0u64;
-        let mut chosen = self.bins[self.bins.len() - 1];
-        for &bin in &self.bins {
-            cumulative = cumulative.saturating_add(bin.count);
-            if target < cumulative {
-                chosen = bin;
-                break;
+        let chosen = if self.prefix_valid {
+            let idx = self
+                .bins
+                .partition_point(|bin| bin.cumulative_count <= target);
+            self.bins[idx.min(self.bins.len() - 1)]
+        } else {
+            let mut cumulative = 0u64;
+            let mut found = self.bins[self.bins.len() - 1];
+            for &bin in &self.bins {
+                cumulative = cumulative.saturating_add(bin.count);
+                if target < cumulative {
+                    found = bin;
+                    break;
+                }
             }
-        }
+            found
+        };
 
         let step = step_ns.max(1);
         let span = chosen.max.saturating_sub(chosen.min) / step;
@@ -321,6 +540,125 @@ impl BoundedHistogram {
         }
         let offset_steps = scale_u64_to_i128_inclusive(u_offset, span);
         Some(chosen.min.saturating_add(offset_steps.saturating_mul(step)))
+    }
+}
+
+/// Direct in-place closest-pair compression when only a few excess bins remain.
+fn compress_scratch_bins_direct(merged: &mut Vec<HistogramBin>, max_bins: usize) {
+    while merged.len() > max_bins {
+        let mut best_idx = 0usize;
+        let mut best_gap = i128::MAX;
+        let mut best_weight = u64::MAX;
+        for i in 0..(merged.len() - 1) {
+            let gap = merged[i + 1].min.saturating_sub(merged[i].max);
+            let weight = merged[i].count.saturating_add(merged[i + 1].count);
+            if gap < best_gap || (gap == best_gap && weight < best_weight) {
+                best_gap = gap;
+                best_weight = weight;
+                best_idx = i;
+            }
+        }
+        let right = merged.remove(best_idx + 1);
+        let left = &mut merged[best_idx];
+        left.max = right.max;
+        left.count = left.count.saturating_add(right.count);
+    }
+}
+
+/// Min-heap doubly-linked pair compression from `scratch.merged.len()` down to `max_bins`.
+fn compress_scratch_bins_with_heap(
+    scratch: &mut HistogramMergeScratch,
+    max_bins: usize,
+    out_bins: &mut Vec<HistogramBin>,
+) {
+    let m = scratch.merged.len();
+    scratch.prev.clear();
+    scratch.next.clear();
+    scratch.version.clear();
+    scratch.heap.clear();
+    for i in 0..m {
+        scratch.prev.push(if i == 0 { usize::MAX } else { i - 1 });
+        scratch
+            .next
+            .push(if i + 1 == m { usize::MAX } else { i + 1 });
+        scratch.version.push(0);
+    }
+    for i in 0..(m - 1) {
+        let gap = scratch.merged[i + 1]
+            .min
+            .saturating_sub(scratch.merged[i].max);
+        let weight = scratch.merged[i]
+            .count
+            .saturating_add(scratch.merged[i + 1].count);
+        scratch.heap.push(Reverse((gap, weight, i, 0, 0)));
+    }
+
+    let mut alive = m;
+    while alive > max_bins {
+        let Some(Reverse((_, _, left, left_ver, right_ver))) = scratch.heap.pop() else {
+            break;
+        };
+        if scratch.version[left] != left_ver {
+            continue;
+        }
+        let right = scratch.next[left];
+        if right == usize::MAX || scratch.version[right] != right_ver {
+            continue;
+        }
+
+        let right_bin = scratch.merged[right];
+        scratch.merged[left].max = right_bin.max;
+        scratch.merged[left].count = scratch.merged[left].count.saturating_add(right_bin.count);
+        scratch.version[right] = u32::MAX;
+        debug_assert!(scratch.version[left] < u32::MAX - 1);
+        scratch.version[left] = scratch.version[left].saturating_add(1);
+        let new_ver = scratch.version[left];
+
+        let after = scratch.next[right];
+        scratch.next[left] = after;
+        if after != usize::MAX {
+            scratch.prev[after] = left;
+        }
+        alive -= 1;
+
+        let before = scratch.prev[left];
+        if before != usize::MAX {
+            let gap = scratch.merged[left]
+                .min
+                .saturating_sub(scratch.merged[before].max);
+            let weight = scratch.merged[before]
+                .count
+                .saturating_add(scratch.merged[left].count);
+            scratch.heap.push(Reverse((
+                gap,
+                weight,
+                before,
+                scratch.version[before],
+                new_ver,
+            )));
+        }
+        if after != usize::MAX {
+            let gap = scratch.merged[after]
+                .min
+                .saturating_sub(scratch.merged[left].max);
+            let weight = scratch.merged[left]
+                .count
+                .saturating_add(scratch.merged[after].count);
+            scratch.heap.push(Reverse((
+                gap,
+                weight,
+                left,
+                new_ver,
+                scratch.version[after],
+            )));
+        }
+    }
+
+    out_bins.clear();
+    let mut cur = 0usize;
+    while cur != usize::MAX {
+        out_bins.push(scratch.merged[cur]);
+        cur = scratch.next[cur];
     }
 }
 
@@ -380,6 +718,13 @@ impl PartitionTemporalAccumulator {
                 .collect(),
         }
     }
+
+    fn finalize_with_scratch(&mut self, scratch: &mut HistogramMergeScratch) {
+        self.root_histogram.finalize_with_scratch(scratch);
+        for hist in &mut self.stage_duration_histograms {
+            hist.finalize_with_scratch(scratch);
+        }
+    }
 }
 
 /// Bounded two-pass temporal profiler for a standalone column or linked `sequence_group`.
@@ -435,26 +780,111 @@ fn reserve_budget_bytes(
     Ok(())
 }
 
+#[expect(clippy::too_many_arguments)]
 fn observe_budgeted_histogram(
     hist: &mut BoundedHistogram,
     value: i128,
     label: &str,
+    scratch: &mut HistogramMergeScratch,
     total_bins: &mut usize,
     max_total_bins: usize,
     budget: &ByteBudget,
     permit: &mut Option<BudgetPermit>,
 ) -> Result<()> {
-    if hist.will_allocate_new_bin(value) {
-        if *total_bins >= max_total_bins {
-            return Err(DeidError::EventTimestampBinLimitExceeded {
-                column: label.to_owned(),
-                max_total_bins,
-            });
+    hist.observe_with_budget(value, scratch, |kind| match kind {
+        HistogramAllocKind::NewBin => {
+            if *total_bins >= max_total_bins {
+                return Err(DeidError::EventTimestampBinLimitExceeded {
+                    column: label.to_owned(),
+                    max_total_bins,
+                });
+            }
+            reserve_budget_bytes(budget, permit, std::mem::size_of::<HistogramBin>())?;
+            *total_bins = total_bins.saturating_add(1);
+            Ok(true)
         }
-        reserve_budget_bytes(budget, permit, std::mem::size_of::<HistogramBin>())?;
-        *total_bins = total_bins.saturating_add(1);
+        HistogramAllocKind::PendingBuffer(pending_bytes) => {
+            reserve_budget_bytes(budget, permit, pending_bytes)?;
+            Ok(true)
+        }
+    })
+}
+
+#[expect(clippy::too_many_arguments)]
+fn observe_row_into_partition(
+    part_acc: &mut PartitionTemporalAccumulator,
+    global: &mut PartitionTemporalAccumulator,
+    label: &str,
+    stage_cols: &[TemporalColumn<'_>],
+    row: usize,
+    scratch: &mut HistogramMergeScratch,
+    total_bins: &mut usize,
+    max_total_bins: usize,
+    budget: &ByteBudget,
+    permit: &mut Option<BudgetPermit>,
+) -> Result<()> {
+    part_acc.row_count = part_acc.row_count.saturating_add(1);
+    global.row_count = global.row_count.saturating_add(1);
+
+    let mut prev_ns: Option<i128> = None;
+    let mut recorded_root = false;
+    for (stage_idx, stage_col) in stage_cols.iter().enumerate() {
+        let Some(ts_ns) = stage_col.get_ns(row) else {
+            continue;
+        };
+        if !recorded_root {
+            observe_budgeted_histogram(
+                &mut part_acc.root_histogram,
+                ts_ns,
+                label,
+                scratch,
+                total_bins,
+                max_total_bins,
+                budget,
+                permit,
+            )?;
+            observe_budgeted_histogram(
+                &mut global.root_histogram,
+                ts_ns,
+                label,
+                scratch,
+                total_bins,
+                max_total_bins,
+                budget,
+                permit,
+            )?;
+            recorded_root = true;
+        }
+        if stage_idx > 0
+            && let Some(prev) = prev_ns
+            && let Some(dur_hist) = part_acc.stage_duration_histograms.get_mut(stage_idx - 1)
+        {
+            let delta = ts_ns.saturating_sub(prev).max(0);
+            observe_budgeted_histogram(
+                dur_hist,
+                delta,
+                label,
+                scratch,
+                total_bins,
+                max_total_bins,
+                budget,
+                permit,
+            )?;
+            if let Some(global_dur) = global.stage_duration_histograms.get_mut(stage_idx - 1) {
+                observe_budgeted_histogram(
+                    global_dur,
+                    delta,
+                    label,
+                    scratch,
+                    total_bins,
+                    max_total_bins,
+                    budget,
+                    permit,
+                )?;
+            }
+        }
+        prev_ns = Some(ts_ns);
     }
-    hist.observe(value);
     Ok(())
 }
 
@@ -533,26 +963,9 @@ impl EventTimestampsProfiler {
         stage_arrays: &[&dyn Array],
         partition_arrays: &[&dyn Array],
     ) -> Result<()> {
-        if stage_arrays.len() != self.stage_count {
-            return Err(DeidError::LengthMismatch {
-                column: label.to_owned(),
-                expected: self.stage_count,
-                actual: stage_arrays.len(),
-            });
-        }
-        let Some(first) = stage_arrays.first() else {
+        let Some(n) = self.validate_stage_lengths(label, stage_arrays)? else {
             return Ok(());
         };
-        let n = first.len();
-        for arr in stage_arrays.iter().skip(1) {
-            if arr.len() != n {
-                return Err(DeidError::LengthMismatch {
-                    column: label.to_owned(),
-                    expected: n,
-                    actual: arr.len(),
-                });
-            }
-        }
         for part in partition_arrays {
             if part.len() != n {
                 return Err(DeidError::LengthMismatch {
@@ -566,46 +979,140 @@ impl EventTimestampsProfiler {
             return Ok(());
         }
 
-        let mut extracted_stages: Vec<Vec<Option<i128>>> = Vec::with_capacity(self.stage_count);
-        for arr in stage_arrays {
-            let (vals, _) = extract_temporal_ns(label, *arr)?;
-            extracted_stages.push(vals);
-        }
-
+        let stage_cols: Vec<TemporalColumn<'_>> = stage_arrays
+            .iter()
+            .map(|arr| TemporalColumn::new(label, *arr))
+            .collect::<Result<Vec<_>>>()?;
         let part_cols: Vec<PartitionKeyColumn<'_>> = partition_arrays
             .iter()
             .map(|a| PartitionKeyColumn::new(*a))
             .collect::<Result<Vec<_>>>()?;
         let mut key_buf = Vec::new();
         let mut key_scratch = String::new();
-        let per_partition_struct_bytes = std::mem::size_of::<Vec<u8>>()
+        let mut merge_scratch = HistogramMergeScratch::default();
+        let per_partition_struct_bytes = self.per_partition_struct_bytes();
+
+        for row in 0..n {
+            let part_key: &[u8] = if part_cols.is_empty() {
+                &[]
+            } else {
+                encode_partition_key_into(&part_cols, row, &mut key_buf, &mut key_scratch)?;
+                key_buf.as_slice()
+            };
+            self.observe_row_with_key(
+                label,
+                part_key,
+                &stage_cols,
+                row,
+                per_partition_struct_bytes,
+                &mut merge_scratch,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Observe one batch of ordered stage arrays using pre-encoded [`EncodedPartitionKeys`].
+    pub(crate) fn observe_stage_arrays_with_encoded_partitions(
+        &mut self,
+        label: &str,
+        stage_arrays: &[&dyn Array],
+        encoded_partitions: &EncodedPartitionKeys,
+    ) -> Result<()> {
+        let Some(n) = self.validate_stage_lengths(label, stage_arrays)? else {
+            return Ok(());
+        };
+        if encoded_partitions.len() != n {
+            return Err(DeidError::LengthMismatch {
+                column: label.to_owned(),
+                expected: n,
+                actual: encoded_partitions.len(),
+            });
+        }
+        if n == 0 {
+            return Ok(());
+        }
+
+        let stage_cols: Vec<TemporalColumn<'_>> = stage_arrays
+            .iter()
+            .map(|arr| TemporalColumn::new(label, *arr))
+            .collect::<Result<Vec<_>>>()?;
+        let mut merge_scratch = HistogramMergeScratch::default();
+        let per_partition_struct_bytes = self.per_partition_struct_bytes();
+
+        for row in 0..n {
+            let part_key = encoded_partitions.row_key(row);
+            self.observe_row_with_key(
+                label,
+                part_key,
+                &stage_cols,
+                row,
+                per_partition_struct_bytes,
+                &mut merge_scratch,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn validate_stage_lengths(
+        &self,
+        label: &str,
+        stage_arrays: &[&dyn Array],
+    ) -> Result<Option<usize>> {
+        if stage_arrays.len() != self.stage_count {
+            return Err(DeidError::LengthMismatch {
+                column: label.to_owned(),
+                expected: self.stage_count,
+                actual: stage_arrays.len(),
+            });
+        }
+        let Some(first) = stage_arrays.first() else {
+            return Ok(None);
+        };
+        let n = first.len();
+        for arr in stage_arrays.iter().skip(1) {
+            if arr.len() != n {
+                return Err(DeidError::LengthMismatch {
+                    column: label.to_owned(),
+                    expected: n,
+                    actual: arr.len(),
+                });
+            }
+        }
+        Ok(Some(n))
+    }
+
+    fn per_partition_struct_bytes(&self) -> usize {
+        std::mem::size_of::<Vec<u8>>()
             .saturating_add(std::mem::size_of::<PartitionTemporalAccumulator>())
             .saturating_add(
                 self.stage_count
                     .saturating_sub(1)
                     .saturating_mul(std::mem::size_of::<BoundedHistogram>()),
-            );
-
-        for row in 0..n {
-            if part_cols.is_empty() {
-                key_buf.clear();
-            } else {
-                encode_partition_key_into(&part_cols, row, &mut key_buf, &mut key_scratch)?;
-            }
-            self.ensure_partition(label, &key_buf, per_partition_struct_bytes)?;
-            self.observe_row(label, &key_buf, &extracted_stages, row)?;
-        }
-        Ok(())
+            )
     }
 
-    fn ensure_partition(
+    fn observe_row_with_key(
         &mut self,
         label: &str,
-        key_buf: &[u8],
+        part_key: &[u8],
+        stage_cols: &[TemporalColumn<'_>],
+        row: usize,
         per_partition_struct_bytes: usize,
+        merge_scratch: &mut HistogramMergeScratch,
     ) -> Result<()> {
-        if self.partitions.contains_key(key_buf) {
-            return Ok(());
+        if let Some(part_acc) = self.partitions.get_mut(part_key) {
+            return observe_row_into_partition(
+                part_acc,
+                &mut self.global,
+                label,
+                stage_cols,
+                row,
+                merge_scratch,
+                &mut self.total_bins,
+                self.max_total_bins,
+                &self.budget,
+                &mut self.permit,
+            );
         }
         if self.partitions.len() >= self.max_partitions {
             return Err(DeidError::EventTimestampPartitionLimitExceeded {
@@ -613,97 +1120,38 @@ impl EventTimestampsProfiler {
                 max_partitions: self.max_partitions,
             });
         }
-        let entry_bytes = per_partition_struct_bytes.saturating_add(key_buf.len());
+        let entry_bytes = per_partition_struct_bytes.saturating_add(part_key.len());
         reserve_budget_bytes(&self.budget, &mut self.permit, entry_bytes)?;
-        self.partitions.insert(
-            key_buf.to_vec(),
-            PartitionTemporalAccumulator::new(self.stage_count, self.max_bins),
-        );
-        Ok(())
-    }
-
-    fn observe_row(
-        &mut self,
-        label: &str,
-        key_buf: &[u8],
-        extracted_stages: &[Vec<Option<i128>>],
-        row: usize,
-    ) -> Result<()> {
-        let Some(part_acc) = self.partitions.get_mut(key_buf) else {
-            return Ok(());
-        };
-        part_acc.row_count = part_acc.row_count.saturating_add(1);
-        self.global.row_count = self.global.row_count.saturating_add(1);
-
-        let mut prev_ns: Option<i128> = None;
-        let mut recorded_root = false;
-        for (stage_idx, stage_vals) in extracted_stages.iter().enumerate() {
-            let Some(ts_ns) = stage_vals[row] else {
-                continue;
-            };
-            if !recorded_root {
-                observe_budgeted_histogram(
-                    &mut part_acc.root_histogram,
-                    ts_ns,
-                    label,
-                    &mut self.total_bins,
-                    self.max_total_bins,
-                    &self.budget,
-                    &mut self.permit,
-                )?;
-                observe_budgeted_histogram(
-                    &mut self.global.root_histogram,
-                    ts_ns,
-                    label,
-                    &mut self.total_bins,
-                    self.max_total_bins,
-                    &self.budget,
-                    &mut self.permit,
-                )?;
-                recorded_root = true;
-            }
-            if stage_idx > 0
-                && let Some(prev) = prev_ns
-                && let Some(dur_hist) = part_acc.stage_duration_histograms.get_mut(stage_idx - 1)
-            {
-                let delta = ts_ns.saturating_sub(prev).max(0);
-                observe_budgeted_histogram(
-                    dur_hist,
-                    delta,
-                    label,
-                    &mut self.total_bins,
-                    self.max_total_bins,
-                    &self.budget,
-                    &mut self.permit,
-                )?;
-                if let Some(global_dur) =
-                    self.global.stage_duration_histograms.get_mut(stage_idx - 1)
-                {
-                    observe_budgeted_histogram(
-                        global_dur,
-                        delta,
-                        label,
-                        &mut self.total_bins,
-                        self.max_total_bins,
-                        &self.budget,
-                        &mut self.permit,
-                    )?;
-                }
-            }
-            prev_ns = Some(ts_ns);
-        }
-        Ok(())
+        let part_acc = self
+            .partitions
+            .entry(part_key.to_vec())
+            .or_insert_with(|| PartitionTemporalAccumulator::new(self.stage_count, self.max_bins));
+        observe_row_into_partition(
+            part_acc,
+            &mut self.global,
+            label,
+            stage_cols,
+            row,
+            merge_scratch,
+            &mut self.total_bins,
+            self.max_total_bins,
+            &self.budget,
+            &mut self.permit,
+        )
     }
 
     /// Finalize accumulated Pass 1 histograms into an immutable [`EventTimestampsProfile`].
     #[must_use]
-    pub fn finish(self) -> EventTimestampsProfile {
+    pub fn finish(mut self) -> EventTimestampsProfile {
+        let mut scratch = HistogramMergeScratch::default();
         let mut largest_group_size = 0u64;
         let mut smallest_group_size = u64::MAX;
-        for acc in self.partitions.values() {
+        for acc in self.partitions.values_mut() {
+            acc.finalize_with_scratch(&mut scratch);
             largest_group_size = largest_group_size.max(acc.row_count);
             smallest_group_size = smallest_group_size.min(acc.row_count);
         }
+        self.global.finalize_with_scratch(&mut scratch);
         if self.partitions.is_empty() {
             smallest_group_size = 0;
         }
@@ -838,6 +1286,7 @@ pub(crate) fn event_timestamps_array_with_profile(
     stage_index: usize,
     profile: &EventTimestampsProfile,
     partition_arrays: &[&dyn Array],
+    encoded_partitions: Option<&EncodedPartitionKeys>,
     preserve_nulls: bool,
     entity_type: &EntityType,
     entity_keys: Option<&EntityKeyColumn<'_>>,
@@ -859,28 +1308,35 @@ pub(crate) fn event_timestamps_array_with_profile(
     };
     let active_prefixes = precompiled.or(owned_prefixes.as_ref());
 
-    let part_cols: Vec<PartitionKeyColumn<'_>> = partition_arrays
-        .iter()
-        .map(|a| PartitionKeyColumn::new(*a))
-        .collect::<Result<Vec<_>>>()?;
+    let part_cols: Vec<PartitionKeyColumn<'_>> = if encoded_partitions.is_some() {
+        Vec::new()
+    } else {
+        partition_arrays
+            .iter()
+            .map(|a| PartitionKeyColumn::new(*a))
+            .collect::<Result<Vec<_>>>()?
+    };
     let mut key_buf = Vec::new();
     let mut key_scratch = String::new();
     let mut prev_stage_ns = prev_stage_ns;
 
-    let mut out_ns: Vec<Option<i128>> = Vec::with_capacity(n);
+    let mut builder = TemporalBuilder::with_capacity(&kind, n);
 
     for out_idx in 0..n {
         let orig_row = row_indices.map_or(out_idx, |indices| indices[out_idx]);
         if src_arr.is_null(out_idx) && preserve_nulls {
-            out_ns.push(None);
+            builder.append_null();
             continue;
         }
 
-        if part_cols.is_empty() {
-            key_buf.clear();
+        let part_key: &[u8] = if let Some(encoded) = encoded_partitions {
+            encoded.row_key(orig_row)
+        } else if part_cols.is_empty() {
+            &[]
         } else {
             encode_partition_key_into(&part_cols, orig_row, &mut key_buf, &mut key_scratch)?;
-        }
+            key_buf.as_slice()
+        };
 
         let (u_bin, u_off) = if let Some(prefixes) = active_prefixes {
             let entity_opt = entity_keys.and_then(|ek| ek.get(orig_row));
@@ -899,14 +1355,14 @@ pub(crate) fn event_timestamps_array_with_profile(
             && let Some(prev) = prev_val
         {
             let delta = profile
-                .duration_histogram_for(&key_buf, stage_index)
+                .duration_histogram_for(part_key, stage_index)
                 .and_then(|h| h.sample(u_bin, u_off, step_ns))
                 .unwrap_or(0)
                 .max(0);
             prev.saturating_add(delta)
         } else {
             profile
-                .root_histogram_for(&key_buf)
+                .root_histogram_for(part_key)
                 .sample(u_bin, u_off, step_ns)
                 .unwrap_or(DEFAULT_FALLBACK_ROOT_NS)
         };
@@ -916,10 +1372,10 @@ pub(crate) fn event_timestamps_array_with_profile(
         {
             *slot = Some(synthesized);
         }
-        out_ns.push(Some(synthesized));
+        builder.append_ns(column, synthesized)?;
     }
 
-    build_temporal_array(column, &kind, &out_ns)
+    Ok(builder.finish())
 }
 
 /// Standalone helper for synthesizing a multi-stage or single-column `event_timestamps` sequence
@@ -945,12 +1401,21 @@ pub fn event_timestamps_sequence_arrays(
     }
     let label = column_names.first().copied().unwrap_or("event_timestamps");
     let max_parts = max_partitions.unwrap_or(DEFAULT_MAX_CATEGORICAL_PARTITIONS);
+    let n = stage_arrays[0].len();
+    let encoded_partitions = if partition_arrays.is_empty() {
+        None
+    } else {
+        Some(EncodedPartitionKeys::encode(label, partition_arrays, n)?)
+    };
     let mut profiler = EventTimestampsProfiler::new(stage_count, max_parts);
-    profiler.observe_stage_arrays(label, stage_arrays, partition_arrays)?;
+    if let Some(encoded) = encoded_partitions.as_ref() {
+        profiler.observe_stage_arrays_with_encoded_partitions(label, stage_arrays, encoded)?;
+    } else {
+        profiler.observe_stage_arrays(label, stage_arrays, &[])?;
+    }
     let profile = profiler.finish();
     let stats = profile.partition_stats();
 
-    let n = stage_arrays[0].len();
     let mut prev_stage_ns: Vec<Option<i128>> = vec![None; n];
     let mut rng = CsprngStream::default();
     let entity_col = entity_keys.map(EntityKeyColumn::from_slice);
@@ -968,7 +1433,8 @@ pub fn event_timestamps_sequence_arrays(
             *stage_array,
             stage_idx,
             &profile,
-            partition_arrays,
+            &[],
+            encoded_partitions.as_ref(),
             p_nulls,
             entity_type,
             entity_col.as_ref(),
@@ -1314,5 +1780,137 @@ mod tests {
             }
         ));
         assert!(profiler.total_bins() <= 10);
+    }
+
+    #[test]
+    fn finalized_histogram_binary_search_sample_matches_linear_scan_exactly() {
+        let mut hist = BoundedHistogram::new(64);
+        for i in 0..4_000_i128 {
+            // Mix of clustered and spread values so bins have varying widths and weights.
+            let v = if i % 5 == 0 {
+                (i / 5) * 10_000_000_000
+            } else {
+                (i % 97) * 1_000_000_000
+            };
+            hist.observe(v);
+        }
+        let mut scratch = HistogramMergeScratch::default();
+        hist.finalize_with_scratch(&mut scratch);
+
+        assert!(hist.prefix_valid, "finalize must mark prefix_counts valid");
+        assert!(
+            hist.pending.is_empty(),
+            "finalize must drain pending buffer"
+        );
+        assert_eq!(
+            hist.pending.capacity(),
+            0,
+            "finalize must release pending buffer"
+        );
+        assert!(hist.bins.len() <= 64);
+
+        // Verify bin invariants: strictly sorted, disjoint, cumulative sums match total_count.
+        let mut running = 0u64;
+        for (i, bin) in hist.bins.iter().enumerate() {
+            assert!(bin.min <= bin.max);
+            assert!(bin.count > 0);
+            running = running.saturating_add(bin.count);
+            assert_eq!(bin.cumulative_count, running);
+            if i > 0 {
+                assert!(hist.bins[i - 1].max < bin.min);
+            }
+        }
+        assert_eq!(running, hist.total_count);
+
+        // Compare binary-search sample against an unfinalized linear-scan clone across dense draws.
+        let mut linear = hist.clone();
+        linear.prefix_valid = false;
+        let step_ns = 1_000_i128;
+        let probe_u_bins = [
+            0_u64,
+            1,
+            u64::MAX / 128,
+            u64::MAX / 4,
+            u64::MAX / 2,
+            (u64::MAX / 4) * 3,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        for (idx, &u_bin) in probe_u_bins.iter().enumerate() {
+            let u_off = (idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            assert_eq!(
+                hist.sample(u_bin, u_off, step_ns),
+                linear.sample(u_bin, u_off, step_ns),
+                "binary search sample must match linear scan for u_bin={u_bin}"
+            );
+        }
+        for i in 0..512_u64 {
+            let u_bin = i.wrapping_mul(u64::MAX / 512);
+            let u_off = i.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            assert_eq!(
+                hist.sample(u_bin, u_off, step_ns),
+                linear.sample(u_bin, u_off, step_ns),
+                "binary search sample must match linear scan at probe {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_histogram_preserves_bimodal_gap_and_handles_single_bin_cap() {
+        // Bimodal stream: two tight clusters separated by a large gap must not merge across gap.
+        let mut bimodal = BoundedHistogram::new(16);
+        for i in 0..1_000_i128 {
+            bimodal.observe(i * 1_000);
+        }
+        for i in 0..1_000_i128 {
+            bimodal.observe(1_000_000_000_000 + i * 1_000);
+        }
+        let mut scratch = HistogramMergeScratch::default();
+        bimodal.finalize_with_scratch(&mut scratch);
+        assert!(bimodal.bin_count() <= 16);
+        assert_eq!(bimodal.total_count(), 2_000);
+        // No single bin should span across the 1e12 gap between the two modes.
+        for bin in &bimodal.bins {
+            assert!(
+                bin.max - bin.min < 500_000_000_000,
+                "bimodal clusters must not be merged across empty gap: {bin:?}"
+            );
+        }
+
+        // Single-bin edge case: expands min/max in O(1) without allocating pending buffer.
+        let mut single = BoundedHistogram::new(1);
+        for v in [100_i128, -50, 250, 42] {
+            single.observe(v);
+        }
+        assert_eq!(single.bin_count(), 1);
+        assert_eq!(single.total_count(), 4);
+        assert_eq!(single.bins[0].min, -50);
+        assert_eq!(single.bins[0].max, 250);
+    }
+
+    #[test]
+    fn profiler_falls_back_gracefully_when_budget_has_room_for_bins_but_not_pending_buffer() {
+        // Exact budget for 1 partition + 2 * 4 bins (partition + global) without room for pending.
+        let bin_bytes = std::mem::size_of::<HistogramBin>();
+        let part_bytes =
+            std::mem::size_of::<Vec<u8>>() + std::mem::size_of::<PartitionTemporalAccumulator>();
+        let exact_cap = part_bytes + 8 * bin_bytes;
+        let budget = ByteBudget::new(exact_cap).expect("budget");
+        let mut profiler = EventTimestampsProfiler::with_budget(1, 4, 4, 64, budget);
+        let ts_arr: ArrayRef = Arc::new(TimestampMicrosecondArray::from(
+            (0..200_i64)
+                .map(|i| Some(1_735_689_600_000_000 + i * 60_000_000))
+                .collect::<Vec<_>>(),
+        ));
+        profiler
+            .observe_stage_arrays("ts", &[ts_arr.as_ref()], &[])
+            .expect(
+                "must fall back to in-place merge rather than failing ByteBudget on pending buffer",
+            );
+        assert_eq!(profiler.total_bins(), 8);
+        assert!(profiler.reserved_bytes() <= exact_cap);
+        let profile = profiler.finish();
+        assert!(profile.global.root_histogram.prefix_valid);
+        assert_eq!(profile.global.root_histogram.total_count(), 200);
     }
 }
