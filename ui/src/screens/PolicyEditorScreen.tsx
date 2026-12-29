@@ -1220,6 +1220,7 @@ function BulkTableActionBar({
 }
 
 interface PolicyTableSchemaHeaderRowProps {
+  listId: string;
   schemaName: string;
   tableCount: number;
   collapsed: boolean;
@@ -1231,6 +1232,7 @@ interface PolicyTableSchemaHeaderRowProps {
 }
 
 const PolicyTableSchemaHeaderRow = memo(function PolicyTableSchemaHeaderRow({
+  listId,
   schemaName,
   tableCount,
   collapsed,
@@ -1255,6 +1257,7 @@ const PolicyTableSchemaHeaderRow = memo(function PolicyTableSchemaHeaderRow({
       <button
         type="button"
         aria-expanded={!collapsed}
+        aria-controls={!collapsed ? listId : undefined}
         aria-label={`${collapsed ? 'Expand' : 'Collapse'} schema ${displaySchema}`}
         onClick={() => onToggleCollapse(schemaName)}
         className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-slate-500 hover:bg-slate-100 hover:text-slate-700"
@@ -1275,6 +1278,7 @@ const PolicyTableSchemaHeaderRow = memo(function PolicyTableSchemaHeaderRow({
       <button
         type="button"
         aria-expanded={!collapsed}
+        aria-controls={!collapsed ? listId : undefined}
         onClick={() => onToggleCollapse(schemaName)}
         className="min-w-0 flex-1 truncate text-left text-xs font-bold text-slate-800"
       >
@@ -1464,6 +1468,7 @@ export const PolicyTableSidebarList = memo(function PolicyTableSidebarList({
   onToggleTable,
   onSelectTable,
 }: PolicyTableSidebarListProps) {
+  const listId = useId();
   const listRef = useRef<VirtualizedListHandle | null>(null);
   const prevFilterRef = useRef({ tableSearch, atRiskOnly, tableModeFilter });
   const lastInternalSelectedKeyRef = useRef<string | null>(null);
@@ -1684,6 +1689,7 @@ export const PolicyTableSidebarList = memo(function PolicyTableSidebarList({
   return (
     <VirtualizedList
       ref={listRef}
+      listId={listId}
       items={virtualItems}
       estimateSize={TABLE_SIDEBAR_ROW_ESTIMATE_PX}
       gap={TABLE_SIDEBAR_ROW_GAP_PX}
@@ -1706,6 +1712,7 @@ export const PolicyTableSidebarList = memo(function PolicyTableSidebarList({
           const someSelected = selectedInSchema > 0;
           return (
             <PolicyTableSchemaHeaderRow
+              listId={listId}
               schemaName={item.schemaName}
               tableCount={item.tableKeys.length}
               collapsed={item.collapsed}
@@ -1811,6 +1818,7 @@ function PolicyVersionEditor({
   const restorePolicy = useRestorePolicy();
   const sinks = useSinks().data ?? [];
 
+  const conflictDiffId = useId();
   const [activePanel, setActivePanel] = useState<'none' | 'edit' | 'clone' | 'archive'>('none');
   const [editName, setEditName] = useState(policy.name);
   const [editDescription, setEditDescription] = useState(policy.description);
@@ -4800,6 +4808,7 @@ function PolicyVersionEditor({
           <div className="flex flex-wrap items-center gap-2">
             <OutlinedButton
               aria-expanded={showConflictDiff}
+              aria-controls={showConflictDiff ? conflictDiffId : undefined}
               onClick={() => setShowConflictDiff((v) => !v)}
             >
               <GitCompare className="h-3.5 w-3.5" aria-hidden="true" />
@@ -4822,6 +4831,7 @@ function PolicyVersionEditor({
 
           {showConflictDiff && (
             <ScrollableRegion
+              id={conflictDiffId}
               ariaLabel="Policy conflict diff table"
               data-testid="policy-conflict-diff"
               className="rounded-lg border border-amber-600 bg-white"

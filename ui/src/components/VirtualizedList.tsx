@@ -64,6 +64,7 @@ type VirtualizedListBaseProps<T> = {
   initialRect?: Rect;
   axis?: ScrollableRegionProps['axis'];
   className?: string;
+  listId?: string;
   listClassName?: string;
   itemClassName?: string | ((item: T, index: number) => string | undefined);
   'data-testid'?: string;
@@ -94,6 +95,7 @@ export function VirtualizedList<T>(props: VirtualizedListProps<T>) {
     measureElement,
     axis = 'y',
     className,
+    listId,
     listClassName,
     itemClassName,
     'data-testid': dataTestId,
@@ -171,6 +173,7 @@ export function VirtualizedList<T>(props: VirtualizedListProps<T>) {
     >
       {/* eslint-disable-next-line jsx-a11y/no-redundant-roles -- Explicit role="list" preserves list semantics in Safari/VoiceOver under Tailwind's list-style: none reset. */}
       <ul
+        id={listId}
         role="list"
         className={listClassName}
         style={{

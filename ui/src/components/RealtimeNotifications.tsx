@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import {
   ArrowUpRight,
   Bell,
@@ -249,6 +249,7 @@ export function RealtimeHeaderControls({
     setPrevConnectionState(connectionState);
     setSyncAnnouncement(syncStatusAnnouncementForTransition(prevConnectionState, connectionState));
   }
+  const popoverId = useId();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const bellButtonRef = useRef<HTMLButtonElement | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
@@ -402,7 +403,7 @@ export function RealtimeHeaderControls({
       </div>
       <span
         role="group"
-        aria-label={`Live sync status: ${connectionState}`}
+        aria-label={`Live sync status: ${statusLabel} (${transportDebugLabel(transportKind)})`}
         title={`Real-time updates: ${statusLabel} (${transportDebugLabel(transportKind)})`}
         className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap ${
           isLive
@@ -448,6 +449,7 @@ export function RealtimeHeaderControls({
         ref={bellButtonRef}
         type="button"
         aria-expanded={open}
+        aria-controls={open ? popoverId : undefined}
         aria-haspopup="dialog"
         onClick={() => {
           if (!open) {
@@ -475,6 +477,7 @@ export function RealtimeHeaderControls({
 
       {open && (
         <div
+          id={popoverId}
           ref={dialogRef}
           tabIndex={-1}
           role="dialog"

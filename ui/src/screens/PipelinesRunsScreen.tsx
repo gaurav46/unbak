@@ -9453,8 +9453,8 @@ function PartitionResetStateControl({
       }}
       triggerLabel="Reset state"
       triggerAriaLabel={`Reset state for partition ${partition.partition_id}`}
-      triggerTitle={resetDisabledReason}
       triggerDisabled={!canExecute || isResetPending}
+      triggerDisabledReason={resetDisabledReason}
       confirmLabel="Reset"
       confirmAriaLabel={`Reset checkpoint for partition ${partition.partition_id}`}
       confirmPendingLabel={isResettingThisPartition ? 'Resetting…' : undefined}
@@ -10483,6 +10483,7 @@ function RunDetail({
   const [retryError, setRetryError] = useState<string | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const downloadMenuId = useId();
+  const tableDetailsIdPrefix = useId();
   const {
     open: downloadMenuOpen,
     close: closeDownloadMenu,
@@ -11750,12 +11751,13 @@ function RunDetail({
                             </td>
                           </tr>
                         ) : (
-                          filteredTableRollups.map((table) => {
+                          filteredTableRollups.map((table, tableIndex) => {
                             const isExpanded =
                               toggledTables[table.tableKey] ??
                               (table.failedPartitions > 0 ||
                                 table.leasedPartitions > 0 ||
                                 table.hasRetryingPartitions);
+                            const detailsRowId = `${tableDetailsIdPrefix}-table-${tableIndex}-${table.tableKey.replace(/[^a-zA-Z0-9_-]/g, '-')}`;
                             const isTableFailed = table.status === 'failed';
                             const tablePct =
                               table.totalPartitions > 0
@@ -11793,6 +11795,7 @@ function RunDetail({
                                     <button
                                       type="button"
                                       aria-expanded={isExpanded}
+                                      aria-controls={isExpanded ? detailsRowId : undefined}
                                       aria-label={
                                         isExpanded
                                           ? `Collapse ${table.tableKey}`
@@ -11905,7 +11908,7 @@ function RunDetail({
                                   </td>
                                 </tr>
                                 {isExpanded && (
-                                  <tr className="bg-slate-50/70">
+                                  <tr id={detailsRowId} className="bg-slate-50/70">
                                     <td colSpan={7} className="p-0">
                                       <div className="pl-8 pr-3 py-2.5 border-t border-slate-200/70">
                                         <div className="rounded-lg border border-slate-200 bg-white overflow-hidden">

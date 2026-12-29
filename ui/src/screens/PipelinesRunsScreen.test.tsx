@@ -6296,11 +6296,17 @@ describe('PipelinesRunsScreen', () => {
     const ordersToggle = within(detail).getByRole('button', { name: 'Expand public.orders' });
     expect(billingToggle).toHaveAttribute('aria-expanded', 'true');
     expect(ordersToggle).toHaveAttribute('aria-expanded', 'false');
+    expect(ordersToggle).not.toHaveAttribute('aria-controls');
 
     // Expanded billing.invoices shows shortened partition ID with full ID title tooltip and duration.
     const billingPartitionsTable = within(detail).getByRole('table', {
       name: 'Partitions for billing.invoices',
     });
+    const billingDetailsRowId = billingToggle.getAttribute('aria-controls');
+    expect(billingDetailsRowId).toBeTruthy();
+    const billingDetailsRow = document.getElementById(billingDetailsRowId!);
+    expect(billingDetailsRow).toBeInTheDocument();
+    expect(billingDetailsRow).toContainElement(billingPartitionsTable);
     const shortIdNode = within(billingPartitionsTable).getByTitle(fullHexId);
     expect(shortIdNode).toHaveTextContent('a19f4c2b8e01…1234');
     expect(within(billingPartitionsTable).getByText('24.2s')).toBeInTheDocument();
@@ -6317,6 +6323,14 @@ describe('PipelinesRunsScreen', () => {
     const ordersPartitionsTable = within(detail).getByRole('table', {
       name: 'Partitions for public.orders',
     });
+    const ordersDetailsRowId = within(detail)
+      .getByRole('button', { name: 'Collapse public.orders' })
+      .getAttribute('aria-controls');
+    expect(ordersDetailsRowId).toBeTruthy();
+    expect(ordersDetailsRowId).not.toBe(billingDetailsRowId);
+    const ordersDetailsRow = document.getElementById(ordersDetailsRowId!);
+    expect(ordersDetailsRow).toBeInTheDocument();
+    expect(ordersDetailsRow).toContainElement(ordersPartitionsTable);
     expect(within(ordersPartitionsTable).getByTitle(orderHexId)).toBeInTheDocument();
     expect(within(ordersPartitionsTable).getByText('1m')).toBeInTheDocument();
   });
@@ -13766,7 +13780,25 @@ describe('PipelinesRunsScreen', () => {
     const resetBtn = within(table).getByRole('button', {
       name: /reset state for partition public\.events#001/i,
     });
-    expect(resetBtn).toBeDisabled();
+    expect(resetBtn).not.toBeDisabled();
+    expect(resetBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(resetBtn).toHaveAttribute('aria-describedby');
+    expect(resetBtn).toHaveAccessibleDescription(
+      'Resetting partition checkpoints requires the Operator or Admin role.',
+    );
+    act(() => {
+      resetBtn.focus();
+    });
+    expect(resetBtn).toHaveFocus();
+    expect(screen.getByRole('tooltip')).toHaveTextContent(
+      'Resetting partition checkpoints requires the Operator or Admin role.',
+    );
+    await user.click(resetBtn);
+    expect(
+      within(table).queryByRole('group', {
+        name: /confirm reset checkpoint for partition public\.events#001/i,
+      }),
+    ).not.toBeInTheDocument();
   });
 
   it('labels retired policy versions honestly in EditPipelineForm, warns inline, and blocks saving until an approved version is selected', async () => {

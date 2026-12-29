@@ -106,6 +106,7 @@ describe('RealtimeHeaderControls connection-aware labels and empty states', () =
   it.each<{
     state: RealtimeConnectionState;
     transport: RealtimeTransportKind;
+    statusLabel: string;
     badgeLabel: string;
     subheader: string;
     tooltipTransport: string;
@@ -115,6 +116,7 @@ describe('RealtimeHeaderControls connection-aware labels and empty states', () =
     {
       state: 'connected',
       transport: 'shared-worker',
+      statusLabel: 'Connected',
       badgeLabel: 'Live Sync',
       subheader: 'Live Sync · Connected',
       tooltipTransport: 'SharedWorker WS',
@@ -124,6 +126,7 @@ describe('RealtimeHeaderControls connection-aware labels and empty states', () =
     {
       state: 'connected',
       transport: 'direct-ws',
+      statusLabel: 'Connected',
       badgeLabel: 'Live Sync',
       subheader: 'Live Sync · Connected',
       tooltipTransport: 'Direct WS',
@@ -133,6 +136,7 @@ describe('RealtimeHeaderControls connection-aware labels and empty states', () =
     {
       state: 'syncing',
       transport: 'shared-worker',
+      statusLabel: 'Syncing…',
       badgeLabel: 'Syncing…',
       subheader: 'Live Sync · Syncing after reconnect',
       tooltipTransport: 'SharedWorker WS',
@@ -142,6 +146,7 @@ describe('RealtimeHeaderControls connection-aware labels and empty states', () =
     {
       state: 'sync_failed',
       transport: 'shared-worker',
+      statusLabel: 'Sync incomplete',
       badgeLabel: 'Sync incomplete',
       subheader: 'Live Sync · Sync incomplete',
       tooltipTransport: 'SharedWorker WS',
@@ -153,6 +158,7 @@ describe('RealtimeHeaderControls connection-aware labels and empty states', () =
     {
       state: 'connecting',
       transport: 'shared-worker',
+      statusLabel: 'Connecting…',
       badgeLabel: 'Connecting…',
       subheader: 'Live Sync · Connecting…',
       tooltipTransport: 'SharedWorker WS',
@@ -165,6 +171,7 @@ describe('RealtimeHeaderControls connection-aware labels and empty states', () =
     {
       state: 'reconnecting',
       transport: 'direct-ws',
+      statusLabel: 'Reconnecting…',
       badgeLabel: 'Reconnecting…',
       subheader: 'Live Sync · Reconnecting…',
       tooltipTransport: 'Direct WS',
@@ -177,6 +184,7 @@ describe('RealtimeHeaderControls connection-aware labels and empty states', () =
     {
       state: 'blocked',
       transport: 'shared-worker',
+      statusLabel: 'Blocked',
       badgeLabel: 'Sync blocked',
       subheader: 'Live Sync · Blocked',
       tooltipTransport: 'SharedWorker WS',
@@ -190,6 +198,7 @@ describe('RealtimeHeaderControls connection-aware labels and empty states', () =
     {
       state: 'disconnected',
       transport: 'shared-worker',
+      statusLabel: 'Offline',
       badgeLabel: 'Offline',
       subheader: 'Live Sync · Offline',
       tooltipTransport: 'SharedWorker WS',
@@ -209,6 +218,7 @@ describe('RealtimeHeaderControls connection-aware labels and empty states', () =
     async ({
       state,
       transport,
+      statusLabel,
       badgeLabel,
       subheader,
       tooltipTransport,
@@ -218,13 +228,22 @@ describe('RealtimeHeaderControls connection-aware labels and empty states', () =
       const user = userEvent.setup();
       renderHeaderControls(state, transport);
 
-      const badge = screen.getByRole('group', { name: `Live sync status: ${state}` });
+      const badge = screen.getByRole('group', {
+        name: `Live sync status: ${statusLabel} (${tooltipTransport})`,
+      });
       expect(badge).toHaveTextContent(badgeLabel);
       expect(badge).toHaveAttribute('title', expect.stringContaining(tooltipTransport));
       expect(badge.textContent).not.toMatch(/SharedWorker WS|Direct WS/i);
 
-      await user.click(screen.getByRole('button', { name: /^live notifications$/i }));
+      const bellButton = screen.getByRole('button', { name: /^live notifications$/i });
+      expect(bellButton).toHaveAttribute('aria-expanded', 'false');
+      expect(bellButton).not.toHaveAttribute('aria-controls');
+
+      await user.click(bellButton);
       const dialog = screen.getByRole('dialog', { name: /live activity notifications/i });
+      expect(dialog.id).toBeTruthy();
+      expect(bellButton).toHaveAttribute('aria-expanded', 'true');
+      expect(bellButton).toHaveAttribute('aria-controls', dialog.id);
 
       expect(within(dialog).getByText(subheader)).toBeInTheDocument();
       for (const pattern of expectedCopy) {
@@ -250,7 +269,9 @@ describe('RealtimeHeaderControls connection-aware labels and empty states', () =
       </RealtimeTestProviders>,
     );
 
-    const badge = screen.getByRole('group', { name: 'Live sync status: blocked' });
+    const badge = screen.getByRole('group', {
+      name: 'Live sync status: Blocked (SharedWorker WS)',
+    });
     expect(badge).toHaveTextContent('Sync blocked');
 
     await user.click(screen.getByRole('button', { name: /^live notifications$/i }));
@@ -275,7 +296,9 @@ describe('RealtimeHeaderControls connection-aware labels and empty states', () =
       </RealtimeTestProviders>,
     );
 
-    const badge = screen.getByRole('group', { name: 'Live sync status: disconnected' });
+    const badge = screen.getByRole('group', {
+      name: 'Live sync status: Offline (SharedWorker WS)',
+    });
     expect(badge).toHaveTextContent('Offline');
 
     await user.click(screen.getByRole('button', { name: /^live notifications$/i }));
@@ -1055,7 +1078,9 @@ describe('RealtimeHeaderControls per-item read tracking and route-based labels',
       expect(liveStatus).toHaveAttribute('aria-atomic', 'true');
       expect(liveStatus).toBeEmptyDOMElement();
 
-      const badge = screen.getByRole('group', { name: 'Live sync status: sync_failed' });
+      const badge = screen.getByRole('group', {
+        name: 'Live sync status: Sync incomplete (SharedWorker WS)',
+      });
       expect(badge).toHaveTextContent('Sync incomplete');
 
       await user.click(screen.getByRole('button', { name: /live notifications/i }));
@@ -1067,9 +1092,9 @@ describe('RealtimeHeaderControls per-item read tracking and route-based labels',
       await user.keyboard('{Enter}');
 
       expect(refreshSpy).toHaveBeenCalledTimes(1);
-      expect(screen.getByRole('group', { name: 'Live sync status: syncing' })).toHaveTextContent(
-        'Syncing…',
-      );
+      expect(
+        screen.getByRole('group', { name: 'Live sync status: Syncing… (SharedWorker WS)' }),
+      ).toHaveTextContent('Syncing…');
       expect(within(dialog).getByRole('button', { name: /refresh now/i })).toBe(refreshButton);
       expect(refreshButton).toHaveFocus();
       expect(refreshButton).toHaveAttribute('aria-busy', 'true');
@@ -1087,9 +1112,9 @@ describe('RealtimeHeaderControls per-item read tracking and route-based labels',
         await Promise.resolve();
       });
 
-      expect(screen.getByRole('group', { name: 'Live sync status: connected' })).toHaveTextContent(
-        'Live Sync',
-      );
+      expect(
+        screen.getByRole('group', { name: 'Live sync status: Connected (SharedWorker WS)' }),
+      ).toHaveTextContent('Live Sync');
       expect(
         within(dialog).queryByRole('button', { name: /refresh now/i }),
       ).not.toBeInTheDocument();
@@ -1156,9 +1181,9 @@ describe('RealtimeHeaderControls per-item read tracking and route-based labels',
       await Promise.resolve();
     });
 
-    expect(screen.getByRole('group', { name: 'Live sync status: sync_failed' })).toHaveTextContent(
-      'Sync incomplete',
-    );
+    expect(
+      screen.getByRole('group', { name: 'Live sync status: Sync incomplete (SharedWorker WS)' }),
+    ).toHaveTextContent('Sync incomplete');
     expect(within(dialog).getByRole('button', { name: /refresh now/i })).toBe(refreshButton);
     expect(refreshButton).toHaveFocus();
     expect(refreshButton).not.toHaveAttribute('aria-busy');
