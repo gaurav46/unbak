@@ -1195,6 +1195,85 @@ pub struct AuditVerifyResponse {
     pub error: Option<String>,
 }
 
+/// Public OIDC SSO capability flags returned by `GET /api/auth/oidc/status`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OidcStatusResponse {
+    /// Whether OIDC SSO is enabled for this deployment.
+    pub enabled: bool,
+    /// Human-readable identity provider label derived from the issuer URL (e.g. `"Okta"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_label: Option<String>,
+    /// Whether local password console sign-in is disabled (`UNBAK_OIDC_REQUIRE_SSO_AUTH=true`).
+    pub require_sso_auth: bool,
+}
+
+/// Read-only OIDC SSO deployment configuration returned by `GET /api/auth/oidc/config`
+/// (`users:manage`). Never exposes `UNBAK_OIDC_CLIENT_SECRET`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OidcAdminConfigResponse {
+    /// Whether OIDC SSO is enabled for this deployment.
+    pub enabled: bool,
+    /// Human-readable identity provider label derived from the issuer URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_label: Option<String>,
+    /// Active OpenID Connect discovery issuer URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer_url: Option<String>,
+    /// Active OAuth 2.0 / OIDC client identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    /// Registered OIDC callback redirect URI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_url: Option<String>,
+    /// Requested OIDC scopes.
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    /// ID token claim containing IdP group names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups_claim: Option<String>,
+    /// Active mapping from canonical Unbak RBAC role slugs to IdP group names.
+    #[serde(default)]
+    pub role_mapping: BTreeMap<String, Vec<String>>,
+    /// Whether local password console login is disabled (`UNBAK_OIDC_REQUIRE_SSO_AUTH=true`).
+    pub require_sso_auth: bool,
+    /// Whether the OIDC transaction cookie sets the `Secure` attribute.
+    pub cookie_secure: bool,
+    /// Session TTL in hours for minted `ML-DSA-65` bearer tokens.
+    pub session_ttl_hours: u64,
+}
+
+/// Request body for `POST /api/auth/oidc/exchange`.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct OidcExchangeRequest {
+    /// Short-lived single-use exchange code issued by `GET /api/auth/oidc/callback`.
+    pub code: String,
+}
+
+impl fmt::Debug for OidcExchangeRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OidcExchangeRequest")
+            .field("code", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Verified OIDC user identity and synced RBAC roles used to resolve or provision a user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OidcUserUpsert {
+    /// Normalized OIDC issuer URL.
+    pub issuer: String,
+    /// Subject (`sub`) claim from the verified ID token.
+    pub subject: String,
+    /// Optional preferred username claim.
+    pub preferred_username: Option<String>,
+    /// Display name derived from ID token claims.
+    pub display_name: String,
+    /// Optional email claim.
+    pub email: Option<String>,
+    /// Canonical Unbak RBAC role slugs mapped from IdP groups.
+    pub roles: Vec<String>,
+}
+
 /// Login request body for `POST /api/auth/login`.
 ///
 /// Accepts `pqc_encrypted_password` (FIPS 203 `ML-KEM-768 + AES-256-GCM`, always used by the

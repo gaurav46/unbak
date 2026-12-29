@@ -422,12 +422,12 @@ worker:
   topologySpreadConstraints: []
 
 # ------------------------------------------------------------------------------
-# OIDC Authentication & Group-to-Role Mapping (P2)
+# OIDC Authentication & Group-to-Role Mapping
 # ------------------------------------------------------------------------------
-# Current runtime note: unbak-server currently ignores UNBAK_OIDC_* environment
-# variables until the OIDC milestone ships.
 oidc:
   enabled: false
+  # When true, local console password login is disabled (worker service accounts remain permitted).
+  requireSsoAuth: false
   # OpenID Connect discovery issuer URL (e.g. https://idp.example.com).
   issuerUrl: ""
   clientId: ""

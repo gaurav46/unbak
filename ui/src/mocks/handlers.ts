@@ -79,6 +79,7 @@ import type {
   LoginRequest,
   NotificationChannel,
   NotificationDelivery,
+  OidcExchangeRequest,
   Permission,
   PermissionOverride,
   Pipeline,
@@ -3850,6 +3851,76 @@ export const handlers: HttpHandler[] = [
     },
     { public: true },
   ),
+  route(
+    'get',
+    '/auth/oidc/status',
+    () => ({
+      enabled: state.oidcConfig.enabled,
+      provider_label: state.oidcConfig.enabled ? state.oidcConfig.provider_label : null,
+      require_sso_auth: state.oidcConfig.enabled ? state.oidcConfig.require_sso_auth : false,
+    }),
+    { public: true },
+  ),
+  route(
+    'post',
+    '/auth/oidc/exchange',
+    async ({ request }) => {
+      if (!state.oidcConfig.enabled) {
+        throw notFound('oidc', 'provider');
+      }
+      const body = await jsonBody<OidcExchangeRequest>(request);
+      const code = body.code?.trim() ?? '';
+      if (!code) {
+        throw unauthorized('invalid or expired OIDC exchange code');
+      }
+      const username = state.oidcExchangeCodes.get(code);
+      if (!username) {
+        throw unauthorized('invalid or expired OIDC exchange code');
+      }
+      state.oidcExchangeCodes.delete(code);
+      const user = state.users.find((u) => u.username === username && u.active);
+      if (!user) {
+        throw unauthorized('account is inactive or unknown');
+      }
+      await ensureMockPqc(state);
+      const rawToken = `unbak_pqt_oidc_${user.username}_${state.tokens.size + 1}`;
+      const expiresAt = new Date(
+        Date.now() + state.oidcConfig.session_ttl_hours * 3600 * 1000,
+      ).toISOString();
+      state.tokens.set(rawToken, user.id);
+      registerMockInteractiveSession(rawToken, user.id, { expiresAt });
+      const profile = toProfile(user, state);
+      await appendMockAuditEntry(state, {
+        actor_id: user.id,
+        actor_role: primaryRoleOf(profile),
+        action: 'auth.oidc.login',
+        resource_kind: 'user',
+        resource_id: user.id,
+        metadata: {
+          issuer: state.oidcConfig.issuer_url,
+          username: user.username,
+          roles: profile.roles,
+        },
+      });
+      return {
+        access_token: rawToken,
+        token_type: 'Bearer',
+        expires_at: expiresAt,
+        pqc_transport: 'oidc_pkce_s256',
+        token_signature_algorithm: PQC_SIG_ALGORITHM,
+        user: profile,
+      };
+    },
+    { public: true },
+  ),
+  route('get', '/auth/oidc/config', ({ caller }) => {
+    requirePermission(caller, 'users:manage');
+    return {
+      ...state.oidcConfig,
+      scopes: [...state.oidcConfig.scopes],
+      role_mapping: { ...state.oidcConfig.role_mapping },
+    };
+  }),
   route(
     'get',
     '/auth/password-reset/status',

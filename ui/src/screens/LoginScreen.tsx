@@ -9,14 +9,19 @@ import {
 import {
   ArrowLeft,
   CircleCheck,
+  KeyRound,
   LoaderCircle,
   LogIn,
   Mail,
   Shield,
   TriangleExclamationPoint,
 } from 'lucide-react';
-import { errorMessage } from '../api/client';
-import { usePasswordResetStatus, useRequestPasswordReset } from '../api/publicAuthHooks';
+import { buildApiUrl, errorMessage } from '../api/client';
+import {
+  useOidcStatus,
+  usePasswordResetStatus,
+  useRequestPasswordReset,
+} from '../api/publicAuthHooks';
 import {
   ActionButton,
   FormErrorSummary,
@@ -35,6 +40,7 @@ import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { ThemeSwitcher } from '../components/ThemeSwitcher';
 import { useSession } from '../context/SessionContext';
 import { getUserPolicyDraftSummary, subscribePolicyDrafts } from '../lib/policyDraftStorage';
+import { serializeRoute } from '../lib/router';
 import { getScreenMeta, type ScreenId } from '../lib/screenMeta';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 import { MOCK_LOGIN_HINT } from '../mocks/loginHint';
@@ -76,8 +82,32 @@ export function LoginScreen({
   const prevForgotPasswordOpenRef = useRef(forgotPasswordOpen);
 
   const pqcStatus = usePqcKeyStatus({ onRecovered: () => setError(null) });
+  const oidcStatusQuery = useOidcStatus();
   const resetStatusQuery = usePasswordResetStatus(forgotPasswordOpen);
   const requestPasswordReset = useRequestPasswordReset();
+
+  const oidcStatus = oidcStatusQuery.data;
+  const oidcEnabled = oidcStatus?.enabled ?? false;
+  const requireSsoAuth = Boolean(oidcEnabled && oidcStatus?.require_sso_auth);
+  const ssoProviderLabel = oidcStatus?.provider_label?.trim() || null;
+  const ssoButtonLabel = ssoProviderLabel
+    ? `Sign in with SSO (${ssoProviderLabel})`
+    : 'Sign in with SSO';
+
+  const handleSsoSignIn = () => {
+    const preservedPath =
+      isInvoluntaryExpiry && preservedScreen
+        ? serializeRoute({ screen: preservedScreen, params: {} })
+        : window.location.pathname !== '/' && !window.location.pathname.startsWith('/auth/')
+          ? `${window.location.pathname}${window.location.search}`
+          : undefined;
+    const authorizeUrl = buildApiUrl(
+      '/auth/oidc/authorize',
+      undefined,
+      preservedPath ? { return_to: preservedPath } : undefined,
+    );
+    window.location.assign(authorizeUrl);
+  };
 
   const getDraftSnapshot = useCallback(
     () => (isInvoluntaryExpiry ? getUserPolicyDraftSummary(lastSignedInUserId) : ''),
@@ -248,7 +278,7 @@ export function LoginScreen({
           </section>
         )}
 
-        {forgotPasswordOpen ? (
+        {forgotPasswordOpen && !requireSsoAuth ? (
           <section
             aria-label="Reset password"
             className="rounded-xl border border-outline bg-white p-6 space-y-4"
@@ -385,83 +415,121 @@ export function LoginScreen({
             </button>
           </section>
         ) : (
-          <form
-            noValidate
-            onSubmit={(e) => void handleSubmit(e)}
-            aria-label="Sign in"
-            className="rounded-xl border border-slate-200 bg-white p-6 space-y-4"
-          >
-            <FormField id="login-username" label="Username" error={fieldErrors.username}>
-              {(controlProps) => (
-                <TextInput
-                  {...controlProps}
-                  ref={usernameInputRef}
-                  type="text"
-                  autoComplete="username"
-                  required
-                  value={username}
-                  onChange={(e) => {
-                    setUsername(e.target.value);
-                    if (fieldErrors.username) {
-                      setFieldErrors((prev) => ({ ...prev, username: undefined }));
-                    }
-                  }}
-                  className="mt-1 w-full rounded-md px-3 py-2.5 text-sm"
-                />
-              )}
-            </FormField>
-            <FormField id="login-password" label="Password" error={fieldErrors.password}>
-              {(controlProps) => (
-                <TextInput
-                  {...controlProps}
-                  ref={passwordInputRef}
-                  type="password"
-                  autoComplete="current-password"
-                  required
-                  value={password}
-                  onChange={(e) => {
-                    setPassword(e.target.value);
-                    if (fieldErrors.password) {
-                      setFieldErrors((prev) => ({ ...prev, password: undefined }));
-                    }
-                  }}
-                  className="mt-1 w-full rounded-md px-3 py-2.5 text-sm"
-                />
-              )}
-            </FormField>
+          <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
+            {oidcEnabled && (
+              <div className="space-y-2">
+                <ActionButton
+                  type="button"
+                  tone="primary"
+                  onClick={handleSsoSignIn}
+                  icon={<KeyRound className="h-4 w-4" aria-hidden="true" />}
+                  size="lg"
+                  className="w-full"
+                >
+                  {ssoButtonLabel}
+                </ActionButton>
+                <p className="text-center text-xs text-slate-500">
+                  Uses your corporate identity provider and MFA
+                </p>
+              </div>
+            )}
 
-            <FormErrorSummary error={error} />
+            {requireSsoAuth ? (
+              <p className="border-t border-slate-200 pt-3 text-center text-xs text-slate-500">
+                Local password sign-in is disabled by your workspace SSO policy.
+              </p>
+            ) : (
+              <>
+                {oidcEnabled && (
+                  <div className="relative flex items-center py-1" aria-hidden="true">
+                    <div className="grow border-t border-slate-200" />
+                    <span className="mx-3 shrink-0 text-xs text-slate-500">
+                      or sign in with local credentials
+                    </span>
+                    <div className="grow border-t border-slate-200" />
+                  </div>
+                )}
 
-            <ActionButton
-              type="submit"
-              tone="primary"
-              pending={pending}
-              pendingLabel="Signing in…"
-              disabled={!canSubmit}
-              icon={<LogIn className="h-4 w-4" aria-hidden="true" />}
-              size="lg"
-              className="w-full"
-            >
-              Sign in
-            </ActionButton>
+                <form
+                  noValidate
+                  onSubmit={(e) => void handleSubmit(e)}
+                  aria-label="Sign in"
+                  className="space-y-4"
+                >
+                  <FormField id="login-username" label="Username" error={fieldErrors.username}>
+                    {(controlProps) => (
+                      <TextInput
+                        {...controlProps}
+                        ref={usernameInputRef}
+                        type="text"
+                        autoComplete="username"
+                        required
+                        value={username}
+                        onChange={(e) => {
+                          setUsername(e.target.value);
+                          if (fieldErrors.username) {
+                            setFieldErrors((prev) => ({ ...prev, username: undefined }));
+                          }
+                        }}
+                        className="mt-1 w-full rounded-md px-3 py-2.5 text-sm"
+                      />
+                    )}
+                  </FormField>
+                  <FormField id="login-password" label="Password" error={fieldErrors.password}>
+                    {(controlProps) => (
+                      <TextInput
+                        {...controlProps}
+                        ref={passwordInputRef}
+                        type="password"
+                        autoComplete="current-password"
+                        required
+                        value={password}
+                        onChange={(e) => {
+                          setPassword(e.target.value);
+                          if (fieldErrors.password) {
+                            setFieldErrors((prev) => ({ ...prev, password: undefined }));
+                          }
+                        }}
+                        className="mt-1 w-full rounded-md px-3 py-2.5 text-sm"
+                      />
+                    )}
+                  </FormField>
 
-            <div className="flex justify-center pt-1">
-              <button
-                ref={forgotPasswordButtonRef}
-                type="button"
-                onClick={() => {
-                  setForgotPasswordOpen(true);
-                  setResetIdentifier(username.trim());
-                  setResetFeedback(null);
-                  setResetSubmitError(null);
-                  setResetFieldError(undefined);
-                }}
-                className="focus-ring-visible rounded-md px-2 py-1 text-xs font-medium text-indigo-700 hover:underline"
-              >
-                Forgot password?
-              </button>
-            </div>
-          </form>
+                  <FormErrorSummary error={error} />
+
+                  <ActionButton
+                    type="submit"
+                    tone={oidcEnabled ? 'outlined' : 'primary'}
+                    pending={pending}
+                    pendingLabel="Signing in…"
+                    disabled={!canSubmit}
+                    icon={<LogIn className="h-4 w-4" aria-hidden="true" />}
+                    size="lg"
+                    className="w-full"
+                  >
+                    Sign in
+                  </ActionButton>
+
+                  <div className="flex justify-center pt-1">
+                    <button
+                      ref={forgotPasswordButtonRef}
+                      type="button"
+                      onClick={() => {
+                        setForgotPasswordOpen(true);
+                        setResetIdentifier(username.trim());
+                        setResetFeedback(null);
+                        setResetSubmitError(null);
+                        setResetFieldError(undefined);
+                      }}
+                      className="focus-ring-visible rounded-md px-2 py-1 text-xs font-medium text-indigo-700 hover:underline"
+                    >
+                      Forgot password?
+                    </button>
+                  </div>
+                </form>
+              </>
+            )}
+          </div>
         )}
 
         {MOCK_LOGIN_HINT && (

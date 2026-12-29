@@ -18,6 +18,7 @@ pub mod error;
 pub mod events;
 pub mod models;
 pub mod notifications;
+pub mod oidc;
 pub mod openapi;
 pub mod preview;
 pub mod privacy;
@@ -56,6 +57,7 @@ pub use events::{
     WS_CLOSE_TRY_AGAIN_LATER, WS_CLOSE_UNAUTHORIZED, WS_MAX_FRAME_SIZE, WS_MAX_MESSAGE_SIZE,
     WsClientFrame, WsServerFrame, can_receive_event,
 };
+pub use oidc::{OIDC_TX_COOKIE_NAME, OidcConfig, OidcEnvInput, OidcRuntime};
 pub use openapi::{build_openapi_spec, openapi_json_pretty};
 pub use probes::ProbePolicy;
 pub use scheduler::{

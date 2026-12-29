@@ -20,8 +20,9 @@ use unbak_server::models::{Role, SmtpTlsMode, SystemStatusResponse};
 use unbak_server::notifications::{NotificationDispatcherConfig, spawn_notification_dispatcher};
 use unbak_server::{
     AppState, DEFAULT_SCHEDULER_TICK_INTERVAL, DEFAULT_WORKER_SWEEP_INTERVAL, EventHub,
-    InMemoryStore, MetadataStore, NewUser, ProbePolicy, build_router, dummy_password_hash_async,
-    normalize_console_origin, secret_string, spawn_scheduler, spawn_worker_fleet_sweeper,
+    InMemoryStore, MetadataStore, NewUser, OidcConfig, OidcEnvInput, OidcRuntime, ProbePolicy,
+    build_router, dummy_password_hash_async, normalize_console_origin, secret_string,
+    spawn_scheduler, spawn_worker_fleet_sweeper,
 };
 
 /// Default timeout for reading HTTP/1 request headers before closing stalled connections.
@@ -154,7 +155,7 @@ async fn bootstrap_account(
     display_name: &str,
     pw_path: &std::path::Path,
     roles: Vec<Role>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<uuid::Uuid> {
     if username.trim().is_empty() {
         anyhow::bail!("bootstrap username for {display_name} must not be empty or whitespace-only");
     }
@@ -173,7 +174,7 @@ async fn bootstrap_account(
     }
     let trimmed = secret_string(trimmed_pw);
     let password_hash = store.argon2_limiter().hash_password_async(trimmed).await?;
-    store
+    let profile = store
         .create_user(NewUser {
             username: username.to_owned(),
             display_name: display_name.to_owned(),
@@ -181,7 +182,7 @@ async fn bootstrap_account(
             roles,
         })
         .await?;
-    Ok(())
+    Ok(profile.id)
 }
 
 struct BuiltApp {
@@ -198,6 +199,7 @@ struct StorageEnvPresence {
     database_url_set: bool,
     db_max_connections_set: bool,
     public_url: Option<std::ffi::OsString>,
+    oidc: OidcEnvInput,
 }
 
 impl StorageEnvPresence {
@@ -206,6 +208,21 @@ impl StorageEnvPresence {
             database_url_set: env_var_is_non_empty("DATABASE_URL"),
             db_max_connections_set: env_var_is_non_empty("UNBAK_DB_MAX_CONNECTIONS"),
             public_url: std::env::var_os("UNBAK_PUBLIC_URL"),
+            oidc: OidcEnvInput {
+                enabled: std::env::var_os("UNBAK_OIDC_ENABLED"),
+                issuer_url: std::env::var_os("UNBAK_OIDC_ISSUER_URL"),
+                client_id: std::env::var_os("UNBAK_OIDC_CLIENT_ID"),
+                client_secret: std::env::var_os("UNBAK_OIDC_CLIENT_SECRET"),
+                redirect_url: std::env::var_os("UNBAK_OIDC_REDIRECT_URL"),
+                scopes: std::env::var_os("UNBAK_OIDC_SCOPES"),
+                groups_claim: std::env::var_os("UNBAK_OIDC_GROUPS_CLAIM"),
+                role_mapping_json: std::env::var_os("UNBAK_OIDC_ROLE_MAPPING_JSON"),
+                cookie_secure: std::env::var_os("UNBAK_OIDC_COOKIE_SECURE"),
+                legacy_cookie_secure: std::env::var_os("UNBAK_COOKIE_SECURE"),
+                session_ttl_hours: std::env::var_os("UNBAK_OIDC_SESSION_TTL_HOURS"),
+                legacy_session_ttl_hours: std::env::var_os("UNBAK_SESSION_TTL_HOURS"),
+                require_sso_auth: std::env::var_os("UNBAK_OIDC_REQUIRE_SSO_AUTH"),
+            },
         }
     }
 }
@@ -300,6 +317,23 @@ where
         args.public_url.as_deref(),
         env_presence.public_url.as_deref(),
     )?;
+    let oidc_runtime = match OidcConfig::from_env_input(&env_presence.oidc)
+        .map_err(|err| anyhow::anyhow!("invalid OIDC configuration: {err}"))?
+    {
+        Some(cfg) => {
+            tracing::info!(
+                issuer = %cfg.issuer_url,
+                provider = %cfg.provider_label,
+                require_sso_auth = cfg.require_sso_auth,
+                session_ttl_hours = cfg.session_ttl_hours,
+                "configured OIDC SSO authentication"
+            );
+            Some(Arc::new(OidcRuntime::new(cfg).map_err(|err| {
+                anyhow::anyhow!("failed to initialize OIDC runtime: {err}")
+            })?))
+        }
+        None => None,
+    };
     let mut store = init_store()
         .context("failed to initialize metadata store KEK provider from UNBAK_KEK_FILE")?;
     if let Some(ref dir) = args.allowed_backup_dir {
@@ -367,7 +401,7 @@ where
         args.bootstrap_worker_password_file.as_ref(),
     ) {
         (Some(username), Some(pw_path)) => {
-            bootstrap_account(
+            let worker_id = bootstrap_account(
                 &store,
                 username,
                 "Bootstrap Worker",
@@ -375,6 +409,7 @@ where
                 vec![Role::Operator],
             )
             .await?;
+            store.mark_service_account(worker_id).await?;
             bootstrapped_users += 1;
             tracing::info!(username = %username, "bootstrapped local operator worker user");
         }
@@ -483,6 +518,9 @@ where
         ));
     if let Some(ref public_url) = resolved_public_url {
         app_state = app_state.with_public_url(public_url.clone());
+    }
+    if let Some(oidc) = oidc_runtime {
+        app_state = app_state.with_oidc(oidc);
     }
     let router = build_router(app_state);
 
@@ -1525,6 +1563,7 @@ mod tests {
                 database_url_set: true,
                 db_max_connections_set: true,
                 public_url: None,
+                ..StorageEnvPresence::default()
             },
         )
         .with_subscriber(subscriber)
