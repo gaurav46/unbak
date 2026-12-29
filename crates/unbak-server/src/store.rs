@@ -4426,6 +4426,7 @@ pub(crate) fn validate_policy_definition_with_lookup(
                     | ColumnAction::Categorical
                     | ColumnAction::CustomCategorical
                     | ColumnAction::RandomNumber
+                    | ColumnAction::RandomTimestamp
                     | ColumnAction::Continuous
                     | ColumnAction::EventTimestamps
             ) && let Some(key) = col.key_name.as_deref()
@@ -4632,6 +4633,11 @@ pub(crate) fn validate_policy_definition_with_lookup(
                     "column `{table_key}.{}` action `random_number` requires `transform_params.min` and `transform_params.max` with min < max",
                     col.column
                 )));
+            } else if col.action == ColumnAction::RandomTimestamp {
+                return Err(ServerError::Validation(format!(
+                    "column `{table_key}.{}` action `random_timestamp` requires `transform_params.start_timestamp` and `transform_params.end_timestamp` with start_timestamp < end_timestamp",
+                    col.column
+                )));
             } else if col.action == ColumnAction::Template {
                 return Err(ServerError::Validation(format!(
                     "column `{table_key}.{}` action `template` requires `transform_params.template`",
@@ -4749,6 +4755,10 @@ pub(crate) fn validate_policy_definition_with_lookup(
                 } else if override_action == ColumnAction::RandomNumber {
                     return Err(ServerError::Validation(format!(
                         "row rule override `{table_key}.{col_name}` action `random_number` requires `transform_params.min` and `transform_params.max` with min < max"
+                    )));
+                } else if override_action == ColumnAction::RandomTimestamp {
+                    return Err(ServerError::Validation(format!(
+                        "row rule override `{table_key}.{col_name}` action `random_timestamp` requires `transform_params.start_timestamp` and `transform_params.end_timestamp` with start_timestamp < end_timestamp"
                     )));
                 } else if override_action == ColumnAction::Template {
                     return Err(ServerError::Validation(format!(
@@ -5199,6 +5209,7 @@ pub fn validate_transform_params(
         CustomCategorical,
         SequentialInteger,
         RandomNumber,
+        RandomTimestamp,
         Template,
         Algebraic,
         CrossTableSum,
@@ -5227,6 +5238,7 @@ pub fn validate_transform_params(
         ColumnAction::CustomCategorical => Some(ParamGroup::CustomCategorical),
         ColumnAction::SequentialInteger => Some(ParamGroup::SequentialInteger),
         ColumnAction::RandomNumber => Some(ParamGroup::RandomNumber),
+        ColumnAction::RandomTimestamp => Some(ParamGroup::RandomTimestamp),
         ColumnAction::Template => Some(ParamGroup::Template),
         ColumnAction::Algebraic => Some(ParamGroup::Algebraic),
         ColumnAction::CrossTableSum => Some(ParamGroup::CrossTableSum),
@@ -5239,13 +5251,21 @@ pub fn validate_transform_params(
             allowed_group,
             Some(ParamGroup::Fake | ParamGroup::Continuous)
         );
-    let fake_field = match (params.kind.is_some(), link_group_disallowed) {
-        (true, true) => Some("kind/link_group"),
-        (true, false) => Some("kind"),
-        (false, true) => Some("link_group"),
-        (false, false) => None,
+    let fake_field = match (
+        params.kind.is_some(),
+        link_group_disallowed,
+        params.email_domain.is_some(),
+    ) {
+        (true, true, true) => Some("kind/link_group/email_domain"),
+        (true, true, false) => Some("kind/link_group"),
+        (true, false, true) => Some("kind/email_domain"),
+        (true, false, false) => Some("kind"),
+        (false, true, true) => Some("link_group/email_domain"),
+        (false, true, false) => Some("link_group"),
+        (false, false, true) => Some("email_domain"),
+        (false, false, false) => None,
     };
-    let set_groups: [(ParamGroup, Option<&'static str>); 21] = [
+    let set_groups: [(ParamGroup, Option<&'static str>); 22] = [
         (
             ParamGroup::Redact,
             (params.mask_char.is_some() || params.keep_last.is_some())
@@ -5367,6 +5387,11 @@ pub fn validate_transform_params(
             (params.sequence_group.is_some() || params.sequence_order.is_some())
                 .then_some("sequence_group/sequence_order"),
         ),
+        (
+            ParamGroup::RandomTimestamp,
+            (params.start_timestamp.is_some() || params.end_timestamp.is_some())
+                .then_some("start_timestamp/end_timestamp"),
+        ),
     ];
 
     let wrong_field = match allowed_group {
@@ -5406,6 +5431,7 @@ pub fn validate_transform_params(
                             | ParamGroup::Categorical
                             | ParamGroup::CustomCategorical
                             | ParamGroup::RandomNumber
+                            | ParamGroup::RandomTimestamp
                             | ParamGroup::Continuous
                             | ParamGroup::EventTimestamps
                     ))
@@ -5420,6 +5446,7 @@ pub fn validate_transform_params(
                             | ParamGroup::Categorical
                             | ParamGroup::CustomCategorical
                             | ParamGroup::RandomNumber
+                            | ParamGroup::RandomTimestamp
                             | ParamGroup::DateShift
                             | ParamGroup::Fake
                             | ParamGroup::Continuous
@@ -5435,6 +5462,7 @@ pub fn validate_transform_params(
                             | ParamGroup::Constant
                             | ParamGroup::SequentialInteger
                             | ParamGroup::RandomNumber
+                            | ParamGroup::RandomTimestamp
                             | ParamGroup::Template
                             | ParamGroup::Continuous
                             | ParamGroup::Algebraic
@@ -5472,6 +5500,22 @@ pub fn validate_transform_params(
                 "{target_desc} `random_number` requires `min` ({}) to be strictly less than `max` ({})",
                 min.get(),
                 max.get()
+            )));
+        }
+    }
+
+    if action == ColumnAction::RandomTimestamp {
+        let (Some(start_ts), Some(end_ts)) = (
+            params.start_timestamp.as_deref(),
+            params.end_timestamp.as_deref(),
+        ) else {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `random_timestamp` requires both `start_timestamp` and `end_timestamp` bounds"
+            )));
+        };
+        if let Err(reason) = unbak_policy::parse_temporal_bounds_any(start_ts, end_ts) {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `random_timestamp` {reason}"
             )));
         }
     }
@@ -5557,6 +5601,7 @@ pub fn validate_transform_params(
                 | ColumnAction::Categorical
                 | ColumnAction::CustomCategorical
                 | ColumnAction::RandomNumber
+                | ColumnAction::RandomTimestamp
                 | ColumnAction::Continuous
                 | ColumnAction::EventTimestamps
         ) && params.consistent != Some(true)
@@ -5572,6 +5617,17 @@ pub fn validate_transform_params(
         && let Err(reason) = unbak_policy::validate_link_group(raw_group)
     {
         return Err(ServerError::Validation(format!("{target_desc} {reason}")));
+    }
+
+    if let Some(raw_domain) = params.email_domain.as_deref() {
+        if !matches!(params.kind, Some(FakeKind::Email | FakeKind::UniqueEmail)) {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `email_domain` requires `fake` kind `email` or `unique_email`"
+            )));
+        }
+        if let Err(reason) = unbak_policy::validate_email_domain(raw_domain) {
+            return Err(ServerError::Validation(format!("{target_desc} {reason}")));
+        }
     }
 
     match (params.sequence_group.as_deref(), params.sequence_order) {
@@ -5906,6 +5962,10 @@ fn validate_composite_leaf_rule(
         return Err(ServerError::Validation(format!(
             "{sub_desc} `random_number` requires `transform_params.min` and `transform_params.max` with min < max"
         )));
+    } else if action == ColumnAction::RandomTimestamp {
+        return Err(ServerError::Validation(format!(
+            "{sub_desc} `random_timestamp` requires `transform_params.start_timestamp` and `transform_params.end_timestamp` with start_timestamp < end_timestamp"
+        )));
     } else if require_find_and_replace_params && action == ColumnAction::FindAndReplace {
         return Err(ServerError::Validation(format!(
             "{sub_desc} `find_and_replace` requires non-empty `transform_params.find`"
@@ -6102,6 +6162,7 @@ const fn semi_structured_leaf_action(
         ColumnAction::CustomCategorical => SemiStructuredLeafAction::CustomCategorical,
         ColumnAction::SequentialInteger => SemiStructuredLeafAction::SequentialInteger,
         ColumnAction::RandomNumber => SemiStructuredLeafAction::RandomNumber,
+        ColumnAction::RandomTimestamp => SemiStructuredLeafAction::RandomTimestamp,
         ColumnAction::Template | ColumnAction::Algebraic | ColumnAction::CrossTableSum => {
             SemiStructuredLeafAction::Template
         }
@@ -8486,6 +8547,8 @@ pub const BUILTIN_PRESET_STANDARD_TOKEN_ID: Uuid = Uuid::from_u128(0x305);
 pub const BUILTIN_PRESET_FAKE_FULL_NAME_ID: Uuid = Uuid::from_u128(0x306);
 /// Deterministic UUID for built-in preset `Synthetic Email`.
 pub const BUILTIN_PRESET_FAKE_EMAIL_ID: Uuid = Uuid::from_u128(0x307);
+/// Deterministic UUID for built-in preset `Synthetic Unique Email`.
+pub const BUILTIN_PRESET_FAKE_UNIQUE_EMAIL_ID: Uuid = Uuid::from_u128(0x308);
 
 /// Maximum number of persisted custom workspace transform presets allowed per server instance.
 pub const MAX_CUSTOM_TRANSFORM_PRESETS: usize = 128;
@@ -8507,12 +8570,13 @@ const BUILTIN_TRANSFORM_PRESET_NAMES: &[&str] = &[
     "Standard Token",
     "Synthetic Full Name",
     "Synthetic Email",
+    "Synthetic Unique Email",
 ];
 
 /// Returns `true` if `preset_id` refers to one of the read-only built-in transform presets.
 #[must_use]
 pub const fn is_builtin_transform_preset_id(preset_id: Uuid) -> bool {
-    matches!(preset_id.as_u128(), 0x301..=0x307)
+    matches!(preset_id.as_u128(), 0x301..=0x308)
 }
 
 /// Returns `true` if `name` collides with a reserved read-only built-in transform preset name.
@@ -8524,7 +8588,7 @@ pub fn is_builtin_transform_preset_name(name: &str) -> bool {
         .any(|reserved| trimmed.eq_ignore_ascii_case(reserved))
 }
 
-const KEY_NAME_SUPPORTED_ACTIONS_DESC: &str = "`tokenize`, `fake`, `date_shift`, and `character_scramble`, `noise`, `categorical`, `custom_categorical`, or `random_number` with `consistent: true`";
+const KEY_NAME_SUPPORTED_ACTIONS_DESC: &str = "`tokenize`, `fake`, `date_shift`, and `character_scramble`, `noise`, `categorical`, `custom_categorical`, `random_number`, or `random_timestamp` with `consistent: true`";
 
 fn unsupported_key_name_error(target_desc: &str, action: ColumnAction) -> ServerError {
     ServerError::Validation(format!(
@@ -8550,6 +8614,7 @@ pub const fn action_supports_key_name_with_params(
         | ColumnAction::Categorical
         | ColumnAction::CustomCategorical
         | ColumnAction::RandomNumber
+        | ColumnAction::RandomTimestamp
         | ColumnAction::Continuous
         | ColumnAction::EventTimestamps => match params {
             Some(p) => matches!(p.consistent, Some(true)),
@@ -8686,6 +8751,24 @@ pub fn builtin_transform_presets() -> Vec<TransformPresetRecord> {
             created_at: epoch,
             updated_at: epoch,
         },
+        TransformPresetRecord {
+            id: BUILTIN_PRESET_FAKE_UNIQUE_EMAIL_ID,
+            name: "Synthetic Unique Email".to_owned(),
+            description:
+                "Deterministic UUID-based synthetic email generator safe for UNIQUE columns."
+                    .to_owned(),
+            action: ColumnAction::Fake,
+            key_name: None,
+            transform_params: Some(TransformParams {
+                kind: Some(FakeKind::UniqueEmail),
+                ..TransformParams::default()
+            }),
+            built_in: true,
+            created_by: None,
+            updated_by: None,
+            created_at: epoch,
+            updated_at: epoch,
+        },
     ]
 }
 
@@ -8748,6 +8831,7 @@ pub fn action_supports_consistent_with(
         | ColumnAction::Categorical
         | ColumnAction::CustomCategorical
         | ColumnAction::RandomNumber
+        | ColumnAction::RandomTimestamp
         | ColumnAction::Continuous
         | ColumnAction::EventTimestamps => params.is_some_and(|p| p.consistent == Some(true)),
         _ => false,
@@ -8980,6 +9064,10 @@ pub fn validate_custom_transform_preset(
     } else if action == ColumnAction::RandomNumber {
         return Err(ServerError::Validation(
             "transform preset action `random_number` requires `transform_params.min` and `transform_params.max` with min < max".to_owned(),
+        ));
+    } else if action == ColumnAction::RandomTimestamp {
+        return Err(ServerError::Validation(
+            "transform preset action `random_timestamp` requires `transform_params.start_timestamp` and `transform_params.end_timestamp` with start_timestamp < end_timestamp".to_owned(),
         ));
     } else if action == ColumnAction::Template {
         return Err(ServerError::Validation(
@@ -11864,6 +11952,7 @@ mod tests {
             format_preserving: Some(true),
             kind: Some(FakeKind::FirstName),
             link_group: Some("person".to_owned()),
+            email_domain: None,
             max_days: Some(30),
             generalize_over_89: Some(true),
             mode: Some(GeneralizeMode::YearOnly),
@@ -11919,6 +12008,8 @@ mod tests {
             default_rule: None,
             sequence_group: None,
             sequence_order: None,
+            start_timestamp: None,
+            end_timestamp: None,
         };
 
         // For JsonMask, peel off each preceding disallowed group in exact precedence order.
@@ -13503,5 +13594,109 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn validate_transform_params_handles_unique_email_and_email_domain() {
+        // Valid UniqueEmail with custom domain
+        let ok_unique = TransformParams {
+            kind: Some(FakeKind::UniqueEmail),
+            email_domain: Some("qa.example.test".to_owned()),
+            ..TransformParams::default()
+        };
+        assert!(
+            validate_transform_params(
+                ColumnAction::Fake,
+                &ok_unique,
+                None,
+                None,
+                "column `users.email`"
+            )
+            .is_ok()
+        );
+
+        // Valid Email with custom domain
+        let ok_email = TransformParams {
+            kind: Some(FakeKind::Email),
+            email_domain: Some("QA.Example.Test".to_owned()),
+            ..TransformParams::default()
+        };
+        assert!(
+            validate_transform_params(
+                ColumnAction::Fake,
+                &ok_email,
+                None,
+                None,
+                "column `users.email`"
+            )
+            .is_ok()
+        );
+
+        // Reject email_domain on non-fake action
+        let bad_action = TransformParams {
+            email_domain: Some("qa.example.test".to_owned()),
+            ..TransformParams::default()
+        };
+        assert!(
+            validate_transform_params(
+                ColumnAction::Redact,
+                &bad_action,
+                None,
+                None,
+                "column `users.email`"
+            )
+            .is_err()
+        );
+
+        // Reject email_domain on non-email FakeKind
+        let bad_kind = TransformParams {
+            kind: Some(FakeKind::FirstName),
+            email_domain: Some("qa.example.test".to_owned()),
+            ..TransformParams::default()
+        };
+        assert!(
+            validate_transform_params(
+                ColumnAction::Fake,
+                &bad_kind,
+                None,
+                None,
+                "column `users.first_name`"
+            )
+            .is_err()
+        );
+
+        // Reject invalid hostname
+        let bad_domain = TransformParams {
+            kind: Some(FakeKind::UniqueEmail),
+            email_domain: Some("not a domain@test".to_owned()),
+            ..TransformParams::default()
+        };
+        assert!(
+            validate_transform_params(
+                ColumnAction::Fake,
+                &bad_domain,
+                None,
+                None,
+                "column `users.email`"
+            )
+            .is_err()
+        );
+
+        // Built-in Synthetic Unique Email preset is present
+        let presets = builtin_transform_presets();
+        let unique_preset = presets
+            .iter()
+            .find(|p| p.id == BUILTIN_PRESET_FAKE_UNIQUE_EMAIL_ID)
+            .expect("Synthetic Unique Email built-in preset");
+        assert_eq!(unique_preset.name, "Synthetic Unique Email");
+        assert_eq!(unique_preset.action, ColumnAction::Fake);
+        assert_eq!(
+            unique_preset.transform_params.as_ref().and_then(|p| p.kind),
+            Some(FakeKind::UniqueEmail)
+        );
+        assert!(is_builtin_transform_preset_id(
+            BUILTIN_PRESET_FAKE_UNIQUE_EMAIL_ID
+        ));
+        assert!(is_builtin_transform_preset_name("Synthetic Unique Email"));
     }
 }
