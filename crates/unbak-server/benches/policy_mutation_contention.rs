@@ -278,6 +278,8 @@ async fn run_benchmark() {
                 worker_id: "bench-hb-worker".to_owned(),
                 lease_ttl_secs: Some(3600),
                 run_id: Some(run.id),
+                default_memory_limit_bytes: None,
+                effective_memory_ceiling_bytes: None,
             },
             Timestamp::now(),
         )

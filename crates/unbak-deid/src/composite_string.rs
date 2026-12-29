@@ -29,6 +29,79 @@ use crate::noise::NoiseScratch;
 use crate::path_automaton::PathAutomatonScratch;
 use crate::tokenize::FpeScratch;
 
+/// Lifetime-free metadata and value location for a single parsed CSV field.
+#[derive(Clone, Copy, Zeroize)]
+pub(crate) struct CsvFieldSlot {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) in_owned: bool,
+    pub(crate) was_quoted: bool,
+    pub(crate) dropped: bool,
+}
+
+impl CsvFieldSlot {
+    pub(crate) const fn borrowed(start: usize, end: usize, was_quoted: bool) -> Self {
+        Self {
+            start,
+            end,
+            in_owned: false,
+            was_quoted,
+            dropped: false,
+        }
+    }
+
+    pub(crate) const fn owned(start: usize, end: usize, was_quoted: bool) -> Self {
+        Self {
+            start,
+            end,
+            in_owned: true,
+            was_quoted,
+            dropped: false,
+        }
+    }
+}
+
+/// Safely zeroize and truncate a `String` without `unsafe`, preserving its heap allocation.
+pub(crate) fn zeroize_truncate(buf: &mut String, new_len: usize) {
+    if new_len >= buf.len() {
+        return;
+    }
+    let mut bytes = std::mem::take(buf).into_bytes();
+    if let Some(tail) = bytes.get_mut(new_len..) {
+        tail.zeroize();
+    }
+    bytes.truncate(new_len);
+    if let Ok(restored) = String::from_utf8(bytes) {
+        *buf = restored;
+    }
+}
+
+/// Lifetime-free per-batch scratch storage for CSV parsing and leaf replacements.
+/// Reuses allocation capacity across rows and automatically zeroizes all field spans and
+/// owned/unescaped strings on clear and drop.
+#[derive(Default, Zeroize, ZeroizeOnDrop)]
+pub(crate) struct CsvScratch {
+    pub(crate) fields: Vec<CsvFieldSlot>,
+    pub(crate) owned_buf: String,
+    pub(crate) owned_field_tmp: String,
+}
+
+impl CsvScratch {
+    pub(crate) fn clear(&mut self) {
+        self.fields.clear();
+        self.owned_buf.zeroize();
+        self.owned_field_tmp.zeroize();
+    }
+
+    pub(crate) fn field_str<'a>(&'a self, raw: &'a str, slot: CsvFieldSlot) -> &'a str {
+        if slot.in_owned {
+            self.owned_buf.get(slot.start..slot.end).unwrap_or("")
+        } else {
+            raw.get(slot.start..slot.end).unwrap_or("")
+        }
+    }
+}
+
 /// Ephemeral per-batch scratch buffers reused across all rows and leaves of a composite string
 /// column transformation. Automatically zeroized on drop.
 #[derive(Default, Zeroize, ZeroizeOnDrop)]
@@ -40,6 +113,7 @@ pub(crate) struct SemiStructuredScratch {
     pub(crate) out_buf: String,
     pub(crate) serialize_buf: String,
     pub(crate) path_automaton: PathAutomatonScratch,
+    pub(crate) csv: CsvScratch,
 }
 
 /// Borrowed per-row transformation context passed to leaf scalar masking helpers inside composite

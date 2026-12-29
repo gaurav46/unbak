@@ -456,6 +456,166 @@ fn spawn_transformed_producer(
     }
 }
 
+fn run_blocking_scan_only_worker(
+    handle: &tokio::runtime::Handle,
+    mut raw_rx: mpsc::Receiver<BudgetedBatch>,
+    transforms: &Arc<[Arc<dyn Transform>]>,
+    worker_cancel: &CancellationToken,
+) -> Result<()> {
+    loop {
+        let item = match handle.block_on(recv_cancellable(&mut raw_rx, worker_cancel)) {
+            RecvOutcome::Item(item) => item,
+            RecvOutcome::Closed => break,
+            RecvOutcome::Cancelled => return Err(WorkerError::Core(Error::Cancelled)),
+        };
+
+        let BudgetedBatch {
+            batch: raw_batch,
+            _permit: raw_permit,
+        } = item;
+
+        let mut current = raw_batch;
+        for transform in transforms.iter() {
+            if worker_cancel.is_cancelled() {
+                drop(current);
+                drop(raw_permit);
+                return Err(WorkerError::Core(Error::Cancelled));
+            }
+            current = match transform.apply(current) {
+                Ok(transformed) => transformed,
+                Err(err) => {
+                    drop(raw_permit);
+                    return Err(WorkerError::stage(FailureOrigin::Policy, err));
+                }
+            };
+        }
+
+        // Drop the transformed batch and release the input permit immediately so large batches do
+        // not stall `per_worker_budget_bytes`.
+        drop(current);
+        drop(raw_permit);
+    }
+
+    Ok(())
+}
+
+fn spawn_scan_only_producer(
+    mut source_stream: SendableBatchStream,
+    shared_transforms: Arc<[Arc<dyn Transform>]>,
+    budget: Arc<ByteBudget>,
+    cancel: CancellationToken,
+    channel_capacity: usize,
+) -> CancelAndAbortOnDrop<Result<()>> {
+    let worker_cancel = cancel.child_token();
+    let worker_cancel_for_guard = worker_cancel.clone();
+
+    let handle = tokio::spawn(async move {
+        let (raw_tx, raw_rx) = mpsc::channel::<BudgetedBatch>(channel_capacity);
+        let rt_handle = tokio::runtime::Handle::current();
+        let worker_cancel_for_task = worker_cancel.clone();
+
+        let worker_handle = tokio::task::spawn_blocking(move || {
+            run_blocking_scan_only_worker(
+                &rt_handle,
+                raw_rx,
+                &shared_transforms,
+                &worker_cancel_for_task,
+            )
+        });
+
+        let mut reader_err: Option<WorkerError> = None;
+        loop {
+            let slot = match reserve_cancellable(&raw_tx, &worker_cancel).await {
+                ReserveOutcome::Permit(permit) => permit,
+                ReserveOutcome::Closed => break,
+                ReserveOutcome::Cancelled => {
+                    reader_err = Some(WorkerError::Core(Error::Cancelled));
+                    break;
+                }
+            };
+
+            let next_item = tokio::select! {
+                biased;
+                () = worker_cancel.cancelled() => {
+                    drop(slot);
+                    reader_err = Some(WorkerError::Core(Error::Cancelled));
+                    break;
+                }
+                () = raw_tx.closed() => {
+                    drop(slot);
+                    break;
+                }
+                next = source_stream.next() => next,
+            };
+
+            let Some(item) = next_item else {
+                drop(slot);
+                break;
+            };
+
+            if worker_cancel.is_cancelled() {
+                drop(slot);
+                reader_err = Some(WorkerError::Core(Error::Cancelled));
+                break;
+            }
+
+            let batch = match item {
+                Ok(b) => b,
+                Err(err) => {
+                    drop(slot);
+                    reader_err = Some(WorkerError::stage(FailureOrigin::Source, err));
+                    break;
+                }
+            };
+
+            let raw_bytes = batch.get_array_memory_size().max(1);
+            tokio::select! {
+                biased;
+                () = worker_cancel.cancelled() => {
+                    drop(slot);
+                    reader_err = Some(WorkerError::Core(Error::Cancelled));
+                    break;
+                }
+                () = raw_tx.closed() => {
+                    drop(slot);
+                    break;
+                }
+                permit_res = budget.acquire_cancellable(raw_bytes, &worker_cancel) => {
+                    match permit_res {
+                        Ok(raw_permit) => slot.send(BudgetedBatch {
+                            batch,
+                            _permit: raw_permit,
+                        }),
+                        Err(err) => {
+                            drop(slot);
+                            reader_err = Some(WorkerError::Core(err));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = reader_err {
+            worker_cancel.cancel();
+            drop(raw_tx);
+            let _ = worker_handle.await;
+            return Err(err);
+        }
+
+        drop(raw_tx);
+        match worker_handle.await {
+            Ok(res) => res,
+            Err(join_err) => Err(WorkerError::TaskJoin(join_err.to_string())),
+        }
+    });
+
+    CancelAndAbortOnDrop {
+        handle,
+        cancel: worker_cancel_for_guard,
+    }
+}
+
 struct BudgetedBatch {
     batch: RecordBatch,
     _permit: BudgetPermit,
@@ -584,6 +744,60 @@ impl WorkerRunner {
             ctx, source, transforms, sink, stage, partition, None, None,
         )
         .await
+    }
+
+    /// Execute a single [`Partition`] from `source` through `transforms` without writing to a sink.
+    ///
+    /// Used by key-scan-only subsetting waves that populate [`crate::subset::KeptKeyStore`] without
+    /// staging or committing sink output. When `transforms` is non-empty, `source.read` batches are
+    /// budgeted via `ctx.budget()` and pipelined over a bounded channel to a
+    /// `tokio::task::spawn_blocking` worker so synchronous transform work cannot starve Tokio async
+    /// worker threads.
+    pub async fn execute_partition_scan_only(
+        &self,
+        ctx: &Ctx,
+        source: &dyn Source,
+        transforms: &[Arc<dyn Transform>],
+        partition: &Partition,
+    ) -> Result<()> {
+        if ctx.is_cancelled() {
+            return Err(WorkerError::Core(Error::Cancelled));
+        }
+
+        let mut source_stream = source
+            .read(ctx, partition)
+            .await
+            .map_err(|err| WorkerError::stage(FailureOrigin::Source, err))?;
+
+        let cancel = ctx.cancel().clone();
+        if transforms.is_empty() {
+            loop {
+                let item = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Err(WorkerError::Core(Error::Cancelled)),
+                    next = source_stream.next() => match next {
+                        Some(item) => item,
+                        None => return Ok(()),
+                    },
+                };
+                if cancel.is_cancelled() {
+                    return Err(WorkerError::Core(Error::Cancelled));
+                }
+                item.map_err(|err| WorkerError::stage(FailureOrigin::Source, err))?;
+            }
+        }
+
+        let shared_transforms: Arc<[Arc<dyn Transform>]> = Arc::from(transforms);
+        let producer_handle = spawn_scan_only_producer(
+            source_stream,
+            shared_transforms,
+            Arc::clone(ctx.budget()),
+            cancel,
+            self.config.channel_capacity,
+        );
+        producer_handle
+            .await
+            .map_err(|join_err| WorkerError::TaskJoin(join_err.to_string()))?
     }
 
     /// Execute a single leased [`Partition`] optionally resuming from a previously persisted
@@ -1676,8 +1890,16 @@ impl WorkerRunner {
         ) -> Fut,
         Fut: std::future::Future<Output = Result<(PartitionWriteManifest, Vec<ReportedLineageEdge>)>>,
     {
+        let default_memory_limit_bytes = u64::try_from(self.config.byte_budget_bytes).ok();
+        let effective_memory_ceiling_bytes = u64::try_from(self.effective_memory_ceiling()).ok();
         match client
-            .lease_work(&self.config.worker_id, run_id, self.config.lease_ttl_secs)
+            .lease_work_with_telemetry(
+                &self.config.worker_id,
+                run_id,
+                self.config.lease_ttl_secs,
+                default_memory_limit_bytes,
+                effective_memory_ceiling_bytes,
+            )
             .await
         {
             Ok(Some(LeasedWork::Probe { lease })) => {
@@ -1799,7 +2021,13 @@ impl WorkerRunner {
         }
 
         let part = match client
-            .lease_next(&self.config.worker_id, run_id, self.config.lease_ttl_secs)
+            .lease_next_with_telemetry(
+                &self.config.worker_id,
+                run_id,
+                self.config.lease_ttl_secs,
+                default_memory_limit_bytes,
+                effective_memory_ceiling_bytes,
+            )
             .await
         {
             Ok(Some(part)) => {

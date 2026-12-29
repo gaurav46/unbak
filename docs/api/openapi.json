@@ -3620,6 +3620,9 @@
           "ssn",
           "credit_card",
           "ip_address",
+          "url",
+          "hostname",
+          "mac_address",
           "uuid",
           "state",
           "zip",
@@ -4020,6 +4023,20 @@
       },
       "LeasePartitionRequest": {
         "properties": {
+          "default_memory_limit_bytes": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "effective_memory_ceiling_bytes": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "lease_ttl_secs": {
             "maximum": 3600,
             "minimum": 5,
@@ -4098,6 +4115,20 @@
       },
       "LeaseWorkRequest": {
         "properties": {
+          "default_memory_limit_bytes": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "effective_memory_ceiling_bytes": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "lease_ttl_secs": {
             "maximum": 3600,
             "minimum": 5,
@@ -12533,6 +12564,20 @@
           },
           "activity_kind": {
             "$ref": "#/components/schemas/WorkerActivityKind"
+          },
+          "default_memory_limit_bytes": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "effective_memory_ceiling_bytes": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "first_seen_at": {
             "format": "date-time",

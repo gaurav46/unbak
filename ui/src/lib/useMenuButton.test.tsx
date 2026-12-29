@@ -7,6 +7,8 @@ interface MenuButtonHarnessProps {
   onTriggerRef?: (el: HTMLButtonElement | null) => void;
   allDisabled?: boolean;
   includeLinkItem?: boolean;
+  triggerAriaDisabled?: boolean;
+  triggerDisabled?: boolean;
   onAction?: (name: string) => void;
 }
 
@@ -14,6 +16,8 @@ function MenuButtonHarness({
   onTriggerRef,
   allDisabled = false,
   includeLinkItem = false,
+  triggerAriaDisabled = false,
+  triggerDisabled = false,
   onAction,
 }: MenuButtonHarnessProps) {
   const {
@@ -34,6 +38,8 @@ function MenuButtonHarness({
         <button
           ref={setTriggerRef}
           type="button"
+          disabled={triggerDisabled}
+          aria-disabled={triggerAriaDisabled ? 'true' : undefined}
           aria-haspopup="menu"
           aria-expanded={open}
           onClick={handleTriggerClick}
@@ -381,5 +387,28 @@ describe('useMenuButton', () => {
     expect(onAction).toHaveBeenCalledTimes(1);
     expect(onAction).toHaveBeenCalledWith('first');
     expect(screen.queryByRole('menu', { name: 'Test actions' })).not.toBeInTheDocument();
+  });
+
+  it('does not open the menu on ArrowDown or ArrowUp when the trigger has aria-disabled="true" or disabled', async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(<MenuButtonHarness triggerAriaDisabled />);
+
+    const trigger = screen.getByRole('button', { name: 'Actions' });
+    trigger.focus();
+    expect(trigger).toHaveFocus();
+
+    await user.keyboard('{ArrowDown}');
+    expect(screen.queryByRole('menu', { name: 'Test actions' })).not.toBeInTheDocument();
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+
+    await user.keyboard('{ArrowUp}');
+    expect(screen.queryByRole('menu', { name: 'Test actions' })).not.toBeInTheDocument();
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+
+    rerender(<MenuButtonHarness triggerDisabled />);
+    fireEvent.keyDown(trigger, { key: 'ArrowDown' });
+    fireEvent.keyDown(trigger, { key: 'ArrowUp' });
+    expect(screen.queryByRole('menu', { name: 'Test actions' })).not.toBeInTheDocument();
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
   });
 });

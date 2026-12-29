@@ -883,3 +883,255 @@ async fn put_watermark_override_permissions_validation_canonicalization_and_audi
         "Backfill corrected encounter records from Dec 25"
     );
 }
+
+#[tokio::test]
+async fn postgres_wal_watermark_preserves_connection_slot_and_publication() {
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(AppState::new(Arc::clone(&store) as Arc<dyn MetadataStore>));
+
+    let viewer_tok = create_and_login(&app, &store, "wal_viewer", Role::Viewer).await;
+    let steward_tok = create_and_login(&app, &store, "wal_steward", Role::DataSteward).await;
+    let approver_tok = create_and_login(&app, &store, "wal_approver", Role::Approver).await;
+    let operator_tok = create_and_login(&app, &store, "wal_operator", Role::Operator).await;
+
+    let (st, conn) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&operator_tok),
+        Some(json!({
+            "name": "orders-pg-wal",
+            "kind": "postgres",
+            "config": {
+                "host": "pg.synthetic.example",
+                "port": 5432,
+                "database": "orders",
+                "replication_slot": "prod_orders_slot",
+                "publication_name": "unbak_orders_pub"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{conn}");
+    let conn_id: Uuid = serde_json::from_value(conn["id"].clone()).expect("conn id");
+
+    store
+        .register_snapshot(
+            conn_id,
+            "snap-orders-v1".to_owned(),
+            None,
+            None,
+            vec![CatalogTableDto {
+                id: Uuid::new_v4(),
+                schema_name: "public".to_owned(),
+                table_name: "orders".to_owned(),
+                estimated_rows: Some(1000),
+                estimated_bytes: Some(65536),
+                primary_key: vec!["order_id".to_owned()],
+                foreign_keys: vec![],
+                description: None,
+                columns: vec![
+                    CatalogColumnDto {
+                        id: Uuid::new_v4(),
+                        ordinal: 0,
+                        name: "order_id".to_owned(),
+                        logical_type: "int64".to_owned(),
+                        native_type: "bigint".to_owned(),
+                        nullable: false,
+                        is_primary_key: true,
+                        unsupported_reason: None,
+                        classification_label: Some("public".to_owned()),
+                        description: None,
+                    },
+                    CatalogColumnDto {
+                        id: Uuid::new_v4(),
+                        ordinal: 1,
+                        name: "updated_at".to_owned(),
+                        logical_type: "timestamp_microsecond".to_owned(),
+                        native_type: "timestamptz".to_owned(),
+                        nullable: false,
+                        is_primary_key: false,
+                        unsupported_reason: None,
+                        classification_label: Some("public".to_owned()),
+                        description: None,
+                    },
+                ],
+            }],
+        )
+        .await
+        .expect("register snapshot");
+
+    let (st, sink) = send_json(
+        &app,
+        Method::POST,
+        "/api/sinks",
+        Some(&operator_tok),
+        Some(json!({
+            "name": "orders-ch",
+            "kind": "clickhouse",
+            "config": { "endpoint": "http://clickhouse.synthetic.example:8123", "database": "analytics" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{sink}");
+    let sink_id: Uuid = serde_json::from_value(sink["id"].clone()).expect("sink id");
+
+    let (st, pol) = send_json(
+        &app,
+        Method::POST,
+        "/api/policies",
+        Some(&steward_tok),
+        Some(json!({
+            "name": "orders-wal-policy",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "environment": PolicyEnvironment::ProdAnalytics,
+            "target_mode": "lake"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{pol}");
+    let policy_id: Uuid = serde_json::from_value(pol["id"].clone()).expect("policy id");
+
+    let def = PolicyDefinition {
+        tables: vec![PolicyTableRule {
+            schema_name: "public".to_owned(),
+            table_name: "orders".to_owned(),
+            mode: TableMode::Incremental,
+            incremental: Some(PolicyIncrementalConfig {
+                replication_method: Default::default(),
+                watermark_column: "updated_at".to_owned(),
+                write_strategy: IncrementalWriteStrategy::Upsert,
+                lookback_seconds: Some(300),
+                delete_mode: Default::default(),
+            }),
+            entity_type: None,
+            entity_key_column: None,
+            columns: vec![
+                PolicyColumnRule {
+                    column: "order_id".to_owned(),
+                    output_name: None,
+                    action: ColumnAction::Keep,
+                    classification: Some(ClassificationLabel::Public),
+                    key_name: None,
+                    transform_params: None,
+                    comment: None,
+                    preset_id: None,
+                    entity_type: None,
+                    fk_override: false,
+                },
+                PolicyColumnRule {
+                    column: "updated_at".to_owned(),
+                    output_name: None,
+                    action: ColumnAction::Keep,
+                    classification: Some(ClassificationLabel::Public),
+                    key_name: None,
+                    transform_params: None,
+                    comment: None,
+                    preset_id: None,
+                    entity_type: None,
+                    fk_override: false,
+                },
+            ],
+            rows: vec![],
+        }],
+        subsetting: None,
+        virtual_foreign_keys: Vec::new(),
+    };
+
+    let (st, ver) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions"),
+        Some(&steward_tok),
+        Some(json!({ "definition": def })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{ver}");
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/submit"),
+        Some(&steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/approve"),
+        Some(&approver_tok),
+        Some(json!({ "comment": "approved" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, pipe) = send_json(
+        &app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&operator_tok),
+        Some(json!({
+            "name": "orders-wal-pipe",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "policy_id": policy_id,
+            "policy_version": 1,
+            "target_mode": "lake"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{pipe}");
+    let pipeline_id: Uuid = serde_json::from_value(pipe["id"].clone()).expect("pipeline id");
+
+    let upserted = store
+        .upsert_pipeline_table_watermark(
+            pipeline_id,
+            "public",
+            "orders",
+            "_lsn",
+            "0/1A4F820",
+            "pg_wal_lsn",
+            None,
+            420,
+        )
+        .await
+        .expect("upsert wal watermark");
+    assert_eq!(
+        upserted.replication_slot.as_deref(),
+        Some("prod_orders_slot")
+    );
+    assert_eq!(
+        upserted.publication_name.as_deref(),
+        Some("unbak_orders_pub")
+    );
+    assert_eq!(upserted.committed_lsn.as_deref(), Some("0/1A4F820"));
+
+    let (st, fetched) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/pipelines/{pipeline_id}/watermarks/public/orders"),
+        Some(&viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{fetched}");
+    assert_eq!(fetched["replication_slot"], "prod_orders_slot");
+    assert_eq!(fetched["publication_name"], "unbak_orders_pub");
+
+    // Manual PUT watermark update also preserves the connection's slot and publication.
+    let (st, updated) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/pipelines/{pipeline_id}/watermarks/public/orders"),
+        Some(&operator_tok),
+        Some(json!({ "watermark_value": "2026-12-26T18:40:00Z" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{updated}");
+    assert_eq!(updated["replication_slot"], "prod_orders_slot");
+    assert_eq!(updated["publication_name"], "unbak_orders_pub");
+}
