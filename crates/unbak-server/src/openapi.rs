@@ -225,6 +225,57 @@ fn build_paths() -> Value {
         "/api/system/workers",
         json!({ "get": op("listSystemWorkers", "system", "List passively tracked unbak-worker instances with health state, uptime, and active lease metadata", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("WorkerStatus") })) }),
     );
+    let setting_key_param = path_param(
+        "key",
+        "string",
+        "Canonical runtime environment setting key (e.g. public_url, probe_allow_private_networks)",
+    );
+    add(
+        "/api/system/settings",
+        json!({
+            "get": op(
+                "listSystemSettings",
+                "system",
+                "List effective live-reloadable and restart-only runtime environment settings with provenance and reload metadata",
+                true,
+                json!([]),
+                None,
+                "200",
+                ref_schema("RuntimeEnvironmentSettingsResponse"),
+            )
+        }),
+    );
+    add(
+        "/api/system/settings/{key}",
+        json!({
+            "put": with_400_response(
+                op(
+                    "updateSystemSetting",
+                    "system",
+                    "Save a validated live override for a reloadable runtime environment setting without restarting (system:settings_manage)",
+                    true,
+                    json!([setting_key_param.clone()]),
+                    Some(req_body("UpdateRuntimeEnvironmentSettingRequest")),
+                    "200",
+                    ref_schema("RuntimeEnvironmentSettingEntry"),
+                ),
+                "Validation error (malformed value, out-of-range limit, or restart-only setting)",
+            ),
+            "delete": with_400_response(
+                op(
+                    "resetSystemSetting",
+                    "system",
+                    "Delete a live runtime environment setting override and restore the startup flag or built-in default immediately (system:settings_manage)",
+                    true,
+                    json!([setting_key_param]),
+                    None,
+                    "200",
+                    ref_schema("RuntimeEnvironmentSettingEntry"),
+                ),
+                "Validation error (setting is restart-only)",
+            ),
+        }),
+    );
     add(
         "/api/events/ws",
         json!({
@@ -2746,6 +2797,10 @@ fn insert_pipeline_core_properties(props: &mut serde_json::Map<String, Value>) {
                 "destination_table_prefix",
                 json!({ "type": ["string", "null"] }),
             ),
+            (
+                "include_destination_metadata_columns",
+                json!({ "type": "boolean" }),
+            ),
         ],
     );
     insert_pipeline_schedule_properties(props);
@@ -2961,8 +3016,81 @@ fn build_schemas() -> Value {
                 "audit:read",
                 "users:manage",
                 "roles:manage",
-                "notifications:manage"
+                "notifications:manage",
+                "system:settings_manage"
             ]
+        }),
+    );
+    add(
+        "RuntimeEnvironmentSettingCategory",
+        json!({ "type": "string", "enum": ["network", "security", "audit"] }),
+    );
+    add(
+        "RuntimeEnvironmentSettingSource",
+        json!({ "type": "string", "enum": ["default", "startup", "override"] }),
+    );
+    add(
+        "RuntimeEnvironmentSettingReloadMode",
+        json!({ "type": "string", "enum": ["live", "restart_only"] }),
+    );
+    add(
+        "RuntimeEnvironmentSettingValueType",
+        json!({ "type": "string", "enum": ["string", "boolean", "integer", "string_list"] }),
+    );
+    add(
+        "RuntimeEnvironmentSettingEntry",
+        json!({
+            "type": "object",
+            "required": [
+                "key",
+                "category",
+                "description",
+                "value_type",
+                "effective_value",
+                "default_value",
+                "startup_value",
+                "source",
+                "reload_mode",
+                "dev_only"
+            ],
+            "properties": {
+                "key": { "type": "string" },
+                "category": ref_schema("RuntimeEnvironmentSettingCategory"),
+                "description": { "type": "string" },
+                "value_type": ref_schema("RuntimeEnvironmentSettingValueType"),
+                "effective_value": {},
+                "default_value": {},
+                "startup_value": {},
+                "source": ref_schema("RuntimeEnvironmentSettingSource"),
+                "reload_mode": ref_schema("RuntimeEnvironmentSettingReloadMode"),
+                "dev_only": { "type": "boolean" },
+                "unit": { "type": ["string", "null"] },
+                "updated_at": { "type": ["string", "null"], "format": "date-time" },
+                "updated_by": { "type": ["string", "null"], "format": "uuid" }
+            }
+        }),
+    );
+    add(
+        "RuntimeEnvironmentSettingsResponse",
+        json!({
+            "type": "object",
+            "required": ["settings"],
+            "properties": {
+                "settings": {
+                    "type": "array",
+                    "items": ref_schema("RuntimeEnvironmentSettingEntry")
+                }
+            }
+        }),
+    );
+    add(
+        "UpdateRuntimeEnvironmentSettingRequest",
+        json!({
+            "type": "object",
+            "required": ["value"],
+            "properties": {
+                "value": {}
+            }
         }),
     );
     add(
@@ -7297,6 +7425,10 @@ fn build_schemas() -> Value {
         .get_mut("properties")
         .and_then(Value::as_object_mut)
     {
+        props.insert(
+            "include_destination_metadata_columns".to_owned(),
+            json!({ "type": "boolean" }),
+        );
         props.insert(
             "diagnostic_logging".to_owned(),
             json!({ "type": "boolean" }),

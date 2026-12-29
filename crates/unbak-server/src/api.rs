@@ -78,17 +78,22 @@ use crate::models::{
     ReviewClassificationRequest, RevokeApiTokenResponse, RevokeSessionResponse,
     RevokeSessionsResponse, RevokeUserInvitationResponse, RoleRecord, RotatePqcKeysRequest,
     RotateSecretRequest, Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogMode, RunPartition,
-    RunStatus, SchemaChange, SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary,
-    SecretRef, SeedSampleDatasetResponse, SetTableWatermarkRequest, SinkPolicyTablesEntry,
-    SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus,
-    SystemStatusResponse, TableWatermark, TableWatermarkListResponse, TestConnectionRequest,
-    TestNotificationChannelDraftRequest, TestNotificationChannelDraftResponse, TestSinkRequest,
-    TestWorkspaceSmtpSettingsRequest, TestWorkspaceSmtpSettingsResponse,
-    TransformPresetExportBundle, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
-    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
-    UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
-    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
+    RunStatus, RuntimeEnvironmentSettingCategory, RuntimeEnvironmentSettingEntry,
+    RuntimeEnvironmentSettingOverride, RuntimeEnvironmentSettingReloadMode,
+    RuntimeEnvironmentSettingSource, RuntimeEnvironmentSettingValueType,
+    RuntimeEnvironmentSettings, RuntimeEnvironmentSettingsResponse,
+    RuntimeEnvironmentStartupConfig, SchemaChange, SchemaChangeSeverity, SchemaChangeStatus,
+    SchemaChangesSummary, SecretRef, SeedSampleDatasetResponse, SetTableWatermarkRequest,
+    SinkPolicyTablesEntry, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
+    SuggestionStatus, SystemStatusResponse, TableWatermark, TableWatermarkListResponse,
+    TestConnectionRequest, TestNotificationChannelDraftRequest,
+    TestNotificationChannelDraftResponse, TestSinkRequest, TestWorkspaceSmtpSettingsRequest,
+    TestWorkspaceSmtpSettingsResponse, TransformPresetExportBundle, TransformPresetRecord,
+    TransformPresetUsage, UnmaskSampleRequest, UnmaskSampleResponse,
+    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePipelineTagRequest,
+    UpdatePolicyRequest, UpdateRoleRequest, UpdateRuntimeEnvironmentSettingRequest,
+    UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
     UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UsageExportRow, UsageSummaryResponse,
     UserProfile, ValidateInvitationResponse, ValidatePasswordResetResponse, WorkerActivityKind,
     WorkerMemoryTelemetry, WorkerStatus, WorkspacePipelineHealthSummaryResponse,
@@ -172,6 +177,12 @@ pub const DEFAULT_PROBE_MAX_CONCURRENCY: usize = 8;
 /// dispatched probe job before returning a `Partial check` response with the `job_id`.
 pub const DEFAULT_PROBE_LONG_POLL_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Maximum runtime override for audit/usage export payload limits (256 MiB).
+pub const MAX_RUNTIME_EXPORT_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+/// Maximum runtime override for probe long-poll timeout (300 seconds / 5 minutes).
+pub const MAX_RUNTIME_PROBE_LONG_POLL_TIMEOUT_SECS: u64 = 300;
+
 #[cfg(test)]
 type TestBarrierGate =
     Arc<std::sync::Mutex<Option<(Arc<std::sync::Barrier>, Arc<std::sync::Barrier>)>>>;
@@ -224,6 +235,11 @@ pub struct AppState {
     pub storage_status: SystemStatusResponse,
     /// Optional validated OIDC SSO runtime loaded from `UNBAK_OIDC_*` environment variables.
     pub oidc: Option<Arc<OidcRuntime>>,
+    /// Shared live-reloadable operational settings snapshot updated by `/api/system/settings/{key}`.
+    pub runtime_settings: Arc<std::sync::RwLock<RuntimeEnvironmentSettings>>,
+    /// Immutable startup configuration baseline captured at process launch.
+    pub startup_settings: Arc<RuntimeEnvironmentStartupConfig>,
+    runtime_settings_write_lock: Arc<tokio::sync::Mutex<()>>,
     /// Prometheus metrics registry updated by HTTP middleware and scraped via `GET /metrics`.
     pub metrics: ServerMetrics,
     #[cfg(test)]
@@ -269,6 +285,34 @@ impl AppState {
             probe_notify: Arc::new(broadcast::channel(256).0),
             storage_status: SystemStatusResponse::in_memory(false),
             oidc: None,
+            runtime_settings: Arc::new(std::sync::RwLock::new(RuntimeEnvironmentSettings {
+                public_url: None,
+                probe_allow_private_networks: false,
+                probe_allow_loopback: false,
+                audit_export_max_bytes: MAX_AUDIT_EXPORT_BYTES,
+                usage_export_max_bytes: MAX_USAGE_EXPORT_BYTES,
+                probe_long_poll_timeout: DEFAULT_PROBE_LONG_POLL_TIMEOUT,
+            })),
+            startup_settings: Arc::new(RuntimeEnvironmentStartupConfig {
+                public_url: None,
+                probe_allow_private_networks: false,
+                probe_allow_private_networks_from_startup: false,
+                probe_allow_loopback: false,
+                probe_allow_loopback_from_startup: false,
+                audit_export_max_bytes: MAX_AUDIT_EXPORT_BYTES,
+                audit_export_max_bytes_from_startup: false,
+                usage_export_max_bytes: MAX_USAGE_EXPORT_BYTES,
+                usage_export_max_bytes_from_startup: false,
+                probe_long_poll_timeout: DEFAULT_PROBE_LONG_POLL_TIMEOUT,
+                probe_long_poll_timeout_from_startup: false,
+                bind: "127.0.0.1:8080".to_owned(),
+                bind_from_startup: false,
+                cors_origins: Vec::new(),
+                allowed_backup_dir: None,
+                request_timeout_secs: DEFAULT_HTTP_REQUEST_TIMEOUT.as_secs(),
+                login_request_timeout_secs: DEFAULT_LOGIN_REQUEST_TIMEOUT.as_secs(),
+            }),
+            runtime_settings_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             metrics: ServerMetrics::new(),
             #[cfg(test)]
             audit_export_blocking_gate: Arc::new(std::sync::Mutex::new(None)),
@@ -279,12 +323,71 @@ impl AppState {
         }
     }
 
+    /// Return a cloned snapshot of the current live runtime environment settings.
+    #[must_use]
+    pub fn runtime_settings_snapshot(&self) -> RuntimeEnvironmentSettings {
+        self.runtime_settings
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Return the effective [`ProbePolicy`] from the live runtime settings snapshot.
+    #[must_use]
+    pub fn effective_probe_policy(&self) -> ProbePolicy {
+        let snapshot = self.runtime_settings_snapshot();
+        ProbePolicy {
+            allow_private_networks: snapshot.probe_allow_private_networks,
+            allow_loopback: snapshot.probe_allow_loopback,
+        }
+    }
+
+    /// Return the effective [`NotificationDispatcherConfig`] with live `probe_policy` applied.
+    #[must_use]
+    pub fn effective_notification_config(&self) -> NotificationDispatcherConfig {
+        let mut cfg = self.notification_config;
+        cfg.probe_policy = self.effective_probe_policy();
+        cfg
+    }
+
+    /// Record the startup `--bind` socket address for read-only display in `/api/system/settings`.
+    #[must_use]
+    pub fn with_startup_bind(mut self, bind: impl Into<String>) -> Self {
+        let bind_str = bind.into();
+        let mut startup = (*self.startup_settings).clone();
+        startup.bind = bind_str;
+        startup.bind_from_startup = true;
+        self.startup_settings = Arc::new(startup);
+        self
+    }
+
+    /// Record the startup `--allowed-backup-dir` guardrail for read-only display in
+    /// `/api/system/settings`.
+    #[must_use]
+    pub fn with_allowed_backup_dir(mut self, dir: Option<std::path::PathBuf>) -> Self {
+        let mut startup = (*self.startup_settings).clone();
+        startup.allowed_backup_dir = dir.map(|p| p.display().to_string());
+        self.startup_settings = Arc::new(startup);
+        self
+    }
+
     /// Override the bounded long-poll timeout used by connection and sink test endpoints when
     /// waiting for an active worker to complete a dispatched probe job.
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn with_probe_long_poll_timeout(mut self, timeout: Duration) -> Self {
         self.probe_long_poll_timeout = timeout;
+        {
+            let mut live = self
+                .runtime_settings
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            live.probe_long_poll_timeout = timeout;
+        }
+        let mut startup = (*self.startup_settings).clone();
+        startup.probe_long_poll_timeout = timeout;
+        startup.probe_long_poll_timeout_from_startup = timeout != DEFAULT_PROBE_LONG_POLL_TIMEOUT;
+        self.startup_settings = Arc::new(startup);
         self
     }
 
@@ -294,6 +397,20 @@ impl AppState {
     pub fn with_probe_policy(mut self, policy: ProbePolicy) -> Self {
         self.probe_policy = policy;
         self.notification_config.probe_policy = policy;
+        {
+            let mut live = self
+                .runtime_settings
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            live.probe_allow_private_networks = policy.allow_private_networks;
+            live.probe_allow_loopback = policy.allow_loopback;
+        }
+        let mut startup = (*self.startup_settings).clone();
+        startup.probe_allow_private_networks = policy.allow_private_networks;
+        startup.probe_allow_private_networks_from_startup = policy.allow_private_networks;
+        startup.probe_allow_loopback = policy.allow_loopback;
+        startup.probe_allow_loopback_from_startup = policy.allow_loopback;
+        self.startup_settings = Arc::new(startup);
         self
     }
 
@@ -310,6 +427,21 @@ impl AppState {
     #[must_use]
     pub fn with_notification_config(mut self, config: NotificationDispatcherConfig) -> Self {
         self.notification_config = config;
+        {
+            let mut live = self
+                .runtime_settings
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            live.probe_allow_private_networks = config.probe_policy.allow_private_networks;
+            live.probe_allow_loopback = config.probe_policy.allow_loopback;
+        }
+        let mut startup = (*self.startup_settings).clone();
+        startup.probe_allow_private_networks = config.probe_policy.allow_private_networks;
+        startup.probe_allow_private_networks_from_startup =
+            config.probe_policy.allow_private_networks;
+        startup.probe_allow_loopback = config.probe_policy.allow_loopback;
+        startup.probe_allow_loopback_from_startup = config.probe_policy.allow_loopback;
+        self.startup_settings = Arc::new(startup);
         self
     }
 
@@ -371,7 +503,19 @@ impl AppState {
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn with_audit_export_max_bytes(mut self, max_bytes: usize) -> Self {
-        self.audit_export_max_bytes = max_bytes.max(1);
+        let clamped = max_bytes.max(1);
+        self.audit_export_max_bytes = clamped;
+        {
+            let mut live = self
+                .runtime_settings
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            live.audit_export_max_bytes = clamped;
+        }
+        let mut startup = (*self.startup_settings).clone();
+        startup.audit_export_max_bytes = clamped;
+        startup.audit_export_max_bytes_from_startup = clamped != MAX_AUDIT_EXPORT_BYTES;
+        self.startup_settings = Arc::new(startup);
         self
     }
 
@@ -380,6 +524,9 @@ impl AppState {
     #[must_use]
     pub fn with_login_request_timeout(mut self, timeout: Duration) -> Self {
         self.login_request_timeout = timeout;
+        let mut startup = (*self.startup_settings).clone();
+        startup.login_request_timeout_secs = timeout.as_secs();
+        self.startup_settings = Arc::new(startup);
         self
     }
 
@@ -388,6 +535,9 @@ impl AppState {
     #[must_use]
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
+        let mut startup = (*self.startup_settings).clone();
+        startup.request_timeout_secs = timeout.as_secs();
+        self.startup_settings = Arc::new(startup);
         self
     }
 
@@ -414,16 +564,28 @@ impl AppState {
     /// accidentally expose a wildcard CORS policy.
     #[must_use]
     pub fn with_allowed_origins(mut self, origins: impl IntoIterator<Item = String>) -> Self {
-        self.allowed_origins = origins
+        let valid_strings: Vec<String> = origins
             .into_iter()
-            .filter(|o| {
+            .filter_map(|o| {
                 let trimmed = o.trim();
-                !trimmed.is_empty()
+                if !trimmed.is_empty()
                     && trimmed != "*"
                     && (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+                    && HeaderValue::from_str(trimmed).is_ok()
+                {
+                    Some(trimmed.to_owned())
+                } else {
+                    None
+                }
             })
-            .filter_map(|o| HeaderValue::from_str(o.trim()).ok())
             .collect();
+        self.allowed_origins = valid_strings
+            .iter()
+            .filter_map(|o| HeaderValue::from_str(o).ok())
+            .collect();
+        let mut startup = (*self.startup_settings).clone();
+        startup.cors_origins = valid_strings;
+        self.startup_settings = Arc::new(startup);
         self
     }
 
@@ -438,7 +600,18 @@ impl AppState {
     #[must_use]
     pub fn with_public_url(mut self, public_url: impl Into<String>) -> Self {
         let raw = public_url.into();
-        self.public_url = normalize_console_origin(&raw);
+        let normalized = normalize_console_origin(&raw);
+        self.public_url = normalized.clone();
+        {
+            let mut live = self
+                .runtime_settings
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            live.public_url = normalized.clone();
+        }
+        let mut startup = (*self.startup_settings).clone();
+        startup.public_url = normalized;
+        self.startup_settings = Arc::new(startup);
         self
     }
 }
@@ -672,6 +845,11 @@ pub fn build_router(mut state: AppState) -> Router {
         .route("/api/openapi.json", get(get_openapi))
         .route("/api/system/status", get(get_system_status))
         .route("/api/system/workers", get(list_system_workers))
+        .route("/api/system/settings", get(list_system_settings))
+        .route(
+            "/api/system/settings/{key}",
+            put(update_system_setting).delete(reset_system_setting),
+        )
         .route("/api/crypto/pqc-keys", get(get_pqc_keys))
         .route("/api/crypto/pqc-keys/rotate", post(rotate_pqc_keys))
         .route("/api/auth/me", get(get_me))
@@ -1068,6 +1246,536 @@ async fn list_system_workers(
 ) -> Result<Json<Vec<WorkerStatus>>> {
     let workers = state.store.list_workers(Timestamp::now()).await?;
     Ok(Json(workers))
+}
+
+const KNOWN_RUNTIME_SETTING_KEYS: &[&str] = &[
+    "public_url",
+    "probe_allow_private_networks",
+    "probe_allow_loopback",
+    "audit_export_max_bytes",
+    "usage_export_max_bytes",
+    "probe_long_poll_timeout_secs",
+    "bind",
+    "cors_origins",
+    "allowed_backup_dir",
+    "request_timeout",
+    "login_request_timeout",
+];
+
+fn build_runtime_settings_entries(
+    startup: &RuntimeEnvironmentStartupConfig,
+    live: &RuntimeEnvironmentSettings,
+    overrides: &std::collections::BTreeMap<String, RuntimeEnvironmentSettingOverride>,
+) -> Vec<RuntimeEnvironmentSettingEntry> {
+    let ov = |key: &str| overrides.get(key);
+
+    vec![
+        {
+            let override_entry = ov("public_url");
+            let source = if override_entry.is_some() {
+                RuntimeEnvironmentSettingSource::Override
+            } else if startup.public_url.is_some() {
+                RuntimeEnvironmentSettingSource::Startup
+            } else {
+                RuntimeEnvironmentSettingSource::Default
+            };
+            RuntimeEnvironmentSettingEntry {
+                key: "public_url".to_owned(),
+                category: RuntimeEnvironmentSettingCategory::Network,
+                description: "Canonical public console origin (http:// or https:// without path, query, fragment, or userinfo) used when building absolute links in invitation and password-reset emails.".to_owned(),
+                value_type: RuntimeEnvironmentSettingValueType::String,
+                effective_value: serde_json::json!(live.public_url),
+                default_value: serde_json::Value::Null,
+                startup_value: serde_json::json!(startup.public_url),
+                source,
+                reload_mode: RuntimeEnvironmentSettingReloadMode::Live,
+                dev_only: false,
+                unit: None,
+                updated_at: override_entry.map(|o| o.updated_at),
+                updated_by: override_entry.and_then(|o| o.updated_by),
+            }
+        },
+        {
+            let override_entry = ov("probe_allow_private_networks");
+            let source = if override_entry.is_some() {
+                RuntimeEnvironmentSettingSource::Override
+            } else if startup.probe_allow_private_networks_from_startup {
+                RuntimeEnvironmentSettingSource::Startup
+            } else {
+                RuntimeEnvironmentSettingSource::Default
+            };
+            RuntimeEnvironmentSettingEntry {
+                key: "probe_allow_private_networks".to_owned(),
+                category: RuntimeEnvironmentSettingCategory::Network,
+                description: "Allow control-plane pre-flight hostname checks and outbound notification webhooks to target RFC 1918, CGNAT, and IPv6 ULA private networks.".to_owned(),
+                value_type: RuntimeEnvironmentSettingValueType::Boolean,
+                effective_value: serde_json::json!(live.probe_allow_private_networks),
+                default_value: serde_json::json!(false),
+                startup_value: serde_json::json!(startup.probe_allow_private_networks),
+                source,
+                reload_mode: RuntimeEnvironmentSettingReloadMode::Live,
+                dev_only: false,
+                unit: None,
+                updated_at: override_entry.map(|o| o.updated_at),
+                updated_by: override_entry.and_then(|o| o.updated_by),
+            }
+        },
+        {
+            let override_entry = ov("probe_allow_loopback");
+            let source = if override_entry.is_some() {
+                RuntimeEnvironmentSettingSource::Override
+            } else if startup.probe_allow_loopback_from_startup {
+                RuntimeEnvironmentSettingSource::Startup
+            } else {
+                RuntimeEnvironmentSettingSource::Default
+            };
+            RuntimeEnvironmentSettingEntry {
+                key: "probe_allow_loopback".to_owned(),
+                category: RuntimeEnvironmentSettingCategory::Network,
+                description: "DEV-ONLY: allow control-plane pre-flight hostname checks and outbound notification webhooks to target loopback addresses (127.0.0.0/8, ::1, localhost). Never enable in production.".to_owned(),
+                value_type: RuntimeEnvironmentSettingValueType::Boolean,
+                effective_value: serde_json::json!(live.probe_allow_loopback),
+                default_value: serde_json::json!(false),
+                startup_value: serde_json::json!(startup.probe_allow_loopback),
+                source,
+                reload_mode: RuntimeEnvironmentSettingReloadMode::Live,
+                dev_only: true,
+                unit: None,
+                updated_at: override_entry.map(|o| o.updated_at),
+                updated_by: override_entry.and_then(|o| o.updated_by),
+            }
+        },
+        {
+            let override_entry = ov("audit_export_max_bytes");
+            let source = if override_entry.is_some() {
+                RuntimeEnvironmentSettingSource::Override
+            } else if startup.audit_export_max_bytes_from_startup {
+                RuntimeEnvironmentSettingSource::Startup
+            } else {
+                RuntimeEnvironmentSettingSource::Default
+            };
+            RuntimeEnvironmentSettingEntry {
+                key: "audit_export_max_bytes".to_owned(),
+                category: RuntimeEnvironmentSettingCategory::Audit,
+                description: "Maximum serialized payload size in bytes returned by GET /api/audit/export.".to_owned(),
+                value_type: RuntimeEnvironmentSettingValueType::Integer,
+                effective_value: serde_json::json!(live.audit_export_max_bytes),
+                default_value: serde_json::json!(MAX_AUDIT_EXPORT_BYTES),
+                startup_value: serde_json::json!(startup.audit_export_max_bytes),
+                source,
+                reload_mode: RuntimeEnvironmentSettingReloadMode::Live,
+                dev_only: false,
+                unit: Some("bytes".to_owned()),
+                updated_at: override_entry.map(|o| o.updated_at),
+                updated_by: override_entry.and_then(|o| o.updated_by),
+            }
+        },
+        {
+            let override_entry = ov("usage_export_max_bytes");
+            let source = if override_entry.is_some() {
+                RuntimeEnvironmentSettingSource::Override
+            } else if startup.usage_export_max_bytes_from_startup {
+                RuntimeEnvironmentSettingSource::Startup
+            } else {
+                RuntimeEnvironmentSettingSource::Default
+            };
+            RuntimeEnvironmentSettingEntry {
+                key: "usage_export_max_bytes".to_owned(),
+                category: RuntimeEnvironmentSettingCategory::Audit,
+                description: "Maximum serialized CSV payload size in bytes returned by GET /api/usage/export.".to_owned(),
+                value_type: RuntimeEnvironmentSettingValueType::Integer,
+                effective_value: serde_json::json!(live.usage_export_max_bytes),
+                default_value: serde_json::json!(MAX_USAGE_EXPORT_BYTES),
+                startup_value: serde_json::json!(startup.usage_export_max_bytes),
+                source,
+                reload_mode: RuntimeEnvironmentSettingReloadMode::Live,
+                dev_only: false,
+                unit: Some("bytes".to_owned()),
+                updated_at: override_entry.map(|o| o.updated_at),
+                updated_by: override_entry.and_then(|o| o.updated_by),
+            }
+        },
+        {
+            let override_entry = ov("probe_long_poll_timeout_secs");
+            let source = if override_entry.is_some() {
+                RuntimeEnvironmentSettingSource::Override
+            } else if startup.probe_long_poll_timeout_from_startup {
+                RuntimeEnvironmentSettingSource::Startup
+            } else {
+                RuntimeEnvironmentSettingSource::Default
+            };
+            RuntimeEnvironmentSettingEntry {
+                key: "probe_long_poll_timeout_secs".to_owned(),
+                category: RuntimeEnvironmentSettingCategory::Network,
+                description: "Bounded long-poll duration in seconds waiting for an active worker to complete a dispatched probe job.".to_owned(),
+                value_type: RuntimeEnvironmentSettingValueType::Integer,
+                effective_value: serde_json::json!(live.probe_long_poll_timeout.as_secs()),
+                default_value: serde_json::json!(DEFAULT_PROBE_LONG_POLL_TIMEOUT.as_secs()),
+                startup_value: serde_json::json!(startup.probe_long_poll_timeout.as_secs()),
+                source,
+                reload_mode: RuntimeEnvironmentSettingReloadMode::Live,
+                dev_only: false,
+                unit: Some("seconds".to_owned()),
+                updated_at: override_entry.map(|o| o.updated_at),
+                updated_by: override_entry.and_then(|o| o.updated_by),
+            }
+        },
+        RuntimeEnvironmentSettingEntry {
+            key: "cors_origins".to_owned(),
+            category: RuntimeEnvironmentSettingCategory::Security,
+            description: "Explicit allowed CORS origins configured at startup via --cors-origin (empty = same-origin only; requires restart to change).".to_owned(),
+            value_type: RuntimeEnvironmentSettingValueType::StringList,
+            effective_value: serde_json::json!(startup.cors_origins),
+            default_value: serde_json::json!([]),
+            startup_value: serde_json::json!(startup.cors_origins),
+            source: if startup.cors_origins.is_empty() {
+                RuntimeEnvironmentSettingSource::Default
+            } else {
+                RuntimeEnvironmentSettingSource::Startup
+            },
+            reload_mode: RuntimeEnvironmentSettingReloadMode::RestartOnly,
+            dev_only: false,
+            unit: None,
+            updated_at: None,
+            updated_by: None,
+        },
+        RuntimeEnvironmentSettingEntry {
+            key: "bind".to_owned(),
+            category: RuntimeEnvironmentSettingCategory::Network,
+            description: "Socket address bound by the HTTP API server listener (--bind; requires restart to change).".to_owned(),
+            value_type: RuntimeEnvironmentSettingValueType::String,
+            effective_value: serde_json::json!(startup.bind),
+            default_value: serde_json::json!("127.0.0.1:8080"),
+            startup_value: serde_json::json!(startup.bind),
+            source: if startup.bind_from_startup || startup.bind != "127.0.0.1:8080" {
+                RuntimeEnvironmentSettingSource::Startup
+            } else {
+                RuntimeEnvironmentSettingSource::Default
+            },
+            reload_mode: RuntimeEnvironmentSettingReloadMode::RestartOnly,
+            dev_only: false,
+            unit: None,
+            updated_at: None,
+            updated_by: None,
+        },
+        RuntimeEnvironmentSettingEntry {
+            key: "allowed_backup_dir".to_owned(),
+            category: RuntimeEnvironmentSettingCategory::Security,
+            description: "Allowed directory prefix for absolute local mssql-bak connection paths (--allowed-backup-dir; requires restart to change).".to_owned(),
+            value_type: RuntimeEnvironmentSettingValueType::String,
+            effective_value: serde_json::json!(startup.allowed_backup_dir),
+            default_value: serde_json::Value::Null,
+            startup_value: serde_json::json!(startup.allowed_backup_dir),
+            source: if startup.allowed_backup_dir.is_some() {
+                RuntimeEnvironmentSettingSource::Startup
+            } else {
+                RuntimeEnvironmentSettingSource::Default
+            },
+            reload_mode: RuntimeEnvironmentSettingReloadMode::RestartOnly,
+            dev_only: false,
+            unit: None,
+            updated_at: None,
+            updated_by: None,
+        },
+        RuntimeEnvironmentSettingEntry {
+            key: "request_timeout".to_owned(),
+            category: RuntimeEnvironmentSettingCategory::Network,
+            description: "End-to-end HTTP request timeout in seconds enforced by router middleware (requires restart to change).".to_owned(),
+            value_type: RuntimeEnvironmentSettingValueType::Integer,
+            effective_value: serde_json::json!(startup.request_timeout_secs),
+            default_value: serde_json::json!(DEFAULT_HTTP_REQUEST_TIMEOUT.as_secs()),
+            startup_value: serde_json::json!(startup.request_timeout_secs),
+            source: if startup.request_timeout_secs != DEFAULT_HTTP_REQUEST_TIMEOUT.as_secs() {
+                RuntimeEnvironmentSettingSource::Startup
+            } else {
+                RuntimeEnvironmentSettingSource::Default
+            },
+            reload_mode: RuntimeEnvironmentSettingReloadMode::RestartOnly,
+            dev_only: false,
+            unit: Some("seconds".to_owned()),
+            updated_at: None,
+            updated_by: None,
+        },
+        RuntimeEnvironmentSettingEntry {
+            key: "login_request_timeout".to_owned(),
+            category: RuntimeEnvironmentSettingCategory::Security,
+            description: "End-to-end request timeout in seconds enforced on login and PQC challenge routes (requires restart to change).".to_owned(),
+            value_type: RuntimeEnvironmentSettingValueType::Integer,
+            effective_value: serde_json::json!(startup.login_request_timeout_secs),
+            default_value: serde_json::json!(DEFAULT_LOGIN_REQUEST_TIMEOUT.as_secs()),
+            startup_value: serde_json::json!(startup.login_request_timeout_secs),
+            source: if startup.login_request_timeout_secs
+                != DEFAULT_LOGIN_REQUEST_TIMEOUT.as_secs()
+            {
+                RuntimeEnvironmentSettingSource::Startup
+            } else {
+                RuntimeEnvironmentSettingSource::Default
+            },
+            reload_mode: RuntimeEnvironmentSettingReloadMode::RestartOnly,
+            dev_only: false,
+            unit: Some("seconds".to_owned()),
+            updated_at: None,
+            updated_by: None,
+        },
+    ]
+}
+
+enum ValidatedRuntimeSettingValue {
+    PublicUrl(String),
+    ProbeAllowPrivateNetworks(bool),
+    ProbeAllowLoopback(bool),
+    AuditExportMaxBytes(usize),
+    UsageExportMaxBytes(usize),
+    ProbeLongPollTimeoutSecs(u64),
+}
+
+impl ValidatedRuntimeSettingValue {
+    fn to_json(&self) -> serde_json::Value {
+        match self {
+            Self::PublicUrl(v) => serde_json::json!(v),
+            Self::ProbeAllowPrivateNetworks(v) | Self::ProbeAllowLoopback(v) => {
+                serde_json::json!(v)
+            }
+            Self::AuditExportMaxBytes(v) | Self::UsageExportMaxBytes(v) => serde_json::json!(v),
+            Self::ProbeLongPollTimeoutSecs(v) => serde_json::json!(v),
+        }
+    }
+
+    fn apply_to(&self, live: &mut RuntimeEnvironmentSettings) {
+        match self {
+            Self::PublicUrl(v) => live.public_url = Some(v.clone()),
+            Self::ProbeAllowPrivateNetworks(v) => live.probe_allow_private_networks = *v,
+            Self::ProbeAllowLoopback(v) => live.probe_allow_loopback = *v,
+            Self::AuditExportMaxBytes(v) => live.audit_export_max_bytes = *v,
+            Self::UsageExportMaxBytes(v) => live.usage_export_max_bytes = *v,
+            Self::ProbeLongPollTimeoutSecs(v) => {
+                live.probe_long_poll_timeout = Duration::from_secs(*v);
+            }
+        }
+    }
+}
+
+fn validate_live_runtime_setting_update(
+    key: &str,
+    value: &serde_json::Value,
+) -> Result<ValidatedRuntimeSettingValue> {
+    match key {
+        "public_url" => {
+            let raw = value.as_str().ok_or_else(|| {
+                ServerError::BadRequest(
+                    "public_url must be a string containing an http:// or https:// origin (use DELETE to clear)".to_owned(),
+                )
+            })?;
+            let normalized = normalize_console_origin(raw).ok_or_else(|| {
+                ServerError::BadRequest(
+                    "invalid public_url: expected an http:// or https:// origin without path, query, fragment, trailing slash, userinfo, whitespace, or control characters (e.g. https://console.example.com)".to_owned(),
+                )
+            })?;
+            Ok(ValidatedRuntimeSettingValue::PublicUrl(normalized))
+        }
+        "probe_allow_private_networks" => {
+            let enabled = value.as_bool().ok_or_else(|| {
+                ServerError::BadRequest(
+                    "probe_allow_private_networks must be a JSON boolean (true or false)"
+                        .to_owned(),
+                )
+            })?;
+            Ok(ValidatedRuntimeSettingValue::ProbeAllowPrivateNetworks(
+                enabled,
+            ))
+        }
+        "probe_allow_loopback" => {
+            let enabled = value.as_bool().ok_or_else(|| {
+                ServerError::BadRequest(
+                    "probe_allow_loopback must be a JSON boolean (true or false)".to_owned(),
+                )
+            })?;
+            Ok(ValidatedRuntimeSettingValue::ProbeAllowLoopback(enabled))
+        }
+        "audit_export_max_bytes" => {
+            let raw = value.as_u64().ok_or_else(|| {
+                ServerError::BadRequest(format!(
+                    "audit_export_max_bytes must be a positive integer between 1 and {MAX_RUNTIME_EXPORT_MAX_BYTES}"
+                ))
+            })?;
+            let parsed = usize::try_from(raw)
+                .ok()
+                .filter(|&n| (1..=MAX_RUNTIME_EXPORT_MAX_BYTES).contains(&n))
+                .ok_or_else(|| {
+                    ServerError::BadRequest(format!(
+                        "audit_export_max_bytes must be between 1 and {MAX_RUNTIME_EXPORT_MAX_BYTES} bytes"
+                    ))
+                })?;
+            Ok(ValidatedRuntimeSettingValue::AuditExportMaxBytes(parsed))
+        }
+        "usage_export_max_bytes" => {
+            let raw = value.as_u64().ok_or_else(|| {
+                ServerError::BadRequest(format!(
+                    "usage_export_max_bytes must be a positive integer between 1 and {MAX_RUNTIME_EXPORT_MAX_BYTES}"
+                ))
+            })?;
+            let parsed = usize::try_from(raw)
+                .ok()
+                .filter(|&n| (1..=MAX_RUNTIME_EXPORT_MAX_BYTES).contains(&n))
+                .ok_or_else(|| {
+                    ServerError::BadRequest(format!(
+                        "usage_export_max_bytes must be between 1 and {MAX_RUNTIME_EXPORT_MAX_BYTES} bytes"
+                    ))
+                })?;
+            Ok(ValidatedRuntimeSettingValue::UsageExportMaxBytes(parsed))
+        }
+        "probe_long_poll_timeout_secs" => {
+            let secs = value
+                .as_u64()
+                .filter(|&n| (1..=MAX_RUNTIME_PROBE_LONG_POLL_TIMEOUT_SECS).contains(&n))
+                .ok_or_else(|| {
+                    ServerError::BadRequest(format!(
+                        "probe_long_poll_timeout_secs must be an integer between 1 and {MAX_RUNTIME_PROBE_LONG_POLL_TIMEOUT_SECS} seconds"
+                    ))
+                })?;
+            Ok(ValidatedRuntimeSettingValue::ProbeLongPollTimeoutSecs(secs))
+        }
+        "bind"
+        | "cors_origins"
+        | "allowed_backup_dir"
+        | "request_timeout"
+        | "login_request_timeout" => Err(ServerError::BadRequest(format!(
+            "setting `{key}` is restart-only and cannot be modified at runtime"
+        ))),
+        _ => Err(ServerError::NotFound {
+            resource: "runtime_setting",
+            id: key.to_owned(),
+        }),
+    }
+}
+
+fn ensure_live_setting_key(key: &str) -> Result<()> {
+    match key {
+        "public_url"
+        | "probe_allow_private_networks"
+        | "probe_allow_loopback"
+        | "audit_export_max_bytes"
+        | "usage_export_max_bytes"
+        | "probe_long_poll_timeout_secs" => Ok(()),
+        k if KNOWN_RUNTIME_SETTING_KEYS.contains(&k) => Err(ServerError::BadRequest(format!(
+            "setting `{key}` is restart-only and cannot be reset at runtime"
+        ))),
+        _ => Err(ServerError::NotFound {
+            resource: "runtime_setting",
+            id: key.to_owned(),
+        }),
+    }
+}
+
+fn restore_live_setting_from_startup(
+    key: &str,
+    startup: &RuntimeEnvironmentStartupConfig,
+    live: &mut RuntimeEnvironmentSettings,
+) {
+    match key {
+        "public_url" => live.public_url = startup.public_url.clone(),
+        "probe_allow_private_networks" => {
+            live.probe_allow_private_networks = startup.probe_allow_private_networks;
+        }
+        "probe_allow_loopback" => live.probe_allow_loopback = startup.probe_allow_loopback,
+        "audit_export_max_bytes" => live.audit_export_max_bytes = startup.audit_export_max_bytes,
+        "usage_export_max_bytes" => live.usage_export_max_bytes = startup.usage_export_max_bytes,
+        "probe_long_poll_timeout_secs" => {
+            live.probe_long_poll_timeout = startup.probe_long_poll_timeout;
+        }
+        _ => {}
+    }
+}
+
+async fn list_system_settings(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<RuntimeEnvironmentSettingsResponse>> {
+    user.require_permission(Permission::SystemSettingsManage)?;
+    let overrides = state.store.list_runtime_setting_overrides().await?;
+    let live = state.runtime_settings_snapshot();
+    let settings = build_runtime_settings_entries(&state.startup_settings, &live, &overrides);
+    Ok(Json(RuntimeEnvironmentSettingsResponse { settings }))
+}
+
+async fn update_system_setting(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(key): ApiPath<String>,
+    ApiJson(req): ApiJson<UpdateRuntimeEnvironmentSettingRequest>,
+) -> Result<Json<RuntimeEnvironmentSettingEntry>> {
+    user.require_permission(Permission::SystemSettingsManage)?;
+    let validated = validate_live_runtime_setting_update(&key, &req.value)?;
+    if matches!(
+        validated,
+        ValidatedRuntimeSettingValue::ProbeAllowLoopback(true)
+    ) && !state.startup_settings.probe_allow_loopback
+    {
+        return Err(ServerError::Forbidden(
+            "probe_allow_loopback is dev-only and cannot be enabled live unless --probe-allow-loopback was set at startup"
+                .to_owned(),
+        ));
+    }
+    let canonical_value = validated.to_json();
+    let (overrides, live) = {
+        let _guard = state.runtime_settings_write_lock.lock().await;
+        let _record = state
+            .store
+            .upsert_runtime_setting_override(&user, &key, canonical_value)
+            .await?;
+        let snapshot = {
+            let mut live = state
+                .runtime_settings
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            validated.apply_to(&mut live);
+            live.clone()
+        };
+        let overrides = state.store.list_runtime_setting_overrides().await?;
+        (overrides, snapshot)
+    };
+    let entry = build_runtime_settings_entries(&state.startup_settings, &live, &overrides)
+        .into_iter()
+        .find(|e| e.key == key)
+        .ok_or_else(|| ServerError::NotFound {
+            resource: "runtime_setting",
+            id: key.clone(),
+        })?;
+    Ok(Json(entry))
+}
+
+async fn reset_system_setting(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(key): ApiPath<String>,
+) -> Result<Json<RuntimeEnvironmentSettingEntry>> {
+    user.require_permission(Permission::SystemSettingsManage)?;
+    ensure_live_setting_key(&key)?;
+    let (overrides, live) = {
+        let _guard = state.runtime_settings_write_lock.lock().await;
+        let _had_override = state
+            .store
+            .delete_runtime_setting_override(&user, &key)
+            .await?;
+        let snapshot = {
+            let mut live = state
+                .runtime_settings
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            restore_live_setting_from_startup(&key, &state.startup_settings, &mut live);
+            live.clone()
+        };
+        let overrides = state.store.list_runtime_setting_overrides().await?;
+        (overrides, snapshot)
+    };
+    let entry = build_runtime_settings_entries(&state.startup_settings, &live, &overrides)
+        .into_iter()
+        .find(|e| e.key == key)
+        .ok_or_else(|| ServerError::NotFound {
+            resource: "runtime_setting",
+            id: key.clone(),
+        })?;
+    Ok(Json(entry))
 }
 
 async fn record_worker_heartbeat_and_publish(
@@ -1793,7 +2501,7 @@ async fn create_user(
 }
 
 fn extract_console_origin(headers: &HeaderMap, state: &AppState) -> Option<String> {
-    if let Some(public_url) = state.public_url.as_deref() {
+    if let Some(public_url) = state.runtime_settings_snapshot().public_url.as_deref() {
         return normalize_console_origin(public_url);
     }
 
@@ -1850,7 +2558,7 @@ async fn deliver_invitation_email(
         state.store.as_ref(),
         &created.invitation.email,
         email_content,
-        state.notification_config,
+        state.effective_notification_config(),
     )
     .await;
 
@@ -2107,7 +2815,7 @@ async fn request_password_reset(
             state.store.as_ref(),
             &created.email,
             content,
-            state.notification_config,
+            state.effective_notification_config(),
         )
         .await;
     }
@@ -2527,7 +3235,8 @@ async fn dispatch_and_wait_probe(
         EventSeverity::Info,
     );
 
-    let deadline = tokio::time::Instant::now() + state.probe_long_poll_timeout;
+    let deadline =
+        tokio::time::Instant::now() + state.runtime_settings_snapshot().probe_long_poll_timeout;
     let mut latest_job: Option<ProbeJob> = None;
     'poll: loop {
         if let Ok(current) = state.store.get_probe_job(job_id).await {
@@ -2868,7 +3577,7 @@ async fn execute_probe(
             let preflight = preflight_connection_probe_for_user(
                 state.store.as_ref(),
                 &req,
-                state.probe_policy,
+                state.effective_probe_policy(),
                 can_read_keys,
             )
             .await;
@@ -2895,7 +3604,7 @@ async fn execute_probe(
             let preflight = preflight_sink_probe_for_user(
                 state.store.as_ref(),
                 &req,
-                state.probe_policy,
+                state.effective_probe_policy(),
                 can_read_keys,
             )
             .await;
@@ -6667,7 +7376,7 @@ async fn export_audit(
         .list_audit_export(params.clone(), max_rows)
         .await?;
 
-    let max_bytes = state.audit_export_max_bytes;
+    let max_bytes = state.runtime_settings_snapshot().audit_export_max_bytes;
     let is_json = format == "json";
     let (content_type, disposition) = if is_json {
         (
@@ -6887,7 +7596,7 @@ async fn export_usage(
         .list_usage_export(params.clone(), MAX_USAGE_EXPORT_LIMIT)
         .await?;
 
-    let max_bytes = state.usage_export_max_bytes;
+    let max_bytes = state.runtime_settings_snapshot().usage_export_max_bytes;
     let rows = exported.rows;
     let (body, emitted_count, bytes_truncated) = tokio::task::spawn_blocking(move || {
         let _permit = export_permit;
@@ -7008,7 +7717,7 @@ async fn test_workspace_smtp_settings_handler(
         state.store.as_ref(),
         &user,
         req,
-        NotificationDispatcherConfig::production(state.probe_policy),
+        NotificationDispatcherConfig::production(state.effective_probe_policy()),
     )
     .await?;
     Ok(Json(result))
@@ -7031,7 +7740,7 @@ async fn test_notification_channel_draft_handler(
         state.store.as_ref(),
         &user,
         req,
-        NotificationDispatcherConfig::production(state.probe_policy),
+        NotificationDispatcherConfig::production(state.effective_probe_policy()),
     )
     .await?;
     Ok(Json(result))
@@ -7150,7 +7859,7 @@ async fn test_notification_channel(
         Some(user.id()),
         user.profile.username.clone(),
         user.primary_role_label(),
-        NotificationDispatcherConfig::production(state.probe_policy),
+        NotificationDispatcherConfig::production(state.effective_probe_policy()),
     )
     .await;
     publish_delivery_recorded_event(
@@ -7198,7 +7907,7 @@ async fn retry_notification_delivery(
         state.store.as_ref(),
         &channel,
         &original,
-        NotificationDispatcherConfig::production(state.probe_policy),
+        NotificationDispatcherConfig::production(state.effective_probe_policy()),
     )
     .await?;
     publish_delivery_recorded_event(

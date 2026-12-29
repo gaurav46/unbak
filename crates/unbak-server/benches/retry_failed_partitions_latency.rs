@@ -100,6 +100,7 @@ fn build_failed_run(
         destination_namespace_mode: None,
         destination_namespace_format: None,
         destination_table_prefix: None,
+        include_destination_metadata_columns: false,
         destination_targets: Vec::new(),
         selected_tables: None,
         policy_tables_total: None,

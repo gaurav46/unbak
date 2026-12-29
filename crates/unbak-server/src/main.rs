@@ -565,6 +565,8 @@ where
     let mut app_state = AppState::new(Arc::clone(&store_dyn))
         .with_argon2_limiter(argon2_limiter)
         .with_events(events.clone())
+        .with_startup_bind(args.bind.to_string())
+        .with_allowed_backup_dir(args.allowed_backup_dir.clone())
         .with_allowed_origins(args.cors_origins.clone())
         .with_probe_policy(probe_policy)
         .with_storage_status(SystemStatusResponse::in_memory(

@@ -261,6 +261,14 @@ export const PERMISSION_CATALOG: readonly PermissionInfo[] = [
       'Configure outbound Slack and HTTPS webhook alert channels, send test notifications, and inspect delivery logs.',
     high_risk: false,
   },
+  {
+    permission: 'system:settings_manage',
+    category: 'Administration',
+    label: 'Manage System Settings',
+    description:
+      'Update and reset live-reloadable server runtime environment settings without restarting the control plane.',
+    high_risk: true,
+  },
 ];
 
 const PERMISSION_ORDER = new Map<Permission, number>(
@@ -294,6 +302,7 @@ function createInitialRoles(): RoleRecord[] {
         'users:manage',
         'roles:manage',
         'notifications:manage',
+        'system:settings_manage',
       ],
       user_count: 1,
       created_at: created,
@@ -2841,6 +2850,7 @@ export function createInitialMockState(): MockState {
       destination_namespace_mode: 'destination_defined',
       destination_namespace_format: null,
       destination_table_prefix: null,
+      include_destination_metadata_columns: false,
       tags: [TAG_CLINICAL, TAG_LOWER_ENV],
       created_by: OPERATOR,
       created_at: '2026-11-19T09:00:00Z',
@@ -2905,6 +2915,7 @@ export function createInitialMockState(): MockState {
       destination_namespace_mode: 'source_defined',
       destination_namespace_format: null,
       destination_table_prefix: null,
+      include_destination_metadata_columns: false,
       tags: [TAG_CLAIMS, TAG_PRODUCTION],
       created_by: OPERATOR,
       created_at: '2026-11-14T09:00:00Z',
