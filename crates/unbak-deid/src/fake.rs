@@ -235,6 +235,18 @@ const COUNTRIES: [&str; 32] = [
 /// RFC 5737 documentation/test IPv4 /24 prefixes (TEST-NET-1, TEST-NET-2, TEST-NET-3).
 const RFC5737_PREFIXES: [&str; 3] = ["192.0.2", "198.51.100", "203.0.113"];
 
+/// Generic RFC 2606 `.example` host label prefixes.
+const HOST_PREFIXES: [&str; 16] = [
+    "app", "api", "auth", "cdn", "db", "edge", "gw", "host", "mail", "node", "portal", "proxy",
+    "relay", "svc", "web", "worker",
+];
+
+/// Generic URL path prefixes for RFC 2606 `.example` synthetic URLs.
+const URL_PATH_SEGMENTS: [&str; 16] = [
+    "api", "assets", "audit", "docs", "events", "files", "hooks", "items", "logs", "metrics",
+    "portal", "records", "reports", "status", "users", "webhooks",
+];
+
 /// Compute the Luhn check digit (`0..=9`) for a 15-digit card prefix so the 16-digit card number
 /// passes standard Luhn validation.
 fn luhn_check_digit(digits: &[u8; 15]) -> u8 {
@@ -310,7 +322,8 @@ pub fn generate_fake_opt(
 /// or writes the formatted output into `buf` and returns `None`.
 ///
 /// When `linked` is `true`, [`FakeKind::LastName`] reads word `b` to match [`FakeKind::FullName`]
-/// and [`FakeKind::Email`]; when `linked` is `false`, existing unlinked indexing is preserved.
+/// and [`FakeKind::Email`], and [`FakeKind::Hostname`] and [`FakeKind::Url`] share word `a` for
+/// the host label; when `linked` is `false`, existing unlinked indexing is preserved.
 #[expect(clippy::too_many_lines)]
 pub(crate) fn format_fake_into(
     kind: FakeKind,
@@ -403,6 +416,39 @@ pub(crate) fn format_fake_into(
             let prefix = pick(&RFC5737_PREFIXES, a);
             let host = 1 + (b % 254);
             let _ = write!(buf, "{prefix}.{host}");
+            None
+        }
+        FakeKind::Url => {
+            // RFC 2606 `.example` HTTPS URL; shares host label word `a` with `Hostname` when linked.
+            buf.clear();
+            let host_word = if linked { a } else { a ^ b };
+            let host_prefix = pick(&HOST_PREFIXES, host_word);
+            let host_tag = u16::try_from((host_word >> 16) & 0xFFFF).unwrap_or(0);
+            let path_segment = pick(&URL_PATH_SEGMENTS, b);
+            let path_slug = u16::try_from(c & 0xFFFF).unwrap_or(0);
+            let _ = write!(
+                buf,
+                "https://{host_prefix}-{host_tag:04x}.example/{path_segment}/{path_slug:04x}"
+            );
+            None
+        }
+        FakeKind::Hostname => {
+            // RFC 2606 `.example` hostname derived from word `a`.
+            buf.clear();
+            let host_prefix = pick(&HOST_PREFIXES, a);
+            let host_tag = u16::try_from((a >> 16) & 0xFFFF).unwrap_or(0);
+            let _ = write!(buf, "{host_prefix}-{host_tag:04x}.example");
+            None
+        }
+        FakeKind::MacAddress => {
+            // Locally administered unicast IEEE 802 MAC-48 address (U/L=1, I/G=0).
+            buf.clear();
+            let b0 = (seed[0] & 0xFE) | 0x02;
+            let _ = write!(
+                buf,
+                "{b0:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                seed[1], seed[2], seed[3], seed[4], seed[5],
+            );
             None
         }
         FakeKind::Uuid => {
@@ -855,6 +901,100 @@ mod new_fake_kind_tests {
             // Country: ISO country name from table
             let country = render(FakeKind::Country, &seed);
             assert!(COUNTRIES.contains(&country.as_str()), "country={country}");
+        }
+    }
+
+    #[test]
+    fn network_fake_kinds_are_format_valid_and_deterministic() {
+        let key = SecretBytes::new(vec![0x42; 32]);
+        let prefix = FramedHmacPrefix::new(&key, DOMAIN_FAKE)
+            .with_part(EntityType::Patient.domain_tag().as_bytes())
+            .with_part(ENTITY_KEY_PRESENT_TAG);
+        for i in 0..200_u32 {
+            let entity = format!("device-{i}");
+            let seed = prefix.finalize_with(&[entity.as_bytes(), b"col"]);
+
+            // Hostname: RFC 2606 `.example` hostname
+            let host = render(FakeKind::Hostname, &seed);
+            assert_eq!(host, render(FakeKind::Hostname, &seed));
+            assert!(host.ends_with(".example"), "host={host}");
+            let label = host.strip_suffix(".example").expect("example suffix");
+            let (host_prefix, host_hex) = label.split_once('-').expect("host prefix-hex");
+            assert!(HOST_PREFIXES.contains(&host_prefix), "host={host}");
+            assert_eq!(host_hex.len(), 4, "host={host}");
+            assert!(
+                host_hex
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+                "host={host}"
+            );
+
+            // Url: RFC 2606 `.example` HTTPS URL
+            let url = render(FakeKind::Url, &seed);
+            assert_eq!(url, render(FakeKind::Url, &seed));
+            let without_scheme = url.strip_prefix("https://").expect("https scheme");
+            let (url_host, url_path) = without_scheme.split_once('/').expect("url host/path");
+            assert!(url_host.ends_with(".example"), "url={url}");
+            let (segment, slug) = url_path.split_once('/').expect("url path segment/slug");
+            assert!(URL_PATH_SEGMENTS.contains(&segment), "url={url}");
+            assert_eq!(slug.len(), 4, "url={url}");
+            assert!(
+                slug.bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+                "url={url}"
+            );
+
+            // MacAddress: locally administered unicast lowercase colon-separated hex
+            let mac = render(FakeKind::MacAddress, &seed);
+            assert_eq!(mac, render(FakeKind::MacAddress, &seed));
+            assert_eq!(mac.len(), 17, "mac={mac}");
+            let octets: Vec<&str> = mac.split(':').collect();
+            assert_eq!(octets.len(), 6, "mac={mac}");
+            for octet in &octets {
+                assert_eq!(octet.len(), 2, "mac={mac}");
+                assert!(
+                    octet
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+                    "mac={mac}"
+                );
+            }
+            let first_octet = u8::from_str_radix(octets[0], 16).expect("first octet hex");
+            assert_eq!(first_octet & 0x01, 0, "mac must be unicast: {mac}");
+            assert_eq!(
+                first_octet & 0x02,
+                0x02,
+                "mac must be locally administered: {mac}"
+            );
+        }
+    }
+
+    #[test]
+    fn linked_hostname_and_url_share_host_label() {
+        let key = SecretBytes::new(vec![0x73; 32]);
+        for i in 0..50_u32 {
+            let entity = format!("device-{i}");
+            let linked_host = generate_fake_opt(
+                FakeKind::Hostname,
+                &EntityType::Patient,
+                Some(&entity),
+                "hostname",
+                Some("device_identity"),
+                &key,
+            );
+            let linked_url = generate_fake_opt(
+                FakeKind::Url,
+                &EntityType::Patient,
+                Some(&entity),
+                "webhook_url",
+                Some("device_identity"),
+                &key,
+            );
+            let expected_prefix = format!("https://{linked_host}/");
+            assert!(
+                linked_url.starts_with(&expected_prefix),
+                "linked url {linked_url} should share host {linked_host}"
+            );
         }
     }
 

@@ -253,9 +253,10 @@ server:
   # ignored by unbak-server (07-security.md target: 7 days).
   sampleRetentionDays: 7
 
-  # Reserved / not yet wired: unbak-server currently serves /healthz,
-  # /api/events/ws, and /api/* only (no /metrics route exists yet, and
-  # UNBAK_METRICS_ENABLED is ignored).
+  # Reserved / not yet wired in the chart: unbak-server serves Prometheus
+  # /metrics on a dedicated scrape listener configured via --metrics-bind or
+  # UNBAK_METRICS_BIND (disabled by default). UNBAK_METRICS_ENABLED is still
+  # ignored today.
   metrics:
     enabled: true
     path: "/metrics"
@@ -649,11 +650,12 @@ networkPolicy:
 # ------------------------------------------------------------------------------
 # Observability: Prometheus ServiceMonitor & OpenTelemetry Tracing (Planned)
 # ------------------------------------------------------------------------------
-# Reserved / not yet wired: unbak-server does not yet expose /metrics
-# (servicemonitor.yaml scrapes will return 404 until /metrics is implemented).
+# Reserved / not yet wired: unbak-server serves /metrics only on a dedicated
+# --metrics-bind / UNBAK_METRICS_BIND listener (not on the API port). Leave
+# enabled: false until the chart exposes that dedicated metrics port.
 serviceMonitor:
-  # Enable only after /metrics is implemented in unbak-server and the Prometheus
-  # Operator CRD (monitoring.coreos.com/v1) is installed.
+  # Enable only after wiring --metrics-bind in the chart and installing the
+  # Prometheus Operator CRD (monitoring.coreos.com/v1).
   enabled: false
   # Optional namespace override for the ServiceMonitor resource.
   namespace: ""

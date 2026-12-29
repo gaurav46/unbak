@@ -34,7 +34,7 @@ use arrow_schema::{DataType, Field, Schema};
 #[cfg(any(test, feature = "test-support"))]
 use arrow_select::filter::filter_record_batch;
 use async_trait::async_trait;
-use futures::{Stream, StreamExt, stream};
+use futures::{FutureExt, Stream, StreamExt, stream};
 use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock, mpsc};
 use tokio_util::sync::CancellationToken;
 use unbak_core::channel::{
@@ -856,14 +856,49 @@ impl PostgresSource {
             slot_lag_warning_emitted,
         };
 
-        let decoder = WalCdcBatchDecoder::new(
-            table.clone(),
+        let stream_out = self.build_wal_cdc_stream(
+            ctx,
+            table,
             &projected_schema,
             &table_meta.primary_key,
+            snapshot_stream,
+            cdc_schema,
+            snapshot_lsn,
+            wal_stream,
+            target_lsn,
+        );
+        Ok((stream_out, summary))
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn build_wal_cdc_stream(
+        &self,
+        ctx: &Ctx,
+        table: &TableId,
+        projected_schema: &arrow_schema::SchemaRef,
+        primary_key: &[String],
+        snapshot_stream: Option<SendableBatchStream>,
+        cdc_schema: Arc<Schema>,
+        snapshot_lsn: u64,
+        wal_stream: PgWalByteStream,
+        target_lsn: u64,
+    ) -> SendableBatchStream {
+        let channel_cap = self.config.channel_capacity.max(1);
+        let msg_channel_cap = compute_chunk_channel_capacity(channel_cap);
+        let effective_batch_bytes = compute_effective_batch_bytes(
             self.config.target_batch_bytes,
+            ctx.budget(),
+            channel_cap,
+            msg_channel_cap,
+        );
+        let decoder = WalCdcBatchDecoder::new(
+            table.clone(),
+            projected_schema,
+            primary_key,
+            effective_batch_bytes,
             Arc::clone(ctx.budget()),
         );
-        let stream_out = spawn_wal_cdc_stream(
+        spawn_wal_cdc_stream(
             WalCdcStreamConfig {
                 snapshot_stream,
                 cdc_schema,
@@ -871,12 +906,14 @@ impl PostgresSource {
                 wal_stream,
                 target_lsn,
                 decoder,
+                budget: Arc::clone(ctx.budget()),
                 tracker: ctx.checkpoint_tracker().cloned(),
+                raw_chunk_target_bytes: effective_batch_bytes.min(64 * 1024),
             },
-            self.config.channel_capacity.max(1),
+            channel_cap,
+            msg_channel_cap,
             ctx.cancel().clone(),
-        );
-        Ok((stream_out, summary))
+        )
     }
 
     async fn open_wal_initial_snapshot(
@@ -937,15 +974,52 @@ struct WalCdcStreamConfig {
     wal_stream: PgWalByteStream,
     target_lsn: u64,
     decoder: WalCdcBatchDecoder,
+    budget: Arc<ByteBudget>,
     tracker: Option<Arc<CheckpointTracker>>,
+    raw_chunk_target_bytes: usize,
+}
+
+fn map_wal_blocking_join_error(err: &tokio::task::JoinError) -> CoreError {
+    let detail = if err.is_panic() {
+        "blocking WAL CDC decode task panicked".to_owned()
+    } else {
+        "blocking WAL CDC decode task aborted".to_owned()
+    };
+    CoreError::from(PgSourceError::BackendTransient {
+        context: "wal_cdc_decode",
+        detail,
+    })
+}
+
+async fn send_wal_batch(
+    batch: RecordBatch,
+    lsn: u64,
+    tracker: Option<&Arc<CheckpointTracker>>,
+    budget: &ByteBudget,
+    cancel: &CancellationToken,
+    tx: &mpsc::Sender<CoreResult<(RecordBatch, BudgetPermit)>>,
+) -> CoreResult<SendOutcome> {
+    let slot = match reserve_cancellable(tx, cancel).await {
+        ReserveOutcome::Permit(permit) => permit,
+        ReserveOutcome::Closed => return Ok(SendOutcome::Closed),
+        ReserveOutcome::Cancelled => return Ok(SendOutcome::Cancelled),
+    };
+    let batch_bytes = batch.get_array_memory_size().max(1);
+    let batch_permit = budget.acquire_cancellable(batch_bytes, cancel).await?;
+    if let Some(t) = tracker {
+        t.record_source_batch_cursor(CheckpointCursor::PgWalLsn { lsn: lsn.max(1) });
+    }
+    slot.send(Ok((batch, batch_permit)));
+    Ok(SendOutcome::Sent)
 }
 
 fn spawn_wal_cdc_stream(
     cfg: WalCdcStreamConfig,
     channel_capacity: usize,
+    msg_channel_capacity: usize,
     cancel: CancellationToken,
 ) -> SendableBatchStream {
-    let (tx, rx) = mpsc::channel::<CoreResult<RecordBatch>>(channel_capacity);
+    let (tx, rx) = mpsc::channel::<CoreResult<(RecordBatch, BudgetPermit)>>(channel_capacity);
     let task_cancel = cancel.child_token();
     let cancel_for_task = task_cancel.clone();
     let task_guard = AbortOnDrop::with_cancel(
@@ -957,7 +1031,10 @@ fn spawn_wal_cdc_stream(
                 wal_stream: cfg.wal_stream,
                 target_lsn: cfg.target_lsn,
                 decoder: cfg.decoder,
+                budget: cfg.budget,
                 tracker: cfg.tracker,
+                msg_channel_capacity,
+                raw_chunk_target_bytes: cfg.raw_chunk_target_bytes,
                 tx,
                 cancel: cancel_for_task,
             }
@@ -967,17 +1044,30 @@ fn spawn_wal_cdc_stream(
     );
 
     let stream_out = stream::unfold(
-        (rx, Some(task_guard), cancel),
-        |(mut rx, mut guard, cancel)| async move {
+        (rx, None::<BudgetPermit>, Some(task_guard), cancel, false),
+        |(mut rx, prev_permit, mut guard, cancel, terminated)| async move {
+            // Release the previous batch's ByteBudget permit before awaiting the next batch.
+            drop(prev_permit);
+            if terminated {
+                return None;
+            }
             match recv_cancellable(&mut rx, &cancel).await {
-                RecvOutcome::Item(item) => Some((item, (rx, guard, cancel))),
+                RecvOutcome::Item(Ok((batch, permit))) => {
+                    Some((Ok(batch), (rx, Some(permit), guard, cancel, false)))
+                }
+                RecvOutcome::Item(Err(err)) => {
+                    drop(guard.take());
+                    Some((Err(err), (rx, None, None, cancel, true)))
+                }
                 RecvOutcome::Closed => {
                     drop(guard.take());
                     None
                 }
                 RecvOutcome::Cancelled => {
                     drop(guard.take());
-                    Some((Err(CoreError::Cancelled), (rx, guard, cancel)))
+                    rx.close();
+                    while rx.try_recv().is_ok() {}
+                    Some((Err(CoreError::Cancelled), (rx, None, None, cancel, true)))
                 }
             }
         },
@@ -992,8 +1082,11 @@ struct WalCdcStreamTask {
     wal_stream: PgWalByteStream,
     target_lsn: u64,
     decoder: WalCdcBatchDecoder,
+    budget: Arc<ByteBudget>,
     tracker: Option<Arc<CheckpointTracker>>,
-    tx: mpsc::Sender<CoreResult<RecordBatch>>,
+    msg_channel_capacity: usize,
+    raw_chunk_target_bytes: usize,
+    tx: mpsc::Sender<CoreResult<(RecordBatch, BudgetPermit)>>,
     cancel: CancellationToken,
 }
 
@@ -1006,10 +1099,14 @@ impl WalCdcStreamTask {
     }
 
     async fn stream_snapshot(&mut self) -> bool {
-        let Some(ref mut snap) = self.snapshot_stream else {
+        let Some(mut snap) = self.snapshot_stream.take() else {
             return true;
         };
-        while let Some(item) = snap.next().await {
+        while let Some(item) = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => return false,
+            item = snap.next() => item,
+        } {
             if self.cancel.is_cancelled() {
                 return false;
             }
@@ -1020,85 +1117,389 @@ impl WalCdcStreamTask {
                     return false;
                 }
             };
-            let cdc_batch = match attach_cdc_metadata_columns(
-                &batch,
-                &self.cdc_schema,
-                self.snapshot_lsn,
-                false,
-            ) {
-                Ok(cdc_batch) => cdc_batch,
-                Err(err) => {
+            let cdc_schema = Arc::clone(&self.cdc_schema);
+            let snapshot_lsn = self.snapshot_lsn;
+            let attach_res = tokio::task::spawn_blocking(move || {
+                attach_cdc_metadata_columns(&batch, &cdc_schema, snapshot_lsn, false)
+            })
+            .await;
+            let cdc_batch = match attach_res {
+                Ok(Ok(cdc_batch)) => cdc_batch,
+                Ok(Err(err)) => {
                     let _ =
                         send_cancellable(&self.tx, &self.cancel, Err(CoreError::from(err))).await;
                     return false;
                 }
+                Err(join_err) => {
+                    let _ = send_cancellable(
+                        &self.tx,
+                        &self.cancel,
+                        Err(map_wal_blocking_join_error(&join_err)),
+                    )
+                    .await;
+                    return false;
+                }
             };
-            if let Some(ref t) = self.tracker {
-                t.record_source_batch_cursor(CheckpointCursor::PgWalLsn {
-                    lsn: self.snapshot_lsn,
-                });
-            }
-            if send_cancellable(&self.tx, &self.cancel, Ok(cdc_batch)).await != SendOutcome::Sent {
-                return false;
+            match send_wal_batch(
+                cdc_batch,
+                self.snapshot_lsn,
+                self.tracker.as_ref(),
+                &self.budget,
+                &self.cancel,
+                &self.tx,
+            )
+            .await
+            {
+                Ok(SendOutcome::Sent) => {}
+                Ok(SendOutcome::Closed | SendOutcome::Cancelled) => return false,
+                Err(err) => {
+                    let _ = send_cancellable(&self.tx, &self.cancel, Err(err)).await;
+                    return false;
+                }
             }
         }
         true
     }
 
-    async fn stream_wal_changes(mut self) {
-        while let Some(item) = self.wal_stream.next().await {
-            if self.cancel.is_cancelled() {
-                return;
-            }
-            let msg = match item {
-                Ok(m) => m,
-                Err(err) => {
-                    let _ =
-                        send_cancellable(&self.tx, &self.cancel, Err(CoreError::from(err))).await;
-                    return;
-                }
-            };
-            if msg.lsn > self.target_lsn {
-                break;
-            }
-            match self.decoder.push_message(&msg, &self.cancel).await {
-                Ok(batches) => {
-                    for (batch, max_lsn) in batches {
-                        if let Some(ref t) = self.tracker {
-                            t.record_source_batch_cursor(CheckpointCursor::PgWalLsn {
-                                lsn: max_lsn.max(1),
-                            });
-                        }
-                        if send_cancellable(&self.tx, &self.cancel, Ok(batch)).await
-                            != SendOutcome::Sent
-                        {
-                            return;
-                        }
-                    }
-                }
-                Err(err) => {
-                    let _ =
-                        send_cancellable(&self.tx, &self.cancel, Err(CoreError::from(err))).await;
-                    return;
-                }
-            }
+    async fn stream_wal_changes(self) {
+        let res = run_wal_stream_decoder(
+            self.wal_stream,
+            self.target_lsn,
+            self.decoder,
+            Arc::clone(&self.budget),
+            self.tracker,
+            &self.cancel,
+            self.tx.clone(),
+            self.msg_channel_capacity,
+            self.raw_chunk_target_bytes,
+        )
+        .await;
+        if let Err(err) = res {
+            let _ = send_cancellable(&self.tx, &self.cancel, Err(err)).await;
         }
+    }
+}
 
-        match self.decoder.finish() {
-            Ok(Some((batch, max_lsn))) => {
-                if let Some(ref t) = self.tracker {
-                    t.record_source_batch_cursor(CheckpointCursor::PgWalLsn {
-                        lsn: max_lsn.max(1),
-                    });
+fn run_blocking_wal_worker(
+    handle: &tokio::runtime::Handle,
+    mut decoder: WalCdcBatchDecoder,
+    mut msg_rx: mpsc::Receiver<(Vec<PgWalMessage>, BudgetPermit)>,
+    budget: &ByteBudget,
+    tracker: Option<&Arc<CheckpointTracker>>,
+    cancel: &CancellationToken,
+    tx: &mpsc::Sender<CoreResult<(RecordBatch, BudgetPermit)>>,
+) -> CoreResult<()> {
+    let mut closed = false;
+    while !closed {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        let (msgs, permit) = match msg_rx.try_recv() {
+            Ok(item) => item,
+            Err(mpsc::error::TryRecvError::Empty) => {
+                match handle.block_on(recv_cancellable(&mut msg_rx, cancel)) {
+                    RecvOutcome::Item(item) => item,
+                    RecvOutcome::Closed => break,
+                    RecvOutcome::Cancelled => return Err(CoreError::Cancelled),
                 }
-                let _ = send_cancellable(&self.tx, &self.cancel, Ok(batch)).await;
             }
-            Ok(None) => {}
-            Err(err) => {
-                let _ = send_cancellable(&self.tx, &self.cancel, Err(CoreError::from(err))).await;
+            Err(mpsc::error::TryRecvError::Disconnected) => break,
+        };
+
+        let mut remaining_bytes: usize = msgs
+            .iter()
+            .map(|m| m.payload.len().max(1))
+            .fold(0usize, usize::saturating_add);
+        let mut chunk_permit = Some(permit);
+        for msg in msgs {
+            let msg_bytes = msg.payload.len().max(1);
+            remaining_bytes = remaining_bytes.saturating_sub(msg_bytes);
+            let msg_permit = if let Some(ref mut cp) = chunk_permit {
+                if cp.bytes() > msg_bytes {
+                    Some(cp.split(msg_bytes)?)
+                } else {
+                    chunk_permit.take()
+                }
+            } else {
+                None
+            };
+
+            let keep_going = decoder.push_message_blocking(
+                handle,
+                msg,
+                msg_permit,
+                &mut chunk_permit,
+                remaining_bytes,
+                cancel,
+                |batch, lsn| match handle
+                    .block_on(send_wal_batch(batch, lsn, tracker, budget, cancel, tx))?
+                {
+                    SendOutcome::Sent => Ok(true),
+                    SendOutcome::Closed => Ok(false),
+                    SendOutcome::Cancelled => Err(CoreError::Cancelled),
+                },
+            )?;
+            if !keep_going {
+                closed = true;
+                break;
             }
         }
     }
+
+    drop(msg_rx);
+    if closed {
+        return Ok(());
+    }
+    if cancel.is_cancelled() {
+        return Err(CoreError::Cancelled);
+    }
+
+    if let Some((batch, max_lsn)) = decoder.finish().map_err(CoreError::from)? {
+        match handle.block_on(send_wal_batch(batch, max_lsn, tracker, budget, cancel, tx))? {
+            SendOutcome::Sent | SendOutcome::Closed => {}
+            SendOutcome::Cancelled => return Err(CoreError::Cancelled),
+        }
+    }
+    Ok(())
+}
+
+struct WalChunkPoll {
+    msgs: Vec<PgWalMessage>,
+    chunk_bytes: usize,
+    stream_eof: bool,
+    deferred_err: Option<CoreError>,
+    overflow_msg: Option<PgWalMessage>,
+}
+
+fn check_wal_msg_budget(msg: &PgWalMessage, budget: &ByteBudget) -> CoreResult<()> {
+    let bytes = msg.payload.len().max(1);
+    if bytes > budget.capacity() {
+        return Err(CoreError::BudgetExceeded {
+            requested: bytes,
+            capacity: budget.capacity(),
+        });
+    }
+    Ok(())
+}
+
+fn collect_ready_wal_messages(
+    wal_stream: &mut PgWalByteStream,
+    first_msg: PgWalMessage,
+    target_lsn: u64,
+    raw_chunk_target_bytes: usize,
+    budget: &ByteBudget,
+    cancel: &CancellationToken,
+) -> CoreResult<WalChunkPoll> {
+    check_wal_msg_budget(&first_msg, budget)?;
+    let mut chunk_bytes = first_msg.payload.len().max(1);
+    let mut msgs = vec![first_msg];
+    let mut stream_eof = false;
+    let mut deferred_err = None;
+    let mut overflow_msg = None;
+
+    while chunk_bytes < raw_chunk_target_bytes && !cancel.is_cancelled() {
+        let Some(next_item) = wal_stream.next().now_or_never() else {
+            break;
+        };
+        match next_item {
+            None => {
+                stream_eof = true;
+                break;
+            }
+            Some(Err(err)) => {
+                deferred_err = Some(CoreError::from(err));
+                break;
+            }
+            Some(Ok(next_msg)) => {
+                if next_msg.lsn > target_lsn {
+                    stream_eof = true;
+                    break;
+                }
+                let next_bytes = next_msg.payload.len().max(1);
+                if chunk_bytes.saturating_add(next_bytes) > raw_chunk_target_bytes {
+                    overflow_msg = Some(next_msg);
+                    break;
+                }
+                chunk_bytes = chunk_bytes.saturating_add(next_bytes);
+                msgs.push(next_msg);
+            }
+        }
+    }
+
+    Ok(WalChunkPoll {
+        msgs,
+        chunk_bytes,
+        stream_eof,
+        deferred_err,
+        overflow_msg,
+    })
+}
+
+async fn collect_wal_chunk_with_permit(
+    wal_stream: &mut PgWalByteStream,
+    first_msg: PgWalMessage,
+    target_lsn: u64,
+    raw_chunk_target_bytes: usize,
+    budget: &ByteBudget,
+    cancel: &CancellationToken,
+) -> CoreResult<(WalChunkPoll, BudgetPermit)> {
+    let polled = collect_ready_wal_messages(
+        wal_stream,
+        first_msg,
+        target_lsn,
+        raw_chunk_target_bytes,
+        budget,
+        cancel,
+    )?;
+    let chunk_permit = match budget.try_acquire(polled.chunk_bytes)? {
+        Some(permit) => permit,
+        None => {
+            budget
+                .acquire_cancellable(polled.chunk_bytes, cancel)
+                .await?
+        }
+    };
+    Ok((polled, chunk_permit))
+}
+
+enum FeederNext {
+    Message(PgWalMessage),
+    Stop,
+    Error(CoreError),
+}
+
+async fn next_wal_feeder_message(
+    wal_stream: &mut PgWalByteStream,
+    pending_msg: &mut Option<PgWalMessage>,
+    msg_tx: &mpsc::Sender<(Vec<PgWalMessage>, BudgetPermit)>,
+    cancel: &CancellationToken,
+) -> FeederNext {
+    if let Some(m) = pending_msg.take() {
+        return FeederNext::Message(m);
+    }
+    let next_msg = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return FeederNext::Error(CoreError::Cancelled),
+        () = msg_tx.closed() => return FeederNext::Stop,
+        item = wal_stream.next() => item,
+    };
+    match next_msg {
+        None => FeederNext::Stop,
+        Some(Ok(m)) => FeederNext::Message(m),
+        Some(Err(err)) => FeederNext::Error(CoreError::from(err)),
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+async fn run_wal_stream_decoder(
+    mut wal_stream: PgWalByteStream,
+    target_lsn: u64,
+    decoder: WalCdcBatchDecoder,
+    budget: Arc<ByteBudget>,
+    tracker: Option<Arc<CheckpointTracker>>,
+    cancel: &CancellationToken,
+    tx: mpsc::Sender<CoreResult<(RecordBatch, BudgetPermit)>>,
+    msg_channel_cap: usize,
+    raw_chunk_target_bytes: usize,
+) -> CoreResult<()> {
+    let (msg_tx, msg_rx) = mpsc::channel::<(Vec<PgWalMessage>, BudgetPermit)>(msg_channel_cap);
+    let worker_cancel = cancel.child_token();
+    let handle = tokio::runtime::Handle::current();
+
+    let worker_budget = Arc::clone(&budget);
+    let worker_cancel_for_task = worker_cancel.clone();
+    let worker_handle = tokio::task::spawn_blocking(move || {
+        run_blocking_wal_worker(
+            &handle,
+            decoder,
+            msg_rx,
+            &worker_budget,
+            tracker.as_ref(),
+            &worker_cancel_for_task,
+            &tx,
+        )
+    });
+
+    let mut feeder_err: Option<CoreError> = None;
+    let mut pending_msg: Option<PgWalMessage> = None;
+    loop {
+        if cancel.is_cancelled() {
+            feeder_err = Some(CoreError::Cancelled);
+            break;
+        }
+        let slot = match msg_tx.try_reserve() {
+            Ok(permit) => permit,
+            Err(mpsc::error::TrySendError::Closed(())) => break,
+            Err(mpsc::error::TrySendError::Full(())) => {
+                match reserve_cancellable(&msg_tx, cancel).await {
+                    ReserveOutcome::Permit(permit) => permit,
+                    ReserveOutcome::Closed => break,
+                    ReserveOutcome::Cancelled => {
+                        feeder_err = Some(CoreError::Cancelled);
+                        break;
+                    }
+                }
+            }
+        };
+
+        let first_msg =
+            match next_wal_feeder_message(&mut wal_stream, &mut pending_msg, &msg_tx, cancel).await
+            {
+                FeederNext::Message(m) => m,
+                FeederNext::Stop => {
+                    drop(slot);
+                    break;
+                }
+                FeederNext::Error(err) => {
+                    drop(slot);
+                    feeder_err = Some(err);
+                    break;
+                }
+            };
+        if first_msg.lsn > target_lsn {
+            drop(slot);
+            break;
+        }
+        let polled = match collect_wal_chunk_with_permit(
+            &mut wal_stream,
+            first_msg,
+            target_lsn,
+            raw_chunk_target_bytes,
+            &budget,
+            cancel,
+        )
+        .await
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                drop(slot);
+                feeder_err = Some(err);
+                break;
+            }
+        };
+        let (polled, chunk_permit) = polled;
+        pending_msg = polled.overflow_msg;
+        slot.send((polled.msgs, chunk_permit));
+        if let Some(err) = polled.deferred_err {
+            feeder_err = Some(err);
+            break;
+        }
+        if polled.stream_eof {
+            break;
+        }
+    }
+
+    if let Some(err) = feeder_err {
+        worker_cancel.cancel();
+        drop(msg_tx);
+        let _ = worker_handle.await;
+        return Err(err);
+    }
+
+    drop(msg_tx);
+    worker_handle
+        .await
+        .map_err(|err| map_wal_blocking_join_error(&err))?
 }
 
 #[async_trait]

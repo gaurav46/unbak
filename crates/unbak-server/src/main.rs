@@ -20,8 +20,9 @@ use unbak_server::models::{Role, SmtpTlsMode, SystemStatusResponse};
 use unbak_server::notifications::{NotificationDispatcherConfig, spawn_notification_dispatcher};
 use unbak_server::{
     AppState, DEFAULT_SCHEDULER_TICK_INTERVAL, DEFAULT_WORKER_SWEEP_INTERVAL, EventHub,
-    InMemoryStore, MetadataStore, NewUser, ProbePolicy, build_router, dummy_password_hash_async,
-    normalize_console_origin, secret_string, spawn_scheduler, spawn_worker_fleet_sweeper,
+    InMemoryStore, MetadataStore, NewUser, ProbePolicy, ServerMetrics, build_metrics_router,
+    build_router, dummy_password_hash_async, normalize_console_origin, secret_string,
+    spawn_scheduler, spawn_worker_fleet_sweeper,
 };
 
 /// Default timeout for reading HTTP/1 request headers before closing stalled connections.
@@ -55,6 +56,12 @@ struct ServerArgs {
     /// Socket address to bind the HTTP API server on.
     #[arg(long, default_value = "127.0.0.1:8080")]
     bind: SocketAddr,
+
+    /// Optional socket address to bind the dedicated Prometheus `/metrics` scrape listener on
+    /// (e.g. `127.0.0.1:9464`). Falls back to `UNBAK_METRICS_BIND` when omitted. When unset, no
+    /// metrics port is opened.
+    #[arg(long)]
+    metrics_bind: Option<SocketAddr>,
 
     /// Explicit allowed CORS origins (repeatable; empty = same-origin only).
     #[arg(long = "cors-origin")]
@@ -189,6 +196,8 @@ struct BuiltApp {
     store: Arc<dyn MetadataStore>,
     events: EventHub,
     probe_policy: ProbePolicy,
+    metrics: ServerMetrics,
+    metrics_bind: Option<SocketAddr>,
     #[cfg(test)]
     public_url: Option<String>,
 }
@@ -198,6 +207,7 @@ struct StorageEnvPresence {
     database_url_set: bool,
     db_max_connections_set: bool,
     public_url: Option<std::ffi::OsString>,
+    metrics_bind: Option<std::ffi::OsString>,
 }
 
 impl StorageEnvPresence {
@@ -206,8 +216,47 @@ impl StorageEnvPresence {
             database_url_set: env_var_is_non_empty("DATABASE_URL"),
             db_max_connections_set: env_var_is_non_empty("UNBAK_DB_MAX_CONNECTIONS"),
             public_url: std::env::var_os("UNBAK_PUBLIC_URL"),
+            metrics_bind: std::env::var_os("UNBAK_METRICS_BIND"),
         }
     }
+}
+
+fn resolve_startup_metrics_bind(
+    bind: SocketAddr,
+    cli_metrics_bind: Option<SocketAddr>,
+    env_metrics_bind: Option<&std::ffi::OsStr>,
+) -> anyhow::Result<Option<SocketAddr>> {
+    let resolved = if let Some(addr) = cli_metrics_bind {
+        Some(addr)
+    } else if let Some(raw_os) = env_metrics_bind {
+        let raw = raw_os.to_str().ok_or_else(|| {
+            anyhow::anyhow!("invalid UNBAK_METRICS_BIND: value must be valid UTF-8")
+        })?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            let parsed: SocketAddr = trimmed.parse().with_context(|| {
+                format!(
+                    "invalid UNBAK_METRICS_BIND `{trimmed}`: expected a socket address (e.g. 127.0.0.1:9464)"
+                )
+            })?;
+            Some(parsed)
+        }
+    } else {
+        None
+    };
+
+    if let Some(metrics_addr) = resolved
+        && metrics_addr == bind
+        && metrics_addr.port() != 0
+    {
+        anyhow::bail!(
+            "--metrics-bind ({metrics_addr}) must not match --bind ({bind}); configure a separate port for Prometheus metrics"
+        );
+    }
+
+    Ok(resolved)
 }
 
 fn resolve_startup_public_url(
@@ -452,6 +501,11 @@ where
         args.public_url.as_deref(),
         env_presence.public_url.as_deref(),
     )?;
+    let resolved_metrics_bind = resolve_startup_metrics_bind(
+        args.bind,
+        args.metrics_bind,
+        env_presence.metrics_bind.as_deref(),
+    )?;
     let mut store = init_store()
         .context("failed to initialize metadata store KEK provider from UNBAK_KEK_FILE")?;
     if let Some(ref dir) = args.allowed_backup_dir {
@@ -625,6 +679,7 @@ where
             "DEV-ONLY: --probe-allow-loopback is enabled; control-plane pre-flight checks and outbound notification webhooks may target loopback addresses (127.0.0.0/8, ::1, localhost). Never enable this flag in production."
         );
     }
+    let metrics = ServerMetrics::new();
     let mut app_state = AppState::new(Arc::clone(&store_dyn))
         .with_argon2_limiter(argon2_limiter)
         .with_events(events.clone())
@@ -632,7 +687,8 @@ where
         .with_probe_policy(probe_policy)
         .with_storage_status(SystemStatusResponse::in_memory(
             env_presence.database_url_set,
-        ));
+        ))
+        .with_metrics(metrics.clone());
     if let Some(ref public_url) = resolved_public_url {
         app_state = app_state.with_public_url(public_url.clone());
     }
@@ -643,6 +699,8 @@ where
         store: store_dyn,
         events,
         probe_policy,
+        metrics,
+        metrics_bind: resolved_metrics_bind,
         #[cfg(test)]
         public_url: resolved_public_url,
     })
@@ -782,6 +840,34 @@ async fn main() -> anyhow::Result<()> {
     let args = ServerArgs::parse();
     let shutdown_token = CancellationToken::new();
     let built = build_app_components(&args, shutdown_token.clone()).await?;
+    let metrics_handle = if let Some(metrics_bind) = built.metrics_bind {
+        let metrics_listener = tokio::net::TcpListener::bind(metrics_bind)
+            .await
+            .with_context(|| {
+                format!("failed to bind unbak-server Prometheus metrics listener on {metrics_bind}")
+            })?;
+        let local_metrics_addr = metrics_listener.local_addr().unwrap_or(metrics_bind);
+        tracing::info!(
+            addr = %local_metrics_addr,
+            "unbak-server Prometheus metrics listener listening"
+        );
+        let metrics_router = build_metrics_router(built.metrics.clone(), Arc::clone(&built.store));
+        let metrics_shutdown = shutdown_token.clone();
+        let metrics_shutdown_wait = shutdown_token.clone().cancelled_owned();
+        Some(tokio::spawn(async move {
+            serve_listener_with_timeouts(
+                metrics_listener,
+                metrics_router,
+                metrics_shutdown,
+                metrics_shutdown_wait,
+                DEFAULT_HTTP1_HEADER_READ_TIMEOUT,
+            )
+            .await
+        }))
+    } else {
+        None
+    };
+
     let notification_rx = built.events.take_notification_receiver();
     let notification_handle = notification_rx.map(|rx| {
         spawn_notification_dispatcher(
@@ -812,6 +898,17 @@ async fn main() -> anyhow::Result<()> {
     )
     .await;
     shutdown_token.cancel();
+    if let Some(handle) = metrics_handle {
+        match handle.await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "Prometheus metrics listener exited with error");
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "Prometheus metrics listener task join failed");
+            }
+        }
+    }
     if let Err(err) = worker_sweep_handle.await {
         tracing::warn!(error = %err, "worker fleet sweeper task join failed");
     }
@@ -964,6 +1061,7 @@ mod tests {
     async fn build_app_rejects_programmatic_partial_bootstrap_args() {
         let make_base = || ServerArgs {
             bind: "127.0.0.1:0".parse().expect("addr"),
+            metrics_bind: None,
             cors_origins: Vec::new(),
             public_url: None,
             bootstrap_admin_user: None,
@@ -1677,6 +1775,7 @@ mod tests {
                 database_url_set: true,
                 db_max_connections_set: true,
                 public_url: None,
+                metrics_bind: None,
             },
         )
         .with_subscriber(subscriber)
@@ -2302,5 +2401,212 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn metrics_bind_flag_env_fallback_and_conflict_validation() {
+        let default_bind: SocketAddr = "127.0.0.1:8080".parse().expect("bind");
+
+        // Omitted CLI and env returns None.
+        assert_eq!(
+            resolve_startup_metrics_bind(default_bind, None, None).expect("none"),
+            None
+        );
+
+        // Blank env var is treated as unset.
+        assert_eq!(
+            resolve_startup_metrics_bind(default_bind, None, Some(std::ffi::OsStr::new("   ")))
+                .expect("blank"),
+            None
+        );
+
+        // Valid env fallback parses cleanly.
+        let env_addr: SocketAddr = "127.0.0.1:9464".parse().expect("addr");
+        assert_eq!(
+            resolve_startup_metrics_bind(
+                default_bind,
+                None,
+                Some(std::ffi::OsStr::new("127.0.0.1:9464"))
+            )
+            .expect("env"),
+            Some(env_addr)
+        );
+
+        // CLI flag takes precedence over env var.
+        let cli_addr: SocketAddr = "127.0.0.1:9465".parse().expect("cli");
+        assert_eq!(
+            resolve_startup_metrics_bind(
+                default_bind,
+                Some(cli_addr),
+                Some(std::ffi::OsStr::new("127.0.0.1:9464"))
+            )
+            .expect("cli precedence"),
+            Some(cli_addr)
+        );
+
+        // Invalid env address errors cleanly.
+        let bad_env = resolve_startup_metrics_bind(
+            default_bind,
+            None,
+            Some(std::ffi::OsStr::new("not-a-socket-addr")),
+        );
+        assert!(bad_env.is_err());
+
+        // Conflicting --bind and --metrics-bind is rejected.
+        let conflict = resolve_startup_metrics_bind(default_bind, Some(default_bind), None);
+        assert!(conflict.is_err());
+        let err_msg = conflict.expect_err("conflict").to_string();
+        assert!(
+            err_msg.contains("--metrics-bind") && err_msg.contains("--bind"),
+            "unexpected conflict error: {err_msg}"
+        );
+
+        // Ephemeral 127.0.0.1:0 on both bind and metrics-bind is allowed.
+        let ephemeral: SocketAddr = "127.0.0.1:0".parse().expect("ephemeral");
+        assert_eq!(
+            resolve_startup_metrics_bind(ephemeral, Some(ephemeral), None).expect("ephemeral"),
+            Some(ephemeral)
+        );
+    }
+
+    #[tokio::test]
+    async fn metrics_listener_serves_prometheus_text_with_http_and_worker_metrics() {
+        let args = ServerArgs::try_parse_from([
+            "unbak-server",
+            "--bind",
+            "127.0.0.1:0",
+            "--metrics-bind",
+            "127.0.0.1:0",
+        ])
+        .expect("parse args");
+        let shutdown_token = CancellationToken::new();
+        let built = build_app_components_with_store_init_and_env(
+            &args,
+            shutdown_token.clone(),
+            || Ok(InMemoryStore::new()),
+            StorageEnvPresence::default(),
+        )
+        .await
+        .expect("build app");
+        assert_eq!(
+            built.metrics_bind,
+            Some("127.0.0.1:0".parse().expect("addr"))
+        );
+
+        // Register one active worker so fleet gauges are non-zero on scrape.
+        let _ = built
+            .store
+            .record_worker_activity(
+                "worker-metrics-1",
+                unbak_server::models::WorkerActivityKind::Idle,
+                None,
+                jiff::Timestamp::now(),
+            )
+            .await
+            .expect("record worker activity");
+
+        let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind api");
+        let api_addr = api_listener.local_addr().expect("api addr");
+
+        let metrics_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind metrics");
+        let metrics_addr = metrics_listener.local_addr().expect("metrics addr");
+
+        let metrics_router = build_metrics_router(built.metrics.clone(), Arc::clone(&built.store));
+
+        let api_handle = tokio::spawn(serve_listener_with_timeouts(
+            api_listener,
+            built.router,
+            shutdown_token.clone(),
+            shutdown_token.clone().cancelled_owned(),
+            DEFAULT_HTTP1_HEADER_READ_TIMEOUT,
+        ));
+        let metrics_handle = tokio::spawn(serve_listener_with_timeouts(
+            metrics_listener,
+            metrics_router,
+            shutdown_token.clone(),
+            shutdown_token.clone().cancelled_owned(),
+            DEFAULT_HTTP1_HEADER_READ_TIMEOUT,
+        ));
+
+        let client = reqwest::Client::new();
+
+        // Hit a matched route (/healthz) and an unmatched 404 route on the API listener.
+        let health_resp = client
+            .get(format!("http://{api_addr}/healthz"))
+            .send()
+            .await
+            .expect("GET /healthz");
+        assert_eq!(health_resp.status(), reqwest::StatusCode::OK);
+
+        let not_found_resp = client
+            .get(format!("http://{api_addr}/no-such-route-12345"))
+            .send()
+            .await
+            .expect("GET /no-such-route-12345");
+        assert_eq!(not_found_resp.status(), reqwest::StatusCode::NOT_FOUND);
+
+        // Scrape the dedicated metrics listener.
+        let metrics_resp = client
+            .get(format!("http://{metrics_addr}/metrics"))
+            .send()
+            .await
+            .expect("GET /metrics");
+        assert_eq!(metrics_resp.status(), reqwest::StatusCode::OK);
+        let content_type = metrics_resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert_eq!(content_type, unbak_server::PROMETHEUS_CONTENT_TYPE);
+        let body = metrics_resp.text().await.expect("metrics body");
+
+        assert!(
+            body.contains(
+                "unbak_http_requests_total{method=\"GET\",path=\"/healthz\",status=\"200\"} 1"
+            ),
+            "expected /healthz counter in metrics output:\n{body}"
+        );
+        assert!(
+            body.contains(
+                "unbak_http_requests_total{method=\"GET\",path=\"unmatched\",status=\"404\"} 1"
+            ),
+            "expected unmatched 404 counter in metrics output:\n{body}"
+        );
+        assert!(
+            !body.contains("/no-such-route-12345"),
+            "raw 404 URL must not appear in metrics labels:\n{body}"
+        );
+        assert!(
+            body.contains(
+                "unbak_http_request_duration_seconds_count{method=\"GET\",path=\"/healthz\",status=\"200\"} 1"
+            ),
+            "expected latency histogram count in metrics output:\n{body}"
+        );
+        assert!(
+            body.contains("unbak_server_build_info{version=\""),
+            "expected build info in metrics output:\n{body}"
+        );
+        assert!(
+            body.contains("unbak_workers_active 1"),
+            "expected active worker gauge in metrics output:\n{body}"
+        );
+        assert!(
+            body.contains("unbak_workers_stale 0"),
+            "expected stale worker gauge in metrics output:\n{body}"
+        );
+
+        shutdown_token.cancel();
+        api_handle
+            .await
+            .expect("join api")
+            .expect("api clean shutdown");
+        metrics_handle
+            .await
+            .expect("join metrics")
+            .expect("metrics clean shutdown");
     }
 }

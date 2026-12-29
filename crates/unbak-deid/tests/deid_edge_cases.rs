@@ -307,6 +307,16 @@ fn fake_covers_all_kinds_large_utf8_nulls_and_unsupported_type() {
         FakeKind::Mrn,
         FakeKind::City,
         FakeKind::Company,
+        FakeKind::Ssn,
+        FakeKind::CreditCard,
+        FakeKind::IpAddress,
+        FakeKind::Url,
+        FakeKind::Hostname,
+        FakeKind::MacAddress,
+        FakeKind::Uuid,
+        FakeKind::State,
+        FakeKind::Zip,
+        FakeKind::Country,
     ] {
         let v = generate_fake(kind, &ent, "pat-99", "col", &key);
         assert!(!v.is_empty());

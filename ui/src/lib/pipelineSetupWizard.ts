@@ -236,6 +236,32 @@ export function tableKey(schemaName: string, tableName: string): string {
   return `${schemaName}.${tableName}`;
 }
 
+/**
+ * Returns true when a discovered catalog table has at least one supported column
+ * (a column without `unsupported_reason`) that can be allow-listed in a policy draft.
+ */
+export function isTableEligibleForPolicyDraft(table: CatalogTable): boolean {
+  return table.columns.some((col) => !col.unsupported_reason);
+}
+
+/**
+ * Filter discovered catalog tables to only those eligible for a deny-by-default policy draft
+ * (at least one column without `unsupported_reason`).
+ */
+export function getEligibleCatalogTables(tables: readonly CatalogTable[]): CatalogTable[] {
+  return tables.filter(isTableEligibleForPolicyDraft);
+}
+
+/**
+ * Verify that a built policy definition satisfies server-side deny-by-default requirements:
+ * at least one table, and at least one allow-listed column on every table.
+ */
+export function isValidPolicyDraftDefinition(definition: PolicyDefinition): boolean {
+  return (
+    definition.tables.length > 0 && definition.tables.every((table) => table.columns.length > 0)
+  );
+}
+
 const CLASSIFICATION_LABEL_SEVERITY: Record<ClassificationLabel, number> = {
   secret: 5,
   free_text_possible_phi: 4,
@@ -265,7 +291,8 @@ function resolveDefaultColumnAction(
 /**
  * Build a deny-by-default {@link PolicyDefinition} containing only the explicitly selected
  * catalog tables, automatically applying lower-env safe de-identification actions for detected
- * PHI/secret columns.
+ * PHI/secret columns. Tables with zero supported columns are omitted so the definition never
+ * emits `columns: []`.
  */
 export function buildDenyByDefaultPolicyDefinition(input: {
   tables: readonly CatalogTable[];
@@ -305,6 +332,8 @@ export function buildDenyByDefaultPolicyDefinition(input: {
           action,
         };
       });
+
+    if (columns.length === 0) continue;
 
     policyTables.push({
       schema_name: table.schema_name,
