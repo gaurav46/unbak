@@ -696,6 +696,7 @@ export function CustomRulePacksPanel({
                           <div className="flex items-center gap-2 shrink-0">
                             <button
                               type="button"
+                              aria-label={`Retry update for ${pack.name}`}
                               aria-disabled={isToggling || undefined}
                               aria-busy={isToggling || undefined}
                               onClick={(event) => {

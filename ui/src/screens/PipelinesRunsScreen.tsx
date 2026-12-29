@@ -2723,6 +2723,15 @@ const PipelineCard = memo(function PipelineCard({
                         onOpenHistory={() => onToggleStatusPanel(pipe.id)}
                       />
                     </div>
+                    <LiveStatusRegion
+                      variant="inline"
+                      className="sr-only"
+                      message={
+                        pipe.pending_freshness_discovery_job_id
+                          ? `Pre-run freshness check queued for ${pipe.name} (limit ${formatFreshnessLimitCompact(pipe.pre_run_freshness_limit_secs)}). The scheduled run will start automatically once the schema scan completes.`
+                          : null
+                      }
+                    />
                     {pipe.pending_freshness_discovery_job_id && (
                       <PendingFreshnessBanner
                         pipelineId={pipe.id}
@@ -3422,6 +3431,7 @@ const RunsHistorySection = memo(function RunsHistorySection({
   );
 
   const runDetailRef = useRef<HTMLDivElement | null>(null);
+  const runHistoryScrollRef = useRef<HTMLDivElement | null>(null);
   const lastScrolledExternalSeqRef = useRef(0);
 
   const [runsOffset, setRunsOffset] = useState(0);
@@ -3786,45 +3796,44 @@ const RunsHistorySection = memo(function RunsHistorySection({
         </div>
       </div>
 
-      {!dateRangeInvalid &&
-        ((Boolean(trimmedLookupId) && (isLookupSearching || runsQuery.isSuccess)) ||
-          (Boolean(lookupFeedback) && !runsQuery.isError)) && (
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs print:hidden">
-            {lookupFeedback && !runsQuery.isError && (
-              <div
-                role="status"
-                aria-live="polite"
-                className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 text-amber-900 flex items-center gap-1.5"
-              >
-                <TriangleExclamationPoint
-                  className="h-3.5 w-3.5 shrink-0 text-amber-700"
-                  aria-hidden="true"
-                />
-                <span>{lookupFeedback}</span>
-              </div>
-            )}
-            {trimmedLookupId && (isLookupSearching || runsQuery.isSuccess) && (
-              <p role="status" aria-live="polite" className="ml-auto text-slate-600">
-                {isLookupSearching ? (
-                  <>
-                    Searching full run history for{' '}
-                    <span className="font-mono text-slate-900">{trimmedLookupId}</span>…
-                  </>
-                ) : totalRuns === 0 ? (
-                  <>
-                    No matching runs for{' '}
-                    <span className="font-mono text-slate-900">{trimmedLookupId}</span>
-                  </>
-                ) : (
-                  <>
-                    Showing {totalRuns.toLocaleString()} matching {totalRuns === 1 ? 'run' : 'runs'}{' '}
-                    for <span className="font-mono text-slate-900">{trimmedLookupId}</span>
-                  </>
-                )}
-              </p>
-            )}
-          </div>
-        )}
+      <div
+        className={
+          !dateRangeInvalid &&
+          ((Boolean(trimmedLookupId) && (isLookupSearching || runsQuery.isSuccess)) ||
+            (Boolean(lookupFeedback) && !runsQuery.isError))
+            ? 'flex flex-wrap items-center justify-between gap-2 text-xs print:hidden'
+            : 'sr-only'
+        }
+      >
+        <LiveStatusRegion
+          tone="warning"
+          variant="compact"
+          icon={
+            <TriangleExclamationPoint
+              className="h-3.5 w-3.5 shrink-0 text-amber-700"
+              aria-hidden="true"
+            />
+          }
+          message={
+            !dateRangeInvalid && lookupFeedback && !runsQuery.isError ? lookupFeedback : null
+          }
+          className="font-normal text-amber-900"
+        />
+        <LiveStatusRegion
+          variant="inline"
+          tone="neutral"
+          message={
+            !dateRangeInvalid && trimmedLookupId && (isLookupSearching || runsQuery.isSuccess)
+              ? isLookupSearching
+                ? `Searching full run history for ${trimmedLookupId}…`
+                : totalRuns === 0
+                  ? `No matching runs for ${trimmedLookupId}`
+                  : `Showing ${totalRuns.toLocaleString()} matching ${totalRuns === 1 ? 'run' : 'runs'} for ${trimmedLookupId}`
+              : null
+          }
+          className="ml-auto text-xs font-normal text-slate-600"
+        />
+      </div>
 
       {dateRangeInvalid && (
         <div
@@ -3862,7 +3871,7 @@ const RunsHistorySection = memo(function RunsHistorySection({
           }
         >
           <div className="rounded-xl border border-slate-200 bg-white shadow-xs overflow-hidden print:hidden">
-            <ScrollableRegion ariaLabel="Run history table">
+            <ScrollableRegion ref={runHistoryScrollRef} ariaLabel="Run history table">
               <table className="min-w-full text-left text-xs" aria-label="Run history">
                 <thead className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-600">
                   <tr>
@@ -3955,18 +3964,22 @@ const RunsHistorySection = memo(function RunsHistorySection({
                             {(() => {
                               const scopeLabel = formatRunTableScope(run);
                               if (!scopeLabel) return null;
+                              const scopeContent = run.selected_tables?.length
+                                ? run.selected_tables.join(', ')
+                                : scopeLabel;
                               return (
-                                <span
-                                  data-testid={`run-scope-badge-${run.id}`}
-                                  title={
-                                    run.selected_tables?.length
-                                      ? `Selective run: ${run.selected_tables.join(', ')}`
-                                      : undefined
-                                  }
-                                  className="inline-flex items-center rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 font-sans text-[11px] font-medium text-indigo-800"
+                                <DetailPopover
+                                  heading="Selective run"
+                                  content={scopeContent}
+                                  ariaLabel={`Selective run tables for run ${run.id}`}
+                                  triggerTestId={`run-scope-badge-${run.id}`}
+                                  contentMonospace={Boolean(run.selected_tables?.length)}
+                                  scrollContainerRef={runHistoryScrollRef}
+                                  resetKey={`${runsOffset}|${pipelineFilter}|${statusFilter}|${startDate}|${endDate}|${submittedLookupId ?? ''}`}
+                                  triggerClassName="inline-flex items-center rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 font-sans text-[11px] font-medium text-indigo-800 hover:bg-indigo-100 cursor-pointer"
                                 >
                                   {scopeLabel}
-                                </span>
+                                </DetailPopover>
                               );
                             })()}
                           </div>
@@ -3975,13 +3988,17 @@ const RunsHistorySection = memo(function RunsHistorySection({
                           <div className="flex flex-col items-start gap-0.5">
                             <RunStatusBadge status={run.status} />
                             {run.status === 'failed' && run.failure_reason && (
-                              <span
-                                data-testid={`run-failure-reason-${run.id}`}
-                                title={run.failure_reason}
-                                className="max-w-[240px] truncate text-[11px] text-rose-700"
+                              <DetailPopover
+                                heading="Failure reason"
+                                content={run.failure_reason}
+                                ariaLabel={`Failure reason for run ${run.id}`}
+                                triggerTestId={`run-failure-reason-${run.id}`}
+                                scrollContainerRef={runHistoryScrollRef}
+                                resetKey={`${runsOffset}|${pipelineFilter}|${statusFilter}|${startDate}|${endDate}|${submittedLookupId ?? ''}`}
+                                triggerClassName="block max-w-[240px] truncate rounded-xs text-left text-[11px] text-rose-700 hover:text-rose-900 cursor-pointer"
                               >
                                 {run.failure_reason}
-                              </span>
+                              </DetailPopover>
                             )}
                           </div>
                         </td>
@@ -4866,46 +4883,37 @@ function RunOptionsModal({
             )}
           </div>
 
-          <div className="space-y-1">
-            <label htmlFor="run-options-partitions" className="block font-medium text-slate-700">
-              Partition count
-            </label>
-            <TextInput
-              id="run-options-partitions"
-              type="number"
-              inputMode="numeric"
-              min={MIN_PARTITION_COUNT}
-              max={MAX_PARTITION_COUNT}
-              step={1}
-              value={partitionCount}
-              disabled={isSubmitting}
-              aria-invalid={!partitionValidation.valid}
-              aria-describedby={
-                !partitionValidation.valid
-                  ? 'run-options-partitions-error'
-                  : 'run-options-partitions-help'
-              }
-              onChange={(e) => {
-                setPartitionCount(e.target.value);
-                setSubmitError(null);
-              }}
-              className="w-full rounded-md px-2.5 py-1.5"
-            />
-            {!partitionValidation.valid ? (
-              <p
-                id="run-options-partitions-error"
-                role="alert"
-                className="text-[11px] text-rose-700"
-              >
-                {partitionValidation.error}
-              </p>
-            ) : (
-              <p id="run-options-partitions-help" className="text-[11px] text-slate-500">
+          <FormField
+            id="run-options-partitions"
+            label="Partition count"
+            labelClassName="font-medium text-slate-700 mb-1"
+            hint={
+              <>
                 Integer from {MIN_PARTITION_COUNT} to {MAX_PARTITION_COUNT} (defaults to{' '}
                 {DEFAULT_PARTITION_COUNT} if left empty or unchanged).
-              </p>
+              </>
+            }
+            error={!partitionValidation.valid ? partitionValidation.error : null}
+            errorLive="polite"
+          >
+            {(fieldProps) => (
+              <TextInput
+                {...fieldProps}
+                type="number"
+                inputMode="numeric"
+                min={MIN_PARTITION_COUNT}
+                max={MAX_PARTITION_COUNT}
+                step={1}
+                value={partitionCount}
+                disabled={isSubmitting}
+                onChange={(e) => {
+                  setPartitionCount(e.target.value);
+                  setSubmitError(null);
+                }}
+                className="w-full rounded-md px-2.5 py-1.5"
+              />
             )}
-          </div>
+          </FormField>
 
           <div className="space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -8812,63 +8820,70 @@ function CreatePipelineForm({
           }}
         />
       </div>
-      {hasNoApprovedVersions && policy && (
-        <div className="sm:col-span-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-amber-900 space-y-2">
-          <p role="status" className="font-medium">
-            An approved policy version is required before creating a pipeline. Submit and approve a
-            version for this policy first.
-          </p>
-          {hasApprover === false && (
-            <p data-testid="pipeline-no-approver-note" className="text-xs text-amber-900">
-              No active Approver account exists in this workspace.{' '}
-              {canManageUsers
-                ? 'Create a second user with the delegated Approver role in Users & Access so submitted policy versions can be approved.'
-                : 'Ask an Admin to provision an Approver account in Users & Access before a policy version can be approved.'}
-            </p>
-          )}
-          {(onNavigate || onSelectScreen) && (
-            <div className="flex flex-wrap items-center gap-2">
-              {onNavigate && (
-                <>
+      <LiveStatusRegion
+        tone="warning"
+        icon={null}
+        message={
+          hasNoApprovedVersions && policy
+            ? 'An approved policy version is required before creating a pipeline. Submit and approve a version for this policy first.'
+            : null
+        }
+        className="sm:col-span-2 rounded-lg px-3 py-2.5 text-xs font-medium text-amber-900"
+      >
+        {hasNoApprovedVersions && policy && (
+          <div className="space-y-2 pt-1 font-normal">
+            {hasApprover === false && (
+              <p data-testid="pipeline-no-approver-note" className="text-xs text-amber-900">
+                No active Approver account exists in this workspace.{' '}
+                {canManageUsers
+                  ? 'Create a second user with the delegated Approver role in Users & Access so submitted policy versions can be approved.'
+                  : 'Ask an Admin to provision an Approver account in Users & Access before a policy version can be approved.'}
+              </p>
+            )}
+            {(onNavigate || onSelectScreen) && (
+              <div className="flex flex-wrap items-center gap-2">
+                {onNavigate && (
+                  <>
+                    <OutlinedButton
+                      tone="primary"
+                      onClick={() =>
+                        onNavigate({ screen: 'policies', params: { policyId: policy.id } })
+                      }
+                      size="sm"
+                    >
+                      Open Policy Editor
+                    </OutlinedButton>
+                    <OutlinedButton
+                      tone="neutral"
+                      onClick={() =>
+                        onNavigate({ screen: 'approvals', params: { policyId: policy.id } })
+                      }
+                      size="sm"
+                    >
+                      Open Approvals
+                    </OutlinedButton>
+                  </>
+                )}
+                {hasApprover === false && canManageUsers && (
                   <OutlinedButton
                     tone="primary"
-                    onClick={() =>
-                      onNavigate({ screen: 'policies', params: { policyId: policy.id } })
-                    }
+                    onClick={() => {
+                      if (onNavigate) {
+                        onNavigate({ screen: 'users', params: {} });
+                      } else {
+                        onSelectScreen?.('users');
+                      }
+                    }}
                     size="sm"
                   >
-                    Open Policy Editor
+                    Open Users &amp; Access
                   </OutlinedButton>
-                  <OutlinedButton
-                    tone="neutral"
-                    onClick={() =>
-                      onNavigate({ screen: 'approvals', params: { policyId: policy.id } })
-                    }
-                    size="sm"
-                  >
-                    Open Approvals
-                  </OutlinedButton>
-                </>
-              )}
-              {hasApprover === false && canManageUsers && (
-                <OutlinedButton
-                  tone="primary"
-                  onClick={() => {
-                    if (onNavigate) {
-                      onNavigate({ screen: 'users', params: {} });
-                    } else {
-                      onSelectScreen?.('users');
-                    }
-                  }}
-                  size="sm"
-                >
-                  Open Users &amp; Access
-                </OutlinedButton>
-              )}
-            </div>
-          )}
-        </div>
-      )}
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      </LiveStatusRegion>
       {approvedVersionsQuery.error && (
         <QueryErrorBanner
           error={approvedVersionsQuery.error}
@@ -11010,24 +11025,29 @@ function RunDetail({
             </span>
             <RunStatusBadge status={run.status} />
             {diagnosticEnabled && (
-              <span
-                data-testid="run-detail-diagnostic-badge"
-                title={
+              <DetailPopover
+                heading={
+                  diagnosticExpired ? 'Diagnostic logging expired' : 'Diagnostic logging enabled'
+                }
+                content={
                   run.diagnostic_reason
                     ? `Diagnostic logging reason: ${run.diagnostic_reason}`
                     : diagnosticExpired
                       ? 'Diagnostic logs expired after 24-hour retention window'
                       : 'Diagnostic logging enabled (24-hour TTL)'
                 }
-                className={
+                ariaLabel={`Diagnostic logging details for run ${run.id}`}
+                triggerTestId="run-detail-diagnostic-badge"
+                resetKey={run.id}
+                triggerClassName={
                   diagnosticExpired
-                    ? 'inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-[11px] font-medium text-amber-900'
-                    : 'inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-medium text-emerald-800'
+                    ? 'inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-[11px] font-medium text-amber-900 hover:bg-amber-100 cursor-pointer'
+                    : 'inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-medium text-emerald-800 hover:bg-emerald-100 cursor-pointer'
                 }
               >
                 <ShieldCheck className="h-3 w-3 shrink-0" aria-hidden="true" />
                 {diagnosticExpired ? 'Diagnostic Expired' : 'Diagnostic Enabled'}
-              </span>
+              </DetailPopover>
             )}
             {run.clear_only && (
               <span
@@ -11040,18 +11060,21 @@ function RunDetail({
             {(() => {
               const scopeLabel = formatRunTableScope(run);
               if (!scopeLabel) return null;
+              const scopeContent = run.selected_tables?.length
+                ? run.selected_tables.join(', ')
+                : scopeLabel;
               return (
-                <span
-                  data-testid="run-detail-scope-badge"
-                  title={
-                    run.selected_tables?.length
-                      ? `Selective run: ${run.selected_tables.join(', ')}`
-                      : undefined
-                  }
-                  className="inline-flex items-center rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-[11px] font-medium text-indigo-800"
+                <DetailPopover
+                  heading="Selective run"
+                  content={scopeContent}
+                  ariaLabel={`Selective run tables for run ${run.id}`}
+                  triggerTestId="run-detail-scope-badge"
+                  contentMonospace={Boolean(run.selected_tables?.length)}
+                  resetKey={run.id}
+                  triggerClassName="inline-flex items-center rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-[11px] font-medium text-indigo-800 hover:bg-indigo-100 cursor-pointer"
                 >
                   {scopeLabel}
-                </span>
+                </DetailPopover>
               );
             })()}
             <OutlinedButton onClick={() => onCopyId(run.id)} size="sm">
@@ -11292,81 +11315,83 @@ function RunDetail({
           </div>
         </div>
 
-        {run.status === 'failed' && run.failure_reason && (
-          <div
-            role="status"
-            data-testid="run-detail-failure-reason"
-            className="flex items-start gap-2.5 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-950"
-          >
+        <LiveStatusRegion
+          tone="warning"
+          bannerTestId="run-detail-failure-reason"
+          icon={
             <TriangleExclamationPoint
               className="mt-0.5 h-4 w-4 shrink-0 text-rose-700"
               aria-hidden="true"
             />
-            <div>
-              <p className="font-semibold">Run failed</p>
-              <p className="mt-0.5 text-rose-900">{run.failure_reason}</p>
-            </div>
-          </div>
-        )}
+          }
+          message={
+            run.status === 'failed' && run.failure_reason
+              ? `Run failed: ${run.failure_reason}`
+              : null
+          }
+          className="rounded-lg border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-semibold text-rose-950"
+        />
 
-        {run.data_committed && run.status === 'failed' && (
-          <div
-            role="status"
-            className="flex items-start gap-2.5 rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950"
-          >
+        <LiveStatusRegion
+          tone="warning"
+          icon={
             <TriangleExclamationPoint
               className="mt-0.5 h-4 w-4 shrink-0 text-amber-700"
               aria-hidden="true"
             />
-            <div>
-              <p className="font-semibold">
-                Data snapshot committed — post-job SQL stage failed ({postJobFailedCount}{' '}
-                {postJobFailedCount === 1 ? 'script' : 'scripts'})
-              </p>
-              <p className="mt-0.5 text-amber-900">
-                Committed destination data was preserved and was not rolled back. Inspect the
-                Post-Job Scripts tab for sanitized error details.
-              </p>
-            </div>
-          </div>
-        )}
+          }
+          message={
+            run.data_committed && run.status === 'failed'
+              ? `Data snapshot committed — post-job SQL stage failed (${postJobFailedCount} ${postJobFailedCount === 1 ? 'script' : 'scripts'})`
+              : null
+          }
+          className="rounded-lg border-amber-300 px-3.5 py-2.5 text-xs font-semibold text-amber-950"
+        >
+          {run.data_committed && run.status === 'failed' && (
+            <p className="font-normal text-amber-900">
+              Committed destination data was preserved and was not rolled back. Inspect the Post-Job
+              Scripts tab for sanitized error details.
+            </p>
+          )}
+        </LiveStatusRegion>
 
-        {run.data_committed && run.status === 'committed' && postJobWarnedCount > 0 && (
-          <div
-            role="status"
-            className="flex items-start gap-2.5 rounded-lg border border-amber-200 bg-amber-50/80 px-3.5 py-2 text-xs text-amber-950"
-          >
+        <LiveStatusRegion
+          tone="warning"
+          icon={
             <TriangleExclamationPoint
               className="mt-0.5 h-4 w-4 shrink-0 text-amber-600"
               aria-hidden="true"
             />
-            <span>
-              Data snapshot committed with {postJobWarnedCount} post-job script{' '}
-              {postJobWarnedCount === 1 ? 'warning' : 'warnings'} (warn &amp; continue policy).
-            </span>
-          </div>
-        )}
+          }
+          message={
+            run.data_committed && run.status === 'committed' && postJobWarnedCount > 0
+              ? `Data snapshot committed with ${postJobWarnedCount} post-job script ${postJobWarnedCount === 1 ? 'warning' : 'warnings'} (warn & continue policy).`
+              : null
+          }
+          className="rounded-lg bg-amber-50/80 px-3.5 py-2 text-xs font-normal text-amber-950"
+        />
 
-        {run.status === 'running' && failedPartitionsCount > 0 && (
-          <div
-            role="status"
-            className="flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs font-medium text-amber-900"
-          >
+        <LiveStatusRegion
+          tone="warning"
+          icon={
             <TriangleExclamationPoint
               className="h-4 w-4 text-amber-600 shrink-0"
               aria-hidden="true"
             />
-            <span>
-              Partial recovery in progress:{' '}
-              {activePartitions > 0
-                ? `${activePartitions} ${activePartitions === 1 ? 'partition is' : 'partitions are'} running and `
-                : ''}
-              {failedPartitionsCount} failed{' '}
-              {failedPartitionsCount === 1 ? 'partition still needs' : 'partitions still need'}{' '}
-              retry. You can retry remaining failed partitions now.
-            </span>
-          </div>
-        )}
+          }
+          message={
+            run.status === 'running' && failedPartitionsCount > 0
+              ? `Partial recovery in progress: ${
+                  activePartitions > 0
+                    ? `${activePartitions} ${activePartitions === 1 ? 'partition is' : 'partitions are'} running and `
+                    : ''
+                }${failedPartitionsCount} failed ${
+                  failedPartitionsCount === 1 ? 'partition still needs' : 'partitions still need'
+                } retry. You can retry remaining failed partitions now.`
+              : null
+          }
+          className="rounded-lg px-3.5 py-2 text-xs font-medium text-amber-900"
+        />
 
         {(rerunError || retryError || downloadError) && (
           <div
@@ -13342,7 +13367,6 @@ const PendingFreshnessBanner = memo(function PendingFreshnessBanner({
   const nowMs = useLiveClock(hasValidSnapshotAt);
   return (
     <div
-      role="status"
       data-testid={`pipeline-freshness-banner-${pipelineId}`}
       className="mt-1.5 flex items-start gap-2 rounded-lg border border-slate-200 bg-slate-50/90 px-3 py-2 text-xs text-slate-700"
     >

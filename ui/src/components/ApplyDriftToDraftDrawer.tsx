@@ -29,7 +29,7 @@ import {
 } from '../lib/presentation';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { ActionButton, FormField, OutlinedButton, Select, Heading } from './FormControls';
-import { LoadingStatus } from './LiveStatusRegion';
+import { LiveStatusRegion, LoadingStatus } from './LiveStatusRegion';
 import { SlideOverDrawer } from './SlideOverDrawer';
 import { VirtualizedList } from './VirtualizedList';
 
@@ -606,16 +606,17 @@ function ApplyDriftToDraftDrawerContent({
         </div>
       }
     >
-      {policiesQueryState === 'error' && (
-        <div
-          role="status"
-          data-testid="apply-drift-policies-snapshot-warning"
-          className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900"
-        >
-          Policy list refresh failed. Showing the target policy captured when you opened this
-          drawer.
-        </div>
-      )}
+      <LiveStatusRegion
+        tone="warning"
+        icon={null}
+        testId="apply-drift-policies-snapshot-warning"
+        message={
+          policiesQueryState === 'error'
+            ? 'Policy list refresh failed. Showing the target policy captured when you opened this drawer.'
+            : null
+        }
+        className="rounded-lg border-amber-300 px-3 py-2 text-xs font-normal text-amber-900"
+      />
 
       <div className="space-y-2">
         {candidatePolicies.length > 1 && (
@@ -724,18 +725,19 @@ function ApplyDriftToDraftDrawerContent({
           )}
         </div>
 
-        {previewStatus === 'loading' ? (
-          <LoadingStatus
-            testId="apply-drift-preview-loading"
-            className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-3 text-xs font-medium text-slate-700"
-          >
-            <LoaderCircle
-              className="h-3.5 w-3.5 animate-spin text-indigo-600 shrink-0"
-              aria-hidden="true"
-            />
-            <span>Loading authoritative drift preview…</span>
-          </LoadingStatus>
-        ) : previewStatus === 'error' ? (
+        <LoadingStatus
+          active={previewStatus === 'loading'}
+          testId="apply-drift-preview-loading"
+          className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-3 text-xs font-medium text-slate-700"
+        >
+          <LoaderCircle
+            className="h-3.5 w-3.5 animate-spin text-indigo-600 shrink-0"
+            aria-hidden="true"
+          />
+          <span>Loading authoritative drift preview…</span>
+        </LoadingStatus>
+
+        {previewStatus === 'loading' ? null : previewStatus === 'error' ? (
           <div
             role="alert"
             data-testid="apply-drift-preview-error"

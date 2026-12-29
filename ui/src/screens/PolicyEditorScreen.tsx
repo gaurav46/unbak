@@ -4005,19 +4005,17 @@ function PolicyVersionEditor({
             )}
           </div>
         </div>
-        {isArchived && (
-          <div
-            role="status"
-            data-testid="policy-archived-banner"
-            className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700"
-          >
-            <Archive className="h-4 w-4 shrink-0 text-slate-500" aria-hidden="true" />
-            <span>
-              This policy is archived and read-only. Historical versions, approvals, and runs remain
-              intact for compliance audits.
-            </span>
-          </div>
-        )}
+        <LiveStatusRegion
+          tone="neutral"
+          bannerTestId="policy-archived-banner"
+          icon={<Archive className="h-4 w-4 shrink-0 text-slate-500" aria-hidden="true" />}
+          message={
+            isArchived
+              ? 'This policy is archived and read-only. Historical versions, approvals, and runs remain intact for compliance audits.'
+              : null
+          }
+          className="rounded-lg px-3 py-2 text-xs font-normal"
+        />
         <p role="note" className="flex items-center gap-2 text-xs text-slate-600">
           <ShieldCheck className="h-4 w-4 text-indigo-600" aria-hidden="true" />
           Table allow-list (deny-by-default): only the tables and columns listed in a version are
@@ -4423,23 +4421,24 @@ function PolicyVersionEditor({
                     </label>
                   </div>
                 </div>
-                {!dirty && cloneSavedSourceVersion !== null && !cloneLock.isPending && (
-                  <div
-                    role="status"
-                    data-testid="clone-saved-version-note"
-                    className="mt-3 flex items-start gap-2 rounded-lg border border-emerald-200 bg-emerald-50/80 px-3 py-2 text-xs text-emerald-900"
-                  >
+                <LiveStatusRegion
+                  tone="success"
+                  bannerTestId="clone-saved-version-note"
+                  icon={
                     <CircleCheck
                       className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700"
                       aria-hidden="true"
                     />
-                    <span>
-                      {cloneCopyRules
+                  }
+                  message={
+                    !dirty && cloneSavedSourceVersion !== null && !cloneLock.isPending
+                      ? cloneCopyRules
                         ? `Draft v${cloneSavedSourceVersion} was saved on "${policy.name}" and will be copied when you retry.`
-                        : `Draft v${cloneSavedSourceVersion} was saved on "${policy.name}". Creating the clone without copying rules will start it at v0.`}
-                    </span>
-                  </div>
-                )}
+                        : `Draft v${cloneSavedSourceVersion} was saved on "${policy.name}". Creating the clone without copying rules will start it at v0.`
+                      : null
+                  }
+                  className="mt-3 rounded-lg bg-emerald-50/80 px-3 py-2 text-xs font-normal"
+                />
                 <FormErrorSummary error={cloneError} className="mt-3" />
                 <div
                   className={`mt-3.5 flex flex-wrap items-center gap-3 border-t border-slate-200/80 pt-3 ${

@@ -2088,6 +2088,42 @@ describe('KeysSecretsScreen', () => {
         within(externalRow!).getByRole('button', { name: /rotate key prod-pg-aws-secret/i }),
       ).toHaveAttribute('aria-disabled', 'true');
 
+      // Truncated external_ref opens a keyboard-accessible DetailPopover with full monospace value
+      // and has no redundant native title attribute.
+      const refTrigger = within(externalRow!).getByRole('button', {
+        name: /arn:aws:secrets/i,
+      });
+      expect(refTrigger).not.toHaveAttribute('title');
+      expect(refTrigger).toHaveClass('focus-ring-visible');
+      refTrigger.focus();
+      await user.keyboard('{Enter}');
+      const refDialog = screen.getByRole('dialog', {
+        name: /external reference for prod-pg-aws-secret/i,
+      });
+      expect(refDialog).toHaveTextContent(externalSecret.external_ref!);
+      await user.keyboard('{Escape}');
+      expect(
+        screen.queryByRole('dialog', { name: /external reference for prod-pg-aws-secret/i }),
+      ).not.toBeInTheDocument();
+      expect(refTrigger).toHaveFocus();
+
+      // Adjacent Copy Ref button includes the secret name in its accessible name and copies full ref.
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, 'clipboard', {
+        value: { writeText },
+        configurable: true,
+      });
+      const copyRefBtn = within(externalRow!).getByRole('button', {
+        name: /copy ref for secret prod-pg-aws-secret/i,
+      });
+      await user.click(copyRefBtn);
+      expect(writeText).toHaveBeenCalledWith(externalSecret.external_ref);
+      expect(
+        await within(externalRow!).findByRole('button', {
+          name: /copied ref for secret prod-pg-aws-secret/i,
+        }),
+      ).toHaveTextContent('Copied');
+
       const internalRow = screen.getByText('internal-token-key').closest('tr');
       expect(internalRow).not.toBeNull();
       expect(within(internalRow!).getByText('Internal Envelope')).toBeInTheDocument();

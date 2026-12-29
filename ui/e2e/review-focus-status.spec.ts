@@ -103,7 +103,7 @@ test.describe('review workflows: keyboard focus handoff & live status announceme
     const secondHeadingText = (
       await cards.nth(1).getByRole('heading', { level: 2 }).textContent()
     )?.trim();
-    const firstAccept = cards.nth(0).getByRole('button', { name: /^accept$/i });
+    const firstAccept = cards.nth(0).getByRole('button', { name: /^accept /i });
     await firstAccept.focus();
     await page.keyboard.press('Enter');
 

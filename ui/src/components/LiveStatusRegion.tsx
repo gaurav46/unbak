@@ -4,7 +4,7 @@ import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 
 export { restoreFocusOrFallback } from '../lib/useDismissFocusRestore';
 
-export type LiveStatusTone = 'success' | 'info' | 'warning' | 'error';
+export type LiveStatusTone = 'success' | 'info' | 'warning' | 'neutral' | 'error';
 
 export type LiveStatusVariant = 'banner' | 'compact' | 'inline';
 
@@ -24,6 +24,8 @@ export interface LiveStatusRegionProps {
   variant?: LiveStatusVariant;
   /** Optional custom leading icon, or `null` to omit the icon. Defaults to tone icon for `'banner'`/`'compact'` and none for `'inline'`. */
   icon?: ReactNode | null;
+  /** Optional rich body content rendered below the concise announced message and outside `role="status"`. */
+  children?: ReactNode;
   /** Optional inline next-step action button rendered beside Dismiss. */
   action?: LiveStatusAction;
   /** Optional ref forwarded to the action button (e.g. for focus handoff). */
@@ -75,6 +77,13 @@ const BANNER_STYLES: Record<
     actionButton: 'border-amber-600 bg-white text-amber-900 hover:bg-amber-100',
     inlineText: 'text-amber-800',
   },
+  neutral: {
+    container: 'border-slate-200 bg-slate-50 text-slate-700',
+    icon: 'text-slate-500',
+    button: 'border-slate-400 text-slate-800 hover:bg-slate-100',
+    actionButton: 'border-slate-400 bg-white text-slate-800 hover:bg-slate-100',
+    inlineText: 'text-slate-600',
+  },
   error: {
     container: 'border-rose-200 bg-rose-50 text-rose-800',
     icon: 'text-rose-700',
@@ -92,7 +101,7 @@ function ToneIcon({ tone }: { tone: LiveStatusTone }) {
   if (tone === 'warning') {
     return <TriangleExclamationPoint className={iconClass} aria-hidden="true" />;
   }
-  if (tone === 'info') {
+  if (tone === 'info' || tone === 'neutral') {
     return <Info className={iconClass} aria-hidden="true" />;
   }
   return <CircleCheck className={iconClass} aria-hidden="true" />;
@@ -114,6 +123,7 @@ export function LiveStatusRegion({
   tone = 'success',
   variant = 'banner',
   icon,
+  children,
   action,
   actionRef,
   onDismiss,
@@ -148,6 +158,8 @@ export function LiveStatusRegion({
         ? `text-[11px] font-medium ${styles.inlineText} ${className ?? ''}`
         : `w-full rounded-xl border px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-sm font-medium ${styles.container} ${className ?? ''}`;
 
+  const hasRichBody = Boolean(children);
+
   const politeContentClass =
     variant === 'compact'
       ? 'flex items-start gap-1.5 min-w-0'
@@ -155,7 +167,9 @@ export function LiveStatusRegion({
         ? resolvedIcon
           ? 'flex items-center gap-1.5 min-w-0'
           : undefined
-        : 'flex items-center gap-2.5 min-w-0';
+        : hasRichBody
+          ? 'flex items-start gap-2.5 min-w-0 flex-1'
+          : 'flex items-center gap-2.5 min-w-0';
 
   const armFocusRestore = useDismissFocusRestore({
     isVisible,
@@ -215,17 +229,20 @@ export function LiveStatusRegion({
       >
         <div className={politeMessage ? politeContentClass : undefined}>
           {politeMessage && resolvedIcon}
-          <div
-            ref={statusRef}
-            id={!isError ? id : undefined}
-            tabIndex={statusRef ? -1 : undefined}
-            role="status"
-            aria-live="polite"
-            aria-atomic="true"
-            data-testid={testId}
-            className={statusClassName}
-          >
-            {politeMessage}
+          <div className={politeMessage && variant !== 'inline' ? 'min-w-0 flex-1' : undefined}>
+            <div
+              ref={statusRef}
+              id={!isError ? id : undefined}
+              tabIndex={statusRef ? -1 : undefined}
+              role="status"
+              aria-live="polite"
+              aria-atomic="true"
+              data-testid={testId}
+              className={statusClassName}
+            >
+              {politeMessage}
+            </div>
+            {politeMessage && children && <div className="mt-1">{children}</div>}
           </div>
         </div>
         {politeMessage && (action || onDismiss) && (
@@ -295,6 +312,8 @@ export function LiveStatusRegion({
 
 export interface LoadingStatusProps {
   children: ReactNode;
+  /** When `false`, keeps an empty `sr-only` `role="status"` container mounted in the DOM. Defaults to `true`. */
+  active?: boolean;
   className?: string;
   as?: 'div' | 'p';
   /** Optional `data-testid` for targeted testing. */
@@ -303,8 +322,19 @@ export interface LoadingStatusProps {
 
 /**
  * Shared accessible loading status message exposing `role="status"` (`aria-live="polite"`).
+ *
+ * Pass `active={isLoading}` to keep the `role="status"` container persistently mounted in the DOM
+ * as an empty `sr-only` node while idle so screen readers reliably announce loading transitions.
  */
-export function LoadingStatus({ children, className, as = 'div', testId }: LoadingStatusProps) {
+export function LoadingStatus({
+  children,
+  active = true,
+  className,
+  as = 'div',
+  testId,
+}: LoadingStatusProps) {
+  const resolvedClassName = active ? className : 'sr-only';
+  const content = active ? children : null;
   if (as === 'p') {
     return (
       <p
@@ -312,9 +342,9 @@ export function LoadingStatus({ children, className, as = 'div', testId }: Loadi
         aria-live="polite"
         aria-atomic="true"
         data-testid={testId}
-        className={className}
+        className={resolvedClassName}
       >
-        {children}
+        {content}
       </p>
     );
   }
@@ -324,9 +354,9 @@ export function LoadingStatus({ children, className, as = 'div', testId }: Loadi
       aria-live="polite"
       aria-atomic="true"
       data-testid={testId}
-      className={className}
+      className={resolvedClassName}
     >
-      {children}
+      {content}
     </div>
   );
 }

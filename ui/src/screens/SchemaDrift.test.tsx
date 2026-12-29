@@ -97,7 +97,19 @@ describe('Schema drift ledger UI', () => {
     expect(await screen.findByTestId('policy-table-drift-banner')).toHaveTextContent(
       /unresolved schema change/i,
     );
-    expect(await screen.findByTestId('drift-badge-type_changed')).toHaveTextContent('Type changed');
+    const driftBadge = await screen.findByTestId('drift-badge-type_changed');
+    expect(driftBadge.tagName).toBe('BUTTON');
+    expect(driftBadge).not.toHaveAttribute('title');
+    expect(driftBadge).toHaveTextContent('Type changed');
+
+    driftBadge.focus();
+    await user.keyboard('{Enter}');
+    const driftDialog = screen.getByRole('dialog', { name: /type changed details/i });
+    expect(driftDialog).toHaveTextContent('Type Changed');
+    expect(driftDialog).toHaveTextContent('type changed from char(5) to varchar(10)');
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog', { name: /type changed details/i })).not.toBeInTheDocument();
+    expect(driftBadge).toHaveFocus();
   });
 
   it('expands blocked pipelines inline disclosure with names and drift policies and dismisses on Escape', async () => {

@@ -1255,7 +1255,12 @@ export function PolicyColumnGrid({
                             scrollContainerRef={scrollContainerRef}
                           />
                         ) : null}
-                        {drift ? <SchemaDriftInlineBadge change={drift} /> : null}
+                        {drift ? (
+                          <SchemaDriftInlineBadge
+                            change={drift}
+                            scrollContainerRef={scrollContainerRef}
+                          />
+                        ) : null}
                       </div>
                       {isFkInherited && fkInheritance && (
                         <div className="min-w-0 flex items-center">

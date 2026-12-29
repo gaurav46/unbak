@@ -3159,17 +3159,22 @@ describe('ConnectorFormFields polite confirmation live regions', () => {
       screen.getByRole('button', { name: /client authentication \(mtls, optional\)/i }),
     );
 
-    const statusRegion = screen.getByRole('status');
-    expect(statusRegion).toHaveAttribute('aria-live', 'polite');
-    expect(statusRegion).toHaveAttribute('aria-atomic', 'true');
-    expect(statusRegion).toBeEmptyDOMElement();
+    const statusRegionsBefore = screen.getAllByRole('status');
+    expect(statusRegionsBefore.length).toBeGreaterThan(0);
+    for (const region of statusRegionsBefore) {
+      expect(region).toHaveAttribute('aria-live', 'polite');
+      expect(region).toHaveAttribute('aria-atomic', 'true');
+      expect(region).toBeEmptyDOMElement();
+    }
 
     const tlsSelect = screen.getByLabelText(/tls client certificate secret/i);
     await user.selectOptions(tlsSelect, tlsSecretId);
 
-    expect(statusRegion).toHaveTextContent(
-      /valid tls_client_cert secret — preserved on save for sslmode=require/i,
-    );
+    const populatedStatus = screen
+      .getByText(/valid tls_client_cert secret — preserved on save for sslmode=require/i)
+      .closest('[role="status"]');
+    expect(populatedStatus).not.toBeNull();
+    expect(statusRegionsBefore).toContain(populatedStatus);
   });
 
   it('mounts a persistent polite status region for detected Azure storage account in ConnectionStructuredFields', async () => {
@@ -3191,18 +3196,26 @@ describe('ConnectorFormFields polite confirmation live regions', () => {
 
     render(<Harness />);
 
-    const statusRegion = screen.getByRole('status');
-    expect(statusRegion).toHaveAttribute('aria-live', 'polite');
-    expect(statusRegion).toHaveAttribute('aria-atomic', 'true');
-    expect(statusRegion).toBeEmptyDOMElement();
+    const statusRegionsBefore = screen.getAllByRole('status');
+    expect(statusRegionsBefore.length).toBeGreaterThan(0);
+    for (const region of statusRegionsBefore) {
+      expect(region).toHaveAttribute('aria-live', 'polite');
+      expect(region).toHaveAttribute('aria-atomic', 'true');
+      expect(region).toBeEmptyDOMElement();
+    }
 
     const uriInput = screen.getByLabelText('Backup URI');
     await user.click(uriInput);
     await user.paste('abfss://backups@prodstorage01.dfs.core.windows.net/sql/');
 
-    expect(statusRegion).toHaveTextContent(
+    const populatedStatus = screen
+      .getByText(/detected azure storage account:/i)
+      .closest('[role="status"]');
+    expect(populatedStatus).not.toBeNull();
+    expect(populatedStatus).toHaveTextContent(
       /detected azure storage account: prodstorage01 \(from uri authority\)\./i,
     );
+    expect(statusRegionsBefore).toContain(populatedStatus);
   });
 
   it('mounts a persistent polite status region for detected Azure storage account in SinkStructuredFields', async () => {
@@ -3224,17 +3237,25 @@ describe('ConnectorFormFields polite confirmation live regions', () => {
 
     render(<Harness />);
 
-    const statusRegion = screen.getByRole('status');
-    expect(statusRegion).toHaveAttribute('aria-live', 'polite');
-    expect(statusRegion).toHaveAttribute('aria-atomic', 'true');
-    expect(statusRegion).toBeEmptyDOMElement();
+    const statusRegionsBefore = screen.getAllByRole('status');
+    expect(statusRegionsBefore.length).toBeGreaterThan(0);
+    for (const region of statusRegionsBefore) {
+      expect(region).toHaveAttribute('aria-live', 'polite');
+      expect(region).toHaveAttribute('aria-atomic', 'true');
+      expect(region).toBeEmptyDOMElement();
+    }
 
     const urlInput = screen.getByLabelText('Object Store URL');
     await user.click(urlInput);
     await user.paste('abfss://warehouse@lakeacct01.dfs.core.windows.net/iceberg/');
 
-    expect(statusRegion).toHaveTextContent(
+    const populatedStatus = screen
+      .getByText(/detected azure storage account:/i)
+      .closest('[role="status"]');
+    expect(populatedStatus).not.toBeNull();
+    expect(populatedStatus).toHaveTextContent(
       /detected azure storage account: lakeacct01 \(from uri authority\)\./i,
     );
+    expect(statusRegionsBefore).toContain(populatedStatus);
   });
 });

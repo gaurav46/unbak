@@ -43,6 +43,7 @@ import { S3_SCHEME_RE, parseAzureUri } from '../lib/storageUri';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { FieldError, FormField, OutlinedButton, Select, TextArea, TextInput } from './FormControls';
+import { LiveStatusRegion } from './LiveStatusRegion';
 import { QueryBackedSelect, type PickerQueryStatus } from './PickerQueryState';
 import type { ConnectorSecretBaseline } from './useConnectorResourceCrud';
 
@@ -94,18 +95,18 @@ function LockedFieldControl({ locked, children }: { locked: boolean; children: R
   );
 }
 
-function SecretTargetLockNotice() {
+function SecretTargetLockNotice({ active }: { active: boolean }) {
   return (
-    <div
-      role="status"
-      className="flex items-start gap-2.5 rounded-lg border border-amber-300/80 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950"
-    >
-      <Lock className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
-      <p className="leading-relaxed">
-        Target, TLS, and bastion settings are locked while existing secrets are attached. Ask an
-        Admin to update them, or select a different secret below to unlock.
-      </p>
-    </div>
+    <LiveStatusRegion
+      tone="warning"
+      icon={<Lock className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />}
+      message={
+        active
+          ? 'Target, TLS, and bastion settings are locked while existing secrets are attached. Ask an Admin to update them, or select a different secret below to unlock.'
+          : null
+      }
+      className="rounded-lg border-amber-300/80 px-3.5 py-2.5 text-xs font-normal leading-relaxed text-amber-950"
+    />
   );
 }
 
@@ -225,15 +226,12 @@ function SecretKeyField({
           )}
         </div>
         <FieldError id={errorId} error={error} />
-        {clearedSecretNotice && (
-          <div
-            role="status"
-            className="mt-1.5 flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-2 text-xs text-amber-900"
-          >
-            <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />
-            <span>{clearedSecretNotice}</span>
-          </div>
-        )}
+        <LiveStatusRegion
+          tone="warning"
+          icon={<Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />}
+          message={clearedSecretNotice ?? null}
+          className="mt-1.5 rounded-md border-amber-300 px-2.5 py-2 text-xs font-normal text-amber-900"
+        />
         {hasDisallowedSelectedKey && selectedKey ? (
           <p
             id={hintId}
@@ -916,12 +914,13 @@ function UrlAliasConflictNotice({
   returnFocusRef,
   disabled = false,
 }: {
-  conflict: UrlAliasConflict;
+  conflict?: UrlAliasConflict;
   onSelectValue: (nextValue: string) => void;
   returnFocusRef?: RefObject<HTMLElement | null>;
   disabled?: boolean;
 }) {
   const armFocusRestore = useDismissFocusRestore({
+    isVisible: Boolean(conflict),
     returnFocusRef,
     restoreOnUnmount: true,
   });
@@ -933,40 +932,42 @@ function UrlAliasConflictNotice({
   };
 
   return (
-    <div
-      role="status"
-      className="mb-1.5 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-900 space-y-1.5"
-    >
-      <div className="flex items-start gap-1.5 font-medium">
+    <LiveStatusRegion
+      tone="warning"
+      icon={
         <TriangleExclamationPoint
           className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
           aria-hidden="true"
         />
-        <span>
-          Saved config has conflicting <code className="font-mono">{conflict.canonicalKey}</code>{' '}
-          and <code className="font-mono">{conflict.aliasKey}</code> values. Choose one or edit the
-          field below before saving.
-        </span>
-      </div>
-      <div className="flex flex-wrap gap-1.5 pl-5">
-        <button
-          type="button"
-          disabled={disabled}
-          onClick={() => handleSelectValue(conflict.canonicalValue)}
-          className="rounded border border-amber-400/80 bg-white px-2 py-0.5 font-mono text-[11px] text-amber-950 hover:bg-amber-100 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
-        >
-          Use {conflict.canonicalKey}: {conflict.canonicalValue}
-        </button>
-        <button
-          type="button"
-          disabled={disabled}
-          onClick={() => handleSelectValue(conflict.aliasValue)}
-          className="rounded border border-amber-400/80 bg-white px-2 py-0.5 font-mono text-[11px] text-amber-950 hover:bg-amber-100 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
-        >
-          Use {conflict.aliasKey}: {conflict.aliasValue}
-        </button>
-      </div>
-    </div>
+      }
+      message={
+        conflict
+          ? `Saved config has conflicting ${conflict.canonicalKey} and ${conflict.aliasKey} values. Choose one or edit the field below before saving.`
+          : null
+      }
+      className="mb-1.5 rounded-md border-amber-300 px-2.5 py-2 text-[11px] font-medium text-amber-900"
+    >
+      {conflict && (
+        <div className="flex flex-wrap gap-1.5 pt-0.5">
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={() => handleSelectValue(conflict.canonicalValue)}
+            className="rounded border border-amber-400/80 bg-white px-2 py-0.5 font-mono text-[11px] font-normal text-amber-950 hover:bg-amber-100 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+          >
+            Use {conflict.canonicalKey}: {conflict.canonicalValue}
+          </button>
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={() => handleSelectValue(conflict.aliasValue)}
+            className="rounded border border-amber-400/80 bg-white px-2 py-0.5 font-mono text-[11px] font-normal text-amber-950 hover:bg-amber-100 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+          >
+            Use {conflict.aliasKey}: {conflict.aliasValue}
+          </button>
+        </div>
+      )}
+    </LiveStatusRegion>
   );
 }
 
@@ -1089,14 +1090,12 @@ function ObjectStorageEndpointField(props: {
     : 'https://s3.synthetic.example';
   return (
     <div className={props.className}>
-      {props.value.aliasConflicts?.endpointUrl && (
-        <UrlAliasConflictNotice
-          conflict={props.value.aliasConflicts.endpointUrl}
-          returnFocusRef={props.inputRef}
-          disabled={props.locked}
-          onSelectValue={props.onChange}
-        />
-      )}
+      <UrlAliasConflictNotice
+        conflict={props.value.aliasConflicts?.endpointUrl}
+        returnFocusRef={props.inputRef}
+        disabled={props.locked}
+        onSelectValue={props.onChange}
+      />
       <FormField
         id={`${props.idPrefix}-endpoint-url`}
         label="Endpoint URL (optional)"
@@ -1196,7 +1195,7 @@ export function ConnectionStructuredFields({
 
   return (
     <div className="space-y-3">
-      {isTargetLocked && <SecretTargetLockNotice />}
+      <SecretTargetLockNotice active={isTargetLocked} />
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <FormField id={`${idPrefix}-name`} label="Connection Name" error={fieldErrors.name}>
           {(controlProps) => (
@@ -1613,7 +1612,7 @@ export function SinkStructuredFields({
 
   return (
     <div className="space-y-3">
-      {isTargetLocked && <SecretTargetLockNotice />}
+      <SecretTargetLockNotice active={isTargetLocked} />
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <FormField id={`${idPrefix}-name`} label="Sink Name" error={fieldErrors.name}>
           {(controlProps) => (
@@ -1654,20 +1653,18 @@ export function SinkStructuredFields({
       {value.kind === 'clickhouse' ? (
         <div data-guide-section="prerequisites" className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
-            {value.aliasConflicts?.endpoint && (
-              <UrlAliasConflictNotice
-                conflict={value.aliasConflicts.endpoint}
-                returnFocusRef={clickhouseEndpointInputRef}
-                disabled={isTargetLocked}
-                onSelectValue={(endpoint) =>
-                  onChange({
-                    ...value,
-                    endpoint,
-                    aliasConflicts: clearAliasConflict(value.aliasConflicts, 'endpoint'),
-                  })
-                }
-              />
-            )}
+            <UrlAliasConflictNotice
+              conflict={value.aliasConflicts?.endpoint}
+              returnFocusRef={clickhouseEndpointInputRef}
+              disabled={isTargetLocked}
+              onSelectValue={(endpoint) =>
+                onChange({
+                  ...value,
+                  endpoint,
+                  aliasConflicts: clearAliasConflict(value.aliasConflicts, 'endpoint'),
+                })
+              }
+            />
             <FormField
               id={`${idPrefix}-endpoint`}
               label="Endpoint URL"
@@ -1772,20 +1769,18 @@ export function SinkStructuredFields({
                 )}
               </FormField>
               <div>
-                {value.aliasConflicts?.catalogUri && (
-                  <UrlAliasConflictNotice
-                    conflict={value.aliasConflicts.catalogUri}
-                    returnFocusRef={icebergCatalogUriInputRef}
-                    disabled={isTargetLocked}
-                    onSelectValue={(catalogUri) =>
-                      onChange({
-                        ...value,
-                        catalogUri,
-                        aliasConflicts: clearAliasConflict(value.aliasConflicts, 'catalogUri'),
-                      })
-                    }
-                  />
-                )}
+                <UrlAliasConflictNotice
+                  conflict={value.aliasConflicts?.catalogUri}
+                  returnFocusRef={icebergCatalogUriInputRef}
+                  disabled={isTargetLocked}
+                  onSelectValue={(catalogUri) =>
+                    onChange({
+                      ...value,
+                      catalogUri,
+                      aliasConflicts: clearAliasConflict(value.aliasConflicts, 'catalogUri'),
+                    })
+                  }
+                />
                 <FormField
                   id={`${idPrefix}-catalog-uri`}
                   label="Catalog URI (optional)"

@@ -2,6 +2,7 @@ import { useId, useRef, type RefObject } from 'react';
 import { LoaderCircle, Trash, TriangleExclamationPoint } from 'lucide-react';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { ActionButton, OutlinedButton, Heading } from './FormControls';
+import { LiveStatusRegion } from './LiveStatusRegion';
 import { ModalDialog } from './ModalDialog';
 
 export interface DependentPolicySummary {
@@ -171,46 +172,43 @@ export function RemoveSampleDatasetDialog({
             {sampleResourceItems.length > 0 ? sampleResourceItems.join(', ') : 'Sample dataset'}
           </span>
         </div>
-        {loadingDependents ? (
-          <div
-            role="status"
-            aria-live="polite"
-            data-testid="remove-sample-dataset-loading"
-            className="flex items-center gap-2 border-t border-slate-200/80 pt-2 text-slate-600"
-          >
+        <LiveStatusRegion
+          tone="neutral"
+          bannerTestId="remove-sample-dataset-loading"
+          icon={
             <LoaderCircle
               className="h-3.5 w-3.5 animate-spin shrink-0 text-slate-500"
               aria-hidden="true"
             />
-            <span>Checking dependent policies and pipelines…</span>
+          }
+          message={loadingDependents ? 'Checking dependent policies and pipelines…' : null}
+          className="rounded-none border-0 border-t border-slate-200/80 bg-transparent px-0 pb-0 pt-2 text-xs font-normal text-slate-600"
+        />
+        {!loadingDependents && hasDependents && (
+          <div className="border-t border-slate-200/80 pt-2">
+            <span className="font-semibold text-slate-900">
+              Dependent policies &amp; pipelines:{' '}
+            </span>
+            <span className="inline-flex flex-wrap items-center gap-y-1">
+              {dependentEntries.map((entry, idx) => (
+                <span key={entry.key} className="inline-flex items-center">
+                  {entry.kind === 'archived-policy' ? (
+                    <span className="inline-flex items-center gap-1.5">
+                      <span>{entry.name}</span>
+                      <span className="rounded-full bg-slate-200/80 px-2 py-0.5 text-[11px] font-semibold text-slate-700">
+                        Archived Policy
+                      </span>
+                    </span>
+                  ) : (
+                    <span>
+                      {entry.name} ({entry.kind === 'policy' ? 'Policy' : 'Pipeline'})
+                    </span>
+                  )}
+                  {idx < dependentEntries.length - 1 ? ',\u00A0' : null}
+                </span>
+              ))}
+            </span>
           </div>
-        ) : (
-          hasDependents && (
-            <div className="border-t border-slate-200/80 pt-2">
-              <span className="font-semibold text-slate-900">
-                Dependent policies &amp; pipelines:{' '}
-              </span>
-              <span className="inline-flex flex-wrap items-center gap-y-1">
-                {dependentEntries.map((entry, idx) => (
-                  <span key={entry.key} className="inline-flex items-center">
-                    {entry.kind === 'archived-policy' ? (
-                      <span className="inline-flex items-center gap-1.5">
-                        <span>{entry.name}</span>
-                        <span className="rounded-full bg-slate-200/80 px-2 py-0.5 text-[11px] font-semibold text-slate-700">
-                          Archived Policy
-                        </span>
-                      </span>
-                    ) : (
-                      <span>
-                        {entry.name} ({entry.kind === 'policy' ? 'Policy' : 'Pipeline'})
-                      </span>
-                    )}
-                    {idx < dependentEntries.length - 1 ? ',\u00A0' : null}
-                  </span>
-                ))}
-              </span>
-            </div>
-          )
         )}
       </div>
 

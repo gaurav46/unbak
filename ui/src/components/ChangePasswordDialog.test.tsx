@@ -536,4 +536,72 @@ describe('Self-service password change & server-side logout', () => {
     expect(detailsToggle).toHaveAttribute('aria-controls', 'change-password-security-details');
     expect(statusRegion).toHaveTextContent(/kem-modal-recovered/);
   });
+
+  it('uses persistent polite live regions for keystroke validation while keeping submit and server errors assertive', async () => {
+    const user = userEvent.setup();
+    renderAppAs('morgan.approver', 'connections');
+    await screen.findByRole('heading', { name: /connections/i, level: 2 });
+
+    const signedInRegion = screen.getByRole('region', { name: 'Signed-in user' });
+    await user.click(
+      within(signedInRegion).getByRole('button', { name: /^morgan\.approver account menu$/i }),
+    );
+    await user.click(
+      within(screen.getByRole('menu', { name: /^account menu$/i })).getByRole('menuitem', {
+        name: /change password/i,
+      }),
+    );
+
+    const modal = await screen.findByRole('dialog', { name: /^change password$/i });
+    expect(
+      await within(modal).findByText(/ml-kem-768 post-quantum encryption active/i),
+    ).toBeVisible();
+
+    const currentInput = within(modal).getByLabelText(/^current password$/i);
+    const newInput = within(modal).getByLabelText(/^new password$/i);
+    const confirmInput = within(modal).getByLabelText(/^confirm new password$/i);
+    const submitButton = within(modal).getByRole('button', { name: /update password/i });
+
+    // Polite live regions for new and confirm password are mounted before any typing occurs.
+    const newErrorRegion = document.getElementById('change-password-new-error');
+    const confirmErrorRegion = document.getElementById('change-password-confirm-error');
+    expect(newErrorRegion).toBeInTheDocument();
+    expect(newErrorRegion).toHaveAttribute('aria-live', 'polite');
+    expect(newErrorRegion).toHaveAttribute('aria-atomic', 'true');
+    expect(newErrorRegion).not.toHaveAttribute('role', 'alert');
+    expect(newErrorRegion).toHaveTextContent('');
+    expect(confirmErrorRegion).toBeInTheDocument();
+    expect(confirmErrorRegion).toHaveAttribute('aria-live', 'polite');
+    expect(confirmErrorRegion).toHaveAttribute('aria-atomic', 'true');
+    expect(confirmErrorRegion).not.toHaveAttribute('role', 'alert');
+    expect(confirmErrorRegion).toHaveTextContent('');
+
+    // Typing invalid characters updates the persistent polite containers with zero role="alert" nodes.
+    await user.type(newInput, 'a');
+    await user.type(confirmInput, 'b');
+    expect(document.getElementById('change-password-new-error')).toBe(newErrorRegion);
+    expect(document.getElementById('change-password-confirm-error')).toBe(confirmErrorRegion);
+    expect(newErrorRegion).toHaveTextContent(/new password must be between 8 and 256 characters/i);
+    expect(confirmErrorRegion).toHaveTextContent(/new password and confirmation do not match/i);
+    expect(within(modal).queryAllByRole('alert')).toHaveLength(0);
+
+    // Submitting with an empty current password mounts an assertive role="alert" for current password.
+    await user.clear(newInput);
+    await user.clear(confirmInput);
+    await user.type(newInput, 'valid-new-pass-1');
+    await user.type(confirmInput, 'valid-new-pass-1');
+    expect(newErrorRegion).toHaveTextContent('');
+    expect(confirmErrorRegion).toHaveTextContent('');
+
+    await user.click(submitButton);
+    const currentAlert = within(modal).getByRole('alert');
+    expect(currentAlert).toHaveTextContent(/enter your current password\./i);
+
+    // Submitting with an incorrect current password renders an assertive server error alert.
+    await user.type(currentInput, 'wrong-current-pass');
+    await user.click(submitButton);
+    expect(await within(modal).findByRole('alert')).toHaveTextContent(
+      /current password is incorrect\. please try again\./i,
+    );
+  });
 });

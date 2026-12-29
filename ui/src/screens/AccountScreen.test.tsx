@@ -108,8 +108,16 @@ describe('AccountScreen', () => {
     const table = screen.getByRole('table', { name: /personal api tokens/i });
     const workerRow = within(table).getByText('worker-local-1').closest('tr');
     expect(workerRow).not.toBeNull();
-    await user.click(within(workerRow!).getByRole('button', { name: /^revoke$/i }));
-    await user.click(within(workerRow!).getByRole('button', { name: /confirm revoke/i }));
+    const workerRevokeBtn = within(workerRow!).getByRole('button', {
+      name: /^revoke api token worker-local-1$/i,
+    });
+    expect(workerRevokeBtn).toHaveTextContent(/^Revoke$/);
+    await user.click(workerRevokeBtn);
+    const workerConfirmBtn = within(workerRow!).getByRole('button', {
+      name: /^confirm revoke api token worker-local-1$/i,
+    });
+    expect(workerConfirmBtn).toHaveTextContent(/^Confirm revoke$/);
+    await user.click(workerConfirmBtn);
 
     const confirmationBanner = await screen.findByTestId('revoke-confirmation-banner');
     expect(confirmationBanner).toBeVisible();
@@ -125,12 +133,14 @@ describe('AccountScreen', () => {
     const refreshedWorkerRow = within(screen.getByRole('table', { name: /personal api tokens/i }))
       .getByText('worker-local-1')
       .closest('tr');
-    expect(within(refreshedWorkerRow!).queryByRole('button', { name: /^revoke$/i })).toBeNull();
+    expect(within(refreshedWorkerRow!).queryByRole('button', { name: /revoke/i })).toBeNull();
 
     const ciRow = within(screen.getByRole('table', { name: /personal api tokens/i }))
       .getByText('nightly-iceberg-ci')
       .closest('tr');
-    expect(within(ciRow!).getByRole('button', { name: /^revoke$/i })).toBeInTheDocument();
+    expect(
+      within(ciRow!).getByRole('button', { name: /^revoke api token nightly-iceberg-ci$/i }),
+    ).toBeInTheDocument();
   });
 
   it('updates copied worker and curl snippets on custom Server URL and disables copy on invalid URLs', async () => {
@@ -170,22 +180,39 @@ describe('AccountScreen', () => {
       `curl -fsS -H 'Authorization: Bearer ${revealedValue}' 'https://unbak.example.com:8443/api/auth/me'`,
     );
 
-    // Invalid URL disables snippet copy buttons and renders inline validation error, while Copy token stays enabled.
+    // Invalid URL disables snippet copy buttons and renders polite inline validation error (no role="alert"), while Copy token stays enabled.
     await user.clear(serverUrlInput);
     await user.type(serverUrlInput, "https://unbak.example.com' && id");
 
     expect(serverUrlInput).toHaveAttribute('aria-invalid', 'true');
-    expect(within(banner).getByRole('alert')).toHaveTextContent(/must not contain quotes/i);
+    expect(within(banner).queryByRole('alert')).not.toBeInTheDocument();
+    const serverUrlErrorId = serverUrlInput.getAttribute('aria-describedby');
+    expect(serverUrlErrorId).toBeTruthy();
+    const serverUrlError = document.getElementById(serverUrlErrorId!);
+    expect(serverUrlError).toHaveAttribute('aria-live', 'polite');
+    expect(serverUrlError).toHaveAttribute('aria-atomic', 'true');
+    expect(serverUrlError).toHaveTextContent(/must not contain quotes/i);
     expect(within(banner).getByRole('button', { name: /^copy worker snippet$/i })).toBeDisabled();
     expect(within(banner).getByRole('button', { name: /^copy curl example$/i })).toBeDisabled();
     expect(within(banner).getByRole('button', { name: /^copy token$/i })).toBeEnabled();
 
-    // Non-http(s) protocol is rejected.
+    // Non-http(s) protocol is rejected via the same polite live region.
     await user.clear(serverUrlInput);
     await user.type(serverUrlInput, 'ftp://unbak.example.com');
-    expect(within(banner).getByRole('alert')).toHaveTextContent(/http:\/\/ or https:\/\//i);
+    expect(within(banner).queryByRole('alert')).not.toBeInTheDocument();
+    expect(serverUrlError).toHaveTextContent(/http:\/\/ or https:\/\//i);
     expect(within(banner).getByRole('button', { name: /^copy worker snippet$/i })).toBeDisabled();
     expect(within(banner).getByRole('button', { name: /^copy curl example$/i })).toBeDisabled();
+
+    // Restoring a valid URL keeps the polite live container mounted (empty) and removes its ID from aria-describedby.
+    await user.clear(serverUrlInput);
+    await user.type(serverUrlInput, 'https://unbak.example.com:8443');
+    expect(serverUrlInput).toHaveAttribute('aria-invalid', 'false');
+    expect(serverUrlError).toBeInTheDocument();
+    expect(serverUrlError).toHaveTextContent('');
+    expect(serverUrlInput.getAttribute('aria-describedby')?.split(/\s+/)).not.toContain(
+      serverUrlErrorId,
+    );
   });
 
   it.each([
@@ -245,11 +272,16 @@ describe('AccountScreen', () => {
       );
       expect(within(banner).getByRole('button', { name: /^copy curl example$/i })).toBeEnabled();
 
-      // Invalid URL renders inline alert and disables curl copy while keeping token copy enabled.
+      // Invalid URL renders polite inline validation error (no role="alert") and disables curl copy while keeping token copy enabled.
       await user.clear(serverUrlInput);
       await user.type(serverUrlInput, 'ftp://unbak.example.com');
       expect(serverUrlInput).toHaveAttribute('aria-invalid', 'true');
-      expect(within(banner).getByRole('alert')).toHaveTextContent(/http:\/\/ or https:\/\//i);
+      expect(within(banner).queryByRole('alert')).not.toBeInTheDocument();
+      const nonWorkerErrorId = serverUrlInput.getAttribute('aria-describedby');
+      expect(nonWorkerErrorId).toBeTruthy();
+      const nonWorkerError = document.getElementById(nonWorkerErrorId!);
+      expect(nonWorkerError).toHaveAttribute('aria-live', 'polite');
+      expect(nonWorkerError).toHaveTextContent(/http:\/\/ or https:\/\//i);
       expect(within(banner).getByRole('button', { name: /^copy curl example$/i })).toBeDisabled();
       expect(within(banner).getByRole('button', { name: /^copy token$/i })).toBeEnabled();
     },
@@ -758,18 +790,40 @@ describe('AccountScreen', () => {
     await user.click(within(banner).getByRole('button', { name: /^copy worker snippet$/i }));
     expect(writeText).toHaveBeenLastCalledWith(expectedClipboard);
 
-    // Control characters in a path input reject worker snippet copy while keeping curl and token copy enabled.
+    // Control characters in path inputs reject worker snippet copy with polite live errors (no role="alert") while keeping curl and token copy enabled.
     fireEvent.change(kekInput, { target: { value: '/tmp/kek\x07.json' } });
     expect(kekInput).toHaveAttribute('aria-invalid', 'true');
-    expect(within(banner).getByRole('alert')).toHaveTextContent(
-      /must not contain control characters or newlines/i,
-    );
+    expect(within(banner).queryByRole('alert')).not.toBeInTheDocument();
+    const kekErrorId = kekInput.getAttribute('aria-describedby');
+    expect(kekErrorId).toBeTruthy();
+    const kekError = document.getElementById(kekErrorId!);
+    expect(kekError).toHaveAttribute('aria-live', 'polite');
+    expect(kekError).toHaveAttribute('aria-atomic', 'true');
+    expect(kekError).toHaveTextContent(/must not contain control characters or newlines/i);
     expect(within(banner).getByTestId('worker-command-preview')).toHaveTextContent(
       /fix the validation errors above/i,
     );
     expect(within(banner).getByRole('button', { name: /^copy worker snippet$/i })).toBeDisabled();
     expect(within(banner).getByRole('button', { name: /^copy curl example$/i })).toBeEnabled();
     expect(within(banner).getByRole('button', { name: /^copy token$/i })).toBeEnabled();
+
+    // Clearing KEK error keeps polite container mounted; invalid Allowed backup directory also uses aria-live="polite".
+    fireEvent.change(kekInput, { target: { value: '.dev-secrets/kek.json' } });
+    expect(kekInput).toHaveAttribute('aria-invalid', 'false');
+    expect(kekError).toBeInTheDocument();
+    expect(kekError).toHaveTextContent('');
+    expect(kekInput.getAttribute('aria-describedby')).not.toBe(kekErrorId);
+
+    fireEvent.change(backupDirInput, { target: { value: '/var/lib/unbak\x07backups' } });
+    expect(backupDirInput).toHaveAttribute('aria-invalid', 'true');
+    expect(within(banner).queryByRole('alert')).not.toBeInTheDocument();
+    const backupDirErrorId = backupDirInput.getAttribute('aria-describedby');
+    expect(backupDirErrorId).toBeTruthy();
+    const backupDirError = document.getElementById(backupDirErrorId!);
+    expect(backupDirError).toHaveAttribute('aria-live', 'polite');
+    expect(backupDirError).toHaveAttribute('aria-atomic', 'true');
+    expect(backupDirError).toHaveTextContent(/must not contain control characters or newlines/i);
+    expect(within(banner).getByRole('button', { name: /^copy worker snippet$/i })).toBeDisabled();
   });
 
   it('guards sidebar navigation and browser Back while an uncopied token banner is open', async () => {
@@ -1039,7 +1093,7 @@ describe('AccountScreen', () => {
     expect(expiredRow).toHaveTextContent('Dec 22, 2026 (Expired)');
     expect(expiredRow).not.toHaveTextContent('(<1d left)');
     expect(within(expiredRow!).queryByText('Expiring soon')).not.toBeInTheDocument();
-    expect(within(expiredRow!).queryByRole('button', { name: /^revoke$/i })).toBeNull();
+    expect(within(expiredRow!).queryByRole('button', { name: /revoke/i })).toBeNull();
     expect(within(expiredRow!).getAllByText('Expired')).toHaveLength(2);
 
     // Active count excludes past-due expired tokens.
@@ -1240,7 +1294,7 @@ describe('AccountScreen', () => {
     renderAppAs('casey.admin', 'account');
     const table = await screen.findByRole('table', { name: 'Personal API tokens' });
     const row = within(table).getByText('ci-audit-reader').closest('tr')!;
-    const trigger = within(row).getByRole('button', { name: /4 scopes/i });
+    const trigger = within(row).getByRole('button', { name: /^4 scopes for ci-audit-reader$/i });
 
     expect(trigger).toHaveAttribute('aria-expanded', 'false');
     expect(trigger).not.toHaveAttribute('aria-controls');
@@ -1377,6 +1431,39 @@ describe('AccountScreen', () => {
       name: 'Execute Runs & Workers',
     });
     expect(runsCheckbox).not.toHaveAttribute('aria-invalid');
+    const runsDescribedByIds = (runsCheckbox.getAttribute('aria-describedby') ?? '')
+      .split(/\s+/)
+      .filter(Boolean);
+    expect(runsDescribedByIds).toContain(`${runsCheckbox.id}-code`);
+    expect(runsDescribedByIds).toContain(`${runsCheckbox.id}-desc`);
+    expect(runsDescribedByIds).not.toContain(`${runsCheckbox.id}-risk`);
+    expect(document.getElementById(`${runsCheckbox.id}-code`)).toHaveTextContent('runs:execute');
+    expect(document.getElementById(`${runsCheckbox.id}-desc`)).toHaveTextContent(/.+/);
+
+    // High-risk scopes also link their High risk badge via aria-describedby.
+    const usersManageCheckbox = within(scopesGroup).getByRole('checkbox', {
+      name: 'Manage Users & Sessions',
+    });
+    const usersManageDescribedByIds = (usersManageCheckbox.getAttribute('aria-describedby') ?? '')
+      .split(/\s+/)
+      .filter(Boolean);
+    expect(usersManageDescribedByIds).toEqual([
+      `${usersManageCheckbox.id}-code`,
+      `${usersManageCheckbox.id}-risk`,
+      `${usersManageCheckbox.id}-desc`,
+    ]);
+    expect(document.getElementById(`${usersManageCheckbox.id}-code`)).toHaveTextContent(
+      'users:manage',
+    );
+    expect(document.getElementById(`${usersManageCheckbox.id}-risk`)).toHaveTextContent(
+      /^High risk$/,
+    );
+    expect(document.getElementById(`${usersManageCheckbox.id}-desc`)).toHaveTextContent(/.+/);
+
+    const allScopeCheckboxesBeforeError = within(scopesGroup).getAllByRole('checkbox');
+    const initialDescribedByByCheckbox = new Map(
+      allScopeCheckboxesBeforeError.map((cb) => [cb, cb.getAttribute('aria-describedby')]),
+    );
 
     // Trigger empty-scope validation error.
     await user.click(within(dialog).getByRole('button', { name: /^worker$/i }));
@@ -1396,18 +1483,20 @@ describe('AccountScreen', () => {
     expect(allScopeCheckboxes.length).toBeGreaterThan(0);
     for (const cb of allScopeCheckboxes) {
       expect(cb).toHaveAttribute('aria-invalid', 'true');
-      expect(cb).toHaveAttribute('aria-describedby', alert.id);
+      const baseDescribedBy = initialDescribedByByCheckbox.get(cb);
+      expect(baseDescribedBy).toBeTruthy();
+      expect(cb).toHaveAttribute('aria-describedby', `${baseDescribedBy} ${alert.id}`);
     }
     expect(allScopeCheckboxes[0]).toHaveFocus();
     expect(within(dialog).getByRole('button', { name: /^worker$/i })).not.toHaveFocus();
 
-    // Selecting a scope clears the error and invalid state.
+    // Selecting a scope clears the error and invalid state while keeping metadata descriptions linked.
     await user.click(within(dialog).getByRole('button', { name: /^worker$/i }));
     expect(within(scopesGroup).queryByRole('alert')).not.toBeInTheDocument();
     expect(scopesGroup).not.toHaveAttribute('aria-describedby');
     for (const cb of allScopeCheckboxes) {
       expect(cb).not.toHaveAttribute('aria-invalid');
-      expect(cb).not.toHaveAttribute('aria-describedby');
+      expect(cb).toHaveAttribute('aria-describedby', initialDescribedByByCheckbox.get(cb)!);
     }
   });
 
@@ -1429,7 +1518,8 @@ describe('AccountScreen', () => {
 
     const table = screen.getByRole('table', { name: 'Personal API tokens' });
     const row = within(table).getByText('readonly-ci').closest('tr')!;
-    const trigger = within(row).getByRole('button', { name: /^5 scopes$/i });
+    const trigger = within(row).getByRole('button', { name: /^5 scopes for readonly-ci$/i });
+    expect(trigger).toHaveTextContent(/^5 scopes$/);
 
     expect(trigger).not.toHaveAttribute('title');
     expect(trigger).toHaveAttribute('aria-expanded', 'false');
@@ -1490,7 +1580,10 @@ describe('AccountScreen', () => {
     renderAppAs('casey.admin', 'account');
     const table = await screen.findByRole('table', { name: 'Personal API tokens' });
     const row = within(table).getByText('keyboard-scopes-ci').closest('tr')!;
-    const trigger = within(row).getByRole('button', { name: /^5 scopes$/i });
+    const trigger = within(row).getByRole('button', {
+      name: /^5 scopes for keyboard-scopes-ci$/i,
+    });
+    expect(trigger).toHaveTextContent(/^5 scopes$/);
 
     expect(trigger).toHaveAttribute('aria-haspopup', 'dialog');
     expect(trigger).toHaveAttribute('aria-expanded', 'false');
@@ -2113,12 +2206,20 @@ describe('AccountScreen', () => {
     const alphaRow = within(tokensTable).getByText('worker-alpha').closest('tr')!;
     const betaRow = within(tokensTable).getByText('worker-beta').closest('tr')!;
 
-    await user.click(within(alphaRow).getByRole('button', { name: /^revoke$/i }));
-    const confirmAlphaBtn = within(alphaRow).getByRole('button', { name: /confirm revoke/i });
+    await user.click(
+      within(alphaRow).getByRole('button', { name: /^revoke api token worker-alpha$/i }),
+    );
+    const confirmAlphaBtn = within(alphaRow).getByRole('button', {
+      name: /^confirm revoke api token worker-alpha$/i,
+    });
     await user.click(confirmAlphaBtn);
 
-    await user.click(within(betaRow).getByRole('button', { name: /^revoke$/i }));
-    const confirmBetaBtn = within(betaRow).getByRole('button', { name: /confirm revoke/i });
+    await user.click(
+      within(betaRow).getByRole('button', { name: /^revoke api token worker-beta$/i }),
+    );
+    const confirmBetaBtn = within(betaRow).getByRole('button', {
+      name: /^confirm revoke api token worker-beta$/i,
+    });
     await user.click(confirmBetaBtn);
 
     await waitFor(() => {

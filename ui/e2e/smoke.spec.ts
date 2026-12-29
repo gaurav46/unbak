@@ -47,7 +47,7 @@ test.describe('unbak governance UI: end-to-end smoke flow', () => {
     const ssn = page.getByRole('article', { name: /dbo\.Patients\.ssn/i });
     await expect(ssn.getByText('***-**-4821')).toBeVisible();
     await expect(ssn.getByRole('button', { name: /unmask \(audited\)/i })).toHaveCount(0);
-    await ssn.getByRole('button', { name: /^accept$/i }).click();
+    await ssn.getByRole('button', { name: /^accept dbo\.Patients\.ssn$/i }).click();
     await expect(ssn.getByText('accepted')).toBeVisible();
 
     await page.getByRole('link', { name: /policy editor/i }).click();

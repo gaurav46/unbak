@@ -93,7 +93,13 @@ describe('DestinationNamingSection', () => {
       />,
     );
 
-    expect(screen.getByRole('alert')).toHaveTextContent(/forbidden/i);
+    const formatError = document.getElementById('test-pipe-namespace-format-error');
+    expect(formatError).toBeInTheDocument();
+    expect(formatError).toHaveAttribute('aria-live', 'polite');
+    expect(formatError).toHaveAttribute('aria-atomic', 'true');
+    expect(formatError).not.toHaveAttribute('role', 'alert');
+    expect(formatError).toHaveTextContent(/forbidden/i);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
 
     rerender(
       <DestinationNamingSection
@@ -1031,7 +1037,7 @@ describe('DestinationNamingSection', () => {
     expect(scrollRegion).not.toHaveClass('max-h-96');
   });
 
-  it('lists all row validation errors in the alert banner with an inline toggle when more than three errors exist', () => {
+  it('lists all row validation errors in a persistent polite live region with an inline toggle when more than three errors exist', () => {
     const twoErrorTables = [
       { schema_name: 'billing', table_name: '2026_invoices' },
       { schema_name: 'ops', table_name: 'audit-log' },
@@ -1041,16 +1047,54 @@ describe('DestinationNamingSection', () => {
       <DestinationNamingSection
         idPrefix="err-test"
         sink={CLICKHOUSE_SINK}
+        tables={TABLES}
+        draft={{ mode: 'custom', format: 'staging_${SOURCE_NAMESPACE}', tablePrefix: 'stg_' }}
+        onChange={vi.fn()}
+      />,
+    );
+
+    // Polite live regions for namespace format, table prefix, and row errors stay mounted before errors appear.
+    const formatErrorRegion = document.getElementById('err-test-namespace-format-error');
+    const prefixErrorRegion = document.getElementById('err-test-table-prefix-error');
+    const rowErrorsRegion = document.getElementById('err-test-row-errors');
+    expect(formatErrorRegion).toHaveAttribute('aria-live', 'polite');
+    expect(formatErrorRegion).toHaveAttribute('aria-atomic', 'true');
+    expect(prefixErrorRegion).toHaveAttribute('aria-live', 'polite');
+    expect(prefixErrorRegion).toHaveAttribute('aria-atomic', 'true');
+    expect(rowErrorsRegion).toHaveAttribute('aria-live', 'polite');
+    expect(rowErrorsRegion).toHaveAttribute('aria-atomic', 'true');
+    expect(rowErrorsRegion).toHaveTextContent('');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    // Invalid table prefix populates its persistent polite live region without mounting role="alert".
+    rerender(
+      <DestinationNamingSection
+        idPrefix="err-test"
+        sink={CLICKHOUSE_SINK}
+        tables={TABLES}
+        draft={{ mode: 'custom', format: 'staging_${SOURCE_NAMESPACE}', tablePrefix: '../bad' }}
+        onChange={vi.fn()}
+      />,
+    );
+    expect(document.getElementById('err-test-table-prefix-error')).toBe(prefixErrorRegion);
+    expect(prefixErrorRegion).toHaveTextContent(/forbidden/i);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    rerender(
+      <DestinationNamingSection
+        idPrefix="err-test"
+        sink={CLICKHOUSE_SINK}
         tables={twoErrorTables}
         draft={{ mode: 'source_defined', format: '', tablePrefix: '' }}
         onChange={vi.fn()}
       />,
     );
 
-    const alert = screen.getByRole('alert');
-    expect(alert).toHaveTextContent('2 table naming errors');
-    expect(alert).toHaveTextContent('billing.2026_invoices');
-    expect(alert).toHaveTextContent('ops.audit-log');
+    expect(document.getElementById('err-test-row-errors')).toBe(rowErrorsRegion);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(rowErrorsRegion).toHaveTextContent('2 table naming errors');
+    expect(rowErrorsRegion).toHaveTextContent('billing.2026_invoices');
+    expect(rowErrorsRegion).toHaveTextContent('ops.audit-log');
     expect(screen.queryByRole('button', { name: /Show all/i })).not.toBeInTheDocument();
 
     const fiveErrorTables = [
@@ -1071,12 +1115,13 @@ describe('DestinationNamingSection', () => {
       />,
     );
 
-    expect(alert).toHaveTextContent('5 table naming errors');
-    expect(alert).toHaveTextContent('billing.2026_invoices');
-    expect(alert).toHaveTextContent('ops.audit-log');
-    expect(alert).toHaveTextContent('ops.bad-table-3');
-    expect(alert).not.toHaveTextContent('ops.bad-table-4');
-    expect(alert).not.toHaveTextContent('ops.bad-table-5');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(rowErrorsRegion).toHaveTextContent('5 table naming errors');
+    expect(rowErrorsRegion).toHaveTextContent('billing.2026_invoices');
+    expect(rowErrorsRegion).toHaveTextContent('ops.audit-log');
+    expect(rowErrorsRegion).toHaveTextContent('ops.bad-table-3');
+    expect(rowErrorsRegion).not.toHaveTextContent('ops.bad-table-4');
+    expect(rowErrorsRegion).not.toHaveTextContent('ops.bad-table-5');
 
     const errorToggle = screen.getByRole('button', { name: 'Show all 5 errors' });
     expect(errorToggle).toHaveAttribute('aria-expanded', 'false');
@@ -1086,12 +1131,12 @@ describe('DestinationNamingSection', () => {
     expect(errorToggle).toHaveAttribute('aria-expanded', 'true');
     expect(errorToggle).toHaveAttribute('aria-controls', 'err-test-row-errors-list');
     expect(errorToggle).toHaveTextContent('Show fewer errors');
-    expect(alert).toHaveTextContent('ops.bad-table-4');
-    expect(alert).toHaveTextContent('ops.bad-table-5');
+    expect(rowErrorsRegion).toHaveTextContent('ops.bad-table-4');
+    expect(rowErrorsRegion).toHaveTextContent('ops.bad-table-5');
 
     fireEvent.click(errorToggle);
     expect(errorToggle).toHaveAttribute('aria-expanded', 'false');
-    expect(alert).not.toHaveTextContent('ops.bad-table-4');
+    expect(rowErrorsRegion).not.toHaveTextContent('ops.bad-table-4');
   });
 
   it('provides accessible expand/collapse controls for cross-pipeline collisions and intra-pipeline duplicates inside the single live status region', () => {

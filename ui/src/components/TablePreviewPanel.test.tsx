@@ -1180,4 +1180,24 @@ describe('TablePreviewPanel', () => {
       /lower-env guardrail.*ssn.*phi\.direct/i,
     );
   });
+
+  it('exposes Masked samples permission requirement via keyboard-accessible DetailPopover when user lacks samples:unmask', async () => {
+    const user = userEvent.setup();
+    renderTablePreview({ username: 'pat.viewer' });
+
+    const maskedBadge = await screen.findByRole('button', { name: /masked samples/i });
+    expect(maskedBadge).not.toHaveAttribute('title');
+    expect(maskedBadge).toHaveAttribute('aria-expanded', 'false');
+
+    maskedBadge.focus();
+    await user.keyboard('{Enter}');
+    const dialog = screen.getByRole('dialog', { name: /masked samples permission details/i });
+    expect(dialog).toHaveTextContent('Requires samples:unmask permission');
+
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('dialog', { name: /masked samples permission details/i }),
+    ).not.toBeInTheDocument();
+    expect(maskedBadge).toHaveFocus();
+  });
 });
