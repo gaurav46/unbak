@@ -442,6 +442,9 @@ export function GuidedPipelineSetupWizard({
     (j) => j.status === 'pending' || j.status === 'leased',
   );
   const triggerDiscovery = useTriggerDiscovery(selectedConnection?.id ?? '');
+  const discoveryRequestTokenRef = useRef(0);
+  const activeConnectionId = selectedConnection?.id ?? null;
+  const activeConnectionIdRef = useRef<string | null>(activeConnectionId);
   const [discoveryErrorState, setDiscoveryErrorState] = useState<{
     connectionId: string;
     message: string;
@@ -450,6 +453,30 @@ export function GuidedPipelineSetupWizard({
     discoveryErrorState && discoveryErrorState.connectionId === selectedConnection?.id
       ? discoveryErrorState.message
       : null;
+
+  const handleTriggerDiscovery = useCallback(
+    (fallbackMessage: string) => {
+      if (!selectedConnection) return;
+      const targetConnectionId = selectedConnection.id;
+      const requestToken = ++discoveryRequestTokenRef.current;
+      setDiscoveryErrorState(null);
+      triggerDiscovery.mutate(undefined, {
+        onError: (err) => {
+          if (
+            discoveryRequestTokenRef.current !== requestToken ||
+            activeConnectionIdRef.current !== targetConnectionId
+          ) {
+            return;
+          }
+          setDiscoveryErrorState({
+            connectionId: targetConnectionId,
+            message: `Snapshot discovery failed: ${errorMessage(err, fallbackMessage)}`,
+          });
+        },
+      });
+    },
+    [selectedConnection, triggerDiscovery],
+  );
 
   const effectiveSnapshot = useMemo(() => {
     if (wizardState.snapshotId) {
@@ -610,6 +637,9 @@ export function GuidedPipelineSetupWizard({
       hasMoreClassifications ||
       classificationsFailed);
   const reviewClassifications = useReviewClassifications(effectiveSnapshot?.id ?? null);
+  const classificationReviewRequestTokenRef = useRef(0);
+  const activeSnapshotId = effectiveSnapshot?.id ?? null;
+  const activeSnapshotIdRef = useRef<string | null>(activeSnapshotId);
   const [classificationReviewErrorState, setClassificationReviewErrorState] = useState<{
     snapshotId: string | null;
     message: string;
@@ -618,7 +648,6 @@ export function GuidedPipelineSetupWizard({
     if (reviewClassifications.isPending) {
       return null;
     }
-    const activeSnapshotId = effectiveSnapshot?.id ?? null;
     if (
       classificationReviewErrorState &&
       classificationReviewErrorState.snapshotId === activeSnapshotId
@@ -626,7 +655,72 @@ export function GuidedPipelineSetupWizard({
       return classificationReviewErrorState.message;
     }
     return null;
-  }, [classificationReviewErrorState, effectiveSnapshot?.id, reviewClassifications.isPending]);
+  }, [classificationReviewErrorState, activeSnapshotId, reviewClassifications.isPending]);
+
+  useEffect(() => {
+    if (activeConnectionIdRef.current !== activeConnectionId) {
+      activeConnectionIdRef.current = activeConnectionId;
+      discoveryRequestTokenRef.current += 1;
+      classificationReviewRequestTokenRef.current += 1;
+    }
+  }, [activeConnectionId]);
+
+  useEffect(() => {
+    if (activeSnapshotIdRef.current !== activeSnapshotId) {
+      activeSnapshotIdRef.current = activeSnapshotId;
+      classificationReviewRequestTokenRef.current += 1;
+    }
+  }, [activeSnapshotId]);
+
+  const handleReviewClassification = useCallback(
+    (
+      item: (typeof classifications)[number],
+      body: Parameters<typeof reviewClassifications.mutate>[0][number]['body'],
+    ) => {
+      const itemLabel = `${item.column_name} (${item.table_ref})`;
+      const targetSnapshotId = activeSnapshotId;
+      const requestToken = ++classificationReviewRequestTokenRef.current;
+      setClassificationReviewErrorState(null);
+      reviewClassifications.mutate([{ suggestionId: item.id, body }], {
+        onSuccess: (result) => {
+          if (
+            classificationReviewRequestTokenRef.current !== requestToken ||
+            activeSnapshotIdRef.current !== targetSnapshotId
+          ) {
+            return;
+          }
+          if (result.failures.length > 0) {
+            const first = result.failures[0]!;
+            const suffix =
+              result.failures.length > 1 ? ` (+${result.failures.length - 1} more)` : '';
+            setClassificationReviewErrorState({
+              snapshotId: targetSnapshotId,
+              message: `Failed to review ${itemLabel}: ${errorMessage(
+                first.error,
+                'Unable to save classification review.',
+              )}${suffix}`,
+            });
+          }
+        },
+        onError: (err) => {
+          if (
+            classificationReviewRequestTokenRef.current !== requestToken ||
+            activeSnapshotIdRef.current !== targetSnapshotId
+          ) {
+            return;
+          }
+          setClassificationReviewErrorState({
+            snapshotId: targetSnapshotId,
+            message: `Failed to review ${itemLabel}: ${errorMessage(
+              err,
+              'Unable to save classification review.',
+            )}`,
+          });
+        },
+      });
+    },
+    [activeSnapshotId, reviewClassifications],
+  );
 
   const [policyModeOverride, setPolicyModeOverride] = useState<'existing' | 'create' | null>(null);
   const policyMode: 'existing' | 'create' =
@@ -781,9 +875,15 @@ export function GuidedPipelineSetupWizard({
       setWizardState((current) => applyWizardStateTransition(current, patch));
 
       if (next.connectionId !== prev.connectionId) {
+        activeConnectionIdRef.current = next.connectionId;
+        activeSnapshotIdRef.current = next.snapshotId;
+        discoveryRequestTokenRef.current += 1;
+        classificationReviewRequestTokenRef.current += 1;
         setDiscoveryErrorState(null);
         setClassificationReviewErrorState(null);
       } else if (next.snapshotId !== prev.snapshotId) {
+        activeSnapshotIdRef.current = next.snapshotId;
+        classificationReviewRequestTokenRef.current += 1;
         setClassificationReviewErrorState(null);
       }
 
@@ -1714,7 +1814,9 @@ export function GuidedPipelineSetupWizard({
 
             <AsyncSection
               isLoading={connectionsQuery.isLoading}
-              error={connectionsQuery.isError ? connectionsQuery.error : null}
+              error={
+                connectionsQuery.isError && connections.length === 0 ? connectionsQuery.error : null
+              }
               isEmpty={connections.length === 0}
               onRetry={() => void connectionsQuery.refetch()}
               isRetrying={connectionsQuery.isFetching}
@@ -1737,45 +1839,57 @@ export function GuidedPipelineSetupWizard({
                 </div>
               }
             >
-              <div
-                className="grid grid-cols-1 sm:grid-cols-2 gap-3"
-                role="radiogroup"
-                aria-label="Source connections"
-              >
-                {connections.map((conn, index) => {
-                  const selected = conn.id === wizardState.connectionId;
-                  const hasSelected = connections.some((c) => c.id === wizardState.connectionId);
-                  return (
-                    <button
-                      key={conn.id}
-                      type="button"
-                      role="radio"
-                      aria-checked={selected}
-                      tabIndex={selected || (!hasSelected && index === 0) ? 0 : -1}
-                      onClick={() => commitState({ connectionId: conn.id })}
-                      onKeyDown={(e) =>
-                        handleRadioGroupKeyDown(e, connections, index, (next) =>
-                          commitState({ connectionId: next.id }),
-                        )
-                      }
-                      className={`text-left rounded-lg border p-3.5 text-xs transition-colors cursor-pointer ${
-                        selected
-                          ? 'border-indigo-600 bg-indigo-50/70 text-slate-900'
-                          : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-800'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-semibold text-slate-900">{conn.name}</span>
-                        <span className="inline-flex items-center rounded-lg bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-700">
-                          {conn.kind}
-                        </span>
-                      </div>
-                      <p className="mt-1 text-[11px] text-slate-500 font-mono truncate">
-                        {conn.id}
-                      </p>
-                    </button>
-                  );
-                })}
+              <div className="space-y-2.5">
+                {connectionsQuery.isError && (
+                  <QueryErrorBanner
+                    compact
+                    title="Unable to refresh source connections"
+                    error={connectionsQuery.error}
+                    onRetry={() => void connectionsQuery.refetch()}
+                    isRetrying={connectionsQuery.isFetching}
+                    testId="wizard-connections-error"
+                  />
+                )}
+                <div
+                  className="grid grid-cols-1 sm:grid-cols-2 gap-3"
+                  role="radiogroup"
+                  aria-label="Source connections"
+                >
+                  {connections.map((conn, index) => {
+                    const selected = conn.id === wizardState.connectionId;
+                    const hasSelected = connections.some((c) => c.id === wizardState.connectionId);
+                    return (
+                      <button
+                        key={conn.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={selected}
+                        tabIndex={selected || (!hasSelected && index === 0) ? 0 : -1}
+                        onClick={() => commitState({ connectionId: conn.id })}
+                        onKeyDown={(e) =>
+                          handleRadioGroupKeyDown(e, connections, index, (next) =>
+                            commitState({ connectionId: next.id }),
+                          )
+                        }
+                        className={`text-left rounded-lg border p-3.5 text-xs transition-colors cursor-pointer ${
+                          selected
+                            ? 'border-indigo-600 bg-indigo-50/70 text-slate-900'
+                            : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-800'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-slate-900">{conn.name}</span>
+                          <span className="inline-flex items-center rounded-lg bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-700">
+                            {conn.kind}
+                          </span>
+                        </div>
+                        <p className="mt-1 text-[11px] text-slate-500 font-mono truncate">
+                          {conn.id}
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             </AsyncSection>
 
@@ -1802,21 +1916,7 @@ export function GuidedPipelineSetupWizard({
                           ? 'A snapshot discovery scan is already running for this source.'
                           : undefined
                       }
-                      onClick={() => {
-                        const targetConnectionId = selectedConnection.id;
-                        setDiscoveryErrorState(null);
-                        triggerDiscovery.mutate(undefined, {
-                          onError: (err) => {
-                            setDiscoveryErrorState({
-                              connectionId: targetConnectionId,
-                              message: `Snapshot discovery failed: ${errorMessage(
-                                err,
-                                'Unable to queue discovery scan.',
-                              )}`,
-                            });
-                          },
-                        });
-                      }}
+                      onClick={() => handleTriggerDiscovery('Unable to queue discovery scan.')}
                       icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
                     >
                       {activeDiscoveryJob ? 'Discovery in progress…' : 'Discover Snapshots'}
@@ -1840,7 +1940,9 @@ export function GuidedPipelineSetupWizard({
 
                 <AsyncSection
                   isLoading={snapshotsQuery.isLoading}
-                  error={snapshotsQuery.isError ? snapshotsQuery.error : null}
+                  error={
+                    snapshotsQuery.isError && snapshots.length === 0 ? snapshotsQuery.error : null
+                  }
                   isEmpty={snapshots.length === 0}
                   onRetry={() => void snapshotsQuery.refetch()}
                   isRetrying={snapshotsQuery.isFetching}
@@ -1858,20 +1960,32 @@ export function GuidedPipelineSetupWizard({
                     </p>
                   }
                 >
-                  <label className="block max-w-md">
-                    <span className="font-medium text-slate-700">Active snapshot</span>
-                    <Select
-                      value={effectiveSnapshot?.id ?? ''}
-                      onChange={(e) => commitState({ snapshotId: e.target.value || null })}
-                      className="mt-1 w-full rounded-md px-2 py-1"
-                    >
-                      {snapshots.map((snap) => (
-                        <option key={snap.id} value={snap.id}>
-                          {snap.database_name ?? snap.snapshot_key} ({snap.discovered_at})
-                        </option>
-                      ))}
-                    </Select>
-                  </label>
+                  <div className="space-y-2.5">
+                    {snapshotsQuery.isError && (
+                      <QueryErrorBanner
+                        compact
+                        title="Unable to refresh discovered snapshots"
+                        error={snapshotsQuery.error}
+                        onRetry={() => void snapshotsQuery.refetch()}
+                        isRetrying={snapshotsQuery.isFetching}
+                        testId="wizard-snapshots-error"
+                      />
+                    )}
+                    <label className="block max-w-md">
+                      <span className="font-medium text-slate-700">Active snapshot</span>
+                      <Select
+                        value={effectiveSnapshot?.id ?? ''}
+                        onChange={(e) => commitState({ snapshotId: e.target.value || null })}
+                        className="mt-1 w-full rounded-md px-2 py-1"
+                      >
+                        {snapshots.map((snap) => (
+                          <option key={snap.id} value={snap.id}>
+                            {snap.database_name ?? snap.snapshot_key} ({snap.discovered_at})
+                          </option>
+                        ))}
+                      </Select>
+                    </label>
+                  </div>
                 </AsyncSection>
               </div>
             )}
@@ -1982,7 +2096,7 @@ export function GuidedPipelineSetupWizard({
 
             <AsyncSection
               isLoading={sinksQuery.isLoading}
-              error={sinksQuery.isError ? sinksQuery.error : null}
+              error={sinksQuery.isError && sinks.length === 0 ? sinksQuery.error : null}
               isEmpty={sinks.length === 0}
               onRetry={() => void sinksQuery.refetch()}
               isRetrying={sinksQuery.isFetching}
@@ -2002,45 +2116,57 @@ export function GuidedPipelineSetupWizard({
                 </div>
               }
             >
-              <div
-                className="grid grid-cols-1 sm:grid-cols-2 gap-3"
-                role="radiogroup"
-                aria-label="Target sinks"
-              >
-                {sinks.map((sink, index) => {
-                  const selected = sink.id === wizardState.sinkId;
-                  const hasSelected = sinks.some((s) => s.id === wizardState.sinkId);
-                  return (
-                    <button
-                      key={sink.id}
-                      type="button"
-                      role="radio"
-                      aria-checked={selected}
-                      tabIndex={selected || (!hasSelected && index === 0) ? 0 : -1}
-                      onClick={() => commitState({ sinkId: sink.id })}
-                      onKeyDown={(e) =>
-                        handleRadioGroupKeyDown(e, sinks, index, (next) =>
-                          commitState({ sinkId: next.id }),
-                        )
-                      }
-                      className={`text-left rounded-lg border p-3.5 text-xs transition-colors cursor-pointer ${
-                        selected
-                          ? 'border-indigo-600 bg-indigo-50/70 text-slate-900'
-                          : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-800'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-semibold text-slate-900">{sink.name}</span>
-                        <span className="inline-flex items-center rounded-lg bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-700">
-                          {sink.kind}
-                        </span>
-                      </div>
-                      <p className="mt-1 text-[11px] text-slate-500 font-mono truncate">
-                        {sink.id}
-                      </p>
-                    </button>
-                  );
-                })}
+              <div className="space-y-2.5">
+                {sinksQuery.isError && (
+                  <QueryErrorBanner
+                    compact
+                    title="Unable to refresh target sinks"
+                    error={sinksQuery.error}
+                    onRetry={() => void sinksQuery.refetch()}
+                    isRetrying={sinksQuery.isFetching}
+                    testId="wizard-sinks-error"
+                  />
+                )}
+                <div
+                  className="grid grid-cols-1 sm:grid-cols-2 gap-3"
+                  role="radiogroup"
+                  aria-label="Target sinks"
+                >
+                  {sinks.map((sink, index) => {
+                    const selected = sink.id === wizardState.sinkId;
+                    const hasSelected = sinks.some((s) => s.id === wizardState.sinkId);
+                    return (
+                      <button
+                        key={sink.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={selected}
+                        tabIndex={selected || (!hasSelected && index === 0) ? 0 : -1}
+                        onClick={() => commitState({ sinkId: sink.id })}
+                        onKeyDown={(e) =>
+                          handleRadioGroupKeyDown(e, sinks, index, (next) =>
+                            commitState({ sinkId: next.id }),
+                          )
+                        }
+                        className={`text-left rounded-lg border p-3.5 text-xs transition-colors cursor-pointer ${
+                          selected
+                            ? 'border-indigo-600 bg-indigo-50/70 text-slate-900'
+                            : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-800'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-slate-900">{sink.name}</span>
+                          <span className="inline-flex items-center rounded-lg bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-700">
+                            {sink.kind}
+                          </span>
+                        </div>
+                        <p className="mt-1 text-[11px] text-slate-500 font-mono truncate">
+                          {sink.id}
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             </AsyncSection>
           </div>
@@ -2099,7 +2225,11 @@ export function GuidedPipelineSetupWizard({
               <div className="space-y-3">
                 <AsyncSection
                   isLoading={policiesQuery.isLoading}
-                  error={policiesQuery.isError ? policiesQuery.error : null}
+                  error={
+                    policiesQuery.isError && matchingPolicies.length === 0
+                      ? policiesQuery.error
+                      : null
+                  }
                   isEmpty={matchingPolicies.length === 0}
                   onRetry={() => void policiesQuery.refetch()}
                   isRetrying={policiesQuery.isFetching}
@@ -2125,59 +2255,71 @@ export function GuidedPipelineSetupWizard({
                     </div>
                   }
                 >
-                  <div className="space-y-2" role="radiogroup" aria-label="Matching policies">
-                    {matchingPolicies.map((pol, index) => {
-                      const selected = pol.id === wizardState.policyId;
-                      const hasSelected = matchingPolicies.some(
-                        (p) => p.id === wizardState.policyId,
-                      );
-                      const hasApproved = pol.latest_approved_version != null;
-                      return (
-                        <button
-                          key={pol.id}
-                          type="button"
-                          role="radio"
-                          aria-checked={selected}
-                          tabIndex={selected || (!hasSelected && index === 0) ? 0 : -1}
-                          onClick={() => handleSelectExistingPolicy(pol)}
-                          onKeyDown={(e) =>
-                            handleRadioGroupKeyDown(
-                              e,
-                              matchingPolicies,
-                              index,
-                              handleSelectExistingPolicy,
-                            )
-                          }
-                          className={`w-full text-left rounded-lg border p-3.5 text-xs transition-colors cursor-pointer ${
-                            selected
-                              ? 'border-indigo-600 bg-indigo-50/70'
-                              : 'border-slate-200 bg-white hover:bg-slate-50'
-                          }`}
-                        >
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="font-semibold text-slate-900">{pol.name}</div>
-                            <div className="flex items-center gap-2">
-                              <span className="inline-flex items-center rounded-lg bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-700">
-                                {pol.environment}
-                              </span>
-                              {hasApproved ? (
-                                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[11px] font-medium text-emerald-800">
-                                  <Check className="h-3 w-3" aria-hidden="true" />
-                                  Approved v{pol.latest_approved_version}
+                  <div className="space-y-2.5">
+                    {policiesQuery.isError && (
+                      <QueryErrorBanner
+                        compact
+                        title="Unable to refresh matching policies"
+                        error={policiesQuery.error}
+                        onRetry={() => void policiesQuery.refetch()}
+                        isRetrying={policiesQuery.isFetching}
+                        testId="wizard-policies-error"
+                      />
+                    )}
+                    <div className="space-y-2" role="radiogroup" aria-label="Matching policies">
+                      {matchingPolicies.map((pol, index) => {
+                        const selected = pol.id === wizardState.policyId;
+                        const hasSelected = matchingPolicies.some(
+                          (p) => p.id === wizardState.policyId,
+                        );
+                        const hasApproved = pol.latest_approved_version != null;
+                        return (
+                          <button
+                            key={pol.id}
+                            type="button"
+                            role="radio"
+                            aria-checked={selected}
+                            tabIndex={selected || (!hasSelected && index === 0) ? 0 : -1}
+                            onClick={() => handleSelectExistingPolicy(pol)}
+                            onKeyDown={(e) =>
+                              handleRadioGroupKeyDown(
+                                e,
+                                matchingPolicies,
+                                index,
+                                handleSelectExistingPolicy,
+                              )
+                            }
+                            className={`w-full text-left rounded-lg border p-3.5 text-xs transition-colors cursor-pointer ${
+                              selected
+                                ? 'border-indigo-600 bg-indigo-50/70'
+                                : 'border-slate-200 bg-white hover:bg-slate-50'
+                            }`}
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="font-semibold text-slate-900">{pol.name}</div>
+                              <div className="flex items-center gap-2">
+                                <span className="inline-flex items-center rounded-lg bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-700">
+                                  {pol.environment}
                                 </span>
-                              ) : (
-                                <span className="inline-flex items-center rounded-full bg-amber-50 border border-amber-200 px-2 py-0.5 text-[11px] font-medium text-amber-800">
-                                  {formatPolicyStateLabel(pol.latest_version_state ?? null)}
-                                </span>
-                              )}
+                                {hasApproved ? (
+                                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[11px] font-medium text-emerald-800">
+                                    <Check className="h-3 w-3" aria-hidden="true" />
+                                    Approved v{pol.latest_approved_version}
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex items-center rounded-full bg-amber-50 border border-amber-200 px-2 py-0.5 text-[11px] font-medium text-amber-800">
+                                    {formatPolicyStateLabel(pol.latest_version_state ?? null)}
+                                  </span>
+                                )}
+                              </div>
                             </div>
-                          </div>
-                          {pol.description && (
-                            <p className="mt-1 text-[11px] text-slate-600">{pol.description}</p>
-                          )}
-                        </button>
-                      );
-                    })}
+                            {pol.description && (
+                              <p className="mt-1 text-[11px] text-slate-600">{pol.description}</p>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
                 </AsyncSection>
               </div>
@@ -2353,48 +2495,11 @@ export function GuidedPipelineSetupWizard({
                                       size="sm"
                                       pending={reviewClassifications.isPending}
                                       onClick={() => {
-                                        const itemLabel = `${item.column_name} (${item.table_ref})`;
-                                        const targetSnapshotId = effectiveSnapshot?.id ?? null;
-                                        setClassificationReviewErrorState(null);
                                         armClassificationRemovalFocus(itemIndex);
-                                        reviewClassifications.mutate(
-                                          [
-                                            {
-                                              suggestionId: item.id,
-                                              body: {
-                                                decision: 'accept',
-                                                label: item.suggested_label,
-                                              },
-                                            },
-                                          ],
-                                          {
-                                            onSuccess: (result) => {
-                                              if (result.failures.length > 0) {
-                                                const first = result.failures[0]!;
-                                                const suffix =
-                                                  result.failures.length > 1
-                                                    ? ` (+${result.failures.length - 1} more)`
-                                                    : '';
-                                                setClassificationReviewErrorState({
-                                                  snapshotId: targetSnapshotId,
-                                                  message: `Failed to review ${itemLabel}: ${errorMessage(
-                                                    first.error,
-                                                    'Unable to save classification review.',
-                                                  )}${suffix}`,
-                                                });
-                                              }
-                                            },
-                                            onError: (err) => {
-                                              setClassificationReviewErrorState({
-                                                snapshotId: targetSnapshotId,
-                                                message: `Failed to review ${itemLabel}: ${errorMessage(
-                                                  err,
-                                                  'Unable to save classification review.',
-                                                )}`,
-                                              });
-                                            },
-                                          },
-                                        );
+                                        handleReviewClassification(item, {
+                                          decision: 'accept',
+                                          label: item.suggested_label,
+                                        });
                                       }}
                                     >
                                       Accept
@@ -2403,45 +2508,8 @@ export function GuidedPipelineSetupWizard({
                                       size="sm"
                                       pending={reviewClassifications.isPending}
                                       onClick={() => {
-                                        const itemLabel = `${item.column_name} (${item.table_ref})`;
-                                        const targetSnapshotId = effectiveSnapshot?.id ?? null;
-                                        setClassificationReviewErrorState(null);
                                         armClassificationRemovalFocus(itemIndex);
-                                        reviewClassifications.mutate(
-                                          [
-                                            {
-                                              suggestionId: item.id,
-                                              body: { decision: 'reject' },
-                                            },
-                                          ],
-                                          {
-                                            onSuccess: (result) => {
-                                              if (result.failures.length > 0) {
-                                                const first = result.failures[0]!;
-                                                const suffix =
-                                                  result.failures.length > 1
-                                                    ? ` (+${result.failures.length - 1} more)`
-                                                    : '';
-                                                setClassificationReviewErrorState({
-                                                  snapshotId: targetSnapshotId,
-                                                  message: `Failed to review ${itemLabel}: ${errorMessage(
-                                                    first.error,
-                                                    'Unable to save classification review.',
-                                                  )}${suffix}`,
-                                                });
-                                              }
-                                            },
-                                            onError: (err) => {
-                                              setClassificationReviewErrorState({
-                                                snapshotId: targetSnapshotId,
-                                                message: `Failed to review ${itemLabel}: ${errorMessage(
-                                                  err,
-                                                  'Unable to save classification review.',
-                                                )}`,
-                                              });
-                                            },
-                                          },
-                                        );
+                                        handleReviewClassification(item, { decision: 'reject' });
                                       }}
                                     >
                                       Reject
@@ -2581,22 +2649,11 @@ export function GuidedPipelineSetupWizard({
                                             ? 'Select a source connection on Step 1 first.'
                                             : undefined
                                       }
-                                      onClick={() => {
-                                        if (!selectedConnection) return;
-                                        const targetConnectionId = selectedConnection.id;
-                                        setDiscoveryErrorState(null);
-                                        triggerDiscovery.mutate(undefined, {
-                                          onError: (err) => {
-                                            setDiscoveryErrorState({
-                                              connectionId: targetConnectionId,
-                                              message: `Snapshot discovery failed: ${errorMessage(
-                                                err,
-                                                'Unable to start snapshot discovery.',
-                                              )}`,
-                                            });
-                                          },
-                                        });
-                                      }}
+                                      onClick={() =>
+                                        handleTriggerDiscovery(
+                                          'Unable to start snapshot discovery.',
+                                        )
+                                      }
                                       icon={
                                         <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
                                       }
@@ -2666,22 +2723,11 @@ export function GuidedPipelineSetupWizard({
                                                 ? 'Select a source connection on Step 1 first.'
                                                 : undefined
                                           }
-                                          onClick={() => {
-                                            if (!selectedConnection) return;
-                                            const targetConnectionId = selectedConnection.id;
-                                            setDiscoveryErrorState(null);
-                                            triggerDiscovery.mutate(undefined, {
-                                              onError: (err) => {
-                                                setDiscoveryErrorState({
-                                                  connectionId: targetConnectionId,
-                                                  message: `Snapshot discovery failed: ${errorMessage(
-                                                    err,
-                                                    'Unable to start snapshot discovery.',
-                                                  )}`,
-                                                });
-                                              },
-                                            });
-                                          }}
+                                          onClick={() =>
+                                            handleTriggerDiscovery(
+                                              'Unable to start snapshot discovery.',
+                                            )
+                                          }
                                           icon={
                                             <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
                                           }

@@ -1,3 +1,4 @@
+import { onlineManager } from '@tanstack/react-query';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
@@ -3159,5 +3160,216 @@ describe('GuidedPipelineSetupWizard', () => {
 
     resolveVersions();
     expect(await within(wizard).findByTestId('peer-approval-status-card')).toBeInTheDocument();
+  });
+
+  it('keeps cached sinks selectable when a background refetch fails and recovers on Retry', async () => {
+    const user = userEvent.setup();
+    let failSinks = false;
+
+    server.use(
+      http.get(`${API_BASE}/sinks`, () => {
+        if (failSinks) {
+          return HttpResponse.json({ error: 'Sinks registry unavailable (503)' }, { status: 503 });
+        }
+        return HttpResponse.json([
+          {
+            id: SINK_CH,
+            name: 'ch-analytics-lower',
+            kind: 'clickhouse',
+            config: { endpoint: 'https://ch.synthetic.local:8443', database: 'analytics' },
+            secret_id: null,
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-20T00:00:00Z',
+          },
+        ]);
+      }),
+    );
+
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=2&connectionId=${CONN_CLINICAL}`,
+    );
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    const sinkRadio = await within(wizard).findByRole('radio', { name: /ch-analytics-lower/i });
+    expect(sinkRadio).toBeInTheDocument();
+
+    // Trigger a failing background refetch; cached sink must remain visible and selectable.
+    failSinks = true;
+    onlineManager.setOnline(false);
+    onlineManager.setOnline(true);
+
+    const errorBanner = await within(wizard).findByTestId('wizard-sinks-error');
+    expect(errorBanner).toHaveAttribute('role', 'alert');
+    const cachedRadio = within(wizard).getByRole('radio', { name: /ch-analytics-lower/i });
+    expect(cachedRadio).toBeInTheDocument();
+    await user.click(cachedRadio);
+    expect(cachedRadio).toHaveAttribute('aria-checked', 'true');
+
+    // Retry clears the refresh error while keeping the cached sink selected.
+    failSinks = false;
+    await user.click(within(errorBanner).getByRole('button', { name: /retry/i }));
+    await waitFor(() => {
+      expect(within(wizard).queryByTestId('wizard-sinks-error')).not.toBeInTheDocument();
+    });
+    expect(within(wizard).getByRole('radio', { name: /ch-analytics-lower/i })).toHaveAttribute(
+      'aria-checked',
+      'true',
+    );
+  });
+
+  it('ignores late discovery and classification review errors after switching sources or snapshots', async () => {
+    const user = userEvent.setup();
+    const CONN_ALT = '00000000-0000-4000-8002-000000000099';
+    const SNAP_ALT = '00000000-0000-4000-8003-000000000099';
+    const SUGGESTION_LATE = '00000000-0000-4000-8007-000000000977';
+
+    let releaseDiscoveryError: () => void = () => {};
+    const discoveryPending = new Promise<void>((resolve) => {
+      releaseDiscoveryError = resolve;
+    });
+    let releaseReviewError: () => void = () => {};
+    const reviewPending = new Promise<void>((resolve) => {
+      releaseReviewError = resolve;
+    });
+
+    server.use(
+      http.get(`${API_BASE}/connections`, () =>
+        HttpResponse.json([
+          {
+            id: CONN_CLINICAL,
+            name: 'clinical-primary-bak',
+            kind: 'mssql-bak',
+            config: { uri: 's3://synthetic-backups/clinical/' },
+            secret_id: null,
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-20T00:00:00Z',
+          },
+          {
+            id: CONN_ALT,
+            name: 'billing-secondary-pg',
+            kind: 'postgres',
+            config: { host: 'pg.synthetic.local', port: 5432, database: 'billing' },
+            secret_id: null,
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-20T00:00:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/connections/${CONN_CLINICAL}/snapshots`, () =>
+        HttpResponse.json([
+          {
+            id: SNAP_CLINICAL,
+            connection_id: CONN_CLINICAL,
+            snapshot_key: 'clinical-a.bak',
+            database_name: 'clinical_a',
+            discovered_at: '2026-12-20T00:00:00Z',
+          },
+          {
+            id: SNAP_ALT,
+            connection_id: CONN_CLINICAL,
+            snapshot_key: 'clinical-b.bak',
+            database_name: 'clinical_b',
+            discovered_at: '2026-12-21T00:00:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/connections/${CONN_ALT}/snapshots`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections/:id/discovery-jobs`, () => HttpResponse.json([])),
+      http.post(`${API_BASE}/connections/${CONN_CLINICAL}/discover`, async () => {
+        await discoveryPending;
+        return HttpResponse.json(
+          { error: { code: 'SERVICE_UNAVAILABLE', message: 'Late discovery failure' } },
+          { status: 503 },
+        );
+      }),
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/snapshots/:snapId/catalog`, ({ params }) =>
+        HttpResponse.json({
+          snapshot_id: String(params.snapId),
+          tables: [
+            {
+              schema_name: 'dbo',
+              table_name: 'patients',
+              columns: [{ name: 'id', data_type: 'int', nullable: false }],
+            },
+          ],
+        }),
+      ),
+      http.get(`${API_BASE}/snapshots/:snapId/classifications`, ({ params }) =>
+        HttpResponse.json({
+          items: [
+            {
+              id: SUGGESTION_LATE,
+              snapshot_id: String(params.snapId),
+              table_ref: 'dbo.patients',
+              column_name: 'api_secret',
+              suggested_label: 'secret',
+              confidence: 0.98,
+              detector: 'regex',
+              evidence: {},
+              masked_samples: [],
+              recommended_action: 'drop',
+              status: 'pending',
+            },
+          ],
+          total: 1,
+          snapshot_total: 1,
+          limit: 100,
+          offset: 0,
+          has_more: false,
+          has_reviewed: false,
+          tables: ['dbo.patients'],
+        }),
+      ),
+      http.post(`${API_BASE}/classifications/${SUGGESTION_LATE}/review`, async () => {
+        await reviewPending;
+        return HttpResponse.json(
+          { error: { code: 'CONFLICT', message: 'Late review failure' } },
+          { status: 409 },
+        );
+      }),
+    );
+
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=1&connectionId=${CONN_CLINICAL}&snapshotId=${SNAP_CLINICAL}&sinkId=${SINK_CH}`,
+    );
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+
+    // Start discovery on CONN_CLINICAL, switch to CONN_ALT before it settles, then let it fail.
+    await user.click(await within(wizard).findByRole('button', { name: /discover snapshots/i }));
+    await user.click(within(wizard).getByRole('radio', { name: /billing-secondary-pg/i }));
+    releaseDiscoveryError();
+
+    // Switch back to CONN_CLINICAL: the late error must not resurrect.
+    await user.click(within(wizard).getByRole('radio', { name: /clinical-primary-bak/i }));
+    await waitFor(() => {
+      expect(within(wizard).getByLabelText(/active snapshot/i)).toBeInTheDocument();
+    });
+    expect(within(wizard).queryByTestId('wizard-discovery-error')).not.toBeInTheDocument();
+
+    // Advance to Step 3 on SNAP_CLINICAL, trigger review, switch to SNAP_ALT before it settles,
+    // then let it fail and switch back to SNAP_CLINICAL.
+    await user.selectOptions(within(wizard).getByLabelText(/active snapshot/i), SNAP_CLINICAL);
+    await user.click(within(wizard).getByRole('button', { name: /continue/i }));
+    await user.click(within(wizard).getByRole('button', { name: /continue/i }));
+    await user.click(await within(wizard).findByRole('button', { name: /^reject$/i }));
+
+    await user.click(within(wizard).getByRole('button', { name: /^source\s*\(completed\)$/i }));
+    await user.selectOptions(await within(wizard).findByLabelText(/active snapshot/i), SNAP_ALT);
+    releaseReviewError();
+
+    await user.selectOptions(within(wizard).getByLabelText(/active snapshot/i), SNAP_CLINICAL);
+    await user.click(within(wizard).getByRole('button', { name: /tables & policy/i }));
+    await within(wizard).findByRole('button', { name: /^reject$/i });
+    expect(
+      within(wizard).queryByTestId('wizard-classification-review-error'),
+    ).not.toBeInTheDocument();
   });
 });
