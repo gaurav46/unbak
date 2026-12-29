@@ -121,6 +121,8 @@ spec:
               value: {{ .Values.oidc.cookieSecure | quote }}
             - name: UNBAK_SESSION_TTL_HOURS
               value: {{ .Values.oidc.sessionTtlHours | quote }}
+            - name: UNBAK_OIDC_REQUIRE_SSO_AUTH
+              value: {{ .Values.oidc.requireSsoAuth | quote }}
             {{- end }}
             {{- if .Values.tracing.otlpEndpoint }}
             - name: OTEL_EXPORTER_OTLP_ENDPOINT

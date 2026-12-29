@@ -55,12 +55,12 @@ use crate::models::{
     InvitationDeliveryStatus, LeaseDiscoveryJobRequest, LeasePartitionRequest,
     LeaseProbeJobRequest, LeaseWorkRequest, LeasedDiscoveryJob, LeasedProbeJob, LeasedWork,
     LineageEdge, LoginResponse, LogoutOtherSessionsResponse, LogoutResponse, NotificationChannel,
-    NotificationChannelKind, NotificationDelivery, Permission, PermissionOverride, Pipeline,
-    PipelineExport, PipelineHealthStatus, PipelineScheduleStatus, PipelineSyncSummaryResponse,
-    PipelineTag, PipelineTimelineCategory, PipelineTimelineResponse, Policy,
-    PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport, PolicyVersion,
-    PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse, PqcEncryptedEnvelope,
-    PqcPublicKeysResponse, PreviewSchemaChangesForDraftRequest,
+    NotificationChannelKind, NotificationDelivery, OidcUserUpsert, Permission, PermissionOverride,
+    Pipeline, PipelineExport, PipelineHealthStatus, PipelineScheduleStatus,
+    PipelineSyncSummaryResponse, PipelineTag, PipelineTimelineCategory, PipelineTimelineResponse,
+    Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport,
+    PolicyVersion, PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse,
+    PqcEncryptedEnvelope, PqcPublicKeysResponse, PreviewSchemaChangesForDraftRequest,
     PreviewSchemaChangesForDraftResponse, ProbeJob, ProbeJobTargetKind, ProbeJobTargetSpec,
     ProbeStepResult, PropagateTransformPresetRequest, PropagateTransformPresetResponse,
     PushPartitionLogsRequest, PushPartitionLogsResponse, RecordPostJobResultRequest,
@@ -2631,6 +2631,16 @@ pub trait MetadataStore: Send + Sync {
 
     /// Create a local user with Argon2id password hash and RBAC roles.
     async fn create_user(&self, user: NewUser) -> Result<UserProfile>;
+
+    /// Resolve or provision an OIDC user by `(issuer, subject)` and synchronize their RBAC roles.
+    async fn upsert_oidc_user(&self, input: OidcUserUpsert) -> Result<UserProfile>;
+
+    /// Mark an existing user account as a dedicated non-human service account (e.g. `unbak-worker`)
+    /// so it may continue authenticating via local credentials when `UNBAK_OIDC_REQUIRE_SSO_AUTH` is enabled.
+    async fn mark_service_account(&self, user_id: Uuid) -> Result<()>;
+
+    /// Returns `true` when `username` matches an active dedicated service account.
+    async fn is_service_account_username(&self, username: &str) -> Result<bool>;
 
     /// Verify username + password via Argon2id and return the authenticated user's profile.
     async fn authenticate_password(

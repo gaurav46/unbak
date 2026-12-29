@@ -19,6 +19,7 @@ pub mod events;
 pub mod metrics;
 pub mod models;
 pub mod notifications;
+pub mod oidc;
 pub mod openapi;
 pub mod preview;
 pub mod privacy;
@@ -60,6 +61,7 @@ pub use events::{
 pub use metrics::{
     PROMETHEUS_CONTENT_TYPE, ServerMetrics, UNMATCHED_PATH_LABEL, build_metrics_router,
 };
+pub use oidc::{OIDC_TX_COOKIE_NAME, OidcConfig, OidcEnvInput, OidcRuntime};
 pub use openapi::{build_openapi_spec, openapi_json_pretty};
 pub use probes::ProbePolicy;
 pub use scheduler::{
