@@ -1567,4 +1567,57 @@ describe('DestinationNamingSection', () => {
     expect(previewRegion).toHaveFocus();
     expect(document.getElementById('main-content')).not.toHaveFocus();
   });
+
+  it('renders destination metadata columns toggle with ClickHouse and Iceberg type previews', () => {
+    const onToggle = vi.fn();
+    const icebergSink = {
+      ...CLICKHOUSE_SINK,
+      id: 'sink-ice-1',
+      name: 'lakehouse-iceberg',
+      kind: 'iceberg',
+      config: { namespace: 'lakehouse' },
+    } satisfies SinkRecord;
+    const { rerender } = render(
+      <DestinationNamingSection
+        idPrefix="meta-test"
+        sink={CLICKHOUSE_SINK}
+        tables={TABLES}
+        draft={{ mode: 'destination_defined', format: '', tablePrefix: '' }}
+        onChange={vi.fn()}
+        includeMetadataColumns={false}
+        onIncludeMetadataColumnsChange={onToggle}
+      />,
+    );
+
+    const toggle = screen.getByRole('switch', { name: /destination metadata columns/i });
+    expect(toggle).toHaveAttribute('aria-checked', 'false');
+    expect(screen.getByText('No metadata columns appended')).toBeInTheDocument();
+    expect(screen.getByText('_unbak_run_id')).toBeInTheDocument();
+    expect(screen.getByText('_unbak_extracted_at')).toBeInTheDocument();
+    expect(screen.getByText('String')).toBeInTheDocument();
+    expect(screen.getByText("DateTime64(6, 'UTC')")).toBeInTheDocument();
+
+    fireEvent.click(toggle);
+    expect(onToggle).toHaveBeenCalledWith(true);
+
+    rerender(
+      <DestinationNamingSection
+        idPrefix="meta-test"
+        sink={icebergSink}
+        tables={TABLES}
+        draft={{ mode: 'source_defined', format: '', tablePrefix: '' }}
+        onChange={vi.fn()}
+        includeMetadataColumns={true}
+        onIncludeMetadataColumnsChange={onToggle}
+      />,
+    );
+
+    expect(screen.getByRole('switch', { name: /destination metadata columns/i })).toHaveAttribute(
+      'aria-checked',
+      'true',
+    );
+    expect(screen.getByText('Includes 2 metadata columns per table')).toBeInTheDocument();
+    expect(screen.getByText('string')).toBeInTheDocument();
+    expect(screen.getByText('timestamp')).toBeInTheDocument();
+  });
 });

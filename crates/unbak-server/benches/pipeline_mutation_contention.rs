@@ -359,6 +359,7 @@ async fn run_benchmark() {
                         destination_namespace_mode: None,
                         destination_namespace_format: None,
                         destination_table_prefix: Some("p_".to_owned()),
+                        include_destination_metadata_columns: false,
                         tag_ids: Vec::new(),
                     },
                 )
@@ -395,6 +396,7 @@ async fn run_benchmark() {
                         destination_namespace_mode: None,
                         destination_namespace_format: None,
                         destination_table_prefix: None,
+                        include_destination_metadata_columns: None,
                         tag_ids: None,
                     },
                 )
@@ -436,6 +438,7 @@ async fn run_benchmark() {
                         destination_namespace_mode: None,
                         destination_namespace_format: None,
                         destination_table_prefix: None,
+                        include_destination_metadata_columns: None,
                         tag_ids: None,
                     },
                 )

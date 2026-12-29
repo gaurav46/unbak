@@ -16,13 +16,13 @@ Real governance teams need:
 
 ### 1. Granular Permission Matrix, Custom Roles & Per-User Overrides
 
-- Authorization is governed by **19 colon-namespaced permissions** enforced server-side on every control-plane endpoint:
+- Authorization is governed by **20 colon-namespaced permissions** enforced server-side on every control-plane endpoint:
   - **Catalog & Sources:** `catalog:read`, `connections:manage`, `docs:write`
   - **Classification & Samples:** `classifications:review`, `classifications:rules_manage`, `samples:view_masked`, `samples:unmask`
   - **Policies & Approvals:** `policies:author`, `policies:approve`
   - **Pipelines & Runs:** `pipelines:manage`, `pipelines:dry_run`, `runs:execute`, `runs:diagnostic_logs`
   - **Keys & Audit:** `keys:read`, `keys:manage`, `audit:read`, `notifications:manage`
-  - **Administration:** `users:manage`, `roles:manage`
+  - **Administration:** `users:manage`, `roles:manage`, `system:settings_manage`
 - **Built-in roles remain seeded with strict separation-of-duties defaults:**
   - `viewer`: `catalog:read`
   - `data_steward`: `catalog:read`, `docs:write`, `classifications:review`, `classifications:rules_manage`, `samples:view_masked`, `policies:author`, `pipelines:dry_run`
