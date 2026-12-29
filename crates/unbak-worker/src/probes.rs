@@ -2303,17 +2303,45 @@ async fn probe_postgres_wal_prerequisites(
         }
     }
 
+    probe_postgres_publication(stream, pub_name, started).await
+}
+
+async fn probe_postgres_publication(
+    stream: &mut PgStream,
+    pub_name: &str,
+    started: Instant,
+) -> Option<ProbeStepResult> {
     let pub_sql = format!("SELECT 1 FROM pg_publication WHERE pubname = '{pub_name}'");
     match pg_run_simple_query_scalar(stream, &pub_sql).await {
         Ok(Some(val)) if val.trim() == "1" => None,
-        Ok(_) => Some(fatal_step(
-            "Read Access",
-            started,
-            format!("PostgreSQL publication `{pub_name}` was not found"),
-            Some(format!(
-                "Create the publication with `CREATE PUBLICATION {pub_name} FOR TABLE ...` on the source database."
-            )),
-        )),
+        Ok(_) => {
+            if pub_name.bytes().any(|b| b.is_ascii_uppercase()) {
+                let folded = pub_name.to_ascii_lowercase();
+                let folded_sql = format!("SELECT 1 FROM pg_publication WHERE pubname = '{folded}'");
+                if let Ok(Some(val)) = pg_run_simple_query_scalar(stream, &folded_sql).await
+                    && val.trim() == "1"
+                {
+                    return Some(fatal_step(
+                        "Read Access",
+                        started,
+                        format!(
+                            "PostgreSQL publication `{pub_name}` was not found (found lowercase `{folded}` instead)"
+                        ),
+                        Some(format!(
+                            "PostgreSQL folds unquoted identifiers to lowercase. Either configure `publication_name` as `{folded}`, or create the mixed-case publication with `CREATE PUBLICATION \"{pub_name}\" FOR TABLE ...` on the source database."
+                        )),
+                    ));
+                }
+            }
+            Some(fatal_step(
+                "Read Access",
+                started,
+                format!("PostgreSQL publication `{pub_name}` was not found"),
+                Some(format!(
+                    "Create the publication with `CREATE PUBLICATION \"{pub_name}\" FOR TABLE ...` on the source database."
+                )),
+            ))
+        }
         Err(err) => Some(fatal_step(
             "Read Access",
             started,
@@ -5599,7 +5627,7 @@ mod tests {
     async fn spawn_mock_pg_wal_probe_server(
         wal_level: &'static str,
         has_replication: bool,
-        has_publication: bool,
+        publications: &'static [&'static str],
     ) -> SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -5658,10 +5686,15 @@ mod tests {
                         } else {
                             "f"
                         }));
-                    } else if (sql.contains("pg_publication") && has_publication)
-                        || sql == "SELECT 1"
-                        || sql.contains("information_schema")
+                    } else if let Some(rest) =
+                        sql.strip_prefix("SELECT 1 FROM pg_publication WHERE pubname = '")
                     {
+                        if let Some(queried_pub) = rest.strip_suffix('\'')
+                            && publications.contains(&queried_pub)
+                        {
+                            resp.extend_from_slice(&write_data_row("1"));
+                        }
+                    } else if sql == "SELECT 1" || sql.contains("information_schema") {
                         resp.extend_from_slice(&write_data_row("1"));
                     }
                     resp.extend_from_slice(&write_msg(b'Z', b"I"));
@@ -5682,7 +5715,7 @@ mod tests {
         });
 
         // 1. All prerequisites satisfied -> Pass
-        let ok_addr = spawn_mock_pg_wal_probe_server("logical", true, true).await;
+        let ok_addr = spawn_mock_pg_wal_probe_server("logical", true, &["unbak_pub"]).await;
         let ok_stream = PgStream::Plain(Box::new(
             TcpStream::connect(ok_addr).await.expect("connect"),
         ));
@@ -5691,7 +5724,7 @@ mod tests {
         assert!(ok_res.message.contains("wal_level = logical"));
 
         // 2. wal_level = replica -> Fatal
-        let bad_wal = spawn_mock_pg_wal_probe_server("replica", true, true).await;
+        let bad_wal = spawn_mock_pg_wal_probe_server("replica", true, &["unbak_pub"]).await;
         let bad_wal_stream = PgStream::Plain(Box::new(
             TcpStream::connect(bad_wal).await.expect("connect"),
         ));
@@ -5700,7 +5733,7 @@ mod tests {
         assert!(bad_wal_res.message.contains("wal_level"));
 
         // 3. Missing REPLICATION privilege -> Fatal
-        let bad_priv = spawn_mock_pg_wal_probe_server("logical", false, true).await;
+        let bad_priv = spawn_mock_pg_wal_probe_server("logical", false, &["unbak_pub"]).await;
         let bad_priv_stream = PgStream::Plain(Box::new(
             TcpStream::connect(bad_priv).await.expect("connect"),
         ));
@@ -5708,14 +5741,20 @@ mod tests {
         assert_eq!(bad_priv_res.status, ProbeStepStatus::Fatal);
         assert!(bad_priv_res.message.contains("REPLICATION"));
 
-        // 4. Missing publication -> Fatal
-        let bad_pub = spawn_mock_pg_wal_probe_server("logical", true, false).await;
+        // 4. Missing publication -> Fatal with quoted SQL hint
+        let bad_pub = spawn_mock_pg_wal_probe_server("logical", true, &[]).await;
         let bad_pub_stream = PgStream::Plain(Box::new(
             TcpStream::connect(bad_pub).await.expect("connect"),
         ));
         let bad_pub_res = probe_postgres_read_access(bad_pub_stream, &cfg).await;
         assert_eq!(bad_pub_res.status, ProbeStepStatus::Fatal);
         assert!(bad_pub_res.message.contains("unbak_pub"));
+        assert!(
+            bad_pub_res
+                .hint
+                .as_deref()
+                .is_some_and(|h| h.contains("CREATE PUBLICATION \"unbak_pub\" FOR TABLE ..."))
+        );
 
         // 5. Invalid replication_slot identifier -> Fatal
         let bad_slot_cfg = serde_json::json!({
@@ -5724,12 +5763,60 @@ mod tests {
             "replication_slot": "INVALID-SLOT;DROP",
             "publication_name": "unbak_pub",
         });
-        let bad_slot_addr = spawn_mock_pg_wal_probe_server("logical", true, true).await;
+        let bad_slot_addr = spawn_mock_pg_wal_probe_server("logical", true, &["unbak_pub"]).await;
         let bad_slot_stream = PgStream::Plain(Box::new(
             TcpStream::connect(bad_slot_addr).await.expect("connect"),
         ));
         let bad_slot_res = probe_postgres_read_access(bad_slot_stream, &bad_slot_cfg).await;
         assert_eq!(bad_slot_res.status, ProbeStepStatus::Fatal);
         assert!(bad_slot_res.message.contains("replication_slot"));
+    }
+
+    #[tokio::test]
+    async fn postgres_wal_preflight_probe_handles_mixed_case_publications() {
+        let mixed_cfg = serde_json::json!({
+            "host": "127.0.0.1",
+            "database": "app",
+            "replication_slot": "unbak_orders_slot",
+            "publication_name": "MyPub",
+        });
+
+        // 1. Missing mixed-case publication -> Fatal with double-quoted CREATE PUBLICATION hint
+        let missing_addr = spawn_mock_pg_wal_probe_server("logical", true, &[]).await;
+        let missing_stream = PgStream::Plain(Box::new(
+            TcpStream::connect(missing_addr).await.expect("connect"),
+        ));
+        let missing_res = probe_postgres_read_access(missing_stream, &mixed_cfg).await;
+        assert_eq!(missing_res.status, ProbeStepStatus::Fatal);
+        assert!(missing_res.message.contains("MyPub"));
+        assert!(!missing_res.message.contains("mypub"));
+        assert!(
+            missing_res
+                .hint
+                .as_deref()
+                .is_some_and(|h| h.contains("CREATE PUBLICATION \"MyPub\" FOR TABLE ..."))
+        );
+
+        // 2. Lowercase-folded publication exists -> Fatal with targeted case-folding diagnostic
+        let folded_addr = spawn_mock_pg_wal_probe_server("logical", true, &["mypub"]).await;
+        let folded_stream = PgStream::Plain(Box::new(
+            TcpStream::connect(folded_addr).await.expect("connect"),
+        ));
+        let folded_res = probe_postgres_read_access(folded_stream, &mixed_cfg).await;
+        assert_eq!(folded_res.status, ProbeStepStatus::Fatal);
+        assert!(folded_res.message.contains("MyPub"));
+        assert!(folded_res.message.contains("mypub"));
+        assert!(folded_res.hint.as_deref().is_some_and(|h| {
+            h.contains("`mypub`") && h.contains("CREATE PUBLICATION \"MyPub\" FOR TABLE ...")
+        }));
+
+        // 3. Exact-case mixed-case publication exists -> Pass
+        let exact_addr = spawn_mock_pg_wal_probe_server("logical", true, &["MyPub"]).await;
+        let exact_stream = PgStream::Plain(Box::new(
+            TcpStream::connect(exact_addr).await.expect("connect"),
+        ));
+        let exact_res = probe_postgres_read_access(exact_stream, &mixed_cfg).await;
+        assert_eq!(exact_res.status, ProbeStepStatus::Pass);
+        assert!(exact_res.message.contains("wal_level = logical"));
     }
 }

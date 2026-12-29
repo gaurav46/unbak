@@ -250,12 +250,6 @@ impl BoundedHistogram {
         self.total_count
     }
 
-    /// Number of currently allocated bins (always `<= max_bins`).
-    #[must_use]
-    pub fn bin_count(&self) -> usize {
-        self.bins.len()
-    }
-
     /// Observe a single `i128` nanosecond value in streaming Pass 1.
     pub fn observe(&mut self, value: i128) {
         self.total_count = self.total_count.saturating_add(1);
@@ -508,14 +502,6 @@ impl EventTimestampsProfiler {
             permit: None,
             partitions: HashMap::new(),
             global: PartitionTemporalAccumulator::new(stages, bins),
-        }
-    }
-
-    /// Re-bind this profiler to `budget` before Pass 1 profiling begins (no-op if permits have
-    /// already been acquired).
-    pub(crate) fn set_budget(&mut self, budget: ByteBudget) {
-        if self.permit.is_none() {
-            self.budget = budget;
         }
     }
 

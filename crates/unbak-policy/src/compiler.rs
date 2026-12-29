@@ -1,6 +1,7 @@
 //! Deny-by-default [`PolicyCompiler`] producing minimal [`unbak_core::Selection`] and
 //! [`CompiledTablePlan`] outputs (ADR 0006).
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -983,16 +984,20 @@ fn build_entity_key_map(
                 column: key_col.clone(),
             });
         }
-        if map.contains_key(entity) {
-            return Err(PolicyError::InvalidRule {
-                table: table_name.to_owned(),
-                column: key_col.clone(),
-                reason: format!(
-                    "duplicate entity key binding for `{entity}` (already bound as primary entity)"
-                ),
-            });
+        match map.entry(entity.clone()) {
+            Entry::Occupied(_) => {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: key_col.clone(),
+                    reason: format!(
+                        "duplicate entity key binding for `{entity}` (already bound as primary entity)"
+                    ),
+                });
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(key_col.clone());
+            }
         }
-        map.insert(entity.clone(), key_col.clone());
     }
     Ok(map)
 }

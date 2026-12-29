@@ -30,6 +30,10 @@ def _write_repo_fixture(
     compose_rustup_toolchain: str = "1.100.0",
     compose_env_as_list: bool = False,
     ci_toolchain: str | None = "1.100.0",
+    include_ci_rust_path_step: bool = True,
+    ci_rust_path_before_toolchain: bool = True,
+    include_ci_rustc_verify_step: bool = True,
+    ci_rustc_verify_after_toolchain: bool = True,
     ci_fuzz_toolchain: str = "nightly-2026-12-24",
     ci_fuzz_cargo_toolchain: str = "nightly-2026-12-24",
     nightly_toolchain: str = "1.100.0",
@@ -110,14 +114,41 @@ def _write_repo_fixture(
         if ci_toolchain is not None
         else ""
     )
+    ci_path_step = (
+        "      - name: Prepend rustup shims to PATH\n"
+        "        run: |\n"
+        '          cargo_bin="${CARGO_HOME:-$HOME/.cargo}/bin"\n'
+        '          [ -d "$cargo_bin" ]\n'
+        '          echo "$cargo_bin" >> "$GITHUB_PATH"\n'
+    )
+    ci_toolchain_step = (
+        "      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31\n"
+        f"{ci_with_block}"
+    )
+    ci_verify_step = (
+        "      - name: Verify active rustc version\n"
+        "        run: |\n"
+        "          grep -q 'channel' rust-toolchain.toml\n"
+        "          rustc --version\n"
+    )
+    ci_rust_steps: list[str] = []
+    if include_ci_rust_path_step and ci_rust_path_before_toolchain:
+        ci_rust_steps.append(ci_path_step)
+    if include_ci_rustc_verify_step and not ci_rustc_verify_after_toolchain:
+        ci_rust_steps.append(ci_verify_step)
+    ci_rust_steps.append(ci_toolchain_step)
+    if include_ci_rust_path_step and not ci_rust_path_before_toolchain:
+        ci_rust_steps.append(ci_path_step)
+    if include_ci_rustc_verify_step and ci_rustc_verify_after_toolchain:
+        ci_rust_steps.append(ci_verify_step)
+
     (wf_dir / "ci.yml").write_text(
         "name: CI\n"
         "jobs:\n"
         "  rust:\n"
         "    steps:\n"
-        "      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31\n"
-        f"{ci_with_block}"
-        "  fuzz:\n"
+        + "".join(ci_rust_steps)
+        + "  fuzz:\n"
         "    steps:\n"
         "      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31\n"
         "        with:\n"
@@ -266,6 +297,69 @@ class CheckToolchainSyncTest(unittest.TestCase):
             _, _, _, errors = check_toolchain_sync.check_toolchain_sync(root)
             self.assertTrue(
                 any("ci.yml" in e and "missing pinned" in e for e in errors),
+                msg=f"unexpected errors: {errors}",
+            )
+
+    def test_ci_rust_job_guardrails_valid_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_repo_fixture(
+                root,
+                include_ci_rust_path_step=True,
+                ci_rust_path_before_toolchain=True,
+                include_ci_rustc_verify_step=True,
+                ci_rustc_verify_after_toolchain=True,
+            )
+            _, _, _, errors = check_toolchain_sync.check_toolchain_sync(root)
+            self.assertEqual(errors, [])
+
+    def test_ci_rust_job_missing_github_path_prepend_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_repo_fixture(root, include_ci_rust_path_step=False)
+            _, _, _, errors = check_toolchain_sync.check_toolchain_sync(root)
+            self.assertTrue(
+                any("ci.yml" in e and "$GITHUB_PATH" in e for e in errors),
+                msg=f"unexpected errors: {errors}",
+            )
+
+    def test_ci_rust_job_github_path_prepend_after_toolchain_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_repo_fixture(root, ci_rust_path_before_toolchain=False)
+            _, _, _, errors = check_toolchain_sync.check_toolchain_sync(root)
+            self.assertTrue(
+                any(
+                    "ci.yml" in e
+                    and "$GITHUB_PATH" in e
+                    and "before dtolnay/rust-toolchain" in e
+                    for e in errors
+                ),
+                msg=f"unexpected errors: {errors}",
+            )
+
+    def test_ci_rust_job_missing_rustc_version_check_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_repo_fixture(root, include_ci_rustc_verify_step=False)
+            _, _, _, errors = check_toolchain_sync.check_toolchain_sync(root)
+            self.assertTrue(
+                any("ci.yml" in e and "rustc --version" in e for e in errors),
+                msg=f"unexpected errors: {errors}",
+            )
+
+    def test_ci_rust_job_rustc_version_check_before_toolchain_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_repo_fixture(root, ci_rustc_verify_after_toolchain=False)
+            _, _, _, errors = check_toolchain_sync.check_toolchain_sync(root)
+            self.assertTrue(
+                any(
+                    "ci.yml" in e
+                    and "rustc --version" in e
+                    and "after dtolnay/rust-toolchain" in e
+                    for e in errors
+                ),
                 msg=f"unexpected errors: {errors}",
             )
 

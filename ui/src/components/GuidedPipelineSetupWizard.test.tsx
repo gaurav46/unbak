@@ -2376,4 +2376,206 @@ describe('GuidedPipelineSetupWizard', () => {
     expect(errorAlert).toHaveAttribute('role', 'alert');
     expect(errorAlert).toHaveTextContent(/snapshot discovery failed: discovery queue full/i);
   });
+
+  it('lets admin create and auto-select source credential, SSH tunnel, and TLS client cert secrets inline in Step 1', async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(null, '', '/pipelines?wizard=setup&step=1');
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    expect(await within(wizard).findByTestId('wizard-step-1')).toBeInTheDocument();
+
+    await user.click(within(wizard).getByRole('button', { name: /register new source/i }));
+    const sourceForm = within(wizard).getByRole('form', { name: /register new source/i });
+
+    // Switch to PostgreSQL so credential, SSH tunnel, and mTLS fields are all available
+    await user.selectOptions(await within(sourceForm).findByLabelText(/source kind/i), 'postgres');
+
+    // 1. Source credential secret (PostgreSQL -> Database Credentials default)
+    const sourceSecretSelect = await within(sourceForm).findByLabelText(/^secret key$/i);
+    const sourceSecretBtn = within(sourceForm).getByRole('button', { name: /\+ new secret/i });
+    await user.click(sourceSecretBtn);
+
+    const sourceSecretNameInput = await screen.findByLabelText(/secret name/i);
+    let dialog = screen.getByRole('dialog');
+    expect(within(dialog).getByRole('heading', { name: /new credential secret/i })).toBeVisible();
+    expect(within(dialog).getByRole('button', { name: /database credentials/i })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+
+    await user.type(sourceSecretNameInput, 'wizard-pg-source-cred');
+    await user.type(within(dialog).getByLabelText(/^username/i), 'unbak_ro_svc');
+    await user.type(within(dialog).getByLabelText(/^password/i), 'synthetic-pg-cred-val');
+    await user.click(within(dialog).getByRole('button', { name: /save secret/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      expect(sourceSecretSelect).toHaveDisplayValue(/wizard-pg-source-cred/i);
+    });
+
+    // 2. Source SSH tunnel secret (password mode -> Bastion Password default)
+    await user.selectOptions(within(sourceForm).getByLabelText(/ssh tunnel method/i), 'password');
+    const sshSecretSelect = await within(sourceForm).findByLabelText(/ssh tunnel secret/i);
+    const sshNewSecretBtn = within(sshSecretSelect.closest('.flex')!).getByRole('button', {
+      name: /\+ new secret/i,
+    });
+    await user.click(sshNewSecretBtn);
+
+    const sshSecretNameInput = await screen.findByLabelText(/secret name/i);
+    dialog = screen.getByRole('dialog');
+    expect(within(dialog).getByRole('heading', { name: /new ssh tunnel secret/i })).toBeVisible();
+    expect(within(dialog).getByRole('button', { name: /bastion password/i })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+
+    await user.type(sshSecretNameInput, 'wizard-pg-ssh-cred');
+    await user.type(
+      within(dialog).getByLabelText(/bastion password \(write-only\)/i),
+      'synthetic-bastion-pass-val',
+    );
+    await user.click(within(dialog).getByRole('button', { name: /save secret/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      expect(sshSecretSelect).toHaveDisplayValue(/wizard-pg-ssh-cred/i);
+    });
+
+    // 3. Source TLS client certificate secret (mTLS -> tls_client_cert)
+    await user.click(
+      within(sourceForm).getByRole('button', { name: /client authentication \(mtls, optional\)/i }),
+    );
+    const tlsSecretSelect = await within(sourceForm).findByLabelText(
+      /tls client certificate secret/i,
+    );
+    const tlsNewSecretBtn = within(sourceForm).getByRole('button', {
+      name: /\+ new mtls secret/i,
+    });
+    await user.click(tlsNewSecretBtn);
+
+    const tlsSecretNameInput = await screen.findByLabelText(/secret name/i);
+    dialog = screen.getByRole('dialog');
+    expect(
+      within(dialog).getByRole('heading', { name: /new tls client certificate secret/i }),
+    ).toBeVisible();
+
+    await user.type(tlsSecretNameInput, 'wizard-pg-mtls-cert');
+    fireEvent.change(within(dialog).getByLabelText(/client certificate \(pem\)/i), {
+      target: {
+        value: '-----BEGIN CERTIFICATE-----\nSYNTHETICTESTCERTDATA\n-----END CERTIFICATE-----',
+      },
+    });
+    fireEvent.change(within(dialog).getByLabelText(/client private key \(pem/i), {
+      target: {
+        value: '-----BEGIN PRIVATE KEY-----\nSYNTHETICTESTKEYDATA\n-----END PRIVATE KEY-----',
+      },
+    });
+    await user.click(within(dialog).getByRole('button', { name: /save secret/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      expect(tlsSecretSelect).toHaveDisplayValue(/wizard-pg-mtls-cert/i);
+    });
+  });
+
+  it('lets admin create and auto-select sink credential and SSH tunnel secrets inline in Step 2', async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=2&connectionId=${CONN_CLINICAL}`,
+    );
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    expect(await within(wizard).findByTestId('wizard-step-2')).toBeInTheDocument();
+
+    await user.click(within(wizard).getByRole('button', { name: /register new sink/i }));
+    const sinkForm = within(wizard).getByRole('form', { name: /register new sink/i });
+
+    // 1. ClickHouse sink credential secret -> Database Credentials default
+    const sinkSecretSelect = await within(sinkForm).findByLabelText(/^secret key$/i);
+    const sinkSecretBtn = within(sinkForm).getByRole('button', { name: /\+ new secret/i });
+    await user.click(sinkSecretBtn);
+
+    const sinkSecretNameInput = await screen.findByLabelText(/secret name/i);
+    let dialog = screen.getByRole('dialog');
+    expect(within(dialog).getByRole('heading', { name: /new credential secret/i })).toBeVisible();
+    expect(within(dialog).getByRole('button', { name: /database credentials/i })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+
+    await user.type(sinkSecretNameInput, 'wizard-ch-sink-cred');
+    await user.type(within(dialog).getByLabelText(/^username/i), 'unbak_sink_svc');
+    await user.type(within(dialog).getByLabelText(/^password/i), 'synthetic-ch-cred-val');
+    await user.click(within(dialog).getByRole('button', { name: /save secret/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      expect(sinkSecretSelect).toHaveDisplayValue(/wizard-ch-sink-cred/i);
+    });
+
+    // 2. ClickHouse sink SSH tunnel secret (ssh_key mode -> SSH Private Key default)
+    await user.selectOptions(within(sinkForm).getByLabelText(/ssh tunnel method/i), 'ssh_key');
+    const sshSecretSelect = await within(sinkForm).findByLabelText(/ssh tunnel secret/i);
+    const sshNewSecretBtn = within(sshSecretSelect.closest('.flex')!).getByRole('button', {
+      name: /\+ new secret/i,
+    });
+    await user.click(sshNewSecretBtn);
+
+    const sshSecretNameInput = await screen.findByLabelText(/secret name/i);
+    dialog = screen.getByRole('dialog');
+    expect(within(dialog).getByRole('heading', { name: /new ssh tunnel secret/i })).toBeVisible();
+    expect(within(dialog).getByRole('button', { name: /ssh private key/i })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+
+    await user.type(sshSecretNameInput, 'wizard-ch-ssh-key');
+    fireEvent.change(within(dialog).getByLabelText(/ssh private key \(write-only\)/i), {
+      target: {
+        value:
+          '-----BEGIN OPENSSH PRIVATE KEY-----\nSYNTHETICTESTSSHKEYDATA\n-----END OPENSSH PRIVATE KEY-----',
+      },
+    });
+    await user.click(within(dialog).getByRole('button', { name: /save secret/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      expect(sshSecretSelect).toHaveDisplayValue(/wizard-ch-ssh-key/i);
+    });
+  });
+
+  it('shows disabled + New Secret buttons with admin guidance for non-admin users in Steps 1 and 2', async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(null, '', '/pipelines?wizard=setup&step=1');
+    renderAppAs('riley.operator', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    expect(await within(wizard).findByTestId('wizard-step-1')).toBeInTheDocument();
+
+    // Step 1: operator can manage connections but not keys -> disabled + New Secret with guidance
+    await user.click(within(wizard).getByRole('button', { name: /register new source/i }));
+    const sourceForm = within(wizard).getByRole('form', { name: /register new source/i });
+    const sourceNewSecretBtn = await within(sourceForm).findByRole('button', {
+      name: /\+ new secret/i,
+    });
+    expect(sourceNewSecretBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(sourceNewSecretBtn).toHaveAccessibleDescription(/ask an admin to create a new secret/i);
+
+    // Step 2: select an existing source and advance to Step 2
+    await user.click(within(wizard).getByRole('radio', { name: /clinical-backups-s3/i }));
+    await user.click(within(wizard).getByRole('button', { name: /continue to target sink/i }));
+    expect(await within(wizard).findByTestId('wizard-step-2')).toBeInTheDocument();
+
+    await user.click(within(wizard).getByRole('button', { name: /register new sink/i }));
+    const sinkForm = within(wizard).getByRole('form', { name: /register new sink/i });
+    const sinkNewSecretBtn = await within(sinkForm).findByRole('button', {
+      name: /\+ new secret/i,
+    });
+    expect(sinkNewSecretBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(sinkNewSecretBtn).toHaveAccessibleDescription(/ask an admin to create a new secret/i);
+  });
 });
