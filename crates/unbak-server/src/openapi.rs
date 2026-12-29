@@ -2808,7 +2808,9 @@ fn build_schemas() -> Value {
                 "last_seen_at": { "type": "string", "format": "date-time" },
                 "uptime_secs": { "type": "integer", "minimum": 0 },
                 "activity_kind": ref_schema("WorkerActivityKind"),
-                "active_job_id": { "type": ["string", "null"] }
+                "active_job_id": { "type": ["string", "null"] },
+                "default_memory_limit_bytes": { "type": ["integer", "null"], "minimum": 1 },
+                "effective_memory_ceiling_bytes": { "type": ["integer", "null"], "minimum": 1 }
             }
         }),
     );
@@ -7196,7 +7198,9 @@ fn build_schemas() -> Value {
             "properties": {
                 "worker_id": { "type": "string" },
                 "run_id": { "type": ["string", "null"], "format": "uuid" },
-                "lease_ttl_secs": { "type": ["integer", "null"], "minimum": 5, "maximum": 3600 }
+                "lease_ttl_secs": { "type": ["integer", "null"], "minimum": 5, "maximum": 3600 },
+                "default_memory_limit_bytes": { "type": ["integer", "null"], "minimum": 1 },
+                "effective_memory_ceiling_bytes": { "type": ["integer", "null"], "minimum": 1 }
             }
         }),
     );
@@ -7216,7 +7220,9 @@ fn build_schemas() -> Value {
             "properties": {
                 "worker_id": { "type": "string" },
                 "run_id": { "type": ["string", "null"], "format": "uuid" },
-                "lease_ttl_secs": { "type": ["integer", "null"], "minimum": 5, "maximum": 3600 }
+                "lease_ttl_secs": { "type": ["integer", "null"], "minimum": 5, "maximum": 3600 },
+                "default_memory_limit_bytes": { "type": ["integer", "null"], "minimum": 1 },
+                "effective_memory_ceiling_bytes": { "type": ["integer", "null"], "minimum": 1 }
             }
         }),
     );

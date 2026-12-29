@@ -802,16 +802,8 @@ impl CategoricalProfile {
         self.pick_for_partition(&[], draw)
     }
 
-    /// Total non-null rows profiled for a specific canonical partition key.
-    #[must_use]
-    pub fn partition_total_weight(&self, partition_key: &[u8]) -> u64 {
-        self.partitions
-            .get(partition_key)
-            .map_or(0, |p| p.total_weight)
-    }
-
-    /// Select a category for a specific canonical partition key given an unbiased draw in
-    /// `0..self.partition_total_weight(partition_key)`.
+    /// Select a category for a specific canonical partition key given an unbiased draw in the
+    /// partition's weight range (`0..total_weight` for that partition).
     #[must_use]
     pub fn pick_for_partition(&self, partition_key: &[u8], draw: u64) -> Option<&str> {
         self.partitions.get(partition_key)?.pick(draw)

@@ -500,16 +500,6 @@ impl DeidTransform {
         self
     }
 
-    /// Bind all registered [`EventTimestampsProfiler`]s on this table to a shared caller-provided
-    /// [`unbak_core::ByteBudget`] before Pass 1 profiling starts.
-    #[must_use]
-    pub fn with_event_timestamps_budget(mut self, budget: &unbak_core::ByteBudget) -> Self {
-        for reg in self.event_timestamp_profilers.values_mut() {
-            reg.profiler.set_budget(budget.clone());
-        }
-        self
-    }
-
     /// Override the deterministic reference date (days since `1970-01-01`) used for HIPAA Safe
     /// Harbor DOB > 89 age bucketing.
     #[must_use]
@@ -541,22 +531,14 @@ impl DeidTransform {
         !self.continuous_profilers.is_empty()
     }
 
-    /// Returns `true` when at least one column or conditional rule in the compiled plan requires
-    /// Pass 1 profiling via [`Self::profile_batch`].
-    #[must_use]
-    pub fn needs_two_pass_profiling(&self) -> bool {
-        self.needs_categorical_profiling()
-    }
-
     /// Pass 1 for two-pass generators ([`ColumnRule::Categorical`], [`ColumnRule::Continuous`],
     /// and [`ColumnRule::EventTimestamps`]): observe an input Arrow [`RecordBatch`] (after
     /// applying row exclusion predicates) to accumulate bounded per-column/per-sequence profiles
     /// while enforcing `max_categories` and `max_partitions` limits.
     ///
     /// Call once per batch in a multi-batch stream, then call
-    /// [`Self::finalize_profiles`] (or [`Self::finalize_categorical_profiles`] /
-    /// [`Self::finalize_continuous_profiles`]) before streaming batches through
-    /// [`Transform::apply`].
+    /// [`Self::finalize_categorical_profiles`] (or [`Self::finalize_continuous_profiles`]) before
+    /// streaming batches through [`Transform::apply`].
     ///
     /// # Errors
     /// Returns [`DeidError::CategoricalCardinalityExceeded`],
@@ -778,15 +760,6 @@ impl DeidTransform {
                 .insert(profile_key, entry.profiler.finish());
         }
         Ok(())
-    }
-
-    /// Finalize all accumulated Pass 1 categorical, continuous, and event-timestamp profiles into
-    /// immutable profiles for Pass 2 synthesis inside [`Transform::apply`].
-    ///
-    /// # Errors
-    /// Propagates any error returned by [`Self::finalize_categorical_profiles`].
-    pub fn finalize_profiles(&mut self) -> Result<()> {
-        self.finalize_categorical_profiles()
     }
 
     /// Finalize accumulated Pass 1 [`ContinuousProfiler`]s into immutable [`ContinuousProfile`]s

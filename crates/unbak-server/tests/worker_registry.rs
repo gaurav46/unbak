@@ -201,6 +201,101 @@ async fn passive_worker_tracking_updates_system_status_and_workers_endpoint() {
     assert_eq!(workers[0].status, WorkerHealthStatus::Online);
     assert_eq!(workers[0].activity_kind, WorkerActivityKind::Idle);
     assert!(workers[0].active_job_id.is_none());
+    assert!(workers[0].default_memory_limit_bytes.is_none());
+    assert!(workers[0].effective_memory_ceiling_bytes.is_none());
+}
+
+#[tokio::test]
+async fn worker_memory_telemetry_is_stored_exposed_and_omitted_for_legacy_workers() {
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(AppState::new(Arc::clone(&store) as Arc<dyn MetadataStore>));
+
+    let viewer_tok = create_and_login(&app, &store, "viewer.mem", vec![Role::Viewer]).await;
+    let worker_tok = create_and_login(&app, &store, "worker.mem", vec![Role::Operator]).await;
+
+    // 1. Modern worker reporting 64 MiB default and 512 MiB ceiling on /api/worker/work/lease.
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/worker/work/lease",
+        Some(&worker_tok),
+        Some(json!({
+            "worker_id": "worker-modern-1",
+            "default_memory_limit_bytes": 67_108_864u64,
+            "effective_memory_ceiling_bytes": 536_870_912u64,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 2. Second modern worker reporting 128 MiB default/ceiling on legacy /api/worker/lease.
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/worker/lease",
+        Some(&worker_tok),
+        Some(json!({
+            "worker_id": "worker-modern-2",
+            "default_memory_limit_bytes": 134_217_728u64,
+            "effective_memory_ceiling_bytes": 134_217_728u64,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 3. Legacy worker polling without telemetry fields.
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/worker/lease",
+        Some(&worker_tok),
+        Some(json!({
+            "worker_id": "worker-legacy-1",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // GET /api/system/workers exposes memory limits for modern workers and omits them for legacy.
+    let (status, raw_body) = send_json(
+        &app,
+        Method::GET,
+        "/api/system/workers",
+        Some(&viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let raw_arr = raw_body.as_array().expect("workers json array");
+    assert_eq!(raw_arr.len(), 3);
+
+    let legacy_json = raw_arr
+        .iter()
+        .find(|w| w["worker_id"] == "worker-legacy-1")
+        .expect("legacy worker");
+    assert!(
+        legacy_json.get("default_memory_limit_bytes").is_none(),
+        "legacy worker must omit default_memory_limit_bytes: {legacy_json}"
+    );
+    assert!(
+        legacy_json.get("effective_memory_ceiling_bytes").is_none(),
+        "legacy worker must omit effective_memory_ceiling_bytes: {legacy_json}"
+    );
+
+    let workers: Vec<WorkerStatus> = serde_json::from_value(raw_body).expect("workers list");
+    let w1 = workers
+        .iter()
+        .find(|w| w.worker_id == "worker-modern-1")
+        .expect("worker-modern-1");
+    assert_eq!(w1.default_memory_limit_bytes, Some(67_108_864));
+    assert_eq!(w1.effective_memory_ceiling_bytes, Some(536_870_912));
+
+    let w2 = workers
+        .iter()
+        .find(|w| w.worker_id == "worker-modern-2")
+        .expect("worker-modern-2");
+    assert_eq!(w2.default_memory_limit_bytes, Some(134_217_728));
+    assert_eq!(w2.effective_memory_ceiling_bytes, Some(134_217_728));
 }
 
 #[tokio::test]
