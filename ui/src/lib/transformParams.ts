@@ -738,6 +738,139 @@ export function getFindAndReplaceValidationError(
   return null;
 }
 
+/** Maximum number of `csv_mask` `index_rules` entries (mirrors `MAX_CSV_INDEX_RULES`). */
+export const MAX_CSV_INDEX_RULES = 64;
+
+/** Exclusive upper bound for `csv_mask` field indices (`0..1023`, mirrors `MAX_CSV_FIELD_INDEX`). */
+export const MAX_CSV_FIELD_INDEX = 1024;
+
+export interface CsvMaskValidationResult {
+  delimiterError: string | null;
+  quoteError: string | null;
+  rulesError: string | null;
+  indexErrors: Record<number, string>;
+  firstInvalidIndexPos: number | null;
+  firstError: string | null;
+  valid: boolean;
+}
+
+function isCsvControlCharacter(ch: string): boolean {
+  return /^\p{Cc}$/u.test(ch);
+}
+
+/**
+ * Validate a `csv_mask` delimiter string matching `validate_csv_mask_params` in
+ * `crates/unbak-server/src/store.rs` and `validate_csv_mask_config` in
+ * `crates/unbak-policy/src/semi_structured.rs`:
+ * - requires exactly one Unicode scalar value,
+ * - allows tab (`\t`),
+ * - rejects all other control characters, carriage returns (`\r`), and newlines (`\n`).
+ */
+export function validateCsvDelimiter(delimiter: string): string | null {
+  const chars = [...delimiter];
+  if (chars.length !== 1) {
+    return 'Must be a single non-control character (or tab).';
+  }
+  const ch = chars[0]!;
+  if (ch !== '\t' && (isCsvControlCharacter(ch) || ch === '\r' || ch === '\n')) {
+    return 'Must be a single non-control character (or tab).';
+  }
+  return null;
+}
+
+/**
+ * Validate a `csv_mask` quote character string matching `validate_csv_mask_params` in
+ * `crates/unbak-server/src/store.rs` and `validate_csv_mask_config` in
+ * `crates/unbak-policy/src/semi_structured.rs`:
+ * - allows empty string (`""`) to disable CSV quoting,
+ * - otherwise requires exactly one non-control Unicode scalar value (rejecting `\t`, `\r`, `\n`,
+ *   and all other control characters),
+ * - rejects a quote character equal to `delimiter`.
+ */
+export function validateCsvQuoteChar(quoteChar: string, delimiter: string): string | null {
+  if (quoteChar === '') {
+    return null;
+  }
+  const chars = [...quoteChar];
+  if (chars.length !== 1) {
+    return 'Must be a single non-control character.';
+  }
+  const ch = chars[0]!;
+  if (isCsvControlCharacter(ch) || ch === '\r' || ch === '\n') {
+    return 'Must be a single non-control character.';
+  }
+  if (ch === delimiter) {
+    return 'Quote character must differ from delimiter.';
+  }
+  return null;
+}
+
+/**
+ * Validate `csv_mask` transform parameters matching server checks in
+ * `crates/unbak-server/src/store.rs:validate_csv_mask_params` and
+ * `crates/unbak-policy/src/semi_structured.rs`:
+ * - delimiter & quote character rules (including rejecting control chars and quote == delimiter),
+ * - non-empty rule coverage (`index_rules` non-empty or `default_rule` set) and max rule count,
+ * - field index integer bounds (`0..1023`) and duplicate field index detection.
+ */
+export function validateCsvMaskParams(params?: TransformParams | null): CsvMaskValidationResult {
+  const delimiter =
+    params?.delimiter === undefined || params?.delimiter === null ? ',' : params.delimiter;
+  const quoteChar =
+    params?.quote_char === undefined || params?.quote_char === null ? '"' : params.quote_char;
+
+  const delimiterError = validateCsvDelimiter(delimiter);
+  const quoteError = validateCsvQuoteChar(quoteChar, delimiter);
+
+  const indexRules = params?.index_rules ?? [];
+  const hasDefaultRule = Boolean(params?.default_rule);
+
+  let rulesError: string | null = null;
+  if (indexRules.length === 0 && !hasDefaultRule) {
+    rulesError = 'Add at least one field index rule or set a default rule.';
+  } else if (indexRules.length > MAX_CSV_INDEX_RULES) {
+    rulesError = `CSV mask supports at most ${MAX_CSV_INDEX_RULES} field index rules.`;
+  }
+
+  const indexCounts = new Map<number, number>();
+  for (const rule of indexRules) {
+    if (Number.isInteger(rule.index) && rule.index >= 0 && rule.index < MAX_CSV_FIELD_INDEX) {
+      indexCounts.set(rule.index, (indexCounts.get(rule.index) ?? 0) + 1);
+    }
+  }
+
+  const indexErrors: Record<number, string> = {};
+  let firstInvalidIndexPos: number | null = null;
+  for (let idx = 0; idx < indexRules.length; idx += 1) {
+    const rule = indexRules[idx]!;
+    if (!Number.isInteger(rule.index) || rule.index < 0 || rule.index >= MAX_CSV_FIELD_INDEX) {
+      indexErrors[idx] = `Field index must be an integer between 0 and ${MAX_CSV_FIELD_INDEX - 1}.`;
+      if (firstInvalidIndexPos === null) {
+        firstInvalidIndexPos = idx;
+      }
+    } else if ((indexCounts.get(rule.index) ?? 0) > 1) {
+      indexErrors[idx] = `Duplicate field index ${rule.index}.`;
+      if (firstInvalidIndexPos === null) {
+        firstInvalidIndexPos = idx;
+      }
+    }
+  }
+
+  const firstIndexError =
+    firstInvalidIndexPos !== null ? (indexErrors[firstInvalidIndexPos] ?? null) : null;
+  const firstError = delimiterError ?? quoteError ?? firstIndexError ?? rulesError;
+
+  return {
+    delimiterError,
+    quoteError,
+    rulesError,
+    indexErrors,
+    firstInvalidIndexPos,
+    firstError,
+    valid: firstError === null,
+  };
+}
+
 /**
  * Compile a Rust `regex` pattern into a JS `RegExp` for client-side live preview
  * highlighting, translating Rust inline flags and appending `extraFlags` (e.g. `'gd'`).

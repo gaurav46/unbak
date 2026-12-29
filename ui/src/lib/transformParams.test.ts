@@ -34,10 +34,15 @@ import {
   isLowerEnvLeafActionBlocked,
   isRegexGroupActionBlockedInLowerEnv,
   LEAF_COLUMN_ACTIONS,
+  MAX_CSV_FIELD_INDEX,
+  MAX_CSV_INDEX_RULES,
   sanitizeTransformParamsForAction,
   seedTransformParamsForAction,
   stripConsistentWithFromParams,
   summarizeColumnParams,
+  validateCsvDelimiter,
+  validateCsvMaskParams,
+  validateCsvQuoteChar,
   validateFindAndReplaceParams,
   validateLinkGroupName,
   validateRustRegexPattern,
@@ -2444,5 +2449,115 @@ describe('policyJson and policyDiff with transform_params', () => {
     });
     expect(csvInput).toEqual(snapshot);
     expect(getConsistentWithFromParams(stripped)).toBeNull();
+  });
+
+  it('validates csv_mask delimiters, quote characters, index bounds, duplicates, and rule coverage', () => {
+    // Delimiter checks: single non-control char or tab.
+    expect(validateCsvDelimiter(',')).toBeNull();
+    expect(validateCsvDelimiter('\t')).toBeNull();
+    expect(validateCsvDelimiter('|')).toBeNull();
+    expect(validateCsvDelimiter('')).toMatch(/single non-control character \(or tab\)/i);
+    expect(validateCsvDelimiter('||')).toMatch(/single non-control character \(or tab\)/i);
+    expect(validateCsvDelimiter('\n')).toMatch(/single non-control character \(or tab\)/i);
+    expect(validateCsvDelimiter('\r')).toMatch(/single non-control character \(or tab\)/i);
+    expect(validateCsvDelimiter('\u0000')).toMatch(/single non-control character \(or tab\)/i);
+    expect(validateCsvDelimiter('\u001f')).toMatch(/single non-control character \(or tab\)/i);
+
+    // Quote checks: empty string disables quoting; otherwise single non-control char != delimiter.
+    expect(validateCsvQuoteChar('', ',')).toBeNull();
+    expect(validateCsvQuoteChar('"', ',')).toBeNull();
+    expect(validateCsvQuoteChar("'", '\t')).toBeNull();
+    expect(validateCsvQuoteChar('""', ',')).toMatch(/single non-control character/i);
+    expect(validateCsvQuoteChar('\t', ',')).toMatch(/single non-control character/i);
+    expect(validateCsvQuoteChar('\r', ',')).toMatch(/single non-control character/i);
+    expect(validateCsvQuoteChar('\n', ',')).toMatch(/single non-control character/i);
+    expect(validateCsvQuoteChar('\u0000', ',')).toMatch(/single non-control character/i);
+    expect(validateCsvQuoteChar(',', ',')).toMatch(/differ from delimiter/i);
+    expect(validateCsvQuoteChar('^', '^')).toMatch(/differ from delimiter/i);
+
+    // Valid defaults with one index rule.
+    expect(
+      validateCsvMaskParams({
+        index_rules: [{ index: 0, action: 'redact', transform_params: { keep_last: 4 } }],
+      }),
+    ).toEqual({
+      delimiterError: null,
+      quoteError: null,
+      rulesError: null,
+      indexErrors: {},
+      firstInvalidIndexPos: null,
+      firstError: null,
+      valid: true,
+    });
+
+    // Valid tab delimiter + disabled quote ("") + default_rule only.
+    expect(
+      validateCsvMaskParams({
+        delimiter: '\t',
+        quote_char: '',
+        index_rules: [],
+        default_rule: { action: 'null' },
+      }),
+    ).toMatchObject({ valid: true, firstError: null });
+
+    // Empty rules without default_rule fails.
+    const emptyRules = validateCsvMaskParams({
+      delimiter: ',',
+      quote_char: '"',
+      index_rules: [],
+    });
+    expect(emptyRules.valid).toBe(false);
+    expect(emptyRules.rulesError).toMatch(/at least one field index rule/i);
+    expect(emptyRules.firstError).toBe(emptyRules.rulesError);
+
+    // Exceeding MAX_CSV_INDEX_RULES fails.
+    const tooManyRules = validateCsvMaskParams({
+      index_rules: Array.from({ length: MAX_CSV_INDEX_RULES + 1 }, (_, i) => ({
+        index: i,
+        action: 'null',
+      })),
+    });
+    expect(tooManyRules.valid).toBe(false);
+    expect(tooManyRules.rulesError).toMatch(/at most 64/i);
+
+    // Out-of-range and non-integer indices fail.
+    const badIndices = validateCsvMaskParams({
+      index_rules: [
+        { index: 0, action: 'null' },
+        { index: -1, action: 'null' },
+        { index: MAX_CSV_FIELD_INDEX, action: 'null' },
+        { index: 1.5, action: 'null' },
+      ],
+    });
+    expect(badIndices.valid).toBe(false);
+    expect(badIndices.firstInvalidIndexPos).toBe(1);
+    expect(badIndices.indexErrors[0]).toBeUndefined();
+    expect(badIndices.indexErrors[1]).toMatch(/integer between 0 and 1023/i);
+    expect(badIndices.indexErrors[2]).toMatch(/integer between 0 and 1023/i);
+    expect(badIndices.indexErrors[3]).toMatch(/integer between 0 and 1023/i);
+
+    // Duplicate field indices flag all colliding positions.
+    const dupIndices = validateCsvMaskParams({
+      index_rules: [
+        { index: 2, action: 'null' },
+        { index: 5, action: 'null' },
+        { index: 2, action: 'redact' },
+      ],
+    });
+    expect(dupIndices.valid).toBe(false);
+    expect(dupIndices.firstInvalidIndexPos).toBe(0);
+    expect(dupIndices.indexErrors[0]).toBe('Duplicate field index 2.');
+    expect(dupIndices.indexErrors[1]).toBeUndefined();
+    expect(dupIndices.indexErrors[2]).toBe('Duplicate field index 2.');
+
+    // Quote equal to delimiter fails even when delimiter is default.
+    const matchingQuote = validateCsvMaskParams({
+      delimiter: ';',
+      quote_char: ';',
+      index_rules: [{ index: 0, action: 'null' }],
+    });
+    expect(matchingQuote.valid).toBe(false);
+    expect(matchingQuote.quoteError).toMatch(/differ from delimiter/i);
+    expect(matchingQuote.firstError).toBe(matchingQuote.quoteError);
   });
 });

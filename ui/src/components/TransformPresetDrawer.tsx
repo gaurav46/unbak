@@ -96,9 +96,13 @@ import {
   inspectRegexPattern,
   isLowerEnvLeafActionBlocked,
   LEAF_COLUMN_ACTIONS,
+  MAX_CSV_FIELD_INDEX,
   NO_MATCH_FALLBACKS,
   sanitizeTransformParamsForAction,
   stripConsistentWithFromParams,
+  validateCsvDelimiter,
+  validateCsvMaskParams,
+  validateCsvQuoteChar,
   validateLinkGroupName,
 } from '../lib/transformParams';
 import {
@@ -347,40 +351,6 @@ const CSV_QUOTE_PRESETS = [
 const CSV_DELIMITER_PRESET_VALUES = new Set<string>(CSV_DELIMITER_PRESETS.map((p) => p.value));
 const CSV_QUOTE_PRESET_VALUES = new Set<string>(CSV_QUOTE_PRESETS.map((p) => p.value));
 
-function isControlCharacter(ch: string): boolean {
-  return /^\p{Cc}$/u.test(ch);
-}
-
-function getCsvDelimiterValidationError(delimiter: string): string | null {
-  const chars = [...delimiter];
-  if (chars.length !== 1) {
-    return 'Must be a single non-control character (or tab).';
-  }
-  const ch = chars[0]!;
-  if (ch !== '\t' && (isControlCharacter(ch) || ch === '\r' || ch === '\n')) {
-    return 'Must be a single non-control character (or tab).';
-  }
-  return null;
-}
-
-function getCsvQuoteValidationError(quoteChar: string, delimiter: string): string | null {
-  if (quoteChar === '') {
-    return null;
-  }
-  const chars = [...quoteChar];
-  if (chars.length !== 1) {
-    return 'Must be a single non-control character.';
-  }
-  const ch = chars[0]!;
-  if (isControlCharacter(ch) || ch === '\r' || ch === '\n') {
-    return 'Must be a single non-control character.';
-  }
-  if (ch === delimiter) {
-    return 'Quote character must differ from delimiter.';
-  }
-  return null;
-}
-
 export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   policyId,
   snapshotId,
@@ -626,6 +596,103 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   const params = effectiveRule.transform_params ?? null;
   const columnIdentityKey = `${tableRule.schema_name}.${tableRule.table_name}.${effectiveRule.column}`;
   const draftSourceKey = `${columnIdentityKey}:${effectiveRule.action}:${effectiveRule.preset_id ?? ''}:${draftResetVersion}`;
+  const isCsvMask = effectiveRule.action === 'csv_mask';
+  const columnClassification = effectiveRule.classification;
+  const columnContext = useMemo(
+    () => ({
+      environment,
+      classification: columnClassification,
+    }),
+    [environment, columnClassification],
+  );
+
+  const csvIndexRulesParam = params?.index_rules;
+  const csvDefaultRuleParam = params?.default_rule ?? null;
+  const currentCsvDelimiter = params?.delimiter ?? ',';
+  const currentCsvQuoteChar =
+    params?.quote_char === undefined || params?.quote_char === null ? '"' : params.quote_char;
+  const currentCsvPreserveQuotes = params?.preserve_quotes ?? true;
+  const csvScopeKey = `${columnIdentityKey}:${isOverrideMode ? 'override' : 'column'}`;
+  const csvDraftScopeKey = `${csvScopeKey}:${effectiveRule.action}:${effectiveRule.preset_id ?? ''}:${draftResetVersion}`;
+  const [customCsvDelimiterScope, setCustomCsvDelimiterScope] = useState<string | null>(null);
+  const [customCsvQuoteScope, setCustomCsvQuoteScope] = useState<string | null>(null);
+  const [csvDelimiterDraft, setCsvDelimiterDraft] = useState<{
+    scope: string;
+    value: string;
+  } | null>(null);
+  const [csvQuoteDraft, setCsvQuoteDraft] = useState<{
+    scope: string;
+    value: string;
+  } | null>(null);
+  const activeCsvDelimiterDraft =
+    isCsvMask && csvDelimiterDraft && csvDelimiterDraft.scope === csvDraftScopeKey
+      ? csvDelimiterDraft.value
+      : null;
+  const activeCsvQuoteDraft =
+    isCsvMask && csvQuoteDraft && csvQuoteDraft.scope === csvDraftScopeKey
+      ? csvQuoteDraft.value
+      : null;
+  const effectiveCsvDelimiter = activeCsvDelimiterDraft ?? currentCsvDelimiter;
+  const effectiveCsvQuoteChar = activeCsvQuoteDraft ?? currentCsvQuoteChar;
+  const isCustomCsvDelimiter =
+    customCsvDelimiterScope === csvScopeKey ||
+    activeCsvDelimiterDraft !== null ||
+    !CSV_DELIMITER_PRESET_VALUES.has(currentCsvDelimiter);
+  const isCustomCsvQuote =
+    customCsvQuoteScope === csvScopeKey ||
+    activeCsvQuoteDraft !== null ||
+    !CSV_QUOTE_PRESET_VALUES.has(currentCsvQuoteChar);
+  const csvDelimiterSelectValue = isCustomCsvDelimiter ? CSV_CUSTOM_SENTINEL : currentCsvDelimiter;
+  const csvQuoteSelectValue = isCustomCsvQuote ? CSV_CUSTOM_SENTINEL : currentCsvQuoteChar;
+  const isCsvQuotingDisabled = effectiveCsvQuoteChar === '' && activeCsvQuoteDraft === null;
+  const currentCsvIndexRules: CsvIndexRuleParam[] = useMemo(
+    () =>
+      isCsvMask && csvIndexRulesParam && csvIndexRulesParam.length > 0
+        ? csvIndexRulesParam
+        : isCsvMask && !csvDefaultRuleParam
+          ? defaultCsvIndexRules(columnContext)
+          : (csvIndexRulesParam ?? []),
+    [isCsvMask, csvIndexRulesParam, csvDefaultRuleParam, columnContext],
+  );
+  const currentCsvDefaultRule: CsvDefaultRuleParam | null = isCsvMask ? csvDefaultRuleParam : null;
+  const csvValidation = useMemo(() => {
+    if (!isCsvMask) return null;
+    return validateCsvMaskParams({
+      ...params,
+      delimiter: effectiveCsvDelimiter,
+      quote_char: effectiveCsvQuoteChar,
+      index_rules: currentCsvIndexRules,
+      default_rule: currentCsvDefaultRule,
+    });
+  }, [
+    isCsvMask,
+    params,
+    effectiveCsvDelimiter,
+    effectiveCsvQuoteChar,
+    currentCsvIndexRules,
+    currentCsvDefaultRule,
+  ]);
+  const csvDelimiterError = csvValidation?.delimiterError ?? null;
+  const csvQuoteError =
+    isCsvMask && activeCsvQuoteDraft === ''
+      ? 'Must be a single non-control character.'
+      : (csvValidation?.quoteError ?? null);
+  const csvMaskError =
+    csvDelimiterError ??
+    csvQuoteError ??
+    (csvValidation?.firstInvalidIndexPos !== null &&
+    csvValidation?.firstInvalidIndexPos !== undefined
+      ? (csvValidation.indexErrors[csvValidation.firstInvalidIndexPos] ?? null)
+      : null) ??
+    csvValidation?.rulesError ??
+    null;
+  const hasInvalidCsvMask = isCsvMask && csvMaskError !== null;
+
+  const findAndReplaceValidationError = getFindAndReplaceValidationError(
+    effectiveRule.action,
+    params,
+  );
+  const hasInvalidFindAndReplace = findAndReplaceValidationError !== null;
 
   const supportsLinkGroup =
     effectiveRule.action === 'fake' || effectiveRule.action === 'continuous';
@@ -645,7 +712,8 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   const linkGroupError =
     activeInvalidLinkGroup !== null ? validateLinkGroupName(activeInvalidLinkGroup) : null;
   const hasActiveLinkGroupError = supportsLinkGroup && linkGroupError !== null;
-  const activeOverrideError = hasActiveLinkGroupError ? overrideError : null;
+  const activeOverrideError =
+    hasActiveLinkGroupError || hasInvalidCsvMask || hasInvalidFindAndReplace ? overrideError : null;
   const formPresetError = hasActiveLinkGroupError ? INVALID_LINK_GROUP_PRESET_ERROR : presetError;
 
   const initialOverridePredicate = conditionalOverride?.predicate ?? '';
@@ -656,6 +724,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     if (!isOverrideMode || !initialOverrideSpec) return false;
     if (draftPredicate.trim() !== initialOverridePredicate.trim()) return true;
     if (activeInvalidLinkGroup !== null) return true;
+    if (activeCsvDelimiterDraft !== null || activeCsvQuoteDraft !== null) return true;
     return (
       JSON.stringify(compactRowOverride(draftOverride)) !==
       JSON.stringify(compactRowOverride(initialOverrideSpec))
@@ -666,6 +735,8 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     initialOverridePredicate,
     draftPredicate,
     activeInvalidLinkGroup,
+    activeCsvDelimiterDraft,
+    activeCsvQuoteDraft,
     draftOverride,
   ]);
 
@@ -1094,6 +1165,36 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     setPresetError((prev) => (prev === INVALID_LINK_GROUP_PRESET_ERROR ? null : prev));
   };
 
+  const clearCsvDrafts = () => {
+    setCsvDelimiterDraft(null);
+    setCsvQuoteDraft(null);
+  };
+
+  const focusFirstInvalidCsvMaskInput = () => {
+    if (csvDelimiterError) {
+      focusFieldById(
+        isCustomCsvDelimiter
+          ? `${csvRuleIdPrefix}-delimiter-custom`
+          : `${csvRuleIdPrefix}-delimiter`,
+      );
+      return;
+    }
+    if (csvQuoteError) {
+      focusFieldById(
+        isCustomCsvQuote ? `${csvRuleIdPrefix}-quote-custom` : `${csvRuleIdPrefix}-quote`,
+      );
+      return;
+    }
+    if (
+      csvValidation?.firstInvalidIndexPos !== null &&
+      csvValidation?.firstInvalidIndexPos !== undefined
+    ) {
+      focusFieldById(`${csvRuleIdPrefix}-${csvValidation.firstInvalidIndexPos}-index`);
+      return;
+    }
+    addCsvRuleButtonRef.current?.focus();
+  };
+
   const resolvePendingNumericParams = (): TransformParams | null => {
     return flushTopLevelDraftsRef.current ? flushTopLevelDraftsRef.current() : params;
   };
@@ -1114,6 +1215,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     setIsConfirmingDelete(false);
     clearNumericDrafts();
     clearInvalidLinkGroupDraft();
+    clearCsvDrafts();
     if (!presetId) {
       applyRulePatch({ preset_id: null });
       return;
@@ -1150,6 +1252,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     setIsConfirmingDelete(false);
     clearNumericDrafts();
     clearInvalidLinkGroupDraft();
+    clearCsvDrafts();
     const patch = applyRuleActionChange(effectiveRule, nextAction, {
       environment,
       classification: effectiveRule.classification,
@@ -1223,18 +1326,13 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     });
   };
 
-  const findAndReplaceValidationError = getFindAndReplaceValidationError(
-    effectiveRule.action,
-    params,
-  );
-  const hasInvalidFindAndReplace = findAndReplaceValidationError !== null;
-
   const isApplyOverrideDisabled =
     !draftPredicate.trim() ||
     hasActiveLinkGroupError ||
     hasInvalidTemplate ||
     hasInvalidNumeric ||
     hasInvalidFindAndReplace ||
+    hasInvalidCsvMask ||
     (!isTemplateAction &&
       !isNumericAction &&
       canPreview &&
@@ -1261,6 +1359,12 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     if (hasInvalidFindAndReplace) {
       setPredicateError(null);
       setOverrideError(findAndReplaceValidationError);
+      return;
+    }
+    if (hasInvalidCsvMask) {
+      setPredicateError(null);
+      setOverrideError(csvMaskError);
+      focusFirstInvalidCsvMaskInput();
       return;
     }
     if (
@@ -1338,6 +1442,12 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       setPresetError(findAndReplaceValidationError);
       return;
     }
+    if (hasInvalidCsvMask) {
+      setPresetNameError(null);
+      setPresetError(csvMaskError);
+      focusFirstInvalidCsvMaskInput();
+      return;
+    }
     const resolvedParams = resolvePendingNumericParams();
     clearNumericDrafts();
     const cleanedParams = sanitizeTransformParamsForAction(effectiveRule.action, resolvedParams);
@@ -1413,7 +1523,6 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     effectiveRule.action === 'json_mask' ||
     effectiveRule.action === 'xml_mask' ||
     effectiveRule.action === 'html_mask';
-  const isCsvMask = effectiveRule.action === 'csv_mask';
   const isRegexMask = effectiveRule.action === 'regex_mask';
   const activeConsistentWith = actionSupportsConsistentWith(effectiveRule.action, params)
     ? getConsistentWithFromParams(params)
@@ -1425,14 +1534,6 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       effectiveRule.classification === 'secret');
   const isLowerEnvSecret = environment === 'lower-env' && effectiveRule.classification === 'secret';
 
-  const columnClassification = effectiveRule.classification;
-  const columnContext = useMemo(
-    () => ({
-      environment,
-      classification: columnClassification,
-    }),
-    [environment, columnClassification],
-  );
   const allowedLowerEnvLeafActionSet = useMemo(
     () => new Set(allowedLowerEnvLeafActions(columnContext)),
     [columnContext],
@@ -1529,36 +1630,6 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     updateSemiStructuredParams(next);
   };
 
-  const csvIndexRulesParam = params?.index_rules;
-  const csvDefaultRuleParam = params?.default_rule ?? null;
-  const currentCsvDelimiter = params?.delimiter ?? ',';
-  const currentCsvQuoteChar =
-    params?.quote_char === undefined || params?.quote_char === null ? '"' : params.quote_char;
-  const currentCsvPreserveQuotes = params?.preserve_quotes ?? true;
-  const csvScopeKey = `${columnIdentityKey}:${isOverrideMode ? 'override' : 'column'}`;
-  const [customCsvDelimiterScope, setCustomCsvDelimiterScope] = useState<string | null>(null);
-  const [customCsvQuoteScope, setCustomCsvQuoteScope] = useState<string | null>(null);
-  const isCustomCsvDelimiter =
-    customCsvDelimiterScope === csvScopeKey ||
-    !CSV_DELIMITER_PRESET_VALUES.has(currentCsvDelimiter);
-  const isCustomCsvQuote =
-    customCsvQuoteScope === csvScopeKey || !CSV_QUOTE_PRESET_VALUES.has(currentCsvQuoteChar);
-  const csvDelimiterSelectValue = isCustomCsvDelimiter ? CSV_CUSTOM_SENTINEL : currentCsvDelimiter;
-  const csvQuoteSelectValue = isCustomCsvQuote ? CSV_CUSTOM_SENTINEL : currentCsvQuoteChar;
-  const csvDelimiterError = getCsvDelimiterValidationError(currentCsvDelimiter);
-  const csvQuoteError = getCsvQuoteValidationError(currentCsvQuoteChar, currentCsvDelimiter);
-  const isCsvQuotingDisabled = currentCsvQuoteChar === '';
-  const currentCsvIndexRules: CsvIndexRuleParam[] = useMemo(
-    () =>
-      isCsvMask && csvIndexRulesParam && csvIndexRulesParam.length > 0
-        ? csvIndexRulesParam
-        : isCsvMask && !csvDefaultRuleParam
-          ? defaultCsvIndexRules(columnContext)
-          : (csvIndexRulesParam ?? []),
-    [isCsvMask, csvIndexRulesParam, csvDefaultRuleParam, columnContext],
-  );
-  const currentCsvDefaultRule: CsvDefaultRuleParam | null = isCsvMask ? csvDefaultRuleParam : null;
-
   const { armRemovalFocus: armCsvRuleRemovalFocus, getItemRef: getCsvRuleDeleteBtnRef } =
     useListRemovalFocus({
       itemCount: currentCsvIndexRules.length,
@@ -1593,6 +1664,8 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     if (nextDefaultRule) {
       next.default_rule = nextDefaultRule;
     }
+    setOverrideError(null);
+    setPresetError((prev) => (prev && prev !== activePresetBlockReason ? null : prev));
     updateParams(next);
   };
 
@@ -1600,7 +1673,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     if (!isCsvMask) return;
     const usedIndices = new Set(currentCsvIndexRules.map((r) => r.index));
     let nextIndex = 0;
-    while (usedIndices.has(nextIndex) && nextIndex < 1023) {
+    while (usedIndices.has(nextIndex) && nextIndex < MAX_CSV_FIELD_INDEX - 1) {
       nextIndex += 1;
     }
     updateCsvMaskParams({
@@ -2815,7 +2888,8 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                   hasActiveLinkGroupError ||
                   hasInvalidTemplate ||
                   hasInvalidNumeric ||
-                  hasInvalidFindAndReplace
+                  hasInvalidFindAndReplace ||
+                  hasInvalidCsvMask
                 }
                 pending={createPreset.isPending || updatePreset.isPending}
                 pendingLabel="Saving…"
@@ -3385,6 +3459,19 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                           return;
                         }
                         setCustomCsvDelimiterScope(null);
+                        setCsvDelimiterDraft(null);
+                        if (
+                          activeCsvQuoteDraft !== null &&
+                          activeCsvQuoteDraft !== '' &&
+                          validateCsvQuoteChar(activeCsvQuoteDraft, selected) === null
+                        ) {
+                          setCsvQuoteDraft(null);
+                          updateCsvMaskParams({
+                            delimiter: selected,
+                            quote_char: activeCsvQuoteDraft,
+                          });
+                          return;
+                        }
                         updateCsvMaskParams({ delimiter: selected });
                       }}
                       className="w-full rounded-md bg-white px-2 py-1.5 text-xs"
@@ -3398,16 +3485,40 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                     </Select>
                     {isCustomCsvDelimiter && (
                       <TextInput
+                        id={`${csvRuleIdPrefix}-delimiter-custom`}
                         invalid={Boolean(csvDelimiterError)}
                         aria-label="Custom delimiter character"
                         aria-describedby={controlProps['aria-describedby']}
                         data-testid="csv-delimiter-input"
                         disabled={!editable}
-                        value={currentCsvDelimiter}
+                        value={effectiveCsvDelimiter}
                         placeholder="^"
                         onChange={(e) => {
+                          const nextValue = e.target.value;
                           setCustomCsvDelimiterScope(csvScopeKey);
-                          updateCsvMaskParams({ delimiter: e.target.value });
+                          if (validateCsvDelimiter(nextValue) !== null) {
+                            setCsvDelimiterDraft({ scope: csvDraftScopeKey, value: nextValue });
+                            return;
+                          }
+                          if (
+                            activeCsvQuoteDraft !== null &&
+                            activeCsvQuoteDraft !== '' &&
+                            validateCsvQuoteChar(activeCsvQuoteDraft, nextValue) === null
+                          ) {
+                            setCsvDelimiterDraft(null);
+                            setCsvQuoteDraft(null);
+                            updateCsvMaskParams({
+                              delimiter: nextValue,
+                              quote_char: activeCsvQuoteDraft,
+                            });
+                            return;
+                          }
+                          if (validateCsvQuoteChar(currentCsvQuoteChar, nextValue) !== null) {
+                            setCsvDelimiterDraft({ scope: csvDraftScopeKey, value: nextValue });
+                            return;
+                          }
+                          setCsvDelimiterDraft(null);
+                          updateCsvMaskParams({ delimiter: nextValue });
                         }}
                         className="w-full rounded-md bg-white px-2.5 py-1.5 font-mono text-xs"
                       />
@@ -3441,6 +3552,19 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                           return;
                         }
                         setCustomCsvQuoteScope(null);
+                        setCsvQuoteDraft(null);
+                        if (
+                          activeCsvDelimiterDraft !== null &&
+                          validateCsvDelimiter(activeCsvDelimiterDraft) === null &&
+                          validateCsvQuoteChar(selected, activeCsvDelimiterDraft) === null
+                        ) {
+                          setCsvDelimiterDraft(null);
+                          updateCsvMaskParams({
+                            delimiter: activeCsvDelimiterDraft,
+                            quote_char: selected,
+                          });
+                          return;
+                        }
                         updateCsvMaskParams({ quote_char: selected });
                       }}
                       className="w-full rounded-md bg-white px-2 py-1.5 text-xs"
@@ -3454,16 +3578,40 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                     </Select>
                     {isCustomCsvQuote && (
                       <TextInput
+                        id={`${csvRuleIdPrefix}-quote-custom`}
                         invalid={Boolean(csvQuoteError)}
                         aria-label="Custom quote character"
                         aria-describedby={controlProps['aria-describedby']}
                         data-testid="csv-quote-input"
                         disabled={!editable}
-                        value={currentCsvQuoteChar}
+                        value={effectiveCsvQuoteChar}
                         placeholder="`"
                         onChange={(e) => {
+                          const nextValue = e.target.value;
                           setCustomCsvQuoteScope(csvScopeKey);
-                          updateCsvMaskParams({ quote_char: e.target.value });
+                          if (nextValue === '') {
+                            setCsvQuoteDraft({ scope: csvDraftScopeKey, value: nextValue });
+                            return;
+                          }
+                          if (
+                            activeCsvDelimiterDraft !== null &&
+                            validateCsvDelimiter(activeCsvDelimiterDraft) === null &&
+                            validateCsvQuoteChar(nextValue, activeCsvDelimiterDraft) === null
+                          ) {
+                            setCsvDelimiterDraft(null);
+                            setCsvQuoteDraft(null);
+                            updateCsvMaskParams({
+                              delimiter: activeCsvDelimiterDraft,
+                              quote_char: nextValue,
+                            });
+                            return;
+                          }
+                          if (validateCsvQuoteChar(nextValue, effectiveCsvDelimiter) !== null) {
+                            setCsvQuoteDraft({ scope: csvDraftScopeKey, value: nextValue });
+                            return;
+                          }
+                          setCsvQuoteDraft(null);
+                          updateCsvMaskParams({ quote_char: nextValue });
                         }}
                         className="w-full rounded-md bg-white px-2.5 py-1.5 font-mono text-xs"
                       />
@@ -3542,20 +3690,17 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                   : 'keep, cast, generalize, and noise leaf actions (redact keep_last is capped at 4).'}
               </p>
             )}
+            {csvValidation?.rulesError && (
+              <p role="alert" className="text-xs text-rose-700">
+                {csvValidation.rulesError}
+              </p>
+            )}
           </div>
 
           {/* Ordered Field Index Rule Cards */}
           <div className="space-y-2.5">
             {currentCsvIndexRules.map((sub, idx) => {
-              const isDuplicateIndex = currentCsvIndexRules.some(
-                (other, otherIdx) => otherIdx !== idx && other.index === sub.index,
-              );
-              const indexSyntaxHint =
-                !Number.isInteger(sub.index) || sub.index < 0 || sub.index > 1023
-                  ? 'Field index must be an integer between 0 and 1023.'
-                  : isDuplicateIndex
-                    ? `Duplicate field index ${sub.index}.`
-                    : null;
+              const indexSyntaxHint = csvValidation?.indexErrors[idx] ?? null;
               const csvDeleteRef = getCsvRuleDeleteBtnRef(idx);
               const csvFallbackRef = csvRuleReorderFocus.getItemFallbackRef(idx);
               const setCsvDeleteBtnRef = (node: HTMLButtonElement | null) => {
@@ -3632,7 +3777,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                             {...controlProps}
                             type="number"
                             min={0}
-                            max={1023}
+                            max={MAX_CSV_FIELD_INDEX - 1}
                             step={1}
                             disabled={!editable}
                             value={String(sub.index)}
