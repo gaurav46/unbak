@@ -303,9 +303,78 @@ export interface ApplyDriftToDraftDrawerProps {
   changes: readonly SchemaChange[];
   candidatePolicies: readonly Policy[];
   defaultPolicyId: string | null;
+  policiesQueryState?: 'loading' | 'error' | 'ready';
   returnFocusRef?: RefObject<HTMLElement | null>;
   onClose: () => void;
   onStaged: (result: ApplySchemaChangesToDraftResponse, firstTableKey: string | undefined) => void;
+}
+
+type DriftPreviewStatus = 'loading' | 'error' | 'ready';
+
+function ApplyDriftUnavailableDrawer({
+  returnFocusRef,
+  onClose,
+}: Pick<ApplyDriftToDraftDrawerProps, 'returnFocusRef' | 'onClose'>) {
+  const titleId = useId();
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  return (
+    <SlideOverDrawer
+      open
+      onClose={onClose}
+      labelledBy={titleId}
+      initialFocusRef={closeBtnRef}
+      returnFocusRef={returnFocusRef}
+      widthClassName="max-w-[440px]"
+      bodyClassName="px-5 py-4 space-y-4"
+      header={
+        <div className="flex items-start justify-between gap-3 border-b border-slate-200 px-5 py-4">
+          <div className="min-w-0">
+            <Heading level="drawer" id={titleId}>
+              Apply Drift to Draft Policy
+            </Heading>
+          </div>
+          <button
+            ref={closeBtnRef}
+            type="button"
+            aria-label="Close drawer"
+            onClick={onClose}
+            className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900 transition-colors cursor-pointer"
+          >
+            <X className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </div>
+      }
+      footer={
+        <div className="flex items-center justify-end gap-3 border-t border-slate-200 bg-slate-50 px-5 py-3">
+          <OutlinedButton tone="neutral" onClick={onClose}>
+            Close
+          </OutlinedButton>
+        </div>
+      }
+    >
+      <div
+        role="alert"
+        data-testid="apply-drift-no-policy-fallback"
+        className="rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-3 text-xs text-amber-900 space-y-1.5"
+      >
+        <div className="flex items-start gap-2">
+          <TriangleExclamationPoint
+            className="h-4 w-4 text-amber-700 shrink-0 mt-0.5"
+            aria-hidden="true"
+          />
+          <div className="min-w-0 space-y-1">
+            <p className="font-semibold text-amber-900">No eligible target policy available</p>
+            <p className="text-amber-800">
+              No active policy with an existing version is available for the selected schema
+              changes. Close this drawer and create or restore an active policy before staging drift
+              changes.
+            </p>
+          </div>
+        </div>
+      </div>
+    </SlideOverDrawer>
+  );
 }
 
 export function ApplyDriftToDraftDrawer({
@@ -314,11 +383,16 @@ export function ApplyDriftToDraftDrawer({
   changes,
   candidatePolicies,
   defaultPolicyId,
+  policiesQueryState = 'ready',
   returnFocusRef,
   onClose,
   onStaged,
 }: ApplyDriftToDraftDrawerProps) {
-  if (!open || changes.length === 0 || candidatePolicies.length === 0) return null;
+  if (!open || changes.length === 0) return null;
+
+  if (candidatePolicies.length === 0) {
+    return <ApplyDriftUnavailableDrawer returnFocusRef={returnFocusRef} onClose={onClose} />;
+  }
 
   return (
     <ApplyDriftToDraftDrawerContent
@@ -326,6 +400,7 @@ export function ApplyDriftToDraftDrawer({
       changes={changes}
       candidatePolicies={candidatePolicies}
       defaultPolicyId={defaultPolicyId}
+      policiesQueryState={policiesQueryState}
       returnFocusRef={returnFocusRef}
       onClose={onClose}
       onStaged={onStaged}
@@ -337,6 +412,7 @@ function ApplyDriftToDraftDrawerContent({
   changes,
   candidatePolicies,
   defaultPolicyId,
+  policiesQueryState = 'ready',
   returnFocusRef,
   onClose,
   onStaged,
@@ -390,6 +466,11 @@ function ApplyDriftToDraftDrawerContent({
     previewQuery.isError ||
     (previewQuery.isPending && previewQuery.errorUpdateCount > 0 && !previewQuery.data);
   const isPreviewLoading = previewQuery.isPending && !hasPreviewError;
+  const previewStatus: DriftPreviewStatus = hasPreviewError
+    ? 'error'
+    : isPreviewLoading || !previewQuery.data
+      ? 'loading'
+      : 'ready';
   const canSubmit =
     Boolean(previewQuery.data) &&
     baseVersionNum !== null &&
@@ -460,7 +541,7 @@ function ApplyDriftToDraftDrawerContent({
   const submitDisabledReason =
     baseVersionNum === null
       ? 'Target policy must have an existing version before staging drift changes.'
-      : previewQuery.isError
+      : hasPreviewError
         ? 'Resolve the preview error before staging drift changes.'
         : isPreviewLoading || previewQuery.isFetching
           ? 'Waiting for authoritative drift preview from server.'
@@ -516,7 +597,7 @@ function ApplyDriftToDraftDrawerContent({
             >
               {`Stage Draft v${nextDraftVersion}`}
             </ActionButton>
-            {previewQuery.isError && (
+            {hasPreviewError && (
               <span className="text-[11px] text-slate-600">
                 Resolve failed checks to stage draft
               </span>
@@ -525,6 +606,17 @@ function ApplyDriftToDraftDrawerContent({
         </div>
       }
     >
+      {policiesQueryState === 'error' && (
+        <div
+          role="status"
+          data-testid="apply-drift-policies-snapshot-warning"
+          className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900"
+        >
+          Policy list refresh failed. Showing the target policy captured when you opened this
+          drawer.
+        </div>
+      )}
+
       <div className="space-y-2">
         {candidatePolicies.length > 1 && (
           <div className="space-y-1">
@@ -554,15 +646,57 @@ function ApplyDriftToDraftDrawerContent({
 
         <div
           data-testid="apply-drift-rules-sync-bar"
-          className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700"
+          className={
+            previewStatus === 'error'
+              ? 'flex items-center justify-between gap-2 rounded-lg border border-rose-300 bg-rose-50 px-3 py-2 text-xs text-rose-900'
+              : 'flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700'
+          }
         >
           <div className="flex items-center gap-2 min-w-0">
-            <ShieldCheck className="h-4 w-4 text-indigo-700 shrink-0" aria-hidden="true" />
-            <span className="truncate">
-              {effectiveEnvironment === 'lower-env'
-                ? 'Lower-env rules synced from server'
-                : 'Prod-analytics rules synced from server'}
-            </span>
+            {(() => {
+              switch (previewStatus) {
+                case 'loading':
+                  return (
+                    <>
+                      <LoaderCircle
+                        className="h-4 w-4 animate-spin text-indigo-600 shrink-0"
+                        aria-hidden="true"
+                      />
+                      <span className="truncate">
+                        Syncing {effectiveEnvironment} rules from server…
+                      </span>
+                    </>
+                  );
+                case 'error':
+                  return (
+                    <>
+                      <TriangleExclamationPoint
+                        className="h-4 w-4 text-rose-700 shrink-0"
+                        aria-hidden="true"
+                      />
+                      <span className="truncate font-medium">Rules sync unavailable</span>
+                    </>
+                  );
+                case 'ready':
+                  return (
+                    <>
+                      <ShieldCheck
+                        className="h-4 w-4 text-indigo-700 shrink-0"
+                        aria-hidden="true"
+                      />
+                      <span className="truncate">
+                        {effectiveEnvironment === 'lower-env'
+                          ? 'Lower-env rules synced from server'
+                          : 'Prod-analytics rules synced from server'}
+                      </span>
+                    </>
+                  );
+                default: {
+                  const _exhaustive: never = previewStatus;
+                  return _exhaustive;
+                }
+              }
+            })()}
           </div>
           <span className="shrink-0 rounded border border-slate-200 bg-white px-2 py-0.5 font-mono text-[11px] font-medium text-slate-800">
             {effectiveEnvironment}
@@ -575,8 +709,12 @@ function ApplyDriftToDraftDrawerContent({
           <span id={selectedChangesHeadingId}>
             Selected Changes ({previewQuery.data ? previewRows.length : changes.length})
           </span>
-          {previewQuery.isError ? (
-            <Lock className="h-3.5 w-3.5 text-slate-500 shrink-0" aria-hidden="true" />
+          {hasPreviewError ? (
+            <Lock
+              data-testid="apply-drift-preview-lock"
+              className="h-3.5 w-3.5 text-slate-500 shrink-0"
+              aria-hidden="true"
+            />
           ) : (
             baseVersionNum !== null && (
               <span className="font-mono normal-case font-normal text-slate-600">
@@ -586,7 +724,7 @@ function ApplyDriftToDraftDrawerContent({
           )}
         </div>
 
-        {isPreviewLoading ? (
+        {previewStatus === 'loading' ? (
           <LoadingStatus
             testId="apply-drift-preview-loading"
             className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-3 text-xs font-medium text-slate-700"
@@ -597,7 +735,7 @@ function ApplyDriftToDraftDrawerContent({
             />
             <span>Loading authoritative drift preview…</span>
           </LoadingStatus>
-        ) : hasPreviewError ? (
+        ) : previewStatus === 'error' ? (
           <div
             role="alert"
             data-testid="apply-drift-preview-error"

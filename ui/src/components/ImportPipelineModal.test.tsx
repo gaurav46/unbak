@@ -4,6 +4,13 @@ import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
 import * as exportLib from '../lib/export';
+import {
+  CONN_CLAIMS,
+  CONN_CLINICAL,
+  POLICY_CLINICAL,
+  SINK_CLICKHOUSE,
+  SINK_ICEBERG,
+} from '../mocks/data';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 import { parsePipelineExportJson } from './ImportPipelineModal';
@@ -808,5 +815,233 @@ describe('ImportPipelineModal accessibility', () => {
     } finally {
       downloadSpy.mockRestore();
     }
+  });
+});
+
+describe('ImportPipelineModal policy binding compatibility', () => {
+  async function openAndPasteBundle(
+    user: ReturnType<typeof userEvent.setup>,
+    bundle: Record<string, unknown>,
+  ) {
+    renderAppAs('riley.operator', 'pipelines');
+    await user.click(await screen.findByRole('button', { name: /import json/i }));
+    const modal = await screen.findByTestId('import-pipeline-modal');
+    await user.click(within(modal).getByRole('button', { name: /paste json/i }));
+    const textarea = within(modal).getByLabelText(/pipeline export json/i);
+    await user.click(textarea);
+    await user.paste(JSON.stringify(bundle));
+    await user.click(within(modal).getByRole('button', { name: /done editing/i }));
+    return modal;
+  }
+
+  it('filters incompatible policies by target_mode, connection, and sink', async () => {
+    const user = userEvent.setup();
+    const rawUnresolvedBundle = {
+      export_version: '1',
+      pipeline: {
+        name: 'raw-cross-env',
+        connection_id: '00000000-0000-4000-8000-000000000091',
+        sink_id: '00000000-0000-4000-8000-000000000092',
+        policy_id: '00000000-0000-4000-8000-000000000093',
+        policy_version: 1,
+        target_mode: 'raw',
+        drift_policy: 'block_breaking',
+      },
+    };
+
+    const modal = await openAndPasteBundle(user, rawUnresolvedBundle);
+    const connectionSelect = within(modal).getByLabelText<HTMLSelectElement>(/source connection/i);
+    const sinkSelect = within(modal).getByLabelText<HTMLSelectElement>(/target sink/i);
+    const policySelect = within(modal).getByLabelText<HTMLSelectElement>(/approved policy$/i);
+
+    // Before selecting endpoints, only active `raw` policies are listed (lake and archived policies excluded).
+    await waitFor(() => {
+      const labels = Array.from(policySelect.options).map((o) => o.textContent);
+      expect(labels).toContain('Lower-Env Clinical De-ID');
+      expect(labels).toContain('Analytics Prod Export');
+      expect(labels).not.toContain('Claims Sandbox Subset');
+      expect(labels).not.toContain('Legacy Billing Masking');
+    });
+
+    // Selecting CONN_CLINICAL + SINK_CLICKHOUSE keeps compatible raw policies.
+    await user.selectOptions(connectionSelect, CONN_CLINICAL);
+    await user.selectOptions(sinkSelect, SINK_CLICKHOUSE);
+    const matchedLabels = Array.from(policySelect.options).map((o) => o.textContent);
+    expect(matchedLabels).toContain('Lower-Env Clinical De-ID');
+    expect(matchedLabels).toContain('Analytics Prod Export');
+
+    // Selecting CONN_CLAIMS leaves no compatible raw policies.
+    await user.selectOptions(connectionSelect, CONN_CLAIMS);
+    expect(Array.from(policySelect.options).map((o) => o.textContent)).toEqual(['Select policy…']);
+  });
+
+  it('rejects ID and reference-name auto-matching when policy bindings do not match', async () => {
+    const user = userEvent.setup();
+
+    // Case 1: Exact policy_id exists in workspace (POLICY_CLINICAL is `raw`), but bundle target_mode is `lake`.
+    const mismatchedModeByIdBundle = {
+      export_version: '1',
+      pipeline: {
+        name: 'lake-mode-mismatch',
+        connection_id: CONN_CLINICAL,
+        sink_id: SINK_CLICKHOUSE,
+        policy_id: POLICY_CLINICAL,
+        policy_version: 2,
+        target_mode: 'lake',
+        drift_policy: 'block_breaking',
+      },
+    };
+
+    const modal = await openAndPasteBundle(user, mismatchedModeByIdBundle);
+    const policySelect = within(modal).getByLabelText<HTMLSelectElement>(/approved policy$/i);
+
+    await waitFor(() => {
+      expect(within(modal).getByText(/select missing target bindings/i)).toBeInTheDocument();
+    });
+    expect(policySelect.value).toBe('');
+    expect(Array.from(policySelect.options).map((o) => o.textContent)).toEqual(['Select policy…']);
+
+    // Case 2: Reference policy_name matches an active `raw` policy, but connection_id mismatches.
+    const mismatchedConnectionByNameBundle = {
+      export_version: '1',
+      pipeline: {
+        name: 'conn-mismatch-by-name',
+        connection_id: CONN_CLAIMS,
+        sink_id: SINK_CLICKHOUSE,
+        policy_id: '00000000-0000-4000-8000-000000000099',
+        policy_version: 2,
+        target_mode: 'raw',
+        drift_policy: 'block_breaking',
+      },
+      references: {
+        policy_name: 'Lower-Env Clinical De-ID',
+      },
+    };
+
+    await user.click(within(modal).getByRole('button', { name: /edit json/i }));
+    const textarea = within(modal).getByLabelText(/pipeline export json/i);
+    await user.clear(textarea);
+    await user.paste(JSON.stringify(mismatchedConnectionByNameBundle));
+    await user.click(within(modal).getByRole('button', { name: /done editing/i }));
+
+    const updatedPolicySelect =
+      within(modal).getByLabelText<HTMLSelectElement>(/approved policy$/i);
+    expect(updatedPolicySelect.value).toBe('');
+    expect(within(modal).getByText(/select missing target bindings/i)).toBeInTheDocument();
+  });
+
+  it('resets selected policy and version and announces incompatibility when connection or sink changes', async () => {
+    const user = userEvent.setup();
+    const matchedBundle = {
+      export_version: '1',
+      pipeline: {
+        name: 'clinical-raw-matched',
+        connection_id: CONN_CLINICAL,
+        sink_id: SINK_CLICKHOUSE,
+        policy_id: POLICY_CLINICAL,
+        policy_version: 2,
+        target_mode: 'raw',
+        drift_policy: 'block_breaking',
+      },
+    };
+
+    const modal = await openAndPasteBundle(user, matchedBundle);
+    const connectionSelect = within(modal).getByLabelText<HTMLSelectElement>(/source connection/i);
+    const sinkSelect = within(modal).getByLabelText<HTMLSelectElement>(/target sink/i);
+    const policySelect = within(modal).getByLabelText<HTMLSelectElement>(/approved policy$/i);
+    const versionSelect =
+      within(modal).getByLabelText<HTMLSelectElement>(/approved policy version/i);
+
+    // Same-environment bundle auto-resolves all bindings.
+    await waitFor(() => {
+      expect(policySelect.value).toBe(POLICY_CLINICAL);
+      expect(versionSelect.value).toBe('2');
+      expect(within(modal).getByText(/all references resolved/i)).toBeInTheDocument();
+    });
+
+    // Changing connection to CONN_CLAIMS makes POLICY_CLINICAL incompatible and clears it.
+    await user.selectOptions(connectionSelect, CONN_CLAIMS);
+    expect(policySelect.value).toBe('');
+    expect(versionSelect).toBeDisabled();
+    expect(within(modal).getByText(/select missing target bindings/i)).toBeInTheDocument();
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      /selected policy cleared because it is incompatible/i,
+    );
+
+    // Restore CONN_CLINICAL and explicitly select POLICY_CLINICAL, then change sink to SINK_ICEBERG.
+    await user.selectOptions(connectionSelect, CONN_CLINICAL);
+    await waitFor(() => expect(policySelect.options.length).toBeGreaterThan(1));
+    await user.selectOptions(policySelect, POLICY_CLINICAL);
+    await waitFor(() => expect(versionSelect.value).toBe('2'));
+
+    await user.selectOptions(sinkSelect, SINK_ICEBERG);
+    expect(policySelect.value).toBe('');
+    expect(versionSelect).toBeDisabled();
+    expect(within(modal).getByText(/select missing target bindings/i)).toBeInTheDocument();
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      /selected policy cleared because it is incompatible/i,
+    );
+  });
+
+  it('shows target_mode empty-state hint and blocks submit in create and update modes when no compatible policy exists', async () => {
+    const user = userEvent.setup();
+    let importCalls = 0;
+    server.use(
+      http.post(`${API_BASE}/pipelines/import`, () => {
+        importCalls += 1;
+        return HttpResponse.json({ error: { message: 'should not be called' } }, { status: 400 });
+      }),
+    );
+
+    const noCompatiblePolicyBundle = {
+      export_version: '1',
+      pipeline: {
+        name: 'claims-to-iceberg-raw',
+        connection_id: CONN_CLAIMS,
+        sink_id: SINK_ICEBERG,
+        policy_id: POLICY_CLINICAL,
+        policy_version: 2,
+        target_mode: 'raw',
+        drift_policy: 'block_breaking',
+      },
+    };
+
+    const modal = await openAndPasteBundle(user, noCompatiblePolicyBundle);
+    const policySelect = within(modal).getByLabelText<HTMLSelectElement>(/approved policy$/i);
+
+    await waitFor(() => {
+      expect(
+        within(modal).getByText(
+          /no active policies match the selected connection, sink, and target mode \(raw\)/i,
+        ),
+      ).toBeInTheDocument();
+    });
+
+    // Hint is linked to the policy select via aria-describedby.
+    const describedByIds = (policySelect.getAttribute('aria-describedby') ?? '').split(/\s+/);
+    expect(
+      describedByIds.some((id) =>
+        /no active policies match.*target mode \(raw\)/i.test(
+          document.getElementById(id)?.textContent ?? '',
+        ),
+      ),
+    ).toBe(true);
+
+    // Submitting in create mode is blocked client-side with a clear policy field error.
+    await user.click(within(modal).getByRole('button', { name: /import & create pipeline/i }));
+    expect(importCalls).toBe(0);
+    expect(policySelect).toHaveAttribute('aria-invalid', 'true');
+    expect(document.activeElement).toBe(policySelect);
+    expect(
+      within(modal).getByText(
+        /no compatible approved policy is available for the selected connection, sink, and target mode \(raw\)/i,
+      ),
+    ).toBeInTheDocument();
+
+    // Switching to update mode also blocks submission without calling the import endpoint.
+    await user.click(within(modal).getByRole('button', { name: /update existing/i }));
+    await user.click(within(modal).getByRole('button', { name: /import & update pipeline/i }));
+    expect(importCalls).toBe(0);
+    expect(policySelect).toHaveAttribute('aria-invalid', 'true');
   });
 });
