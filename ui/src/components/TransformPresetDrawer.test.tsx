@@ -7229,7 +7229,7 @@ describe('TransformPresetDrawer', () => {
     const onUpdateColumn = vi.fn();
     let previewRequests = 0;
     server.use(
-      http.post('/api/policies/:id/preview', () => {
+      http.post(`${API_BASE}/policies/:id/preview`, () => {
         previewRequests += 1;
         return HttpResponse.json({
           table: 'dbo.patients',
