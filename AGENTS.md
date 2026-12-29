@@ -68,6 +68,7 @@ Before pushing or opening a PR, run the active checks enforced by [`.github/work
 
 ```bash
 cargo fmt --all --check
+cargo check --locked --bin unbak --bin unbak-server --bin unbak-worker
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo fmt --manifest-path fuzz/Cargo.toml --all --check
 cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- -D warnings

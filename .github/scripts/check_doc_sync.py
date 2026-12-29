@@ -1464,7 +1464,7 @@ def check_cli_flags_in_doc(
         for cmd_re in (CARGO_RUN_BIN_RE, DIRECT_BIN_RE):
             for match in cmd_re.finditer(line):
                 if cmd_re is DIRECT_BIN_RE and re.search(
-                    r"(?:^|\s)(?:-p|--package)\s+$", line[: match.start("bin")]
+                    r"(?:^|\s)(?:-p|--package|--bin)\s+$", line[: match.start("bin")]
                 ):
                     continue
                 matched_cmd = True

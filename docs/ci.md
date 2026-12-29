@@ -5,7 +5,7 @@
 | Workflow | Trigger | What it does | Active now? |
 |---|---|---|---|
 | `ci.yml` · **detect** | PR, push to `main`, merge queue | Runs `.github/scripts/detect_fuzz_targets.py` to find which parts exist (`Cargo.toml`, `fuzz/`) and discover `fuzz/Cargo.toml` targets (plus checks `ui/package.json`) so CI stays green on a docs-only tree, and selects `GPXMacbookProMax` (macOS ARM64) for **rust** when online, idle, and trusted, falling back to `ubuntu-latest` otherwise and exposing `use_self_hosted` | Yes |
-| `ci.yml` · **rust** | same | Runs `Prepend rustup shims to PATH` (prepending `${CARGO_HOME:-$HOME/.cargo}/bin` to `$GITHUB_PATH`) before `dtolnay/rust-toolchain` and `Verify active rustc version` (checking `rustc --version` against `rust-toolchain.toml`) after it, then runs `cargo fmt --check`, `clippy -D warnings` (root and `fuzz/`), `cargo test`, `cargo doc -D warnings` (all `--locked`, pinned to Rust `1.100.1`) | Yes |
+| `ci.yml` · **rust** | same | Runs `Prepend rustup shims to PATH` (prepending `${CARGO_HOME:-$HOME/.cargo}/bin` to `$GITHUB_PATH`) before `dtolnay/rust-toolchain` and `Verify active rustc version` (checking `rustc --version` against `rust-toolchain.toml`) after it, then runs `cargo fmt --check`, default-feature binary compilation (`cargo check --locked --bin unbak --bin unbak-server --bin unbak-worker`), `clippy -D warnings` (root and `fuzz/`), `cargo test`, `cargo doc -D warnings` (all `--locked`, pinned to Rust `1.100.1`) | Yes |
 | `ci.yml` · **integration-smoke** | same | Runs in parallel with **rust** after `detect`; executes Docker-backed `#[ignore]` tests named `smoke_*` scoped to the `smoke_`-bearing crates (`-p sink-clickhouse -p unbak-testkit -p unbak-worker`, verified by `check_ignored_tests.py`); uses the shared `rust-workspace` `Swatinem/rust-cache` with `save-if: ${{ needs.detect.outputs.use_self_hosted == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}` (reading the warm `main` cache on PRs, refreshing the Linux x64 cache on `main` pushes when **rust** runs on macOS, and restoring read-only when **rust** runs on `ubuntu-latest`) and caches `~/.cache/unbak-testdata/p0` keyed on `testdata/factory/**` | Yes |
 | `ci.yml` · **deny** | same | `cargo-deny` (root and `fuzz/`): licence allow-list (no GPL/AGPL), RustSec advisories, banned crates (`openssl`), crates.io only | Yes |
 | `ci.yml` · **fuzz-smoke-target** & **fuzz-smoke** | same | Invokes `.github/actions/run-fuzz-target/action.yml` for each discovered `cargo-fuzz` target in a parallel `fail-fast: false` matrix for 60 s (`--target x86_64-unknown-linux-gnu`) using the pinned dated nightly toolchain (`nightly-2026-12-24`), uploading crash inputs per target as `fuzz-artifacts-<target>` (14-day retention), aggregated by the stable `Fuzz smoke (60 s per target)` summary check | Yes |
@@ -151,6 +151,7 @@ your change before pushing a branch or opening a pull request.
 
 ```bash
 cargo fmt --all --check
+cargo check --locked --bin unbak --bin unbak-server --bin unbak-worker
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo fmt --manifest-path fuzz/Cargo.toml --all --check
 cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- -D warnings
