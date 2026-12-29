@@ -624,7 +624,7 @@ export function DestinationNamingSection({
                       {metadataRunIdType}
                     </span>
                   </div>
-                  <span className="text-[11px] text-slate-500">Unique pipeline run identifier</span>
+                  <span className="text-[11px] text-slate-600">Unique pipeline run identifier</span>
                 </div>
                 <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 px-2.5 py-1.5">
                   <div className="flex flex-wrap items-center gap-1.5 min-w-0">
@@ -641,7 +641,7 @@ export function DestinationNamingSection({
                       {metadataExtractedAtType}
                     </span>
                   </div>
-                  <span className="text-[11px] text-slate-500">
+                  <span className="text-[11px] text-slate-600">
                     UTC timestamp when row was extracted
                   </span>
                 </div>
@@ -815,7 +815,7 @@ export function DestinationNamingSection({
               ) : (
                 <>
                   <Info className="h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
-                  <span className="text-slate-500">No metadata columns appended</span>
+                  <span className="text-slate-600">No metadata columns appended</span>
                 </>
               )}
             </div>
