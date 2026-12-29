@@ -14435,6 +14435,132 @@ describe('PipelinesRunsScreen', () => {
     ).not.toBeInTheDocument();
   });
 
+  it('shows loading state instead of false empty message while worker memory telemetry is loading', async () => {
+    const user = userEvent.setup();
+    let releaseWorkers!: () => void;
+    const workersGate = new Promise<void>((resolve) => {
+      releaseWorkers = resolve;
+    });
+
+    server.use(
+      http.get(`${API_BASE}/system/workers`, async () => {
+        await workersGate;
+        return HttpResponse.json([
+          {
+            worker_id: 'worker-loaded-1',
+            status: 'online',
+            first_seen_at: new Date(Date.now() - 3600_000).toISOString(),
+            last_seen_at: new Date(Date.now() - 2_000).toISOString(),
+            uptime_secs: 3600,
+            activity_kind: 'idle',
+            active_job_id: null,
+            default_memory_limit_bytes: 64 * 1024 * 1024,
+            effective_memory_ceiling_bytes: 128 * 1024 * 1024,
+          },
+        ]);
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    await user.click(screen.getByRole('button', { name: /edit clinical-lowerenv-to-clickhouse/i }));
+    const editForm = await screen.findByRole('form', {
+      name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
+    });
+    const limitsSection = within(editForm).getByTestId(
+      `edit-pipeline-execution-limits-${PIPELINE_CLINICAL}`,
+    );
+
+    const telemetry = within(limitsSection).getByTestId(
+      `edit-pipeline-${PIPELINE_CLINICAL}-memory-ceiling-telemetry`,
+    );
+    expect(telemetry).toHaveTextContent('Loading worker memory limits...');
+    expect(telemetry).not.toHaveTextContent('No online workers reported a memory ceiling');
+
+    releaseWorkers();
+
+    await waitFor(() => {
+      expect(
+        within(limitsSection).getByTestId(
+          `edit-pipeline-${PIPELINE_CLINICAL}-memory-ceiling-telemetry`,
+        ),
+      ).toHaveTextContent('Fleet default: 64 MiB · Active ceiling: 128 MiB (1 online worker)');
+    });
+  });
+
+  it('shows inline error warning with working Retry button when worker memory telemetry fails', async () => {
+    const user = userEvent.setup();
+    let shouldFail = true;
+
+    server.use(
+      http.get(`${API_BASE}/system/workers`, () => {
+        if (shouldFail) {
+          return HttpResponse.json({ message: 'workers endpoint unavailable' }, { status: 503 });
+        }
+        return HttpResponse.json([
+          {
+            worker_id: 'worker-recovered-1',
+            status: 'online',
+            first_seen_at: new Date(Date.now() - 3600_000).toISOString(),
+            last_seen_at: new Date(Date.now() - 2_000).toISOString(),
+            uptime_secs: 3600,
+            activity_kind: 'idle',
+            active_job_id: null,
+            default_memory_limit_bytes: 64 * 1024 * 1024,
+            effective_memory_ceiling_bytes: 128 * 1024 * 1024,
+          },
+        ]);
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    await user.click(screen.getByRole('button', { name: /edit clinical-lowerenv-to-clickhouse/i }));
+    const editForm = await screen.findByRole('form', {
+      name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
+    });
+    const limitsSection = within(editForm).getByTestId(
+      `edit-pipeline-execution-limits-${PIPELINE_CLINICAL}`,
+    );
+
+    await waitFor(() => {
+      const telemetry = within(limitsSection).getByTestId(
+        `edit-pipeline-${PIPELINE_CLINICAL}-memory-ceiling-telemetry`,
+      );
+      expect(telemetry).toHaveTextContent(
+        'Unable to load worker memory limits. Clamp checks are unavailable.',
+      );
+      expect(telemetry).not.toHaveTextContent('No online workers reported a memory ceiling');
+    });
+
+    await user.type(within(limitsSection).getByLabelText(/memory budget \(mib\)/i), '256');
+    expect(
+      within(limitsSection).queryByTestId(
+        `edit-pipeline-${PIPELINE_CLINICAL}-memory-clamp-warning`,
+      ),
+    ).not.toBeInTheDocument();
+
+    shouldFail = false;
+    await user.click(
+      within(limitsSection).getByTestId(
+        `edit-pipeline-${PIPELINE_CLINICAL}-memory-telemetry-retry`,
+      ),
+    );
+
+    await waitFor(() => {
+      expect(
+        within(limitsSection).getByTestId(
+          `edit-pipeline-${PIPELINE_CLINICAL}-memory-ceiling-telemetry`,
+        ),
+      ).toHaveTextContent('Fleet default: 64 MiB · Active ceiling: 128 MiB (1 online worker)');
+    });
+    expect(
+      within(limitsSection).getByTestId(`edit-pipeline-${PIPELINE_CLINICAL}-memory-clamp-warning`),
+    ).toHaveTextContent('Exceeds active worker ceiling (128 MiB)');
+  });
+
   it('preserves non-MiB-aligned memory_limit_bytes when saving unrelated fields in InlineScheduleEditor', async () => {
     const user = userEvent.setup();
     const exactNonAlignedBytes = 1_500_000;

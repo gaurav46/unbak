@@ -1,4 +1,4 @@
-import { TriangleExclamationPoint } from 'lucide-react';
+import { RefreshCw, TriangleExclamationPoint } from 'lucide-react';
 import type { Pipeline } from '../api/types';
 import {
   BYTES_PER_MIB,
@@ -7,7 +7,7 @@ import {
   getMemoryBudgetClampState,
   type OnlineWorkerMemorySummary,
 } from '../lib/workerMemory';
-import { TextInput } from './FormControls';
+import { OutlinedButton, TextInput } from './FormControls';
 
 export interface ExecutionLimitsDraft {
   maxConcurrentInput: string;
@@ -228,6 +228,8 @@ export interface PipelineExecutionLimitsSectionProps {
   draft: ExecutionLimitsDraft;
   validation: ExecutionLimitsValidation;
   workerMemory: OnlineWorkerMemorySummary;
+  onRetryWorkerMemory?: () => void;
+  isRetryingWorkerMemory?: boolean;
   errorSummaryId?: string;
   disabled?: boolean;
   onChange: (patch: Partial<ExecutionLimitsDraft>) => void;
@@ -240,6 +242,8 @@ export function PipelineExecutionLimitsSection({
   draft,
   validation,
   workerMemory,
+  onRetryWorkerMemory,
+  isRetryingWorkerMemory = false,
   errorSummaryId,
   disabled = false,
   onChange,
@@ -321,14 +325,60 @@ export function PipelineExecutionLimitsSection({
           </label>
 
           <div className="sm:col-span-2 space-y-1.5">
-            <p
-              id={memoryBudgetHintId}
-              data-testid={`${idPrefix}-memory-ceiling-telemetry`}
-              className="text-[11px] text-slate-500"
-            >
-              {workerMemory.telemetryLabel}
-            </p>
-            {showClampWarning && (
+            {workerMemory.telemetryStatus === 'error' ? (
+              <div
+                id={memoryBudgetHintId}
+                role="status"
+                data-testid={`${idPrefix}-memory-ceiling-telemetry`}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-900 leading-snug"
+              >
+                <div className="flex items-start gap-2 min-w-0 flex-1">
+                  <TriangleExclamationPoint
+                    className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600"
+                    aria-hidden="true"
+                  />
+                  <span>{workerMemory.telemetryLabel}</span>
+                </div>
+                {onRetryWorkerMemory && (
+                  <OutlinedButton
+                    tone="warning"
+                    size="sm"
+                    data-testid={`${idPrefix}-memory-telemetry-retry`}
+                    aria-disabled={isRetryingWorkerMemory || undefined}
+                    aria-busy={isRetryingWorkerMemory || undefined}
+                    onClick={() => {
+                      if (isRetryingWorkerMemory) return;
+                      onRetryWorkerMemory();
+                    }}
+                    className="shrink-0"
+                  >
+                    <RefreshCw
+                      className={`h-3 w-3 ${isRetryingWorkerMemory ? 'animate-spin' : ''}`}
+                      aria-hidden="true"
+                    />
+                    <span>{isRetryingWorkerMemory ? 'Retrying…' : 'Retry'}</span>
+                  </OutlinedButton>
+                )}
+              </div>
+            ) : workerMemory.telemetryStatus === 'loading' ? (
+              <p
+                id={memoryBudgetHintId}
+                role="status"
+                data-testid={`${idPrefix}-memory-ceiling-telemetry`}
+                className="text-[11px] text-slate-500"
+              >
+                {workerMemory.telemetryLabel}
+              </p>
+            ) : (
+              <p
+                id={memoryBudgetHintId}
+                data-testid={`${idPrefix}-memory-ceiling-telemetry`}
+                className="text-[11px] text-slate-500"
+              >
+                {workerMemory.telemetryLabel}
+              </p>
+            )}
+            {workerMemory.telemetryStatus === 'ready' && showClampWarning && (
               <div
                 id={memoryClampWarnId}
                 role="status"
