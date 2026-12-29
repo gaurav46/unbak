@@ -16,6 +16,7 @@ pub mod auth;
 pub mod cron;
 pub mod error;
 pub mod events;
+pub mod metrics;
 pub mod models;
 pub mod notifications;
 pub mod openapi;
@@ -55,6 +56,9 @@ pub use events::{
     RealtimeEventRouteContext, WS_AUTH_TIMEOUT, WS_CLOSE_GOING_AWAY, WS_CLOSE_INTERNAL_ERROR,
     WS_CLOSE_TRY_AGAIN_LATER, WS_CLOSE_UNAUTHORIZED, WS_MAX_FRAME_SIZE, WS_MAX_MESSAGE_SIZE,
     WsClientFrame, WsServerFrame, can_receive_event,
+};
+pub use metrics::{
+    PROMETHEUS_CONTENT_TYPE, ServerMetrics, UNMATCHED_PATH_LABEL, build_metrics_router,
 };
 pub use openapi::{build_openapi_spec, openapi_json_pretty};
 pub use probes::ProbePolicy;
