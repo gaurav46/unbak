@@ -43,6 +43,10 @@ function formatExecutionTimeoutCompact(secs: number): string {
   return `${secs / 60}m`;
 }
 
+function runTimeoutSecsToMinsInput(runTimeoutSecs: number | null | undefined): string {
+  return runTimeoutSecs != null ? String(Math.max(1, Math.round(runTimeoutSecs / 60))) : '';
+}
+
 export function createExecutionLimitsDraft(
   pipeline: Pick<
     Pipeline,
@@ -67,10 +71,7 @@ export function createExecutionLimitsDraft(
       pipeline.memory_limit_bytes != null
         ? String(bytesToPipelineMemoryMib(pipeline.memory_limit_bytes))
         : '',
-    runTimeoutMinsInput:
-      pipeline.run_timeout_secs != null
-        ? String(Math.max(1, Math.round(pipeline.run_timeout_secs / 60)))
-        : '',
+    runTimeoutMinsInput: runTimeoutSecsToMinsInput(pipeline.run_timeout_secs),
     partitionTimeoutSecsInput:
       pipeline.partition_timeout_secs != null ? String(pipeline.partition_timeout_secs) : '',
   };
@@ -105,11 +106,13 @@ export function formatExecutionLimitsPreview(
 export function validateExecutionLimitsDraft(
   draft: ExecutionLimitsDraft,
   initialMemoryLimitBytes: number | null,
+  initialRunTimeoutSecs: number | null = null,
 ): ExecutionLimitsValidation {
   const initialMemoryBudgetMibInput =
     initialMemoryLimitBytes != null
       ? String(bytesToPipelineMemoryMib(initialMemoryLimitBytes))
       : '';
+  const initialRunTimeoutMinsInput = runTimeoutSecsToMinsInput(initialRunTimeoutSecs);
 
   const trimmedMaxConcurrent = draft.maxConcurrentInput.trim();
   const parsedMaxConcurrent =
@@ -144,11 +147,13 @@ export function validateExecutionLimitsDraft(
         ? Number.parseInt(trimmedRunTimeoutMins, 10)
         : Number.NaN;
   const parsedRunTimeoutSecs =
-    parsedRunTimeoutMins === null
-      ? null
-      : Number.isInteger(parsedRunTimeoutMins)
-        ? parsedRunTimeoutMins * 60
-        : Number.NaN;
+    trimmedRunTimeoutMins === initialRunTimeoutMinsInput
+      ? initialRunTimeoutSecs
+      : parsedRunTimeoutMins === null
+        ? null
+        : Number.isInteger(parsedRunTimeoutMins)
+          ? parsedRunTimeoutMins * 60
+          : Number.NaN;
 
   const trimmedPartitionTimeoutSecs = draft.partitionTimeoutSecsInput.trim();
   const parsedPartitionTimeoutSecs =

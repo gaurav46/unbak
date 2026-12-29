@@ -6281,8 +6281,13 @@ function EditPipelineForm({
   }, [initialBaseline.tagIds, workspaceTags, workspaceTagsReady]);
 
   const executionLimitsValidation = useMemo(
-    () => validateExecutionLimitsDraft(executionLimits, pipeline.memory_limit_bytes ?? null),
-    [executionLimits, pipeline.memory_limit_bytes],
+    () =>
+      validateExecutionLimitsDraft(
+        executionLimits,
+        pipeline.memory_limit_bytes ?? null,
+        pipeline.run_timeout_secs ?? null,
+      ),
+    [executionLimits, pipeline.memory_limit_bytes, pipeline.run_timeout_secs],
   );
   const editFormErrorSummaryId = `edit-pipeline-error-summary-${pipeline.id}`;
 
@@ -7706,8 +7711,13 @@ function InlineScheduleEditor({
 
   const executionLimitsIdPrefix = `inline-schedule-${pipeline.id}`;
   const executionLimitsValidation = useMemo(
-    () => validateExecutionLimitsDraft(executionLimits, pipeline.memory_limit_bytes ?? null),
-    [executionLimits, pipeline.memory_limit_bytes],
+    () =>
+      validateExecutionLimitsDraft(
+        executionLimits,
+        pipeline.memory_limit_bytes ?? null,
+        pipeline.run_timeout_secs ?? null,
+      ),
+    [executionLimits, pipeline.memory_limit_bytes, pipeline.run_timeout_secs],
   );
 
   const formErrorSummaryId = `inline-schedule-error-summary-${pipeline.id}`;
