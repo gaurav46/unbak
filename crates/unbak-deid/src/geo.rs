@@ -848,7 +848,9 @@ pub(crate) fn geo_pair_arrays_with_context(
 /// finalized [`GeoProfile`].
 ///
 /// # Errors
-/// Propagates any error from [`geo_pair_arrays_with_context`].
+/// Returns [`DeidError::GeoNoQualifyingCells`] if the profile has no qualifying cells,
+/// [`DeidError::UnsupportedType`] if either coordinate array has an unsupported type, or
+/// [`DeidError::RngFailed`] if random sampling fails.
 #[expect(clippy::too_many_arguments)]
 pub fn geo_pair_arrays(
     lat_col: &str,

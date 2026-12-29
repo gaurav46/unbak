@@ -4,6 +4,7 @@
 //! Previews never read production key material, never mutate saved `PolicyVersion` records,
 //! never open source database connections, and cap sample evaluation at [`MAX_PREVIEW_SAMPLES`].
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -307,10 +308,10 @@ fn derive_sub_rule_preview_keys<'a>(
             _ => None,
         };
         if let Some(key_ref) = maybe_key
-            && !keys.contains_key(key_ref)
+            && let Entry::Vacant(entry) = keys.entry(key_ref.to_owned())
         {
             let derived = derive_ephemeral_preview_key(policy_id, table_ref, column, key_ref)?;
-            keys.insert(key_ref.to_owned(), derived);
+            entry.insert(derived);
         }
     }
     Ok(keys)
@@ -3463,6 +3464,12 @@ fn resolve_entity_type(col_rule: &PolicyColumnRule, table_rule: &PolicyTableRule
     EntityType::custom(raw).unwrap_or(EntityType::Patient)
 }
 
+fn has_column_token(lower: &str, token: &str) -> bool {
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| part == token)
+}
+
 fn infer_fake_kind(column: &str) -> FakeKind {
     let lower = column.to_ascii_lowercase();
     if lower.contains("first_name") || lower == "fname" || lower.contains("given_name") {
@@ -3495,6 +3502,24 @@ fn infer_fake_kind(column: &str) -> FakeKind {
         || lower.contains("host_ip")
     {
         FakeKind::IpAddress
+    } else if lower.contains("mac_address")
+        || lower.contains("mac_addr")
+        || lower == "macaddress"
+        || has_column_token(&lower, "mac")
+    {
+        FakeKind::MacAddress
+    } else if lower.contains("webhook_url")
+        || has_column_token(&lower, "url")
+        || has_column_token(&lower, "uri")
+        || has_column_token(&lower, "endpoint")
+    {
+        FakeKind::Url
+    } else if lower.contains("hostname")
+        || lower.contains("host_name")
+        || has_column_token(&lower, "fqdn")
+        || has_column_token(&lower, "domain")
+    {
+        FakeKind::Hostname
     } else if lower.contains("uuid") || lower.contains("guid") {
         FakeKind::Uuid
     } else if lower.contains("zip") || lower.contains("postal") {
@@ -8815,6 +8840,18 @@ mod tests {
         assert_eq!(infer_fake_kind("ip_address"), FakeKind::IpAddress);
         assert_eq!(infer_fake_kind("ipv4"), FakeKind::IpAddress);
         assert_eq!(infer_fake_kind("client_ip"), FakeKind::IpAddress);
+        assert_eq!(infer_fake_kind("host_ip"), FakeKind::IpAddress);
+        assert_eq!(infer_fake_kind("mac_address"), FakeKind::MacAddress);
+        assert_eq!(infer_fake_kind("mac_addr"), FakeKind::MacAddress);
+        assert_eq!(infer_fake_kind("device_mac"), FakeKind::MacAddress);
+        assert_eq!(infer_fake_kind("url"), FakeKind::Url);
+        assert_eq!(infer_fake_kind("request_uri"), FakeKind::Url);
+        assert_eq!(infer_fake_kind("webhook_url"), FakeKind::Url);
+        assert_eq!(infer_fake_kind("api_endpoint"), FakeKind::Url);
+        assert_eq!(infer_fake_kind("hostname"), FakeKind::Hostname);
+        assert_eq!(infer_fake_kind("server_host_name"), FakeKind::Hostname);
+        assert_eq!(infer_fake_kind("fqdn"), FakeKind::Hostname);
+        assert_eq!(infer_fake_kind("domain"), FakeKind::Hostname);
         assert_eq!(infer_fake_kind("uuid"), FakeKind::Uuid);
         assert_eq!(infer_fake_kind("record_guid"), FakeKind::Uuid);
         assert_eq!(infer_fake_kind("state"), FakeKind::State);
@@ -8824,8 +8861,11 @@ mod tests {
         assert_eq!(infer_fake_kind("postal_code"), FakeKind::Zip);
         assert_eq!(infer_fake_kind("country"), FakeKind::Country);
         assert_eq!(infer_fake_kind("billing_country"), FakeKind::Country);
-        // Ensure `statement` does not false-match `State` and `company` does not match `CreditCard`.
+        // Ensure substring false positives do not misclassify unrelated column names.
         assert_eq!(infer_fake_kind("statement"), FakeKind::FullName);
+        assert_eq!(infer_fake_kind("curly"), FakeKind::FullName);
+        assert_eq!(infer_fake_kind("security"), FakeKind::FullName);
+        assert_eq!(infer_fake_kind("pharmacy"), FakeKind::FullName);
         assert_eq!(infer_fake_kind("company"), FakeKind::Company);
         assert_eq!(infer_fake_kind("street_address"), FakeKind::Address);
     }

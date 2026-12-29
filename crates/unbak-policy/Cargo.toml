@@ -31,3 +31,7 @@ harness = false
 [[bench]]
 name = "fk_propagation_scaling"
 harness = false
+
+[[bench]]
+name = "policy_compilation_scaling"
+harness = false

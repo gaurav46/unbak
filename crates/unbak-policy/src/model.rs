@@ -630,6 +630,12 @@ pub enum FakeKind {
     CreditCard,
     /// Synthetic RFC 5737 documentation IPv4 address.
     IpAddress,
+    /// Synthetic RFC 2606 `.example` HTTPS URL.
+    Url,
+    /// Synthetic RFC 2606 `.example` hostname.
+    Hostname,
+    /// Synthetic locally administered unicast MAC-48 address (`xx:xx:xx:xx:xx:xx`).
+    MacAddress,
     /// Synthetic RFC 4122 version 4 UUID string.
     Uuid,
     /// Synthetic 2-letter US state postal abbreviation.

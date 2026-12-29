@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 
 interface UseDismissFocusRestoreOptions {
   /** Whether the dismissible region is currently visible. Defaults to `true`. */
@@ -39,6 +39,8 @@ interface UseListRemovalFocusOptions {
 interface UseListRemovalFocusResult {
   /** Arms focus restoration for the item being removed at `index`. */
   armRemovalFocus: (index: number) => void;
+  /** Cancels any armed removal focus restoration (e.g., when an async deletion fails). */
+  cancelRemovalFocus: () => void;
   /** Returns a ref callback that registers the removable item's control at `index`. */
   getItemRef: (index: number) => (node: HTMLElement | null) => void;
 }
@@ -126,13 +128,13 @@ export function useListRemovalFocus({
   const fallbackRefsRef = useRef(fallbackRefs);
   const fallbackToMainContentRef = useRef(fallbackToMainContent);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     fallbackRefRef.current = fallbackRef;
     fallbackRefsRef.current = fallbackRefs;
     fallbackToMainContentRef.current = fallbackToMainContent;
   }, [fallbackRef, fallbackRefs, fallbackToMainContent]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const removedIndex = pendingRemovedIndexRef.current;
     if (removedIndex === null) return;
     pendingRemovedIndexRef.current = null;
@@ -153,6 +155,10 @@ export function useListRemovalFocus({
     pendingRemovedIndexRef.current = index;
   }, []);
 
+  const cancelRemovalFocus = useCallback(() => {
+    pendingRemovedIndexRef.current = null;
+  }, []);
+
   const getItemRef = useCallback((index: number) => {
     let attached: HTMLElement | null = null;
     return (node: HTMLElement | null) => {
@@ -166,7 +172,7 @@ export function useListRemovalFocus({
     };
   }, []);
 
-  return { armRemovalFocus, getItemRef };
+  return { armRemovalFocus, cancelRemovalFocus, getItemRef };
 }
 
 /**

@@ -45,3 +45,11 @@ harness = false
 [[bench]]
 name = "pgcopy_stream_decode"
 harness = false
+
+[[bench]]
+name = "wal_cdc_decode"
+harness = false
+
+[[bench]]
+name = "wal_cdc_spawn_blocking"
+harness = false

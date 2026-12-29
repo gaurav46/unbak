@@ -46,3 +46,7 @@ harness = false
 [[bench]]
 name = "deid_throughput_50k"
 harness = false
+
+[[bench]]
+name = "concurrent_key_fetch"
+harness = false

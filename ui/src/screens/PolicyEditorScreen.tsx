@@ -120,6 +120,8 @@ import {
   defaultIncrementalConfig,
   evaluateIncrementalWatermarkValidation,
   IncrementalTableModeConfig,
+  resolveIncrementalSourceConnection,
+  type IncrementalSourceConnection,
 } from '../components/IncrementalTableModeConfig';
 import { LazyModalLoadingFallback } from '../components/LazyModalLoadingFallback';
 import {
@@ -1968,6 +1970,19 @@ function PolicyVersionEditor({
   });
 
   // Columns come from the newest snapshot of the policy's source connection.
+  const connectionsQuery = useConnections();
+  const sourceConnection = useMemo(
+    () =>
+      resolveIncrementalSourceConnection(
+        connectionsQuery.data?.find((c) => c.id === policy.connection_id),
+      ),
+    [connectionsQuery.data, policy.connection_id],
+  );
+  const handleOpenSourceConnection =
+    onNavigate && sourceConnection
+      ? () =>
+          void onNavigate({ screen: 'connections', params: { connectionId: sourceConnection.id } })
+      : undefined;
   const snapshotsQuery = useSnapshots(policy.connection_id);
   const snapshot = latestSnapshot(snapshotsQuery.data);
   const catalogQuery = useCatalog(snapshot?.id ?? null);
@@ -5188,6 +5203,8 @@ function PolicyVersionEditor({
               key={activeKey}
               policyId={policy.id}
               snapshotId={snapshot?.id ?? null}
+              sourceConnection={sourceConnection}
+              onOpenConnection={handleOpenSourceConnection}
               canAuthor={canAuthor}
               rule={activeRule}
               catalog={activeCatalog}
@@ -5591,6 +5608,8 @@ function PolicyVersionEditor({
 interface TableRuleEditorProps {
   policyId: string;
   snapshotId: string | null;
+  sourceConnection?: IncrementalSourceConnection | null;
+  onOpenConnection?: () => void;
   canAuthor: boolean;
   rule: PolicyTableRule;
   catalog: CatalogTable | undefined;
@@ -6091,6 +6110,8 @@ const TABLE_RULE_TABS: readonly TabItem<TableRuleTabId>[] = [
 function TableRuleEditor({
   policyId,
   snapshotId,
+  sourceConnection = null,
+  onOpenConnection,
   canAuthor,
   rule,
   catalog,
@@ -6363,8 +6384,10 @@ function TableRuleEditor({
   const rulesEditable = editable && !isPreserved;
   const incrementalWatermarkStatus = useMemo(
     () =>
-      rule.mode === 'incremental' ? evaluateIncrementalWatermarkValidation(rule, catalog) : null,
-    [rule, catalog],
+      rule.mode === 'incremental'
+        ? evaluateIncrementalWatermarkValidation(rule, catalog, sourceConnection)
+        : null,
+    [rule, catalog, sourceConnection],
   );
 
   const setColumn = (name: string, next: PolicyColumnRule | null) => {
@@ -6699,7 +6722,9 @@ function TableRuleEditor({
                   policyId={policyId}
                   rule={rule}
                   catalog={catalog}
+                  sourceConnection={sourceConnection}
                   editable={editable}
+                  onOpenConnection={onOpenConnection}
                   onChange={(nextIncremental) =>
                     onChange({ ...rule, incremental: nextIncremental })
                   }

@@ -3332,7 +3332,7 @@ export interface components {
             worker_id: string;
         };
         /** @enum {string} */
-        FakeKind: "first_name" | "last_name" | "full_name" | "email" | "phone" | "address" | "mrn" | "city" | "company" | "ssn" | "credit_card" | "ip_address" | "uuid" | "state" | "zip" | "country";
+        FakeKind: "first_name" | "last_name" | "full_name" | "email" | "phone" | "address" | "mrn" | "city" | "company" | "ssn" | "credit_card" | "ip_address" | "url" | "hostname" | "mac_address" | "uuid" | "state" | "zip" | "country";
         /** @enum {string} */
         FkInheritanceStatus: "inherited" | "overridden" | "conflict";
         GeneralizeMode: ("zip3_safe_harbor" | "year_only" | "month_only" | "day_only" | "hour_only" | "minute_only" | "second_only") | {
@@ -3435,6 +3435,8 @@ export interface components {
             lease: components["schemas"]["LeasedDiscoveryJob"] | null;
         };
         LeasePartitionRequest: {
+            default_memory_limit_bytes?: number | null;
+            effective_memory_ceiling_bytes?: number | null;
             lease_ttl_secs?: number | null;
             /** Format: uuid */
             run_id?: string | null;
@@ -3451,6 +3453,8 @@ export interface components {
             lease?: components["schemas"]["LeasedProbeJob"] | null;
         };
         LeaseWorkRequest: {
+            default_memory_limit_bytes?: number | null;
+            effective_memory_ceiling_bytes?: number | null;
             lease_ttl_secs?: number | null;
             /** Format: uuid */
             run_id?: string | null;
@@ -5380,6 +5384,8 @@ export interface components {
         WorkerStatus: {
             active_job_id?: string | null;
             activity_kind: components["schemas"]["WorkerActivityKind"];
+            default_memory_limit_bytes?: number | null;
+            effective_memory_ceiling_bytes?: number | null;
             /** Format: date-time */
             first_seen_at: string;
             /** Format: date-time */
