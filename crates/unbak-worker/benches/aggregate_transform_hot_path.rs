@@ -2,9 +2,9 @@
 //! `AggregateInjectTransform::apply` when 1, 4, or 8 cross-table sum columns share a join key.
 //!
 //! Compares:
-//! - Baseline accumulate: calling `AggregateStore::accumulate_batch` independently per exported
-//!   column (re-encoding keys, recomputing HMAC-SHA256 digests, and building a fresh `BTreeMap`
-//!   per column).
+//! - Baseline accumulate: applying one single-export `AggregateAccumulatingTransform` per batch
+//!   per column (re-encoding keys, recomputing HMAC-SHA256 digests, and re-sorting rows per
+//!   column).
 //! - Grouped accumulate: `AggregateAccumulatingTransform::apply` encoding/hashing/sorting each
 //!   distinct join key once per batch and accumulating sorted key runs directly.
 //! - Baseline inject: applying one single-import `AggregateInjectTransform` per batch per column
@@ -119,17 +119,14 @@ fn bench_accumulate_baseline(
     let start = Instant::now();
     for batch in batches {
         for export in exports {
-            let val_col = batch
-                .column_by_name(&export.id.child_column)
-                .expect("child column");
-            store
-                .accumulate_batch(
-                    &export.id,
-                    batch,
-                    &export.id.child_key_columns,
-                    val_col.as_ref(),
-                )
-                .expect("baseline accumulate_batch");
+            let single = AggregateAccumulatingTransform::new(
+                Vec::new(),
+                Vec::new(),
+                vec![export.clone()],
+                Arc::clone(&store),
+            );
+            let out = single.apply(batch.clone()).expect("baseline accumulate");
+            black_box(out.num_rows());
         }
     }
     let elapsed_ms = start.elapsed().as_secs_f64() * 1_000.0;

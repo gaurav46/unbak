@@ -142,6 +142,59 @@ export function clearWizardState(userId: string | null | undefined): void {
 }
 
 /**
+ * Apply a partial update to persisted wizard state while enforcing endpoint-scoped invalidation:
+ * - Changing `connectionId` clears `snapshotId`, `policyId`, `policyVersion`, and `pipelineName`
+ *   (unless explicitly provided in `patch`).
+ * - Changing `sinkId` clears `policyId`, `policyVersion`, and `pipelineName` while keeping
+ *   `connectionId` and `snapshotId` (unless explicitly provided in `patch`).
+ * - Changing `policyId` without an explicit `policyVersion` clears `policyVersion`.
+ * - Re-selecting the same `connectionId` or `sinkId` leaves downstream fields intact.
+ */
+export function applyWizardStateTransition(
+  prev: PipelineWizardPersistedState,
+  patch: Partial<PipelineWizardPersistedState>,
+): PipelineWizardPersistedState {
+  const nextConnectionId =
+    patch.connectionId !== undefined ? patch.connectionId : prev.connectionId;
+  const nextSinkId = patch.sinkId !== undefined ? patch.sinkId : prev.sinkId;
+  const connectionChanged = nextConnectionId !== prev.connectionId;
+  const sinkChanged = nextSinkId !== prev.sinkId;
+  const endpointChanged = connectionChanged || sinkChanged;
+
+  const nextSnapshotId =
+    patch.snapshotId !== undefined ? patch.snapshotId : connectionChanged ? null : prev.snapshotId;
+
+  const nextPolicyId =
+    patch.policyId !== undefined ? patch.policyId : endpointChanged ? null : prev.policyId;
+
+  const policyChanged = nextPolicyId !== prev.policyId;
+
+  const nextPolicyVersion =
+    patch.policyVersion !== undefined
+      ? patch.policyVersion
+      : endpointChanged || policyChanged
+        ? null
+        : prev.policyVersion;
+
+  const nextPipelineName =
+    patch.pipelineName !== undefined
+      ? patch.pipelineName
+      : endpointChanged
+        ? ''
+        : prev.pipelineName;
+
+  return {
+    activeStep: patch.activeStep !== undefined ? patch.activeStep : prev.activeStep,
+    connectionId: nextConnectionId,
+    snapshotId: nextSnapshotId,
+    sinkId: nextSinkId,
+    policyId: nextPolicyId,
+    policyVersion: nextPolicyVersion,
+    pipelineName: nextPipelineName,
+  };
+}
+
+/**
  * Merge route query parameters over any sessionStorage draft so URL deep-links and reloads
  * preserve exact progress without losing in-progress edits.
  */
@@ -168,25 +221,45 @@ export function resolveInitialWizardState(
   const urlPolicyId = normalizeOptionalId(routeParams.policyId);
   const urlVersion = parsePositiveVersion(routeParams.version);
 
-  const connectionChanged = urlConnectionId !== null && urlConnectionId !== stored.connectionId;
-  const sinkChanged = urlSinkId !== null && urlSinkId !== stored.sinkId;
-  const policyChanged = urlPolicyId !== null && urlPolicyId !== stored.policyId;
+  const patch: Partial<PipelineWizardPersistedState> = {};
+  if (routeParams.step) patch.activeStep = parseWizardStep(routeParams.step);
+  if (urlConnectionId !== null) patch.connectionId = urlConnectionId;
+  if (urlSnapshotId !== null) patch.snapshotId = urlSnapshotId;
+  if (urlSinkId !== null) patch.sinkId = urlSinkId;
+  if (urlPolicyId !== null) patch.policyId = urlPolicyId;
+  if (urlVersion !== null) patch.policyVersion = urlVersion;
 
-  return {
-    activeStep: routeParams.step ? parseWizardStep(routeParams.step) : stored.activeStep,
-    connectionId: urlConnectionId ?? stored.connectionId,
-    snapshotId: urlSnapshotId ?? (connectionChanged ? null : stored.snapshotId),
-    sinkId: urlSinkId ?? stored.sinkId,
-    policyId: urlPolicyId ?? (connectionChanged || sinkChanged ? null : stored.policyId),
-    policyVersion:
-      urlVersion ??
-      (connectionChanged || sinkChanged || policyChanged ? null : stored.policyVersion),
-    pipelineName: connectionChanged || sinkChanged ? '' : stored.pipelineName,
-  };
+  return applyWizardStateTransition(stored, patch);
 }
 
 export function tableKey(schemaName: string, tableName: string): string {
   return `${schemaName}.${tableName}`;
+}
+
+/**
+ * Returns true when a discovered catalog table has at least one supported column
+ * (a column without `unsupported_reason`) that can be allow-listed in a policy draft.
+ */
+export function isTableEligibleForPolicyDraft(table: CatalogTable): boolean {
+  return table.columns.some((col) => !col.unsupported_reason);
+}
+
+/**
+ * Filter discovered catalog tables to only those eligible for a deny-by-default policy draft
+ * (at least one column without `unsupported_reason`).
+ */
+export function getEligibleCatalogTables(tables: readonly CatalogTable[]): CatalogTable[] {
+  return tables.filter(isTableEligibleForPolicyDraft);
+}
+
+/**
+ * Verify that a built policy definition satisfies server-side deny-by-default requirements:
+ * at least one table, and at least one allow-listed column on every table.
+ */
+export function isValidPolicyDraftDefinition(definition: PolicyDefinition): boolean {
+  return (
+    definition.tables.length > 0 && definition.tables.every((table) => table.columns.length > 0)
+  );
 }
 
 const CLASSIFICATION_LABEL_SEVERITY: Record<ClassificationLabel, number> = {
@@ -218,7 +291,8 @@ function resolveDefaultColumnAction(
 /**
  * Build a deny-by-default {@link PolicyDefinition} containing only the explicitly selected
  * catalog tables, automatically applying lower-env safe de-identification actions for detected
- * PHI/secret columns.
+ * PHI/secret columns. Tables with zero supported columns are omitted so the definition never
+ * emits `columns: []`.
  */
 export function buildDenyByDefaultPolicyDefinition(input: {
   tables: readonly CatalogTable[];
@@ -258,6 +332,8 @@ export function buildDenyByDefaultPolicyDefinition(input: {
           action,
         };
       });
+
+    if (columns.length === 0) continue;
 
     policyTables.push({
       schema_name: table.schema_name,

@@ -24,7 +24,6 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use arrow_select::filter::filter_record_batch;
-use futures::TryStreamExt as _;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use tokio::task::{JoinError, JoinSet};
@@ -135,7 +134,7 @@ fn positional_binary_search(
     let stride = u64::try_from(KEY_DIGEST_BYTES).unwrap_or(32);
 
     while lo < hi {
-        let mid = lo + (hi - lo) / 2;
+        let mid = lo.midpoint(hi);
         let byte_offset = mid.checked_mul(stride).ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidData, "spill offset overflow")
         })?;
@@ -154,7 +153,7 @@ fn binary_search_page(page_bytes: &[u8], record_count: usize, target: &KeyDigest
     let mut lo = 0usize;
     let mut hi = record_count;
     while lo < hi {
-        let mid = lo + (hi - lo) / 2;
+        let mid = lo.midpoint(hi);
         let start = mid.saturating_mul(KEY_DIGEST_BYTES);
         let end = start.saturating_add(KEY_DIGEST_BYTES);
         let Some(slice) = page_bytes.get(start..end) else {
@@ -3650,17 +3649,17 @@ async fn execute_wave_partitions(
                         .await?;
                     local_reports.push((task.table_idx, report));
                 } else {
-                    // Lightweight key-scan-only pass (no sink writes): drain source batches
-                    // through subsetting transforms to populate `KeptKeyStore`.
-                    let mut stream = source.read(&worker_ctx, &task.partition).await?;
-                    while let Some(mut batch) = stream.try_next().await? {
-                        if worker_ctx.is_cancelled() {
-                            return Err(WorkerError::Core(Error::Cancelled));
-                        }
-                        for transform in transforms.iter() {
-                            batch = transform.apply(batch)?;
-                        }
-                    }
+                    // Key-scan-only pass (no sink writes): offload subsetting transforms to a
+                    // blocking worker thread to populate `KeptKeyStore` without starving async
+                    // Tokio workers.
+                    runner
+                        .execute_partition_scan_only(
+                            &worker_ctx,
+                            source.as_ref(),
+                            transforms.as_slice(),
+                            &task.partition,
+                        )
+                        .await?;
                 }
             }
             Ok(local_reports)
@@ -7122,5 +7121,490 @@ mod tests {
                 export.id.columns
             );
         }
+    }
+
+    struct ScanTestGate {
+        released: Mutex<bool>,
+        cvar: Condvar,
+    }
+
+    impl ScanTestGate {
+        fn new() -> Self {
+            Self {
+                released: Mutex::new(false),
+                cvar: Condvar::new(),
+            }
+        }
+
+        fn wait_blocking(&self) {
+            let guard = self.released.lock().expect("gate lock");
+            let _guard = self
+                .cvar
+                .wait_while(guard, |released| !*released)
+                .expect("gate condvar");
+        }
+
+        fn release(&self) {
+            {
+                let mut released = self.released.lock().expect("gate lock");
+                *released = true;
+            }
+            self.cvar.notify_all();
+        }
+    }
+
+    struct ScanOnlyTestSource {
+        batches: Vec<unbak_core::Result<RecordBatch>>,
+        hang_after_batches: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Source for ScanOnlyTestSource {
+        fn kind(&self) -> &'static str {
+            "scan-only-test"
+        }
+
+        async fn discover(&self, _ctx: &Ctx) -> unbak_core::Result<unbak_core::Catalog> {
+            Ok(unbak_core::Catalog::default())
+        }
+
+        async fn sample(
+            &self,
+            _ctx: &Ctx,
+            _req: unbak_core::SampleRequest,
+        ) -> unbak_core::Result<unbak_core::SendableBatchStream> {
+            Ok(Box::pin(futures::stream::empty()))
+        }
+
+        async fn plan(
+            &self,
+            _ctx: &Ctx,
+            _sel: &Selection,
+        ) -> unbak_core::Result<unbak_core::ReadPlan> {
+            Ok(unbak_core::ReadPlan {
+                mode: unbak_core::ReadMode::Selective,
+                partitions: vec![],
+                estimated_bytes: None,
+                estimated_rows: None,
+                warnings: vec![],
+            })
+        }
+
+        async fn read(
+            &self,
+            _ctx: &Ctx,
+            _part: &Partition,
+        ) -> unbak_core::Result<unbak_core::SendableBatchStream> {
+            let items: Vec<unbak_core::Result<RecordBatch>> = self
+                .batches
+                .iter()
+                .map(|res| match res {
+                    Ok(batch) => Ok(batch.clone()),
+                    Err(err) => Err(Error::transient("scan_only_test_source", err.to_string())),
+                })
+                .collect();
+            let stream = futures::stream::iter(items);
+            if self.hang_after_batches {
+                Ok(Box::pin(futures::StreamExt::chain(
+                    stream,
+                    futures::stream::pending(),
+                )))
+            } else {
+                Ok(Box::pin(stream))
+            }
+        }
+
+        fn capabilities(&self) -> unbak_core::SourceCaps {
+            unbak_core::SourceCaps::default()
+        }
+    }
+
+    struct UnusedScanSink;
+
+    struct UnusedScanMapper;
+
+    impl unbak_core::TypeMapper for UnusedScanMapper {
+        fn kind(&self) -> &'static str {
+            "unused-scan-sink"
+        }
+
+        fn to_sink_ddl(
+            &self,
+            logical: &unbak_types::LogicalType,
+            _nullable: bool,
+        ) -> std::result::Result<String, unbak_types::TypeError> {
+            Ok(logical.to_string())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Sink for UnusedScanSink {
+        fn kind(&self) -> &'static str {
+            "unused-scan-sink"
+        }
+
+        async fn prepare(
+            &self,
+            _ctx: &Ctx,
+            _schema: &TargetSchema,
+            _mode: WriteMode,
+        ) -> unbak_core::Result<StageHandle> {
+            unreachable!("key-scan-only waves must not prepare sink stages")
+        }
+
+        async fn write(
+            &self,
+            _ctx: &Ctx,
+            _handle: &StageHandle,
+            _part: &Partition,
+            _batches: unbak_core::SendableBatchStream,
+        ) -> unbak_core::Result<PartitionWrite> {
+            unreachable!("key-scan-only waves must not write to sink")
+        }
+
+        async fn commit(
+            &self,
+            _ctx: &Ctx,
+            _handle: StageHandle,
+            _writes: Vec<PartitionWrite>,
+        ) -> unbak_core::Result<CommitInfo> {
+            unreachable!("key-scan-only waves must not commit sink stages")
+        }
+
+        async fn abort(&self, _ctx: &Ctx, _handle: StageHandle) -> unbak_core::Result<()> {
+            Ok(())
+        }
+
+        fn type_mapper(&self) -> &dyn unbak_core::TypeMapper {
+            &UnusedScanMapper
+        }
+    }
+
+    struct BlockingKeyScanTransform {
+        inner: Arc<dyn Transform>,
+        entered: Arc<tokio::sync::Notify>,
+        gate: Arc<ScanTestGate>,
+        block_first_only: bool,
+        calls: std::sync::atomic::AtomicUsize,
+        worker_thread: Mutex<Option<std::thread::ThreadId>>,
+    }
+
+    impl Transform for BlockingKeyScanTransform {
+        fn name(&self) -> &'static str {
+            "blocking_key_scan"
+        }
+
+        fn output_schema(&self, input: &SchemaRef) -> unbak_core::Result<SchemaRef> {
+            self.inner.output_schema(input)
+        }
+
+        fn apply(&self, batch: RecordBatch) -> unbak_core::Result<RecordBatch> {
+            let call_idx = self.calls.fetch_add(1, Ordering::SeqCst);
+            *self.worker_thread.lock().expect("thread lock") = Some(std::thread::current().id());
+            if !self.block_first_only || call_idx == 0 {
+                self.entered.notify_one();
+                self.gate.wait_blocking();
+            }
+            self.inner.apply(batch)
+        }
+    }
+
+    struct FailingScanTransform;
+
+    impl Transform for FailingScanTransform {
+        fn name(&self) -> &'static str {
+            "failing_scan"
+        }
+
+        fn output_schema(&self, input: &SchemaRef) -> unbak_core::Result<SchemaRef> {
+            Ok(Arc::clone(input))
+        }
+
+        fn apply(&self, _batch: RecordBatch) -> unbak_core::Result<RecordBatch> {
+            Err(Error::data("policy", "synthetic scan transform failure"))
+        }
+    }
+
+    fn scan_test_batch(ids: &[i64]) -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(ids.to_vec()))])
+            .expect("scan test batch")
+    }
+
+    fn scan_test_partition(table: &TableId, ordinal: u64) -> Partition {
+        let proj = unbak_core::Projection::for_table(table, vec!["id".to_owned()]).expect("proj");
+        Partition::new(
+            "scan-only-test",
+            Selection::new(table.clone(), proj),
+            unbak_core::PartitionSpec::Range {
+                ordinal,
+                start_offset: ordinal * 10,
+                end_offset: (ordinal + 1) * 10,
+            },
+            None,
+        )
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn key_scan_only_offloads_blocking_transform_without_starving_async_heartbeat() {
+        let runtime_thread = std::thread::current().id();
+        let table = TableId::new("dbo", "scan_only_parent");
+        let store = Arc::new(KeptKeyStore::in_temp_dir(1024 * 1024).expect("key store"));
+        let export = KeySetExport {
+            id: KeySetId {
+                source_table: table.clone(),
+                columns: vec!["id".to_owned()],
+            },
+        };
+        let root_xform = Arc::new(RootSampleTransform::new(
+            table.clone(),
+            100.0,
+            "scan-only-seed".to_owned(),
+            vec!["id".to_owned()],
+            None,
+            vec![RowPredicate::parse("id = 20").expect("exclude pred")],
+            vec![export.clone()],
+            Arc::clone(&store),
+        ));
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new(ScanTestGate::new());
+        let blocking_xform = Arc::new(BlockingKeyScanTransform {
+            inner: root_xform,
+            entered: Arc::clone(&entered),
+            gate: Arc::clone(&gate),
+            block_first_only: true,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            worker_thread: Mutex::new(None),
+        });
+
+        let batch0 = scan_test_batch(&[10, 20]);
+        let batch1 = scan_test_batch(&[30, 40]);
+        let batch2 = scan_test_batch(&[50, 60]);
+        // Budget tight enough to hold only 1-2 batches at a time so permits must be released.
+        let tight_budget = batch0.get_array_memory_size().max(1) * 2;
+        let source: Arc<dyn Source> = Arc::new(ScanOnlyTestSource {
+            batches: vec![Ok(batch0), Ok(batch1), Ok(batch2)],
+            hang_after_batches: false,
+        });
+        let sink: Arc<dyn Sink> = Arc::new(UnusedScanSink);
+        let prepared = vec![PreparedDeIdentifyTable {
+            table: table.clone(),
+            mode: TableMode::DeIdentify,
+            stage: None,
+            transforms: Arc::new(vec![blocking_xform.clone() as Arc<dyn Transform>]),
+            emit_key_sets: vec![export.id.clone()],
+            emit_aggregates: Vec::new(),
+            partitions: vec![scan_test_partition(&table, 0)],
+            incremental: None,
+        }];
+
+        let ctx = Ctx::new(
+            unbak_core::RunId::new("scan-only-heartbeat"),
+            Arc::new(ByteBudget::new(tight_budget).expect("budget")),
+            CancellationToken::new(),
+        );
+        let wave_cancel = ctx.cancel().child_token();
+        let uncommitted: Arc<Mutex<BTreeMap<TableId, StageHandle>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+
+        let heartbeat_ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hb_ticks_clone = Arc::clone(&heartbeat_ticks);
+        let entered_clone = Arc::clone(&entered);
+        let gate_clone = Arc::clone(&gate);
+        let hb_task = tokio::spawn(async move {
+            entered_clone.notified().await;
+            for _ in 0..5 {
+                hb_ticks_clone.fetch_add(1, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+            }
+            gate_clone.release();
+        });
+
+        let reports = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            execute_wave_partitions(
+                &ctx,
+                &wave_cancel,
+                1,
+                tight_budget,
+                &source,
+                &sink,
+                &prepared,
+                &uncommitted,
+            ),
+        )
+        .await
+        .expect("execute_wave_partitions must not deadlock on single-worker runtime")
+        .expect("execute_wave_partitions");
+        hb_task.await.expect("heartbeat task");
+
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].is_empty());
+        assert_eq!(heartbeat_ticks.load(Ordering::SeqCst), 5);
+        assert_ne!(
+            *blocking_xform.worker_thread.lock().expect("thread lock"),
+            Some(runtime_thread),
+            "KeyScanOnly transform must execute on a blocking thread off the Tokio worker"
+        );
+
+        store.seal_key_set(&export.id).expect("seal");
+        let probe_batch = scan_test_batch(&[10, 20, 30, 40, 50, 60, 99]);
+        let encoder = BatchKeyEncoder::try_new(&probe_batch, &[0]).expect("encoder");
+        let mut buf = Vec::new();
+        let digests: Vec<Option<KeyDigest>> = (0..probe_batch.num_rows())
+            .map(|r| {
+                encoder.encode_row_into(r, &mut buf).expect("encode");
+                Some(store.hash_key(&buf))
+            })
+            .collect();
+        let kept = store.contains_digests(&export.id, &digests).expect("probe");
+        assert_eq!(kept, vec![true, false, true, true, true, true, false]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn execute_partition_scan_only_aborts_promptly_on_cancellation() {
+        let table = TableId::new("dbo", "scan_cancel");
+        let partition = scan_test_partition(&table, 0);
+        let mut cfg = WorkerConfig::new("scan-cancel-worker");
+        cfg.channel_capacity = 2;
+        let runner = WorkerRunner::new(cfg).expect("runner");
+
+        // 1. Non-empty transforms: cancel while blocked in transform, verify prompt abort.
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new(ScanTestGate::new());
+        let xform = Arc::new(BlockingKeyScanTransform {
+            inner: Arc::new(RootSampleTransform::new(
+                table.clone(),
+                100.0,
+                "cancel-seed".to_owned(),
+                vec!["id".to_owned()],
+                None,
+                vec![],
+                vec![],
+                Arc::new(KeptKeyStore::in_temp_dir(1024 * 1024).expect("store")),
+            )),
+            entered: Arc::clone(&entered),
+            gate: Arc::clone(&gate),
+            block_first_only: true,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            worker_thread: Mutex::new(None),
+        });
+        let source = ScanOnlyTestSource {
+            batches: vec![
+                Ok(scan_test_batch(&[1])),
+                Ok(scan_test_batch(&[2])),
+                Ok(scan_test_batch(&[3])),
+            ],
+            hang_after_batches: true,
+        };
+        let worker_ctx = Ctx::new(
+            unbak_core::RunId::new("scan-cancel-transform"),
+            Arc::new(ByteBudget::new(1024 * 1024).expect("budget")),
+            CancellationToken::new(),
+        );
+        let cancel_clone = worker_ctx.cancel().clone();
+        let entered_clone = Arc::clone(&entered);
+        let gate_clone = Arc::clone(&gate);
+        let canceller = tokio::spawn(async move {
+            entered_clone.notified().await;
+            cancel_clone.cancel();
+            gate_clone.release();
+        });
+
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            runner.execute_partition_scan_only(
+                &worker_ctx,
+                &source,
+                &[xform.clone() as Arc<dyn Transform>],
+                &partition,
+            ),
+        )
+        .await
+        .expect("cancellation must not hang")
+        .expect_err("must return cancelled error");
+        canceller.await.expect("canceller");
+        assert!(matches!(err, WorkerError::Core(Error::Cancelled)));
+        assert_eq!(xform.calls.load(Ordering::SeqCst), 1);
+
+        // 2. Empty transforms: cancel while source stream is pending.
+        let empty_ctx = Ctx::new(
+            unbak_core::RunId::new("scan-cancel-empty"),
+            Arc::new(ByteBudget::new(1024 * 1024).expect("budget")),
+            CancellationToken::new(),
+        );
+        let pending_source = ScanOnlyTestSource {
+            batches: vec![],
+            hang_after_batches: true,
+        };
+        let empty_cancel = empty_ctx.cancel().clone();
+        let cancel_task = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            empty_cancel.cancel();
+        });
+        let empty_err = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            runner.execute_partition_scan_only(&empty_ctx, &pending_source, &[], &partition),
+        )
+        .await
+        .expect("empty-transform cancellation must not hang")
+        .expect_err("must return cancelled error");
+        cancel_task.await.expect("cancel task");
+        assert!(matches!(empty_err, WorkerError::Core(Error::Cancelled)));
+
+        // 3. Source stream error preserves FailureOrigin::Source.
+        let err_source = ScanOnlyTestSource {
+            batches: vec![Err(Error::transient("src", "synthetic read failure"))],
+            hang_after_batches: false,
+        };
+        let src_ctx = Ctx::new(
+            unbak_core::RunId::new("scan-source-err"),
+            Arc::new(ByteBudget::new(1024 * 1024).expect("budget")),
+            CancellationToken::new(),
+        );
+        let src_err = runner
+            .execute_partition_scan_only(&src_ctx, &err_source, &[], &partition)
+            .await
+            .expect_err("source error must propagate");
+        assert_eq!(
+            src_err.failure_origin(),
+            crate::error::FailureOrigin::Source
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn execute_partition_scan_only_propagates_transform_error_without_hanging() {
+        let table = TableId::new("dbo", "scan_error");
+        let partition = scan_test_partition(&table, 0);
+        let mut cfg = WorkerConfig::new("scan-error-worker");
+        cfg.channel_capacity = 1;
+        let runner = WorkerRunner::new(cfg).expect("runner");
+
+        // Stream emits batch 0 (which fails in transform) then hangs forever; reader must notice
+        // the closed channel and return the FailureOrigin::Policy error promptly.
+        let source = ScanOnlyTestSource {
+            batches: vec![Ok(scan_test_batch(&[1, 2]))],
+            hang_after_batches: true,
+        };
+        let worker_ctx = Ctx::new(
+            unbak_core::RunId::new("scan-transform-err"),
+            Arc::new(ByteBudget::new(1024 * 1024).expect("budget")),
+            CancellationToken::new(),
+        );
+
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            runner.execute_partition_scan_only(
+                &worker_ctx,
+                &source,
+                &[Arc::new(FailingScanTransform)],
+                &partition,
+            ),
+        )
+        .await
+        .expect("transform error must not hang")
+        .expect_err("transform error must propagate");
+        assert_eq!(err.failure_origin(), crate::error::FailureOrigin::Policy);
     }
 }

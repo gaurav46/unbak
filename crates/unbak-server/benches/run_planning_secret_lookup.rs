@@ -289,6 +289,8 @@ async fn bench_start_run_and_heartbeat_contention() {
                 worker_id: "bench-worker-0".to_owned(),
                 run_id: Some(initial_run.id),
                 lease_ttl_secs: Some(3600),
+                default_memory_limit_bytes: None,
+                effective_memory_ceiling_bytes: None,
             },
             t0,
         )

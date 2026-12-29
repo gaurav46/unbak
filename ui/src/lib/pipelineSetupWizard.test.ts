@@ -1,9 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { CatalogTable, ClassificationSuggestion } from '../api/types';
 import {
+  applyWizardStateTransition,
   buildDenyByDefaultPolicyDefinition,
   clearWizardState,
   defaultWizardState,
+  getEligibleCatalogTables,
+  isTableEligibleForPolicyDraft,
+  isValidPolicyDraftDefinition,
   loadWizardState,
   parseWizardStep,
   resolveInitialWizardState,
@@ -101,6 +105,71 @@ describe('pipelineSetupWizard helpers', () => {
   it('ignores corrupted JSON in sessionStorage without throwing', () => {
     window.sessionStorage.setItem('unbak.pipelineSetupWizard.v1:user-a', '{not-json');
     expect(loadWizardState('user-a')).toBeNull();
+  });
+
+  it('enforces endpoint-scoped invalidation in applyWizardStateTransition while preserving no-op re-selections', () => {
+    const base = {
+      ...defaultWizardState(),
+      activeStep: 5 as const,
+      connectionId: 'conn-1',
+      snapshotId: 'snap-1',
+      sinkId: 'sink-1',
+      policyId: 'pol-1',
+      policyVersion: 3,
+      pipelineName: 'clinical-custom-name',
+    };
+
+    // Changing connectionId clears snapshotId, policyId, policyVersion, and pipelineName while keeping sinkId
+    expect(applyWizardStateTransition(base, { connectionId: 'conn-2' })).toEqual({
+      ...base,
+      connectionId: 'conn-2',
+      snapshotId: null,
+      policyId: null,
+      policyVersion: null,
+      pipelineName: '',
+    });
+
+    // Changing sinkId clears policyId, policyVersion, and pipelineName while keeping connectionId and snapshotId
+    expect(applyWizardStateTransition(base, { sinkId: 'sink-2' })).toEqual({
+      ...base,
+      sinkId: 'sink-2',
+      policyId: null,
+      policyVersion: null,
+      pipelineName: '',
+    });
+
+    // Re-selecting the same connectionId leaves snapshotId, policyId, policyVersion, and pipelineName intact
+    expect(applyWizardStateTransition(base, { connectionId: 'conn-1' })).toEqual(base);
+
+    // Re-selecting the same sinkId leaves policyId, policyVersion, and pipelineName intact
+    expect(applyWizardStateTransition(base, { sinkId: 'sink-1' })).toEqual(base);
+
+    // Switching policyId without an explicit policyVersion clears policyVersion only
+    expect(applyWizardStateTransition(base, { policyId: 'pol-2' })).toEqual({
+      ...base,
+      policyId: 'pol-2',
+      policyVersion: null,
+    });
+
+    // Consistent deep-link overrides with explicit connectionId, sinkId, policyId, and version are preserved
+    saveWizardState('user-a', base);
+    const consistentDeepLink = resolveInitialWizardState('user-a', {
+      step: '5',
+      connectionId: 'conn-2',
+      snapshotId: 'snap-2',
+      sinkId: 'sink-2',
+      policyId: 'pol-2',
+      version: '4',
+    });
+    expect(consistentDeepLink).toEqual({
+      activeStep: 5,
+      connectionId: 'conn-2',
+      snapshotId: 'snap-2',
+      sinkId: 'sink-2',
+      policyId: 'pol-2',
+      policyVersion: 4,
+      pipelineName: '',
+    });
   });
 
   it('suggests sanitized pipeline names from source and sink names', () => {
@@ -212,5 +281,117 @@ describe('pipelineSetupWizard helpers', () => {
       clinical_notes: 'drop',
       zip_code: 'redact',
     });
+  });
+
+  it('filters eligible catalog tables, omits all-unsupported tables from built definitions, and validates draft definitions', () => {
+    const supportedTable: CatalogTable = {
+      id: 'tbl-supported',
+      schema_name: 'dbo',
+      table_name: 'patients',
+      estimated_rows: 100,
+      primary_key: ['id'],
+      foreign_keys: [],
+      columns: [
+        {
+          id: 'c-1',
+          ordinal: 1,
+          name: 'id',
+          logical_type: 'int',
+          native_type: 'int',
+          nullable: false,
+          is_primary_key: true,
+        },
+        {
+          id: 'c-2',
+          ordinal: 2,
+          name: 'blob_payload',
+          logical_type: 'varbinary',
+          native_type: 'varbinary(max)',
+          nullable: true,
+          is_primary_key: false,
+          unsupported_reason: 'Binary column unsupported',
+        },
+      ],
+    };
+    const allUnsupportedTable: CatalogTable = {
+      id: 'tbl-unsupported',
+      schema_name: 'dbo',
+      table_name: 'raw_blobs',
+      estimated_rows: 50,
+      primary_key: [],
+      foreign_keys: [],
+      columns: [
+        {
+          id: 'c-3',
+          ordinal: 1,
+          name: 'payload',
+          logical_type: 'varbinary',
+          native_type: 'varbinary(max)',
+          nullable: false,
+          is_primary_key: false,
+          unsupported_reason: 'Binary column unsupported',
+        },
+      ],
+    };
+    const zeroColumnTable: CatalogTable = {
+      id: 'tbl-empty',
+      schema_name: 'dbo',
+      table_name: 'empty_cols',
+      estimated_rows: 0,
+      primary_key: [],
+      foreign_keys: [],
+      columns: [],
+    };
+
+    expect(isTableEligibleForPolicyDraft(supportedTable)).toBe(true);
+    expect(isTableEligibleForPolicyDraft(allUnsupportedTable)).toBe(false);
+    expect(isTableEligibleForPolicyDraft(zeroColumnTable)).toBe(false);
+
+    const eligible = getEligibleCatalogTables([
+      supportedTable,
+      allUnsupportedTable,
+      zeroColumnTable,
+    ]);
+    expect(eligible.map((t) => tableKey(t.schema_name, t.table_name))).toEqual(['dbo.patients']);
+
+    // Selecting only an all-unsupported table emits zero tables (never columns: [])
+    const unsupportedOnlyDef = buildDenyByDefaultPolicyDefinition({
+      tables: [supportedTable, allUnsupportedTable],
+      selectedTableKeys: new Set([tableKey('dbo', 'raw_blobs')]),
+      classifications: [],
+      environment: 'lower-env',
+    });
+    expect(unsupportedOnlyDef.tables).toEqual([]);
+    expect(isValidPolicyDraftDefinition(unsupportedOnlyDef)).toBe(false);
+
+    // Selecting both omits the unsupported table and keeps only supported columns on the eligible table
+    const mixedDef = buildDenyByDefaultPolicyDefinition({
+      tables: [supportedTable, allUnsupportedTable],
+      selectedTableKeys: new Set([tableKey('dbo', 'patients'), tableKey('dbo', 'raw_blobs')]),
+      classifications: [],
+      environment: 'lower-env',
+    });
+    expect(mixedDef.tables).toHaveLength(1);
+    expect(mixedDef.tables[0]).toMatchObject({
+      schema_name: 'dbo',
+      table_name: 'patients',
+      columns: [{ column: 'id', action: 'keep' }],
+    });
+    expect(isValidPolicyDraftDefinition(mixedDef)).toBe(true);
+
+    // Empty table list or table with empty columns fails validation
+    expect(isValidPolicyDraftDefinition({ tables: [] })).toBe(false);
+    expect(
+      isValidPolicyDraftDefinition({
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'broken',
+            mode: 'de_identify',
+            columns: [],
+          },
+        ],
+      }),
+    ).toBe(false);
   });
 });

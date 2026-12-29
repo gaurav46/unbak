@@ -3,8 +3,9 @@
 //! Provides:
 //! - [`IcebergTypeMapper`] mapping all 19 canonical [`unbak_types::LogicalType`] variants to
 //!   Apache Iceberg v2 primitive types with deterministic column field IDs (`1..=N`).
-//! - [`LakeCatalog`] async trait, canonical Postgres `iceberg.iceberg_tables` SQL queries, and
-//!   [`InMemorySqlCatalog`] with exact compare-and-swap (CAS) commit semantics.
+//! - [`LakeCatalog`] async trait and canonical Postgres `iceberg.iceberg_tables` SQL queries
+//!   (plus `InMemorySqlCatalog` under the `test-support` Cargo feature or crate unit tests with
+//!   exact compare-and-swap (CAS) commit semantics).
 //! - [`TableMetadataV2`] and [`SnapshotManifest`] builders serialized atomically to
 //!   `<location>/metadata/v<seq>-<hash>.metadata.json`.
 //! - Rolling ZSTD-compressed Parquet writer ([`PartitionParquetWriter`], [`write_parquet_batch`])
@@ -23,8 +24,10 @@ pub mod sink;
 pub mod type_mapper;
 pub mod writer;
 
+#[cfg(any(test, feature = "test-support"))]
+pub use catalog::InMemorySqlCatalog;
 pub use catalog::{
-    CatalogError, CatalogTableEntry, InMemorySqlCatalog, LakeCatalog, SQL_COMMIT_METADATA_CAS,
+    CatalogError, CatalogTableEntry, LakeCatalog, SQL_COMMIT_METADATA_CAS,
     SQL_CREATE_ICEBERG_SCHEMA, SQL_CREATE_ICEBERG_TABLES_DDL, SQL_CREATE_TABLE, SQL_LIST_TABLES,
     SQL_LOAD_TABLE,
 };

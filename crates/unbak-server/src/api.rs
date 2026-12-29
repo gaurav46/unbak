@@ -7,9 +7,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, MatchedPath, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
@@ -33,6 +34,7 @@ use crate::error::{ApiJson, ApiPath, ApiQuery, OptionalApiJson, Result, ServerEr
 use crate::events::{
     EventHub, EventSeverity, RealtimeEventDraft, RealtimeEventKind, ws_events_handler,
 };
+use crate::metrics::{ServerMetrics, UNMATCHED_PATH_LABEL};
 use crate::models::{
     AbortRunRequest, AcceptInvitationRequest, ActiveSessionSummary, ApiTokenSummary,
     ApplySchemaChangesToDraftRequest, ApplySchemaChangesToDraftResponse, ApprovalDecisionRequest,
@@ -89,7 +91,8 @@ use crate::models::{
     UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
     UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UsageExportRow, UsageSummaryResponse,
     UserProfile, ValidateInvitationResponse, ValidatePasswordResetResponse, WorkerActivityKind,
-    WorkerStatus, WorkspacePipelineHealthSummaryResponse, WorkspaceSmtpSettings,
+    WorkerMemoryTelemetry, WorkerStatus, WorkspacePipelineHealthSummaryResponse,
+    WorkspaceSmtpSettings,
 };
 use crate::notifications::{
     NotificationDispatcherConfig, TransactionalEmailOutcome, build_invitation_email_content,
@@ -221,6 +224,8 @@ pub struct AppState {
     pub storage_status: SystemStatusResponse,
     /// Optional validated OIDC SSO runtime loaded from `UNBAK_OIDC_*` environment variables.
     pub oidc: Option<Arc<OidcRuntime>>,
+    /// Prometheus metrics registry updated by HTTP middleware and scraped via `GET /metrics`.
+    pub metrics: ServerMetrics,
     #[cfg(test)]
     audit_export_blocking_gate: TestBarrierGate,
     #[cfg(test)]
@@ -264,6 +269,7 @@ impl AppState {
             probe_notify: Arc::new(broadcast::channel(256).0),
             storage_status: SystemStatusResponse::in_memory(false),
             oidc: None,
+            metrics: ServerMetrics::new(),
             #[cfg(test)]
             audit_export_blocking_gate: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
@@ -312,6 +318,14 @@ impl AppState {
     #[must_use]
     pub fn with_storage_status(mut self, storage_status: SystemStatusResponse) -> Self {
         self.storage_status = storage_status;
+        self
+    }
+
+    /// Attach an existing [`ServerMetrics`] registry so the control-plane API router and the
+    /// dedicated `/metrics` scrape listener share the same counters and histograms.
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: ServerMetrics) -> Self {
+        self.metrics = metrics;
         self
     }
 
@@ -961,6 +975,8 @@ pub fn build_router(mut state: AppState) -> Router {
             state.request_timeout,
         ));
 
+    let metrics = state.metrics.clone();
+
     Router::new()
         .merge(login_route)
         .merge(auth_tokens_route)
@@ -972,9 +988,26 @@ pub fn build_router(mut state: AppState) -> Router {
         .merge(pqc_challenge_route)
         .merge(http_routes)
         .merge(ws_routes)
+        .layer(middleware::from_fn_with_state(metrics, record_http_metrics))
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+async fn record_http_metrics(
+    State(metrics): State<ServerMetrics>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let method = req.method().as_str().to_owned();
+    let path = req.extensions().get::<MatchedPath>().map_or_else(
+        || UNMATCHED_PATH_LABEL.to_owned(),
+        |mp| mp.as_str().to_owned(),
+    );
+    let start = Instant::now();
+    let response = next.run(req).await;
+    metrics.record_http_request(&method, &path, response.status().as_u16(), start.elapsed());
+    response
 }
 
 async fn resolve_credential_password(
@@ -1040,9 +1073,34 @@ async fn record_worker_heartbeat_and_publish(
     active_job_id: Option<String>,
     now: Timestamp,
 ) -> Result<()> {
+    record_worker_heartbeat_with_telemetry_and_publish(
+        state,
+        worker_id,
+        activity_kind,
+        active_job_id,
+        WorkerMemoryTelemetry::default(),
+        now,
+    )
+    .await
+}
+
+async fn record_worker_heartbeat_with_telemetry_and_publish(
+    state: &AppState,
+    worker_id: &str,
+    activity_kind: WorkerActivityKind,
+    active_job_id: Option<String>,
+    memory_telemetry: WorkerMemoryTelemetry,
+    now: Timestamp,
+) -> Result<()> {
     if let Some(transition) = state
         .store
-        .record_worker_activity(worker_id, activity_kind, active_job_id, now)
+        .record_worker_activity_with_telemetry(
+            worker_id,
+            activity_kind,
+            active_job_id,
+            memory_telemetry,
+            now,
+        )
         .await?
     {
         publish_worker_fleet_transition(&state.events, &transition);
@@ -5359,24 +5417,26 @@ async fn list_run_logs(
         )
         .await?;
     if mode == RunLogMode::Diagnostic {
-        state
-            .store
-            .append_audit(AuditEvent {
-                actor_id: Some(user.id()),
-                actor_role: user.primary_role_label(),
-                action: "run.diagnostic_logs.view".to_owned(),
-                resource_kind: "run".to_owned(),
-                resource_id: run_id.to_string(),
-                metadata: json!({
-                    "run_id": run_id,
-                    "mode": mode.as_str(),
-                    "diagnostic_enabled": resp.diagnostic_enabled,
-                    "diagnostic_expired": resp.diagnostic_expired,
-                    "returned_entries": resp.entries.len(),
-                }),
-                ..Default::default()
-            })
-            .await?;
+        if resp.diagnostic_enabled && !resp.diagnostic_expired {
+            state
+                .store
+                .append_audit(AuditEvent {
+                    actor_id: Some(user.id()),
+                    actor_role: user.primary_role_label(),
+                    action: "run.diagnostic_logs.view".to_owned(),
+                    resource_kind: "run".to_owned(),
+                    resource_id: run_id.to_string(),
+                    metadata: json!({
+                        "run_id": run_id,
+                        "mode": mode.as_str(),
+                        "diagnostic_enabled": resp.diagnostic_enabled,
+                        "diagnostic_expired": resp.diagnostic_expired,
+                        "returned_entries": resp.entries.len(),
+                    }),
+                    ..Default::default()
+                })
+                .await?;
+        }
         let mut headers = HeaderMap::new();
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         return Ok((StatusCode::OK, headers, Json(resp)).into_response());
@@ -5615,6 +5675,10 @@ async fn lease_work(
     user.require_permission(Permission::RunsExecute)?;
     let now = Timestamp::now();
     let worker_id = req.worker_id.clone();
+    let memory_telemetry = WorkerMemoryTelemetry {
+        default_memory_limit_bytes: req.default_memory_limit_bytes,
+        effective_memory_ceiling_bytes: req.effective_memory_ceiling_bytes,
+    };
     let work = state.store.lease_next_work(req, now).await?;
     let (activity_kind, active_job_id) = match &work {
         LeasedWork::Probe { lease } => (WorkerActivityKind::Probe, Some(lease.job.id.to_string())),
@@ -5628,8 +5692,15 @@ async fn lease_work(
         ),
         LeasedWork::None => (WorkerActivityKind::Idle, None),
     };
-    record_worker_heartbeat_and_publish(&state, &worker_id, activity_kind, active_job_id, now)
-        .await?;
+    record_worker_heartbeat_with_telemetry_and_publish(
+        &state,
+        &worker_id,
+        activity_kind,
+        active_job_id,
+        memory_telemetry,
+        now,
+    )
+    .await?;
     match &work {
         LeasedWork::Probe { lease } => {
             emit_event(
@@ -5695,13 +5766,24 @@ async fn lease_partition(
     user.require_permission(Permission::RunsExecute)?;
     let now = Timestamp::now();
     let worker_id = req.worker_id.clone();
+    let memory_telemetry = WorkerMemoryTelemetry {
+        default_memory_limit_bytes: req.default_memory_limit_bytes,
+        effective_memory_ceiling_bytes: req.effective_memory_ceiling_bytes,
+    };
     let partition = state.store.lease_next_partition(req, now).await?;
     let (activity_kind, active_job_id) = match &partition {
         Some(leased) => (WorkerActivityKind::Partition, Some(leased.id.to_string())),
         None => (WorkerActivityKind::Idle, None),
     };
-    record_worker_heartbeat_and_publish(&state, &worker_id, activity_kind, active_job_id, now)
-        .await?;
+    record_worker_heartbeat_with_telemetry_and_publish(
+        &state,
+        &worker_id,
+        activity_kind,
+        active_job_id,
+        memory_telemetry,
+        now,
+    )
+    .await?;
     if let Some(ref leased) = partition {
         emit_event(
             &state,

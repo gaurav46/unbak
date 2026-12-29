@@ -33,6 +33,7 @@ hyper.workspace = true
 hyper-util.workspace = true
 jiff.workspace = true
 lettre.workspace = true
+prometheus-client.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -137,4 +138,20 @@ harness = false
 
 [[bench]]
 name = "run_deactivation_contention"
+harness = false
+
+[[bench]]
+name = "store_memory_scaling"
+harness = false
+
+[[bench]]
+name = "notification_burst_isolation"
+harness = false
+
+[[bench]]
+name = "privacy_similarity_scaling"
+harness = false
+
+[[bench]]
+name = "diagnostic_run_logs_latency"
 harness = false

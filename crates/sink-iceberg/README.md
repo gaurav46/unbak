@@ -14,9 +14,11 @@ Apache Iceberg v2 lake destination connector for unbak implementing `unbak_core:
   `IcebergPrimitiveType::Timestamptz` enum variant is defined for Iceberg v2 completeness but is
   not emitted by `to_iceberg_primitive`.
 - **SQL Catalog (`catalog.rs`):** `LakeCatalog` async trait (`load_table`, `create_table`,
-  `commit_metadata_cas`, `list_tables`), canonical Postgres SQL queries targeting
-  `iceberg.iceberg_tables` with compare-and-swap (CAS) metadata updates, and `InMemorySqlCatalog`
-  implementing exact CAS conflict detection.
+  `commit_metadata_cas`, `list_tables`) and canonical Postgres SQL queries targeting
+  `iceberg.iceberg_tables` with compare-and-swap (CAS) metadata updates, plus
+  `InMemorySqlCatalog` (implementing exact CAS conflict detection) behind the `test-support`
+  Cargo feature (or crate unit tests). Downstream crates can enable `features = ["test-support"]`
+  in `[dev-dependencies]` to use `InMemorySqlCatalog` in integration tests.
 - **Iceberg v2 Metadata (`metadata.rs`):** builds Apache Iceberg v2 `metadata.json` documents
   (`format-version: 2`, `table-uuid`, `location`, `last-sequence-number`, `last-updated-ms`,
   `last-column-id`, `schemas`, `partition-specs`, `current-snapshot-id`, `snapshots`,

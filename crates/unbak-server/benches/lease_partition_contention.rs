@@ -58,6 +58,8 @@ async fn run_benchmark() {
                     worker_id: format!("worker-{i}"),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(3600),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
@@ -87,6 +89,8 @@ async fn run_benchmark() {
                                 worker_id: worker_id.clone(),
                                 run_id: None,
                                 lease_ttl_secs: Some(60),
+                                default_memory_limit_bytes: None,
+                                effective_memory_ceiling_bytes: None,
                             },
                             poll_ts,
                         )
@@ -381,6 +385,8 @@ async fn run_capped_pipeline_benchmark() {
                     worker_id: format!("cap-worker-{i}"),
                     run_id: Some(capped_run.id),
                     lease_ttl_secs: Some(3600),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
@@ -401,6 +407,8 @@ async fn run_capped_pipeline_benchmark() {
                     worker_id: format!("uncap-worker-{i}"),
                     run_id: None,
                     lease_ttl_secs: Some(3600),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 poll_ts,
             )
@@ -439,6 +447,8 @@ async fn run_capped_pipeline_benchmark() {
                             worker_id: worker_id.clone(),
                             run_id: None,
                             lease_ttl_secs: Some(60),
+                            default_memory_limit_bytes: None,
+                            effective_memory_ceiling_bytes: None,
                         },
                         poll_ts,
                     )

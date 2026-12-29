@@ -44,6 +44,7 @@ function renderStandaloneUsage(props: DataUsageScreenProps) {
   );
   return {
     ...result,
+    queryClient,
     rerenderProps: (nextProps: DataUsageScreenProps) =>
       result.rerender(
         <QueryClientProvider client={queryClient}>
@@ -146,11 +147,13 @@ describe('DataUsageScreen', () => {
     expect(within(table).getByText('ehr.encounters')).toBeVisible();
     expect(within(table).getByText('Selective')).toBeVisible();
 
-    // Search filters visible rows.
+    // Search filters visible rows after debounce.
     const searchInput = screen.getByPlaceholderText(/filter pipelines or tables/i);
     await user.type(searchInput, 'encounters');
+    await waitFor(() => {
+      expect(within(table).queryByText('public.orders')).not.toBeInTheDocument();
+    });
     expect(within(table).getByText('ehr.encounters')).toBeVisible();
-    expect(within(table).queryByText('public.orders')).not.toBeInTheDocument();
   });
 
   it('triggers CSV download with sanitized filename and announces truncation warning when truncated', async () => {
@@ -515,7 +518,7 @@ describe('DataUsageScreen', () => {
     expect(sinksFetched).toBe(0);
   });
 
-  it('falls back to raw IDs when connection or sink records are missing and clears all filters via Clear filters or All pipelines', async () => {
+  it('falls back to raw IDs when connection or sink records are missing, clears all filters via Clear filters, and preserves connection/sink chips on All pipelines', async () => {
     const user = userEvent.setup();
     server.use(
       http.get(`${API_BASE}/usage/summary`, () => HttpResponse.json(SAMPLE_SUMMARY)),
@@ -553,7 +556,7 @@ describe('DataUsageScreen', () => {
 
     unmount();
 
-    // Selecting "All pipelines" also clears hidden connectionId and sinkId.
+    // Selecting "All pipelines" clears only pipelineId while preserving active connectionId and sinkId.
     window.history.replaceState(
       null,
       '',
@@ -568,9 +571,13 @@ describe('DataUsageScreen', () => {
     await user.selectOptions(pipelineSelect, '');
 
     await waitFor(() => {
-      expect(screen.queryByTestId('usage-active-filters-strip')).not.toBeInTheDocument();
+      expect(window.location.search).toBe('?connectionId=missing-conn&sinkId=missing-sink');
     });
-    expect(window.location.search).toBe('');
+    expect(pipelineSelect).toHaveValue('');
+    expect(screen.getByTestId('usage-filter-chip-connection')).toHaveTextContent(
+      'Connection: missing-conn',
+    );
+    expect(screen.getByTestId('usage-filter-chip-sink')).toHaveTextContent('Sink: missing-sink');
   });
 
   it('syncs pipelineId, connectionId, and sinkId prop changes while staying mounted', async () => {
@@ -929,5 +936,487 @@ describe('DataUsageScreen', () => {
     });
     expect(await screen.findByTestId('usage-metric-total-runs')).toHaveTextContent('15');
     expect(document.getElementById('main-content')).toHaveFocus();
+  });
+
+  it('clears retryingUsageError after preset-window retry recovery so later Refresh and focus refetches never resurrect the error banner', async () => {
+    const user = userEvent.setup();
+    let currentNowMs = Date.parse('2026-12-28T10:00:00.000Z');
+    vi.spyOn(Date, 'now').mockImplementation(() => currentNowMs);
+
+    let attempt = 0;
+    let releaseRefresh: (() => void) | null = null;
+    let releaseFocusRefetch: (() => void) | null = null;
+
+    server.use(
+      http.get(`${API_BASE}/usage/summary`, async () => {
+        attempt += 1;
+        if (attempt === 1) {
+          return HttpResponse.json({ message: 'Transient preset failure' }, { status: 400 });
+        }
+        if (attempt === 2) {
+          return HttpResponse.json(SAMPLE_SUMMARY);
+        }
+        if (attempt === 3) {
+          await new Promise<void>((resolve) => {
+            releaseRefresh = resolve;
+          });
+          return HttpResponse.json({
+            ...SAMPLE_SUMMARY,
+            total_runs: 16,
+          });
+        }
+        await new Promise<void>((resolve) => {
+          releaseFocusRefetch = resolve;
+        });
+        return HttpResponse.json({
+          ...SAMPLE_SUMMARY,
+          total_runs: 17,
+        });
+      }),
+    );
+
+    const { queryClient } = renderStandaloneUsage({});
+
+    const errorBanner = await screen.findByTestId('usage-query-error');
+
+    // Advance Date.now() so preset-window Retry changes windowAnchorMs (willChangePresetWindow = true).
+    currentNowMs = Date.parse('2026-12-28T10:05:00.000Z');
+    await user.click(within(errorBanner).getByRole('button', { name: /retry/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('usage-query-error')).not.toBeInTheDocument();
+    });
+    expect(await screen.findByTestId('usage-metric-total-runs')).toHaveTextContent('15');
+    expect(screen.getByRole('table')).toBeVisible();
+
+    // Later Refresh advances windowAnchorMs again: error banner and breakdown error must not resurrect.
+    currentNowMs = Date.parse('2026-12-28T10:15:00.000Z');
+    await user.click(screen.getByTestId('usage-refresh-btn'));
+
+    await waitFor(() => {
+      expect(releaseRefresh).not.toBeNull();
+    });
+    expect(screen.queryByTestId('usage-query-error')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('usage-breakdown-error')).not.toBeInTheDocument();
+    expect(screen.getByRole('table')).toBeVisible();
+    expect(screen.getByTestId('usage-metric-total-runs')).toHaveTextContent('15');
+
+    releaseRefresh!();
+    await waitFor(() => {
+      expect(screen.getByTestId('usage-metric-total-runs')).toHaveTextContent('16');
+    });
+
+    // Same-anchor background refetch (e.g. window focus): error banner must never resurrect.
+    const refetchPromise = queryClient.refetchQueries({
+      queryKey: ['usage', 'summary'],
+      type: 'active',
+    });
+    await waitFor(() => {
+      expect(releaseFocusRefetch).not.toBeNull();
+    });
+    expect(screen.queryByTestId('usage-query-error')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('usage-breakdown-error')).not.toBeInTheDocument();
+    expect(screen.getByRole('table')).toBeVisible();
+
+    releaseFocusRefetch!();
+    await refetchPromise;
+    await waitFor(() => {
+      expect(screen.getByTestId('usage-metric-total-runs')).toHaveTextContent('17');
+    });
+    expect(screen.queryByTestId('usage-query-error')).not.toBeInTheDocument();
+  });
+
+  it('keeps KPI totals and breakdown table visible during preset Refresh instead of blanking to placeholders or skeletons', async () => {
+    const user = userEvent.setup();
+    let currentNowMs = Date.parse('2026-12-28T10:00:00.000Z');
+    vi.spyOn(Date, 'now').mockImplementation(() => currentNowMs);
+
+    let requestCount = 0;
+    let releaseRefresh: (() => void) | null = null;
+
+    server.use(
+      http.get(`${API_BASE}/usage/summary`, async () => {
+        requestCount += 1;
+        if (requestCount === 1) {
+          return HttpResponse.json(SAMPLE_SUMMARY);
+        }
+        await new Promise<void>((resolve) => {
+          releaseRefresh = resolve;
+        });
+        return HttpResponse.json({
+          ...SAMPLE_SUMMARY,
+          total_runs: 18,
+          rows_in: 14_000_000,
+        });
+      }),
+    );
+
+    renderAppAs('casey.admin', 'usage');
+    expect(await screen.findByTestId('usage-metric-rows-in')).toHaveTextContent('12,450,000');
+    expect(screen.getByTestId('usage-metric-rows-out')).toHaveTextContent('12,100,000');
+    expect(screen.getByTestId('usage-metric-bytes-written')).toHaveTextContent('4.5 GB');
+    expect(screen.getByTestId('usage-metric-total-runs')).toHaveTextContent('15');
+
+    // Advance time and click Refresh while holding the response in flight.
+    currentNowMs = Date.parse('2026-12-28T10:15:00.000Z');
+    await user.click(screen.getByTestId('usage-refresh-btn'));
+
+    await waitFor(() => {
+      expect(releaseRefresh).not.toBeNull();
+    });
+
+    expect(screen.getByTestId('usage-refresh-btn')).toHaveTextContent('Refreshing…');
+    expect(screen.getByTestId('usage-metric-rows-in')).toHaveTextContent('12,450,000');
+    expect(screen.getByTestId('usage-metric-rows-out')).toHaveTextContent('12,100,000');
+    expect(screen.getByTestId('usage-metric-bytes-written')).toHaveTextContent('4.5 GB');
+    expect(screen.getByTestId('usage-metric-total-runs')).toHaveTextContent('15');
+    expect(
+      screen.getByTestId('usage-summary-strip').querySelectorAll('[class*="animate-pulse"]'),
+    ).toHaveLength(0);
+    expect(within(screen.getByRole('table')).getByText('prod-orders-nightly')).toBeVisible();
+
+    releaseRefresh!();
+
+    await waitFor(() => {
+      expect(screen.getByTestId('usage-metric-rows-in')).toHaveTextContent('14,000,000');
+      expect(screen.getByTestId('usage-metric-total-runs')).toHaveTextContent('18');
+    });
+  });
+
+  it('does not show stale KPI totals from the previous filter selection when switching pipelineId, connectionId, or sinkId', async () => {
+    let releasePipelineSwitch: (() => void) | null = null;
+    let releaseConnectionSwitch: (() => void) | null = null;
+    let releaseSinkSwitch: (() => void) | null = null;
+
+    server.use(
+      http.get(`${API_BASE}/usage/summary`, async ({ request }) => {
+        const url = new URL(request.url);
+        if (url.searchParams.get('sink_id') === 'sink-2') {
+          await new Promise<void>((resolve) => {
+            releaseSinkSwitch = resolve;
+          });
+          return HttpResponse.json({
+            ...SAMPLE_SUMMARY,
+            total_runs: 3,
+            rows_in: 300,
+          });
+        }
+        if (url.searchParams.get('connection_id') === 'conn-2') {
+          await new Promise<void>((resolve) => {
+            releaseConnectionSwitch = resolve;
+          });
+          return HttpResponse.json({
+            ...SAMPLE_SUMMARY,
+            total_runs: 2,
+            rows_in: 200,
+          });
+        }
+        if (url.searchParams.get('pipeline_id') === 'pipe-2') {
+          await new Promise<void>((resolve) => {
+            releasePipelineSwitch = resolve;
+          });
+          return HttpResponse.json({
+            ...SAMPLE_SUMMARY,
+            total_runs: 1,
+            rows_in: 100,
+          });
+        }
+        return HttpResponse.json(SAMPLE_SUMMARY);
+      }),
+      http.get(`${API_BASE}/pipelines`, () =>
+        HttpResponse.json([
+          { id: 'pipe-1', name: 'prod-orders-nightly' },
+          { id: 'pipe-2', name: 'customers-nightly' },
+        ]),
+      ),
+      http.get(`${API_BASE}/connections`, () =>
+        HttpResponse.json([{ id: 'conn-2', name: 'analytics-pg' }]),
+      ),
+      http.get(`${API_BASE}/sinks`, () =>
+        HttpResponse.json([{ id: 'sink-2', name: 'iceberg-lake' }]),
+      ),
+    );
+
+    const { rerenderProps } = renderStandaloneUsage({});
+    expect(await screen.findByTestId('usage-metric-rows-in')).toHaveTextContent('12,450,000');
+
+    // Switch pipelineId -> previous totals must not remain visible while loading.
+    rerenderProps({ pipelineId: 'pipe-2' });
+    await waitFor(() => {
+      expect(releasePipelineSwitch).not.toBeNull();
+    });
+    expect(screen.queryByTestId('usage-metric-rows-in')).not.toBeInTheDocument();
+
+    releasePipelineSwitch!();
+    expect(await screen.findByTestId('usage-metric-rows-in')).toHaveTextContent('100');
+
+    // Switch connectionId -> previous totals must not remain visible while loading.
+    rerenderProps({ pipelineId: 'pipe-2', connectionId: 'conn-2' });
+    await waitFor(() => {
+      expect(releaseConnectionSwitch).not.toBeNull();
+    });
+    expect(screen.queryByTestId('usage-metric-rows-in')).not.toBeInTheDocument();
+
+    releaseConnectionSwitch!();
+    expect(await screen.findByTestId('usage-metric-rows-in')).toHaveTextContent('200');
+
+    // Switch sinkId -> previous totals must not remain visible while loading.
+    rerenderProps({ pipelineId: 'pipe-2', connectionId: 'conn-2', sinkId: 'sink-2' });
+    await waitFor(() => {
+      expect(releaseSinkSwitch).not.toBeNull();
+    });
+    expect(screen.queryByTestId('usage-metric-rows-in')).not.toBeInTheDocument();
+
+    releaseSinkSwitch!();
+    expect(await screen.findByTestId('usage-metric-rows-in')).toHaveTextContent('300');
+  });
+
+  it('displays fallback selector option and dismissible Pipeline chip for unknown pipelineId and when pipelinesQuery fails', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/usage/summary`, () => HttpResponse.json(SAMPLE_SUMMARY)),
+      http.get(`${API_BASE}/pipelines`, () =>
+        HttpResponse.json([{ id: 'pipe-1', name: 'prod-orders-nightly' }]),
+      ),
+      http.get(`${API_BASE}/connections`, () =>
+        HttpResponse.json([{ id: 'conn-east', name: 'prod-postgres-east' }]),
+      ),
+    );
+
+    // Case 1: Deep-linked deleted/unknown pipelineId absent from both catalog and summary.
+    window.history.replaceState(
+      null,
+      '',
+      '/usage?pipelineId=pipe-deleted-99&connectionId=conn-east',
+    );
+    const { unmount } = renderAppAs('casey.admin');
+
+    const pipelineSelect = await screen.findByTestId('usage-pipeline-filter');
+    expect(pipelineSelect).toHaveValue('pipe-deleted-99');
+    expect(within(pipelineSelect).getByRole('option', { name: 'pipe-deleted-99' })).toBeTruthy();
+
+    expect(await screen.findByTestId('usage-filter-chip-pipeline')).toHaveTextContent(
+      'Pipeline: pipe-deleted-99',
+    );
+    expect(screen.getByTestId('usage-filter-chip-connection')).toHaveTextContent(
+      'Connection: prod-postgres-east',
+    );
+
+    // Dismissing the Pipeline chip removes only pipelineId and moves focus to the remaining Connection chip.
+    const removePipelineBtn = screen.getByTestId('usage-filter-chip-pipeline-remove');
+    removePipelineBtn.focus();
+    await user.click(removePipelineBtn);
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('usage-filter-chip-pipeline')).not.toBeInTheDocument();
+    });
+    expect(window.location.search).toBe('?connectionId=conn-east');
+    expect(screen.getByTestId('usage-filter-chip-connection')).toBeVisible();
+    expect(screen.getByTestId('usage-filter-chip-connection-remove')).toHaveFocus();
+
+    unmount();
+
+    // Case 2: pipelinesQuery fails while pipelineId matches a row in summary.pipelines.
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () =>
+        HttpResponse.json({ message: 'Catalog unavailable' }, { status: 500 }),
+      ),
+    );
+    window.history.replaceState(null, '', '/usage?pipelineId=pipe-1');
+    renderAppAs('casey.admin');
+
+    const failedSelect = await screen.findByTestId('usage-pipeline-filter');
+    await waitFor(() => {
+      expect(failedSelect).toHaveValue('pipe-1');
+      expect(
+        within(failedSelect).getByRole('option', { name: 'prod-orders-nightly' }),
+      ).toBeTruthy();
+    });
+
+    const pipelineChip = await screen.findByTestId('usage-filter-chip-pipeline');
+    expect(pipelineChip).toHaveTextContent('Pipeline: prod-orders-nightly');
+
+    const removeChipBtn = screen.getByTestId('usage-filter-chip-pipeline-remove');
+    removeChipBtn.focus();
+    await user.click(removeChipBtn);
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('usage-active-filters-strip')).not.toBeInTheDocument();
+    });
+    expect(window.location.search).toBe('');
+    expect(failedSelect).toHaveFocus();
+  });
+
+  it('debounces search filtering and flushes immediately when cleared', async () => {
+    const user = userEvent.setup();
+    server.use(http.get(`${API_BASE}/usage/summary`, () => HttpResponse.json(SAMPLE_SUMMARY)));
+
+    renderStandaloneUsage({});
+
+    const tbody = await screen.findByTestId('usage-table-body');
+    expect(within(tbody).getByText('prod-orders-nightly')).toBeVisible();
+    expect(within(tbody).getByText('legacy-ehr-archive')).toBeVisible();
+
+    const searchInput = screen.getByTestId('usage-search-input');
+    fireEvent.change(searchInput, { target: { value: 'legacy' } });
+
+    // Input reflects keystroke immediately, but filtering is debounced.
+    expect(searchInput).toHaveValue('legacy');
+    expect(within(tbody).getByText('prod-orders-nightly')).toBeVisible();
+    expect(within(tbody).getByText('legacy-ehr-archive')).toBeVisible();
+
+    // After debounce settles, only the matching row remains.
+    await waitFor(() => {
+      expect(within(tbody).queryByText('prod-orders-nightly')).not.toBeInTheDocument();
+    });
+    expect(within(tbody).getByText('legacy-ehr-archive')).toBeVisible();
+
+    // Clearing via the clear button flushes immediately without waiting for debounce.
+    await user.click(screen.getByRole('button', { name: 'Clear search filter' }));
+    expect(searchInput).toHaveValue('');
+    expect(within(tbody).getByText('prod-orders-nightly')).toBeVisible();
+    expect(within(tbody).getByText('legacy-ehr-archive')).toBeVisible();
+
+    // Clearing by setting input value to empty string also flushes immediately.
+    fireEvent.change(searchInput, { target: { value: 'orders' } });
+    await waitFor(() => {
+      expect(within(tbody).queryByText('legacy-ehr-archive')).not.toBeInTheDocument();
+    });
+    fireEvent.change(searchInput, { target: { value: '' } });
+    expect(within(tbody).getByText('legacy-ehr-archive')).toBeVisible();
+    expect(within(tbody).getByText('prod-orders-nightly')).toBeVisible();
+  });
+
+  it('sorts columns across pipeline and table tabs and resets virtual scroll offset on tab or sort change', async () => {
+    const user = userEvent.setup();
+    server.use(http.get(`${API_BASE}/usage/summary`, () => HttpResponse.json(SAMPLE_SUMMARY)));
+
+    renderStandaloneUsage({});
+
+    const tbody = await screen.findByTestId('usage-table-body');
+    const scrollRegion = screen.getByTestId('usage-table-scroll-region');
+
+    // Default sort is Data written descending (prod-orders-nightly first).
+    const dataWrittenHeader = screen.getByTestId('usage-sort-bytes-written').closest('th');
+    expect(dataWrittenHeader).toHaveAttribute('aria-sort', 'descending');
+    expect(within(tbody).getAllByRole('row')[0]).toHaveTextContent('prod-orders-nightly');
+
+    // Simulate scrolled state before sorting.
+    scrollRegion.scrollTop = 240;
+
+    // Sort by Pipeline name ascending -> legacy-ehr-archive first, scroll resets to 0.
+    const pipelineHeaderBtn = screen.getByRole('button', { name: 'Pipeline' });
+    await user.click(pipelineHeaderBtn);
+    expect(pipelineHeaderBtn.closest('th')).toHaveAttribute('aria-sort', 'ascending');
+    expect(within(tbody).getAllByRole('row')[0]).toHaveTextContent('legacy-ehr-archive');
+    expect(scrollRegion.scrollTop).toBe(0);
+
+    // Clicking Pipeline again toggles to descending -> prod-orders-nightly first.
+    await user.click(pipelineHeaderBtn);
+    expect(pipelineHeaderBtn.closest('th')).toHaveAttribute('aria-sort', 'descending');
+    expect(within(tbody).getAllByRole('row')[0]).toHaveTextContent('prod-orders-nightly');
+
+    // Simulate scrolled state before switching to By table tab.
+    scrollRegion.scrollTop = 180;
+    await user.click(screen.getByTestId('usage-view-table'));
+    expect(scrollRegion.scrollTop).toBe(0);
+
+    // Active sortColumn ('name') and sortDirection ('desc') apply to qualified table names.
+    const tableHeaderBtn = screen.getByRole('button', { name: 'Table' });
+    expect(tableHeaderBtn.closest('th')).toHaveAttribute('aria-sort', 'descending');
+    expect(within(tbody).getAllByRole('row')[0]).toHaveTextContent('public.orders');
+
+    // Sort by Runs ascending -> ehr.encounters (5 runs) before public.orders (10 runs).
+    const runsHeaderBtn = screen.getByRole('button', { name: 'Runs' });
+    await user.click(runsHeaderBtn);
+    expect(runsHeaderBtn.closest('th')).toHaveAttribute('aria-sort', 'descending');
+    expect(within(tbody).getAllByRole('row')[0]).toHaveTextContent('public.orders');
+    await user.click(runsHeaderBtn);
+    expect(runsHeaderBtn.closest('th')).toHaveAttribute('aria-sort', 'ascending');
+    expect(within(tbody).getAllByRole('row')[0]).toHaveTextContent('ehr.encounters');
+  });
+
+  it('virtualizes breakdown rows on a 500-row dataset and supports sorting and debounced search', async () => {
+    const user = userEvent.setup();
+    const rowCount = 500;
+    const largeSummary: UsageSummaryResponse = {
+      from: '2026-11-28T00:00:00Z',
+      to: '2026-12-28T00:00:00Z',
+      include_non_committed: false,
+      total_runs: rowCount * 2,
+      rows_in: rowCount * 10_000,
+      rows_out: rowCount * 9_500,
+      bytes_written: rowCount * 1_048_576,
+      pipelines: Array.from({ length: rowCount }, (_, i) => {
+        const padded = String(i).padStart(4, '0');
+        return {
+          pipeline_id: `pipe-${padded}`,
+          pipeline_name: `pipeline-${padded}`,
+          connection_id: 'conn-1',
+          sink_id: 'sink-1',
+          read_mode: i % 2 === 0 ? 'streaming' : 'selective',
+          deleted: false,
+          run_count: i + 1,
+          rows_in: (i + 1) * 1000,
+          rows_out: (i + 1) * 950,
+          bytes_written: (i + 1) * 1024,
+          last_run_at: '2026-12-28T02:00:00Z',
+        };
+      }),
+      tables: Array.from({ length: rowCount }, (_, i) => {
+        const padded = String(i).padStart(4, '0');
+        return {
+          table_schema: 'analytics',
+          table_name: `table_${padded}`,
+          read_mode: i % 2 === 0 ? 'streaming' : 'selective',
+          run_count: i + 1,
+          rows_in: (i + 1) * 1000,
+          rows_out: (i + 1) * 950,
+          bytes_written: (i + 1) * 1024,
+          last_run_at: '2026-12-28T02:00:00Z',
+        };
+      }),
+    };
+
+    server.use(http.get(`${API_BASE}/usage/summary`, () => HttpResponse.json(largeSummary)));
+
+    renderStandaloneUsage({});
+
+    const table = await screen.findByRole('table');
+    const tbody = screen.getByTestId('usage-table-body');
+
+    // Full dataset count is advertised via aria-rowcount, while mounted DOM rows stay bounded.
+    expect(table).toHaveAttribute('aria-rowcount', String(rowCount + 1));
+    const mountedPipelineRows = within(tbody).getAllByRole('row');
+    expect(mountedPipelineRows.length).toBeGreaterThan(0);
+    expect(mountedPipelineRows.length).toBeLessThan(40);
+    expect(mountedPipelineRows[0]).toHaveTextContent('pipeline-0499');
+
+    // Switch to By table tab: mounted DOM rows remain bounded on 500 tables.
+    await user.click(screen.getByTestId('usage-view-table'));
+    expect(table).toHaveAttribute('aria-rowcount', String(rowCount + 1));
+    const mountedTableRows = within(tbody).getAllByRole('row');
+    expect(mountedTableRows.length).toBeGreaterThan(0);
+    expect(mountedTableRows.length).toBeLessThan(40);
+    expect(mountedTableRows[0]).toHaveTextContent('analytics.table_0499');
+
+    // Sort ascending by Table name -> analytics.table_0000 moves to top.
+    await user.click(screen.getByRole('button', { name: 'Table' }));
+    expect(within(tbody).getAllByRole('row')[0]).toHaveTextContent('analytics.table_0000');
+
+    // Debounced search narrows 500 rows to 1 match, and Clear immediately restores bounded virtual rows.
+    const searchInput = screen.getByTestId('usage-search-input');
+    fireEvent.change(searchInput, { target: { value: 'table_0321' } });
+    await waitFor(() => {
+      expect(table).toHaveAttribute('aria-rowcount', '2');
+    });
+    expect(within(tbody).getAllByRole('row')).toHaveLength(1);
+    expect(within(tbody).getByText('analytics.table_0321')).toBeVisible();
+
+    await user.click(screen.getByRole('button', { name: 'Clear search filter' }));
+    expect(table).toHaveAttribute('aria-rowcount', String(rowCount + 1));
+    const restoredRows = within(tbody).getAllByRole('row');
+    expect(restoredRows.length).toBeGreaterThan(0);
+    expect(restoredRows.length).toBeLessThan(40);
   });
 });

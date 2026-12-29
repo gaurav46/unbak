@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::ffi::OsString;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,11 +12,17 @@ use anyhow::Context;
 use clap::{ArgGroup, Parser};
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
-use unbak_core::{Sensitive, Zeroizing};
+use unbak_core::{MAX_BUDGET_CAPACITY, Sensitive, Zeroizing};
 use unbak_keys::{FileKekProvider, KekProvider};
 use unbak_server::models::PartitionWriteManifest;
 use unbak_server::probes::ProbePolicy;
-use unbak_worker::{HttpLeaseClient, LoginRetryPolicy, WorkerConfig, WorkerRunner};
+use unbak_worker::{
+    HttpLeaseClient, LoginRetryPolicy, WorkerConfig, WorkerMetrics, WorkerRunner,
+    build_metrics_router,
+};
+
+/// Environment variable fallback for `--max-memory-limit-bytes`.
+const UNBAK_WORKER_MAX_MEMORY_LIMIT_BYTES_ENV: &str = "UNBAK_WORKER_MAX_MEMORY_LIMIT_BYTES";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -52,6 +60,12 @@ struct WorkerArgs {
     #[arg(long, default_value_t = 64 * 1024 * 1024)]
     memory_limit_bytes: usize,
 
+    /// Optional maximum worker ByteBudget ceiling in bytes for per-pipeline `memory_limit_bytes`
+    /// overrides (falls back to `UNBAK_WORKER_MAX_MEMORY_LIMIT_BYTES` when omitted; must be at
+    /// least `--memory-limit-bytes` and at most `MAX_BUDGET_CAPACITY`).
+    #[arg(long)]
+    max_memory_limit_bytes: Option<usize>,
+
     /// Poll interval in milliseconds when the partition queue is empty.
     #[arg(long, default_value_t = 500)]
     poll_interval_ms: u64,
@@ -77,6 +91,12 @@ struct WorkerArgs {
     /// unconditionally blocked.
     #[arg(long, default_value_t = false)]
     allow_loopback_probes: bool,
+
+    /// Optional socket address to bind the dedicated Prometheus `/metrics` scrape listener on
+    /// (e.g. `127.0.0.1:9464`). Falls back to `UNBAK_METRICS_BIND` when omitted. When unset, no
+    /// metrics port is opened.
+    #[arg(long)]
+    metrics_bind: Option<SocketAddr>,
 }
 
 impl WorkerArgs {
@@ -88,11 +108,163 @@ impl WorkerArgs {
     }
 }
 
+fn resolve_and_validate_memory_limits(
+    default_memory_limit_bytes: usize,
+    cli_max_memory_limit_bytes: Option<usize>,
+    env_max_memory_limit_bytes: Option<OsString>,
+) -> anyhow::Result<Option<usize>> {
+    if default_memory_limit_bytes == 0 {
+        anyhow::bail!("--memory-limit-bytes must be positive");
+    }
+    if default_memory_limit_bytes > MAX_BUDGET_CAPACITY {
+        anyhow::bail!(
+            "--memory-limit-bytes ({default_memory_limit_bytes}) must not exceed MAX_BUDGET_CAPACITY ({MAX_BUDGET_CAPACITY})"
+        );
+    }
+
+    let resolved_max = match cli_max_memory_limit_bytes {
+        Some(cli_val) => Some(cli_val),
+        None => match env_max_memory_limit_bytes {
+            None => None,
+            Some(raw) => {
+                let text = raw.to_str().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "invalid {UNBAK_WORKER_MAX_MEMORY_LIMIT_BYTES_ENV}: value must be valid UTF-8"
+                    )
+                })?;
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    let parsed = trimmed.parse::<usize>().with_context(|| {
+                        format!(
+                            "invalid {UNBAK_WORKER_MAX_MEMORY_LIMIT_BYTES_ENV}: `{trimmed}` is not a valid byte count"
+                        )
+                    })?;
+                    Some(parsed)
+                }
+            }
+        },
+    };
+
+    if let Some(max_cap) = resolved_max {
+        if max_cap < default_memory_limit_bytes {
+            anyhow::bail!(
+                "--max-memory-limit-bytes ({max_cap}) must be at least --memory-limit-bytes ({default_memory_limit_bytes})"
+            );
+        }
+        if max_cap > MAX_BUDGET_CAPACITY {
+            anyhow::bail!(
+                "--max-memory-limit-bytes ({max_cap}) must not exceed MAX_BUDGET_CAPACITY ({MAX_BUDGET_CAPACITY})"
+            );
+        }
+    }
+
+    Ok(resolved_max)
+}
+
+fn resolve_worker_metrics_bind(
+    cli_metrics_bind: Option<SocketAddr>,
+    env_metrics_bind: Option<&std::ffi::OsStr>,
+) -> anyhow::Result<Option<SocketAddr>> {
+    if let Some(addr) = cli_metrics_bind {
+        return Ok(Some(addr));
+    }
+    let Some(raw_os) = env_metrics_bind else {
+        return Ok(None);
+    };
+    let raw = raw_os
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("invalid UNBAK_METRICS_BIND: value must be valid UTF-8"))?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let parsed: SocketAddr = trimmed.parse().with_context(|| {
+        format!(
+            "invalid UNBAK_METRICS_BIND `{trimmed}`: expected a socket address (e.g. 127.0.0.1:9464)"
+        )
+    })?;
+    Ok(Some(parsed))
+}
+
+async fn spawn_worker_metrics_listener(
+    metrics_bind: SocketAddr,
+    metrics: WorkerMetrics,
+    cancel: CancellationToken,
+) -> anyhow::Result<(SocketAddr, tokio::task::JoinHandle<anyhow::Result<()>>)> {
+    let listener = tokio::net::TcpListener::bind(metrics_bind)
+        .await
+        .with_context(|| {
+            format!("failed to bind unbak-worker Prometheus metrics listener on {metrics_bind}")
+        })?;
+    let local_addr = listener.local_addr().unwrap_or(metrics_bind);
+    tracing::info!(
+        addr = %local_addr,
+        "unbak-worker Prometheus metrics listener listening"
+    );
+    let router = build_metrics_router(metrics);
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(cancel.cancelled_owned())
+            .await
+            .context("unbak-worker Prometheus metrics listener failed")
+    });
+    Ok((local_addr, handle))
+}
+
 async fn run_worker(
     args: WorkerArgs,
     cancel: CancellationToken,
     max_idle_polls: Option<usize>,
 ) -> anyhow::Result<usize> {
+    let env_max_memory = std::env::var_os(UNBAK_WORKER_MAX_MEMORY_LIMIT_BYTES_ENV);
+    let metrics_bind = resolve_worker_metrics_bind(
+        args.metrics_bind,
+        std::env::var_os("UNBAK_METRICS_BIND").as_deref(),
+    )?;
+    run_worker_with_options(
+        args,
+        env_max_memory,
+        metrics_bind,
+        None,
+        cancel,
+        max_idle_polls,
+    )
+    .await
+}
+
+#[cfg(test)]
+async fn run_worker_with_env_max_memory(
+    args: WorkerArgs,
+    env_max_memory_limit_bytes: Option<OsString>,
+    cancel: CancellationToken,
+    max_idle_polls: Option<usize>,
+) -> anyhow::Result<usize> {
+    run_worker_with_options(
+        args,
+        env_max_memory_limit_bytes,
+        None,
+        None,
+        cancel,
+        max_idle_polls,
+    )
+    .await
+}
+
+async fn run_worker_with_options(
+    args: WorkerArgs,
+    env_max_memory_limit_bytes: Option<OsString>,
+    metrics_bind: Option<SocketAddr>,
+    bound_metrics_tx: Option<tokio::sync::oneshot::Sender<SocketAddr>>,
+    cancel: CancellationToken,
+    max_idle_polls: Option<usize>,
+) -> anyhow::Result<usize> {
+    let max_byte_budget_bytes = resolve_and_validate_memory_limits(
+        args.memory_limit_bytes,
+        args.max_memory_limit_bytes,
+        env_max_memory_limit_bytes,
+    )?;
     let probe_policy = args.probe_policy();
     let client = match (args.token_file, args.username, args.password_file) {
         (Some(token_file), None, None) => {
@@ -126,6 +298,7 @@ async fn run_worker(
     };
     let mut cfg = WorkerConfig::new(args.worker_id.clone());
     cfg.byte_budget_bytes = args.memory_limit_bytes;
+    cfg.max_byte_budget_bytes = max_byte_budget_bytes;
     cfg.poll_interval = Duration::from_millis(args.poll_interval_ms);
     cfg.heartbeat_interval = args.heartbeat_interval_ms.map(Duration::from_millis);
     cfg.allowed_backup_dir = args.allowed_backup_dir;
@@ -137,13 +310,26 @@ async fn run_worker(
             "DEV-ONLY: --allow-loopback-probes is enabled; worker-side probes may target loopback addresses (127.0.0.0/8, ::1, localhost). Never enable this flag in production."
         );
     }
-    let runner = WorkerRunner::new(cfg)?;
+    let metrics = WorkerMetrics::new();
+    let runner = WorkerRunner::new(cfg)?.with_metrics(metrics.clone());
+
+    let metrics_cancel = cancel.child_token();
+    let metrics_handle = if let Some(addr) = metrics_bind {
+        let (local_addr, handle) =
+            spawn_worker_metrics_listener(addr, metrics, metrics_cancel.clone()).await?;
+        if let Some(tx) = bound_metrics_tx {
+            let _ = tx.send(local_addr);
+        }
+        Some(handle)
+    } else {
+        None
+    };
 
     tracing::info!(
         worker_id = %args.worker_id,
         "unbak-worker starting discovery and partition lease loop"
     );
-    let completed = runner
+    let loop_result = runner
         .run_lease_loop_with_checkpoints(
             &client,
             None,
@@ -171,7 +357,21 @@ async fn run_worker(
                 Ok((manifest, Vec::new()))
             },
         )
-        .await?;
+        .await;
+
+    metrics_cancel.cancel();
+    if let Some(handle) = metrics_handle {
+        match handle.await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "worker Prometheus metrics listener exited with error");
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "worker Prometheus metrics listener task join failed");
+            }
+        }
+    }
+    let completed = loop_result?;
 
     tracing::info!(completed_items = completed, "unbak-worker stopped cleanly");
     Ok(completed)
@@ -723,5 +923,424 @@ mod tests {
         .expect("parse heartbeat interval flag");
         assert_eq!(hb_args.heartbeat_interval_ms, Some(2000));
         assert_eq!(default_args.heartbeat_interval_ms, None);
+    }
+
+    #[test]
+    fn max_memory_limit_bytes_flag_env_fallback_and_validation() {
+        let default_bytes = 64 * 1024 * 1024;
+        let cap_512_mib = 512 * 1024 * 1024;
+
+        // CLI flag parses cleanly.
+        let args = WorkerArgs::try_parse_from([
+            "unbak-worker",
+            "--token-file",
+            "/tmp/worker.tok",
+            "--max-memory-limit-bytes",
+            "536870912",
+        ])
+        .expect("parse --max-memory-limit-bytes");
+        assert_eq!(args.max_memory_limit_bytes, Some(cap_512_mib));
+
+        // Env fallback works when CLI flag is omitted; blank env is ignored.
+        assert_eq!(
+            resolve_and_validate_memory_limits(
+                default_bytes,
+                None,
+                Some(OsString::from("536870912"))
+            )
+            .expect("valid env ceiling"),
+            Some(cap_512_mib)
+        );
+        assert_eq!(
+            resolve_and_validate_memory_limits(default_bytes, None, Some(OsString::from("   ")))
+                .expect("blank env treated as unset"),
+            None
+        );
+
+        // CLI flag overrides env var.
+        assert_eq!(
+            resolve_and_validate_memory_limits(
+                default_bytes,
+                Some(128 * 1024 * 1024),
+                Some(OsString::from("536870912")),
+            )
+            .expect("cli overrides env"),
+            Some(128 * 1024 * 1024)
+        );
+
+        // Ceiling below default byte_budget_bytes fails with a clear error.
+        let below_err =
+            resolve_and_validate_memory_limits(default_bytes, Some(32 * 1024 * 1024), None)
+                .expect_err("ceiling below default must fail");
+        assert!(
+            below_err.to_string().contains("--max-memory-limit-bytes")
+                && below_err.to_string().contains("--memory-limit-bytes"),
+            "unexpected error: {below_err}"
+        );
+
+        // Ceiling above MAX_BUDGET_CAPACITY fails with a clear error.
+        let above_err = resolve_and_validate_memory_limits(
+            default_bytes,
+            Some(MAX_BUDGET_CAPACITY.saturating_add(1)),
+            None,
+        )
+        .expect_err("ceiling above MAX_BUDGET_CAPACITY must fail");
+        assert!(
+            above_err.to_string().contains("MAX_BUDGET_CAPACITY"),
+            "unexpected error: {above_err}"
+        );
+
+        // Non-numeric env var fails closed with env var name.
+        let bad_env = resolve_and_validate_memory_limits(
+            default_bytes,
+            None,
+            Some(OsString::from("not-a-number")),
+        )
+        .expect_err("non-numeric env must fail");
+        assert!(
+            bad_env
+                .to_string()
+                .contains(UNBAK_WORKER_MAX_MEMORY_LIMIT_BYTES_ENV),
+            "unexpected error: {bad_env}"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_worker_with_max_memory_limit_bytes_reports_telemetry_and_allows_512_mib_run() {
+        let tmp_dir = std::env::temp_dir().join(format!("unbak-worker-memcap-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+        let token_path = tmp_dir.join("worker.tok");
+        std::fs::write(&token_path, "synthetic_worker_memcap_token\n").expect("write token");
+
+        let cap_512_mib: usize = 512 * 1024 * 1024;
+        let default_64_mib: usize = 64 * 1024 * 1024;
+
+        let row_id = Uuid::new_v4();
+        let part = RunPartition {
+            id: row_id,
+            run_id: Uuid::new_v4(),
+            partition_id: "part-memcap-1".to_owned(),
+            table_schema: "dbo".to_owned(),
+            table_name: "patients".to_owned(),
+            spec: serde_json::json!({}),
+            status: PartitionStatus::Leased,
+            lease_owner: Some("w-memcap".to_owned()),
+            lease_expires_at: None,
+            next_attempt_at: None,
+            attempts: 1,
+            max_attempts: 3,
+            checkpoint: None,
+            write_manifest: None,
+            error_kind: None,
+            error_detail: None,
+            failure_origin: None,
+            error_category: None,
+            started_at: None,
+            finished_at: None,
+            wave_index: None,
+            attempt_history: Vec::new(),
+            memory_limit_bytes: Some(cap_512_mib as u64),
+        };
+        let mut done_part = part.clone();
+        done_part.status = PartitionStatus::Completed;
+
+        let captured_lease_bodies = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let captured_for_server = Arc::clone(&captured_lease_bodies);
+        let responses = Arc::new(Mutex::new(VecDeque::from(vec![
+            http_json(
+                &serde_json::to_string(&serde_json::json!({
+                    "kind": "partition",
+                    "partition": part.clone(),
+                }))
+                .expect("json"),
+            ),
+            http_json(&serde_json::to_string(&done_part).expect("json")),
+            http_json(r#"{"kind":"none"}"#),
+        ])));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server_task = tokio::spawn(async move {
+            loop {
+                if responses.lock().expect("lock").is_empty() {
+                    break;
+                }
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains("POST /api/worker/work/lease ")
+                    && let Some((_, body)) = req.split_once("\r\n\r\n")
+                    && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body.trim())
+                {
+                    captured_for_server.lock().expect("lock").push(parsed);
+                }
+                let resp = if req.contains("POST /api/worker/partitions/") && req.contains("/logs ")
+                {
+                    http_json(r#"{"accepted":0,"truncated":false,"total_retained":0}"#)
+                } else {
+                    let Some(next) = responses.lock().expect("lock").pop_front() else {
+                        break;
+                    };
+                    next
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let args = WorkerArgs::try_parse_from([
+            "unbak-worker",
+            "--server-url",
+            &format!("http://{addr}"),
+            "--worker-id",
+            "w-memcap",
+            "--token-file",
+            token_path.to_str().expect("str"),
+            "--memory-limit-bytes",
+            &default_64_mib.to_string(),
+            "--max-memory-limit-bytes",
+            &cap_512_mib.to_string(),
+            "--poll-interval-ms",
+            "5",
+        ])
+        .expect("parse args");
+
+        let completed =
+            run_worker_with_env_max_memory(args, None, CancellationToken::new(), Some(1))
+                .await
+                .expect("run_worker with 512 MiB ceiling");
+        assert_eq!(completed, 1);
+        server_task.await.expect("server join");
+
+        let bodies = captured_lease_bodies.lock().expect("lock");
+        assert!(
+            !bodies.is_empty(),
+            "expected at least one captured work lease request"
+        );
+        assert_eq!(
+            bodies[0]["default_memory_limit_bytes"].as_u64(),
+            Some(default_64_mib as u64)
+        );
+        assert_eq!(
+            bodies[0]["effective_memory_ceiling_bytes"].as_u64(),
+            Some(cap_512_mib as u64)
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn worker_metrics_bind_flag_and_env_fallback() {
+        assert_eq!(resolve_worker_metrics_bind(None, None).expect("none"), None);
+        assert_eq!(
+            resolve_worker_metrics_bind(None, Some(std::ffi::OsStr::new("  "))).expect("blank"),
+            None
+        );
+        let env_addr: SocketAddr = "127.0.0.1:9464".parse().expect("addr");
+        assert_eq!(
+            resolve_worker_metrics_bind(None, Some(std::ffi::OsStr::new("127.0.0.1:9464")))
+                .expect("env"),
+            Some(env_addr)
+        );
+        let cli_addr: SocketAddr = "127.0.0.1:9466".parse().expect("cli");
+        assert_eq!(
+            resolve_worker_metrics_bind(
+                Some(cli_addr),
+                Some(std::ffi::OsStr::new("127.0.0.1:9464"))
+            )
+            .expect("cli precedence"),
+            Some(cli_addr)
+        );
+        assert!(
+            resolve_worker_metrics_bind(None, Some(std::ffi::OsStr::new("not-an-addr"))).is_err()
+        );
+
+        let parsed = WorkerArgs::try_parse_from([
+            "unbak-worker",
+            "--token-file",
+            "/tmp/worker.tok",
+            "--metrics-bind",
+            "127.0.0.1:9464",
+        ])
+        .expect("parse --metrics-bind");
+        assert_eq!(parsed.metrics_bind, Some(env_addr));
+    }
+
+    #[tokio::test]
+    async fn worker_metrics_listener_serves_partition_and_budget_metrics() {
+        let tmp_dir = std::env::temp_dir().join(format!("unbak-worker-metrics-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+        let token_path = tmp_dir.join("worker.tok");
+        std::fs::write(&token_path, "synthetic_worker_metrics_token\n").expect("write token");
+
+        let row_id = Uuid::new_v4();
+        let part = RunPartition {
+            id: row_id,
+            run_id: Uuid::new_v4(),
+            partition_id: "part-metrics-1".to_owned(),
+            table_schema: "dbo".to_owned(),
+            table_name: "patients".to_owned(),
+            spec: serde_json::json!({}),
+            status: PartitionStatus::Leased,
+            lease_owner: Some("w-metrics".to_owned()),
+            lease_expires_at: None,
+            next_attempt_at: None,
+            attempts: 1,
+            max_attempts: 3,
+            checkpoint: None,
+            write_manifest: None,
+            error_kind: None,
+            error_detail: None,
+            failure_origin: None,
+            error_category: None,
+            started_at: None,
+            finished_at: None,
+            wave_index: None,
+            attempt_history: Vec::new(),
+            memory_limit_bytes: None,
+        };
+        let mut done_part = part.clone();
+        done_part.status = PartitionStatus::Completed;
+
+        let responses = Arc::new(Mutex::new(VecDeque::from(vec![
+            http_json(
+                &serde_json::to_string(&serde_json::json!({
+                    "kind": "partition",
+                    "partition": part.clone(),
+                }))
+                .expect("json"),
+            ),
+            http_json(&serde_json::to_string(&done_part).expect("json")),
+        ])));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let cp_addr = listener.local_addr().expect("addr");
+        let cp_cancel = CancellationToken::new();
+        let cp_cancel_task = cp_cancel.clone();
+        let server_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = cp_cancel_task.cancelled() => break,
+                    accepted = listener.accept() => {
+                        let Ok((mut sock, _)) = accepted else {
+                            break;
+                        };
+                        let mut buf = vec![0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let resp = if req.contains("POST /api/worker/partitions/") && req.contains("/logs ") {
+                            http_json(r#"{"accepted":0,"truncated":false,"total_retained":0}"#)
+                        } else if let Some(next) = responses.lock().expect("lock").pop_front() {
+                            next
+                        } else {
+                            http_json(r#"{"kind":"none"}"#)
+                        };
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.shutdown().await;
+                    }
+                }
+            }
+        });
+
+        let args = WorkerArgs::try_parse_from([
+            "unbak-worker",
+            "--server-url",
+            &format!("http://{cp_addr}"),
+            "--worker-id",
+            "w-metrics",
+            "--token-file",
+            token_path.to_str().expect("str"),
+            "--memory-limit-bytes",
+            "1048576",
+            "--poll-interval-ms",
+            "20",
+            "--metrics-bind",
+            "127.0.0.1:0",
+        ])
+        .expect("parse args");
+        let metrics_bind = args.metrics_bind;
+        let cancel = CancellationToken::new();
+        let (bound_tx, bound_rx) = tokio::sync::oneshot::channel();
+        let worker_cancel = cancel.clone();
+        let scrape_cancel = cancel.clone();
+        let cp_cancel_scrape = cp_cancel.clone();
+
+        let worker_fut = run_worker_with_options(
+            args,
+            None,
+            metrics_bind,
+            Some(bound_tx),
+            worker_cancel,
+            None,
+        );
+        let scrape_fut = async move {
+            let metrics_addr = bound_rx.await.expect("receive bound metrics addr");
+            let http = reqwest::Client::new();
+
+            // Poll /metrics until the leased partition completes.
+            let mut last_body = String::new();
+            let mut saw_completed = false;
+            for _ in 0..50 {
+                let resp = http
+                    .get(format!("http://{metrics_addr}/metrics"))
+                    .send()
+                    .await
+                    .expect("GET /metrics");
+                assert_eq!(resp.status(), reqwest::StatusCode::OK);
+                let ct = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                assert_eq!(ct, unbak_worker::PROMETHEUS_CONTENT_TYPE);
+                last_body = resp.text().await.expect("metrics text");
+                if last_body.contains("unbak_worker_partitions_completed_total 1") {
+                    saw_completed = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(
+                saw_completed,
+                "expected completed partition metric in:\n{last_body}"
+            );
+            assert!(
+                last_body.contains("unbak_worker_partitions_leased_total 1"),
+                "expected leased partition counter in:\n{last_body}"
+            );
+            assert!(
+                last_body.contains("unbak_worker_partitions_failed_total 0"),
+                "expected failed partition counter in:\n{last_body}"
+            );
+            assert!(
+                last_body.contains("unbak_worker_poll_iterations_total "),
+                "expected poll iterations counter in:\n{last_body}"
+            );
+            assert!(
+                last_body.contains("unbak_worker_byte_budget_capacity_bytes 1048576"),
+                "expected byte budget capacity gauge in:\n{last_body}"
+            );
+            assert!(
+                last_body.contains("unbak_worker_byte_budget_in_use_bytes 0"),
+                "expected byte budget in-use gauge in:\n{last_body}"
+            );
+            assert!(
+                last_body.contains("unbak_worker_build_info{version=\""),
+                "expected worker build info in:\n{last_body}"
+            );
+
+            scrape_cancel.cancel();
+            cp_cancel_scrape.cancel();
+        };
+
+        let (worker_res, ()) = tokio::join!(worker_fut, scrape_fut);
+        let completed = worker_res.expect("worker exit cleanly");
+        assert_eq!(completed, 1);
+        server_task.await.expect("join mock control plane");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

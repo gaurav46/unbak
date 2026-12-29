@@ -10,6 +10,10 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+test-support = []
+
 [dependencies]
 arrow-array.workspace = true
 arrow-schema.workspace = true
@@ -27,6 +31,7 @@ unbak-types.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+sink-iceberg = { path = ".", features = ["test-support"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 tokio-util.workspace = true
 unbak-testkit.workspace = true
