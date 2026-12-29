@@ -643,7 +643,14 @@ impl DeidTransform {
                 encoded,
             )?;
         }
-        self.profile_continuous_batch(&filtered, &filtered_index)?;
+        Self::profile_continuous_batch(
+            &mut self.continuous_profilers,
+            &filtered,
+            &filtered_index,
+            &mut encoded_partitions_cache,
+            #[cfg(test)]
+            &mut stats,
+        )?;
         self.profile_event_timestamps_batch(&filtered, &filtered_index)?;
 
         #[cfg(test)]
@@ -653,12 +660,14 @@ impl DeidTransform {
         Ok(())
     }
 
-    fn profile_continuous_batch(
-        &mut self,
+    fn profile_continuous_batch<'a>(
+        continuous_profilers: &'a mut BTreeMap<String, RegisteredContinuousProfiler>,
         filtered: &RecordBatch,
         filtered_index: &HashMap<&str, usize>,
+        encoded_partitions_cache: &mut HashMap<&'a [String], EncodedPartitionKeys>,
+        #[cfg(test)] stats: &mut BatchDeidStats,
     ) -> Result<()> {
-        for entry in self.continuous_profilers.values_mut() {
+        for entry in continuous_profilers.values_mut() {
             let mut target_arrays: Vec<&dyn Array> = Vec::with_capacity(entry.meta.columns.len());
             for col_name in &entry.meta.columns {
                 let col_idx = filtered_index
@@ -669,20 +678,47 @@ impl DeidTransform {
                     })?;
                 target_arrays.push(filtered.column(col_idx).as_ref());
             }
-            let mut partition_arrays: Vec<&dyn Array> =
-                Vec::with_capacity(entry.meta.partition_by.len());
-            for part_col in &entry.meta.partition_by {
-                let part_idx = filtered_index
-                    .get(part_col.as_str())
-                    .copied()
-                    .ok_or_else(|| DeidError::MissingColumn {
-                        column: part_col.clone(),
-                    })?;
-                partition_arrays.push(filtered.column(part_idx).as_ref());
+            if entry.meta.partition_by.is_empty() {
+                entry
+                    .profiler
+                    .observe_arrays_with_partitions(&target_arrays, &[])?;
+                continue;
             }
+            let encoded = match encoded_partitions_cache.entry(entry.meta.partition_by.as_slice()) {
+                std::collections::hash_map::Entry::Occupied(occ) => occ.into_mut(),
+                std::collections::hash_map::Entry::Vacant(vac) => {
+                    let mut partition_arrays: Vec<&dyn Array> =
+                        Vec::with_capacity(entry.meta.partition_by.len());
+                    for part_col in &entry.meta.partition_by {
+                        let part_idx =
+                            filtered_index
+                                .get(part_col.as_str())
+                                .copied()
+                                .ok_or_else(|| DeidError::MissingColumn {
+                                    column: part_col.clone(),
+                                })?;
+                        partition_arrays.push(filtered.column(part_idx).as_ref());
+                    }
+                    let col_label = entry
+                        .meta
+                        .columns
+                        .first()
+                        .map_or("<continuous>", String::as_str);
+                    let encoded = EncodedPartitionKeys::encode(
+                        col_label,
+                        &partition_arrays,
+                        filtered.num_rows(),
+                    )?;
+                    #[cfg(test)]
+                    {
+                        stats.partition_key_encodes += 1;
+                    }
+                    vac.insert(encoded)
+                }
+            };
             entry
                 .profiler
-                .observe_arrays_with_partitions(&target_arrays, &partition_arrays)?;
+                .observe_arrays_with_encoded_partitions(&target_arrays, encoded)?;
         }
         Ok(())
     }
@@ -10019,5 +10055,200 @@ mod tests {
                 format!("{band}-{}", out_dept.value(row))
             );
         }
+    }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn partitioned_continuous_and_categorical_share_encoded_partitions_cache() {
+        use arrow_array::Float64Array;
+        use unbak_policy::FiniteF64;
+
+        let table = TableId::new("dbo", "SharedPartitionCache");
+        let meta = TableMeta {
+            id: table.clone(),
+            columns: vec![
+                col_meta(0, "region", LogicalType::Utf8, false),
+                col_meta(1, "dept", LogicalType::Utf8, false),
+                col_meta(2, "cat_a", LogicalType::Utf8, true),
+                col_meta(3, "salary", LogicalType::Float64, true),
+                col_meta(4, "bonus", LogicalType::Float64, true),
+                col_meta(5, "age", LogicalType::Int64, true),
+                col_meta(6, "score", LogicalType::Float64, true),
+            ],
+            primary_key: Vec::new(),
+            foreign_keys: Vec::new(),
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+        let spec = PolicySpec {
+            subsetting: None,
+            virtual_foreign_keys: Vec::new(),
+            id: "shared-continuous-categorical-cache".into(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                mode: TableMode::DeIdentify,
+                table,
+                columns: vec![
+                    ColumnPolicy::new("region", ColumnRule::Keep),
+                    ColumnPolicy::new("dept", ColumnRule::Keep),
+                    ColumnPolicy::new(
+                        "cat_a",
+                        ColumnRule::Categorical {
+                            max_categories: Some(64),
+                            consistent: false,
+                            key_ref: None,
+                            consistent_with: None,
+                            partition_by: vec!["region".into(), "dept".into()],
+                            max_partitions: Some(32),
+                            differential_privacy: false,
+                            dp_epsilon: None,
+                            dp_min_category_count: None,
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "salary",
+                        ColumnRule::Continuous {
+                            link_group: Some("comp".into()),
+                            partition_by: vec!["region".into(), "dept".into()],
+                            max_partitions: Some(32),
+                            min: Some(FiniteF64::new(0.0).unwrap()),
+                            max: Some(FiniteF64::new(500_000.0).unwrap()),
+                            differential_privacy: false,
+                            epsilon: None,
+                            min_partition_size: None,
+                            consistent: false,
+                            key_ref: None,
+                            consistent_with: None,
+                            preserve_nulls: true,
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "bonus",
+                        ColumnRule::Continuous {
+                            link_group: Some("comp".into()),
+                            partition_by: vec!["region".into(), "dept".into()],
+                            max_partitions: Some(32),
+                            min: Some(FiniteF64::new(0.0).unwrap()),
+                            max: Some(FiniteF64::new(100_000.0).unwrap()),
+                            differential_privacy: false,
+                            epsilon: None,
+                            min_partition_size: None,
+                            consistent: false,
+                            key_ref: None,
+                            consistent_with: None,
+                            preserve_nulls: true,
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "age",
+                        ColumnRule::Continuous {
+                            link_group: None,
+                            partition_by: vec!["region".into(), "dept".into()],
+                            max_partitions: Some(32),
+                            min: Some(FiniteF64::new(18.0).unwrap()),
+                            max: Some(FiniteF64::new(100.0).unwrap()),
+                            differential_privacy: false,
+                            epsilon: None,
+                            min_partition_size: None,
+                            consistent: false,
+                            key_ref: None,
+                            consistent_with: None,
+                            preserve_nulls: true,
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "score",
+                        ColumnRule::Continuous {
+                            link_group: None,
+                            partition_by: vec!["region".into()],
+                            max_partitions: Some(32),
+                            min: Some(FiniteF64::new(0.0).unwrap()),
+                            max: Some(FiniteF64::new(100.0).unwrap()),
+                            differential_privacy: false,
+                            epsilon: None,
+                            min_partition_size: None,
+                            consistent: false,
+                            key_ref: None,
+                            consistent_with: None,
+                            preserve_nulls: true,
+                        },
+                    ),
+                ],
+                row_rules: Vec::new(),
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+                incremental: None,
+            }],
+        };
+
+        let cls = BTreeMap::from([
+            ("region".to_owned(), ClassificationLabel::Public),
+            ("dept".to_owned(), ClassificationLabel::Public),
+            ("cat_a".to_owned(), ClassificationLabel::PhiQuasi),
+            ("salary".to_owned(), ClassificationLabel::PhiQuasi),
+            ("bonus".to_owned(), ClassificationLabel::PhiQuasi),
+            ("age".to_owned(), ClassificationLabel::PhiQuasi),
+            ("score".to_owned(), ClassificationLabel::PhiQuasi),
+        ]);
+        let table_plan = PolicyCompiler::compile(&spec, &meta, &cls).expect("compile");
+        let keys = test_keys().await;
+        let mut transform = DeidTransform::from_plan(table_plan, &keys).await.unwrap();
+
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("region", DataType::Utf8, false),
+                Field::new("dept", DataType::Utf8, false),
+                Field::new("cat_a", DataType::Utf8, true),
+                Field::new("salary", DataType::Float64, true),
+                Field::new("bonus", DataType::Float64, true),
+                Field::new("age", DataType::Int64, true),
+                Field::new("score", DataType::Float64, true),
+            ])),
+            vec![
+                Arc::new(StringArray::from(vec!["East", "East", "West", "West"])),
+                Arc::new(StringArray::from(vec!["Cardio", "Cardio", "Onc", "Onc"])),
+                Arc::new(StringArray::from(vec![
+                    Some("A1"),
+                    Some("A2"),
+                    Some("A3"),
+                    None,
+                ])),
+                Arc::new(Float64Array::from(vec![
+                    Some(100_000.0),
+                    Some(120_000.0),
+                    Some(90_000.0),
+                    None,
+                ])),
+                Arc::new(Float64Array::from(vec![
+                    Some(10_000.0),
+                    Some(12_000.0),
+                    Some(9_000.0),
+                    None,
+                ])),
+                Arc::new(Int64Array::from(vec![Some(30), Some(40), None, Some(50)])),
+                Arc::new(Float64Array::from(vec![
+                    Some(80.0),
+                    Some(90.0),
+                    Some(70.0),
+                    Some(60.0),
+                ])),
+            ],
+        )
+        .unwrap();
+
+        let pass1_stats = transform.profile_batch_with_stats(&batch).expect("profile");
+        assert_eq!(
+            pass1_stats.partition_key_encodes, 2,
+            "Pass 1 must encode once per unique partition_by tuple across both categorical and continuous profilers"
+        );
+        transform.finalize_profiles().expect("finalize");
+
+        let out = transform.apply(batch).expect("apply");
+        assert_eq!(out.num_rows(), 4);
+        assert!(out.column(3).is_null(3));
+        assert!(out.column(4).is_null(3));
+        assert!(out.column(5).is_null(2));
     }
 }

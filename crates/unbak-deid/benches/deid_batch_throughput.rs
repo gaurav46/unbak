@@ -25,7 +25,9 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Schema};
 use unbak_core::{ColumnMeta, TableId, TableMeta, Transform};
-use unbak_deid::{CategoricalProfiler, DeidTransform, EntityLinkMap};
+use unbak_deid::{
+    CategoricalProfiler, ContinuousProfiler, ContinuousProfilerConfig, DeidTransform, EntityLinkMap,
+};
 use unbak_keys::{EnvelopeKeyProvider, FileKekProvider};
 use unbak_policy::{
     AlgebraicNullPolicy, ClassificationLabel, ColumnPolicy, ColumnRule, CustomCategoryValue,
@@ -3664,6 +3666,360 @@ async fn run_algebraic_benches(keys: &EnvelopeKeyProvider) {
     bench_scenario("algebraic_multi_sibling_mixed_4096", &t_mixed, &batch);
 }
 
+fn build_continuous_batch(rows: usize, sparse_nulls: bool) -> (TableMeta, RecordBatch) {
+    let table_id = TableId::new("dbo", "continuous_bench");
+    let meta = TableMeta {
+        id: table_id,
+        columns: vec![
+            col_meta(0, "patient_id", LogicalType::Int64, true),
+            col_meta(1, "region", LogicalType::Utf8, false),
+            col_meta(2, "dept", LogicalType::Utf8, false),
+            col_meta(3, "category", LogicalType::Utf8, true),
+            col_meta(4, "salary", LogicalType::Float64, true),
+            col_meta(5, "bonus", LogicalType::Float64, true),
+            col_meta(6, "age", LogicalType::Int64, true),
+        ],
+        primary_key: vec!["patient_id".to_owned()],
+        foreign_keys: vec![],
+        estimated_rows: Some(rows as u64),
+        estimated_bytes: None,
+    };
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("patient_id", DataType::Int64, true),
+        Field::new("region", DataType::Utf8, false),
+        Field::new("dept", DataType::Utf8, false),
+        Field::new("category", DataType::Utf8, true),
+        Field::new("salary", DataType::Float64, true),
+        Field::new("bonus", DataType::Float64, true),
+        Field::new("age", DataType::Int64, true),
+    ]));
+
+    let regions = ["North", "South", "East", "West"];
+    let depts = ["Cardio", "Onc", "Ortho", "Neuro"];
+    let cats = ["A", "B", "C", "D", "E", "F"];
+
+    let patient_ids: Vec<Option<i64>> = (0..rows)
+        .map(|i| {
+            if i % 10 == 0 {
+                None
+            } else {
+                Some(i64::try_from(100_000 + i).expect("i64"))
+            }
+        })
+        .collect();
+    let region_vals: Vec<&str> = (0..rows).map(|i| regions[i % regions.len()]).collect();
+    let dept_vals: Vec<&str> = (0..rows).map(|i| depts[(i / 4) % depts.len()]).collect();
+    let cat_vals: Vec<Option<&str>> = (0..rows).map(|i| Some(cats[i % cats.len()])).collect();
+    let salary_vals: Vec<Option<f64>> = (0..rows)
+        .map(|i| {
+            if sparse_nulls && i % 10 != 0 {
+                None
+            } else {
+                Some(50_000.0 + (i % 500) as f64 * 125.0)
+            }
+        })
+        .collect();
+    let bonus_vals: Vec<Option<f64>> = (0..rows)
+        .map(|i| {
+            if sparse_nulls && i % 10 != 0 {
+                None
+            } else {
+                Some(5_000.0 + (i % 500) as f64 * 15.0)
+            }
+        })
+        .collect();
+    let age_vals: Vec<Option<i64>> = (0..rows)
+        .map(|i| {
+            if sparse_nulls && i % 10 != 0 {
+                None
+            } else {
+                Some(i64::try_from(22 + (i % 55)).expect("i64"))
+            }
+        })
+        .collect();
+
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(patient_ids)),
+            Arc::new(StringArray::from(region_vals)),
+            Arc::new(StringArray::from(dept_vals)),
+            Arc::new(StringArray::from(cat_vals)),
+            Arc::new(Float64Array::from(salary_vals)),
+            Arc::new(Float64Array::from(bonus_vals)),
+            Arc::new(Int64Array::from(age_vals)),
+        ],
+    )
+    .expect("continuous bench batch");
+
+    (meta, batch)
+}
+
+async fn build_continuous_transform(
+    meta: &TableMeta,
+    keys: &EnvelopeKeyProvider,
+    partitioned: bool,
+    consistent: bool,
+) -> DeidTransform {
+    let table_id = meta.id.clone();
+    let part_by = if partitioned {
+        vec!["region".to_owned(), "dept".to_owned()]
+    } else {
+        vec![]
+    };
+    let key_ref = if consistent {
+        Some(KEY_TOKENIZE.to_owned())
+    } else {
+        None
+    };
+
+    let policy = PolicySpec {
+        virtual_foreign_keys: Vec::new(),
+        subsetting: None,
+        id: format!("pol-bench-continuous-{partitioned}-{consistent}"),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![TablePolicy {
+            incremental: None,
+            mode: unbak_policy::TableMode::DeIdentify,
+            table: table_id.clone(),
+            columns: vec![
+                ColumnPolicy::new("patient_id", ColumnRule::Keep),
+                ColumnPolicy::new("region", ColumnRule::Keep),
+                ColumnPolicy::new("dept", ColumnRule::Keep),
+                ColumnPolicy::new(
+                    "category",
+                    ColumnRule::Categorical {
+                        max_categories: Some(64),
+                        consistent: false,
+                        key_ref: None,
+                        consistent_with: None,
+                        partition_by: part_by.clone(),
+                        max_partitions: Some(64),
+                        differential_privacy: false,
+                        dp_epsilon: None,
+                        dp_min_category_count: None,
+                    },
+                ),
+                ColumnPolicy::new(
+                    "salary",
+                    ColumnRule::Continuous {
+                        link_group: Some("comp".to_owned()),
+                        partition_by: part_by.clone(),
+                        max_partitions: Some(64),
+                        min: Some(FiniteF64::new(0.0).expect("finite")),
+                        max: Some(FiniteF64::new(500_000.0).expect("finite")),
+                        differential_privacy: false,
+                        epsilon: None,
+                        min_partition_size: None,
+                        consistent,
+                        key_ref: key_ref.clone(),
+                        consistent_with: None,
+                        preserve_nulls: true,
+                    },
+                ),
+                ColumnPolicy::new(
+                    "bonus",
+                    ColumnRule::Continuous {
+                        link_group: Some("comp".to_owned()),
+                        partition_by: part_by.clone(),
+                        max_partitions: Some(64),
+                        min: Some(FiniteF64::new(0.0).expect("finite")),
+                        max: Some(FiniteF64::new(100_000.0).expect("finite")),
+                        differential_privacy: false,
+                        epsilon: None,
+                        min_partition_size: None,
+                        consistent,
+                        key_ref: key_ref.clone(),
+                        consistent_with: None,
+                        preserve_nulls: true,
+                    },
+                ),
+                ColumnPolicy::new(
+                    "age",
+                    ColumnRule::Continuous {
+                        link_group: None,
+                        partition_by: part_by,
+                        max_partitions: Some(64),
+                        min: Some(FiniteF64::new(18.0).expect("finite")),
+                        max: Some(FiniteF64::new(100.0).expect("finite")),
+                        differential_privacy: false,
+                        epsilon: None,
+                        min_partition_size: None,
+                        consistent,
+                        key_ref,
+                        consistent_with: None,
+                        preserve_nulls: true,
+                    },
+                ),
+            ],
+            row_rules: vec![],
+            entity_binding: Some(EntityBinding {
+                table: table_id,
+                primary_entity: EntityType::Patient,
+                key_column: "patient_id".to_owned(),
+                link_entity: None,
+            }),
+            extra_entity_keys: BTreeMap::new(),
+        }],
+    };
+
+    let classifications: BTreeMap<String, ClassificationLabel> = meta
+        .columns
+        .iter()
+        .map(|c| (c.name.clone(), ClassificationLabel::Public))
+        .collect();
+
+    let plan = PolicyCompiler::compile(&policy, meta, &classifications)
+        .expect("compile continuous policy");
+    DeidTransform::from_plan(plan, keys)
+        .await
+        .expect("build continuous transform")
+}
+
+async fn bench_continuous_profile_batch_scenario(
+    name: &str,
+    meta: &TableMeta,
+    keys: &EnvelopeKeyProvider,
+    batch: &RecordBatch,
+    partitioned: bool,
+) {
+    let mut warmup_t = build_continuous_transform(meta, keys, partitioned, false).await;
+    for _ in 0..WARMUP_ITERS {
+        warmup_t.profile_batch(batch).expect("warmup profile");
+    }
+
+    let mut total_elapsed = std::time::Duration::ZERO;
+    for _ in 0..BENCH_ITERS {
+        let mut t = build_continuous_transform(meta, keys, partitioned, false).await;
+        let start = Instant::now();
+        t.profile_batch(batch).expect("bench profile");
+        total_elapsed += start.elapsed();
+        black_box(t);
+    }
+
+    let total_rows = (batch.num_rows() * BENCH_ITERS) as f64;
+    let ms_per_batch = (total_elapsed.as_secs_f64() * 1000.0) / BENCH_ITERS as f64;
+    let rows_per_sec = total_rows / total_elapsed.as_secs_f64();
+    println!("  {name:<42} | {ms_per_batch:7.3} ms/batch | {rows_per_sec:12.0} rows/sec");
+}
+
+fn bench_continuous_profiler_direct(name: &str, batch: &RecordBatch, partitioned: bool) {
+    let salary = batch.column(4).as_ref();
+    let bonus = batch.column(5).as_ref();
+    let region = batch.column(1).as_ref();
+    let dept = batch.column(2).as_ref();
+    let parts: Vec<&dyn arrow_array::Array> = if partitioned {
+        vec![region, dept]
+    } else {
+        vec![]
+    };
+
+    for _ in 0..WARMUP_ITERS {
+        let mut p = ContinuousProfiler::new(ContinuousProfilerConfig {
+            columns: vec!["salary".to_owned(), "bonus".to_owned()],
+            bounds: vec![(Some(0.0), Some(500_000.0)), (Some(0.0), Some(100_000.0))],
+            max_partitions: 64,
+            differential_privacy: false,
+            epsilon: 1.0,
+            min_partition_size: 25,
+        });
+        p.observe_arrays_with_partitions(&[salary, bonus], &parts)
+            .expect("warmup observe");
+        black_box(p);
+    }
+
+    let start = Instant::now();
+    for _ in 0..BENCH_ITERS {
+        let mut p = ContinuousProfiler::new(ContinuousProfilerConfig {
+            columns: vec!["salary".to_owned(), "bonus".to_owned()],
+            bounds: vec![(Some(0.0), Some(500_000.0)), (Some(0.0), Some(100_000.0))],
+            max_partitions: 64,
+            differential_privacy: false,
+            epsilon: 1.0,
+            min_partition_size: 25,
+        });
+        p.observe_arrays_with_partitions(&[salary, bonus], &parts)
+            .expect("bench observe");
+        black_box(p);
+    }
+    let elapsed = start.elapsed();
+    let total_rows = (batch.num_rows() * BENCH_ITERS) as f64;
+    let ms_per_batch = (elapsed.as_secs_f64() * 1000.0) / BENCH_ITERS as f64;
+    let rows_per_sec = total_rows / elapsed.as_secs_f64();
+    println!("  {name:<42} | {ms_per_batch:7.3} ms/batch | {rows_per_sec:12.0} rows/sec");
+}
+
+async fn run_continuous_benches(keys: &EnvelopeKeyProvider) {
+    let (meta_dense, batch_dense) = build_continuous_batch(ROWS_PER_BATCH, false);
+    let (meta_sparse, batch_sparse) = build_continuous_batch(ROWS_PER_BATCH, true);
+
+    bench_continuous_profiler_direct("continuous_pass1_direct_unpart_4096", &batch_dense, false);
+    bench_continuous_profiler_direct("continuous_pass1_direct_part_4096", &batch_dense, true);
+
+    bench_continuous_profile_batch_scenario(
+        "continuous_pass1_batch_unpart_4096",
+        &meta_dense,
+        keys,
+        &batch_dense,
+        false,
+    )
+    .await;
+    bench_continuous_profile_batch_scenario(
+        "continuous_pass1_batch_part_shared_4096",
+        &meta_dense,
+        keys,
+        &batch_dense,
+        true,
+    )
+    .await;
+
+    for (label, meta, batch, partitioned, consistent) in [
+        (
+            "continuous_pass2_unpart_unkeyed_4096",
+            &meta_dense,
+            &batch_dense,
+            false,
+            false,
+        ),
+        (
+            "continuous_pass2_unpart_keyed_4096",
+            &meta_dense,
+            &batch_dense,
+            false,
+            true,
+        ),
+        (
+            "continuous_pass2_part_keyed_4096",
+            &meta_dense,
+            &batch_dense,
+            true,
+            true,
+        ),
+        (
+            "continuous_pass2_sparse_null_keyed_4096",
+            &meta_sparse,
+            &batch_sparse,
+            false,
+            true,
+        ),
+        (
+            "continuous_pass2_sparse_null_unkeyed_4096",
+            &meta_sparse,
+            &batch_sparse,
+            false,
+            false,
+        ),
+    ] {
+        let mut t = build_continuous_transform(meta, keys, partitioned, consistent).await;
+        t.profile_batch(batch).expect("profile continuous");
+        t.finalize_profiles().expect("finalize continuous");
+        bench_scenario(label, &t, batch);
+    }
+}
+
 fn main() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -3898,5 +4254,8 @@ fn main() {
 
         // 16. Multi-sibling ColumnRule::Algebraic over Int64, Float64, and Decimal128 batches.
         run_algebraic_benches(&keys).await;
+
+        // 17. Continuous Pass 1 profiling and Pass 2 sampling (unpartitioned, partitioned, sparse-null).
+        run_continuous_benches(&keys).await;
     });
 }
