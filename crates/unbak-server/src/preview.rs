@@ -2320,6 +2320,19 @@ fn collect_continuous_group_inputs(
     params: &ContinuousPreviewParams<'_>,
     normalized_group: Option<&str>,
 ) -> ContinuousGroupInputs {
+    let build_trigger_array = || {
+        params.source_col_index.get(params.column).map_or_else(
+            || build_typed_array_best_effort(params.inputs, params.logical_type),
+            |&ci| {
+                build_nullable_numeric_array_for_continuous(
+                    params.filtered_rows,
+                    params.row_positions,
+                    ci,
+                    params.logical_type,
+                )
+            },
+        )
+    };
     let Some(group_name) = normalized_group else {
         return ContinuousGroupInputs {
             columns: vec![params.column.to_owned()],
@@ -2328,10 +2341,7 @@ fn collect_continuous_group_inputs(
                 params.bounds.1.map(FiniteF64::get),
             )],
             preserve_nulls: vec![params.preserve_nulls],
-            arrays: vec![build_nullable_numeric_array_for_continuous(
-                params.inputs,
-                params.logical_type,
-            )],
+            arrays: vec![build_trigger_array()],
         };
     };
 
@@ -2350,10 +2360,7 @@ fn collect_continuous_group_inputs(
                 params.bounds.1.map(FiniteF64::get),
             ));
             preserve_nulls.push(params.preserve_nulls);
-            arrays.push(build_nullable_numeric_array_for_continuous(
-                params.inputs,
-                params.logical_type,
-            ));
+            arrays.push(build_trigger_array());
             continue;
         }
         let active_override = params

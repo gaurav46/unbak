@@ -4484,7 +4484,6 @@ fn build_schemas() -> Value {
             "format_preserving": { "type": ["boolean", "null"] },
             "kind": { "oneOf": [ref_schema("FakeKind"), { "type": "null" }] },
             "link_group": { "type": ["string", "null"], "minLength": 1, "maxLength": 64 },
-            "email_domain": { "type": ["string", "null"], "minLength": 1, "maxLength": 253 },
             "max_days": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535 },
             "generalize_over_89": { "type": ["boolean", "null"] },
             "mode": { "oneOf": [ref_schema("GeneralizeMode"), { "type": "null" }] },
@@ -4557,6 +4556,10 @@ fn build_schemas() -> Value {
         .get_mut("properties")
         .and_then(Value::as_object_mut)
     {
+        props.insert(
+            "email_domain".to_owned(),
+            json!({ "type": ["string", "null"], "minLength": 1, "maxLength": 253 }),
+        );
         props.insert(
             "find".to_owned(),
             json!({ "type": ["string", "null"], "minLength": 1, "maxLength": 4096 }),

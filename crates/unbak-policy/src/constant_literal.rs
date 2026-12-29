@@ -567,9 +567,7 @@ fn parse_subsecond_nanos(frac: &str) -> std::result::Result<i64, String> {
 
 fn has_sub_microsecond_fraction(raw: &str) -> bool {
     let trimmed = raw.trim();
-    let without_tz = strip_iso_tz_offset(trimmed)
-        .map(|(body, _)| body)
-        .unwrap_or(trimmed);
+    let without_tz = strip_iso_tz_offset(trimmed).map_or(trimmed, |(body, _)| body);
     let Some((_, time_s)) = without_tz
         .split_once('T')
         .or_else(|| without_tz.split_once('t'))

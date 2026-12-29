@@ -1676,7 +1676,7 @@ describe('policyJson and policyDiff with transform_params', () => {
 
   it('supports random_timestamp labels, seeding, sanitization, summary, and validation', () => {
     expect(LEAF_COLUMN_ACTIONS).toContain('random_timestamp');
-    expect(formatColumnActionLabel('random_timestamp')).toBe('Random Timestamp');
+    expect(formatColumnActionLabel('random_timestamp')).toBe('Random timestamp');
 
     expect(actionSupportsKeyName('random_timestamp')).toBe(false);
     expect(actionSupportsKeyName('random_timestamp', { consistent: true })).toBe(true);
