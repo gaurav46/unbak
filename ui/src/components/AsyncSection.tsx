@@ -33,6 +33,10 @@ export interface AsyncSectionProps {
   errorContent?: ReactNode;
   /** Optional extra class names for the `QueryErrorBanner` wrapper. */
   errorClassName?: string;
+  /** Optional `data-testid` forwarded to `QueryErrorBanner`. */
+  errorTestId?: string;
+  /** Renders a slimmer `QueryErrorBanner` layout for nested sub-panels. */
+  errorCompact?: boolean;
   /** Empty-state view rendered when `!isLoading && !error && isEmpty`. */
   empty?: ReactNode;
   /** Loaded content rendered only when `!isLoading && !error && !isEmpty`. */
@@ -64,6 +68,8 @@ export function AsyncSection({
   errorFallback,
   errorContent,
   errorClassName,
+  errorTestId,
+  errorCompact = false,
   empty,
   children,
 }: AsyncSectionProps) {
@@ -126,6 +132,8 @@ export function AsyncSection({
           fallback={errorFallback}
           onRetry={onRetry}
           isRetrying={isRetrying}
+          compact={errorCompact}
+          testId={errorTestId}
         />
       </div>
     );

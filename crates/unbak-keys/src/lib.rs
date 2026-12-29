@@ -24,6 +24,7 @@
 
 pub mod envelope;
 pub mod error;
+pub mod external;
 pub mod kek;
 pub mod pqc;
 #[cfg(feature = "test-support")]
@@ -34,6 +35,12 @@ pub use envelope::{
     UnwrapBatch, WrapBatch, WrappedSecret,
 };
 pub use error::{KeyError, Result};
+pub use external::{
+    AwsSecretsManagerConfig, AwsSecretsManagerStore, AzureKeyVaultConfig, AzureKeyVaultStore,
+    ExternalBackendHealth, ExternalSecretStore, ExternalSecretStoreRegistry,
+    GcpSecretManagerConfig, GcpSecretManagerStore, HashiCorpVaultAuth, HashiCorpVaultConfig,
+    HashiCorpVaultStore, MAX_EXTERNAL_REF_LEN, SecretStorageBackend, validate_external_ref_syntax,
+};
 pub use kek::{
     DEFAULT_KEK_ID, FileKekProvider, KEK_LEN, KekMaterial, KekProvider, MAX_KEK_FILE_BYTES,
     UNBAK_KEK_FILE_ENV,
