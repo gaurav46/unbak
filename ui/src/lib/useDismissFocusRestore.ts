@@ -128,7 +128,7 @@ export function useListRemovalFocus({
   const fallbackRefsRef = useRef(fallbackRefs);
   const fallbackToMainContentRef = useRef(fallbackToMainContent);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     fallbackRefRef.current = fallbackRef;
     fallbackRefsRef.current = fallbackRefs;
     fallbackToMainContentRef.current = fallbackToMainContent;

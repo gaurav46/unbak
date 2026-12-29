@@ -179,9 +179,18 @@ impl WalPreflightReport {
             });
         }
         if !self.publication_exists {
+            let create_hint = match crate::query::quote_ident(publication_name) {
+                Ok(quoted_pub) => {
+                    format!("create it with `CREATE PUBLICATION {quoted_pub} FOR TABLE ...`")
+                }
+                Err(_) => {
+                    "create a valid publication with `CREATE PUBLICATION \"<name>\" FOR TABLE ...`"
+                        .to_owned()
+                }
+            };
             return Err(PgSourceError::WalPreflightFailed {
                 reason: format!(
-                    "PostgreSQL publication `{publication_name}` does not exist; create it with `CREATE PUBLICATION \"{publication_name}\" FOR TABLE ...`"
+                    "PostgreSQL publication `{publication_name}` does not exist; {create_hint}"
                 ),
             });
         }
