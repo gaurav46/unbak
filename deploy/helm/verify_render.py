@@ -46,6 +46,11 @@ OIDC_VALID_SETS = [
     "oidc.existingSecretName=unbak-oidc-client",
     "oidc.redirectUrl=https://unbak.example.com/api/auth/oidc/callback",
 ]
+VAULT_TOKEN_VALID_SETS = [
+    "externalSecretStores.hashicorpVault.enabled=true",
+    "externalSecretStores.hashicorpVault.addr=https://vault.security.svc:8200",
+    "externalSecretStores.hashicorpVault.existingTokenSecretName=unbak-vault-token",
+]
 MAX_BUDGET_CAPACITY = (1 << 32) - 1  # unbak_core::MAX_BUDGET_CAPACITY (u32::MAX)
 
 
@@ -640,6 +645,192 @@ def verify_fail_closed_guards() -> None:
         ["worker.auth.mode=static"],
         "Invalid worker.auth.mode",
     )
+    # OIDC Secret separation and required-secret guards (Risk R7)
+    render_chart_expect_failure(
+        [*OIDC_VALID_SETS, "oidc.existingSecretName=unbak-kek"],
+        "Risk R7 violation",
+    )
+    render_chart_expect_failure(
+        [*OIDC_VALID_SETS, "oidc.existingSecretName=unbak-postgres"],
+        "Risk R7",
+    )
+    render_chart_expect_failure(
+        [*OIDC_VALID_SETS, "oidc.existingSecretName=unbak-bootstrap-admin"],
+        "Risk R7",
+    )
+    render_chart_expect_failure(
+        [*OIDC_VALID_SETS, "oidc.existingSecretName=unbak-worker-auth"],
+        "Risk R7",
+    )
+    render_chart_expect_failure(
+        [*OIDC_VALID_SETS, "oidc.existingSecretName="],
+        "oidc.existingSecretName is required when oidc.enabled is true",
+    )
+    # HashiCorp Vault token Secret separation guards (Risk R7)
+    render_chart_expect_failure(
+        [
+            *VAULT_TOKEN_VALID_SETS,
+            "externalSecretStores.hashicorpVault.existingTokenSecretName=unbak-kek",
+        ],
+        "Risk R7 violation",
+    )
+    render_chart_expect_failure(
+        [
+            *VAULT_TOKEN_VALID_SETS,
+            "externalSecretStores.hashicorpVault.existingTokenSecretName=unbak-postgres",
+        ],
+        "Risk R7",
+    )
+    render_chart_expect_failure(
+        [
+            *VAULT_TOKEN_VALID_SETS,
+            "externalSecretStores.hashicorpVault.existingTokenSecretName=unbak-bootstrap-admin",
+        ],
+        "Risk R7",
+    )
+    render_chart_expect_failure(
+        [
+            *VAULT_TOKEN_VALID_SETS,
+            "externalSecretStores.hashicorpVault.existingTokenSecretName=unbak-worker-auth",
+        ],
+        "Risk R7",
+    )
+    render_chart_expect_failure(
+        [
+            *OIDC_VALID_SETS,
+            *VAULT_TOKEN_VALID_SETS,
+            "oidc.existingSecretName=unbak-shared-oidc-vault",
+            "externalSecretStores.hashicorpVault.existingTokenSecretName=unbak-shared-oidc-vault",
+        ],
+        "Risk R7",
+    )
+    # HashiCorp Vault tokenMountPath format and collision guards
+    render_chart_expect_failure(
+        [
+            *VAULT_TOKEN_VALID_SETS,
+            "externalSecretStores.hashicorpVault.tokenMountPath=",
+        ],
+        "externalSecretStores.hashicorpVault.tokenMountPath must not be empty",
+    )
+    render_chart_expect_failure(
+        [
+            *VAULT_TOKEN_VALID_SETS,
+            "externalSecretStores.hashicorpVault.tokenMountPath=run/secrets/unbak/vault/token",
+        ],
+        "Invalid externalSecretStores.hashicorpVault.tokenMountPath",
+    )
+    render_chart_expect_failure(
+        [
+            *VAULT_TOKEN_VALID_SETS,
+            "externalSecretStores.hashicorpVault.tokenMountPath=/run/secrets/unbak/vault/token/",
+        ],
+        "Invalid externalSecretStores.hashicorpVault.tokenMountPath",
+    )
+    render_chart_expect_failure(
+        [
+            *VAULT_TOKEN_VALID_SETS,
+            "externalSecretStores.hashicorpVault.tokenMountPath=/run/secrets/unbak/kek/token",
+        ],
+        "Secret mount path collision",
+    )
+    render_chart_expect_failure(
+        [
+            *VAULT_TOKEN_VALID_SETS,
+            "externalSecretStores.hashicorpVault.tokenMountPath=/run/secrets/unbak/worker/token",
+        ],
+        "Secret mount path collision",
+    )
+    render_chart_expect_failure(
+        [
+            *VAULT_TOKEN_VALID_SETS,
+            "externalSecretStores.hashicorpVault.tokenMountPath=/run/secrets/unbak/bootstrap-admin/token",
+        ],
+        "Secret mount path collision",
+    )
+    render_chart_expect_failure(
+        [
+            *VAULT_TOKEN_VALID_SETS,
+            "externalSecretStores.hashicorpVault.tokenMountPath=/run/secrets/unbak/token",
+        ],
+        "Secret mount path collision",
+    )
+    render_chart_expect_failure(
+        [
+            *VAULT_TOKEN_VALID_SETS,
+            "externalSecretStores.hashicorpVault.tokenMountPath=/run/secrets/unbak/kek/vault/token",
+        ],
+        "Secret mount path collision",
+    )
+
+
+def verify_oidc_and_vault_render() -> None:
+    docs = render_chart([*OIDC_VALID_SETS, *VAULT_TOKEN_VALID_SETS])
+
+    server = find_deployment(docs, "-server")
+    server_container = server["spec"]["template"]["spec"]["containers"][0]
+    server_env = {e["name"]: e for e in server_container.get("env", [])}
+    assert server_env["UNBAK_OIDC_ENABLED"]["value"] == "true"
+    assert (
+        server_env["UNBAK_OIDC_CLIENT_SECRET"]["valueFrom"]["secretKeyRef"]["name"]
+        == "unbak-oidc-client"
+    )
+    assert server_env["UNBAK_VAULT_TOKEN_FILE"]["value"] == "/run/secrets/unbak/vault/token"
+
+    server_mounts = {m["name"]: m for m in server_container["volumeMounts"]}
+    assert server_mounts["vault-token"]["mountPath"] == "/run/secrets/unbak/vault"
+    assert server_mounts["vault-token"]["readOnly"] is True
+    assert "subPath" not in server_mounts["vault-token"]
+    for other in ("kek", "bootstrap-admin"):
+        assert not paths_overlap(
+            server_mounts[other]["mountPath"], server_mounts["vault-token"]["mountPath"]
+        )
+    server_volumes = {v["name"]: v for v in server["spec"]["template"]["spec"]["volumes"]}
+    assert server_volumes["vault-token"]["secret"]["secretName"] == "unbak-vault-token"
+    assert server_volumes["vault-token"]["secret"]["defaultMode"] == 288
+    assert server_volumes["vault-token"]["secret"]["items"] == [{"key": "token", "path": "token"}]
+
+    worker = find_deployment(docs, "-worker")
+    worker_container = worker["spec"]["template"]["spec"]["containers"][0]
+    worker_env = {e["name"]: e for e in worker_container.get("env", [])}
+    assert worker_env["UNBAK_VAULT_TOKEN_FILE"]["value"] == "/run/secrets/unbak/vault/token"
+    worker_mounts = {m["name"]: m for m in worker_container["volumeMounts"]}
+    assert worker_mounts["vault-token"]["mountPath"] == "/run/secrets/unbak/vault"
+    assert worker_mounts["vault-token"]["readOnly"] is True
+    assert "subPath" not in worker_mounts["vault-token"]
+    for other in ("kek", "worker-auth"):
+        assert not paths_overlap(
+            worker_mounts[other]["mountPath"], worker_mounts["vault-token"]["mountPath"]
+        )
+    worker_volumes = {v["name"]: v for v in worker["spec"]["template"]["spec"]["volumes"]}
+    assert worker_volumes["vault-token"]["secret"]["secretName"] == "unbak-vault-token"
+
+    # Dormant disabled OIDC / Vault settings must not trigger secret or mount guards.
+    render_chart(
+        [
+            "oidc.enabled=false",
+            "oidc.existingSecretName=unbak-kek",
+            "externalSecretStores.hashicorpVault.enabled=false",
+            "externalSecretStores.hashicorpVault.existingTokenSecretName=unbak-kek",
+            "externalSecretStores.hashicorpVault.tokenMountPath=/run/secrets/unbak/kek/token",
+        ]
+    )
+
+    # Vault Kubernetes Auth (empty existingTokenSecretName) must skip tokenMountPath validation.
+    k8s_auth_docs = render_chart(
+        [
+            "externalSecretStores.hashicorpVault.enabled=true",
+            "externalSecretStores.hashicorpVault.addr=https://vault.security.svc:8200",
+            "externalSecretStores.hashicorpVault.kubernetesRole=unbak-role",
+            "externalSecretStores.hashicorpVault.existingTokenSecretName=",
+            "externalSecretStores.hashicorpVault.tokenMountPath=",
+        ]
+    )
+    k8s_server = find_deployment(k8s_auth_docs, "-server")
+    k8s_server_container = k8s_server["spec"]["template"]["spec"]["containers"][0]
+    k8s_server_env = {e["name"]: e.get("value") for e in k8s_server_container.get("env", [])}
+    assert k8s_server_env["UNBAK_VAULT_K8S_ROLE"] == "unbak-role"
+    assert "UNBAK_VAULT_TOKEN_FILE" not in k8s_server_env
+    assert "vault-token" not in {m["name"] for m in k8s_server_container["volumeMounts"]}
 
 
 def verify_network_policy_render() -> None:
@@ -1122,6 +1313,8 @@ def verify_helm_lint() -> None:
     run_helm_lint(
         BASE_VALID_SETS + ["server.bootstrap.worker.existingSecretName=unbak-bootstrap-worker"]
     )
+    # OIDC + HashiCorp Vault token lint check
+    run_helm_lint(BASE_VALID_SETS + OIDC_VALID_SETS + VAULT_TOKEN_VALID_SETS)
     # Default-enabled NetworkPolicy lint check (relies on values.yaml default networkPolicy.enabled=true)
     run_helm_lint(BASE_SECRET_SETS + DEFAULT_NETWORK_POLICY_PEER_SETS)
 
@@ -1138,6 +1331,7 @@ def main() -> int:
     verify_custom_overrides(server_flags, worker_flags)
     verify_private_probe_networks_render(server_flags, worker_flags)
     verify_aws_secrets_manager_render()
+    verify_oidc_and_vault_render()
     verify_fail_closed_guards()
     verify_network_policy_render()
     verify_network_policy_fail_closed_guards()

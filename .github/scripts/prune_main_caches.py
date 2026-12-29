@@ -126,10 +126,10 @@ def parse_iso_timestamp(value: str) -> datetime:
 def is_protected_cache_key(key: str) -> bool:
     """Return True if a cache key belongs to a protected long-lived cache class."""
     lowered = key.lower()
-    tokens = PROTECTED_KEY_TOKENS
     if key.startswith(RUST_NIGHTLY_BENCHMARKS_PREFIX):
-        tokens = tuple(token for token in PROTECTED_KEY_TOKENS if token != "nightly")
-    return any(token in lowered for token in tokens)
+        suffix = lowered[len(RUST_NIGHTLY_BENCHMARKS_PREFIX) :]
+        return any(token in suffix for token in PROTECTED_KEY_TOKENS)
+    return any(token in lowered for token in PROTECTED_KEY_TOKENS)
 
 
 def buildkit_index_scope(key: str) -> str | None:

@@ -201,7 +201,8 @@ Enforce server runtime guards while InMemoryStore is the active backend:
 
 {{/*
 Enforce Risk R7 blast-radius Secret-name separation across KEK, Postgres,
-worker auth, and server bootstrap Secrets at render time (ADR 0008 & Risk R7).
+worker auth, server bootstrap, OIDC, and HashiCorp Vault Secrets at render time
+(ADR 0008 & Risk R7).
 */}}
 {{- define "unbak.validateSecretNames" -}}
 {{- $secrets := list -}}
@@ -223,13 +224,19 @@ worker auth, and server bootstrap Secrets at render time (ADR 0008 & Risk R7).
 {{- if .Values.server.bootstrap.worker.existingSecretName -}}
   {{- $secrets = append $secrets (dict "path" "server.bootstrap.worker.existingSecretName" "name" .Values.server.bootstrap.worker.existingSecretName) -}}
 {{- end -}}
+{{- if and .Values.oidc .Values.oidc.enabled .Values.oidc.existingSecretName -}}
+  {{- $secrets = append $secrets (dict "path" "oidc.existingSecretName" "name" .Values.oidc.existingSecretName) -}}
+{{- end -}}
+{{- if and .Values.externalSecretStores .Values.externalSecretStores.hashicorpVault .Values.externalSecretStores.hashicorpVault.enabled .Values.externalSecretStores.hashicorpVault.existingTokenSecretName -}}
+  {{- $secrets = append $secrets (dict "path" "externalSecretStores.hashicorpVault.existingTokenSecretName" "name" .Values.externalSecretStores.hashicorpVault.existingTokenSecretName) -}}
+{{- end -}}
 {{- range $i, $a := $secrets -}}
   {{- range $j, $b := $secrets -}}
     {{- if and (lt $i $j) (eq $a.name $b.name) -}}
       {{- if or (eq $a.path "kek.existingSecretName") (eq $b.path "kek.existingSecretName") -}}
-        {{- fail (printf "Risk R7 violation: %s must not equal %s (keep KEK in a dedicated Secret separate from Postgres, bootstrap, and worker auth Secrets)" $a.path $b.path) -}}
+        {{- fail (printf "Risk R7 violation: %s must not equal %s (keep KEK in a dedicated Secret separate from Postgres, bootstrap, worker auth, OIDC, and Vault Secrets)" $a.path $b.path) -}}
       {{- else -}}
-        {{- fail (printf "Blast-radius violation (Risk R7): %s must not equal %s (keep Postgres, bootstrap, and worker auth credentials in separate Secrets)" $a.path $b.path) -}}
+        {{- fail (printf "Blast-radius violation (Risk R7): %s must not equal %s (keep Postgres, bootstrap, worker auth, OIDC, and Vault credentials in separate Secrets)" $a.path $b.path) -}}
       {{- end -}}
     {{- end -}}
   {{- end -}}
@@ -310,12 +317,22 @@ KEK, Postgres, worker auth, admin, and approver Secrets).
 {{- end }}
 
 {{/*
-Validate that all active Secret mount paths (kek, worker.auth, and any enabled
-server.bootstrap accounts) are absolute file paths (no trailing slash) and live
-in non-overlapping sibling directories. All Secrets are mounted read-only from
-their parent directory without subPath (preserving atomic kubelet secret
-rotation), so identical or nested parent directories cause kubelet mount
-failures at startup.
+Enforce dedicated OIDC client secret reference when oidc.enabled is true
+(independent of KEK, Postgres, worker auth, bootstrap, and Vault Secrets).
+*/}}
+{{- define "unbak.oidc.secretName" -}}
+{{- $secret := required "oidc.existingSecretName is required when oidc.enabled is true" .Values.oidc.existingSecretName -}}
+{{- include "unbak.validateSecretNames" . -}}
+{{- $secret }}
+{{- end }}
+
+{{/*
+Validate that all active Secret mount paths (kek, worker.auth, any enabled
+server.bootstrap accounts, and HashiCorp Vault token mounts) are absolute file
+paths (no trailing slash) and live in non-overlapping sibling directories. All
+Secrets are mounted read-only from their parent directory without subPath
+(preserving atomic kubelet secret rotation), so identical or nested parent
+directories cause kubelet mount failures at startup.
 */}}
 {{- define "unbak.validateSecretMountPaths" -}}
 {{- $mounts := list
@@ -330,6 +347,9 @@ failures at startup.
 {{- end -}}
 {{- if .Values.server.bootstrap.worker.existingSecretName -}}
   {{- $mounts = append $mounts (dict "key" "server.bootstrap.worker.mountPath" "path" (required "server.bootstrap.worker.mountPath must not be empty when server.bootstrap.worker.existingSecretName is set" .Values.server.bootstrap.worker.mountPath)) -}}
+{{- end -}}
+{{- if and .Values.externalSecretStores .Values.externalSecretStores.hashicorpVault .Values.externalSecretStores.hashicorpVault.enabled .Values.externalSecretStores.hashicorpVault.existingTokenSecretName -}}
+  {{- $mounts = append $mounts (dict "key" "externalSecretStores.hashicorpVault.tokenMountPath" "path" (required "externalSecretStores.hashicorpVault.tokenMountPath must not be empty when externalSecretStores.hashicorpVault.existingTokenSecretName is set" .Values.externalSecretStores.hashicorpVault.tokenMountPath)) -}}
 {{- end -}}
 {{- $dirs := list -}}
 {{- range $m := $mounts -}}
