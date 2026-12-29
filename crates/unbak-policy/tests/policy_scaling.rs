@@ -1,7 +1,6 @@
-//! Scaling and timing regression tests for multi-table policy compilation and wave scheduling.
+//! Scaling regression tests for multi-table policy compilation and wave scheduling.
 
 use std::collections::BTreeMap;
-use std::time::Instant;
 
 use unbak_core::{Catalog, ColumnMeta, ForeignKeyMeta, TableId, TableMeta};
 use unbak_policy::{
@@ -193,24 +192,19 @@ fn deep_fk_chain_200_and_1000_tables_compile_deterministically() {
 }
 
 #[test]
-fn scaling_timing_benchmark_200_1000_2000_tables() {
+fn scaling_200_1000_2000_tables_produces_expected_waves() {
     for &(label, with_fk_chain) in &[("flat", false), ("deep_fk_chain", true)] {
         for count in [200usize, 1_000, 2_000] {
             let (catalog, policy, classifications) = build_synthetic_catalog(count, with_fk_chain);
 
-            let start = Instant::now();
             let plan = PolicyCompiler::compile_policy_preview(&policy, &catalog, &classifications)
-                .expect("policy compilation should succeed");
-            let elapsed = start.elapsed();
+                .unwrap_or_else(|err| {
+                    panic!("policy compilation should succeed for {label} ({count}): {err}")
+                });
 
             let expected_waves = if with_fk_chain { count } else { 1 };
             assert_eq!(plan.waves.len(), expected_waves);
             assert_eq!(plan.tables.len(), count);
-            eprintln!(
-                "policy_scaling[{label}] tables={count} waves={} elapsed_ms={:.3}",
-                plan.waves.len(),
-                elapsed.as_secs_f64() * 1_000.0
-            );
         }
     }
 }
@@ -352,40 +346,17 @@ fn build_wide_high_edge_catalog(
 }
 
 #[test]
-fn wide_table_high_edge_scaling_benchmark() {
+fn wide_table_high_edge_scaling_produces_expected_waves() {
     const TABLES: usize = 200;
     const COLUMNS: u32 = 100;
     const PHYSICAL_FKS: u32 = 5;
     const VIRTUAL_FKS: u32 = 5;
-    const WARMUP_ITERS: usize = 2;
-    const MEASURED_ITERS: usize = 15;
 
     let (catalog, policy, classifications) =
         build_wide_high_edge_catalog(TABLES, COLUMNS, PHYSICAL_FKS, VIRTUAL_FKS);
 
-    for _ in 0..WARMUP_ITERS {
-        let plan = PolicyCompiler::compile_policy_preview(&policy, &catalog, &classifications)
-            .expect("warmup wide-table compilation should succeed");
-        assert_eq!(plan.tables.len(), TABLES);
-        assert_eq!(plan.waves.len(), TABLES);
-    }
-
-    let mut samples_ms = Vec::with_capacity(MEASURED_ITERS);
-    for _ in 0..MEASURED_ITERS {
-        let start = Instant::now();
-        let plan = PolicyCompiler::compile_policy_preview(&policy, &catalog, &classifications)
-            .expect("wide-table compilation should succeed");
-        let elapsed_ms = start.elapsed().as_secs_f64() * 1_000.0;
-        assert_eq!(plan.tables.len(), TABLES);
-        assert_eq!(plan.waves.len(), TABLES);
-        samples_ms.push(elapsed_ms);
-    }
-
-    samples_ms.sort_by(f64::total_cmp);
-    let median_ms = samples_ms[samples_ms.len() / 2];
-    eprintln!(
-        "policy_scaling[wide_high_edge] tables={TABLES} cols={COLUMNS} phys_fks={PHYSICAL_FKS} virt_fks={VIRTUAL_FKS} iters={MEASURED_ITERS} median_ms={median_ms:.3} min_ms={:.3} max_ms={:.3}",
-        samples_ms[0],
-        samples_ms[samples_ms.len() - 1]
-    );
+    let plan = PolicyCompiler::compile_policy_preview(&policy, &catalog, &classifications)
+        .expect("wide-table compilation should succeed");
+    assert_eq!(plan.tables.len(), TABLES);
+    assert_eq!(plan.waves.len(), TABLES);
 }

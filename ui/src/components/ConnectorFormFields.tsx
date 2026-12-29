@@ -1511,7 +1511,7 @@ export function ConnectionStructuredFields({
                 id={`${idPrefix}-publication-name`}
                 label="Publication name"
                 error={fieldErrors.publicationName}
-                hint="Existing CREATE PUBLICATION name."
+                hint='Existing CREATE PUBLICATION name (case-sensitive; double-quote uppercase names in SQL, e.g. CREATE PUBLICATION "MyPub" ...).'
               >
                 {(controlProps) => (
                   <TextInput

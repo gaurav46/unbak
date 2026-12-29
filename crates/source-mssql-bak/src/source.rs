@@ -11452,7 +11452,6 @@ mod tests {
     #[tokio::test]
     async fn sample_setup_stays_o1_with_100k_data_and_100k_lob_pages() {
         use futures::TryStreamExt as _;
-        use std::time::Instant;
 
         let fixture = build_spaced_lob_fixture(2, 6, 0, 128);
         let projection =
@@ -11481,7 +11480,6 @@ mod tests {
 
             // Structural regression check: `prepare_decode_dispatch` must stay O(K + A_lob) and
             // must NOT materialize full-table data or LOB offset vectors.
-            let t0 = Instant::now();
             let (_, dispatch) = prepare_decode_dispatch(
                 Arc::clone(&large_meta),
                 fixture.table_id.clone(),
@@ -11492,7 +11490,6 @@ mod tests {
             )
             .await
             .expect("prepare_decode_dispatch");
-            let setup_elapsed = t0.elapsed();
 
             match dispatch.expect("some dispatch") {
                 DecodeDispatch::SampleIndexedV2 {
@@ -11517,17 +11514,12 @@ mod tests {
                 }
                 _ => panic!("{label} expected SampleIndexed dispatch"),
             }
-            assert!(
-                setup_elapsed.as_millis() < 100,
-                "{label} O(1) sample setup on 100k+100k pages took {setup_elapsed:?}"
-            );
 
             let large_source = MssqlBakSource {
                 input: BakInput::Bytes(Arc::from(raw.as_slice())),
                 config: MssqlBakConfig::default(),
                 metadata_cache: Arc::new(OnceCell::new_with(Some(Arc::clone(&large_meta)))),
             };
-            let t_sample = Instant::now();
             let batches: Vec<RecordBatch> = large_source
                 .sample(
                     &ctx,
@@ -11542,16 +11534,11 @@ mod tests {
                 .try_collect()
                 .await
                 .expect("collect 100k");
-            let sample_elapsed = t_sample.elapsed();
 
             assert_eq!(
                 collect_id_note_rows(&batches),
                 fixture.expected[..10],
                 "{label} must return exact 10 rows with resolved LOBs from 100k-page table"
-            );
-            assert!(
-                sample_elapsed.as_millis() < 500,
-                "{label} sampling 10 rows from 100k+100k table took {sample_elapsed:?}"
             );
             assert_eq!(budget.stats().in_use, 0);
         }
@@ -14107,7 +14094,7 @@ mod tests {
 
     #[tokio::test]
     #[expect(clippy::too_many_lines)]
-    async fn selective_v2_planning_plan_call_count_and_latency_regression() {
+    async fn selective_v2_planning_plan_call_count_regression() {
         let reader = BakReader::from_bytes(Arc::from(&[][..]));
         let chunk_len = 64 * 1024usize;
         let num_chunks = 512usize;
@@ -14141,7 +14128,6 @@ mod tests {
             let window_target = 4 * 1024 * 1024;
             let ctx = build_synthetic_selective_decode_ctx(avail + lob_cache);
 
-            let ref_start = std::time::Instant::now();
             let (expected, ref_calls) = reference_selective_plan_all_windows(
                 &meta,
                 &pages,
@@ -14151,9 +14137,7 @@ mod tests {
                 window_target,
                 &ctx,
             );
-            let ref_elapsed = ref_start.elapsed();
 
-            let opt_start = std::time::Instant::now();
             let mut src = build_synthetic_selective_v2_source(
                 &reader,
                 &meta,
@@ -14170,7 +14154,6 @@ mod tests {
                 window_target,
             );
             let (actual, opt_calls) = optimized_selective_plan_all_windows(&mut src, &ctx);
-            let opt_elapsed = opt_start.elapsed();
 
             assert_eq!(actual, expected);
             assert_eq!(opt_calls, expected.len());
@@ -14178,14 +14161,6 @@ mod tests {
                 ref_calls > expected.len() * 10,
                 "reference planner should shrink heavily, got {ref_calls} for {} windows",
                 expected.len()
-            );
-            eprintln!(
-                "selective_v2_tight_lob_planning: windows={}, ref_plan_calls={}, opt_plan_calls={}, ref_us={}, opt_us={}",
-                expected.len(),
-                ref_calls,
-                opt_calls,
-                ref_elapsed.as_micros(),
-                opt_elapsed.as_micros()
             );
         }
 
@@ -14217,7 +14192,6 @@ mod tests {
             let window_target = DEFAULT_STREAMING_WINDOW_BYTES;
             let ctx = build_synthetic_selective_decode_ctx(avail);
 
-            let ref_start = std::time::Instant::now();
             let (expected, ref_calls) = reference_selective_plan_all_windows(
                 &small_meta,
                 &small_pages,
@@ -14227,9 +14201,7 @@ mod tests {
                 window_target,
                 &ctx,
             );
-            let ref_elapsed = ref_start.elapsed();
 
-            let opt_start = std::time::Instant::now();
             let mut src = build_synthetic_selective_v2_source(
                 &reader,
                 &small_meta,
@@ -14240,7 +14212,6 @@ mod tests {
                 window_target,
             );
             let (actual, opt_calls) = optimized_selective_plan_all_windows(&mut src, &ctx);
-            let opt_elapsed = opt_start.elapsed();
 
             assert_eq!(actual, expected);
             assert!(
@@ -14251,14 +14222,6 @@ mod tests {
                 opt_calls <= expected.len() * 14,
                 "binary shrink should bound plan calls to O(log B) per window: opt={opt_calls}, windows={}",
                 expected.len()
-            );
-            eprintln!(
-                "selective_v2_full_8mib_binary_shrink: windows={}, ref_plan_calls={}, opt_plan_calls={}, ref_us={}, opt_us={}",
-                expected.len(),
-                ref_calls,
-                opt_calls,
-                ref_elapsed.as_micros(),
-                opt_elapsed.as_micros()
             );
         }
     }

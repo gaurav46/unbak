@@ -303,6 +303,8 @@ async fn run_legacy_loop(
                 worker_id: worker_id.to_owned(),
                 run_id: Some(run_id),
                 lease_ttl_secs: Some(60),
+                default_memory_limit_bytes: None,
+                effective_memory_ceiling_bytes: None,
             })
             .send()
             .await

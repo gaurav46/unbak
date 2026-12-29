@@ -115,6 +115,8 @@ describe('SubsettingPanel', () => {
       />,
     );
     await screen.findByRole('combobox', { name: 'Target table' });
+    fireEvent.click(screen.getByRole('button', { name: 'Graph' }));
+    await screen.findByTestId('subset-dag-graph');
     cleanup();
   });
 

@@ -4,8 +4,7 @@
 //! Previews never read production key material, never mutate saved `PolicyVersion` records,
 //! never open source database connections, and cap sample evaluation at [`MAX_PREVIEW_SAMPLES`].
 
-use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map, hash_map};
 use std::sync::Arc;
 
 use arrow_array::{
@@ -310,10 +309,10 @@ fn derive_sub_rule_preview_keys<'a>(
             _ => None,
         };
         if let Some(key_ref) = maybe_key
-            && !keys.contains_key(key_ref)
+            && let btree_map::Entry::Vacant(entry) = keys.entry(key_ref.to_owned())
         {
             let derived = derive_ephemeral_preview_key(policy_id, table_ref, column, key_ref)?;
-            keys.insert(key_ref.to_owned(), derived);
+            entry.insert(derived);
         }
     }
     Ok(keys)
@@ -2184,8 +2183,8 @@ impl ContinuousLinkGroupCache {
             return false;
         };
         match self.entries.entry(key) {
-            Entry::Occupied(_) => false,
-            Entry::Vacant(vacant) => {
+            hash_map::Entry::Occupied(_) => false,
+            hash_map::Entry::Vacant(vacant) => {
                 vacant.insert(CachedContinuousLinkGroupEntry {
                     entry,
                     _permit: permit,

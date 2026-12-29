@@ -254,7 +254,7 @@ It logs `starting lease loop` and polls until you press Ctrl-C (`SIGINT`) or sen
 Worker flags: `--server-url`, `--worker-id`, authentication via either `--token-file` or paired
 `--username` + `--password-file` (exchanges credentials via `POST /api/auth/login` and
 re-authenticates automatically on HTTP 401; mutually exclusive with `--token-file`),
-`--memory-limit-bytes` (the worker's `ByteBudget`), `--poll-interval-ms` (default 500; how often an
+`--memory-limit-bytes` (the worker's `ByteBudget`), `--max-memory-limit-bytes` (optional hard ceiling for per-pipeline memory overrides), `--poll-interval-ms` (default 500; how often an
 idle worker polls), `--heartbeat-interval-ms` (optional partition lease heartbeat interval in
 milliseconds; must be > 0 and at most half the lease TTL), `--allowed-backup-dir` (allowed root
 directory for local `mssql-bak` backup files; fails closed if omitted), `--kek-file` (KEK file path
@@ -481,7 +481,13 @@ cd fuzz && cargo +nightly-2026-12-24 fuzz run --target x86_64-unknown-linux-gnu 
 
 ### 6.5 Benchmarks (optional)
 
-Manual benchmarks live in `crates/<crate>/benches/` as zero-dependency `[[bench]]` targets (`harness = false`) so they stay separate from `#[ignore]` Docker and factory integration tests:
+Performance benchmarks live in `crates/<crate>/benches/` as zero-dependency `[[bench]]` targets (`harness = false`) executed in release mode by Nightly (`benchmarks` job), keeping wall-clock performance assertions out of `cargo test` and keeping `#[ignore]` reserved for Docker and factory integration tests:
+
+```bash
+cargo bench --workspace --benches --all-features --locked
+```
+
+Or run an individual benchmark target:
 
 ```bash
 cargo bench -p source-mssql-bak --bench columnstore_bitpack_decode
@@ -502,28 +508,34 @@ cargo bench -p sink-iceberg --bench partition_writer_throughput
 cargo bench -p sink-iceberg --bench sequential_commit_throughput
 cargo bench -p unbak-classify --bench classify_wide_table
 cargo bench -p unbak-core --bench projection_lookup
+cargo bench -p unbak-deid --bench concurrent_key_fetch
 cargo bench -p unbak-deid --bench deid_batch_throughput
 cargo bench -p unbak-deid --bench deid_throughput_50k
+cargo bench -p unbak-keys --bench batch_rotation
+cargo bench -p unbak-policy --bench fk_propagation_scaling
+cargo bench -p unbak-policy --bench policy_compilation_scaling
 cargo bench -p unbak-policy --bench predicate_throughput
 cargo bench -p unbak-server --bench active_runs_latency
 cargo bench -p unbak-server --bench apply_schema_changes_latency
 cargo bench -p unbak-server --bench audit_query_latency
 cargo bench -p unbak-server --bench audit_verify_contention
-cargo bench -p unbak-server --bench list_runs_latency
+cargo bench -p unbak-server --bench commit_run_contention
+cargo bench -p unbak-server --bench complete_discovery_contention
+cargo bench -p unbak-server --bench complete_partition_contention
 cargo bench -p unbak-server --bench lease_partition_contention
+cargo bench -p unbak-server --bench list_runs_latency
+cargo bench -p unbak-server --bench notification_burst_isolation
 cargo bench -p unbak-server --bench notification_routing_contention
 cargo bench -p unbak-server --bench openapi_latency
 cargo bench -p unbak-server --bench pipeline_mutation_contention
 cargo bench -p unbak-server --bench policy_mutation_contention
+cargo bench -p unbak-server --bench privacy_similarity_scaling
 cargo bench -p unbak-server --bench retry_failed_partitions_latency
 cargo bench -p unbak-server --bench run_deactivation_contention
 cargo bench -p unbak-server --bench run_logs_contention
 cargo bench -p unbak-server --bench run_planning_secret_lookup
 cargo bench -p unbak-server --bench scheduled_pipeline_batch_latency
-cargo bench -p unbak-policy --bench fk_propagation_scaling
-cargo bench -p unbak-server --bench commit_run_contention
-cargo bench -p unbak-server --bench complete_discovery_contention
-cargo bench -p unbak-server --bench complete_partition_contention
+cargo bench -p unbak-server --bench store_memory_scaling
 cargo bench -p unbak-server --bench timeout_watchdog_latency
 cargo bench -p unbak-server --bench transform_preset_usage_latency
 cargo bench -p unbak-worker --bench aggregate_store_spilled_reads

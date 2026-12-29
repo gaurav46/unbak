@@ -246,6 +246,8 @@ async fn bench_case(table_count: usize, partitions_per_table: u32) {
                     worker_id: worker_id.clone(),
                     run_id: Some(run.id),
                     lease_ttl_secs: Some(3600),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
                 },
                 t0,
             )
