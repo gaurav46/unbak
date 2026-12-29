@@ -3,6 +3,7 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -81,6 +82,7 @@ import {
   type SourceTableRef,
 } from '../lib/destinationNaming';
 import {
+  applyWizardStateTransition,
   buildDenyByDefaultPolicyDefinition,
   clearWizardState,
   resolveInitialWizardState,
@@ -108,10 +110,12 @@ import { lazyWithRetry, type ResettableLazyHandle } from '../lib/lazyWithRetry';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
 import { buildAbsoluteRouteUrl, type AppRoute, type PipelineWizardStepParam } from '../lib/router';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
+import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import { ErrorBoundary } from './ErrorBoundary';
 import {
   ActionButton,
   Checkbox,
+  CheckboxGroup,
   FormErrorSummary,
   FormField,
   Heading,
@@ -119,8 +123,9 @@ import {
   Select,
   TextInput,
 } from './FormControls';
-import { LoadingStatus } from './LiveStatusRegion';
+import { LiveStatusRegion, LoadingStatus } from './LiveStatusRegion';
 import { PermissionNotice } from './PermissionNotice';
+import { ScrollableRegion } from './ScrollableRegion';
 import { ClassificationBadge } from './StatusBadge';
 import { TestResultBox } from './TestResultBox';
 
@@ -324,20 +329,6 @@ export function GuidedPipelineSetupWizard({
     }
   }, [wizardState.activeStep]);
 
-  // Keep state transitions pure; persistence and URL sync happen in useEffect below.
-  const commitState = useCallback(
-    (
-      updater:
-        | Partial<PipelineWizardPersistedState>
-        | ((prev: PipelineWizardPersistedState) => PipelineWizardPersistedState),
-    ) => {
-      setWizardState((prev) =>
-        typeof updater === 'function' ? updater(prev) : { ...prev, ...updater },
-      );
-    },
-    [],
-  );
-
   // Persist wizard state to sessionStorage and sync URL query params after commit.
   const lastSyncedUrlKeyRef = useRef<string | null>(null);
   useEffect(() => {
@@ -391,10 +382,25 @@ export function GuidedPipelineSetupWizard({
     () => sinks.find((s) => s.id === wizardState.sinkId) ?? null,
     [sinks, wizardState.sinkId],
   );
-  const selectedPolicy = useMemo(
-    () => policies.find((p) => p.id === wizardState.policyId) ?? null,
-    [policies, wizardState.policyId],
-  );
+  const matchingPolicies = useMemo(() => {
+    if (!selectedConnection || !selectedSink) return policies;
+    return policies.filter(
+      (p) => p.connection_id === selectedConnection.id && p.sink_id === selectedSink.id,
+    );
+  }, [policies, selectedConnection, selectedSink]);
+  const selectedPolicy = useMemo(() => {
+    if (!selectedConnection || !selectedSink || !wizardState.policyId) return null;
+    return matchingPolicies.find((p) => p.id === wizardState.policyId) ?? null;
+  }, [matchingPolicies, selectedConnection, selectedSink, wizardState.policyId]);
+  const isPolicyEndpointConsistent =
+    selectedConnection !== null &&
+    selectedSink !== null &&
+    selectedPolicy !== null &&
+    selectedPolicy.connection_id === selectedConnection.id &&
+    selectedPolicy.sink_id === selectedSink.id;
+  const isStep5EndpointsLoading =
+    connectionsQuery.isLoading || sinksQuery.isLoading || policiesQuery.isLoading;
+  const hasStep5PolicyMismatch = !isStep5EndpointsLoading && !isPolicyEndpointConsistent;
 
   // Step 1 queries & inline source form
   const snapshotsQuery = useSnapshots(canReadCatalog ? (selectedConnection?.id ?? null) : null, {
@@ -479,13 +485,6 @@ export function GuidedPipelineSetupWizard({
       hasMoreClassifications ||
       classificationsFailed);
   const reviewClassifications = useReviewClassifications(effectiveSnapshot?.id ?? null);
-
-  const matchingPolicies = useMemo(() => {
-    if (!selectedConnection || !selectedSink) return policies;
-    return policies.filter(
-      (p) => p.connection_id === selectedConnection.id && p.sink_id === selectedSink.id,
-    );
-  }, [policies, selectedConnection, selectedSink]);
 
   const [policyModeOverride, setPolicyModeOverride] = useState<'existing' | 'create' | null>(null);
   const policyMode: 'existing' | 'create' =
@@ -601,6 +600,39 @@ export function GuidedPipelineSetupWizard({
   ]);
   const [pipelineCreateError, setPipelineCreateError] = useState<string | null>(null);
   const createPipeline = useCreatePipeline();
+
+  // Keep state transitions centralized; persistence and URL sync happen in useEffect above.
+  const commitState = useCallback(
+    (
+      patch: Partial<PipelineWizardPersistedState>,
+      options?: { suppressPolicyResetAnnouncement?: boolean },
+    ) => {
+      const prev = wizardState;
+      const next = applyWizardStateTransition(prev, patch);
+      const endpointChanged =
+        next.connectionId !== prev.connectionId || next.sinkId !== prev.sinkId;
+      const clearedSelectedPolicy =
+        endpointChanged && prev.policyId !== null && next.policyId === null;
+
+      setWizardState((current) => applyWizardStateTransition(current, patch));
+
+      if (endpointChanged) {
+        setPipelineNameTouched(false);
+        setPipelineNameInput('');
+        setPolicyModeOverride(null);
+        setNamingModeOverride(null);
+        setApprovalActionError(null);
+        setPipelineCreateError(null);
+      }
+
+      if (clearedSelectedPolicy && !options?.suppressPolicyResetAnnouncement) {
+        announce(
+          'Policy selection cleared for the new endpoint pair. Select or create a matching policy on Step 3.',
+        );
+      }
+    },
+    [wizardState, announce],
+  );
 
   const effectiveNamingMode = namingModeOverride ?? defaultNamespaceModeForSink(selectedSink);
   const namingDraft: DestinationNamingDraft = useMemo(
@@ -889,11 +921,17 @@ export function GuidedPipelineSetupWizard({
       },
       {
         onSuccess: (created) => {
+          const clearedPolicy =
+            wizardState.policyId !== null && created.id !== wizardState.connectionId;
           setShowNewSourceForm(false);
           setSourceForm(emptyConnectionForm());
           setSourceTestResult(null);
-          commitState({ connectionId: created.id, snapshotId: null });
-          announce(`Registered source ${created.name}.`);
+          commitState({ connectionId: created.id }, { suppressPolicyResetAnnouncement: true });
+          announce(
+            clearedPolicy
+              ? `Registered source ${created.name}. Policy selection cleared for the new endpoint pair.`
+              : `Registered source ${created.name}.`,
+          );
         },
         onError: (err) => setSourceFormError(errorMessage(err)),
       },
@@ -918,6 +956,7 @@ export function GuidedPipelineSetupWizard({
       {
         kind: built.kind,
         config: built.config,
+        object_store_url: built.object_store_url,
         ...(built.secret_id ? { secret_id: built.secret_id } : {}),
         ...(built.ssh_tunnel_secret_id ? { ssh_tunnel_secret_id: built.ssh_tunnel_secret_id } : {}),
       },
@@ -947,16 +986,22 @@ export function GuidedPipelineSetupWizard({
         name: built.name,
         kind: built.kind,
         config: built.config,
+        object_store_url: built.object_store_url,
         ...(built.secret_id ? { secret_id: built.secret_id } : {}),
         ...(built.ssh_tunnel_secret_id ? { ssh_tunnel_secret_id: built.ssh_tunnel_secret_id } : {}),
       },
       {
         onSuccess: (created) => {
+          const clearedPolicy = wizardState.policyId !== null && created.id !== wizardState.sinkId;
           setShowNewSinkForm(false);
           setSinkForm(emptySinkForm());
           setSinkTestResult(null);
-          commitState({ sinkId: created.id });
-          announce(`Registered sink ${created.name}.`);
+          commitState({ sinkId: created.id }, { suppressPolicyResetAnnouncement: true });
+          announce(
+            clearedPolicy
+              ? `Registered sink ${created.name}. Policy selection cleared for the new endpoint pair.`
+              : `Registered sink ${created.name}.`,
+          );
         },
         onError: (err) => setSinkFormError(errorMessage(err)),
       },
@@ -1121,6 +1166,12 @@ export function GuidedPipelineSetupWizard({
 
   const handleCreatePipeline = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (!isPolicyEndpointConsistent) {
+      setPipelineCreateError(
+        'Selected policy does not match the chosen source and target sink. Return to Step 3 to select or create a matching approved policy.',
+      );
+      return;
+    }
     if (!selectedPolicy || selectedVersionNumber === null || !isSelectedVersionApproved) return;
     const trimmedName = resolvedPipelineName.trim();
     if (!trimmedName) {
@@ -1183,6 +1234,30 @@ export function GuidedPipelineSetupWizard({
     () => classifications.filter((c) => c.status === 'pending'),
     [classifications],
   );
+
+  const pendingClassificationsHeadingId = useId();
+  const allowListWarningId = useId();
+  const selectAllTablesRef = useRef<HTMLButtonElement | null>(null);
+  const createPolicyDraftButtonRef = useRef<HTMLButtonElement | null>(null);
+  const addScheduleButtonRef = useRef<HTMLButtonElement | null>(null);
+
+  const { armRemovalFocus: armClassificationRemovalFocus, getItemRef: getClassificationItemRef } =
+    useListRemovalFocus({
+      itemCount: pendingClassifications.length,
+      fallbackRef: selectAllTablesRef,
+      fallbackRefs: [createPolicyDraftButtonRef],
+    });
+
+  const armClearTablesFocusRestore = useDismissFocusRestore({
+    isVisible: selectedTableKeys.size > 0,
+    returnFocusRef: selectAllTablesRef,
+  });
+
+  const { armRemovalFocus: armScheduleRemovalFocus, getItemRef: getScheduleRemoveRef } =
+    useListRemovalFocus({
+      itemCount: scheduleRows.length,
+      fallbackRef: addScheduleButtonRef,
+    });
 
   const policyStatusLabel = selectedPolicy
     ? `${selectedPolicy.name}${selectedVersionNumber !== null ? ` v${selectedVersionNumber}` : ''}`
@@ -1467,10 +1542,10 @@ export function GuidedPipelineSetupWizard({
                       role="radio"
                       aria-checked={selected}
                       tabIndex={selected || (!hasSelected && index === 0) ? 0 : -1}
-                      onClick={() => commitState({ connectionId: conn.id, snapshotId: null })}
+                      onClick={() => commitState({ connectionId: conn.id })}
                       onKeyDown={(e) =>
                         handleRadioGroupKeyDown(e, connections, index, (next) =>
-                          commitState({ connectionId: next.id, snapshotId: null }),
+                          commitState({ connectionId: next.id }),
                         )
                       }
                       className={`text-left rounded-lg border p-3.5 text-xs transition-colors cursor-pointer ${
@@ -1512,6 +1587,11 @@ export function GuidedPipelineSetupWizard({
                       pending={triggerDiscovery.isPending}
                       pendingLabel="Scanning…"
                       disabled={Boolean(activeDiscoveryJob)}
+                      disabledReason={
+                        activeDiscoveryJob
+                          ? 'A snapshot discovery scan is already running for this source.'
+                          : undefined
+                      }
                       onClick={() => triggerDiscovery.mutate()}
                       icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
                     >
@@ -1941,7 +2021,10 @@ export function GuidedPipelineSetupWizard({
                     {pendingClassifications.length > 0 && (
                       <div className="rounded-lg border border-amber-200 bg-amber-50/70 p-3.5 space-y-2.5">
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="font-semibold text-amber-900">
+                          <div
+                            id={pendingClassificationsHeadingId}
+                            className="font-semibold text-amber-900"
+                          >
                             Detected PHI &amp; secret classifications (
                             {pendingClassifications.length} pending review)
                           </div>
@@ -1954,56 +2037,65 @@ export function GuidedPipelineSetupWizard({
                             </span>
                           )}
                         </div>
-                        <ul className="space-y-1.5 max-h-40 overflow-y-auto">
-                          {pendingClassifications.slice(0, 8).map((item) => (
-                            <li
-                              key={item.id}
-                              className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-200/80 bg-white px-2.5 py-1.5"
-                            >
-                              <div className="flex items-center gap-2 min-w-0">
-                                <span className="font-mono text-slate-900 truncate">
-                                  {item.table_ref}.{item.column_name}
-                                </span>
-                                <ClassificationBadge label={item.suggested_label} />
-                              </div>
-                              {canReviewClassifications && (
-                                <div className="flex items-center gap-1.5">
-                                  <OutlinedButton
-                                    size="sm"
-                                    disabled={reviewClassifications.isPending}
-                                    onClick={() =>
-                                      reviewClassifications.mutate([
-                                        {
-                                          suggestionId: item.id,
-                                          body: {
-                                            decision: 'accept',
-                                            label: item.suggested_label,
-                                          },
-                                        },
-                                      ])
-                                    }
-                                  >
-                                    Accept
-                                  </OutlinedButton>
-                                  <OutlinedButton
-                                    size="sm"
-                                    disabled={reviewClassifications.isPending}
-                                    onClick={() =>
-                                      reviewClassifications.mutate([
-                                        {
-                                          suggestionId: item.id,
-                                          body: { decision: 'reject' },
-                                        },
-                                      ])
-                                    }
-                                  >
-                                    Reject
-                                  </OutlinedButton>
+                        <ScrollableRegion
+                          axis="y"
+                          ariaLabelledBy={pendingClassificationsHeadingId}
+                          className="max-h-40"
+                        >
+                          <ul className="space-y-1.5">
+                            {pendingClassifications.slice(0, 8).map((item, itemIndex) => (
+                              <li
+                                key={item.id}
+                                className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-200/80 bg-white px-2.5 py-1.5"
+                              >
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <span className="font-mono text-slate-900 truncate">
+                                    {item.table_ref}.{item.column_name}
+                                  </span>
+                                  <ClassificationBadge label={item.suggested_label} />
                                 </div>
-                              )}
-                            </li>
-                          ))}
-                        </ul>
+                                {canReviewClassifications && (
+                                  <div className="flex items-center gap-1.5">
+                                    <OutlinedButton
+                                      ref={getClassificationItemRef(itemIndex)}
+                                      size="sm"
+                                      pending={reviewClassifications.isPending}
+                                      onClick={() => {
+                                        armClassificationRemovalFocus(itemIndex);
+                                        reviewClassifications.mutate([
+                                          {
+                                            suggestionId: item.id,
+                                            body: {
+                                              decision: 'accept',
+                                              label: item.suggested_label,
+                                            },
+                                          },
+                                        ]);
+                                      }}
+                                    >
+                                      Accept
+                                    </OutlinedButton>
+                                    <OutlinedButton
+                                      size="sm"
+                                      pending={reviewClassifications.isPending}
+                                      onClick={() => {
+                                        armClassificationRemovalFocus(itemIndex);
+                                        reviewClassifications.mutate([
+                                          {
+                                            suggestionId: item.id,
+                                            body: { decision: 'reject' },
+                                          },
+                                        ]);
+                                      }}
+                                    >
+                                      Reject
+                                    </OutlinedButton>
+                                  </div>
+                                )}
+                              </li>
+                            ))}
+                          </ul>
+                        </ScrollableRegion>
                         {pendingClassifications.length > 8 && (
                           <p className="text-[11px] text-amber-900">
                             +{pendingClassifications.length - 8} more pending classifications (all{' '}
@@ -2015,57 +2107,73 @@ export function GuidedPipelineSetupWizard({
                     )}
 
                     {/* Discovered tables allow-list */}
-                    <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 space-y-2">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="font-semibold text-slate-900">
-                          Tables to allow-list ({selectedTableKeys.size} of {catalogTables.length})
-                        </span>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-[11px] text-slate-500">
-                            Deny-by-default: unselected tables are never decoded or emitted.
-                          </span>
-                          {catalogTables.length > 0 && (
-                            <div className="inline-flex items-center gap-1.5">
-                              <OutlinedButton
-                                size="sm"
-                                onClick={() =>
-                                  setSelectedTableKeys(
-                                    new Set(
-                                      catalogTables.map((t) =>
-                                        tableKey(t.schema_name, t.table_name),
-                                      ),
-                                    ),
-                                  )
-                                }
-                              >
-                                Select all
-                              </OutlinedButton>
-                              {selectedTableKeys.size > 0 && (
+                    <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5">
+                      <CheckboxGroup
+                        legend={`Tables to allow-list (${selectedTableKeys.size} of ${catalogTables.length})`}
+                        legendClassName="font-semibold text-slate-900"
+                        aria-describedby={
+                          catalogTables.length > 0 && selectedTableKeys.size === 0
+                            ? allowListWarningId
+                            : undefined
+                        }
+                        className="space-y-2"
+                        header={
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[11px] text-slate-500">
+                              Deny-by-default: unselected tables are never decoded or emitted.
+                            </span>
+                            {catalogTables.length > 0 && (
+                              <div className="inline-flex items-center gap-1.5">
                                 <OutlinedButton
+                                  ref={selectAllTablesRef}
                                   size="sm"
-                                  onClick={() => setSelectedTableKeys(new Set())}
+                                  onClick={() =>
+                                    setSelectedTableKeys(
+                                      new Set(
+                                        catalogTables.map((t) =>
+                                          tableKey(t.schema_name, t.table_name),
+                                        ),
+                                      ),
+                                    )
+                                  }
                                 >
-                                  Clear
+                                  Select all
                                 </OutlinedButton>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                      {catalogTables.length === 0 ? (
-                        <p className="text-[11px] text-slate-600">
-                          No discovered tables loaded for this snapshot yet. Creating a draft now
-                          saves an empty deny-by-default policy skeleton that you can refine before
-                          approval.
-                        </p>
-                      ) : (
-                        <>
-                          {selectedTableKeys.size === 0 && (
-                            <p className="text-[11px] text-amber-800">
-                              Select at least one table to explicitly allow-list in this
-                              deny-by-default draft.
-                            </p>
-                          )}
+                                {selectedTableKeys.size > 0 && (
+                                  <OutlinedButton
+                                    size="sm"
+                                    onClick={() => {
+                                      armClearTablesFocusRestore();
+                                      setSelectedTableKeys(new Set());
+                                    }}
+                                  >
+                                    Clear
+                                  </OutlinedButton>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        }
+                      >
+                        <LiveStatusRegion
+                          id={allowListWarningId}
+                          tone="warning"
+                          variant="inline"
+                          message={
+                            catalogTables.length > 0 && selectedTableKeys.size === 0
+                              ? 'Select at least one table to explicitly allow-list in this deny-by-default draft.'
+                              : null
+                          }
+                          fallbackToMainContent={false}
+                          className="text-[11px] text-amber-800"
+                        />
+                        {catalogTables.length === 0 ? (
+                          <p className="text-[11px] text-slate-600">
+                            No discovered tables loaded for this snapshot yet. Creating a draft now
+                            saves an empty deny-by-default policy skeleton that you can refine
+                            before approval.
+                          </p>
+                        ) : (
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-48 overflow-y-auto">
                             {catalogTables.map((table) => {
                               const key = tableKey(table.schema_name, table.table_name);
@@ -2094,13 +2202,14 @@ export function GuidedPipelineSetupWizard({
                               );
                             })}
                           </div>
-                        </>
-                      )}
+                        )}
+                      </CheckboxGroup>
                     </div>
 
                     <FormErrorSummary error={policyCreateError} />
 
                     <ActionButton
+                      ref={createPolicyDraftButtonRef}
                       type="submit"
                       disabled={
                         classificationsIncomplete ||
@@ -2465,6 +2574,34 @@ export function GuidedPipelineSetupWizard({
               </p>
             </div>
 
+            {hasStep5PolicyMismatch && (
+              <div
+                role="alert"
+                data-testid="step-5-policy-mismatch-banner"
+                className="rounded-lg border border-rose-200 bg-rose-50 p-4 text-xs text-rose-900 flex flex-wrap items-center justify-between gap-3"
+              >
+                <div className="flex items-start gap-2">
+                  <TriangleExclamationPoint
+                    className="h-4 w-4 text-rose-600 shrink-0 mt-0.5"
+                    aria-hidden="true"
+                  />
+                  <div className="space-y-0.5">
+                    <p className="font-semibold text-rose-900">
+                      Policy does not match selected source and target sink
+                    </p>
+                    <p className="text-rose-800">
+                      {!selectedConnection || !selectedSink
+                        ? 'Select both a source connection and a target sink, then choose a matching approved policy on Step 3 before creating a pipeline.'
+                        : 'The current policy is missing or scoped to a different source and target sink. Return to Step 3 to select or create a matching approved policy.'}
+                    </p>
+                  </div>
+                </div>
+                <OutlinedButton size="sm" onClick={() => commitState({ activeStep: 3 })}>
+                  Back to Tables &amp; Policy
+                </OutlinedButton>
+              </div>
+            )}
+
             {!canManagePipelines && (
               <div
                 role="note"
@@ -2577,6 +2714,7 @@ export function GuidedPipelineSetupWizard({
                   </p>
                 </div>
                 <OutlinedButton
+                  ref={addScheduleButtonRef}
                   size="sm"
                   onClick={() =>
                     setScheduleRows((prev) => [
@@ -2688,11 +2826,13 @@ export function GuidedPipelineSetupWizard({
                       {multiRow && (
                         <div className="flex justify-end">
                           <OutlinedButton
+                            ref={getScheduleRemoveRef(rowIndex)}
                             size="sm"
                             aria-label={`Remove schedule ${rowNumber}`}
-                            onClick={() =>
-                              setScheduleRows((prev) => prev.filter((r) => r.id !== row.id))
-                            }
+                            onClick={() => {
+                              armScheduleRemovalFocus(rowIndex);
+                              setScheduleRows((prev) => prev.filter((r) => r.id !== row.id));
+                            }}
                           >
                             <Trash className="h-3.5 w-3.5" aria-hidden="true" />
                             Remove
@@ -2783,6 +2923,7 @@ export function GuidedPipelineSetupWizard({
               form="wizard-step-5-form"
               disabled={
                 !canManagePipelines ||
+                !isPolicyEndpointConsistent ||
                 !isSelectedVersionApproved ||
                 hasInvalidSchedule ||
                 !namingValidation.isValid
@@ -2790,7 +2931,9 @@ export function GuidedPipelineSetupWizard({
               disabledReason={
                 !canManagePipelines
                   ? formatRbacRequirement('pipelines:manage', 'create pipelines')
-                  : undefined
+                  : !isPolicyEndpointConsistent
+                    ? 'Select an approved policy matching the chosen source and target sink on Step 3.'
+                    : undefined
               }
               pending={createPipeline.isPending}
               pendingLabel="Creating…"
