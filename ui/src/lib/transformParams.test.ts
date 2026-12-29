@@ -31,6 +31,7 @@ import {
   getConsistentWithFromParams,
   getFindAndReplaceValidationError,
   inspectRegexPattern,
+  isEmailFakeKind,
   isLowerEnvLeafActionBlocked,
   isRegexGroupActionBlockedInLowerEnv,
   LEAF_COLUMN_ACTIONS,
@@ -38,6 +39,7 @@ import {
   seedTransformParamsForAction,
   stripConsistentWithFromParams,
   summarizeColumnParams,
+  validateEmailDomain,
   validateFindAndReplaceParams,
   validateLinkGroupName,
   validateRustRegexPattern,
@@ -917,8 +919,8 @@ describe('policyJson and policyDiff with transform_params', () => {
     expect(parsePolicyImportJson(badScaleJson).ok).toBe(false);
   });
 
-  it('supports categorical, custom_categorical, and all 19 fake kinds', () => {
-    expect(FAKE_KINDS).toHaveLength(19);
+  it('supports categorical, custom_categorical, and all 20 fake kinds', () => {
+    expect(FAKE_KINDS).toHaveLength(20);
     expect(FAKE_KINDS).toContain('ssn');
     expect(FAKE_KINDS).toContain('credit_card');
     expect(FAKE_KINDS).toContain('ip_address');
@@ -2528,5 +2530,105 @@ describe('policyJson and policyDiff with transform_params', () => {
         'dbo.Patients.home_lat',
       ),
     ).toMatch(/geo_group/);
+  });
+
+  it('supports unique_email fake kind and custom email_domain validation, sanitization, summary, and diff', () => {
+    expect(FAKE_KINDS).toContain('unique_email');
+    expect(formatFakeKind('unique_email')).toBe('Unique email');
+    expect(isEmailFakeKind('email')).toBe(true);
+    expect(isEmailFakeKind('unique_email')).toBe(true);
+    expect(isEmailFakeKind('full_name')).toBe(false);
+    expect(isEmailFakeKind(undefined)).toBe(false);
+
+    expect(validateEmailDomain('qa.example.test')).toBeNull();
+    expect(validateEmailDomain('  QA.Example.Test  ')).toBeNull();
+    expect(validateEmailDomain('sub-1.corp.example.com')).toBeNull();
+    expect(validateEmailDomain('')).not.toBeNull();
+    expect(validateEmailDomain('   ')).not.toBeNull();
+    expect(validateEmailDomain('bad domain')).not.toBeNull();
+    expect(validateEmailDomain('user@example.com')).not.toBeNull();
+    expect(validateEmailDomain('localhost')).not.toBeNull();
+    expect(validateEmailDomain('-bad.example.com')).not.toBeNull();
+    expect(validateEmailDomain('bad..example.com')).not.toBeNull();
+    expect(validateEmailDomain(`${'a'.repeat(250)}.com`)).not.toBeNull();
+
+    expect(
+      sanitizeTransformParamsForAction('fake', {
+        kind: 'unique_email',
+        email_domain: '  QA.Example.Test  ',
+        link_group: 'patient_identity',
+      }),
+    ).toEqual({
+      kind: 'unique_email',
+      email_domain: 'qa.example.test',
+      link_group: 'patient_identity',
+    });
+
+    expect(
+      sanitizeTransformParamsForAction('fake', {
+        kind: 'full_name',
+        email_domain: 'qa.example.test',
+      }),
+    ).toEqual({
+      kind: 'full_name',
+    });
+
+    expect(
+      summarizeColumnParams({
+        column: 'email',
+        action: 'fake',
+        transform_params: {
+          kind: 'unique_email',
+          email_domain: 'qa.example.test',
+        },
+      }),
+    ).toBe('Unique email · qa.example.test');
+
+    expect(
+      summarizeColumnParams({
+        column: 'email',
+        action: 'fake',
+        transform_params: {
+          kind: 'email',
+          email_domain: 'qa.example.test',
+          link_group: 'patient_identity',
+        },
+      }),
+    ).toBe('Email · qa.example.test · patient_identity');
+
+    expect(
+      formatTransformParamsForDiff({
+        kind: 'unique_email',
+        email_domain: 'qa.example.test',
+      }),
+    ).toEqual(['kind=unique_email', 'email_domain=qa.example.test']);
+
+    expect(
+      validateTransformParams(
+        'fake',
+        'lower-env',
+        'phi.direct',
+        { kind: 'unique_email', email_domain: 'qa.example.test' },
+        'dbo.Patients.email',
+      ),
+    ).toBeNull();
+    expect(
+      validateTransformParams(
+        'fake',
+        'lower-env',
+        'phi.direct',
+        { kind: 'unique_email', email_domain: 'bad domain' },
+        'dbo.Patients.email',
+      ),
+    ).toMatch(/email_domain|valid/i);
+    expect(
+      validateTransformParams(
+        'fake',
+        'lower-env',
+        'phi.direct',
+        { kind: 'full_name', email_domain: 'qa.example.test' },
+        'dbo.Patients.name',
+      ),
+    ).toMatch(/email_domain/i);
   });
 });

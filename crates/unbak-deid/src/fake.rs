@@ -10,7 +10,7 @@ use arrow_array::builder::GenericStringBuilder;
 use arrow_array::{Array, ArrayRef, GenericStringArray, OffsetSizeTrait};
 use arrow_schema::DataType;
 use unbak_core::{SecretBytes, Sensitive};
-use unbak_policy::{EntityType, FakeKind};
+use unbak_policy::{DEFAULT_FAKE_EMAIL_DOMAIN, EntityType, FakeKind};
 use zeroize::Zeroizing;
 
 use crate::downcast;
@@ -310,7 +310,7 @@ pub fn generate_fake_opt(
         None => hmac_sha256_framed(key, domain, &[entity_tag, ENTITY_KEY_ABSENT_TAG, scope]),
     };
     let mut buf = String::new();
-    match format_fake_into(kind, &seed, linked, &mut buf) {
+    match format_fake_into(kind, &seed, linked, None, &mut buf) {
         Some(static_val) => static_val.to_owned(),
         None => buf,
     }
@@ -324,11 +324,15 @@ pub fn generate_fake_opt(
 /// When `linked` is `true`, [`FakeKind::LastName`] reads word `b` to match [`FakeKind::FullName`]
 /// and [`FakeKind::Email`], and [`FakeKind::Hostname`] and [`FakeKind::Url`] share word `a` for
 /// the host label; when `linked` is `false`, existing unlinked indexing is preserved.
+///
+/// When `email_domain` is `Some(domain)`, [`FakeKind::Email`] and [`FakeKind::UniqueEmail`] emit
+/// `@{domain}` instead of `@synthetic.invalid`.
 #[expect(clippy::too_many_lines)]
 pub(crate) fn format_fake_into(
     kind: FakeKind,
     seed: &[u8; 32],
     linked: bool,
+    email_domain: Option<&str>,
     buf: &mut String,
 ) -> Option<&'static str> {
     let (chunks, _) = seed.as_chunks::<8>();
@@ -356,7 +360,15 @@ pub(crate) fn format_fake_into(
                 buf.push(char::from(byte.to_ascii_lowercase()));
             }
             let tag = u16::try_from(c & 0xFFFF).unwrap_or(0);
-            let _ = write!(buf, ".{tag:04x}@synthetic.invalid");
+            let domain = email_domain.unwrap_or(DEFAULT_FAKE_EMAIL_DOMAIN);
+            let _ = write!(buf, ".{tag:04x}@{domain}");
+            None
+        }
+        FakeKind::UniqueEmail => {
+            buf.clear();
+            write_uuid_v4(buf, seed);
+            buf.push('@');
+            buf.push_str(email_domain.unwrap_or(DEFAULT_FAKE_EMAIL_DOMAIN));
             None
         }
         FakeKind::Phone => {
@@ -454,30 +466,7 @@ pub(crate) fn format_fake_into(
         FakeKind::Uuid => {
             // RFC 4122 version 4 UUID derived deterministically from seed[0..16].
             buf.clear();
-            let mut bytes = [0_u8; 16];
-            bytes.copy_from_slice(&seed[..16]);
-            bytes[6] = (bytes[6] & 0x0F) | 0x40;
-            bytes[8] = (bytes[8] & 0x3F) | 0x80;
-            let _ = write!(
-                buf,
-                "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-                bytes[0],
-                bytes[1],
-                bytes[2],
-                bytes[3],
-                bytes[4],
-                bytes[5],
-                bytes[6],
-                bytes[7],
-                bytes[8],
-                bytes[9],
-                bytes[10],
-                bytes[11],
-                bytes[12],
-                bytes[13],
-                bytes[14],
-                bytes[15],
-            );
+            write_uuid_v4(buf, seed);
             None
         }
         FakeKind::State => Some(pick(&US_STATES, a)),
@@ -511,6 +500,37 @@ pub fn fake_array_with_link_group(
     link_group: Option<&str>,
     key: &SecretBytes,
 ) -> Result<ArrayRef> {
+    fake_array_with_options(
+        column,
+        array,
+        kind,
+        entity_type,
+        entity_keys,
+        link_group,
+        None,
+        key,
+    )
+}
+
+/// Apply entity-consistent fake generation with optional `link_group` and `email_domain` to an
+/// Arrow `Utf8` or `LargeUtf8` array.
+///
+/// Preserves `NULL` cells.
+///
+/// # Errors
+/// Returns [`DeidError::LengthMismatch`] if `entity_keys.len() != array.len()`, or
+/// [`DeidError::UnsupportedType`] for non-UTF-8 columns.
+#[expect(clippy::too_many_arguments)]
+pub fn fake_array_with_options(
+    column: &str,
+    array: &dyn Array,
+    kind: FakeKind,
+    entity_type: &EntityType,
+    entity_keys: &[Option<Sensitive<String>>],
+    link_group: Option<&str>,
+    email_domain: Option<&str>,
+    key: &SecretBytes,
+) -> Result<ArrayRef> {
     let keys = EntityKeyColumn::from_slice(entity_keys);
     fake_array_with_cache(
         column,
@@ -520,6 +540,7 @@ pub fn fake_array_with_link_group(
         &keys,
         None,
         link_group,
+        email_domain,
         key,
         None,
         None,
@@ -605,6 +626,7 @@ impl CompiledFakePrefixes {
         kind: FakeKind,
         entity_type: &EntityType,
         link_group: Option<&str>,
+        email_domain: Option<&str>,
         key: &SecretBytes,
     ) -> Self {
         let entity_tag = entity_type.domain_tag().as_bytes();
@@ -617,7 +639,8 @@ impl CompiledFakePrefixes {
         let absent_seed =
             Zeroizing::new(fake_prefix.finalize_with(&[ENTITY_KEY_ABSENT_TAG, scope_bytes]));
         let mut buf = String::new();
-        let absent_val = match format_fake_into(kind, &absent_seed, linked, &mut buf) {
+        let absent_val = match format_fake_into(kind, &absent_seed, linked, email_domain, &mut buf)
+        {
             Some(static_val) => Cow::Borrowed(static_val),
             None => Cow::Owned(buf),
         };
@@ -635,6 +658,7 @@ struct FakeSeedLookup<'a> {
     scope_bytes: &'a [u8],
     linked: bool,
     kind: FakeKind,
+    email_domain: Option<&'a str>,
     precompiled: Option<&'a CompiledFakePrefixes>,
     fake_prefix: Option<FramedHmacPrefix>,
     present_prefix: Option<FramedHmacPrefix>,
@@ -689,7 +713,13 @@ impl FakeSeedLookup<'_> {
                 fake_prefix.finalize_with(&[ENTITY_KEY_ABSENT_TAG, self.scope_bytes]),
             );
             let mut buf = String::new();
-            let val = match format_fake_into(self.kind, &absent_seed, self.linked, &mut buf) {
+            let val = match format_fake_into(
+                self.kind,
+                &absent_seed,
+                self.linked,
+                self.email_domain,
+                &mut buf,
+            ) {
                 Some(static_val) => Cow::Borrowed(static_val),
                 None => Cow::Owned(buf),
             };
@@ -709,6 +739,7 @@ pub(crate) fn fake_array_with_cache(
     entity_keys: &EntityKeyColumn<'_>,
     row_indices: Option<&[usize]>,
     link_group: Option<&str>,
+    email_domain: Option<&str>,
     key: &SecretBytes,
     precompiled: Option<&CompiledFakePrefixes>,
     cached_seeds: Option<&mut LinkedFakeSeedCache>,
@@ -737,6 +768,7 @@ pub(crate) fn fake_array_with_cache(
         scope_bytes,
         linked,
         kind,
+        email_domain,
         precompiled,
         fake_prefix: None,
         present_prefix: None,
@@ -774,6 +806,7 @@ fn fake_utf8_array<O: OffsetSizeTrait>(
     let mut builder = GenericStringBuilder::<O>::with_capacity(n, n.saturating_mul(24));
     let mut row_buf = String::with_capacity(48);
     let linked = lookup.linked;
+    let email_domain = lookup.email_domain;
     for i in 0..n {
         if typed.is_null(i) {
             builder.append_null();
@@ -783,8 +816,8 @@ fn fake_utf8_array<O: OffsetSizeTrait>(
                 .unwrap_or(i);
             if let Some(ekey) = entity_keys.get(key_row) {
                 let seed = lookup.seed_for_present(ekey);
-                let val =
-                    format_fake_into(kind, &seed, linked, &mut row_buf).unwrap_or(row_buf.as_str());
+                let val = format_fake_into(kind, &seed, linked, email_domain, &mut row_buf)
+                    .unwrap_or(row_buf.as_str());
                 builder.append_value(val);
             } else {
                 builder.append_value(lookup.absent_value());
@@ -792,6 +825,33 @@ fn fake_utf8_array<O: OffsetSizeTrait>(
         }
     }
     Ok(Arc::new(builder.finish()))
+}
+
+fn write_uuid_v4(buf: &mut String, seed: &[u8; 32]) {
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&seed[..16]);
+    bytes[6] = (bytes[6] & 0x0F) | 0x40;
+    bytes[8] = (bytes[8] & 0x3F) | 0x80;
+    let _ = write!(
+        buf,
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15],
+    );
 }
 
 fn pick<'a>(table: &'a [&'a str], val: u64) -> &'a str {
@@ -826,7 +886,7 @@ mod new_fake_kind_tests {
 
     fn render(kind: FakeKind, seed: &[u8; 32]) -> String {
         let mut buf = String::new();
-        match format_fake_into(kind, seed, false, &mut buf) {
+        match format_fake_into(kind, seed, false, None, &mut buf) {
             Some(static_val) => static_val.to_owned(),
             None => buf,
         }
@@ -1028,6 +1088,7 @@ mod new_fake_kind_tests {
                 &key_col,
                 None,
                 link_group,
+                None,
                 &key,
                 None,
                 None,
@@ -1058,5 +1119,134 @@ mod new_fake_kind_tests {
             // Empty string key and NULL key must not collide.
             assert_ne!(out.value(3), out.value(4));
         }
+    }
+
+    #[test]
+    fn unique_email_is_deterministic_unique_and_supports_custom_domain() {
+        use arrow_array::StringArray;
+        use std::collections::BTreeSet;
+
+        let key = SecretBytes::new((1_u8..=32).collect::<Vec<_>>());
+        let entity_keys: Vec<Option<Sensitive<String>>> = (0..128)
+            .map(|i| Some(Sensitive::new(format!("USR-{i:04}"))))
+            .chain([None, Some(Sensitive::new("USR-0000".to_owned()))])
+            .collect();
+        let mut inputs: Vec<Option<&str>> = vec![Some("orig@example.org"); entity_keys.len()];
+        inputs[5] = None; // NULL cell must be preserved
+        let input = StringArray::from(inputs);
+
+        // Default domain (@synthetic.invalid)
+        let out_default = fake_array_with_options(
+            "email",
+            &input,
+            FakeKind::UniqueEmail,
+            &EntityType::Patient,
+            &entity_keys,
+            None,
+            None,
+            &key,
+        )
+        .expect("unique_email default domain");
+        let out_default = out_default
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("StringArray");
+
+        // Custom domain (@qa.example.test)
+        let out_custom = fake_array_with_options(
+            "email",
+            &input,
+            FakeKind::UniqueEmail,
+            &EntityType::Patient,
+            &entity_keys,
+            None,
+            Some("qa.example.test"),
+            &key,
+        )
+        .expect("unique_email custom domain");
+        let out_custom = out_custom
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("StringArray");
+
+        assert!(out_default.is_null(5));
+        assert!(out_custom.is_null(5));
+
+        let mut seen = BTreeSet::new();
+        for i in 0..128 {
+            if i == 5 {
+                continue;
+            }
+            let def_val = out_default.value(i);
+            let cust_val = out_custom.value(i);
+            let (def_local, def_dom) = def_val.split_once('@').expect("at sign");
+            let (cust_local, cust_dom) = cust_val.split_once('@').expect("at sign");
+            assert_eq!(def_dom, "synthetic.invalid");
+            assert_eq!(cust_dom, "qa.example.test");
+            assert_eq!(def_local, cust_local, "UUID local part must match");
+            // RFC 4122 v4 UUID format check (8-4-4-4-12 with version 4 & variant 8/9/a/b)
+            assert_eq!(def_local.len(), 36);
+            assert_eq!(def_local.as_bytes()[14], b'4');
+            assert!(matches!(
+                def_local.as_bytes()[19],
+                b'8' | b'9' | b'a' | b'b'
+            ));
+            assert!(seen.insert(def_local.to_owned()), "duplicate UUID at {i}");
+        }
+
+        // Absent entity key fallback uses custom domain and differs from present keys
+        let absent_custom = out_custom.value(128);
+        assert!(absent_custom.ends_with("@qa.example.test"));
+        assert!(!seen.contains(absent_custom.split_once('@').expect("at").0));
+
+        // Determinism: repeated entity key USR-0000 at index 129 matches index 0
+        assert_eq!(out_default.value(0), out_default.value(129));
+        assert_eq!(out_custom.value(0), out_custom.value(129));
+    }
+
+    #[test]
+    fn email_fake_kind_supports_custom_email_domain() {
+        use arrow_array::StringArray;
+
+        let key = SecretBytes::new((1_u8..=32).collect::<Vec<_>>());
+        let entity_keys = vec![Some(Sensitive::new("USR-0000".to_owned()))];
+        let input = StringArray::from(vec![Some("orig@example.org")]);
+
+        // FakeKind::Email with custom domain preserves local part and replaces domain
+        let email_default = fake_array_with_options(
+            "email",
+            &input,
+            FakeKind::Email,
+            &EntityType::Patient,
+            &entity_keys,
+            None,
+            None,
+            &key,
+        )
+        .expect("email default");
+        let email_custom = fake_array_with_options(
+            "email",
+            &input,
+            FakeKind::Email,
+            &EntityType::Patient,
+            &entity_keys,
+            None,
+            Some("qa.example.test"),
+            &key,
+        )
+        .expect("email custom");
+        let email_default = email_default
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("StringArray");
+        let email_custom = email_custom
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("StringArray");
+        let (l1, d1) = email_default.value(0).split_once('@').expect("at");
+        let (l2, d2) = email_custom.value(0).split_once('@').expect("at");
+        assert_eq!(l1, l2);
+        assert_eq!(d1, "synthetic.invalid");
+        assert_eq!(d2, "qa.example.test");
     }
 }

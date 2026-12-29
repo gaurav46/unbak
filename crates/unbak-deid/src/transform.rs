@@ -64,6 +64,7 @@ use crate::geo::{
 };
 use crate::noise::{CompiledNoisePrefixes, NoiseScratch, noise_array_with_ref};
 use crate::random_number::{CompiledRandomNumberPrefixes, random_number_array_with_ref};
+use crate::random_timestamp::{CompiledRandomTimestampPrefixes, random_timestamp_array_with_ref};
 use crate::redact::{cast_array, generalize_array, null_array, redact_array};
 use crate::regex_mask::{CompiledRegexMaskPlan, regex_mask_array_compiled};
 use crate::semi_structured::{
@@ -110,6 +111,7 @@ enum CompiledColumnRuleHmac {
     CustomCategorical(CompiledCategoricalPrefixes),
     CharacterScramble(CompiledCharacterScramblePrefixes),
     RandomNumber(CompiledRandomNumberPrefixes),
+    RandomTimestamp(CompiledRandomTimestampPrefixes),
     Continuous(CompiledContinuousPrefixes),
     EventTimestamps(CompiledEventTimestampsPrefixes),
     Geo(CompiledGeoPrefix),
@@ -1654,6 +1656,7 @@ impl DeidTransform {
                 key_ref,
                 kind,
                 link_group,
+                email_domain,
                 ..
             } => {
                 let effective_key_col = consistency_key_column.or(entity_key_column);
@@ -1691,6 +1694,7 @@ impl DeidTransform {
                     keys,
                     row_indices,
                     trimmed_group,
+                    email_domain.as_deref(),
                     key,
                     precompiled,
                     cached_seeds,
@@ -2336,6 +2340,45 @@ impl DeidTransform {
                     src_arr.as_ref(),
                     *min,
                     *max,
+                    *preserve_nulls,
+                    key_ctx.entity_type,
+                    key_ctx.key,
+                    key_ctx.entity_keys,
+                    row_indices,
+                    precompiled,
+                    &mut ctx.categorical_rng,
+                )
+            }
+            ColumnRule::RandomTimestamp {
+                start_timestamp,
+                end_timestamp,
+                consistent,
+                key_ref,
+                preserve_nulls,
+                ..
+            } => {
+                let key_ctx = self.resolve_optional_consistent_key_context(
+                    *consistent,
+                    key_ref.as_deref(),
+                    entity_type,
+                    None,
+                    consistency_key_column,
+                    ctx.batch,
+                    &mut ctx.entity_keys,
+                )?;
+                let precompiled = match compiled_column_hmac {
+                    Some(CompiledColumnRuleHmac::RandomTimestamp(p)) => Some(p),
+                    _ => None,
+                };
+                #[cfg(test)]
+                if *consistent && precompiled.is_none() {
+                    ctx.stats.column_hmac_runtime_rebuilds += 1;
+                }
+                random_timestamp_array_with_ref(
+                    &col_plan.name,
+                    src_arr.as_ref(),
+                    start_timestamp,
+                    end_timestamp,
                     *preserve_nulls,
                     key_ctx.entity_type,
                     key_ctx.key,
@@ -3406,6 +3449,7 @@ fn compile_column_rule_hmac(
             key_ref,
             kind,
             link_group,
+            email_domain,
             ..
         } => {
             let key = keys.get(key_ref)?;
@@ -3415,6 +3459,7 @@ fn compile_column_rule_hmac(
                 *kind,
                 entity_type,
                 trimmed_group,
+                email_domain.as_deref(),
                 key,
             )))
         }
@@ -3499,6 +3544,16 @@ fn compile_column_rule_hmac(
             let key = keys.get(key_ref.as_deref().unwrap_or(""))?;
             Some(CompiledColumnRuleHmac::RandomNumber(
                 CompiledRandomNumberPrefixes::compile(column, entity_type, key, cross_column),
+            ))
+        }
+        ColumnRule::RandomTimestamp {
+            consistent: true,
+            key_ref,
+            ..
+        } => {
+            let key = keys.get(key_ref.as_deref().unwrap_or(""))?;
+            Some(CompiledColumnRuleHmac::RandomTimestamp(
+                CompiledRandomTimestampPrefixes::compile(column, entity_type, key, cross_column),
             ))
         }
         ColumnRule::EventTimestamps {
@@ -4083,6 +4138,7 @@ mod tests {
                             kind: FakeKind::FirstName,
                             link_group: None,
                             consistent_with: None,
+                            email_domain: None,
                         },
                     ),
                     ColumnPolicy::new(
@@ -4113,6 +4169,7 @@ mod tests {
                             kind: FakeKind::FullName,
                             link_group: None,
                             consistent_with: None,
+                            email_domain: None,
                         },
                     },
                     // Sparse override (3/30 rows, with NULLs in `tag`) on `name` using Fake.
@@ -4124,6 +4181,7 @@ mod tests {
                             kind: FakeKind::LastName,
                             link_group: None,
                             consistent_with: None,
+                            email_domain: None,
                         },
                     },
                     // Full-match single override on `ssn` (matches all 30 rows via != 'NOPE' on non-null col?
@@ -4876,6 +4934,7 @@ mod tests {
                             kind: FakeKind::FirstName,
                             link_group: Some("person".to_owned()),
                             consistent_with: None,
+                            email_domain: None,
                         },
                     ),
                     ColumnPolicy::new(
@@ -4885,6 +4944,7 @@ mod tests {
                             kind: FakeKind::LastName,
                             link_group: Some("person".to_owned()),
                             consistent_with: None,
+                            email_domain: None,
                         },
                     ),
                     ColumnPolicy::new(
@@ -4894,6 +4954,7 @@ mod tests {
                             kind: FakeKind::Email,
                             link_group: None,
                             consistent_with: None,
+                            email_domain: None,
                         },
                     ),
                     ColumnPolicy::new(
@@ -4917,6 +4978,7 @@ mod tests {
                                         kind: FakeKind::FullName,
                                         link_group: Some("person".to_owned()),
                                         consistent_with: None,
+                                        email_domain: None,
                                     }),
                                 },
                             ],
@@ -4944,6 +5006,7 @@ mod tests {
                                         kind: FakeKind::Email,
                                         link_group: Some("person".to_owned()),
                                         consistent_with: None,
+                                        email_domain: None,
                                     }),
                                 },
                             ],
@@ -5295,6 +5358,7 @@ mod tests {
                             // Intentional surrounding spaces to verify trimmed cache-key matching.
                             link_group: Some(" person_group ".to_owned()),
                             consistent_with: None,
+                            email_domain: None,
                         },
                     ),
                     ColumnPolicy::new(
@@ -5304,6 +5368,7 @@ mod tests {
                             kind: FakeKind::LastName,
                             link_group: Some("person_group".to_owned()),
                             consistent_with: None,
+                            email_domain: None,
                         },
                     ),
                     ColumnPolicy::new(
@@ -5313,6 +5378,7 @@ mod tests {
                             kind: FakeKind::Email,
                             link_group: Some("person_group".to_owned()),
                             consistent_with: None,
+                            email_domain: None,
                         },
                     ),
                     ColumnPolicy::new(
@@ -5326,6 +5392,7 @@ mod tests {
                                         kind: FakeKind::FirstName,
                                         link_group: Some("person_group".to_owned()),
                                         consistent_with: None,
+                                        email_domain: None,
                                     }),
                                 },
                                 PathMaskRule {
@@ -5335,6 +5402,7 @@ mod tests {
                                         kind: FakeKind::LastName,
                                         link_group: Some(" person_group ".to_owned()),
                                         consistent_with: None,
+                                        email_domain: None,
                                     }),
                                 },
                                 PathMaskRule {
@@ -5344,6 +5412,7 @@ mod tests {
                                         kind: FakeKind::Email,
                                         link_group: Some("person_group".to_owned()),
                                         consistent_with: None,
+                                        email_domain: None,
                                     }),
                                 },
                             ],
@@ -5360,6 +5429,7 @@ mod tests {
                                     kind: FakeKind::FullName,
                                     link_group: Some("person_group".to_owned()),
                                     consistent_with: None,
+                                    email_domain: None,
                                 }),
                             }],
                             on_parse_error: ParseErrorFallback::FailRun,
@@ -5375,6 +5445,7 @@ mod tests {
                             kind: FakeKind::FullName,
                             link_group: Some("person_group".to_owned()),
                             consistent_with: None,
+                            email_domain: None,
                         },
                     },
                     RowRule::ConditionalColumn {
@@ -5389,6 +5460,7 @@ mod tests {
                                         kind: FakeKind::FullName,
                                         link_group: Some("person_group".to_owned()),
                                         consistent_with: None,
+                                        email_domain: None,
                                     }),
                                 },
                                 PathMaskRule {
@@ -5697,6 +5769,7 @@ mod tests {
                         kind: FakeKind::FirstName,
                         link_group: Some("group_a".to_owned()),
                         consistent_with: None,
+                        email_domain: None,
                     },
                     EntityType::Patient,
                     "patient_id",
@@ -5709,6 +5782,7 @@ mod tests {
                         kind: FakeKind::LastName,
                         link_group: Some("group_a".to_owned()),
                         consistent_with: None,
+                        email_domain: None,
                     },
                     EntityType::Patient,
                     "patient_id",
@@ -5721,6 +5795,7 @@ mod tests {
                         kind: FakeKind::FirstName,
                         link_group: Some("group_b".to_owned()),
                         consistent_with: None,
+                        email_domain: None,
                     },
                     EntityType::Patient,
                     "patient_id",
@@ -5733,6 +5808,7 @@ mod tests {
                         kind: FakeKind::FirstName,
                         link_group: Some("group_a".to_owned()),
                         consistent_with: None,
+                        email_domain: None,
                     },
                     EntityType::Patient,
                     "patient_id",
@@ -5745,6 +5821,7 @@ mod tests {
                         kind: FakeKind::FirstName,
                         link_group: Some("group_a".to_owned()),
                         consistent_with: None,
+                        email_domain: None,
                     },
                     EntityType::Member,
                     "patient_id",
@@ -5757,6 +5834,7 @@ mod tests {
                         kind: FakeKind::FirstName,
                         link_group: Some("group_a".to_owned()),
                         consistent_with: None,
+                        email_domain: None,
                     },
                     EntityType::Patient,
                     "member_id",
@@ -5769,6 +5847,7 @@ mod tests {
                         kind: FakeKind::FirstName,
                         link_group: None,
                         consistent_with: None,
+                        email_domain: None,
                     },
                     EntityType::Patient,
                     "patient_id",
@@ -7005,6 +7084,7 @@ mod tests {
                     kind: FakeKind::LastName,
                     link_group: Some("grp".to_owned()),
                     consistent_with: None,
+                    email_domain: None,
                 },
             },
             RowRule::ConditionalColumn {
@@ -7015,6 +7095,7 @@ mod tests {
                     kind: FakeKind::FullName,
                     link_group: Some("grp".to_owned()),
                     consistent_with: None,
+                    email_domain: None,
                 },
             },
             RowRule::ConditionalColumn {
@@ -7050,6 +7131,7 @@ mod tests {
                     kind: FakeKind::FirstName,
                     link_group: Some("grp".to_owned()),
                     consistent_with: None,
+                    email_domain: None,
                 },
             ),
             ColumnPolicy::new(
@@ -7506,6 +7588,7 @@ mod tests {
                             kind: FakeKind::FullName,
                             link_group: None,
                             consistent_with: Some("account_id".to_owned()),
+                            email_domain: None,
                         },
                     ),
                 ],
@@ -8224,6 +8307,7 @@ mod tests {
             FakeKind::FirstName,
             &EntityType::Patient,
             None,
+            None,
             &key,
         );
         assert_eq!(format!("{fake_p:?}"), "CompiledFakePrefixes(<redacted>)");
@@ -8285,6 +8369,7 @@ mod tests {
                     kind: FakeKind::FirstName,
                     link_group: Some("person".to_owned()),
                     consistent_with: None,
+                    email_domain: None,
                 },
             ),
             ColumnPolicy::new(
@@ -8463,6 +8548,7 @@ mod tests {
                     kind: FakeKind::FirstName,
                     link_group: None,
                     consistent_with: None,
+                    email_domain: None,
                 },
             },
             RowRule::ConditionalColumn {
@@ -9614,6 +9700,7 @@ mod tests {
                             kind: FakeKind::FirstName,
                             link_group: None,
                             consistent_with: None,
+email_domain: None,
                         },
                     ),
                     ColumnPolicy::new(
@@ -9623,6 +9710,7 @@ mod tests {
                             kind: FakeKind::LastName,
                             link_group: None,
                             consistent_with: None,
+email_domain: None,
                         },
                     ),
                 ],

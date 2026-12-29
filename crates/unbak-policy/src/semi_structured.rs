@@ -100,6 +100,8 @@ pub enum SemiStructuredLeafAction {
     SequentialInteger,
     /// Data-free bounded uniform random number generator (`random_number`).
     RandomNumber,
+    /// Data-free bounded uniform random timestamp generator (`random_timestamp`).
+    RandomTimestamp,
     /// Two-pass `continuous` multivariate numeric synthesis (forbidden inside a semi-structured mask).
     Continuous,
     /// Cross-column `template` composition (forbidden as a semi-structured leaf action).
@@ -141,6 +143,7 @@ impl SemiStructuredLeafAction {
             Self::CustomCategorical => "custom_categorical",
             Self::SequentialInteger => "sequential_integer",
             Self::RandomNumber => "random_number",
+            Self::RandomTimestamp => "random_timestamp",
             Self::Continuous => "continuous",
             Self::Template => "template",
             Self::Algebraic => "algebraic",
@@ -191,6 +194,7 @@ impl From<&ColumnRule> for SemiStructuredLeafAction {
             ColumnRule::CustomCategorical { .. } => Self::CustomCategorical,
             ColumnRule::SequentialInteger { .. } => Self::SequentialInteger,
             ColumnRule::RandomNumber { .. } => Self::RandomNumber,
+            ColumnRule::RandomTimestamp { .. } => Self::RandomTimestamp,
             ColumnRule::Continuous { .. } => Self::Continuous,
             ColumnRule::Template { .. } => Self::Template,
             ColumnRule::Algebraic { .. } => Self::Algebraic,

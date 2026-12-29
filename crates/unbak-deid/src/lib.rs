@@ -39,6 +39,7 @@ pub mod noise;
 mod numeric_clamp;
 mod path_automaton;
 pub mod random_number;
+pub mod random_timestamp;
 pub mod redact;
 pub mod regex_mask;
 pub mod semi_structured;
@@ -77,8 +78,9 @@ pub use entity::{
     DOMAIN_CONTINUOUS_LINKED, DOMAIN_CONTINUOUS_LINKED_REF, DOMAIN_CONTINUOUS_REF,
     DOMAIN_CUSTOM_CATEGORICAL, DOMAIN_DATE_SHIFT, DOMAIN_EVENT_TIMESTAMPS,
     DOMAIN_EVENT_TIMESTAMPS_REF, DOMAIN_FAKE, DOMAIN_FAKE_LINKED, DOMAIN_FPE, DOMAIN_GEO,
-    DOMAIN_GEO_REF, DOMAIN_NOISE, DOMAIN_RANDOM_NUMBER, DOMAIN_RANDOM_NUMBER_REF, DOMAIN_TOKENIZE,
-    ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG, EntityLinkMap, hmac_sha256_framed,
+    DOMAIN_GEO_REF, DOMAIN_NOISE, DOMAIN_RANDOM_NUMBER, DOMAIN_RANDOM_NUMBER_REF,
+    DOMAIN_RANDOM_TIMESTAMP, DOMAIN_RANDOM_TIMESTAMP_REF, DOMAIN_TOKENIZE, ENTITY_KEY_ABSENT_TAG,
+    ENTITY_KEY_PRESENT_TAG, EntityLinkMap, hmac_sha256_framed,
 };
 pub use error::{DeidError, Result};
 pub use event_timestamps::{
@@ -86,7 +88,7 @@ pub use event_timestamps::{
     DEFAULT_MAX_EVENT_TIMESTAMP_TOTAL_BINS, EventTimestampsPartitionStats, EventTimestampsProfile,
     EventTimestampsProfiler, event_timestamps_sequence_arrays,
 };
-pub use fake::fake_array_with_link_group;
+pub use fake::{fake_array_with_link_group, fake_array_with_options};
 #[cfg(any(test, feature = "test-support"))]
 pub use fake::{generate_fake, generate_fake_opt};
 pub use find_and_replace::{
@@ -99,6 +101,7 @@ pub use geo::{
 };
 pub use noise::noise_array;
 pub use random_number::random_number_array;
+pub use random_timestamp::random_timestamp_array;
 #[cfg(any(test, feature = "test-support"))]
 pub use redact::generalize_zip3_safe_harbor;
 pub use redact::{
