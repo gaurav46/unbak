@@ -146,6 +146,7 @@ import type {
   RunLogEntry,
   RunLogLevel,
   RunLogMode,
+  RunLogsResponse,
   RunPartition,
   RunStatus,
   SinkRecord,
@@ -12557,6 +12558,8 @@ const JobLogPanel = memo(function JobLogPanel({
     filterKey: string;
     entries: RunLogEntry[];
     nextCursor: number | null;
+    totalMatching: number;
+    baseData: RunLogsResponse | undefined;
   } | null>(null);
   const [loadingMoreFilterKey, setLoadingMoreFilterKey] = useState<string | null>(null);
   const [loadMoreError, setLoadMoreError] = useState<{
@@ -12781,7 +12784,10 @@ const JobLogPanel = memo(function JobLogPanel({
     ? activeAppendedPages.nextCursor
     : (data?.next_cursor ?? null);
   const effectiveCursor = nextCursor ?? lastLoadedSeq;
-  const totalMatching = data?.total_matching ?? 0;
+  const totalMatching =
+    activeAppendedPages && activeAppendedPages.baseData === data
+      ? activeAppendedPages.totalMatching
+      : (data?.total_matching ?? 0);
   const hasKnownMoreLogs = nextCursor !== null || totalMatching > allEntries.length;
   const showPaginationFooter = effectiveCursor !== null && (hasKnownMoreLogs || runIsActive);
 
@@ -12802,6 +12808,7 @@ const JobLogPanel = memo(function JobLogPanel({
     const requestId = loadMoreRequestIdRef.current + 1;
     loadMoreRequestIdRef.current = requestId;
     const requestFilterKey = activeFilterKey;
+    const requestBaseData = data;
     setLoadingMoreFilterKey(requestFilterKey);
     setLoadMoreError(null);
     setTailStatus(null);
@@ -12822,14 +12829,32 @@ const JobLogPanel = memo(function JobLogPanel({
       if (controller.signal.aborted || loadMoreRequestIdRef.current !== requestId) {
         return;
       }
+      if (
+        Boolean(run.diagnostic_logging) &&
+        activeFilters.mode === 'diagnostic' &&
+        Boolean(page.diagnostic_expired)
+      ) {
+        setServerExpiredRunId(run.id);
+        resetPagination();
+        evictDiagnosticLogQueries();
+        return;
+      }
       if (page.entries.length === 0) {
         setAppendedPages((prev) =>
           prev && prev.filterKey === requestFilterKey
             ? {
                 ...prev,
                 nextCursor: page.next_cursor ?? null,
+                totalMatching: page.total_matching,
+                baseData: requestBaseData,
               }
-            : prev,
+            : {
+                filterKey: requestFilterKey,
+                entries: [],
+                nextCursor: page.next_cursor ?? null,
+                totalMatching: page.total_matching,
+                baseData: requestBaseData,
+              },
         );
         setTailStatus({
           filterKey: requestFilterKey,
@@ -12843,6 +12868,8 @@ const JobLogPanel = memo(function JobLogPanel({
               ? [...prev.entries, ...page.entries]
               : [...page.entries],
           nextCursor: page.next_cursor ?? null,
+          totalMatching: page.total_matching,
+          baseData: requestBaseData,
         }));
       }
     } catch (err) {
