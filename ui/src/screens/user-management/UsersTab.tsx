@@ -1043,8 +1043,8 @@ export function UsersTab({
                                 ariaLabel={`Permission override details for ${ov.permission} on ${u.username}`}
                                 triggerClassName={`rounded-lg px-2 py-0.5 font-mono text-[11px] font-medium border cursor-pointer ${
                                   ov.effect === 'grant'
-                                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
-                                    : 'bg-rose-50 text-rose-800 border-rose-200 hover:bg-rose-100'
+                                    ? 'bg-emerald-50 text-emerald-800 border-emerald-600 hover:bg-emerald-100'
+                                    : 'bg-rose-50 text-rose-800 border-rose-600 hover:bg-rose-100'
                                 }`}
                               >
                                 {ov.effect === 'grant' ? '+' : '−'}

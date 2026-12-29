@@ -349,13 +349,9 @@ export function KeysSecretsScreen({
   const copyRequestIdRef = useRef(0);
   const deletingRef = useRef(false);
   const rotatingRef = useRef(false);
-  const { copiedValue: copiedSecretId, copy: copySecretValue } = useCopyFeedback({
+  const { copiedKey: copiedFieldKey, copy: copySecretField } = useCopyFeedback<string>({
     allowExecCommandFallback: true,
   });
-  const { copiedKey: copiedExternalRefSecretId, copy: copyExternalRefValue } =
-    useCopyFeedback<string>({
-      allowExecCommandFallback: true,
-    });
   const tablePopoverResetKey = `${searchQuery}|${purposeFilter}|${backendFilter}|${String(unusedOnly)}`;
 
   useEffect(() => {
@@ -368,7 +364,7 @@ export function KeysSecretsScreen({
   const handleCopySecretId = useCallback(
     async (secret: Pick<SecretRef, 'id' | 'name'>) => {
       const requestId = ++copyRequestIdRef.current;
-      const copied = await copySecretValue(secret.id);
+      const copied = await copySecretField(secret.id, `id:${secret.id}`);
       if (!isMountedRef.current || copyRequestIdRef.current !== requestId) {
         return;
       }
@@ -383,14 +379,14 @@ export function KeysSecretsScreen({
         `Unable to copy secret ID for "${secret.name}" (${secret.id}). Copy it manually or try again.`,
       );
     },
-    [copySecretValue],
+    [copySecretField],
   );
 
   const handleCopyExternalRef = useCallback(
     async (secret: Pick<SecretRef, 'id' | 'name' | 'external_ref'>) => {
       if (!secret.external_ref) return;
       const requestId = ++copyRequestIdRef.current;
-      const copied = await copyExternalRefValue(secret.external_ref, secret.id);
+      const copied = await copySecretField(secret.external_ref, `ref:${secret.id}`);
       if (!isMountedRef.current || copyRequestIdRef.current !== requestId) {
         return;
       }
@@ -407,7 +403,7 @@ export function KeysSecretsScreen({
         `Unable to copy external reference for "${secret.name}" (${secret.external_ref}). Copy it manually or try again.`,
       );
     },
-    [copyExternalRefValue],
+    [copySecretField],
   );
 
   const closeEditModal = useCallback(() => {
@@ -958,13 +954,13 @@ export function KeysSecretsScreen({
                                   type="button"
                                   onClick={() => void handleCopySecretId(secret)}
                                   aria-label={
-                                    copiedSecretId === secret.id
+                                    copiedFieldKey === `id:${secret.id}`
                                       ? `Copied ID for secret ${secret.name}`
                                       : `Copy ID for secret ${secret.name}`
                                   }
                                   className="inline-flex items-center gap-1 rounded-md border border-outline bg-white px-1.5 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
                                 >
-                                  {copiedSecretId === secret.id ? (
+                                  {copiedFieldKey === `id:${secret.id}` ? (
                                     <Check
                                       className="h-3 w-3 text-emerald-700"
                                       aria-hidden="true"
@@ -972,7 +968,9 @@ export function KeysSecretsScreen({
                                   ) : (
                                     <Copy className="h-3 w-3 text-slate-500" aria-hidden="true" />
                                   )}
-                                  <span>{copiedSecretId === secret.id ? 'Copied' : 'Copy ID'}</span>
+                                  <span>
+                                    {copiedFieldKey === `id:${secret.id}` ? 'Copied' : 'Copy ID'}
+                                  </span>
                                 </button>
                               </div>
                             </td>
@@ -1011,13 +1009,13 @@ export function KeysSecretsScreen({
                                     type="button"
                                     onClick={() => void handleCopyExternalRef(secret)}
                                     aria-label={
-                                      copiedExternalRefSecretId === secret.id
+                                      copiedFieldKey === `ref:${secret.id}`
                                         ? `Copied Ref for secret ${secret.name}`
                                         : `Copy Ref for secret ${secret.name}`
                                     }
                                     className="inline-flex items-center gap-1 rounded-md border border-outline bg-white px-1.5 py-0.5 font-sans text-[11px] font-medium text-slate-700 hover:bg-slate-50 focus-ring-visible"
                                   >
-                                    {copiedExternalRefSecretId === secret.id ? (
+                                    {copiedFieldKey === `ref:${secret.id}` ? (
                                       <Check
                                         className="h-3 w-3 text-emerald-700"
                                         aria-hidden="true"
@@ -1026,7 +1024,7 @@ export function KeysSecretsScreen({
                                       <Copy className="h-3 w-3 text-slate-500" aria-hidden="true" />
                                     )}
                                     <span>
-                                      {copiedExternalRefSecretId === secret.id
+                                      {copiedFieldKey === `ref:${secret.id}`
                                         ? 'Copied'
                                         : 'Copy Ref'}
                                     </span>
