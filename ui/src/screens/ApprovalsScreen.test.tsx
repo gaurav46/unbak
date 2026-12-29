@@ -2316,7 +2316,7 @@ describe('ApprovalsScreen', () => {
     expect(editorLink).toHaveTextContent('Open in Policy Editor');
 
     const auditToggle = within(card).getByRole('button', {
-      name: `Audit details for ${subject}`,
+      name: `Audit details Verification hash for ${subject}`,
     });
     expect(auditToggle).toHaveTextContent('Audit details');
     await user.click(auditToggle);

@@ -254,7 +254,10 @@ describe('Privacy Hub Summary & Recommended Rules Drawer', () => {
     expect(previewBtn).toHaveFocus();
     expect(previewBtn).toHaveAttribute('aria-busy', 'true');
     expect(previewBtn).toHaveAttribute('aria-disabled', 'true');
-    expect(within(firstNameRow).getByRole('status')).toHaveTextContent(/loading masked preview/i);
+    const loadingStatus = within(firstNameRow)
+      .getAllByRole('status')
+      .find((el) => /loading masked preview/i.test(el.textContent ?? ''));
+    expect(loadingStatus).toBeDefined();
     expect(screen.getByTestId('live-announcer')).toHaveTextContent(
       /loading masked preview for dbo\.Patients\.first_name/i,
     );
@@ -363,7 +366,9 @@ describe('Privacy Hub Summary & Recommended Rules Drawer', () => {
     // Retry with empty sample response — polite status message rendered and announced.
     mode = 'empty';
     await user.click(previewBtn);
-    const status = await within(firstNameRow).findByRole('status');
+    const status = await within(firstNameRow).findByTestId(
+      'recommendation-preview-dbo.Patients.first_name',
+    );
     expect(status).toHaveTextContent('No sample rows available for preview.');
     expect(previewBtn).toHaveFocus();
     expect(previewBtn).toHaveTextContent(/refresh masked preview/i);

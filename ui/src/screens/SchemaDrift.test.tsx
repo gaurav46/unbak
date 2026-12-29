@@ -2306,9 +2306,11 @@ describe('Schema drift ledger UI', () => {
     );
     await user.selectOptions(pronounsSelect, 'redact');
     expect(pronounsSelect).toHaveValue('redact');
-    expect(
-      within(dialog).queryByTestId('apply-drift-policies-snapshot-warning'),
-    ).not.toBeInTheDocument();
+    const initialSnapshotWarning = within(dialog).getByTestId(
+      'apply-drift-policies-snapshot-warning',
+    );
+    expect(initialSnapshotWarning).toHaveAttribute('role', 'status');
+    expect(initialSnapshotWarning).toBeEmptyDOMElement();
 
     // Background policy refresh fails while the drawer is open.
     failPolicies = true;

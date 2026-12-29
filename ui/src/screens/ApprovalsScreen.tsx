@@ -1333,7 +1333,10 @@ const ApprovalCard = memo(function ApprovalCard({
         <div className="pt-1">
           <button
             type="button"
-            aria-label={formatRowActionLabel(auditDetailsLabel, policyVersionSubject)}
+            aria-label={formatRowActionLabel(
+              `${auditDetailsLabel} Verification hash`,
+              policyVersionSubject,
+            )}
             aria-expanded={auditOpen}
             aria-controls={auditOpen ? auditPanelId : undefined}
             onClick={() => setAuditOpen((prev) => !prev)}

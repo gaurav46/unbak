@@ -389,23 +389,29 @@ export function LoginScreen({
             />
           }
           message={
-            sessionEndedReason && !signupOpen ? `Session expired. ${sessionEndedReason}` : null
+            sessionEndedReason && !signupOpen
+              ? [
+                  `Session expired. ${sessionEndedReason}`,
+                  preservedScreenLabel
+                    ? `${
+                        expiredUsername
+                          ? `Sign in as ${expiredUsername} to return to ${preservedScreenLabel}.`
+                          : `Sign in with the same account to return to ${preservedScreenLabel}.`
+                      } ${
+                        preservedDraftName
+                          ? `Your unsaved draft for ${preservedDraftName} is preserved in this tab.`
+                          : hasPreservedDrafts
+                            ? 'Your unsaved policy drafts are preserved in this tab.'
+                            : 'Any unsaved policy drafts stay saved when signing back in with the same account.'
+                      }`
+                    : null,
+                ]
+                  .filter(Boolean)
+                  .join(' ')
+              : null
           }
           className="p-3.5 text-xs font-semibold leading-relaxed text-amber-950"
-        >
-          {sessionEndedReason && !signupOpen && preservedScreenLabel && (
-            <p className="font-normal text-amber-900">
-              {expiredUsername
-                ? `Sign in as ${expiredUsername} to return to ${preservedScreenLabel}.`
-                : `Sign in with the same account to return to ${preservedScreenLabel}.`}{' '}
-              {preservedDraftName
-                ? `Your unsaved draft for ${preservedDraftName} is preserved in this tab.`
-                : hasPreservedDrafts
-                  ? 'Your unsaved policy drafts are preserved in this tab.'
-                  : 'Any unsaved policy drafts stay saved when signing back in with the same account.'}
-            </p>
-          )}
-        </LiveStatusRegion>
+        />
 
         {forgotPasswordOpen && !requireSsoAuth ? (
           <section

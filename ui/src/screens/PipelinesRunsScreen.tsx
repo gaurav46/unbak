@@ -3976,7 +3976,7 @@ const RunsHistorySection = memo(function RunsHistorySection({
                                   contentMonospace={Boolean(run.selected_tables?.length)}
                                   scrollContainerRef={runHistoryScrollRef}
                                   resetKey={`${runsOffset}|${pipelineFilter}|${statusFilter}|${startDate}|${endDate}|${submittedLookupId ?? ''}`}
-                                  triggerClassName="inline-flex items-center rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 font-sans text-[11px] font-medium text-indigo-800 hover:bg-indigo-100 cursor-pointer"
+                                  triggerClassName="inline-flex items-center rounded-full border border-indigo-600 bg-indigo-50 px-2 py-0.5 font-sans text-[11px] font-medium text-indigo-800 hover:bg-indigo-100 cursor-pointer"
                                 >
                                   {scopeLabel}
                                 </DetailPopover>
@@ -11042,8 +11042,8 @@ function RunDetail({
                 resetKey={run.id}
                 triggerClassName={
                   diagnosticExpired
-                    ? 'inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-[11px] font-medium text-amber-900 hover:bg-amber-100 cursor-pointer'
-                    : 'inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-medium text-emerald-800 hover:bg-emerald-100 cursor-pointer'
+                    ? 'inline-flex items-center gap-1 rounded-full border border-amber-600 bg-amber-50 px-2.5 py-0.5 text-[11px] font-medium text-amber-900 hover:bg-amber-100 cursor-pointer'
+                    : 'inline-flex items-center gap-1 rounded-full border border-emerald-600 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-medium text-emerald-800 hover:bg-emerald-100 cursor-pointer'
                 }
               >
                 <ShieldCheck className="h-3 w-3 shrink-0" aria-hidden="true" />
@@ -11072,7 +11072,7 @@ function RunDetail({
                   triggerTestId="run-detail-scope-badge"
                   contentMonospace={Boolean(run.selected_tables?.length)}
                   resetKey={run.id}
-                  triggerClassName="inline-flex items-center rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-[11px] font-medium text-indigo-800 hover:bg-indigo-100 cursor-pointer"
+                  triggerClassName="inline-flex items-center rounded-full border border-indigo-600 bg-indigo-50 px-2.5 py-0.5 text-[11px] font-medium text-indigo-800 hover:bg-indigo-100 cursor-pointer"
                 >
                   {scopeLabel}
                 </DetailPopover>

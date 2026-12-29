@@ -47,8 +47,8 @@ export function SchemaDriftInlineBadge({
       resetKey={resetKey}
       triggerClassName={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold whitespace-nowrap cursor-pointer ${
         isBreaking
-          ? 'border-rose-300 bg-rose-50 text-rose-800 hover:bg-rose-100'
-          : 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
+          ? 'border-rose-600 bg-rose-50 text-rose-800 hover:bg-rose-100'
+          : 'border-amber-600 bg-amber-50 text-amber-900 hover:bg-amber-100'
       }`}
     >
       <TriangleExclamationPoint className="h-3 w-3 shrink-0" aria-hidden="true" />
