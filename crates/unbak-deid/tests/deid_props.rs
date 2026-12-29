@@ -651,6 +651,7 @@ async fn p0_synthetic_patients_end_to_end_zero_canaries_and_fk_joins_preserved()
                         kind: FakeKind::FirstName,
                         link_group: None,
                         consistent_with: None,
+                        email_domain: None,
                     },
                 ),
                 ColumnPolicy::new(
@@ -660,6 +661,7 @@ async fn p0_synthetic_patients_end_to_end_zero_canaries_and_fk_joins_preserved()
                         kind: FakeKind::LastName,
                         link_group: None,
                         consistent_with: None,
+                        email_domain: None,
                     },
                 ),
                 ColumnPolicy::new(
@@ -693,6 +695,7 @@ async fn p0_synthetic_patients_end_to_end_zero_canaries_and_fk_joins_preserved()
                         kind: FakeKind::Email,
                         link_group: None,
                         consistent_with: None,
+                        email_domain: None,
                     },
                 ),
                 ColumnPolicy::new(

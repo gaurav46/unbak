@@ -34,6 +34,7 @@ import type {
   PipelineImportMode,
   PipelineScheduleEntryInput,
   PipelineTag,
+  Policy,
 } from '../api/types';
 import { errorMessage } from '../api/client';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
@@ -196,6 +197,24 @@ interface LookupOption {
   name: string;
 }
 
+interface PolicyLookupOption extends LookupOption {
+  connection_id: string;
+  sink_id: string;
+  target_mode: Policy['target_mode'];
+}
+
+function isPolicyCompatible(
+  policy: Pick<Policy, 'connection_id' | 'sink_id' | 'target_mode'>,
+  targetMode: string,
+  connectionId: string,
+  sinkId: string,
+): boolean {
+  if (policy.target_mode !== targetMode) return false;
+  if (connectionId && policy.connection_id !== connectionId) return false;
+  if (sinkId && policy.sink_id !== sinkId) return false;
+  return true;
+}
+
 interface PolicyVersionOption {
   id: string;
   version: number;
@@ -214,7 +233,7 @@ interface ImportPipelineModalBodyProps {
   allReferencesResolved: boolean;
   connections: readonly LookupOption[];
   sinks: readonly LookupOption[];
-  policies: readonly LookupOption[];
+  policies: readonly PolicyLookupOption[];
   approvedVersions: readonly PolicyVersionOption[];
   connectionsQueryStatus: PickerQueryStatus;
   sinksQueryStatus: PickerQueryStatus;
@@ -346,12 +365,28 @@ function ImportPipelineModalBody({
   const connectionErrorId = useId();
   const sinkErrorId = useId();
   const policyErrorId = useId();
+  const policyHintId = useId();
   const nameErrorId = useId();
   const policyVersionErrorId = useId();
 
   const isLoadedSummaryVisible = Boolean(bundle) && !showPasteEditor;
   const hasSelectedPolicy = Boolean(effectivePolicyId);
   const jsonFieldError = fieldErrors.json ?? parsed.error;
+  const showEmptyCompatiblePoliciesHint =
+    Boolean(bundle) &&
+    Boolean(effectiveConnectionId) &&
+    Boolean(effectiveSinkId) &&
+    !policiesQueryStatus.isLoading &&
+    !policiesQueryStatus.error &&
+    policies.length === 0 &&
+    !fieldErrors.policy;
+  const policyDescribedBy =
+    [
+      fieldErrors.policy ? policyErrorId : null,
+      showEmptyCompatiblePoliciesHint ? policyHintId : null,
+    ]
+      .filter(Boolean)
+      .join(' ') || undefined;
 
   const armEditorFocus = useDismissFocusRestore({
     isVisible: !showPasteEditor,
@@ -389,16 +424,31 @@ function ImportPipelineModalBody({
     policyId: string;
     policyVersion: number | null;
   }) => {
+    const selectedPolicy = next.policyId ? policies.find((p) => p.id === next.policyId) : undefined;
+    const policyClearedOrIncompatible =
+      Boolean(next.policyId) &&
+      (!bundle ||
+        !selectedPolicy ||
+        !isPolicyCompatible(
+          selectedPolicy,
+          bundle.pipeline.target_mode,
+          next.connectionId,
+          next.sinkId,
+        ));
+    const effectiveNextPolicyId = policyClearedOrIncompatible ? '' : next.policyId;
+    const effectiveNextPolicyVersion = policyClearedOrIncompatible ? null : next.policyVersion;
     const resolved =
       Boolean(bundle) &&
       Boolean(next.connectionId) &&
       Boolean(next.sinkId) &&
-      Boolean(next.policyId) &&
-      next.policyVersion !== null;
+      Boolean(effectiveNextPolicyId) &&
+      effectiveNextPolicyVersion !== null;
     announce(
       resolved
         ? 'All target bindings resolved.'
-        : 'Target binding updated. Select missing target bindings.',
+        : policyClearedOrIncompatible
+          ? 'Target binding updated. Selected policy cleared because it is incompatible with the new target bindings.'
+          : 'Target binding updated. Select missing target bindings.',
     );
   };
 
@@ -841,7 +891,7 @@ function ImportPipelineModalBody({
                 required
                 aria-required="true"
                 invalid={Boolean(fieldErrors.policy)}
-                aria-describedby={fieldErrors.policy ? policyErrorId : undefined}
+                aria-describedby={policyDescribedBy}
                 {...policiesQueryStatus}
                 error={undefined}
                 disabled={
@@ -872,6 +922,12 @@ function ImportPipelineModalBody({
                   </option>
                 ))}
               </QueryBackedSelect>
+              {showEmptyCompatiblePoliciesHint && bundle && (
+                <p id={policyHintId} className="text-[11px] text-slate-600">
+                  No active policies match the selected connection, sink, and target mode (
+                  {bundle.pipeline.target_mode}).
+                </p>
+              )}
               <FieldError id={policyErrorId} error={fieldErrors.policy} />
             </div>
           </div>
@@ -1134,20 +1190,36 @@ export function ImportPipelineModal({
     return '';
   }, [sinkOverride, bundle, sinks]);
 
-  // Resolve policy_id: user override -> exact ID match -> reference name match -> empty.
+  const compatiblePolicies = useMemo(() => {
+    if (!bundle) return [];
+    return policies.filter((p) =>
+      isPolicyCompatible(p, bundle.pipeline.target_mode, effectiveConnectionId, effectiveSinkId),
+    );
+  }, [bundle, policies, effectiveConnectionId, effectiveSinkId]);
+
+  // Resolve policy_id: compatible user override -> compatible exact ID match -> compatible reference name match -> empty.
   const effectivePolicyId = useMemo(() => {
-    if (policyOverride !== null) return policyOverride;
     if (!bundle) return '';
-    if (policies.some((p) => p.id === bundle.pipeline.policy_id)) {
+    if (policyOverride !== null) {
+      return compatiblePolicies.some((p) => p.id === policyOverride) ? policyOverride : '';
+    }
+    if (compatiblePolicies.some((p) => p.id === bundle.pipeline.policy_id)) {
       return bundle.pipeline.policy_id;
     }
     const refName = bundle.references?.policy_name;
     if (refName) {
-      const byName = policies.find((p) => p.name === refName);
+      const byName = compatiblePolicies.find((p) => p.name === refName);
       if (byName) return byName.id;
     }
     return '';
-  }, [policyOverride, bundle, policies]);
+  }, [policyOverride, bundle, compatiblePolicies]);
+
+  const selectedCompatiblePolicy = useMemo(() => {
+    if (!bundle || !effectivePolicyId || !effectiveConnectionId || !effectiveSinkId) {
+      return null;
+    }
+    return compatiblePolicies.find((p) => p.id === effectivePolicyId) ?? null;
+  }, [bundle, effectivePolicyId, effectiveConnectionId, effectiveSinkId, compatiblePolicies]);
 
   const approvedVersionsQuery = usePolicyVersionSummaries(effectivePolicyId || null, 'approved');
   const approvedVersions = useMemo(
@@ -1255,7 +1327,7 @@ export function ImportPipelineModal({
     !isAnyLookupLoading &&
     Boolean(effectiveConnectionId) &&
     Boolean(effectiveSinkId) &&
-    Boolean(effectivePolicyId) &&
+    Boolean(selectedCompatiblePolicy) &&
     effectivePolicyVersion !== null;
 
   const resetOverrides = () => {
@@ -1297,7 +1369,12 @@ export function ImportPipelineModal({
       nextErrors.sink = 'Select a target sink.';
     }
     if (!effectivePolicyId) {
-      nextErrors.policy = 'Select an approved policy.';
+      nextErrors.policy =
+        effectiveConnectionId && effectiveSinkId && compatiblePolicies.length === 0
+          ? `No compatible approved policy is available for the selected connection, sink, and target mode (${bundle.pipeline.target_mode}).`
+          : 'Select an approved policy.';
+    } else if (effectiveConnectionId && effectiveSinkId && !selectedCompatiblePolicy) {
+      nextErrors.policy = `Selected policy does not match the chosen connection, sink, and target mode (${bundle.pipeline.target_mode}).`;
     }
     if (!effectiveName.trim()) {
       nextErrors.name = 'Pipeline name is required.';
@@ -1486,7 +1563,7 @@ export function ImportPipelineModal({
         allReferencesResolved={allReferencesResolved}
         connections={connections}
         sinks={sinks}
-        policies={policies}
+        policies={compatiblePolicies}
         approvedVersions={approvedVersions}
         connectionsQueryStatus={connectionsQueryStatus}
         sinksQueryStatus={sinksQueryStatus}
@@ -1538,12 +1615,54 @@ export function ImportPipelineModal({
         onConnectionChange={(value) => {
           setConnectionOverride(value);
           setSubmitError(null);
-          setFieldErrors((prev) => ({ ...prev, connection: undefined }));
+          const selectedPolicy = effectivePolicyId
+            ? policies.find((p) => p.id === effectivePolicyId)
+            : undefined;
+          const policyBecameIncompatible =
+            Boolean(effectivePolicyId) &&
+            (!bundle ||
+              !selectedPolicy ||
+              !isPolicyCompatible(
+                selectedPolicy,
+                bundle.pipeline.target_mode,
+                value,
+                effectiveSinkId,
+              ));
+          if (policyBecameIncompatible) {
+            setPolicyOverride(null);
+            setPolicyVersionOverride(null);
+          }
+          setFieldErrors((prev) => ({
+            ...prev,
+            connection: undefined,
+            ...(policyBecameIncompatible ? { policy: undefined, policyVersion: undefined } : {}),
+          }));
         }}
         onSinkChange={(value) => {
           setSinkOverride(value);
           setSubmitError(null);
-          setFieldErrors((prev) => ({ ...prev, sink: undefined }));
+          const selectedPolicy = effectivePolicyId
+            ? policies.find((p) => p.id === effectivePolicyId)
+            : undefined;
+          const policyBecameIncompatible =
+            Boolean(effectivePolicyId) &&
+            (!bundle ||
+              !selectedPolicy ||
+              !isPolicyCompatible(
+                selectedPolicy,
+                bundle.pipeline.target_mode,
+                effectiveConnectionId,
+                value,
+              ));
+          if (policyBecameIncompatible) {
+            setPolicyOverride(null);
+            setPolicyVersionOverride(null);
+          }
+          setFieldErrors((prev) => ({
+            ...prev,
+            sink: undefined,
+            ...(policyBecameIncompatible ? { policy: undefined, policyVersion: undefined } : {}),
+          }));
         }}
         onPolicyChange={(value) => {
           setPolicyOverride(value);

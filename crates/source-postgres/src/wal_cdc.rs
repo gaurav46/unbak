@@ -23,8 +23,8 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use futures::Stream;
 use tokio_util::sync::CancellationToken;
 use unbak_core::{
-    BudgetPermit, ByteBudget, TableId, compute_initial_capacities, fixed_row_bytes, format_pg_lsn,
-    is_varlen_logical, scale_bytes,
+    BudgetPermit, ByteBudget, Error as CoreError, Result as CoreResult, TableId,
+    compute_initial_capacities, fixed_row_bytes, format_pg_lsn, is_varlen_logical, scale_bytes,
 };
 use unbak_policy::WalDeleteMode;
 use unbak_types::LogicalType;
@@ -870,6 +870,8 @@ pub struct WalCdcBatchDecoder {
     budget: Arc<ByteBudget>,
     /// Single coalesced budget permit held for the active batch (dropped on flush).
     held_permit: Option<BudgetPermit>,
+    pending_msg_permit: Option<BudgetPermit>,
+    pending_chunk_permit: Option<BudgetPermit>,
 }
 
 struct RelationBinding {
@@ -1277,6 +1279,8 @@ impl WalCdcBatchDecoder {
             last_buffered_lsn: None,
             budget,
             held_permit: None,
+            pending_msg_permit: None,
+            pending_chunk_permit: None,
         }
     }
 
@@ -1499,6 +1503,79 @@ impl WalCdcBatchDecoder {
             });
         }
         Ok(Vec::new())
+    }
+
+    /// Blocking variant of [`Self::push_message`] executed on a dedicated
+    /// `tokio::task::spawn_blocking` worker thread, preserving `#1508`'s zero-copy `WireReader`
+    /// decoding into columnar Arrow builders with a single coalesced `held_permit`.
+    ///
+    /// Drops `msg` and `msg_permit` before invoking `on_batch` so raw wire bytes and their permit
+    /// are released before waiting on downstream batch permits.
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn push_message_blocking<F>(
+        &mut self,
+        handle: &tokio::runtime::Handle,
+        msg: PgWalMessage,
+        msg_permit: Option<BudgetPermit>,
+        chunk_permit: &mut Option<BudgetPermit>,
+        remaining_chunk_bytes: usize,
+        cancel: &CancellationToken,
+        mut on_batch: F,
+    ) -> CoreResult<bool>
+    where
+        F: FnMut(RecordBatch, u64) -> CoreResult<bool>,
+    {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        // Stash raw message/chunk permits so ensure_budget_for_row drops them atomically
+        // right before any blocking FIFO ByteBudget wait (zero race window).
+        self.pending_msg_permit = msg_permit;
+        self.pending_chunk_permit = chunk_permit.take();
+        let res = handle
+            .block_on(self.push_message(&msg, cancel))
+            .map_err(CoreError::from);
+        drop(msg);
+        drop(self.pending_msg_permit.take());
+        let mut batches = match res {
+            Ok(b) => b,
+            Err(err) => {
+                drop(self.pending_chunk_permit.take());
+                return Err(err);
+            }
+        };
+
+        if !batches.is_empty() {
+            // Release remaining chunk permit before awaiting downstream batch permits.
+            drop(self.pending_chunk_permit.take());
+            for (batch, batch_lsn) in batches.drain(..) {
+                if !on_batch(batch, batch_lsn)? {
+                    return Ok(false);
+                }
+            }
+        }
+
+        *chunk_permit = self.pending_chunk_permit.take();
+        if remaining_chunk_bytes > 0 && chunk_permit.is_none() {
+            if let Some(permit) = self.budget.try_acquire(remaining_chunk_bytes)? {
+                *chunk_permit = Some(permit);
+            } else {
+                // Flush held_permit and buffered rows before blocking on remaining_chunk_bytes.
+                if let Some((batch, max_lsn)) = self.finish().map_err(CoreError::from)?
+                    && !on_batch(batch, max_lsn)?
+                {
+                    return Ok(false);
+                }
+                self.held_permit = None;
+                *chunk_permit = Some(
+                    handle.block_on(
+                        self.budget
+                            .acquire_cancellable(remaining_chunk_bytes, cancel),
+                    )?,
+                );
+            }
+        }
+        Ok(true)
     }
 
     /// Flush any remaining buffered WAL rows into a final `(RecordBatch, max_lsn)`.
@@ -1790,6 +1867,8 @@ impl WalCdcBatchDecoder {
             }
         }
 
+        drop(self.pending_msg_permit.take());
+        drop(self.pending_chunk_permit.take());
         let permit = self.budget.acquire_cancellable(row_bytes, cancel).await?;
         self.held_permit = Some(permit);
         Ok(())
