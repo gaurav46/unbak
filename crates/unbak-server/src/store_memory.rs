@@ -66379,7 +66379,7 @@ mod tests {
             .find(|e| e.resource_id == run.id.to_string())
             .expect("clear audit entry");
         let obj = entry.metadata.as_object().expect("metadata object");
-        assert_eq!(obj.len(), 10);
+        assert_eq!(obj.len(), 11);
         assert_eq!(obj.get("clear_only"), Some(&json!(true)));
         assert_eq!(obj.get("pipeline_id"), Some(&json!(pipeline.id)));
         assert_eq!(
@@ -66392,6 +66392,7 @@ mod tests {
             "destination_namespace_mode",
             "destination_namespace_format",
             "destination_table_prefix",
+            "include_destination_metadata_columns",
             "destination_targets",
             "selected_tables",
         ] {
