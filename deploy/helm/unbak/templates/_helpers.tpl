@@ -446,6 +446,8 @@ Environment variables for optional external secret store backends.
 {{- define "unbak.externalSecretStores.env" -}}
 {{- with .Values.externalSecretStores -}}
 {{- if and .awsSecretsManager .awsSecretsManager.enabled }}
+- name: UNBAK_AWS_SECRETS_ENABLED
+  value: "true"
 {{- if .awsSecretsManager.region }}
 - name: UNBAK_AWS_SECRETS_REGION
   value: {{ .awsSecretsManager.region | quote }}

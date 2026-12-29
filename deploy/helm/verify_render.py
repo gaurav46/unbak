@@ -206,6 +206,14 @@ def verify_default_render(server_flags: set[str], worker_flags: set[str]) -> Non
     assert server_env["UNBAK_LISTEN_ADDR"] == "0.0.0.0:8080", (
         f"unexpected UNBAK_LISTEN_ADDR: {server_env['UNBAK_LISTEN_ADDR']}"
     )
+    for aws_env in (
+        "UNBAK_AWS_SECRETS_ENABLED",
+        "UNBAK_AWS_SECRETS_REGION",
+        "UNBAK_AWS_SECRETS_ENDPOINT",
+    ):
+        assert aws_env not in server_env, (
+            f"server must omit {aws_env} when awsSecretsManager.enabled=false: {server_env}"
+        )
 
     server_sc = server_container["securityContext"]
     assert server_sc["readOnlyRootFilesystem"] is True
@@ -266,6 +274,16 @@ def verify_default_render(server_flags: set[str], worker_flags: set[str]) -> Non
     unknown_worker = extract_flag_names(worker_args) - worker_flags
     assert not unknown_worker, f"unsupported worker flags: {unknown_worker}"
     assert "ports" not in worker_container, "worker container must expose zero inbound ports"
+
+    worker_env = {e["name"]: e.get("value") for e in worker_container.get("env", [])}
+    for aws_env in (
+        "UNBAK_AWS_SECRETS_ENABLED",
+        "UNBAK_AWS_SECRETS_REGION",
+        "UNBAK_AWS_SECRETS_ENDPOINT",
+    ):
+        assert aws_env not in worker_env, (
+            f"worker must omit {aws_env} when awsSecretsManager.enabled=false: {worker_env}"
+        )
 
     worker_sc = worker_container["securityContext"]
     assert worker_sc["readOnlyRootFilesystem"] is True
@@ -1023,11 +1041,83 @@ def verify_private_probe_networks_render(server_flags: set[str], worker_flags: s
     assert not unknown_worker, f"unsupported worker flags: {unknown_worker}"
 
 
+def verify_aws_secrets_manager_render() -> None:
+    def render_envs(extra_sets: list[str]) -> tuple[dict[str, Any], dict[str, Any]]:
+        docs = render_chart(extra_sets)
+        server = find_deployment(docs, "-server")
+        worker = find_deployment(docs, "-worker")
+        server_env = {
+            e["name"]: e.get("value")
+            for e in server["spec"]["template"]["spec"]["containers"][0].get("env", [])
+        }
+        worker_env = {
+            e["name"]: e.get("value")
+            for e in worker["spec"]["template"]["spec"]["containers"][0].get("env", [])
+        }
+        return server_env, worker_env
+
+    # EKS IRSA mode: enabled=true with empty region relies on AWS_REGION fallback gated on
+    # UNBAK_AWS_SECRETS_ENABLED="true".
+    irsa_server_env, irsa_worker_env = render_envs(
+        ["externalSecretStores.awsSecretsManager.enabled=true"]
+    )
+    for role, env in (("server", irsa_server_env), ("worker", irsa_worker_env)):
+        assert env.get("UNBAK_AWS_SECRETS_ENABLED") == "true", (
+            f"{role} must emit UNBAK_AWS_SECRETS_ENABLED='true' for IRSA: {env}"
+        )
+        assert "UNBAK_AWS_SECRETS_REGION" not in env, (
+            f"{role} must omit UNBAK_AWS_SECRETS_REGION when region is empty: {env}"
+        )
+        assert "UNBAK_AWS_SECRETS_ENDPOINT" not in env, (
+            f"{role} must omit UNBAK_AWS_SECRETS_ENDPOINT when endpoint is empty: {env}"
+        )
+
+    # Explicit region without custom endpoint.
+    region_server_env, region_worker_env = render_envs(
+        [
+            "externalSecretStores.awsSecretsManager.enabled=true",
+            "externalSecretStores.awsSecretsManager.region=us-west-2",
+        ]
+    )
+    for role, env in (("server", region_server_env), ("worker", region_worker_env)):
+        assert env.get("UNBAK_AWS_SECRETS_ENABLED") == "true", (
+            f"{role} must emit UNBAK_AWS_SECRETS_ENABLED='true' with explicit region: {env}"
+        )
+        assert env.get("UNBAK_AWS_SECRETS_REGION") == "us-west-2", (
+            f"{role} must emit UNBAK_AWS_SECRETS_REGION='us-west-2': {env}"
+        )
+        assert "UNBAK_AWS_SECRETS_ENDPOINT" not in env, (
+            f"{role} must omit UNBAK_AWS_SECRETS_ENDPOINT when endpoint is empty: {env}"
+        )
+
+    # Explicit region and custom endpoint (e.g. VPC endpoint).
+    endpoint_url = "https://secretsmanager.us-east-1.amazonaws.com"
+    endpoint_server_env, endpoint_worker_env = render_envs(
+        [
+            "externalSecretStores.awsSecretsManager.enabled=true",
+            "externalSecretStores.awsSecretsManager.region=us-east-1",
+            f"externalSecretStores.awsSecretsManager.endpoint={endpoint_url}",
+        ]
+    )
+    for role, env in (("server", endpoint_server_env), ("worker", endpoint_worker_env)):
+        assert env.get("UNBAK_AWS_SECRETS_ENABLED") == "true", (
+            f"{role} must emit UNBAK_AWS_SECRETS_ENABLED='true' with region and endpoint: {env}"
+        )
+        assert env.get("UNBAK_AWS_SECRETS_REGION") == "us-east-1", (
+            f"{role} must emit UNBAK_AWS_SECRETS_REGION='us-east-1': {env}"
+        )
+        assert env.get("UNBAK_AWS_SECRETS_ENDPOINT") == endpoint_url, (
+            f"{role} must emit UNBAK_AWS_SECRETS_ENDPOINT={endpoint_url!r}: {env}"
+        )
+
+
 def verify_helm_lint() -> None:
     # Opt-out lint check (networkPolicy.enabled=false)
     run_helm_lint(BASE_VALID_SETS)
     # Private-network probes opt-in lint check
     run_helm_lint(BASE_VALID_SETS + ["probes.allowPrivateNetworks=true"])
+    # AWS Secrets Manager opt-in lint check (IRSA with empty region)
+    run_helm_lint(BASE_VALID_SETS + ["externalSecretStores.awsSecretsManager.enabled=true"])
     # Dedicated operator worker account lint check
     run_helm_lint(
         BASE_VALID_SETS + ["server.bootstrap.worker.existingSecretName=unbak-bootstrap-worker"]
@@ -1047,6 +1137,7 @@ def main() -> int:
     verify_dedicated_worker_render(server_flags)
     verify_custom_overrides(server_flags, worker_flags)
     verify_private_probe_networks_render(server_flags, worker_flags)
+    verify_aws_secrets_manager_render()
     verify_fail_closed_guards()
     verify_network_policy_render()
     verify_network_policy_fail_closed_guards()
