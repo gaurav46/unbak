@@ -807,6 +807,103 @@ describe('LeafTransformParamsEditor', () => {
       expect(previewCard).toHaveTextContent('1 partition suppressed below min partition size.');
       expect(previewCard).toHaveTextContent('No raw source rows shown.');
     });
+
+    it('enforces lower-env PHI inline alerts, input bounds, and guardrail notice for continuous DP', async () => {
+      const user = userEvent.setup();
+
+      function ContinuousLowerEnvHarness() {
+        const [params, setParams] = useState<TransformParams | null>({
+          differential_privacy: true,
+          epsilon: 1.0,
+          min_partition_size: 25,
+        });
+        return (
+          <LeafTransformParamsEditor
+            action="continuous"
+            params={params}
+            editable
+            maxKeepLast={4}
+            isLowerEnvPhiDirect
+            draftSourceKey="cont-lower-env-test"
+            onChange={setParams}
+          />
+        );
+      }
+
+      render(<ContinuousLowerEnvHarness />);
+
+      expect(
+        screen.getByText(
+          /lower-env phi guardrail: requires epsilon <= 2\.0, min partition size >= 25, and finite min\/max clip bounds\./i,
+        ),
+      ).toBeInTheDocument();
+
+      const epsilonInput = screen.getByLabelText(/^epsilon$/i);
+      const minPartInput = screen.getByLabelText(/^min partition size$/i);
+      const minClipInput = screen.getByLabelText(/^min clip$/i);
+      const maxClipInput = screen.getByLabelText(/^max clip$/i);
+
+      expect(epsilonInput).toHaveAttribute('max', '2');
+      expect(minPartInput).toHaveAttribute('min', '25');
+
+      // Enter epsilon = 5 and min_partition_size = 10 -> lower-env inline alerts appear.
+      await user.clear(epsilonInput);
+      await user.type(epsilonInput, '5');
+      await user.clear(minPartInput);
+      await user.type(minPartInput, '10');
+
+      const alerts = screen.getAllByRole('alert');
+      expect(
+        alerts.some((el) => /lower-env phi requires epsilon <= 2\./i.test(el.textContent ?? '')),
+      ).toBe(true);
+      expect(
+        alerts.some((el) =>
+          /lower-env phi requires min partition size >= 25\./i.test(el.textContent ?? ''),
+        ),
+      ).toBe(true);
+      expect(
+        alerts.some((el) =>
+          /differential privacy requires finite min clip and max clip bounds\./i.test(
+            el.textContent ?? '',
+          ),
+        ),
+      ).toBe(true);
+
+      // Fix all three fields -> all inline alerts clear.
+      await user.clear(epsilonInput);
+      await user.type(epsilonInput, '2');
+      await user.clear(minPartInput);
+      await user.type(minPartInput, '25');
+      await user.type(minClipInput, '30000');
+      await user.type(maxClipInput, '400000');
+
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    });
+
+    it('keeps general continuous DP bounds when isLowerEnvPhiDirect is false', () => {
+      render(
+        <LeafTransformParamsEditor
+          action="continuous"
+          params={{
+            differential_privacy: true,
+            epsilon: 5,
+            min_partition_size: 10,
+            min: 0,
+            max: 100,
+          }}
+          editable
+          maxKeepLast={8}
+          isLowerEnvPhiDirect={false}
+          draftSourceKey="cont-general-test"
+          onChange={vi.fn()}
+        />,
+      );
+
+      expect(screen.queryByText(/lower-env phi guardrail/i)).not.toBeInTheDocument();
+      expect(screen.getByLabelText(/^epsilon$/i)).toHaveAttribute('max', '10');
+      expect(screen.getByLabelText(/^min partition size$/i)).toHaveAttribute('min', '2');
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    });
   });
 
   describe('find_and_replace editor', () => {

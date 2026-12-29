@@ -59,6 +59,7 @@ import { ActionGuardrailField } from './ActionGuardrailField';
 import { diffPathRules } from '../lib/policyDiff';
 import {
   formatLowerEnvBlockedHint,
+  getContinuousTransformValidationError,
   getLowerEnvForbiddenActionReason,
   getLowerEnvForbiddenActions,
   getLowerEnvRecommendedSafeAction,
@@ -1326,6 +1327,19 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     });
   };
 
+  const findAndReplaceValidationError = getFindAndReplaceValidationError(
+    effectiveRule.action,
+    params,
+  );
+  const hasInvalidFindAndReplace = findAndReplaceValidationError !== null;
+
+  const continuousValidationError = getContinuousTransformValidationError(
+    effectiveRule.action,
+    params,
+    { isLowerEnvPhiDirect },
+  );
+  const hasInvalidContinuous = continuousValidationError !== null;
+
   const isApplyOverrideDisabled =
     !draftPredicate.trim() ||
     hasActiveLinkGroupError ||
@@ -1333,6 +1347,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     hasInvalidNumeric ||
     hasInvalidFindAndReplace ||
     hasInvalidCsvMask ||
+    hasInvalidContinuous ||
     (!isTemplateAction &&
       !isNumericAction &&
       canPreview &&
@@ -1365,6 +1380,11 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       setPredicateError(null);
       setOverrideError(csvMaskError);
       focusFirstInvalidCsvMaskInput();
+      return;
+    }
+    if (hasInvalidContinuous) {
+      setPredicateError(null);
+      setOverrideError(continuousValidationError);
       return;
     }
     if (
@@ -1446,6 +1466,11 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       setPresetNameError(null);
       setPresetError(csvMaskError);
       focusFirstInvalidCsvMaskInput();
+      return;
+    }
+    if (hasInvalidContinuous) {
+      setPresetNameError(null);
+      setPresetError(continuousValidationError);
       return;
     }
     const resolvedParams = resolvePendingNumericParams();
@@ -2889,7 +2914,8 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                   hasInvalidTemplate ||
                   hasInvalidNumeric ||
                   hasInvalidFindAndReplace ||
-                  hasInvalidCsvMask
+                  hasInvalidCsvMask ||
+                  hasInvalidContinuous
                 }
                 pending={createPreset.isPending || updatePreset.isPending}
                 pendingLabel="Saving…"

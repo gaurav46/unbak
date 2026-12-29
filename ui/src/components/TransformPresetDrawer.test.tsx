@@ -7059,6 +7059,97 @@ describe('TransformPresetDrawer', () => {
     });
   });
 
+  it('blocks Apply override and preset creation when continuous DP params violate general or lower-env PHI limits', async () => {
+    const user = userEvent.setup();
+    const onApply = vi.fn();
+    const onClose = vi.fn();
+    const queryClient = createQueryClient();
+    const session = issueMockSession('casey.admin');
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={session}>
+          <TransformPresetDrawer
+            policyId={POLICY_CLINICAL}
+            snapshotId={SNAP_CLINICAL_FULL}
+            environment="lower-env"
+            tableRule={SAMPLE_TABLE_RULE}
+            columnRule={{
+              ...SAMPLE_COLUMN_RULE,
+              column: 'annual_income',
+              classification: 'phi.direct',
+            }}
+            presets={SAMPLE_PRESETS}
+            editable
+            canAuthor
+            canPreview={false}
+            onUpdateColumn={vi.fn()}
+            onClose={onClose}
+            conditionalOverride={{
+              rowRuleIndex: 0,
+              predicate: "region = 'US'",
+              override: {
+                action: 'continuous',
+                transform_params: {
+                  differential_privacy: true,
+                  epsilon: 5,
+                  min_partition_size: 10,
+                },
+              },
+              onApply,
+            }}
+          />
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    const dialog = screen.getByRole('dialog', { name: /configure conditional override/i });
+    const applyBtn = within(dialog).getByTestId('apply-override-button');
+    const epsilonInput = within(dialog).getByLabelText(/^epsilon$/i);
+    const minPartInput = within(dialog).getByLabelText(/^min partition size$/i);
+    const minClipInput = within(dialog).getByLabelText(/^min clip$/i);
+    const maxClipInput = within(dialog).getByLabelText(/^max clip$/i);
+
+    // Lower-env PHI guardrail notice + inline errors block Apply override immediately.
+    expect(within(dialog).getByText(/lower-env phi guardrail/i)).toBeInTheDocument();
+    expect(within(dialog).getByText(/lower-env phi requires epsilon <= 2\./i)).toBeInTheDocument();
+    expect(
+      within(dialog).getByText(/lower-env phi requires min partition size >= 25\./i),
+    ).toBeInTheDocument();
+    expect(applyBtn).toBeDisabled();
+
+    // Open Save as preset form -> Create preset button is also disabled.
+    await user.click(within(dialog).getByRole('button', { name: /save as preset/i }));
+    const saveForm = within(dialog).getByTestId('preset-save-form');
+    const createPresetBtn = within(saveForm).getByRole('button', { name: /create preset/i });
+    expect(createPresetBtn).toBeDisabled();
+
+    // Fix epsilon and min_partition_size, but enter inverted min >= max -> still disabled.
+    fireEvent.change(epsilonInput, { target: { value: '2' } });
+    fireEvent.change(minPartInput, { target: { value: '25' } });
+    fireEvent.change(minClipInput, { target: { value: '50000' } });
+    fireEvent.change(maxClipInput, { target: { value: '50000' } });
+    expect(applyBtn).toBeDisabled();
+    expect(createPresetBtn).toBeDisabled();
+
+    // Fix max clip > min clip -> both buttons enable and Apply override succeeds.
+    fireEvent.change(maxClipInput, { target: { value: '400000' } });
+    expect(applyBtn).toBeEnabled();
+    expect(createPresetBtn).toBeEnabled();
+
+    await user.click(applyBtn);
+    expect(onApply).toHaveBeenCalledWith("region = 'US'", {
+      action: 'continuous',
+      transform_params: {
+        differential_privacy: true,
+        epsilon: 2,
+        min_partition_size: 25,
+        min: 50000,
+        max: 400000,
+      },
+    });
+  });
+
   it('passes sibling classifications and policy environment to event_timestamps partition_by picker and flags invalid chips in lower-env', () => {
     const queryClient = createQueryClient();
     const session = issueMockSession('alex.steward');
