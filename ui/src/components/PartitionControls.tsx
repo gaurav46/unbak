@@ -39,6 +39,38 @@ function parseStrictInteger(raw: string): number | null {
 }
 
 /**
+ * Returns a plain-text block reason when `columnName` is ineligible for default `partition_by`
+ * (`categorical` / `continuous`), mirroring `validate_categorical_partition_by` in
+ * `crates/unbak-policy/src/compiler.rs`.
+ *
+ * Returns `null` when the column is eligible (`keep`, `categorical`, or hidden `action === undefined`).
+ */
+export function getDefaultPartitionColumnBlockReason(options: {
+  columnName: string;
+  column: PartitionColumnOption | undefined;
+  currentColumnName?: string;
+}): string | null {
+  const { columnName, column, currentColumnName } = options;
+  const trimmed = columnName.trim();
+  if (!trimmed) {
+    return 'Partition column name cannot be empty. Remove this entry before saving.';
+  }
+  if (currentColumnName && trimmed === currentColumnName) {
+    return `Column "${trimmed}" cannot partition itself. Remove it before saving.`;
+  }
+  if (!column) {
+    return `Column "${trimmed}" is unknown or not listed in this table. Remove it before saving.`;
+  }
+  if (column.action === undefined || column.action === 'keep' || column.action === 'categorical') {
+    return null;
+  }
+  if (column.action === 'drop') {
+    return `Column "${trimmed}" is dropped. Change it to keep or categorical, or remove it.`;
+  }
+  return `Column "${trimmed}" uses ${column.action}; partition_by requires keep, categorical, or a hidden column. Update or remove it.`;
+}
+
+/**
  * Returns sibling columns eligible for `partition_by`: excludes the current column and
  * already-selected columns, keeping only `keep`, `categorical`, or hidden (`action === undefined`)
  * columns.
@@ -48,7 +80,7 @@ export function filterEligiblePartitionColumns<T extends PartitionColumnOption>(
   currentColumnName: string | undefined,
   selectedPartitionBy: readonly string[],
 ): T[] {
-  const selectedSet = new Set(selectedPartitionBy);
+  const selectedSet = new Set(selectedPartitionBy.map((col) => col.trim()));
   return tableColumns.filter(
     (col) =>
       col.name !== currentColumnName &&
@@ -200,8 +232,16 @@ export function PartitionByField<T extends PartitionColumnOption = PartitionColu
     fallbackToMainContent: false,
   });
 
-  const selectedSet = new Set(selectedColumns);
+  const selectedSet = new Set(selectedColumns.map((col) => col.trim()));
   const tableColumnsByName = new Map(tableColumns.map((col) => [col.name, col]));
+  const resolveColumnBlockReason =
+    getColumnBlockReason ??
+    ((columnName: string, column: T | undefined) =>
+      getDefaultPartitionColumnBlockReason({
+        columnName,
+        column,
+        currentColumnName,
+      }));
 
   const eligiblePartitionColumns = getColumnBlockReason
     ? tableColumns.filter(
@@ -209,25 +249,36 @@ export function PartitionByField<T extends PartitionColumnOption = PartitionColu
       )
     : filterEligiblePartitionColumns(tableColumns, currentColumnName, selectedColumns);
 
-  const excludedPartitionColumnCount = getColumnBlockReason
-    ? tableColumns.filter(
-        (col) =>
-          col.name !== currentColumnName &&
-          !selectedSet.has(col.name) &&
-          getColumnBlockReason(col.name, col) !== null,
-      ).length
-    : 0;
+  const excludedPartitionColumnCount = tableColumns.filter(
+    (col) =>
+      col.name !== currentColumnName &&
+      !selectedSet.has(col.name) &&
+      resolveColumnBlockReason(col.name, col) !== null,
+  ).length;
 
-  const invalidSelectedPartitions = getColumnBlockReason
-    ? selectedColumns
-        .map((colName) => ({
-          columnName: colName,
-          reason: getColumnBlockReason(colName, tableColumnsByName.get(colName.trim())),
-        }))
-        .filter((entry): entry is { columnName: string; reason: string } => entry.reason !== null)
-    : [];
-  const invalidPartitionReasonByName = new Map(
-    invalidSelectedPartitions.map((entry) => [entry.columnName, entry.reason]),
+  const seenSelected = new Set<string>();
+  const invalidSelectedPartitions: Array<{
+    index: number;
+    columnName: string;
+    reason: string;
+  }> = [];
+  for (const [index, colName] of selectedColumns.entries()) {
+    const trimmed = colName.trim();
+    let reason: string | null;
+    if (trimmed && seenSelected.has(trimmed)) {
+      reason = `Column "${trimmed}" is duplicated in partition_by. Remove the duplicate entry before saving.`;
+    } else {
+      if (trimmed) {
+        seenSelected.add(trimmed);
+      }
+      reason = resolveColumnBlockReason(colName, tableColumnsByName.get(trimmed));
+    }
+    if (reason !== null) {
+      invalidSelectedPartitions.push({ index, columnName: colName, reason });
+    }
+  }
+  const invalidPartitionReasonByIndex = new Map(
+    invalidSelectedPartitions.map((entry) => [entry.index, entry.reason]),
   );
 
   return (
@@ -252,10 +303,10 @@ export function PartitionByField<T extends PartitionColumnOption = PartitionColu
           aria-label="Selected partition columns"
         >
           {selectedColumns.map((colName, index) => {
-            const invalidReason = invalidPartitionReasonByName.get(colName) ?? null;
+            const invalidReason = invalidPartitionReasonByIndex.get(index) ?? null;
             return (
               <span
-                key={colName}
+                key={`${colName}-${index}`}
                 role="listitem"
                 data-invalid={invalidReason ? 'true' : undefined}
                 title={invalidReason ?? undefined}
@@ -298,7 +349,7 @@ export function PartitionByField<T extends PartitionColumnOption = PartitionColu
           className="space-y-1 rounded-md border border-rose-200 bg-rose-50 px-2.5 py-2 text-[11px] font-medium text-rose-800"
         >
           {invalidSelectedPartitions.map((entry) => (
-            <p key={entry.columnName}>{entry.reason}</p>
+            <p key={`${entry.columnName}-${entry.index}`}>{entry.reason}</p>
           ))}
         </div>
       )}
