@@ -70,6 +70,13 @@ describe('PartitionControls helpers', () => {
       ).toMatch(/cannot partition itself/i);
       expect(
         getDefaultPartitionColumnBlockReason({
+          columnName: 'target_col',
+          column: { name: 'target_col', action: 'categorical' },
+          currentColumnName: ' target_col ',
+        }),
+      ).toMatch(/cannot partition itself/i);
+      expect(
+        getDefaultPartitionColumnBlockReason({
           columnName: 'ghost_col',
           column: undefined,
           currentColumnName: 'target_col',
@@ -199,6 +206,24 @@ describe('PartitionControls helpers', () => {
       expect(
         removePartitionColumnParams({ partition_by: ['department'] }, ['department'], 'department'),
       ).toBeNull();
+
+      // Removes only the clicked index (or first matching occurrence) when exact duplicates exist.
+      expect(
+        removePartitionColumnParams(
+          { partition_by: ['department', 'age_band', 'department'] },
+          ['department', 'age_band', 'department'],
+          'department',
+          2,
+        ),
+      ).toEqual({ partition_by: ['department', 'age_band'] });
+
+      expect(
+        removePartitionColumnParams(
+          { partition_by: ['department', 'department'] },
+          ['department', 'department'],
+          'department',
+        ),
+      ).toEqual({ partition_by: ['department'] });
     });
 
     it('updates or removes max_partitions and returns null when no params remain', () => {
@@ -229,7 +254,9 @@ describe('PartitionByField', () => {
           showOptionalBadge
           helperText="Resamples within each unique tuple."
           onAddColumn={(col) => setSelected((prev) => [...prev, col])}
-          onRemoveColumn={(col) => setSelected((prev) => prev.filter((item) => item !== col))}
+          onRemoveColumn={(_col, index) =>
+            setSelected((prev) => prev.filter((_, idx) => idx !== index))
+          }
         />
       );
     }
@@ -322,7 +349,9 @@ describe('PartitionByField', () => {
           labelClassName="block text-xs"
           selectClassName="w-full"
           onAddColumn={(col) => setSelected((prev) => [...prev, col])}
-          onRemoveColumn={(col) => setSelected((prev) => prev.filter((item) => item !== col))}
+          onRemoveColumn={(_col, index) =>
+            setSelected((prev) => prev.filter((_, idx) => idx !== index))
+          }
         />
       );
     }
@@ -379,6 +408,48 @@ describe('PartitionByField', () => {
     } finally {
       consoleErrorSpy.mockRestore();
     }
+  });
+
+  it('passes clicked index to onRemoveColumn so removing an exact duplicate keeps the other entry', async () => {
+    const user = userEvent.setup();
+    const onRemoveSpy = vi.fn();
+
+    function Harness() {
+      const [selected, setSelected] = useState<string[]>(['department', 'department']);
+      return (
+        <PartitionByField
+          selectedColumns={selected}
+          tableColumns={SAMPLE_COLUMNS}
+          currentColumnName="target_col"
+          editable
+          errorTestId="dup-partition-error"
+          labelClassName="block text-xs"
+          selectClassName="w-full"
+          onAddColumn={(col) => setSelected((prev) => [...prev, col])}
+          onRemoveColumn={(col, index) => {
+            onRemoveSpy(col, index);
+            setSelected((prev) => prev.filter((_, idx) => idx !== index));
+          }}
+        />
+      );
+    }
+
+    render(<Harness />);
+
+    const list = screen.getByRole('list', { name: 'Selected partition columns' });
+    const items = within(list).getAllByRole('listitem');
+    expect(items).toHaveLength(2);
+    expect(items[0]).not.toHaveAttribute('data-invalid');
+    expect(items[1]).toHaveAttribute('data-invalid', 'true');
+
+    await user.click(within(items[1]!).getByRole('button'));
+
+    expect(onRemoveSpy).toHaveBeenCalledWith('department', 1);
+    const remainingItems = within(list).getAllByRole('listitem');
+    expect(remainingItems).toHaveLength(1);
+    expect(remainingItems[0]).toHaveTextContent('department');
+    expect(remainingItems[0]).not.toHaveAttribute('data-invalid');
+    expect(screen.queryByTestId('dup-partition-error')).not.toBeInTheDocument();
   });
 });
 

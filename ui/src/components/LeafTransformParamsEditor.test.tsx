@@ -778,6 +778,52 @@ describe('LeafTransformParamsEditor', () => {
       expect(addSelect).not.toHaveAttribute('aria-invalid');
       expect(within(list).getAllByRole('listitem')).toHaveLength(2);
     });
+
+    it('removes only the clicked entry when exact duplicate partition_by chips exist', async () => {
+      const user = userEvent.setup();
+      const columns: readonly TableColumnOption[] = [
+        { name: 'diagnosis_code', dataType: 'utf8', action: 'categorical' },
+        { name: 'department', dataType: 'utf8', action: 'keep' },
+      ];
+
+      function ControlledHarness() {
+        const [params, setParams] = useState<TransformParams | null>({
+          partition_by: ['department', 'department'],
+        });
+        return (
+          <LeafTransformParamsEditor
+            action="categorical"
+            params={params}
+            editable
+            maxKeepLast={4}
+            draftSourceKey="cat-exact-dup-chips"
+            tableColumns={columns}
+            currentColumnName="diagnosis_code"
+            onChange={setParams}
+          />
+        );
+      }
+
+      render(<ControlledHarness />);
+
+      const list = screen.getByRole('list', { name: 'Selected partition columns' });
+      const items = within(list).getAllByRole('listitem');
+      expect(items).toHaveLength(2);
+      expect(items[0]).not.toHaveAttribute('data-invalid');
+      expect(items[1]).toHaveAttribute('data-invalid', 'true');
+      expect(screen.getByTestId('categorical-partition-by-error')).toHaveTextContent(
+        /department.*duplicated/i,
+      );
+
+      // Click Remove on the duplicate second chip; the first valid chip should remain.
+      await user.click(within(items[1]!).getByRole('button'));
+
+      const remainingItems = within(list).getAllByRole('listitem');
+      expect(remainingItems).toHaveLength(1);
+      expect(remainingItems[0]).toHaveTextContent('department');
+      expect(remainingItems[0]).not.toHaveAttribute('data-invalid');
+      expect(screen.queryByTestId('categorical-partition-by-error')).not.toBeInTheDocument();
+    });
   });
 
   describe('continuous', () => {

@@ -1350,8 +1350,8 @@ export function LeafTransformParamsEditor({
       onChange(next);
     }
   };
-  const handleRemovePartitionColumn = (colName: string) => {
-    onChange(removePartitionColumnParams(params, selectedPartitionBy, colName));
+  const handleRemovePartitionColumn = (colName: string, index: number) => {
+    onChange(removePartitionColumnParams(params, selectedPartitionBy, colName, index));
   };
   const handleMaxPartitionsDraftChange = (raw: string) => {
     setMaxPartitionsDraft({ source: fullDraftSourceKey, value: raw });

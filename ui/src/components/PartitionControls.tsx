@@ -52,10 +52,11 @@ export function getDefaultPartitionColumnBlockReason(options: {
 }): string | null {
   const { columnName, column, currentColumnName } = options;
   const trimmed = columnName.trim();
+  const trimmedCurrentColumnName = currentColumnName?.trim();
   if (!trimmed) {
     return 'Partition column name cannot be empty. Remove this entry before saving.';
   }
-  if (currentColumnName && trimmed === currentColumnName) {
+  if (trimmedCurrentColumnName && trimmed === trimmedCurrentColumnName) {
     return `Column "${trimmed}" cannot partition itself. Remove it before saving.`;
   }
   if (!column) {
@@ -81,9 +82,10 @@ export function filterEligiblePartitionColumns<T extends PartitionColumnOption>(
   selectedPartitionBy: readonly string[],
 ): T[] {
   const selectedSet = new Set(selectedPartitionBy.map((col) => col.trim()));
+  const trimmedCurrentColumnName = currentColumnName?.trim();
   return tableColumns.filter(
     (col) =>
-      col.name !== currentColumnName &&
+      col.name !== trimmedCurrentColumnName &&
       !selectedSet.has(col.name) &&
       (col.action === undefined || col.action === 'keep' || col.action === 'categorical'),
   );
@@ -144,15 +146,27 @@ export function addPartitionColumnParams(
 }
 
 /**
- * Returns updated `TransformParams` with `columnName` removed from `partition_by`.
+ * Returns updated `TransformParams` with a single entry removed from `partition_by` (at `index`
+ * when it matches `columnName`, otherwise the first matching occurrence of `columnName`).
  * Deletes `partition_by` when no columns remain and returns `null` if no param keys remain.
  */
 export function removePartitionColumnParams(
   params: TransformParams | null | undefined,
   selectedPartitionBy: readonly string[],
   columnName: string,
+  index?: number,
 ): TransformParams | null {
-  const remaining = selectedPartitionBy.filter((col) => col !== columnName);
+  const removeIndex =
+    index !== undefined &&
+    index >= 0 &&
+    index < selectedPartitionBy.length &&
+    selectedPartitionBy[index] === columnName
+      ? index
+      : selectedPartitionBy.indexOf(columnName);
+  const remaining =
+    removeIndex >= 0
+      ? selectedPartitionBy.filter((_, idx) => idx !== removeIndex)
+      : [...selectedPartitionBy];
   const next: TransformParams = { ...params };
   if (remaining.length > 0) {
     next.partition_by = remaining;
@@ -202,7 +216,7 @@ export interface PartitionByFieldProps<T extends PartitionColumnOption = Partiti
   /** Optional renderer for excluded-column hint text below the Select picker. */
   renderHint?: (excludedCount: number) => ReactNode;
   onAddColumn: (columnName: string) => void;
-  onRemoveColumn: (columnName: string) => void;
+  onRemoveColumn: (columnName: string, index: number) => void;
 }
 
 export function PartitionByField<T extends PartitionColumnOption = PartitionColumnOption>({
@@ -249,9 +263,10 @@ export function PartitionByField<T extends PartitionColumnOption = PartitionColu
       )
     : filterEligiblePartitionColumns(tableColumns, currentColumnName, selectedColumns);
 
+  const trimmedCurrentColumnName = currentColumnName?.trim();
   const excludedPartitionColumnCount = tableColumns.filter(
     (col) =>
-      col.name !== currentColumnName &&
+      col.name !== trimmedCurrentColumnName &&
       !selectedSet.has(col.name) &&
       resolveColumnBlockReason(col.name, col) !== null,
   ).length;
@@ -323,7 +338,7 @@ export function PartitionByField<T extends PartitionColumnOption = PartitionColu
                     type="button"
                     onClick={() => {
                       armRemovalFocus(index);
-                      onRemoveColumn(colName);
+                      onRemoveColumn(colName, index);
                     }}
                     aria-label={`Remove partition column ${colName}`}
                     className={
