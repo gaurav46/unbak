@@ -171,4 +171,24 @@ describe('AsyncSection', () => {
     expect(status).toHaveTextContent('Loading catalog tree…');
     expect(container.querySelectorAll('.min-h-\\[40px\\]')).toHaveLength(5);
   });
+
+  it('forwards errorTestId and errorCompact to QueryErrorBanner', () => {
+    render(
+      <AsyncSection
+        isLoading={false}
+        error={new Error('Snapshot service timeout')}
+        errorTitle="Unable to load snapshots"
+        errorTestId="custom-error-banner"
+        errorCompact
+      >
+        <p>Loaded body</p>
+      </AsyncSection>,
+    );
+
+    const banner = screen.getByTestId('custom-error-banner');
+    expect(banner).toHaveAttribute('role', 'alert');
+    expect(banner).toHaveTextContent('Unable to load snapshots');
+    expect(banner).toHaveTextContent('Snapshot service timeout');
+    expect(banner.className).toContain('px-3.5');
+  });
 });
