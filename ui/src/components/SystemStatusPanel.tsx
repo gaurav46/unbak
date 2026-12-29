@@ -27,6 +27,7 @@ import {
   buildWorkerRemediationCommand,
   validateWorkerPath,
 } from '../lib/workerCommand';
+import { formatWorkerMemoryLimitsCompact } from '../lib/workerMemory';
 import { OutlinedButton, Select, TextInput, Heading } from './FormControls';
 import { LoadingStatus } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
@@ -528,22 +529,25 @@ export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
             </div>
           ) : (
             <ScrollableRegion ariaLabel="Tracked unbak-worker instances">
-              <table className="w-full min-w-[640px] border-collapse text-left text-xs">
+              <table className="w-full min-w-[800px] border-collapse text-left text-xs">
                 <thead>
                   <tr className="border-b border-slate-200 bg-surface-container-low text-[11px] font-semibold uppercase tracking-wide text-on-surface-variant">
-                    <th scope="col" className="px-4 py-2.5">
+                    <th scope="col" className="px-4 py-2.5 whitespace-nowrap">
                       Worker ID
                     </th>
-                    <th scope="col" className="px-4 py-2.5">
+                    <th scope="col" className="px-4 py-2.5 whitespace-nowrap">
                       Status
                     </th>
-                    <th scope="col" className="px-4 py-2.5">
+                    <th scope="col" className="px-4 py-2.5 whitespace-nowrap">
                       Uptime
                     </th>
-                    <th scope="col" className="px-4 py-2.5">
+                    <th scope="col" className="px-4 py-2.5 whitespace-nowrap">
                       Last Heartbeat
                     </th>
-                    <th scope="col" className="px-4 py-2.5">
+                    <th scope="col" className="px-4 py-2.5 whitespace-nowrap">
+                      Memory Limits
+                    </th>
+                    <th scope="col" className="px-4 py-2.5 whitespace-nowrap">
                       Active Job / Activity
                     </th>
                   </tr>
@@ -551,15 +555,16 @@ export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
                 <tbody className="divide-y divide-slate-200">
                   {filteredWorkers.map((worker) => {
                     const badge = workerHealthBadgeMeta(worker.status);
+                    const memoryLimitsLabel = formatWorkerMemoryLimitsCompact(worker);
                     return (
                       <tr
                         key={worker.worker_id}
                         className="hover:bg-surface-container-low/60 transition-colors"
                       >
-                        <td className="px-4 py-3 font-mono font-medium text-on-surface">
+                        <td className="px-4 py-3 font-mono font-medium text-on-surface whitespace-nowrap">
                           {worker.worker_id}
                         </td>
-                        <td className="px-4 py-3">
+                        <td className="px-4 py-3 whitespace-nowrap">
                           <span
                             className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${badge.pillClass}`}
                           >
@@ -570,12 +575,12 @@ export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
                             {badge.label}
                           </span>
                         </td>
-                        <td className="px-4 py-3 font-mono tabular-nums text-on-surface-variant">
+                        <td className="px-4 py-3 font-mono tabular-nums text-on-surface-variant whitespace-nowrap">
                           {worker.status === 'offline'
                             ? '—'
                             : formatWorkerUptime(worker.uptime_secs)}
                         </td>
-                        <td className="px-4 py-3 text-on-surface-variant">
+                        <td className="px-4 py-3 text-on-surface-variant whitespace-nowrap">
                           <span className="font-mono tabular-nums text-on-surface">
                             {formatWorkerLastSeen(worker.last_seen_at, workerEffectiveNowMs)}
                           </span>
@@ -585,6 +590,14 @@ export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
                           <span className="ml-2 text-[11px] text-on-surface-variant">
                             ({formatTimestamp(worker.last_seen_at)})
                           </span>
+                        </td>
+                        <td
+                          data-testid={`system-status-worker-memory-${worker.worker_id}`}
+                          className={`px-4 py-3 font-mono tabular-nums whitespace-nowrap ${
+                            memoryLimitsLabel ? 'text-on-surface' : 'text-on-surface-variant'
+                          }`}
+                        >
+                          {memoryLimitsLabel ?? '—'}
                         </td>
                         <td className="px-4 py-3">
                           <span

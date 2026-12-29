@@ -89,6 +89,7 @@ import {
   getMemoryBudgetClampState,
   summarizeOnlineWorkerMemory,
   type OnlineWorkerMemorySummary,
+  type WorkerMemoryQueryStatus,
 } from '../lib/workerMemory';
 import { VirtualizedList } from '../components/VirtualizedList';
 import {
@@ -530,10 +531,20 @@ export function PipelinesRunsScreen({
   const canDiagnosticLogs = hasPermission('runs:diagnostic_logs');
   const accessNotice = pipelineAccessNotice({ canCreate, canDryRun, canStart });
   const workersQuery = useSystemWorkers();
+  const { refetch: refetchWorkers } = workersQuery;
+  const workerMemoryQueryStatus: WorkerMemoryQueryStatus = workersQuery.isError
+    ? 'error'
+    : workersQuery.isLoading || workersQuery.isPending
+      ? 'loading'
+      : 'ready';
   const workerMemory = useMemo(
-    () => summarizeOnlineWorkerMemory(workersQuery.data),
-    [workersQuery.data],
+    () => summarizeOnlineWorkerMemory(workersQuery.data, workerMemoryQueryStatus),
+    [workersQuery.data, workerMemoryQueryStatus],
   );
+  const handleRetryWorkerMemory = useCallback(() => {
+    void refetchWorkers();
+  }, [refetchWorkers]);
+  const isRetryingWorkerMemory = workersQuery.isError && workersQuery.isFetching;
 
   const [pipelineSearch, setPipelineSearch] = useState('');
   const trimmedPipelineSearch = pipelineSearch.trim();
@@ -1746,6 +1757,8 @@ export function PipelinesRunsScreen({
                         workspaceTags={workspaceTags}
                         workspaceTagsReady={pipelineTagsQuery.isSuccess}
                         workerMemory={workerMemory}
+                        onRetryWorkerMemory={handleRetryWorkerMemory}
+                        isRetryingWorkerMemory={isRetryingWorkerMemory}
                         onOpenManageTags={canCreate ? handleOpenManageTags : undefined}
                         onOpenWizard={handleOpenWizard}
                         onNavigate={onNavigate}
@@ -1946,6 +1959,8 @@ export function PipelinesRunsScreen({
                 workspaceTags={workspaceTags}
                 workspaceTagsReady={pipelineTagsQuery.isSuccess}
                 workerMemory={workerMemory}
+                onRetryWorkerMemory={handleRetryWorkerMemory}
+                isRetryingWorkerMemory={isRetryingWorkerMemory}
                 canReadCatalog={canReadCatalog}
                 canCreate={canCreate}
                 canDryRun={canDryRun}
@@ -2352,6 +2367,8 @@ interface PipelineCardProps {
   sinkName: string;
   scheduleSummary: PipelineScheduleSummary;
   workerMemory: OnlineWorkerMemorySummary;
+  onRetryWorkerMemory: () => void;
+  isRetryingWorkerMemory: boolean;
   healthItem: PipelineHealthItem | undefined;
   healthQueryState: HealthQueryState;
   workspaceTags: readonly PipelineTag[];
@@ -2399,6 +2416,8 @@ const PipelineCard = memo(function PipelineCard({
   sinkName,
   scheduleSummary,
   workerMemory,
+  onRetryWorkerMemory,
+  isRetryingWorkerMemory,
   healthItem,
   healthQueryState,
   workspaceTags,
@@ -2916,6 +2935,8 @@ const PipelineCard = memo(function PipelineCard({
                     workspaceTags={workspaceTags}
                     workspaceTagsReady={workspaceTagsReady}
                     workerMemory={workerMemory}
+                    onRetryWorkerMemory={onRetryWorkerMemory}
+                    isRetryingWorkerMemory={isRetryingWorkerMemory}
                     onOpenManageTags={canCreate ? onOpenManageTags : undefined}
                     onRegisterDirtyGuard={onRegisterDirtyGuard}
                     onDone={onCloseEdit}
@@ -2928,6 +2949,8 @@ const PipelineCard = memo(function PipelineCard({
                     key={pipe.id}
                     pipeline={pipe}
                     workerMemory={workerMemory}
+                    onRetryWorkerMemory={onRetryWorkerMemory}
+                    isRetryingWorkerMemory={isRetryingWorkerMemory}
                     onRegisterDirtyGuard={onRegisterDirtyGuard}
                     onClose={onCloseSchedule}
                   />
@@ -2974,6 +2997,8 @@ interface VirtualizedPipelinesGridProps {
   workspaceTags: readonly PipelineTag[];
   workspaceTagsReady: boolean;
   workerMemory: OnlineWorkerMemorySummary;
+  onRetryWorkerMemory: () => void;
+  isRetryingWorkerMemory: boolean;
   canReadCatalog: boolean;
   canCreate: boolean;
   canDryRun: boolean;
@@ -3022,6 +3047,8 @@ const VirtualizedPipelinesGrid = memo(function VirtualizedPipelinesGrid({
   workspaceTags,
   workspaceTagsReady,
   workerMemory,
+  onRetryWorkerMemory,
+  isRetryingWorkerMemory,
   canReadCatalog,
   canCreate,
   canDryRun,
@@ -3294,6 +3321,8 @@ const VirtualizedPipelinesGrid = memo(function VirtualizedPipelinesGrid({
                 workspaceTags={workspaceTags}
                 workspaceTagsReady={workspaceTagsReady}
                 workerMemory={workerMemory}
+                onRetryWorkerMemory={onRetryWorkerMemory}
+                isRetryingWorkerMemory={isRetryingWorkerMemory}
                 canReadCatalog={canReadCatalog}
                 canCreate={canCreate}
                 canDryRun={canDryRun}
@@ -6131,6 +6160,8 @@ function arePostJobScriptDraftsEqual(
 function EditPipelineForm({
   pipeline,
   workerMemory,
+  onRetryWorkerMemory,
+  isRetryingWorkerMemory,
   workspaceTags,
   workspaceTagsReady,
   onOpenManageTags,
@@ -6139,6 +6170,8 @@ function EditPipelineForm({
 }: {
   pipeline: Pipeline;
   workerMemory: OnlineWorkerMemorySummary;
+  onRetryWorkerMemory: () => void;
+  isRetryingWorkerMemory: boolean;
   workspaceTags: readonly Pipeline['tags'][number][];
   workspaceTagsReady: boolean;
   onOpenManageTags?: (returnFocusTo?: HTMLElement | null) => void;
@@ -6282,8 +6315,13 @@ function EditPipelineForm({
   }, [initialBaseline.tagIds, workspaceTags, workspaceTagsReady]);
 
   const executionLimitsValidation = useMemo(
-    () => validateExecutionLimitsDraft(executionLimits, pipeline.memory_limit_bytes ?? null),
-    [executionLimits, pipeline.memory_limit_bytes],
+    () =>
+      validateExecutionLimitsDraft(
+        executionLimits,
+        pipeline.memory_limit_bytes ?? null,
+        pipeline.run_timeout_secs ?? null,
+      ),
+    [executionLimits, pipeline.memory_limit_bytes, pipeline.run_timeout_secs],
   );
   const editFormErrorSummaryId = `edit-pipeline-error-summary-${pipeline.id}`;
 
@@ -6618,6 +6656,8 @@ function EditPipelineForm({
             draft={executionLimits}
             validation={executionLimitsValidation}
             workerMemory={workerMemory}
+            onRetryWorkerMemory={onRetryWorkerMemory}
+            isRetryingWorkerMemory={isRetryingWorkerMemory}
             errorSummaryId={editFormErrorSummaryId}
             disabled={update.isPending}
             onChange={(patch) => {
@@ -7617,11 +7657,15 @@ function useScheduleRowDrafts({
 function InlineScheduleEditor({
   pipeline,
   workerMemory,
+  onRetryWorkerMemory,
+  isRetryingWorkerMemory,
   onRegisterDirtyGuard,
   onClose,
 }: {
   pipeline: Pipeline;
   workerMemory: OnlineWorkerMemorySummary;
+  onRetryWorkerMemory: () => void;
+  isRetryingWorkerMemory: boolean;
   onRegisterDirtyGuard?: RegisterDirtyGuard;
   onClose: () => void;
 }) {
@@ -7707,8 +7751,13 @@ function InlineScheduleEditor({
 
   const executionLimitsIdPrefix = `inline-schedule-${pipeline.id}`;
   const executionLimitsValidation = useMemo(
-    () => validateExecutionLimitsDraft(executionLimits, pipeline.memory_limit_bytes ?? null),
-    [executionLimits, pipeline.memory_limit_bytes],
+    () =>
+      validateExecutionLimitsDraft(
+        executionLimits,
+        pipeline.memory_limit_bytes ?? null,
+        pipeline.run_timeout_secs ?? null,
+      ),
+    [executionLimits, pipeline.memory_limit_bytes, pipeline.run_timeout_secs],
   );
 
   const formErrorSummaryId = `inline-schedule-error-summary-${pipeline.id}`;
@@ -8202,6 +8251,8 @@ function InlineScheduleEditor({
           draft={executionLimits}
           validation={executionLimitsValidation}
           workerMemory={workerMemory}
+          onRetryWorkerMemory={onRetryWorkerMemory}
+          isRetryingWorkerMemory={isRetryingWorkerMemory}
           errorSummaryId={formErrorSummaryId}
           disabled={updateSchedule.isPending}
           onChange={(patch) => {
@@ -8235,6 +8286,8 @@ function CreatePipelineForm({
   initialPolicyId = null,
   hasApprover,
   workerMemory,
+  onRetryWorkerMemory,
+  isRetryingWorkerMemory,
   workspaceTags,
   workspaceTagsReady,
   onOpenManageTags,
@@ -8246,6 +8299,8 @@ function CreatePipelineForm({
   initialPolicyId?: string | null;
   hasApprover?: boolean;
   workerMemory: OnlineWorkerMemorySummary;
+  onRetryWorkerMemory: () => void;
+  isRetryingWorkerMemory: boolean;
   workspaceTags: readonly Pipeline['tags'][number][];
   workspaceTagsReady: boolean;
   onOpenManageTags?: (returnFocusTo?: HTMLElement | null) => void;
@@ -8724,6 +8779,8 @@ function CreatePipelineForm({
           draft={executionLimits}
           validation={executionLimitsValidation}
           workerMemory={workerMemory}
+          onRetryWorkerMemory={onRetryWorkerMemory}
+          isRetryingWorkerMemory={isRetryingWorkerMemory}
           errorSummaryId={createFormErrorSummaryId}
           disabled={create.isPending}
           onChange={(patch) => {
