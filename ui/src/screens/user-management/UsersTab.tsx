@@ -47,6 +47,7 @@ import type {
   UserProfile,
 } from '../../api/types';
 import { AsyncSection } from '../../components/AsyncSection';
+import { DetailPopover } from '../../components/DetailPopover';
 import { EmptyState } from '../../components/EmptyState';
 import {
   ActionButton,
@@ -76,7 +77,7 @@ import {
   type RegisterDirtyGuard,
   type RequestNavigation,
 } from '../../lib/dirtyGuard';
-import { formatTimestamp } from '../../lib/format';
+import { formatRowActionLabel, formatTimestamp } from '../../lib/format';
 import { InviteUserForm, PendingInvitationsCard, type FreshInviteLink } from './InvitationsSection';
 import { SignupSettingsCard } from './SignupSettingsCard';
 import { validateEmailAddress, validateUsername } from './rbacValidation';
@@ -1031,18 +1032,24 @@ export function UsersTab({
                               </span>
                             ))}
                             {u.permission_overrides.map((ov) => (
-                              <span
+                              <DetailPopover
                                 key={ov.permission}
-                                title={ov.reason || `${ov.effect} ${ov.permission}`}
-                                className={`rounded-lg px-2 py-0.5 font-mono text-[11px] font-medium border ${
+                                heading={
                                   ov.effect === 'grant'
-                                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                                    : 'bg-rose-50 text-rose-800 border-rose-200'
+                                    ? `Granted: ${ov.permission}`
+                                    : `Revoked: ${ov.permission}`
+                                }
+                                content={ov.reason || `${ov.effect} ${ov.permission}`}
+                                ariaLabel={`Permission override details for ${ov.permission} on ${u.username}`}
+                                triggerClassName={`rounded-lg px-2 py-0.5 font-mono text-[11px] font-medium border cursor-pointer ${
+                                  ov.effect === 'grant'
+                                    ? 'bg-emerald-50 text-emerald-800 border-emerald-600 hover:bg-emerald-100'
+                                    : 'bg-rose-50 text-rose-800 border-rose-600 hover:bg-rose-100'
                                 }`}
                               >
                                 {ov.effect === 'grant' ? '+' : '−'}
                                 {ov.permission}
-                              </span>
+                              </DetailPopover>
                             ))}
                           </div>
 
@@ -1064,17 +1071,23 @@ export function UsersTab({
                           />
                         ) : (
                           <div className="flex flex-wrap items-center gap-2">
-                            <OutlinedButton
-                              {...editDisclosure.triggerProps}
-                              tone={isEditing ? 'primary' : 'neutral'}
-                              onClick={editDisclosure.toggle}
-                              className={`${isEditing ? 'bg-indigo-50! text-indigo-900' : ''}`}
-                            >
-                              {isEditing && (
-                                <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
-                              )}
-                              {isEditing ? 'Close editor' : 'Edit access'}
-                            </OutlinedButton>
+                            {(() => {
+                              const editToggleLabel = isEditing ? 'Close editor' : 'Edit access';
+                              return (
+                                <OutlinedButton
+                                  {...editDisclosure.triggerProps}
+                                  aria-label={formatRowActionLabel(editToggleLabel, u.username)}
+                                  tone={isEditing ? 'primary' : 'neutral'}
+                                  onClick={editDisclosure.toggle}
+                                  className={`${isEditing ? 'bg-indigo-50! text-indigo-900' : ''}`}
+                                >
+                                  {isEditing && (
+                                    <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+                                  )}
+                                  {editToggleLabel}
+                                </OutlinedButton>
+                              );
+                            })()}
 
                             {!isDeletedCard && (
                               <UserRowActionMenu

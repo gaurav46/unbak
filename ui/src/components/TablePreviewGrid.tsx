@@ -1,6 +1,7 @@
 import { memo } from 'react';
 import { LinkHorizontal, Pencil, TriangleExclamationPoint } from 'lucide-react';
 import type { ColumnAction, ColumnPreviewResult, PolicyColumnRule, PreviewRow } from '../api/types';
+import { LiveStatusRegion } from './LiveStatusRegion';
 import { ScrollableRegion } from './ScrollableRegion';
 
 export type PreviewDisplayMode = 'preview' | 'source';
@@ -262,9 +263,7 @@ export const TablePreviewGrid = memo(function TablePreviewGrid({
                 data-testid="table-preview-no-matching-rows"
                 className="px-4 py-8 text-center text-xs text-slate-500"
               >
-                <span role="status" aria-live="polite" aria-atomic="true">
-                  No cached rows match the current filter predicate.
-                </span>
+                No cached rows match the current filter predicate.
               </td>
             </tr>
           ) : (
@@ -282,6 +281,11 @@ export const TablePreviewGrid = memo(function TablePreviewGrid({
           )}
         </tbody>
       </table>
+      <LiveStatusRegion
+        variant="inline"
+        className="sr-only"
+        message={rows.length === 0 ? 'No cached rows match the current filter predicate.' : null}
+      />
     </ScrollableRegion>
   );
 });

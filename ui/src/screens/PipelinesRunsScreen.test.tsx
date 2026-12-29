@@ -3586,13 +3586,31 @@ describe('PipelinesRunsScreen', () => {
     const partitionInput = within(dialog).getByLabelText(/partition count/i);
     const submitButton = within(dialog).getByRole('button', { name: /^start run$/i });
 
+    const partitionErrorRegion = document.getElementById('run-options-partitions-error');
+    const partitionHint = document.getElementById('run-options-partitions-hint');
+    expect(partitionErrorRegion).toBeInTheDocument();
+    expect(partitionErrorRegion).toHaveAttribute('aria-live', 'polite');
+    expect(partitionErrorRegion).toHaveAttribute('aria-atomic', 'true');
+    expect(partitionErrorRegion).not.toHaveAttribute('role', 'alert');
+    expect(partitionErrorRegion).toHaveTextContent('');
+    expect(partitionHint).toBeInTheDocument();
+    expect(partitionHint).toHaveTextContent(/integer from 1 to 1024/i);
+    expect(partitionInput).toHaveAttribute('aria-describedby', 'run-options-partitions-hint');
+
     for (const invalidValue of ['0', '1025', '2.5']) {
       await user.clear(partitionInput);
       await user.type(partitionInput, invalidValue);
-      expect(within(dialog).getByRole('alert')).toHaveTextContent(
+      expect(document.getElementById('run-options-partitions-error')).toBe(partitionErrorRegion);
+      expect(partitionErrorRegion).toHaveTextContent(
         /partition count must be an integer between 1 and 1024/i,
       );
+      expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument();
+      expect(partitionHint).toBeVisible();
       expect(partitionInput).toHaveAttribute('aria-invalid', 'true');
+      expect(partitionInput).toHaveAttribute(
+        'aria-describedby',
+        'run-options-partitions-hint run-options-partitions-error',
+      );
       expect(submitButton).toBeDisabled();
     }
 
@@ -3600,7 +3618,9 @@ describe('PipelinesRunsScreen', () => {
     await user.clear(partitionInput);
     await user.type(partitionInput, '16');
     expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument();
-    expect(partitionInput).toHaveAttribute('aria-invalid', 'false');
+    expect(partitionErrorRegion).toHaveTextContent('');
+    expect(partitionInput).not.toHaveAttribute('aria-invalid');
+    expect(partitionInput).toHaveAttribute('aria-describedby', 'run-options-partitions-hint');
     expect(submitButton).toBeEnabled();
   });
 
@@ -6276,11 +6296,17 @@ describe('PipelinesRunsScreen', () => {
     const ordersToggle = within(detail).getByRole('button', { name: 'Expand public.orders' });
     expect(billingToggle).toHaveAttribute('aria-expanded', 'true');
     expect(ordersToggle).toHaveAttribute('aria-expanded', 'false');
+    expect(ordersToggle).not.toHaveAttribute('aria-controls');
 
     // Expanded billing.invoices shows shortened partition ID with full ID title tooltip and duration.
     const billingPartitionsTable = within(detail).getByRole('table', {
       name: 'Partitions for billing.invoices',
     });
+    const billingDetailsRowId = billingToggle.getAttribute('aria-controls');
+    expect(billingDetailsRowId).toBeTruthy();
+    const billingDetailsRow = document.getElementById(billingDetailsRowId!);
+    expect(billingDetailsRow).toBeInTheDocument();
+    expect(billingDetailsRow).toContainElement(billingPartitionsTable);
     const shortIdNode = within(billingPartitionsTable).getByTitle(fullHexId);
     expect(shortIdNode).toHaveTextContent('a19f4c2b8e01…1234');
     expect(within(billingPartitionsTable).getByText('24.2s')).toBeInTheDocument();
@@ -6297,6 +6323,14 @@ describe('PipelinesRunsScreen', () => {
     const ordersPartitionsTable = within(detail).getByRole('table', {
       name: 'Partitions for public.orders',
     });
+    const ordersDetailsRowId = within(detail)
+      .getByRole('button', { name: 'Collapse public.orders' })
+      .getAttribute('aria-controls');
+    expect(ordersDetailsRowId).toBeTruthy();
+    expect(ordersDetailsRowId).not.toBe(billingDetailsRowId);
+    const ordersDetailsRow = document.getElementById(ordersDetailsRowId!);
+    expect(ordersDetailsRow).toBeInTheDocument();
+    expect(ordersDetailsRow).toContainElement(ordersPartitionsTable);
     expect(within(ordersPartitionsTable).getByTitle(orderHexId)).toBeInTheDocument();
     expect(within(ordersPartitionsTable).getByText('1m')).toBeInTheDocument();
   });
@@ -8255,9 +8289,18 @@ describe('PipelinesRunsScreen', () => {
     expect(screen.getByTestId(`pipeline-freshness-meta-${PIPELINE_CLAIMS}`)).toHaveTextContent(
       /Pre-run check: 15m/i,
     );
-    expect(screen.getByTestId(`pipeline-freshness-banner-${PIPELINE_CLAIMS}`)).toHaveTextContent(
+    const freshnessBanner = screen.getByTestId(`pipeline-freshness-banner-${PIPELINE_CLAIMS}`);
+    expect(freshnessBanner).not.toHaveAttribute('role', 'status');
+    expect(freshnessBanner).toHaveTextContent(
       /Pre-run freshness check queued \(snapshot 3h 12m old, limit 15m\)\. The scheduled run will start automatically once the schema scan completes\./i,
     );
+    const staticFreshnessStatus = screen
+      .getAllByRole('status')
+      .find((el) =>
+        /Pre-run freshness check queued for nightly-billing-mask/i.test(el.textContent),
+      );
+    expect(staticFreshnessStatus).toBeDefined();
+    expect(staticFreshnessStatus).not.toHaveTextContent(/3h 12m old/i);
 
     // Open EditPipelineForm, change freshness limit to 1 hour (3600s), and toggle off then on.
     await user.click(screen.getByRole('button', { name: /edit nightly-billing-mask/i }));
@@ -9339,9 +9382,28 @@ describe('PipelinesRunsScreen', () => {
 
     // The newly started selective run should show a compact scope badge in Run Details and Run History.
     const detailBadge = await screen.findByTestId('run-detail-scope-badge');
+    expect(detailBadge.tagName).toBe('BUTTON');
+    expect(detailBadge).not.toHaveAttribute('title');
     expect(detailBadge.textContent).toBe('1 of 2 tables');
+    detailBadge.focus();
+    await user.keyboard('{Enter}');
+    expect(screen.getByRole('dialog', { name: /selective run tables for run/i })).toHaveTextContent(
+      'dbo.Patients',
+    );
+    await user.keyboard('{Escape}');
+    expect(detailBadge).toHaveFocus();
+
     const historyBadge = await screen.findByTestId(`run-scope-badge-${selectiveRunId}`);
+    expect(historyBadge.tagName).toBe('BUTTON');
+    expect(historyBadge).not.toHaveAttribute('title');
     expect(historyBadge.textContent).toBe('1 of 2 tables');
+    historyBadge.focus();
+    await user.keyboard(' ');
+    expect(screen.getByRole('dialog', { name: /selective run tables for run/i })).toHaveTextContent(
+      'dbo.Patients',
+    );
+    await user.keyboard('{Escape}');
+    expect(historyBadge).toHaveFocus();
   });
 
   it('uses shared Switch with high-contrast Material 3 classes for Pre-run schema check across create, edit, and clone forms', async () => {
@@ -13718,7 +13780,25 @@ describe('PipelinesRunsScreen', () => {
     const resetBtn = within(table).getByRole('button', {
       name: /reset state for partition public\.events#001/i,
     });
-    expect(resetBtn).toBeDisabled();
+    expect(resetBtn).not.toBeDisabled();
+    expect(resetBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(resetBtn).toHaveAttribute('aria-describedby');
+    expect(resetBtn).toHaveAccessibleDescription(
+      'Resetting partition checkpoints requires the Operator or Admin role.',
+    );
+    act(() => {
+      resetBtn.focus();
+    });
+    expect(resetBtn).toHaveFocus();
+    expect(screen.getByRole('tooltip')).toHaveTextContent(
+      'Resetting partition checkpoints requires the Operator or Admin role.',
+    );
+    await user.click(resetBtn);
+    expect(
+      within(table).queryByRole('group', {
+        name: /confirm reset checkpoint for partition public\.events#001/i,
+      }),
+    ).not.toBeInTheDocument();
   });
 
   it('labels retired policy versions honestly in EditPipelineForm, warns inline, and blocks saving until an approved version is selected', async () => {
@@ -14790,7 +14870,17 @@ describe('PipelinesRunsScreen', () => {
 
     renderAppAs('riley.operator', 'pipelines');
     const rowReason = await screen.findByTestId(`run-failure-reason-${timedOutRunId}`);
+    expect(rowReason.tagName).toBe('BUTTON');
+    expect(rowReason).not.toHaveAttribute('title');
     expect(rowReason).toHaveTextContent('Run timed out after exceeding 3600s execution timeout');
+
+    rowReason.focus();
+    await user.keyboard('{Enter}');
+    expect(screen.getByRole('dialog', { name: /failure reason for run/i })).toHaveTextContent(
+      'Run timed out after exceeding 3600s execution timeout',
+    );
+    await user.keyboard('{Escape}');
+    expect(rowReason).toHaveFocus();
 
     await user.click(rowReason);
     const detailReason = await screen.findByTestId('run-detail-failure-reason');

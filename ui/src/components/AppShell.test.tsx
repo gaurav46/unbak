@@ -399,13 +399,13 @@ describe('AppShell', () => {
 
     // Initial focus lands on the first interactive control inside the drawer, and Shift+Tab / Tab wrap.
     const closeBtn = within(drawer).getByRole('button', { name: /close navigation menu/i });
-    const drawerLinks = within(drawer).getAllByRole('link');
-    const lastDrawerLink = drawerLinks.at(-1)!;
+    const drawerButtons = within(drawer).getAllByRole('button');
+    const lastDrawerControl = drawerButtons.at(-1)!;
 
     expect(closeBtn).toHaveFocus();
 
     await user.keyboard('{Shift>}{Tab}{/Shift}');
-    expect(lastDrawerLink).toHaveFocus();
+    expect(lastDrawerControl).toHaveFocus();
 
     await user.keyboard('{Tab}');
     expect(closeBtn).toHaveFocus();
@@ -789,7 +789,46 @@ describe('AppShell sticky header offset', () => {
     expect(banner).not.toHaveTextContent(/DATABASE_URL/);
 
     const railBadge = screen.getByTestId('rail-storage-mode-indicator');
+    expect(railBadge.tagName).toBe('BUTTON');
+    expect(railBadge).not.toHaveAttribute('title');
     expect(railBadge).toHaveTextContent('In-memory');
+
+    railBadge.focus();
+    await user.keyboard('{Enter}');
+    const storageDialog = screen.getByRole('dialog', { name: /storage mode details/i });
+    expect(storageDialog).toHaveTextContent(
+      /temporary storage mode:\s*connections, policies, and keys clear when the server restarts\./i,
+    );
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog', { name: /storage mode details/i })).not.toBeInTheDocument();
+    expect(railBadge).toHaveFocus();
+
+    const denyByDefaultBtn = screen.getByRole('button', { name: /^deny-by-default$/i });
+    expect(denyByDefaultBtn).not.toHaveAttribute('title');
+    denyByDefaultBtn.focus();
+    await user.keyboard(' ');
+    expect(screen.getByRole('dialog', { name: /deny-by-default details/i })).toHaveTextContent(
+      /server-enforced rbac and four-eyes approval/i,
+    );
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('dialog', { name: /deny-by-default details/i }),
+    ).not.toBeInTheDocument();
+    expect(denyByDefaultBtn).toHaveFocus();
+
+    const workerRailBtn = screen.getByTestId('rail-worker-fleet-indicator');
+    expect(workerRailBtn.tagName).toBe('BUTTON');
+    expect(workerRailBtn).not.toHaveAttribute('title');
+    workerRailBtn.focus();
+    await user.keyboard('{Enter}');
+    expect(screen.getByRole('dialog', { name: /worker fleet status details/i })).toHaveTextContent(
+      /active unbak-worker instances online/i,
+    );
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('dialog', { name: /worker fleet status details/i }),
+    ).not.toBeInTheDocument();
+    expect(workerRailBtn).toHaveFocus();
 
     await user.click(within(banner).getByRole('button', { name: /^hide$/i }));
     expect(screen.queryByTestId('ephemeral-storage-banner')).not.toBeInTheDocument();

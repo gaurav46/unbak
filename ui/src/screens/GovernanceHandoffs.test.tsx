@@ -201,8 +201,10 @@ describe('Governance stage handoffs', () => {
     const user = userEvent.setup();
     renderAppAs('alex.steward', 'classifications');
 
-    const acceptButtons = await screen.findAllByRole('button', { name: /^accept$/i });
-    await user.click(acceptButtons[0]!);
+    const acceptButton = await screen.findByRole('button', {
+      name: /^accept dbo\.Patients\.ssn$/i,
+    });
+    await user.click(acceptButton);
 
     const statusRegion = await screen.findByTestId('classification-status-region');
     expect(statusRegion).toHaveTextContent(/accepted/i);

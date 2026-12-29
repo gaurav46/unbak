@@ -40,7 +40,9 @@ describe('Classification Queue', () => {
 
     const zip = screen.getByRole('article', { name: /dbo\.Patients\.zip_code/i });
     await user.selectOptions(within(zip).getByLabelText(/override label/i), 'pii');
-    await user.click(within(zip).getByRole('button', { name: /^override$/i }));
+    await user.click(
+      within(zip).getByRole('button', { name: /^override dbo\.Patients\.zip_code$/i }),
+    );
     expect(await within(zip).findByText('overridden')).toBeInTheDocument();
   });
 

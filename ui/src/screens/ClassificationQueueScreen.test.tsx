@@ -77,10 +77,12 @@ describe('ClassificationQueueScreen', () => {
     });
 
     // Card-level Accept and Reject buttons.
-    await user.click(within(ssnCard).getByRole('button', { name: /^accept$/i }));
+    await user.click(within(ssnCard).getByRole('button', { name: /^accept dbo\.Patients\.ssn$/i }));
     expect(await within(ssnCard).findByText('accepted')).toBeInTheDocument();
 
-    await user.click(within(firstNameCard).getByRole('button', { name: /^reject$/i }));
+    await user.click(
+      within(firstNameCard).getByRole('button', { name: /^reject dbo\.Patients\.first_name$/i }),
+    );
     expect(await within(firstNameCard).findByText('rejected')).toBeInTheDocument();
 
     // Filter by status: overridden should be empty, pending should show remaining 3.
@@ -297,7 +299,7 @@ describe('ClassificationQueueScreen', () => {
     const secondHeadingBefore = within(secondCard).getByRole('heading', { level: 2 });
     const secondHeadingText = secondHeadingBefore.textContent ?? '';
 
-    const firstAccept = within(firstCard).getByRole('button', { name: /^accept$/i });
+    const firstAccept = within(firstCard).getByRole('button', { name: /^accept /i });
     firstAccept.focus();
     await user.keyboard('{Enter}');
 
@@ -313,7 +315,7 @@ describe('ClassificationQueueScreen', () => {
     const nextCards = screen.getAllByRole('article');
     const [nextFirstCard] = nextCards;
     if (!nextFirstCard) throw new Error('Expected a remaining pending card');
-    const overrideBtn = within(nextFirstCard).getByRole('button', { name: /^override$/i });
+    const overrideBtn = within(nextFirstCard).getByRole('button', { name: /^override /i });
     overrideBtn.focus();
     await user.keyboard('{Enter}');
 
@@ -430,7 +432,7 @@ describe('ClassificationQueueScreen', () => {
     await user.click(within(filterGroup).getByRole('button', { name: /^pending$/i }));
 
     // Trigger Accept while keeping the mutation in-flight.
-    await user.click(within(ssnCard).getByRole('button', { name: /^accept$/i }));
+    await user.click(within(ssnCard).getByRole('button', { name: /^accept /i }));
     await reviewStarted;
 
     // Switch filter mid-flight to "overridden" (which renders empty-state).
@@ -493,7 +495,7 @@ describe('ClassificationQueueScreen', () => {
       throw new Error('Expected at least two snapshots in SnapshotPicker');
     }
 
-    await user.click(within(ssnCard).getByRole('button', { name: /^accept$/i }));
+    await user.click(within(ssnCard).getByRole('button', { name: /^accept /i }));
     await reviewStarted;
 
     // Switch snapshot mid-flight.
@@ -786,13 +788,13 @@ describe('ClassificationQueueScreen', () => {
       name: /classification suggestion for dbo\.Patients\.first_name/i,
     });
 
-    await user.click(within(ssnCard).getByRole('button', { name: /^accept$/i }));
+    await user.click(within(ssnCard).getByRole('button', { name: /^accept /i }));
 
     const acceptingBtn = await within(ssnCard).findByRole('button', { name: /accepting…/i });
     expect(acceptingBtn).toHaveAttribute('aria-disabled', 'true');
     expect(acceptingBtn).toHaveAttribute('aria-busy', 'true');
     // Sibling card's Accept button remains enabled.
-    expect(within(firstNameCard).getByRole('button', { name: /^accept$/i })).toBeEnabled();
+    expect(within(firstNameCard).getByRole('button', { name: /^accept /i })).toBeEnabled();
 
     resolveReview();
     await waitFor(() =>
@@ -1427,8 +1429,8 @@ describe('ClassificationQueueScreen', () => {
       name: /classification suggestion for dbo\.Patients\.first_name/i,
     });
 
-    await user.click(within(ssnCard).getByRole('button', { name: /^accept$/i }));
-    await user.click(within(firstNameCard).getByRole('button', { name: /^accept$/i }));
+    await user.click(within(ssnCard).getByRole('button', { name: /^accept /i }));
+    await user.click(within(firstNameCard).getByRole('button', { name: /^accept /i }));
 
     const ssnAcceptingBtn = await within(ssnCard).findByRole('button', { name: /accepting…/i });
     expect(ssnAcceptingBtn).toHaveAttribute('aria-disabled', 'true');
@@ -1449,7 +1451,7 @@ describe('ClassificationQueueScreen', () => {
         within(firstNameCard).queryByRole('button', { name: /accepting…/i }),
       ).not.toBeInTheDocument();
     });
-    expect(within(firstNameCard).getByRole('button', { name: /^accept$/i })).toBeEnabled();
+    expect(within(firstNameCard).getByRole('button', { name: /^accept /i })).toBeEnabled();
     const remainingSsnAcceptingBtn = within(ssnCard).getByRole('button', { name: /accepting…/i });
     expect(remainingSsnAcceptingBtn).toHaveAttribute('aria-disabled', 'true');
     expect(remainingSsnAcceptingBtn).toHaveAttribute('aria-busy', 'true');
@@ -1461,7 +1463,7 @@ describe('ClassificationQueueScreen', () => {
         within(ssnCard).queryByRole('button', { name: /accepting…/i }),
       ).not.toBeInTheDocument();
     });
-    expect(within(ssnCard).getByRole('button', { name: /^accept$/i })).toBeEnabled();
+    expect(within(ssnCard).getByRole('button', { name: /^accept /i })).toBeEnabled();
   });
 
   it('unlocks both bulk toolbar and individual cards when bulk and single reviews overlap', async () => {
@@ -1502,7 +1504,7 @@ describe('ClassificationQueueScreen', () => {
     expect(bulkAcceptingBtn).toHaveAttribute('aria-busy', 'true');
 
     // Start single-card reject on first_name while bulk accept is still in flight.
-    await user.click(within(firstNameCard).getByRole('button', { name: /^reject$/i }));
+    await user.click(within(firstNameCard).getByRole('button', { name: /^reject /i }));
     const singleRejectingBtn = await within(firstNameCard).findByRole('button', {
       name: /rejecting…/i,
     });
@@ -1519,7 +1521,7 @@ describe('ClassificationQueueScreen', () => {
         within(firstNameCard).queryByRole('button', { name: /rejecting…/i }),
       ).not.toBeInTheDocument();
     });
-    expect(within(firstNameCard).getByRole('button', { name: /^reject$/i })).toBeEnabled();
+    expect(within(firstNameCard).getByRole('button', { name: /^reject /i })).toBeEnabled();
     const stillAcceptingBtn = within(ssnCard).getByRole('button', { name: /accepting…/i });
     expect(stillAcceptingBtn).toHaveAttribute('aria-disabled', 'true');
     expect(stillAcceptingBtn).toHaveAttribute('aria-busy', 'true');
@@ -1531,7 +1533,7 @@ describe('ClassificationQueueScreen', () => {
         within(ssnCard).queryByRole('button', { name: /accepting…/i }),
       ).not.toBeInTheDocument();
     });
-    expect(within(ssnCard).getByRole('button', { name: /^accept$/i })).toBeEnabled();
+    expect(within(ssnCard).getByRole('button', { name: /^accept /i })).toBeEnabled();
     expect(screen.getByRole('button', { name: /accept selected \(0\)/i })).toBeInTheDocument();
   });
 
@@ -1577,16 +1579,18 @@ describe('ClassificationQueueScreen', () => {
       within(ssnCard).getByLabelText(/override label for dbo\.Patients\.ssn/i),
       'phi.quasi',
     );
-    await user.click(within(ssnCard).getByRole('button', { name: /^override$/i }));
+    await user.click(within(ssnCard).getByRole('button', { name: /^override /i }));
 
     const alert = await screen.findByRole('alert');
     expect(alert).toHaveTextContent(/1 review failed: request timed out on dbo\.Patients\.ssn/i);
     expect(within(alert).getByRole('button', { name: /retry failed \(1\)/i })).toBeEnabled();
     expect(within(ssnCard).getByText(/review failed: request timed out/i)).toBeInTheDocument();
-    expect(within(ssnCard).getByRole('button', { name: /^retry$/i })).toBeEnabled();
+    expect(
+      within(ssnCard).getByRole('button', { name: /^retry review for dbo\.Patients\.ssn$/i }),
+    ).toBeEnabled();
 
     // Accept first_name -> succeeds, but earlier failure alert and ssn inline error remain visible.
-    await user.click(within(firstNameCard).getByRole('button', { name: /^accept$/i }));
+    await user.click(within(firstNameCard).getByRole('button', { name: /^accept /i }));
     await waitFor(() => {
       expect(receivedBodies).toHaveLength(2);
     });
@@ -1626,7 +1630,7 @@ describe('ClassificationQueueScreen', () => {
       name: /classification suggestion for dbo\.Patients\.ssn/i,
     });
 
-    await user.click(within(ssnCard).getByRole('button', { name: /^accept$/i }));
+    await user.click(within(ssnCard).getByRole('button', { name: /^accept /i }));
     expect(await screen.findByRole('alert')).toHaveTextContent(/storage temporarily busy/i);
     expect(
       within(ssnCard).getByText(/review failed: storage temporarily busy/i),
@@ -1642,7 +1646,7 @@ describe('ClassificationQueueScreen', () => {
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
 
     // Trigger failure again, then switch snapshots -> error banner resets.
-    await user.click(within(ssnCard).getByRole('button', { name: /^accept$/i }));
+    await user.click(within(ssnCard).getByRole('button', { name: /^accept /i }));
     expect(await screen.findByRole('alert')).toHaveTextContent(/storage temporarily busy/i);
 
     const snapshotSelect = screen.getByLabelText<HTMLSelectElement>(/^snapshot$/i);
@@ -1783,7 +1787,9 @@ describe('ClassificationQueueScreen', () => {
 
     // Retry clinical-custom-ids -> succeeds and clears the error.
     gates.clear();
-    await user.click(screen.getByRole('button', { name: /^retry$/i }));
+    await user.click(
+      screen.getByRole('button', { name: /^retry update for clinical-custom-ids$/i }),
+    );
     await waitFor(() => expect(gates.has('00000000-0000-4000-8020-000000000010')).toBe(true));
     gates.get('00000000-0000-4000-8020-000000000010')?.();
 
@@ -1880,7 +1886,7 @@ describe('ClassificationQueueScreen', () => {
       name: /classification suggestion for dbo\.patients\.ssn/i,
     });
 
-    const acceptBtn = within(card).getByRole('button', { name: /^accept$/i });
+    const acceptBtn = within(card).getByRole('button', { name: /^accept /i });
     await user.click(acceptBtn);
 
     const dismissBtn = await within(card).findByRole('button', {
@@ -2219,7 +2225,7 @@ describe('ClassificationQueueScreen', () => {
       name: /classification suggestion for dbo\.Patients\.ssn/i,
     });
     await act(async () => {
-      fireEvent.click(within(refreshedSsnCard).getByRole('button', { name: /^accept$/i }));
+      fireEvent.click(within(refreshedSsnCard).getByRole('button', { name: /^accept /i }));
       await Promise.resolve();
     });
     const statusRegion = screen.getByTestId('classification-status-region');
@@ -3325,8 +3331,10 @@ describe('ClassificationQueueScreen', () => {
     });
 
     // 1. Trigger a card review failure -> card Retry button appears.
-    await user.click(within(ssnCard).getByRole('button', { name: /^accept$/i }));
-    const cardRetryBtn = await within(ssnCard).findByRole('button', { name: /^retry$/i });
+    await user.click(within(ssnCard).getByRole('button', { name: /^accept /i }));
+    const cardRetryBtn = await within(ssnCard).findByRole('button', {
+      name: /^retry review for dbo\.Patients\.ssn$/i,
+    });
 
     // Activate card Retry -> error strip clears while retry runs, restoring focus to card heading instead of document.body.
     await user.click(cardRetryBtn);
@@ -3339,7 +3347,9 @@ describe('ClassificationQueueScreen', () => {
 
     releaseCardRetry();
     await waitFor(() => {
-      expect(within(ssnCard).getByRole('button', { name: /^retry$/i })).toBeInTheDocument();
+      expect(
+        within(ssnCard).getByRole('button', { name: /^retry review for dbo\.Patients\.ssn$/i }),
+      ).toBeInTheDocument();
     });
 
     // 2. Activate banner Retry Failed -> resolves and switches alert banner to success, restoring focus near queue controls.
@@ -3426,7 +3436,7 @@ describe('ClassificationQueueScreen', () => {
       });
       expect(getClassificationsCount).toBe(1);
 
-      await user.click(within(ssnCard).getByRole('button', { name: /^accept$/i }));
+      await user.click(within(ssnCard).getByRole('button', { name: /^accept /i }));
       expect(await within(ssnCard).findByText('accepted')).toBeInTheDocument();
       // Zero follow-up GET /api/snapshots/{id}/classifications requests after review.
       expect(getClassificationsCount).toBe(1);
@@ -3997,5 +4007,137 @@ describe('ClassificationQueueScreen', () => {
       expect(billingSwitch).toHaveAttribute('aria-checked', 'false');
     });
     expect(billingSwitch).toHaveFocus();
+  });
+
+  it('restores keyboard focus to the Rules panel wrapper when clearing the deep-link banner on the Custom Rules tab', async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(
+      null,
+      '',
+      '/classifications?tab=rules&table=dbo.Patients&column=ssn',
+    );
+
+    renderAppAs('alex.steward');
+
+    const banner = await screen.findByTestId('classification-deeplink-banner');
+    const rulesPanelWrapper = banner.parentElement as HTMLElement;
+    expect(rulesPanelWrapper).toHaveAttribute('tabindex', '-1');
+
+    const clearBtn = within(banner).getByRole('button', { name: /clear deep link/i });
+    clearBtn.focus();
+    expect(clearBtn).toHaveFocus();
+
+    await user.keyboard('{Enter}');
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('classification-deeplink-banner')).not.toBeInTheDocument();
+    });
+    expect(rulesPanelWrapper).toHaveFocus();
+    expect(document.activeElement).not.toBe(document.body);
+  });
+
+  it('restores keyboard focus to Re-scan Sensitivity when retrying queue-discovery-error-alert clears the alert', async () => {
+    const user = userEvent.setup();
+    let shouldFail = true;
+
+    server.use(
+      http.get(`${API_BASE}/connections/:id/discovery-jobs`, () => {
+        if (shouldFail) {
+          return HttpResponse.json(
+            { error: { code: 'internal', message: 'discovery job queue unreachable' } },
+            { status: 500 },
+          );
+        }
+        return HttpResponse.json([]);
+      }),
+    );
+
+    renderAppAs('casey.admin', 'classifications');
+
+    const errorAlert = await screen.findByTestId('queue-discovery-error-alert');
+    const retryBtn = within(errorAlert).getByRole('button', { name: /^retry$/i });
+    retryBtn.focus();
+    expect(retryBtn).toHaveFocus();
+
+    shouldFail = false;
+    await user.keyboard('{Enter}');
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('queue-discovery-error-alert')).not.toBeInTheDocument();
+    });
+    const rescanBtn = screen.getByRole('button', { name: /re-scan sensitivity/i });
+    expect(rescanBtn).toHaveFocus();
+    expect(document.activeElement).not.toBe(document.body);
+  });
+
+  it('links unmask validation errors via aria-invalid and aria-describedby on the unmask-reason input', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.post(`${API_BASE}/samples/:id/unmask`, () =>
+        HttpResponse.json(
+          { error: { code: 'validation_error', message: 'Audit justification is too short' } },
+          { status: 422 },
+        ),
+      ),
+    );
+
+    renderAppAs('morgan.approver', 'classifications');
+
+    const card = await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.Patients\.ssn/i,
+    });
+    await user.click(within(card).getByRole('button', { name: /unmask \(audited\)/i }));
+
+    const reasonInput = within(card).getByLabelText(/audit justification/i);
+    expect(reasonInput).not.toHaveAttribute('aria-invalid', 'true');
+    expect(reasonInput).not.toHaveAttribute('aria-describedby');
+
+    await user.type(reasonInput, 'bad');
+    await user.click(within(card).getByRole('button', { name: /confirm audited unmask/i }));
+
+    const alert = await within(card).findByRole('alert');
+    expect(alert).toHaveTextContent(/audit justification is too short/i);
+    expect(alert.id).toMatch(/^unmask-error-/);
+    expect(reasonInput).toHaveAttribute('aria-invalid', 'true');
+    expect(reasonInput).toHaveAttribute('aria-describedby', alert.id);
+
+    // Closing and reopening the unmask disclosure clears the error and removes ARIA error attributes.
+    await user.click(within(card).getByRole('button', { name: /^cancel$/i }));
+    await user.click(within(card).getByRole('button', { name: /unmask \(audited\)/i }));
+    const reopenedInput = within(card).getByLabelText(/audit justification/i);
+    expect(reopenedInput).not.toHaveAttribute('aria-invalid', 'true');
+    expect(reopenedInput).not.toHaveAttribute('aria-describedby');
+    expect(within(card).queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('gives every repeated queue card action button a unique contextual accessible name starting with its visible verb', async () => {
+    renderAppAs('alex.steward', 'classifications');
+
+    const ssnCard = await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.Patients\.ssn/i,
+    });
+    const firstNameCard = screen.getByRole('article', {
+      name: /classification suggestion for dbo\.Patients\.first_name/i,
+    });
+
+    expect(
+      within(ssnCard).getByRole('button', { name: /^Accept dbo\.Patients\.ssn$/ }),
+    ).toHaveTextContent('Accept');
+    expect(
+      within(ssnCard).getByRole('button', { name: /^Reject dbo\.Patients\.ssn$/ }),
+    ).toHaveTextContent('Reject');
+    expect(
+      within(ssnCard).getByRole('button', { name: /^Override dbo\.Patients\.ssn$/ }),
+    ).toHaveTextContent('Override');
+
+    expect(
+      within(firstNameCard).getByRole('button', { name: /^Accept dbo\.Patients\.first_name$/ }),
+    ).toHaveTextContent('Accept');
+    expect(
+      within(firstNameCard).getByRole('button', { name: /^Reject dbo\.Patients\.first_name$/ }),
+    ).toHaveTextContent('Reject');
+    expect(
+      within(firstNameCard).getByRole('button', { name: /^Override dbo\.Patients\.first_name$/ }),
+    ).toHaveTextContent('Override');
   });
 });

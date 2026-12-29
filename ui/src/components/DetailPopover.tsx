@@ -23,6 +23,8 @@ export interface DetailPopoverProps {
   triggerClassName?: string;
   /** Optional `data-testid` attribute applied to the native trigger button. */
   triggerTestId?: string;
+  /** Render popover detail content in monospace (e.g. UUIDs, ARNs, column names, table lists). */
+  contentMonospace?: boolean;
   /** Optional scroll container whose scroll events dismiss the open popover. */
   scrollContainerRef?: RefObject<HTMLElement | null>;
   /** Changing this value automatically closes the popover. */
@@ -40,6 +42,7 @@ export function DetailPopover({
   children,
   triggerClassName,
   triggerTestId,
+  contentMonospace = false,
   scrollContainerRef,
   resetKey = '',
 }: DetailPopoverProps) {
@@ -187,7 +190,7 @@ export function DetailPopover({
       close();
     };
 
-    document.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('keydown', handleKeyDown, true);
     document.addEventListener('pointerdown', handlePointerDown);
     document.addEventListener('focusin', handleFocusIn);
     window.addEventListener('scroll', handleWindowScroll, { passive: true });
@@ -196,7 +199,7 @@ export function DetailPopover({
 
     return () => {
       clearHoverTimer();
-      document.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('keydown', handleKeyDown, true);
       document.removeEventListener('pointerdown', handlePointerDown);
       document.removeEventListener('focusin', handleFocusIn);
       window.removeEventListener('scroll', handleWindowScroll);
@@ -223,7 +226,9 @@ export function DetailPopover({
         onClick={handleToggle}
         onMouseEnter={handleMouseEnter}
         onMouseLeave={handleMouseLeave}
-        className={triggerClassName}
+        className={
+          triggerClassName ? `focus-ring-visible ${triggerClassName}` : 'focus-ring-visible'
+        }
       >
         {children}
       </button>
@@ -237,10 +242,14 @@ export function DetailPopover({
             onMouseEnter={handleMouseEnter}
             onMouseLeave={handleMouseLeave}
             style={{ position: 'fixed', top: VIEWPORT_MARGIN, left: VIEWPORT_MARGIN }}
-            className="z-50 w-64 max-w-[calc(100vw-16px)] rounded-lg border border-slate-200 bg-white p-3 text-left shadow-lg"
+            className="z-[70] w-64 max-w-[calc(100vw-16px)] rounded-lg border border-slate-200 bg-white p-3 text-left shadow-lg"
           >
             <div className="text-[11px] font-bold text-slate-900">{heading}</div>
-            <div className="mt-1 text-xs text-slate-700 wrap-break-word whitespace-pre-wrap">
+            <div
+              className={`mt-1 text-xs text-slate-700 wrap-break-word whitespace-pre-wrap${
+                contentMonospace ? ' font-mono' : ''
+              }`}
+            >
               {content}
             </div>
             <div className="mt-2 text-[11px] text-slate-500">Press Esc to close</div>

@@ -807,11 +807,10 @@ function RolePermissionEditor({
               triggerLabel="Delete role"
               triggerIcon={<Trash className="h-3.5 w-3.5" aria-hidden="true" />}
               triggerDisabled={role.user_count > 0}
-              triggerTitle={
-                role.user_count > 0
-                  ? 'Reassign users from this role before deleting'
-                  : 'Delete custom role'
+              triggerDisabledReason={
+                role.user_count > 0 ? 'Reassign users from this role before deleting' : undefined
               }
+              triggerTitle={role.user_count > 0 ? undefined : 'Delete custom role'}
               confirmGroupLabel={`Confirm delete role ${role.name}`}
               pending={deleting}
               onConfirm={async () => {

@@ -407,13 +407,25 @@ describe('TemplateEditorDrawer', () => {
       ).toBe(true);
     });
 
-    // Invalid state links validation alert via aria-describedby and sets aria-invalid="true"
+    // Persistent polite validation container is mounted even while valid, with zero role="alert".
+    const politeValidationRegion = document.querySelector<HTMLElement>(
+      '[id$="-validation-error"][aria-live="polite"][aria-atomic="true"]',
+    );
+    expect(politeValidationRegion).toBeInTheDocument();
+    expect(politeValidationRegion).toHaveTextContent('');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    // Invalid state populates the persistent polite container, links via aria-describedby, and sets aria-invalid="true" without role="alert".
     await user.clear(editor);
     await user.type(editor, '{{{{ ssn }}@example.test');
-    const alert = screen.getByRole('alert');
-    expect(alert.id).toBeTruthy();
+    expect(document.getElementById(politeValidationRegion!.id)).toBe(politeValidationRegion);
+    expect(politeValidationRegion).toHaveAttribute('aria-live', 'polite');
+    expect(politeValidationRegion).toHaveAttribute('aria-atomic', 'true');
+    expect(politeValidationRegion).not.toHaveAttribute('role', 'alert');
+    expect(politeValidationRegion).toHaveTextContent(/Lower-env guardrail/i);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(editor).toHaveAttribute('aria-invalid', 'true');
-    expect(editor.getAttribute('aria-describedby')).toContain(alert.id);
+    expect(editor.getAttribute('aria-describedby')).toContain(politeValidationRegion!.id);
   });
 
   it('closes directly without confirmation when clean or read-only', async () => {

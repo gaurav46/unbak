@@ -556,17 +556,24 @@ describe('TablePreviewPanel', () => {
       'link_group "person" should include all direct identifiers',
     );
 
-    // 3. Empty filter cell keeps native <td> semantics and wraps the message in a polite status span.
+    // 3. Empty filter cell keeps native <td> semantics; polite status lives in a persistent sr-only region outside <table>.
     const emptyCell = screen.getByTestId('table-preview-no-matching-rows');
     expect(emptyCell.tagName).toBe('TD');
     expect(emptyCell).not.toHaveAttribute('role');
     expect(emptyCell).not.toHaveAttribute('aria-live');
+    expect(emptyCell).toHaveTextContent('No cached rows match the current filter predicate.');
+    const previewTable = emptyCell.closest('table');
+    expect(previewTable).not.toBeNull();
+    expect(within(previewTable!).queryByRole('status')).not.toBeInTheDocument();
 
-    const emptyStatus = within(emptyCell).getByRole('status');
-    expect(emptyStatus.tagName).toBe('SPAN');
+    const emptyStatus = screen
+      .getAllByRole('status')
+      .find((el) =>
+        /no cached rows match the current filter predicate\./i.test(el.textContent ?? ''),
+      );
+    expect(emptyStatus).toBeDefined();
     expect(emptyStatus).toHaveAttribute('aria-live', 'polite');
     expect(emptyStatus).toHaveAttribute('aria-atomic', 'true');
-    expect(emptyStatus).toHaveTextContent('No cached rows match the current filter predicate.');
   });
 
   it('wires aria-invalid and aria-describedby on the row filter input only when a filter error is active', async () => {
@@ -1176,8 +1183,31 @@ describe('TablePreviewPanel', () => {
     await user.click(screen.getByTestId('table-preview-col-header-display_label'));
     const dockedDrawer = await screen.findByTestId('transform-preset-drawer');
 
-    expect(within(dockedDrawer).getByRole('alert')).toHaveTextContent(
-      /lower-env guardrail.*ssn.*phi\.direct/i,
+    const validationRegion = dockedDrawer.querySelector<HTMLElement>(
+      '[id$="-validation-error"][aria-live="polite"][aria-atomic="true"]',
     );
+    expect(validationRegion).toBeInTheDocument();
+    expect(validationRegion).toHaveTextContent(/lower-env guardrail.*ssn.*phi\.direct/i);
+    expect(within(dockedDrawer).queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('exposes Masked samples permission requirement via keyboard-accessible DetailPopover when user lacks samples:unmask', async () => {
+    const user = userEvent.setup();
+    renderTablePreview({ username: 'pat.viewer' });
+
+    const maskedBadge = await screen.findByRole('button', { name: /masked samples/i });
+    expect(maskedBadge).not.toHaveAttribute('title');
+    expect(maskedBadge).toHaveAttribute('aria-expanded', 'false');
+
+    maskedBadge.focus();
+    await user.keyboard('{Enter}');
+    const dialog = screen.getByRole('dialog', { name: /masked samples permission details/i });
+    expect(dialog).toHaveTextContent('Requires samples:unmask permission');
+
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('dialog', { name: /masked samples permission details/i }),
+    ).not.toBeInTheDocument();
+    expect(maskedBadge).toHaveFocus();
   });
 });

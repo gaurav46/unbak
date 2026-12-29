@@ -33,7 +33,7 @@ import {
   focusFieldById,
   Heading,
 } from '../components/FormControls';
-import { LoadingStatus } from '../components/LiveStatusRegion';
+import { LiveStatusRegion } from '../components/LiveStatusRegion';
 import {
   PqcKeyStatusBanner,
   isServerDisconnectError,
@@ -380,36 +380,38 @@ export function LoginScreen({
           retryFallbackRef={mainRef}
         />
 
-        {sessionEndedReason && !signupOpen && (
-          <section
-            role="status"
-            aria-live="polite"
-            className="flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-xs leading-relaxed text-amber-900"
-          >
+        <LiveStatusRegion
+          tone="warning"
+          icon={
             <TriangleExclamationPoint
               className="mt-0.5 h-4 w-4 shrink-0 text-amber-600"
               aria-hidden="true"
             />
-            <div className="min-w-0 space-y-1">
-              <Heading level="card" className="text-amber-950">
-                Session expired
-              </Heading>
-              <p className="text-amber-900">{sessionEndedReason}</p>
-              {preservedScreenLabel && (
-                <p className="text-amber-900">
-                  {expiredUsername
-                    ? `Sign in as ${expiredUsername} to return to ${preservedScreenLabel}.`
-                    : `Sign in with the same account to return to ${preservedScreenLabel}.`}{' '}
-                  {preservedDraftName
-                    ? `Your unsaved draft for ${preservedDraftName} is preserved in this tab.`
-                    : hasPreservedDrafts
-                      ? 'Your unsaved policy drafts are preserved in this tab.'
-                      : 'Any unsaved policy drafts stay saved when signing back in with the same account.'}
-                </p>
-              )}
-            </div>
-          </section>
-        )}
+          }
+          message={
+            sessionEndedReason && !signupOpen
+              ? [
+                  `Session expired. ${sessionEndedReason}`,
+                  preservedScreenLabel
+                    ? `${
+                        expiredUsername
+                          ? `Sign in as ${expiredUsername} to return to ${preservedScreenLabel}.`
+                          : `Sign in with the same account to return to ${preservedScreenLabel}.`
+                      } ${
+                        preservedDraftName
+                          ? `Your unsaved draft for ${preservedDraftName} is preserved in this tab.`
+                          : hasPreservedDrafts
+                            ? 'Your unsaved policy drafts are preserved in this tab.'
+                            : 'Any unsaved policy drafts stay saved when signing back in with the same account.'
+                      }`
+                    : null,
+                ]
+                  .filter(Boolean)
+                  .join(' ')
+              : null
+          }
+          className="p-3.5 text-xs font-semibold leading-relaxed text-amber-950"
+        />
 
         {forgotPasswordOpen && !requireSsoAuth ? (
           <section
@@ -430,12 +432,41 @@ export function LoginScreen({
               </p>
             </div>
 
-            {resetStatusQuery.isLoading ? (
-              <LoadingStatus className="flex items-center gap-2 text-xs text-slate-600 py-2">
-                <LoaderCircle className="h-4 w-4 animate-spin text-indigo-600" aria-hidden="true" />
-                <span>Checking workspace email configuration…</span>
-              </LoadingStatus>
-            ) : resetStatusQuery.isError ? (
+            <LiveStatusRegion
+              tone={resetStatusQuery.isLoading ? 'neutral' : 'warning'}
+              icon={
+                resetStatusQuery.isLoading ? (
+                  <LoaderCircle
+                    className="h-4 w-4 animate-spin text-indigo-600 shrink-0"
+                    aria-hidden="true"
+                  />
+                ) : null
+              }
+              message={
+                resetStatusQuery.isLoading
+                  ? 'Checking workspace email configuration…'
+                  : resetStatusQuery.data && !resetStatusQuery.data.smtp_configured
+                    ? 'Self-service email reset is not enabled'
+                    : null
+              }
+              className={
+                resetStatusQuery.isLoading
+                  ? 'border-0 bg-transparent px-0 py-2 text-xs font-normal text-slate-600'
+                  : 'rounded-lg p-3.5 text-xs font-semibold text-amber-950'
+              }
+            >
+              {!resetStatusQuery.isLoading &&
+                resetStatusQuery.data &&
+                !resetStatusQuery.data.smtp_configured && (
+                  <p className="font-normal leading-relaxed text-amber-900">
+                    Workspace SMTP delivery is not configured yet. Ask a workspace administrator to
+                    reset your password from{' '}
+                    <span className="font-semibold">Users &amp; Access</span>.
+                  </p>
+                )}
+            </LiveStatusRegion>
+
+            {resetStatusQuery.isLoading ? null : resetStatusQuery.isError ? (
               <QueryErrorBanner
                 error={resetStatusQuery.error}
                 title="Unable to check password reset availability"
@@ -445,23 +476,7 @@ export function LoginScreen({
                 returnFocusRef={resetHeadingRef}
                 compact
               />
-            ) : resetStatusQuery.data && !resetStatusQuery.data.smtp_configured ? (
-              <div
-                role="status"
-                aria-live="polite"
-                aria-atomic="true"
-                className="rounded-lg border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-900 space-y-1.5"
-              >
-                <div className="font-semibold text-amber-950">
-                  Self-service email reset is not enabled
-                </div>
-                <p className="leading-relaxed">
-                  Workspace SMTP delivery is not configured yet. Ask a workspace administrator to
-                  reset your password from <span className="font-semibold">Users &amp; Access</span>
-                  .
-                </p>
-              </div>
-            ) : (
+            ) : resetStatusQuery.data && !resetStatusQuery.data.smtp_configured ? null : (
               <form
                 noValidate
                 onSubmit={(e) => void handlePasswordResetSubmit(e)}
@@ -492,19 +507,17 @@ export function LoginScreen({
 
                 <FormErrorSummary error={resetSubmitError} />
 
-                {resetFeedback?.kind === 'accepted' && (
-                  <div
-                    role="status"
-                    aria-live="polite"
-                    className="flex items-start gap-2 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-900"
-                  >
+                <LiveStatusRegion
+                  tone="success"
+                  icon={
                     <CircleCheck
                       className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700"
                       aria-hidden="true"
                     />
-                    <span>{resetFeedback.message}</span>
-                  </div>
-                )}
+                  }
+                  message={resetFeedback?.kind === 'accepted' ? resetFeedback.message : null}
+                  className="rounded-lg p-3 text-xs font-normal"
+                />
 
                 {resetFeedback?.kind === 'rejected' && (
                   <div

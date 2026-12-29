@@ -82,12 +82,15 @@ export function buildCatalogTableColumns({
       cell: (info) => {
         const name = String(info.getValue());
         return (
-          <span
-            className="block truncate font-mono text-xs font-semibold text-slate-900"
-            title={name}
+          <CatalogDetailPopover
+            heading="Column name"
+            content={name}
+            ariaLabel={`Column name ${name}`}
+            contentMonospace
+            triggerClassName="block w-full truncate rounded-xs text-left font-mono text-xs font-semibold text-slate-900 hover:text-indigo-700 cursor-pointer"
           >
             {name}
-          </span>
+          </CatalogDetailPopover>
         );
       },
     },

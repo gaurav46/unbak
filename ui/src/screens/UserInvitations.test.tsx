@@ -60,7 +60,11 @@ describe('Email invitations, activation, and password reset flows', () => {
     // Resend rotates the token and updates feedback.
     const ninaRow = within(invitationsSection).getByText('Nina Patel').closest('li');
     expect(ninaRow).not.toBeNull();
-    await user.click(within(ninaRow!).getByRole('button', { name: /resend/i }));
+    const ninaEmail = 'nina.patel@acme.example';
+    expect(
+      within(ninaRow!).getByRole('button', { name: `Copy link for ${ninaEmail}` }),
+    ).toHaveTextContent('Copy link');
+    await user.click(within(ninaRow!).getByRole('button', { name: `Resend for ${ninaEmail}` }));
     await waitFor(() => {
       expect(
         screen.getByText(/resent invitation email to nina\.patel@acme\.example/i),
@@ -68,8 +72,10 @@ describe('Email invitations, activation, and password reset flows', () => {
     });
 
     // Revoke requires inline confirmation before removing the pending invitation.
-    await user.click(within(ninaRow!).getByRole('button', { name: /^revoke$/i }));
-    await user.click(within(ninaRow!).getByRole('button', { name: /confirm revoke/i }));
+    await user.click(within(ninaRow!).getByRole('button', { name: `Revoke for ${ninaEmail}` }));
+    await user.click(
+      within(ninaRow!).getByRole('button', { name: `Confirm revoke for ${ninaEmail}` }),
+    );
     await waitFor(() => {
       expect(within(invitationsSection).queryByText('Nina Patel')).not.toBeInTheDocument();
     });

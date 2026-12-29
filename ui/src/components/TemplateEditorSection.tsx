@@ -726,13 +726,18 @@ export function TemplateEditorSection({
           variant="banner"
           fallbackToMainContent={false}
         />
-        {!validation.valid && (
-          <div
-            id={validationErrorId}
-            role="alert"
-            className="space-y-1 rounded-md border border-rose-200 bg-rose-50 px-3 py-2.5 text-xs text-rose-800"
-          >
-            {validation.errors.map((err, i) => (
+        <div
+          id={validationErrorId}
+          aria-live="polite"
+          aria-atomic="true"
+          className={
+            !validation.valid
+              ? 'space-y-1 rounded-md border border-rose-200 bg-rose-50 px-3 py-2.5 text-xs text-rose-800'
+              : 'empty:m-0'
+          }
+        >
+          {!validation.valid &&
+            validation.errors.map((err, i) => (
               <div key={i} className="flex items-start gap-2">
                 <CircleExclamationPoint
                   className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600"
@@ -741,8 +746,7 @@ export function TemplateEditorSection({
                 <span>{err}</span>
               </div>
             ))}
-          </div>
-        )}
+        </div>
       </section>
 
       {/* Section 2: Sibling Dependencies (Evaluation Order) */}

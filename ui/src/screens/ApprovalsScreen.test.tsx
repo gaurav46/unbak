@@ -465,7 +465,9 @@ describe('ApprovalsScreen', () => {
     await user.click(copyHashBtn);
 
     expect(writeText).toHaveBeenCalledWith(expect.stringMatching(/^fnv1a:/));
-    expect(within(peer).getByRole('button', { name: /^copied$/i })).toBeInTheDocument();
+    expect(
+      within(peer).getByRole('button', { name: 'Copied for Lower-Env Clinical De-ID v3' }),
+    ).toBeInTheDocument();
     expect(screen.getByTestId('live-announcer')).toHaveTextContent(
       /copied verification hash for lower-env clinical de-id v3/i,
     );
@@ -489,7 +491,7 @@ describe('ApprovalsScreen', () => {
 
     expect(writeText).toHaveBeenCalledWith(expect.stringMatching(/^fnv1a:/));
     expect(within(peer).getByRole('button', { name: /copy hash/i })).toBeInTheDocument();
-    expect(within(peer).queryByRole('button', { name: /^copied$/i })).not.toBeInTheDocument();
+    expect(within(peer).queryByRole('button', { name: /^copied for /i })).not.toBeInTheDocument();
     expect(screen.getByTestId('live-announcer')).toHaveTextContent(
       /unable to copy verification hash\./i,
     );
@@ -503,7 +505,7 @@ describe('ApprovalsScreen', () => {
     try {
       await user.click(within(peer).getByRole('button', { name: /copy hash/i }));
       expect(within(peer).getByRole('button', { name: /copy hash/i })).toBeInTheDocument();
-      expect(within(peer).queryByRole('button', { name: /^copied$/i })).not.toBeInTheDocument();
+      expect(within(peer).queryByRole('button', { name: /^copied for /i })).not.toBeInTheDocument();
       expect(screen.getByTestId('live-announcer')).toHaveTextContent(
         /unable to copy verification hash\./i,
       );
@@ -2288,5 +2290,45 @@ describe('ApprovalsScreen', () => {
     } finally {
       window.history.replaceState(null, '', '/');
     }
+  });
+
+  it('exposes policy-and-version-scoped accessible names on Copy link, Open in Policy Editor, Audit details, and Copy hash across idle and copied states', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue(undefined);
+    renderAppAs('morgan.approver', 'approvals');
+
+    const card = await screen.findByRole('article', {
+      name: /approval review for Lower-Env Clinical De-ID version 3/i,
+    });
+    const subject = 'Lower-Env Clinical De-ID v3';
+
+    const copyLinkBtn = within(card).getByRole('button', { name: `Copy link for ${subject}` });
+    expect(copyLinkBtn).toHaveTextContent('Copy link');
+    await user.click(copyLinkBtn);
+    const linkCopiedBtn = await within(card).findByRole('button', {
+      name: `Link copied for ${subject}`,
+    });
+    expect(linkCopiedBtn).toHaveTextContent('Link copied');
+
+    const editorLink = within(card).getByRole('link', {
+      name: `Open in Policy Editor for ${subject}`,
+    });
+    expect(editorLink).toHaveTextContent('Open in Policy Editor');
+
+    const auditToggle = within(card).getByRole('button', {
+      name: `Audit details Verification hash for ${subject}`,
+    });
+    expect(auditToggle).toHaveTextContent('Audit details');
+    await user.click(auditToggle);
+
+    const copyHashBtn = within(card).getByRole('button', {
+      name: `Copy hash for ${subject}`,
+    });
+    expect(copyHashBtn).toHaveTextContent('Copy hash');
+    await user.click(copyHashBtn);
+    const hashCopiedBtn = await within(card).findByRole('button', {
+      name: `Copied for ${subject}`,
+    });
+    expect(hashCopiedBtn).toHaveTextContent('Copied');
   });
 });

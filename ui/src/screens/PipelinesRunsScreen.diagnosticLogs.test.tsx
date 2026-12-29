@@ -275,9 +275,21 @@ describe('PipelinesRunsScreen diagnostic run logs', () => {
     window.history.replaceState({}, '', `/pipelines?runId=${run.id}`);
     renderAppAs('riley.operator', 'pipelines');
 
-    // Badge shows Diagnostic Enabled.
+    // Badge shows Diagnostic Enabled and exposes full reason via keyboard-accessible DetailPopover.
     const diagBadge = await screen.findByTestId('run-detail-diagnostic-badge');
+    expect(diagBadge.tagName).toBe('BUTTON');
+    expect(diagBadge).not.toHaveAttribute('title');
     expect(diagBadge).toHaveTextContent('Diagnostic Enabled');
+
+    diagBadge.focus();
+    await user.keyboard('{Enter}');
+    const diagDialog = screen.getByRole('dialog', { name: /diagnostic logging details for run/i });
+    expect(diagDialog).toHaveTextContent(/diagnostic logging/i);
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('dialog', { name: /diagnostic logging details for run/i }),
+    ).not.toBeInTheDocument();
+    expect(diagBadge).toHaveFocus();
 
     // Open Job Log tab.
     await user.click(screen.getByRole('tab', { name: /job log/i }));

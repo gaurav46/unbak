@@ -37,6 +37,7 @@ import { LoadingStatus } from '../../components/LiveStatusRegion';
 import { QueryErrorBanner } from '../../components/QueryErrorBanner';
 import { useLiveAnnounce } from '../../context/LiveAnnouncerContext';
 import { formatRoleLabel } from '../../context/SessionContext';
+import { formatRowActionLabel } from '../../lib/format';
 import { useDismissFocusRestore } from '../../lib/useDismissFocusRestore';
 import { validateEmailAddress, validateUsername } from './rbacValidation';
 import {
@@ -437,67 +438,95 @@ export function PendingInvitationsCard({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  {!isConfirmingRevoke && !isExpired && freshPath && (
-                    <OutlinedButton
-                      type="button"
-                      disabled={isBusy}
-                      onClick={() => void copyAbsoluteUrl(inv.id, freshPath, inv.email)}
-                      size="sm"
-                    >
-                      {copiedId === inv.id ? (
-                        <>
-                          <Check className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
-                          <span>Copied</span>
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>Copy link</span>
-                        </>
-                      )}
-                    </OutlinedButton>
-                  )}
-                  {!isConfirmingRevoke && (
-                    <OutlinedButton
-                      type="button"
-                      pending={isResending}
-                      disabled={isRevoking}
-                      onClick={() => void onResend(inv)}
-                      size="sm"
-                    >
-                      <RefreshCw
-                        className={`h-3.5 w-3.5 ${isResending ? 'animate-spin' : ''}`}
-                        aria-hidden="true"
+                  {!isConfirmingRevoke &&
+                    !isExpired &&
+                    freshPath &&
+                    (() => {
+                      const isCopied = copiedId === inv.id;
+                      const copyLinkLabel = isCopied ? 'Copied' : 'Copy link';
+                      return (
+                        <OutlinedButton
+                          type="button"
+                          aria-label={formatRowActionLabel(copyLinkLabel, inv.email)}
+                          disabled={isBusy}
+                          onClick={() => void copyAbsoluteUrl(inv.id, freshPath, inv.email)}
+                          size="sm"
+                        >
+                          {isCopied ? (
+                            <>
+                              <Check className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
+                              <span>{copyLinkLabel}</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>{copyLinkLabel}</span>
+                            </>
+                          )}
+                        </OutlinedButton>
+                      );
+                    })()}
+                  {!isConfirmingRevoke &&
+                    (() => {
+                      const resendLabel = 'Resend';
+                      const resendingLabel = 'Resending…';
+                      return (
+                        <OutlinedButton
+                          type="button"
+                          pending={isResending}
+                          disabled={isRevoking}
+                          aria-label={formatRowActionLabel(resendLabel, inv.email)}
+                          pendingAriaLabel={formatRowActionLabel(resendingLabel, inv.email)}
+                          onClick={() => void onResend(inv)}
+                          size="sm"
+                        >
+                          <RefreshCw
+                            className={`h-3.5 w-3.5 ${isResending ? 'animate-spin' : ''}`}
+                            aria-hidden="true"
+                          />
+                          <span>{isResending ? resendingLabel : resendLabel}</span>
+                        </OutlinedButton>
+                      );
+                    })()}
+                  {(() => {
+                    const revokeTriggerLabel = 'Revoke';
+                    const revokeConfirmLabel = 'Confirm revoke';
+                    const revokePendingLabel = 'Revoking…';
+                    return (
+                      <InlineConfirmAction
+                        confirming={isConfirmingRevoke}
+                        onConfirmingChange={(next) => setRowConfirmingRevoke(inv.id, next)}
+                        triggerLabel={revokeTriggerLabel}
+                        triggerAriaLabel={formatRowActionLabel(revokeTriggerLabel, inv.email)}
+                        triggerIcon={<CircleX className="h-3.5 w-3.5" aria-hidden="true" />}
+                        triggerDisabled={isBusy}
+                        confirmLabel={revokeConfirmLabel}
+                        confirmAriaLabel={formatRowActionLabel(revokeConfirmLabel, inv.email)}
+                        confirmPendingLabel={revokePendingLabel}
+                        confirmPendingAriaLabel={formatRowActionLabel(
+                          revokePendingLabel,
+                          inv.email,
+                        )}
+                        cancelLabel="Cancel"
+                        confirmGroupLabel={`Confirm revoke invitation for ${inv.email}`}
+                        confirmSummary={
+                          <span className="pl-1 text-xs font-medium text-slate-700">
+                            Revoke invitation?
+                          </span>
+                        }
+                        pending={isRevoking}
+                        onConfirm={async () => {
+                          await onRevoke(inv);
+                          setRowConfirmingRevoke(inv.id, false);
+                        }}
+                        fallbackFocusRef={fallbackFocusRef}
+                        triggerClassName="focus-ring-visible inline-flex items-center gap-1.5 rounded-lg border border-outline bg-white px-2.5 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:cursor-not-allowed disabled:opacity-45"
+                        confirmGroupClassName="inline-flex flex-wrap items-center gap-2 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1"
+                        confirmClassName="focus-ring-visible min-h-8 rounded-full bg-rose-600 px-3 py-1 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+                        cancelClassName="focus-ring-visible min-h-8 rounded-full border border-outline bg-white px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
                       />
-                      <span>{isResending ? 'Resending…' : 'Resend'}</span>
-                    </OutlinedButton>
-                  )}
-                  <InlineConfirmAction
-                    confirming={isConfirmingRevoke}
-                    onConfirmingChange={(next) => setRowConfirmingRevoke(inv.id, next)}
-                    triggerLabel="Revoke"
-                    triggerIcon={<CircleX className="h-3.5 w-3.5" aria-hidden="true" />}
-                    triggerDisabled={isBusy}
-                    confirmLabel="Confirm revoke"
-                    confirmPendingLabel="Revoking…"
-                    cancelLabel="Cancel"
-                    confirmGroupLabel={`Confirm revoke invitation for ${inv.email}`}
-                    confirmSummary={
-                      <span className="pl-1 text-xs font-medium text-slate-700">
-                        Revoke invitation?
-                      </span>
-                    }
-                    pending={isRevoking}
-                    onConfirm={async () => {
-                      await onRevoke(inv);
-                      setRowConfirmingRevoke(inv.id, false);
-                    }}
-                    fallbackFocusRef={fallbackFocusRef}
-                    triggerClassName="focus-ring-visible inline-flex items-center gap-1.5 rounded-lg border border-outline bg-white px-2.5 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:cursor-not-allowed disabled:opacity-45"
-                    confirmGroupClassName="inline-flex flex-wrap items-center gap-2 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1"
-                    confirmClassName="focus-ring-visible min-h-8 rounded-full bg-rose-600 px-3 py-1 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
-                    cancelClassName="focus-ring-visible min-h-8 rounded-full border border-outline bg-white px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-                  />
+                    );
+                  })()}
                 </div>
               </li>
             );

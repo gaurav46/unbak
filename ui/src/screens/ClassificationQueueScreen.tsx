@@ -54,6 +54,7 @@ import { ErrorBoundary } from '../components/ErrorBoundary';
 import {
   ActionButton,
   Checkbox,
+  FieldError,
   OutlinedButton,
   Select,
   TextInput,
@@ -511,6 +512,7 @@ export function ClassificationQueueScreen({
   const activeConnectionIdRef = useRef<string | null>(activeConnectionId);
   const isMountedRef = useRef(true);
   const rescanButtonRef = useRef<HTMLButtonElement | null>(null);
+  const rulesPanelRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -556,6 +558,19 @@ export function ClassificationQueueScreen({
     trackedScan?.connectionId === activeConnectionId &&
     trackedScan?.action === 'cancel';
   const showDiscoveryQueryError = Boolean(activeConnectionId) && Boolean(discoveryJobsQuery.error);
+  const isRulesDeepLinkBannerVisible = Boolean(
+    activeTab === 'rules' && (selectedTable || selectedColumn) && onClearDeepLinkFilter,
+  );
+  const armDeepLinkBannerFocusRestore = useDismissFocusRestore({
+    isVisible: isRulesDeepLinkBannerVisible,
+    returnFocusRef: rulesPanelRef,
+  });
+  const armDiscoveryErrorFocusRestore = useDismissFocusRestore({
+    isVisible: Boolean(
+      activeTab === 'queue' && showDiscoveryQueryError && discoveryJobsQuery.error,
+    ),
+    returnFocusRef: rescanButtonRef,
+  });
 
   // `mutateAsync` settles once per call; per-call `mutate(vars, { onSuccess, onSettled })`
   // callbacks only fire for the latest call on a shared observer and drop earlier results.
@@ -1675,7 +1690,7 @@ export function ClassificationQueueScreen({
         ariaLabel="Classification sections"
         renderPanel={(tabId) =>
           tabId === 'rules' ? (
-            <div className="space-y-4">
+            <div ref={rulesPanelRef} tabIndex={-1} className="space-y-4">
               {(selectedTable || selectedColumn) && onClearDeepLinkFilter && (
                 <div
                   data-testid="classification-deeplink-banner"
@@ -1687,7 +1702,14 @@ export function ClassificationQueueScreen({
                       {[selectedTable, selectedColumn].filter(Boolean).join('.')}
                     </strong>
                   </span>
-                  <OutlinedButton tone="primary" size="sm" onClick={onClearDeepLinkFilter}>
+                  <OutlinedButton
+                    tone="primary"
+                    size="sm"
+                    onClick={() => {
+                      armDeepLinkBannerFocusRestore();
+                      onClearDeepLinkFilter();
+                    }}
+                  >
                     Clear deep link
                   </OutlinedButton>
                 </div>
@@ -1808,7 +1830,10 @@ export function ClassificationQueueScreen({
                         tone="outlined-danger"
                         pending={discoveryJobsQuery.isFetching}
                         pendingLabel="Retrying…"
-                        onClick={() => void discoveryJobsQuery.refetch()}
+                        onClick={() => {
+                          armDiscoveryErrorFocusRestore();
+                          void discoveryJobsQuery.refetch();
+                        }}
                         icon={<RefreshCw className="h-3 w-3" aria-hidden="true" />}
                         size="sm"
                         className="whitespace-nowrap shrink-0"
@@ -2639,9 +2664,11 @@ const SuggestionCard = memo(function SuggestionCard({
             <ActionButton
               ref={acceptButtonRef}
               tone="soft-success"
+              aria-label={`Accept ${qualifiedName}`}
               disabled={isCardPending && pendingDecision !== 'accept'}
               pending={pendingDecision === 'accept'}
               pendingLabel="Accepting…"
+              pendingAriaLabel={`Accepting… ${qualifiedName}`}
               onClick={() => onReview(sug.id, 'accept')}
               size="sm"
             >
@@ -2649,9 +2676,11 @@ const SuggestionCard = memo(function SuggestionCard({
             </ActionButton>
             <ActionButton
               tone="soft-danger"
+              aria-label={`Reject ${qualifiedName}`}
               disabled={isCardPending && pendingDecision !== 'reject'}
               pending={pendingDecision === 'reject'}
               pendingLabel="Rejecting…"
+              pendingAriaLabel={`Rejecting… ${qualifiedName}`}
               onClick={() => onReview(sug.id, 'reject')}
               size="sm"
             >
@@ -2675,9 +2704,11 @@ const SuggestionCard = memo(function SuggestionCard({
             </Select>
             <ActionButton
               tone="outlined"
+              aria-label={`Override ${qualifiedName}`}
               disabled={isCardPending && pendingDecision !== 'override'}
               pending={pendingDecision === 'override'}
               pendingLabel="Overriding…"
+              pendingAriaLabel={`Overriding… ${qualifiedName}`}
               onClick={() => onReview(sug.id, 'override', overrideLabel)}
               size="sm"
               className="hover:bg-slate-100"
@@ -2700,6 +2731,7 @@ const SuggestionCard = memo(function SuggestionCard({
               <div className="flex items-center gap-2 shrink-0">
                 <button
                   type="button"
+                  aria-label={`Retry review for ${qualifiedName}`}
                   aria-disabled={isCardPending || undefined}
                   aria-busy={isCardPending || undefined}
                   onClick={(event) => {
@@ -2815,6 +2847,8 @@ const SuggestionCard = memo(function SuggestionCard({
                         type="text"
                         value={reason}
                         onChange={(e) => setReason(e.target.value)}
+                        invalid={Boolean(unmaskError)}
+                        aria-describedby={unmaskError ? `unmask-error-${sug.id}` : undefined}
                         className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[220px] rounded-md px-2.5 py-1.5 text-xs"
                       />
                       <ActionButton
@@ -2831,11 +2865,7 @@ const SuggestionCard = memo(function SuggestionCard({
                         Cancel
                       </OutlinedButton>
                     </div>
-                    {unmaskError && (
-                      <div role="alert" className="text-xs text-rose-700">
-                        {unmaskError}
-                      </div>
-                    )}
+                    <FieldError id={`unmask-error-${sug.id}`} error={unmaskError} />
                   </form>
                 </div>
               )}

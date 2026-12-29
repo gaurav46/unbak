@@ -3933,7 +3933,10 @@ describe('ConnectionsSnapshotsScreen', () => {
 
     expect(await openAndReadSecretDialogPurposes(addForm)).toEqual(['connection_credential']);
     expect(within(addForm).getByLabelText(/^secret key$/i)).toHaveValue('');
-    const clearedNotice = within(addForm).getByRole('status');
+    const clearedNotice = within(addForm)
+      .getAllByRole('status')
+      .find((el) => /backup \/ tde certificate/i.test(el.textContent ?? ''));
+    expect(clearedNotice).toBeDefined();
     expect(clearedNotice).toHaveTextContent(/backup \/ tde certificate/i);
     expect(clearedNotice).toHaveTextContent(/postgresql/i);
     await user.click(within(addForm).getByRole('button', { name: /^cancel$/i }));

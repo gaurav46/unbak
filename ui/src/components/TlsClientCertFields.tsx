@@ -6,6 +6,7 @@ import {
   splitCombinedTlsPem,
 } from '../lib/pemValidation';
 import { FieldError, TextArea } from './FormControls';
+import { LiveStatusRegion } from './LiveStatusRegion';
 
 export interface TlsClientCertValue {
   clientCertificate: string;
@@ -239,14 +240,16 @@ export function TlsClientCertFields({
         <FieldError id={keyErrorId} error={privateKeyError} />
       </div>
 
-      {bundleSplitNotice && (
-        <p
-          role="status"
-          className="rounded-md border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 text-[11px] font-medium text-indigo-800"
-        >
-          Combined PEM bundle detected and split into Client Certificate and Client Private Key.
-        </p>
-      )}
+      <LiveStatusRegion
+        tone="info"
+        icon={null}
+        message={
+          bundleSplitNotice
+            ? 'Combined PEM bundle detected and split into Client Certificate and Client Private Key.'
+            : null
+        }
+        className="rounded-md px-2.5 py-1.5 text-[11px] font-medium text-indigo-800"
+      />
 
       <p id={helperId} className="flex items-start gap-1.5 text-[11px] text-slate-500">
         <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />

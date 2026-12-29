@@ -18,6 +18,7 @@ import { useDeleteKey, useKeyMetadata, useKeys, useRotateKey } from '../api/hook
 import type { SecretRef, SecretStorageBackend, SecretUsageRef } from '../api/types';
 import { AsyncSection } from '../components/AsyncSection';
 import { CreateSecretDialog } from '../components/CreateSecretDialog';
+import { DetailPopover } from '../components/DetailPopover';
 import { EditSecretDialog } from '../components/EditSecretDialog';
 import { EmptyState } from '../components/EmptyState';
 import {
@@ -340,6 +341,7 @@ export function KeysSecretsScreen({
     'id' | 'name'
   > | null>(null);
   const keysHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const tableScrollRef = useRef<HTMLDivElement | null>(null);
   const rotateKekInputRef = useRef<HTMLInputElement | null>(null);
   const deleteCancelBtnRef = useRef<HTMLButtonElement | null>(null);
   const deleteRestoreTriggerFocusRef = useRef(true);
@@ -350,6 +352,11 @@ export function KeysSecretsScreen({
   const { copiedValue: copiedSecretId, copy: copySecretValue } = useCopyFeedback({
     allowExecCommandFallback: true,
   });
+  const { copiedKey: copiedExternalRefSecretId, copy: copyExternalRefValue } =
+    useCopyFeedback<string>({
+      allowExecCommandFallback: true,
+    });
+  const tablePopoverResetKey = `${searchQuery}|${purposeFilter}|${backendFilter}|${String(unusedOnly)}`;
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -377,6 +384,30 @@ export function KeysSecretsScreen({
       );
     },
     [copySecretValue],
+  );
+
+  const handleCopyExternalRef = useCallback(
+    async (secret: Pick<SecretRef, 'id' | 'name' | 'external_ref'>) => {
+      if (!secret.external_ref) return;
+      const requestId = ++copyRequestIdRef.current;
+      const copied = await copyExternalRefValue(secret.external_ref, secret.id);
+      if (!isMountedRef.current || copyRequestIdRef.current !== requestId) {
+        return;
+      }
+      if (copied) {
+        setCreatedSecretBanner(null);
+        setStatusTone('success');
+        setStatusMessage(
+          `Copied external reference for "${secret.name}" (${secret.external_ref}).`,
+        );
+        return;
+      }
+      setStatusTone('error');
+      setStatusMessage(
+        `Unable to copy external reference for "${secret.name}" (${secret.external_ref}). Copy it manually or try again.`,
+      );
+    },
+    [copyExternalRefValue],
   );
 
   const closeEditModal = useCallback(() => {
@@ -841,7 +872,7 @@ export function KeysSecretsScreen({
                   }}
                 />
               ) : (
-                <ScrollableRegion ariaLabel="Keys and secrets table">
+                <ScrollableRegion ref={tableScrollRef} ariaLabel="Keys and secrets table">
                   <table className="min-w-full text-left text-xs">
                     <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500 border-b border-slate-200">
                       <tr>
@@ -962,12 +993,45 @@ export function KeysSecretsScreen({
                             <td className="px-3 py-3 font-mono text-slate-700 whitespace-nowrap">
                               {isExternalStorageBackend(secret.storage_backend) &&
                               secret.external_ref ? (
-                                <code
-                                  className="font-mono text-[11px] text-slate-700"
-                                  title={secret.external_ref}
-                                >
-                                  {truncateExternalRef(secret.external_ref)}
-                                </code>
+                                <div className="inline-flex items-center gap-1.5">
+                                  <DetailPopover
+                                    heading="External reference"
+                                    content={secret.external_ref}
+                                    ariaLabel={`External reference for ${secret.name}`}
+                                    contentMonospace
+                                    scrollContainerRef={tableScrollRef}
+                                    resetKey={tablePopoverResetKey}
+                                    triggerClassName="inline-flex items-center rounded-xs font-mono text-[11px] text-slate-700 hover:text-slate-900 underline decoration-dotted decoration-slate-400 underline-offset-2 cursor-pointer"
+                                  >
+                                    <code className="font-mono">
+                                      {truncateExternalRef(secret.external_ref)}
+                                    </code>
+                                  </DetailPopover>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleCopyExternalRef(secret)}
+                                    aria-label={
+                                      copiedExternalRefSecretId === secret.id
+                                        ? `Copied Ref for secret ${secret.name}`
+                                        : `Copy Ref for secret ${secret.name}`
+                                    }
+                                    className="inline-flex items-center gap-1 rounded-md border border-outline bg-white px-1.5 py-0.5 font-sans text-[11px] font-medium text-slate-700 hover:bg-slate-50 focus-ring-visible"
+                                  >
+                                    {copiedExternalRefSecretId === secret.id ? (
+                                      <Check
+                                        className="h-3 w-3 text-emerald-700"
+                                        aria-hidden="true"
+                                      />
+                                    ) : (
+                                      <Copy className="h-3 w-3 text-slate-500" aria-hidden="true" />
+                                    )}
+                                    <span>
+                                      {copiedExternalRefSecretId === secret.id
+                                        ? 'Copied'
+                                        : 'Copy Ref'}
+                                    </span>
+                                  </button>
+                                </div>
                               ) : (
                                 secret.kek_id || '—'
                               )}

@@ -45,6 +45,7 @@ import {
   ActionButton,
   Checkbox,
   CheckboxGroup,
+  FieldError,
   FormErrorSummary,
   FormField,
   OutlinedButton,
@@ -53,6 +54,7 @@ import {
   TextInput,
   focusFirstCheckbox,
   Heading,
+  mergeDescribedBy,
 } from '../components/FormControls';
 import { InlineConfirmAction } from '../components/InlineConfirmAction';
 import {
@@ -328,6 +330,7 @@ function TokenScopesBadge({
       <button
         ref={triggerRef}
         type="button"
+        aria-label={`${scopes.length} scopes for ${tokenName}`}
         aria-expanded={open}
         aria-haspopup="dialog"
         aria-controls={open ? popoverId : undefined}
@@ -622,15 +625,13 @@ function ServerUrlField({
         onChange={(e) => onChange(e.target.value)}
         aria-invalid={!validation.ok}
         aria-describedby={
-          validation.ok
-            ? [hintId, showViteProxyWarning ? warningId : null].filter(Boolean).join(' ')
-            : errorId
+          validation.ok ? mergeDescribedBy(hintId, showViteProxyWarning && warningId) : errorId
         }
         className={`w-full rounded-lg px-3 py-1.5 text-xs font-mono ${
           validation.ok ? '' : 'border-rose-600'
         }`}
       />
-      {validation.ok ? (
+      {validation.ok && (
         <>
           <p
             id={hintId}
@@ -655,11 +656,13 @@ function ServerUrlField({
             </p>
           )}
         </>
-      ) : (
-        <p id={errorId} role="alert" className="mt-1 text-[11px] font-medium text-rose-800">
-          {validation.error}
-        </p>
       )}
+      <FieldError
+        id={errorId}
+        live="polite"
+        error={validation.ok ? null : validation.error}
+        className="mt-1 text-[11px] text-rose-800"
+      />
     </div>
   );
 }
@@ -1772,7 +1775,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                           kekFileValidation.ok ? '' : 'border-rose-600'
                         }`}
                       />
-                      {kekFileValidation.ok ? (
+                      {kekFileValidation.ok && (
                         <p
                           id={kekFileHintId}
                           className={`mt-1 text-[11px] ${
@@ -1783,15 +1786,13 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                             ? 'Included as --kek-file for secret-backed probes.'
                             : 'Empty: omits --kek-file. Secret-backed probes stay disabled unless UNBAK_KEK_FILE is set.'}
                         </p>
-                      ) : (
-                        <p
-                          id={kekFileErrorId}
-                          role="alert"
-                          className="mt-1 text-[11px] font-medium text-rose-800"
-                        >
-                          {kekFileValidation.error}
-                        </p>
                       )}
+                      <FieldError
+                        id={kekFileErrorId}
+                        live="polite"
+                        error={kekFileValidation.ok ? null : kekFileValidation.error}
+                        className="mt-1 text-[11px] text-rose-800"
+                      />
                     </div>
 
                     <div>
@@ -1824,7 +1825,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                           allowedBackupDirValidation.ok ? '' : 'border-rose-600'
                         }`}
                       />
-                      {allowedBackupDirValidation.ok ? (
+                      {allowedBackupDirValidation.ok && (
                         <p
                           id={allowedBackupDirHintId}
                           className={`mt-1 text-[11px] ${
@@ -1835,15 +1836,15 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                             ? 'Included as --allowed-backup-dir for local .bak discovery and local Iceberg probes.'
                             : 'Empty: omits --allowed-backup-dir. Local .bak discovery and local Iceberg probes fail closed.'}
                         </p>
-                      ) : (
-                        <p
-                          id={allowedBackupDirErrorId}
-                          role="alert"
-                          className="mt-1 text-[11px] font-medium text-rose-800"
-                        >
-                          {allowedBackupDirValidation.error}
-                        </p>
                       )}
+                      <FieldError
+                        id={allowedBackupDirErrorId}
+                        live="polite"
+                        error={
+                          allowedBackupDirValidation.ok ? null : allowedBackupDirValidation.error
+                        }
+                        className="mt-1 text-[11px] text-rose-800"
+                      />
                     </div>
                   </div>
 
@@ -2127,7 +2128,9 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                             <div className="inline-flex justify-end">
                               <InlineConfirmAction
                                 triggerLabel="Revoke"
+                                triggerAriaLabel={`Revoke API token ${tok.name}`}
                                 confirmLabel="Confirm revoke"
+                                confirmAriaLabel={`Confirm revoke API token ${tok.name}`}
                                 confirmGroupLabel={`Confirm revoking API token ${tok.name}`}
                                 pending={isRevokingToken(tok.id)}
                                 onConfirm={() => handleRevoke(tok)}
@@ -2347,6 +2350,10 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                     const checked = selectedScopes.includes(item.permission);
                     const hasCatalogLabel = item.label !== item.permission;
                     const inputId = `${modalTitleId}-scope-${item.permission}`;
+                    const codeId = hasCatalogLabel ? `${inputId}-code` : undefined;
+                    const riskId = item.high_risk ? `${inputId}-risk` : undefined;
+                    const descriptionId = item.description ? `${inputId}-desc` : undefined;
+                    const describedBy = mergeDescribedBy(codeId, riskId, descriptionId);
                     return (
                       <div
                         key={item.permission}
@@ -2356,6 +2363,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                           id={inputId}
                           checked={checked}
                           onChange={() => toggleScope(item.permission)}
+                          aria-describedby={describedBy}
                           className="mt-0.5 shrink-0"
                         />
                         <div className="min-w-0 flex-1">
@@ -2371,18 +2379,27 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                               {item.label}
                             </label>
                             {hasCatalogLabel && (
-                              <code className="font-mono text-[11px] text-on-surface-variant">
+                              <code
+                                id={codeId}
+                                className="font-mono text-[11px] text-on-surface-variant"
+                              >
                                 {item.permission}
                               </code>
                             )}
                             {item.high_risk && (
-                              <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
+                              <span
+                                id={riskId}
+                                className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900"
+                              >
                                 High risk
                               </span>
                             )}
                           </div>
                           {item.description && (
-                            <p className="mt-0.5 text-[11px] text-on-surface-variant">
+                            <p
+                              id={descriptionId}
+                              className="mt-0.5 text-[11px] text-on-surface-variant"
+                            >
                               {item.description}
                             </p>
                           )}

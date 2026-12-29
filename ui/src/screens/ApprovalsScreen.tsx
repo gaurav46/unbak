@@ -46,7 +46,7 @@ import { StageHandoffBar } from '../components/StageHandoffBar';
 import { ClassificationBadge, PolicyStateBadge } from '../components/StatusBadge';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useCurrentUser, useSession } from '../context/SessionContext';
-import { formatTimestamp } from '../lib/format';
+import { formatRowActionLabel, formatTimestamp } from '../lib/format';
 import { resolveStageSelectHandler, useGovernanceStageReadiness } from '../lib/governanceStages';
 import {
   describeEntityBinding,
@@ -872,6 +872,12 @@ const ApprovalCard = memo(function ApprovalCard({
     [tableIndexByKey, onPreviewColumn, policy.id, version.id],
   );
 
+  const policyVersionSubject = `${policy.name} v${version.version}`;
+  const copyLinkLabel = linkCopied ? 'Link copied' : 'Copy link';
+  const openInPolicyEditorLabel = 'Open in Policy Editor';
+  const auditDetailsLabel = 'Audit details';
+  const copyHashLabel = hashCopied ? 'Copied' : 'Copy hash';
+
   return (
     <article
       ref={cardRef}
@@ -914,24 +920,26 @@ const ApprovalCard = memo(function ApprovalCard({
           )}
           <OutlinedButton
             tone={linkCopied ? 'primary' : 'neutral'}
-            onClick={() => onCopyLink(shareUrl, `${policy.name} v${version.version}`)}
+            aria-label={formatRowActionLabel(copyLinkLabel, policyVersionSubject)}
+            onClick={() => onCopyLink(shareUrl, policyVersionSubject)}
             size="sm"
             className={`${linkCopied ? 'bg-indigo-50 text-indigo-800' : ''}`}
           >
             {linkCopied ? (
               <>
                 <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                Link copied
+                {copyLinkLabel}
               </>
             ) : (
               <>
                 <LinkHorizontal className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                Copy link
+                {copyLinkLabel}
               </>
             )}
           </OutlinedButton>
           <a
             href={policyEditorHref}
+            aria-label={formatRowActionLabel(openInPolicyEditorLabel, policyVersionSubject)}
             onClick={(event) => {
               if (isModifiedClick(event)) return;
               if (!onOpenPolicy) return;
@@ -940,7 +948,7 @@ const ApprovalCard = memo(function ApprovalCard({
             }}
             className="inline-flex items-center gap-1.5 rounded-lg border border-outline bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 transition-colors"
           >
-            <span>Open in Policy Editor</span>
+            <span>{openInPolicyEditorLabel}</span>
             <ExternalLink className="h-3.5 w-3.5 text-slate-500 shrink-0" aria-hidden="true" />
           </a>
           <LiveStatusRegion
@@ -1325,6 +1333,10 @@ const ApprovalCard = memo(function ApprovalCard({
         <div className="pt-1">
           <button
             type="button"
+            aria-label={formatRowActionLabel(
+              `${auditDetailsLabel} Verification hash`,
+              policyVersionSubject,
+            )}
             aria-expanded={auditOpen}
             aria-controls={auditOpen ? auditPanelId : undefined}
             onClick={() => setAuditOpen((prev) => !prev)}
@@ -1335,8 +1347,8 @@ const ApprovalCard = memo(function ApprovalCard({
                 className={`h-3.5 w-3.5 text-slate-500 transition-transform ${auditOpen ? 'rotate-90' : ''}`}
                 aria-hidden="true"
               />
-              <span>Audit details</span>
-            </span>
+              <span>{auditDetailsLabel}</span>
+            </span>{' '}
             <span className="text-[11px] text-slate-500">Verification hash</span>
           </button>
           {auditOpen && (
@@ -1350,18 +1362,19 @@ const ApprovalCard = memo(function ApprovalCard({
               </div>
               <button
                 type="button"
+                aria-label={formatRowActionLabel(copyHashLabel, policyVersionSubject)}
                 onClick={() => void handleCopyHash()}
                 className="inline-flex shrink-0 items-center gap-1 rounded-md border border-outline bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100"
               >
                 {hashCopied ? (
                   <>
                     <Check className="h-3 w-3 text-emerald-600" aria-hidden="true" />
-                    Copied
+                    {copyHashLabel}
                   </>
                 ) : (
                   <>
                     <Copy className="h-3 w-3" aria-hidden="true" />
-                    Copy hash
+                    {copyHashLabel}
                   </>
                 )}
               </button>
