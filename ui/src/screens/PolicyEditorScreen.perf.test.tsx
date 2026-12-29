@@ -337,6 +337,28 @@ describe('PolicyEditorScreen performance benchmark (50 tables, 500 columns)', ()
         return HttpResponse.json(payload);
       }),
       http.get(`${API_BASE}/snapshots/:snapshotId/catalog`, () => HttpResponse.json(catalog)),
+      // Decouple UI buildSubsetGraphPreview spy counts from the default MSW subset-estimate
+      // handler, which also calls buildSubsetGraphPreview during async estimate requests.
+      http.post(`${API_BASE}/policies/${policy.id}/subset-estimate`, () => {
+        const estimateResponse: PolicySubsetEstimateResponse = {
+          policy_id: policy.id,
+          snapshot_id: SNAP_CLINICAL_FULL,
+          provenance: 'catalog_heuristic',
+          calibrated_run_id: null,
+          subsetting_enabled: true,
+          wave_count: 5,
+          tables_with_missing_stats: 0,
+          total_source_rows: 500000,
+          total_estimated_output_rows: 50000,
+          total_source_bytes: 51200000,
+          total_estimated_output_bytes: 5120000,
+          row_reduction_pct: 90,
+          byte_reduction_pct: 90,
+          caveats: [],
+          tables: [],
+        };
+        return HttpResponse.json(estimateResponse);
+      }),
     );
 
     const previewSpy = vi.spyOn(subsetGraph, 'buildSubsetGraphPreview');
@@ -442,6 +464,8 @@ describe('PolicyEditorScreen performance benchmark (50 tables, 500 columns)', ()
     renderAppAs('alex.steward', 'policies');
     await screen.findByRole('heading', { name: 'Synthetic Enterprise 50x500 Policy' });
     const tableGrid = await screen.findByTestId('policy-column-grid');
+    // Wait for initial cold-mount privacy-summary query to settle before measuring scroll renders.
+    await screen.findByTestId('privacy-hub-at-risk-metric');
     const initialTableIndices = getRenderedIndices(tableGrid);
     expect(initialTableIndices.length).toBeGreaterThan(0);
     expect(initialTableIndices[0]).toBe(0);

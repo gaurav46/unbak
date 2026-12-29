@@ -1,21 +1,26 @@
 import { useEffect, useId, useMemo, useRef, useState, type SubmitEvent } from 'react';
-import { CircleCheck, TriangleExclamationPoint } from 'lucide-react';
+import { CircleCheck, LoaderCircle, ShieldCheck, TriangleExclamationPoint } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import {
   usePipelines,
   usePipelineWatermarks,
+  useProbeJob,
   useResetPipelineTableWatermark,
   useSetPipelineTableWatermark,
+  useTestConnectionById,
 } from '../api/hooks';
 import type {
   CatalogColumn,
   CatalogTable,
   ClassificationLabel,
+  Connection,
+  ConnectionTestResponse,
   IncrementalReplicationMethod,
   IncrementalWriteStrategy,
   PolicyColumnRule,
   PolicyIncrementalConfig,
   PolicyTableRule,
+  ProbeStepResult,
   WalDeleteMode,
 } from '../api/types';
 import { useSession } from '../context/SessionContext';
@@ -102,6 +107,51 @@ function resolveEffectiveClassification(
   return ruleClassificationByName.get(column.name) ?? asLabel(column.classification_label);
 }
 
+export const POSTGRES_REPLICATION_SLOT_RE = /^[a-z0-9_]{1,63}$/;
+export const POSTGRES_PUBLICATION_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,62}$/;
+
+/** Matches `crates/unbak-server/src/store.rs`: PostgreSQL slot names are 1..=63 `[a-z0-9_]`. */
+export function isValidPostgresReplicationSlot(value: string): boolean {
+  return POSTGRES_REPLICATION_SLOT_RE.test(value);
+}
+
+/** Matches `crates/unbak-server/src/store.rs`: PostgreSQL identifiers are `[A-Za-z_][A-Za-z0-9_]{0,62}`. */
+export function isValidPostgresPublicationName(value: string): boolean {
+  return POSTGRES_PUBLICATION_NAME_RE.test(value);
+}
+
+export interface IncrementalSourceConnection {
+  id: string;
+  name: string;
+  kind: string;
+  replicationSlot: string | null;
+  publicationName: string | null;
+}
+
+/** Extracts the source connection fields needed for incremental / WAL CDC validation and probing. */
+export function resolveIncrementalSourceConnection(
+  connection: Connection | undefined,
+): IncrementalSourceConnection | null {
+  if (!connection) return null;
+  const cfg =
+    connection.config && typeof connection.config === 'object' && !Array.isArray(connection.config)
+      ? (connection.config as Record<string, unknown>)
+      : null;
+  const readTrimmed = (key: string): string | null => {
+    const raw = cfg?.[key];
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  };
+  return {
+    id: connection.id,
+    name: connection.name,
+    kind: connection.kind,
+    replicationSlot: readTrimmed('replication_slot'),
+    publicationName: readTrimmed('publication_name'),
+  };
+}
+
 export interface ClassifiedOrderableColumn {
   column: CatalogColumn;
   classification: ClassificationLabel | null;
@@ -111,6 +161,11 @@ export interface IncrementalWatermarkValidation {
   config: PolicyIncrementalConfig;
   replicationMethod: IncrementalReplicationMethod;
   deleteMode: WalDeleteMode;
+  isPostgresSource: boolean;
+  walSlot: string | null;
+  walPublication: string | null;
+  hasValidWalConfig: boolean;
+  walCdcError: string | null;
   orderableColumns: readonly ClassifiedOrderableColumn[];
   eligibleColumns: readonly ClassifiedOrderableColumn[];
   ineligibleColumns: readonly ClassifiedOrderableColumn[];
@@ -161,11 +216,21 @@ export function defaultIncrementalConfig(
 export function evaluateIncrementalWatermarkValidation(
   rule: PolicyTableRule,
   catalog: CatalogTable | undefined,
+  sourceConnection?: IncrementalSourceConnection | null,
 ): IncrementalWatermarkValidation {
   const config = rule.incremental ?? defaultIncrementalConfig(catalog, rule.columns);
   const replicationMethod: IncrementalReplicationMethod = config.replication_method ?? 'watermark';
   const deleteMode: WalDeleteMode = config.delete_mode ?? 'tombstone';
   const ruleClassificationByName = buildRuleClassificationMap(rule.columns);
+
+  const isPostgresSource = sourceConnection?.kind === 'postgres';
+  const walSlot = isPostgresSource ? sourceConnection?.replicationSlot?.trim() || null : null;
+  const walPublication = isPostgresSource
+    ? sourceConnection?.publicationName?.trim() || null
+    : null;
+  const isSlotValid = walSlot !== null && isValidPostgresReplicationSlot(walSlot);
+  const isPubValid = walPublication !== null && isValidPostgresPublicationName(walPublication);
+  const hasValidWalConfig = isPostgresSource && isSlotValid && isPubValid;
 
   const orderableColumns: ClassifiedOrderableColumn[] = [];
   const eligibleColumns: ClassifiedOrderableColumn[] = [];
@@ -210,8 +275,26 @@ export function evaluateIncrementalWatermarkValidation(
     }
   }
 
+  let walCdcError: string | null = null;
+  if (replicationMethod === 'wal_cdc') {
+    if (!isPostgresSource) {
+      walCdcError =
+        'WAL CDC (pgoutput) requires a PostgreSQL source connection. Switch to Watermark column.';
+    } else if (!walSlot || !walPublication) {
+      walCdcError =
+        'Configure both replication_slot and publication_name on the PostgreSQL source connection before using WAL CDC.';
+    } else if (!isSlotValid) {
+      walCdcError =
+        'PostgreSQL replication_slot must be 1–63 characters of [a-z0-9_]. Update the source connection settings.';
+    } else if (!isPubValid) {
+      walCdcError =
+        'PostgreSQL publication_name must be a valid PostgreSQL identifier (1–63 characters of [A-Za-z0-9_], starting with a letter or underscore). Update the source connection settings.';
+    }
+  }
+
   const hasPrimaryKey = (catalog?.primary_key.length ?? 0) > 0;
-  const isMissingPrimaryKeyForUpsert = config.write_strategy === 'upsert' && !hasPrimaryKey;
+  const isMissingPrimaryKeyForUpsert =
+    replicationMethod === 'watermark' && config.write_strategy === 'upsert' && !hasPrimaryKey;
   const isMissingPrimaryKeyForHardDelete =
     replicationMethod === 'wal_cdc' && deleteMode === 'hard_delete' && !hasPrimaryKey;
 
@@ -219,6 +302,11 @@ export function evaluateIncrementalWatermarkValidation(
     config,
     replicationMethod,
     deleteMode,
+    isPostgresSource,
+    walSlot,
+    walPublication,
+    hasValidWalConfig,
+    walCdcError,
     orderableColumns,
     eligibleColumns,
     ineligibleColumns,
@@ -228,7 +316,10 @@ export function evaluateIncrementalWatermarkValidation(
     isMissingPrimaryKeyForUpsert,
     isMissingPrimaryKeyForHardDelete,
     isReady:
-      watermarkError === null && !isMissingPrimaryKeyForUpsert && !isMissingPrimaryKeyForHardDelete,
+      watermarkError === null &&
+      walCdcError === null &&
+      !isMissingPrimaryKeyForUpsert &&
+      !isMissingPrimaryKeyForHardDelete,
   };
 }
 
@@ -276,11 +367,86 @@ function watermarkInputHint(logicalType: string | null | undefined): {
   };
 }
 
+type WalProbeRunState =
+  | { kind: 'idle' }
+  | { kind: 'submitting' }
+  | { kind: 'polling'; jobId: string; initialResult: ConnectionTestResponse }
+  | { kind: 'verified'; verifiedAt: string; message: string }
+  | { kind: 'failed'; message: string; hint: string | null };
+
+type WalVerificationState =
+  | { kind: 'not_configured' }
+  | { kind: 'unverified' }
+  | { kind: 'checking' }
+  | { kind: 'verified'; verifiedAt: string; message: string }
+  | { kind: 'failed'; message: string; hint: string | null };
+
+function isWalProbeStillInFlight(result: ConnectionTestResponse): boolean {
+  if (!result.job_id) return false;
+  if (result.ok && result.status === 'pass') return false;
+  if (result.status === 'fatal') return false;
+  if (!result.worker_id) return true;
+  return result.steps.some(
+    (step) => step.name === 'Worker verification' && step.status === 'warning',
+  );
+}
+
+function evaluateWalProbeSteps(
+  steps: readonly ProbeStepResult[],
+  fallbackError: string | null,
+  completedAt?: string | null,
+): Extract<WalProbeRunState, { kind: 'verified' | 'failed' }> {
+  const readAccessStep = steps.find((step) => step.name === 'Read Access');
+  const fatalStep =
+    (readAccessStep?.status === 'fatal' ? readAccessStep : undefined) ??
+    steps.find((step) => step.status === 'fatal');
+  if (fatalStep) {
+    return {
+      kind: 'failed',
+      message: fatalStep.message,
+      hint: fatalStep.hint ?? null,
+    };
+  }
+
+  if (
+    readAccessStep &&
+    readAccessStep.status === 'pass' &&
+    readAccessStep.message.toLowerCase().includes('wal_level = logical')
+  ) {
+    return {
+      kind: 'verified',
+      verifiedAt: completedAt ?? new Date().toISOString(),
+      message: readAccessStep.message,
+    };
+  }
+
+  if (readAccessStep && readAccessStep.status === 'pass') {
+    return {
+      kind: 'failed',
+      message:
+        'Probe passed basic read access, but did not confirm wal_level = logical and logical replication prerequisites.',
+      hint: 'Verify replication_slot and publication_name are saved on the PostgreSQL source connection and re-run Verify WAL CDC.',
+    };
+  }
+
+  const warningStep = steps.find((step) => step.status === 'warning');
+  return {
+    kind: 'failed',
+    message:
+      fallbackError ??
+      warningStep?.message ??
+      'Worker probe did not complete PostgreSQL logical replication checks.',
+    hint: warningStep?.hint ?? 'Ensure a worker is running and re-run Verify WAL CDC.',
+  };
+}
+
 export interface IncrementalTableModeConfigProps {
   policyId: string;
   rule: PolicyTableRule;
   catalog: CatalogTable | undefined;
+  sourceConnection?: IncrementalSourceConnection | null;
   editable: boolean;
+  onOpenConnection?: () => void;
   onChange: (next: PolicyIncrementalConfig) => void;
 }
 
@@ -288,12 +454,15 @@ export function IncrementalTableModeConfig({
   policyId,
   rule,
   catalog,
+  sourceConnection = null,
   editable,
+  onOpenConnection,
   onChange,
 }: IncrementalTableModeConfigProps) {
   const { hasPermission } = useSession();
   const canReadCatalog = hasPermission('catalog:read');
   const canManagePipelines = hasPermission('pipelines:manage');
+  const canManageConnections = hasPermission('connections:manage');
   const [resetMessage, setResetMessage] = useState<{
     contextKey: string;
     tone: 'success' | 'error';
@@ -305,15 +474,24 @@ export function IncrementalTableModeConfig({
   const [editorError, setEditorError] = useState<string | null>(null);
   const [retryingPipelinesError, setRetryingPipelinesError] = useState<unknown>(null);
   const [retryingWatermarksError, setRetryingWatermarksError] = useState<unknown>(null);
+  const [walProbeEntry, setWalProbeEntry] = useState<{
+    contextKey: string;
+    state: WalProbeRunState;
+  } | null>(null);
 
   const validation = useMemo(
-    () => evaluateIncrementalWatermarkValidation(rule, catalog),
-    [rule, catalog],
+    () => evaluateIncrementalWatermarkValidation(rule, catalog, sourceConnection),
+    [rule, catalog, sourceConnection],
   );
   const {
     config,
     replicationMethod,
     deleteMode,
+    isPostgresSource,
+    walSlot,
+    walPublication,
+    hasValidWalConfig,
+    walCdcError,
     orderableColumns,
     eligibleColumns,
     ineligibleColumns,
@@ -348,6 +526,7 @@ export function IncrementalTableModeConfig({
   });
   const resetMutation = useResetPipelineTableWatermark();
   const setWatermarkMutation = useSetPipelineTableWatermark();
+  const testConnectionMutation = useTestConnectionById();
 
   const tableWatermark = useMemo(
     () =>
@@ -356,6 +535,76 @@ export function IncrementalTableModeConfig({
       ) ?? null,
     [watermarksQuery.data, rule.schema_name, rule.table_name],
   );
+
+  const resolvedWalSlot = walSlot ?? null;
+  const resolvedWalPublication = walPublication ?? null;
+  const walProbeContextKey = `${sourceConnection?.id ?? ''}\0${walSlot ?? ''}\0${walPublication ?? ''}`;
+  const walProbeContextKeyRef = useRef(walProbeContextKey);
+  useEffect(() => {
+    walProbeContextKeyRef.current = walProbeContextKey;
+  }, [walProbeContextKey]);
+
+  const activeWalProbeState = useMemo<WalProbeRunState>(
+    () =>
+      walProbeEntry && walProbeEntry.contextKey === walProbeContextKey
+        ? walProbeEntry.state
+        : { kind: 'idle' },
+    [walProbeEntry, walProbeContextKey],
+  );
+
+  const activeProbeJobId =
+    activeWalProbeState.kind === 'polling' ? activeWalProbeState.jobId : null;
+  const probeJobQuery = useProbeJob(activeProbeJobId);
+
+  const walVerificationState: WalVerificationState = useMemo(() => {
+    if (!isPostgresSource || !hasValidWalConfig) {
+      return { kind: 'not_configured' };
+    }
+    switch (activeWalProbeState.kind) {
+      case 'idle':
+        return { kind: 'unverified' };
+      case 'submitting':
+        return { kind: 'checking' };
+      case 'verified':
+        return activeWalProbeState;
+      case 'failed':
+        return activeWalProbeState;
+      case 'polling': {
+        if (probeJobQuery.isError) {
+          return {
+            kind: 'failed',
+            message: errorMessage(probeJobQuery.error, 'Failed to check worker probe status.'),
+            hint: 'Retry Verify WAL CDC to start a fresh preflight check.',
+          };
+        }
+        if (probeJobQuery.isTimedOut) {
+          return {
+            kind: 'failed',
+            message: 'Timed out waiting for a worker to complete PostgreSQL WAL CDC verification.',
+            hint: 'Confirm unbak-worker is running and retry Verify WAL CDC.',
+          };
+        }
+        const job = probeJobQuery.data;
+        if (job && (job.status === 'completed' || job.status === 'failed')) {
+          const steps = job.result?.steps ?? job.steps;
+          return evaluateWalProbeSteps(steps, job.error_detail ?? null, job.finished_at ?? null);
+        }
+        return { kind: 'checking' };
+      }
+      default: {
+        const _exhaustive: never = activeWalProbeState;
+        return _exhaustive;
+      }
+    }
+  }, [
+    isPostgresSource,
+    hasValidWalConfig,
+    activeWalProbeState,
+    probeJobQuery.isError,
+    probeJobQuery.error,
+    probeJobQuery.isTimedOut,
+    probeJobQuery.data,
+  ]);
 
   const activeContextKey = `${policyId}\0${rule.schema_name}\0${rule.table_name}\0${activePipeline?.id ?? ''}`;
   const activeContextKeyRef = useRef(activeContextKey);
@@ -409,11 +658,44 @@ export function IncrementalTableModeConfig({
 
   const handleMethodChange = (nextMethod: IncrementalReplicationMethod) => {
     if (!editable || nextMethod === replicationMethod) return;
+    if (nextMethod === 'wal_cdc' && !isPostgresSource) return;
     onChange({
       ...config,
       replication_method: nextMethod,
       delete_mode: config.delete_mode ?? 'tombstone',
     });
+  };
+
+  const handleVerifyWalCdc = async () => {
+    if (!sourceConnection || !hasValidWalConfig || !canManageConnections) return;
+    if (walVerificationState.kind === 'checking') return;
+    const requestKey = walProbeContextKey;
+    setWalProbeEntry({ contextKey: requestKey, state: { kind: 'submitting' } });
+    try {
+      const response = await testConnectionMutation.mutateAsync(sourceConnection.id);
+      if (!isMountedRef.current || walProbeContextKeyRef.current !== requestKey) return;
+      if (isWalProbeStillInFlight(response) && response.job_id) {
+        setWalProbeEntry({
+          contextKey: requestKey,
+          state: { kind: 'polling', jobId: response.job_id, initialResult: response },
+        });
+        return;
+      }
+      setWalProbeEntry({
+        contextKey: requestKey,
+        state: evaluateWalProbeSteps(response.steps, null, null),
+      });
+    } catch (err) {
+      if (!isMountedRef.current || walProbeContextKeyRef.current !== requestKey) return;
+      setWalProbeEntry({
+        contextKey: requestKey,
+        state: {
+          kind: 'failed',
+          message: errorMessage(err, 'Failed to start PostgreSQL WAL CDC verification probe.'),
+          hint: 'Verify connection permissions and server availability, then retry.',
+        },
+      });
+    }
   };
 
   const handleDeleteModeChange = (nextDeleteMode: WalDeleteMode) => {
@@ -584,19 +866,41 @@ export function IncrementalTableModeConfig({
   const isWatermarksError = watermarksQuery.isError || watermarksBannerError !== null;
   const isWatermarksLoading = watermarksQuery.isLoading && !isWatermarksError;
 
-  const walSlotLabel = tableWatermark?.replication_slot || `unbak_${rule.table_name}_slot`;
-  const walPubLabel = tableWatermark?.publication_name || 'unbak_pub';
   const committedLsnLabel =
     tableWatermark?.committed_lsn || tableWatermark?.watermark_value || null;
+  const walSyncMethodHelperId = `${idPrefix}-wal-sync-method-helper`;
 
   return (
     <div data-testid="incremental-config-panel" className="space-y-4 pt-1">
       {/* Sync method toggle (Watermark column vs WAL CDC pgoutput) */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="text-xs font-medium text-slate-800">Sync method</span>
+        <div className="space-y-0.5">
+          <span className="block text-xs font-medium text-slate-800">Sync method</span>
+          {isPostgresSource && sourceConnection ? (
+            <p id={walSyncMethodHelperId} className="text-[11px] text-slate-500">
+              PostgreSQL source:{' '}
+              <code className="font-mono text-[11px] text-slate-800 bg-slate-100 border border-slate-200 px-1.5 py-0.5 rounded">
+                {sourceConnection.name}
+              </code>
+            </p>
+          ) : (
+            <p
+              id={walSyncMethodHelperId}
+              data-testid="wal-cdc-postgres-required-note"
+              className="text-[11px] text-slate-500"
+            >
+              WAL CDC (pgoutput) requires a PostgreSQL source connection
+              {sourceConnection
+                ? ` (current source: ${sourceConnection.name} · ${sourceConnection.kind})`
+                : ''}
+              .
+            </p>
+          )}
+        </div>
         <div
           role="group"
           aria-label="Sync method"
+          aria-describedby={walSyncMethodHelperId}
           className="inline-grid grid-cols-2 gap-1 p-1 rounded-lg border border-slate-200 bg-slate-50"
         >
           <button
@@ -614,8 +918,13 @@ export function IncrementalTableModeConfig({
           </button>
           <button
             type="button"
-            disabled={!editable}
+            disabled={!editable || !isPostgresSource}
             aria-pressed={isWalCdc}
+            title={
+              !isPostgresSource
+                ? 'WAL CDC (pgoutput) requires a PostgreSQL source connection.'
+                : undefined
+            }
             onClick={() => handleMethodChange('wal_cdc')}
             className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors ${
               isWalCdc
@@ -629,106 +938,318 @@ export function IncrementalTableModeConfig({
       </div>
 
       {isWalCdc ? (
-        <div data-testid="wal-cdc-config-grid" className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {/* Left card: Logical replication source */}
-          <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-2.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs font-semibold text-slate-800">
-                Logical replication source
-              </span>
-              <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-800">
-                <CircleCheck className="h-3 w-3 shrink-0" aria-hidden="true" />
-                <span>wal_level = logical verified</span>
-              </span>
-            </div>
-            <div className="grid grid-cols-2 gap-2.5 pt-0.5">
-              <div className="space-y-0.5">
-                <span className="block text-[11px] font-medium text-slate-500">Slot</span>
-                <span className="block font-mono text-xs text-slate-900 truncate">
-                  {walSlotLabel}
-                </span>
-              </div>
-              <div className="space-y-0.5">
-                <span className="block text-[11px] font-medium text-slate-500">Publication</span>
-                <span className="block font-mono text-xs text-slate-900 truncate">
-                  {walPubLabel}
-                </span>
+        !isPostgresSource ? (
+          <div
+            role="alert"
+            data-testid="wal-cdc-unsupported-source-alert"
+            className="rounded-lg border border-amber-200 bg-amber-50 p-3.5 space-y-2.5"
+          >
+            <div className="flex items-start gap-2 text-xs text-amber-950">
+              <TriangleExclamationPoint
+                className="h-4 w-4 shrink-0 mt-0.5 text-amber-700"
+                aria-hidden="true"
+              />
+              <div className="space-y-1">
+                <p className="font-semibold">
+                  WAL CDC (pgoutput) is not supported on this source connection
+                </p>
+                <p className="text-[11px] text-amber-900">
+                  {walCdcError ??
+                    'WAL CDC (pgoutput) requires a PostgreSQL source connection. Switch to Watermark column.'}
+                </p>
               </div>
             </div>
-            <p className="text-[11px] text-slate-500">
-              Streams <code className="font-mono">INSERT</code>,{' '}
-              <code className="font-mono">UPDATE</code>, and{' '}
-              <code className="font-mono">DELETE</code> events via PostgreSQL logical replication
-              using value-free LSN checkpoints (ADR 0006/0008).
-            </p>
+            {editable && (
+              <div>
+                <OutlinedButton
+                  size="sm"
+                  tone="neutral"
+                  onClick={() => handleMethodChange('watermark')}
+                >
+                  Switch to Watermark column
+                </OutlinedButton>
+              </div>
+            )}
           </div>
+        ) : (
+          <div data-testid="wal-cdc-config-grid" className="grid grid-cols-1 md:grid-cols-12 gap-4">
+            {/* Left card: Logical replication source */}
+            <div className="md:col-span-7 space-y-2">
+              <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-800">
+                    Logical replication source
+                  </span>
+                  {(() => {
+                    switch (walVerificationState.kind) {
+                      case 'not_configured':
+                        return (
+                          <span
+                            data-testid="wal-cdc-verification-badge"
+                            className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-[11px] font-medium text-amber-900"
+                          >
+                            <TriangleExclamationPoint
+                              className="h-3 w-3 shrink-0"
+                              aria-hidden="true"
+                            />
+                            <span>Not configured</span>
+                          </span>
+                        );
+                      case 'unverified':
+                        return (
+                          <span
+                            data-testid="wal-cdc-verification-badge"
+                            className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-white px-2.5 py-0.5 text-[11px] font-medium text-slate-700"
+                          >
+                            <span>Unverified</span>
+                          </span>
+                        );
+                      case 'checking':
+                        return (
+                          <span
+                            data-testid="wal-cdc-verification-badge"
+                            className="inline-flex items-center gap-1 rounded-full border border-sky-200 bg-sky-50 px-2.5 py-0.5 text-[11px] font-medium text-sky-800"
+                          >
+                            <LoaderCircle
+                              className="h-3 w-3 shrink-0 animate-spin"
+                              aria-hidden="true"
+                            />
+                            <span>Checking…</span>
+                          </span>
+                        );
+                      case 'verified':
+                        return (
+                          <span
+                            data-testid="wal-cdc-verification-badge"
+                            className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-medium text-emerald-800"
+                          >
+                            <CircleCheck className="h-3 w-3 shrink-0" aria-hidden="true" />
+                            <span>Verified</span>
+                          </span>
+                        );
+                      case 'failed':
+                        return (
+                          <span
+                            data-testid="wal-cdc-verification-badge"
+                            className="inline-flex items-center gap-1 rounded-full border border-rose-200 bg-rose-50 px-2.5 py-0.5 text-[11px] font-medium text-rose-800"
+                          >
+                            <TriangleExclamationPoint
+                              className="h-3 w-3 shrink-0"
+                              aria-hidden="true"
+                            />
+                            <span>Failed</span>
+                          </span>
+                        );
+                      default: {
+                        const _exhaustive: never = walVerificationState;
+                        return _exhaustive;
+                      }
+                    }
+                  })()}
+                </div>
 
-          {/* Right column: Delete handling */}
-          <div className="space-y-2">
-            <span className="block text-xs font-medium text-slate-800">Delete handling</span>
-            <div
-              role="group"
-              aria-label="Delete handling"
-              aria-describedby={
-                isMissingPrimaryKeyForHardDelete ? missingPkHardDeleteErrorId : deleteModeHelperId
-              }
-              className="grid grid-cols-2 gap-1 p-1 rounded-lg border border-slate-200 bg-slate-50"
-            >
-              <button
-                type="button"
-                disabled={!editable}
-                aria-pressed={deleteMode === 'tombstone'}
-                onClick={() => handleDeleteModeChange('tombstone')}
-                className={`px-2 py-1.5 rounded-md text-xs font-medium transition-colors ${
-                  deleteMode === 'tombstone'
-                    ? 'bg-white text-emerald-800 border border-slate-200 shadow-2xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                } disabled:cursor-not-allowed disabled:opacity-60`}
-              >
-                Soft delete tombstone
-              </button>
-              <button
-                type="button"
-                disabled={!editable}
-                aria-pressed={deleteMode === 'hard_delete'}
-                aria-describedby={
-                  isMissingPrimaryKeyForHardDelete ? missingPkHardDeleteErrorId : undefined
-                }
-                onClick={() => handleDeleteModeChange('hard_delete')}
-                className={`px-2 py-1.5 rounded-md text-xs font-medium transition-colors ${
-                  deleteMode === 'hard_delete'
-                    ? 'bg-white text-emerald-800 border border-slate-200 shadow-2xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                } disabled:cursor-not-allowed disabled:opacity-60`}
-              >
-                Hard delete
-              </button>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div className="rounded-md border border-slate-200 bg-white px-3 py-2 space-y-0.5">
+                    <span className="block text-[11px] font-medium text-slate-500">Slot</span>
+                    {resolvedWalSlot ? (
+                      <span
+                        data-testid="wal-cdc-slot-value"
+                        className="block font-mono text-xs text-slate-900 truncate"
+                      >
+                        {resolvedWalSlot}
+                      </span>
+                    ) : (
+                      <span
+                        data-testid="wal-cdc-slot-value"
+                        className="block text-xs font-medium text-amber-800"
+                      >
+                        Not configured
+                      </span>
+                    )}
+                  </div>
+                  <div className="rounded-md border border-slate-200 bg-white px-3 py-2 space-y-0.5">
+                    <span className="block text-[11px] font-medium text-slate-500">
+                      Publication
+                    </span>
+                    {resolvedWalPublication ? (
+                      <span
+                        data-testid="wal-cdc-publication-value"
+                        className="block font-mono text-xs text-slate-900 truncate"
+                      >
+                        {resolvedWalPublication}
+                      </span>
+                    ) : (
+                      <span
+                        data-testid="wal-cdc-publication-value"
+                        className="block text-xs font-medium text-amber-800"
+                      >
+                        Not configured
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {walVerificationState.kind === 'not_configured' && (
+                  <div
+                    role="status"
+                    data-testid="wal-cdc-setup-notice"
+                    className="rounded-md border border-amber-200 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-950 space-y-1.5"
+                  >
+                    <p>{walCdcError}</p>
+                    {onOpenConnection && (
+                      <button
+                        type="button"
+                        onClick={onOpenConnection}
+                        className="font-semibold text-amber-900 underline underline-offset-2 hover:text-amber-950"
+                      >
+                        Configure replication settings in Connections
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {walVerificationState.kind === 'verified' && (
+                  <p
+                    role="status"
+                    data-testid="wal-cdc-verified-summary"
+                    className="text-[11px] text-emerald-800"
+                  >
+                    Verified {formatWatermarkValue(walVerificationState.verifiedAt)} ·{' '}
+                    {walVerificationState.message}
+                  </p>
+                )}
+
+                {walVerificationState.kind === 'failed' && (
+                  <div
+                    role="alert"
+                    data-testid="wal-cdc-probe-error"
+                    className="rounded-md border border-rose-200 bg-rose-50 px-2.5 py-2 text-[11px] text-rose-900 space-y-1"
+                  >
+                    <p className="font-medium">{walVerificationState.message}</p>
+                    {walVerificationState.hint && (
+                      <p className="text-rose-800">{walVerificationState.hint}</p>
+                    )}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                  <OutlinedButton
+                    size="sm"
+                    tone="neutral"
+                    pending={walVerificationState.kind === 'checking'}
+                    disabled={!hasValidWalConfig || !canManageConnections}
+                    disabledReason={
+                      !hasValidWalConfig
+                        ? 'Configure replication_slot and publication_name on the source connection first.'
+                        : !canManageConnections
+                          ? 'Requires connections:manage permission to run connection probes.'
+                          : undefined
+                    }
+                    onClick={() => {
+                      void handleVerifyWalCdc();
+                    }}
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      {walVerificationState.kind === 'checking' ? (
+                        <LoaderCircle className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                      <span>
+                        {walVerificationState.kind === 'checking'
+                          ? 'Checking…'
+                          : walVerificationState.kind === 'verified'
+                            ? 'Re-verify WAL CDC'
+                            : 'Verify WAL CDC'}
+                      </span>
+                    </span>
+                  </OutlinedButton>
+                  {onOpenConnection && (
+                    <button
+                      type="button"
+                      onClick={onOpenConnection}
+                      className="text-xs font-medium text-slate-600 hover:text-emerald-800 transition-colors"
+                    >
+                      Edit connection
+                    </button>
+                  )}
+                </div>
+              </div>
+              <p className="text-[11px] text-slate-500 px-0.5 leading-relaxed">
+                Runs PostgreSQL preflight checks for{' '}
+                <code className="font-mono text-slate-700">wal_level = logical</code>,{' '}
+                <code className="font-mono text-slate-700">REPLICATION</code> privilege, and
+                publication existence.
+              </p>
             </div>
-            {deleteMode === 'tombstone' ? (
-              <p id={deleteModeHelperId} className="text-[11px] text-slate-500">
-                Marks deleted rows with <code className="font-mono">_is_deleted = true</code> and
-                LSN <code className="font-mono">_version</code> for ReplacingMergeTree / Iceberg v2.
-              </p>
-            ) : (
-              <p id={deleteModeHelperId} className="text-[11px] text-slate-500">
-                Propagates hard deletes using replica identity key (requires primary key or{' '}
-                <code className="font-mono">REPLICA IDENTITY FULL</code>).
-              </p>
-            )}
-            {hasPrimaryKey ? (
-              <p className="font-mono text-[11px] text-slate-600">Key: {primaryKey.join(', ')}</p>
-            ) : (
-              isMissingPrimaryKeyForHardDelete && (
-                <FieldError
-                  id={missingPkHardDeleteErrorId}
-                  live="alert"
-                  error="Table has no primary key. Switch to Soft delete tombstone or declare a primary key."
-                  className="mt-0 text-[11px] font-normal"
-                />
-              )
-            )}
+
+            {/* Right column: Delete handling */}
+            <div className="md:col-span-5 space-y-2">
+              <span className="block text-xs font-medium text-slate-800">Delete handling</span>
+              <div
+                role="group"
+                aria-label="Delete handling"
+                aria-describedby={
+                  isMissingPrimaryKeyForHardDelete ? missingPkHardDeleteErrorId : deleteModeHelperId
+                }
+                className="grid grid-cols-2 gap-1 p-1 rounded-lg border border-slate-200 bg-slate-50"
+              >
+                <button
+                  type="button"
+                  disabled={!editable}
+                  aria-pressed={deleteMode === 'tombstone'}
+                  onClick={() => handleDeleteModeChange('tombstone')}
+                  className={`px-2 py-1.5 rounded-md text-xs font-medium transition-colors ${
+                    deleteMode === 'tombstone'
+                      ? 'bg-white text-emerald-800 border border-slate-200 shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  } disabled:cursor-not-allowed disabled:opacity-60`}
+                >
+                  Soft delete tombstone
+                </button>
+                <button
+                  type="button"
+                  disabled={!editable}
+                  aria-pressed={deleteMode === 'hard_delete'}
+                  aria-describedby={
+                    isMissingPrimaryKeyForHardDelete ? missingPkHardDeleteErrorId : undefined
+                  }
+                  onClick={() => handleDeleteModeChange('hard_delete')}
+                  className={`px-2 py-1.5 rounded-md text-xs font-medium transition-colors ${
+                    deleteMode === 'hard_delete'
+                      ? 'bg-white text-emerald-800 border border-slate-200 shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  } disabled:cursor-not-allowed disabled:opacity-60`}
+                >
+                  Hard delete
+                </button>
+              </div>
+              {deleteMode === 'tombstone' ? (
+                <p id={deleteModeHelperId} className="text-[11px] text-slate-500">
+                  Marks deleted rows with <code className="font-mono">_is_deleted = true</code> and
+                  LSN <code className="font-mono">_version</code> for downstream deduplication.
+                </p>
+              ) : (
+                <p id={deleteModeHelperId} className="text-[11px] text-slate-500">
+                  Propagates hard deletes using replica identity key (requires primary key or{' '}
+                  <code className="font-mono">REPLICA IDENTITY FULL</code>).
+                </p>
+              )}
+              {hasPrimaryKey ? (
+                <p className="font-mono text-[11px] text-slate-600">Key: {primaryKey.join(', ')}</p>
+              ) : (
+                isMissingPrimaryKeyForHardDelete && (
+                  <FieldError
+                    id={missingPkHardDeleteErrorId}
+                    live="alert"
+                    error="Table has no primary key. Switch to Soft delete tombstone or declare a primary key."
+                    className="mt-0 text-[11px] font-normal"
+                  />
+                )
+              )}
+            </div>
           </div>
-        </div>
+        )
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
           {/* Column 1: Watermark column */}

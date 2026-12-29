@@ -1,15 +1,18 @@
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ESLint } from 'eslint';
-import { describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
 
 const UI_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const sharedEslint = new ESLint({ cwd: UI_ROOT });
+
+beforeAll(async () => {
+  await sharedEslint.calculateConfigForFile(resolve(UI_ROOT, 'src/components/FormControls.tsx'));
+}, 30_000);
 
 describe('ESLint button primitive guardrails', () => {
-  const eslint = new ESLint({ cwd: UI_ROOT });
-
   async function lintSnippet(code: string, relativePath = 'src/components/FormControls.tsx') {
-    const results = await eslint.lintText(code, {
+    const results = await sharedEslint.lintText(code, {
       filePath: resolve(UI_ROOT, relativePath),
     });
     return results.flatMap((result) =>
@@ -230,10 +233,8 @@ describe('ESLint button primitive guardrails', () => {
 });
 
 describe('ESLint legacy Lucide icon alias guardrails', () => {
-  const eslint = new ESLint({ cwd: UI_ROOT });
-
   async function lintLucideImports(code: string) {
-    const results = await eslint.lintText(code, {
+    const results = await sharedEslint.lintText(code, {
       filePath: resolve(UI_ROOT, 'src/components/FormControls.tsx'),
     });
     return results.flatMap((result) =>
@@ -267,10 +268,8 @@ describe('ESLint legacy Lucide icon alias guardrails', () => {
 });
 
 describe('ESLint React 19 context provider guardrails', () => {
-  const eslint = new ESLint({ cwd: UI_ROOT });
-
   async function lintContextProvider(code: string, relativePath: string) {
-    const results = await eslint.lintText(code, {
+    const results = await sharedEslint.lintText(code, {
       filePath: resolve(UI_ROOT, relativePath),
     });
     return results.flatMap((result) =>
