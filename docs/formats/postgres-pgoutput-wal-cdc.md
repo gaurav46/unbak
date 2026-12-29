@@ -39,8 +39,16 @@ Each column entry in `TupleData` begins with a 1-byte kind tag:
   Fixed-width binary types strictly require exact byte widths (`bool`/`int8`/`uint8` = 1 byte,
   `int16` = 2 bytes, `int32`/`date32`/`float32` = 4 bytes, `int64`/`float64`/`timestamp` = 8 bytes).
 
-### Bomb-Protection Caps & `ByteBudget` Deadlock Safety
+On the streaming hot path, `WalCdcBatchDecoder::push_message` parses `TupleData` into reusable
+scratch buffers of `TupleColSpan` byte-offset spans and resolves projected columns as zero-copy
+`BorrowedTupleColumn` slices straight into Arrow builders without allocating per-column owned
+buffers.
 
+### Preflight Validation, Bomb-Protection Caps & `ByteBudget` Deadlock Safety
+
+- `WalPreflightReport::validate` verifies `wal_level = logical`, role `REPLICATION` privilege, and
+  publication existence; when the publication is missing, it quotes the publication name via
+  `crate::query::quote_ident` inside the `CREATE PUBLICATION` remediation hint.
 - `MAX_WAL_MESSAGE_BYTES = 64 MiB` per `pgoutput` payload.
 - `MAX_WAL_COLUMNS = 1_600` per `Relation` / `TupleData` (matching PostgreSQL's `MaxTupleAttributeNumber`).
 - `MAX_WAL_RELATIONS = 4_096` distinct relation OIDs cached per `WalCdcBatchDecoder`.
