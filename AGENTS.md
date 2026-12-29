@@ -79,6 +79,8 @@ cargo deny --manifest-path fuzz/Cargo.toml --all-features --locked --config deny
 
 ### UI (`ui-checks`, `ui-unit`, `ui-e2e`, and `ui` jobs)
 
+CI runs `ui-unit` as a 4-way `fail-fast: false` matrix (`npm test -- --shard=<1..4>/4 --maxWorkers=2`) across the `node` and `jsdom` Vitest projects; locally, `npm test` runs both projects together:
+
 ```bash
 cd ui
 npm ci
@@ -142,9 +144,11 @@ Before tagging a `v*` release, verify all manifests match the target version (`p
 python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v
 ```
 
-### Integration smoke, commits & PR titles
+### Integration smoke, benchmarks, commits & PR titles
 
 - Docker-backed tests are `#[ignore]` and named `smoke_*` when quick:
   `cargo test -p sink-clickhouse -p unbak-testkit -p unbak-worker --all-features --locked -- --ignored smoke_`
+- Performance benchmarks and wall-clock p95/speedup/relative-timing assertions belong in `crates/<crate>/benches/` as `[[bench]]` targets (`harness = false`), not in `#[test]` / `#[tokio::test]` or `#[ignore]` tests (enforced by `python3 .github/scripts/check_ignored_tests.py` and executed in release mode by Nightly `benchmarks`):
+  `cargo bench --workspace --benches --all-features --locked`
 - PR titles must follow [Conventional Commits](https://www.conventionalcommits.org/) (checked by CI).
 - Sign off every commit (`git commit -s`, DCO).

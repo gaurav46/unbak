@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
+import { setProbePollIntervalMs, DEFAULT_PROBE_POLL_INTERVAL_MS } from '../api/hooks';
 import type { CatalogTable, PolicyTableRule } from '../api/types';
 import { SessionProvider } from '../context/SessionContext';
 import { issueMockSession } from '../mocks/handlers';
@@ -15,6 +16,9 @@ import {
   IncrementalTableModeConfig,
   isEligibleWatermarkClassification,
   isOrderableWatermarkType,
+  isValidPostgresPublicationName,
+  isValidPostgresReplicationSlot,
+  type IncrementalSourceConnection,
 } from './IncrementalTableModeConfig';
 
 describe('IncrementalTableModeConfig helpers', () => {
@@ -768,11 +772,17 @@ function renderBoundIncrementalConfig(
   policyId = 'policy-inc-1',
   rule: PolicyTableRule = SAMPLE_INCREMENTAL_RULE,
   catalog: CatalogTable = SAMPLE_INCREMENTAL_CATALOG,
+  options?: {
+    sourceConnection?: IncrementalSourceConnection | null;
+    onOpenConnection?: () => void;
+    editable?: boolean;
+  },
 ) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
   const onChange = vi.fn();
+  const onOpenConnection = options?.onOpenConnection ?? vi.fn();
   const view = render(
     <QueryClientProvider client={queryClient}>
       <SessionProvider initialSession={issueMockSession('casey.admin')}>
@@ -780,13 +790,15 @@ function renderBoundIncrementalConfig(
           policyId={policyId}
           rule={rule}
           catalog={catalog}
-          editable
+          sourceConnection={options?.sourceConnection ?? null}
+          editable={options?.editable ?? true}
+          onOpenConnection={onOpenConnection}
           onChange={onChange}
         />
       </SessionProvider>
     </QueryClientProvider>,
   );
-  return { ...view, queryClient, onChange };
+  return { ...view, queryClient, onChange, onOpenConnection };
 }
 
 describe('IncrementalTableModeConfig loading skeletons, retry alerts, and scoped reset state', () => {
@@ -1277,9 +1289,82 @@ describe('IncrementalTableModeConfig loading skeletons, retry alerts, and scoped
 });
 
 describe('IncrementalTableModeConfig WAL CDC (pgoutput) mode', () => {
-  it('switches to WAL CDC without requiring a watermark column, displays LSN checkpoint & slot lag, and resets LSN', async () => {
+  const CONFIGURED_PG_SOURCE: IncrementalSourceConnection = {
+    id: 'conn-pg-orders',
+    name: 'prod-analytics-pg',
+    kind: 'postgres',
+    replicationSlot: 'prod_orders_slot',
+    publicationName: 'unbak_orders_pub',
+  };
+
+  const UNCONFIGURED_PG_SOURCE: IncrementalSourceConnection = {
+    id: 'conn-pg-empty',
+    name: 'staging-pg',
+    kind: 'postgres',
+    replicationSlot: null,
+    publicationName: null,
+  };
+
+  const MSSQL_SOURCE: IncrementalSourceConnection = {
+    id: 'conn-mssql',
+    name: 'clinical-backups-s3',
+    kind: 'mssql-bak',
+    replicationSlot: null,
+    publicationName: null,
+  };
+
+  const ORDERS_CATALOG: CatalogTable = {
+    id: 'tbl-orders',
+    schema_name: 'public',
+    table_name: 'orders',
+    estimated_rows: 1000,
+    estimated_bytes: 65536,
+    primary_key: ['order_id'],
+    foreign_keys: [],
+    columns: [
+      {
+        id: 'col-order-id',
+        name: 'order_id',
+        ordinal: 0,
+        logical_type: 'int64',
+        native_type: 'bigint',
+        nullable: false,
+        is_primary_key: true,
+        classification_label: 'public',
+      },
+      {
+        id: 'col-status',
+        name: 'status',
+        ordinal: 1,
+        logical_type: 'utf8',
+        native_type: 'text',
+        nullable: true,
+        is_primary_key: false,
+        classification_label: 'public',
+      },
+    ],
+  };
+
+  const ORDERS_WAL_RULE: PolicyTableRule = {
+    schema_name: 'public',
+    table_name: 'orders',
+    mode: 'incremental',
+    incremental: {
+      replication_method: 'wal_cdc',
+      watermark_column: '',
+      write_strategy: 'upsert',
+      delete_mode: 'tombstone',
+    },
+    columns: [
+      { column: 'order_id', action: 'keep', classification: 'public' },
+      { column: 'status', action: 'keep', classification: 'public' },
+    ],
+  };
+
+  it('displays real connection slot & publication, starts Unverified without auto-probing, displays LSN checkpoint & slot lag, and resets LSN', async () => {
     const user = userEvent.setup();
     let deleteCalled = false;
+    let probeCalls = 0;
 
     server.use(
       http.get(`${API_BASE}/pipelines`, () =>
@@ -1303,8 +1388,8 @@ describe('IncrementalTableModeConfig WAL CDC (pgoutput) mode', () => {
                   replication_method: 'wal_cdc',
                   committed_lsn: '0/1A4F8B20',
                   slot_lag_bytes: 1258291,
-                  replication_slot: 'unbak_orders_slot',
-                  publication_name: 'unbak_pub',
+                  replication_slot: 'prod_orders_slot',
+                  publication_name: 'unbak_orders_pub',
                 },
               ],
         }),
@@ -1313,62 +1398,26 @@ describe('IncrementalTableModeConfig WAL CDC (pgoutput) mode', () => {
         deleteCalled = true;
         return new HttpResponse(null, { status: 204 });
       }),
+      http.post(`${API_BASE}/connections/conn-pg-orders/test`, () => {
+        probeCalls += 1;
+        return HttpResponse.json({ ok: true, status: 'pass', steps: [] });
+      }),
     );
 
-    const catalog: CatalogTable = {
-      id: 'tbl-orders',
-      schema_name: 'public',
-      table_name: 'orders',
-      estimated_rows: 1000,
-      estimated_bytes: 65536,
-      primary_key: ['order_id'],
-      foreign_keys: [],
-      columns: [
-        {
-          id: 'col-order-id',
-          name: 'order_id',
-          ordinal: 0,
-          logical_type: 'int64',
-          native_type: 'bigint',
-          nullable: false,
-          is_primary_key: true,
-          classification_label: 'public',
-        },
-        {
-          id: 'col-status',
-          name: 'status',
-          ordinal: 1,
-          logical_type: 'utf8',
-          native_type: 'text',
-          nullable: true,
-          is_primary_key: false,
-          classification_label: 'public',
-        },
-      ],
-    };
-    const rule: PolicyTableRule = {
-      schema_name: 'public',
-      table_name: 'orders',
-      mode: 'incremental',
-      incremental: {
-        replication_method: 'wal_cdc',
-        watermark_column: '',
-        write_strategy: 'upsert',
-        delete_mode: 'tombstone',
-      },
-      columns: [
-        { column: 'order_id', action: 'keep', classification: 'public' },
-        { column: 'status', action: 'keep', classification: 'public' },
-      ],
-    };
-
-    const { onChange } = renderBoundIncrementalConfig('policy-wal-1', rule, catalog);
+    const { onChange } = renderBoundIncrementalConfig(
+      'policy-wal-1',
+      ORDERS_WAL_RULE,
+      ORDERS_CATALOG,
+      { sourceConnection: CONFIGURED_PG_SOURCE },
+    );
 
     expect(screen.getByTestId('wal-cdc-config-grid')).toBeInTheDocument();
-    expect(screen.getByText('wal_level = logical verified')).toBeInTheDocument();
-    expect(screen.getByText('unbak_orders_slot')).toBeInTheDocument();
-    expect(screen.getByText('unbak_pub')).toBeInTheDocument();
+    expect(screen.getByTestId('wal-cdc-verification-badge')).toHaveTextContent('Unverified');
+    expect(screen.queryByText('wal_level = logical verified')).not.toBeInTheDocument();
+    expect(screen.getByTestId('wal-cdc-slot-value')).toHaveTextContent('prod_orders_slot');
+    expect(screen.getByTestId('wal-cdc-publication-value')).toHaveTextContent('unbak_orders_pub');
     expect(screen.getByText('Key: order_id')).toBeInTheDocument();
+    expect(probeCalls).toBe(0);
 
     const strip = screen.getByTestId('watermark-status-strip');
     await waitFor(() => {
@@ -1390,6 +1439,282 @@ describe('IncrementalTableModeConfig WAL CDC (pgoutput) mode', () => {
         /LSN checkpoint cleared for public\.orders/i,
       );
     });
+    expect(probeCalls).toBe(0);
+  });
+
+  it('disables WAL CDC (pgoutput) on non-PostgreSQL sources and prompts switching away on legacy drafts', async () => {
+    const user = userEvent.setup();
+    server.use(http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])));
+
+    // 1. In watermark mode on an mssql-bak source, WAL CDC button is disabled with explanation.
+    const { unmount } = renderBoundIncrementalConfig(
+      'policy-mssql',
+      SAMPLE_INCREMENTAL_RULE,
+      SAMPLE_INCREMENTAL_CATALOG,
+      { sourceConnection: MSSQL_SOURCE },
+    );
+
+    expect(screen.getByRole('button', { name: 'WAL CDC (pgoutput)' })).toBeDisabled();
+    expect(screen.getByTestId('wal-cdc-postgres-required-note')).toHaveTextContent(
+      /WAL CDC \(pgoutput\) requires a PostgreSQL source connection/i,
+    );
+    unmount();
+
+    // 2. Legacy draft already set to wal_cdc on non-Postgres source is not ready and prompts switching.
+    const validation = evaluateIncrementalWatermarkValidation(
+      ORDERS_WAL_RULE,
+      ORDERS_CATALOG,
+      MSSQL_SOURCE,
+    );
+    expect(validation.isPostgresSource).toBe(false);
+    expect(validation.isReady).toBe(false);
+    expect(validation.walCdcError).toMatch(/requires a PostgreSQL source connection/i);
+
+    const { onChange } = renderBoundIncrementalConfig(
+      'policy-mssql-legacy',
+      ORDERS_WAL_RULE,
+      ORDERS_CATALOG,
+      { sourceConnection: MSSQL_SOURCE },
+    );
+    expect(screen.getByTestId('wal-cdc-unsupported-source-alert')).toHaveTextContent(
+      /requires a PostgreSQL source connection/i,
+    );
+    await user.click(screen.getByRole('button', { name: 'Switch to Watermark column' }));
+    expect(onChange).toHaveBeenCalledWith(
+      expect.objectContaining({ replication_method: 'watermark' }),
+    );
+  });
+
+  it('shows Not configured (never fabricated names) and links to Connections when PostgreSQL replication settings are missing', async () => {
+    const user = userEvent.setup();
+    server.use(http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])));
+
+    const validation = evaluateIncrementalWatermarkValidation(
+      ORDERS_WAL_RULE,
+      ORDERS_CATALOG,
+      UNCONFIGURED_PG_SOURCE,
+    );
+    expect(validation.isPostgresSource).toBe(true);
+    expect(validation.hasValidWalConfig).toBe(false);
+    expect(validation.isReady).toBe(false);
+
+    const { onOpenConnection } = renderBoundIncrementalConfig(
+      'policy-pg-unconfigured',
+      ORDERS_WAL_RULE,
+      ORDERS_CATALOG,
+      { sourceConnection: UNCONFIGURED_PG_SOURCE },
+    );
+
+    expect(screen.getByTestId('wal-cdc-verification-badge')).toHaveTextContent('Not configured');
+    expect(screen.getByTestId('wal-cdc-slot-value')).toHaveTextContent('Not configured');
+    expect(screen.getByTestId('wal-cdc-publication-value')).toHaveTextContent('Not configured');
+    expect(screen.queryByText('unbak_orders_slot')).not.toBeInTheDocument();
+    expect(screen.queryByText('unbak_pub')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Verify WAL CDC' })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
+
+    await user.click(
+      screen.getByRole('button', { name: /Configure replication settings in Connections/i }),
+    );
+    expect(onOpenConnection).toHaveBeenCalledTimes(1);
+  });
+
+  it('runs worker probe on clicking Verify WAL CDC, shows Checking, and transitions to green Verified only when wal_level = logical is confirmed', async () => {
+    const user = userEvent.setup();
+    setProbePollIntervalMs(10);
+    let pollCount = 0;
+
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+      http.post(`${API_BASE}/connections/conn-pg-orders/test`, () =>
+        HttpResponse.json({
+          ok: false,
+          status: 'warning',
+          job_id: 'probe-job-wal-1',
+          worker_id: null,
+          steps: [
+            {
+              name: 'Configuration valid',
+              status: 'pass',
+              message: 'Required PostgreSQL fields verified',
+              hint: null,
+              latency_ms: 1,
+            },
+          ],
+        }),
+      ),
+      http.get(`${API_BASE}/probe-jobs/probe-job-wal-1`, () => {
+        pollCount += 1;
+        if (pollCount === 1) {
+          return HttpResponse.json({
+            id: 'probe-job-wal-1',
+            connector_kind: 'postgres',
+            target_kind: 'connection',
+            target_id: 'conn-pg-orders',
+            status: 'leased',
+            lease_owner: 'worker-1',
+            steps: [],
+            error_detail: null,
+            created_at: '2026-12-28T12:00:00Z',
+            finished_at: null,
+          });
+        }
+        return HttpResponse.json({
+          id: 'probe-job-wal-1',
+          connector_kind: 'postgres',
+          target_kind: 'connection',
+          target_id: 'conn-pg-orders',
+          status: 'completed',
+          lease_owner: 'worker-1',
+          steps: [
+            {
+              name: 'TLS & Credentials',
+              status: 'pass',
+              message: 'TLS 1.3 and SCRAM-SHA-256 verified',
+              hint: null,
+              latency_ms: 20,
+            },
+            {
+              name: 'Read Access',
+              status: 'pass',
+              message:
+                'Verified `SELECT 1`, schema visibility, and logical replication (`wal_level = logical`, `REPLICATION` privilege, publication)',
+              hint: null,
+              latency_ms: 12,
+            },
+          ],
+          error_detail: null,
+          created_at: '2026-12-28T12:00:00Z',
+          finished_at: '2026-12-28T12:00:02Z',
+        });
+      }),
+    );
+
+    try {
+      renderBoundIncrementalConfig('policy-wal-probe', ORDERS_WAL_RULE, ORDERS_CATALOG, {
+        sourceConnection: CONFIGURED_PG_SOURCE,
+      });
+
+      expect(screen.getByTestId('wal-cdc-verification-badge')).toHaveTextContent('Unverified');
+
+      await user.click(screen.getByRole('button', { name: 'Verify WAL CDC' }));
+
+      await waitFor(() => {
+        expect(screen.getByTestId('wal-cdc-verification-badge')).toHaveTextContent('Verified');
+      });
+      expect(screen.getByTestId('wal-cdc-verified-summary')).toHaveTextContent(
+        /2026-12-28 12:00:02 UTC/,
+      );
+      expect(screen.getByRole('button', { name: 'Re-verify WAL CDC' })).toBeInTheDocument();
+      expect(pollCount).toBeGreaterThanOrEqual(2);
+    } finally {
+      setProbePollIntervalMs(DEFAULT_PROBE_POLL_INTERVAL_MS);
+    }
+  });
+
+  it('shows red Failed badge with worker error and recovery hint when WAL CDC probe fails', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+      http.post(`${API_BASE}/connections/conn-pg-orders/test`, () =>
+        HttpResponse.json({
+          ok: false,
+          status: 'fatal',
+          job_id: null,
+          worker_id: 'worker-1',
+          steps: [
+            {
+              name: 'Read Access',
+              status: 'fatal',
+              message: 'PostgreSQL `wal_level` is `replica` (required: `logical`)',
+              hint: 'Set `wal_level = logical` in postgresql.conf and restart PostgreSQL before enabling WAL CDC.',
+              latency_ms: 10,
+            },
+          ],
+        }),
+      ),
+    );
+
+    renderBoundIncrementalConfig('policy-wal-fail', ORDERS_WAL_RULE, ORDERS_CATALOG, {
+      sourceConnection: CONFIGURED_PG_SOURCE,
+    });
+
+    await user.click(screen.getByRole('button', { name: 'Verify WAL CDC' }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('wal-cdc-verification-badge')).toHaveTextContent('Failed');
+    });
+    const alert = screen.getByTestId('wal-cdc-probe-error');
+    expect(alert).toHaveTextContent('PostgreSQL `wal_level` is `replica` (required: `logical`)');
+    expect(alert).toHaveTextContent(/Set `wal_level = logical` in postgresql\.conf/);
+  });
+
+  it('does not show Verified if Read Access passes without confirming wal_level = logical', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+      http.post(`${API_BASE}/connections/conn-pg-orders/test`, () =>
+        HttpResponse.json({
+          ok: true,
+          status: 'pass',
+          job_id: null,
+          worker_id: 'worker-1',
+          steps: [
+            {
+              name: 'Read Access',
+              status: 'pass',
+              message: 'Verified `SELECT 1` and schema visibility on PostgreSQL',
+              hint: null,
+              latency_ms: 10,
+            },
+          ],
+        }),
+      ),
+    );
+
+    renderBoundIncrementalConfig('policy-wal-basic-only', ORDERS_WAL_RULE, ORDERS_CATALOG, {
+      sourceConnection: CONFIGURED_PG_SOURCE,
+    });
+
+    await user.click(screen.getByRole('button', { name: 'Verify WAL CDC' }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('wal-cdc-verification-badge')).toHaveTextContent('Failed');
+    });
+    expect(screen.getByTestId('wal-cdc-probe-error')).toHaveTextContent(
+      /did not confirm wal_level = logical/i,
+    );
+  });
+
+  it('enforces PostgreSQL identifier validation rules for slot and publication names', () => {
+    expect(isValidPostgresReplicationSlot('prod_orders_slot_01')).toBe(true);
+    expect(isValidPostgresReplicationSlot('UpperCaseSlot')).toBe(false);
+    expect(isValidPostgresReplicationSlot('bad-slot')).toBe(false);
+    expect(isValidPostgresReplicationSlot('a'.repeat(64))).toBe(false);
+
+    expect(isValidPostgresPublicationName('unbak_orders_pub')).toBe(true);
+    expect(isValidPostgresPublicationName('_Pub_01')).toBe(true);
+    expect(isValidPostgresPublicationName('1starts_with_digit')).toBe(false);
+    expect(isValidPostgresPublicationName('bad-pub')).toBe(false);
+    expect(isValidPostgresPublicationName('a'.repeat(64))).toBe(false);
+
+    const invalidSlotValidation = evaluateIncrementalWatermarkValidation(
+      ORDERS_WAL_RULE,
+      ORDERS_CATALOG,
+      { ...CONFIGURED_PG_SOURCE, replicationSlot: 'Bad-Slot' },
+    );
+    expect(invalidSlotValidation.isReady).toBe(false);
+    expect(invalidSlotValidation.walCdcError).toMatch(/\[a-z0-9_\]/);
+
+    const validValidation = evaluateIncrementalWatermarkValidation(
+      ORDERS_WAL_RULE,
+      ORDERS_CATALOG,
+      CONFIGURED_PG_SOURCE,
+    );
+    expect(validValidation.isReady).toBe(true);
+    expect(validValidation.walCdcError).toBeNull();
   });
 
   it('requires a primary key for Hard delete in WAL CDC mode', () => {
@@ -1426,9 +1751,29 @@ describe('IncrementalTableModeConfig WAL CDC (pgoutput) mode', () => {
       },
       columns: [{ column: 'payload', action: 'keep', classification: 'public' }],
     };
-    const validation = evaluateIncrementalWatermarkValidation(rule, catalog);
+    const validation = evaluateIncrementalWatermarkValidation(rule, catalog, CONFIGURED_PG_SOURCE);
     expect(validation.watermarkError).toBeNull();
+    expect(validation.walCdcError).toBeNull();
     expect(validation.isMissingPrimaryKeyForHardDelete).toBe(true);
     expect(validation.isReady).toBe(false);
+  });
+
+  it('disables WAL CDC on non-PostgreSQL policies in PolicyEditorScreen and shows WAL CDC setup needed on unconfigured PostgreSQL policies', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'policies');
+
+    // 1. Default policy uses mssql-bak (`clinical-backups-s3`): WAL CDC button is disabled.
+    const encountersBtn = await screen.findByRole('button', { name: 'dbo.Encounters' });
+    await user.click(encountersBtn);
+    const modeSelect = await screen.findByLabelText('Table mode for dbo.Encounters');
+    await user.selectOptions(modeSelect, 'incremental');
+
+    const panel = await screen.findByTestId('incremental-config-panel');
+    await waitFor(() => {
+      expect(within(panel).getByRole('button', { name: 'WAL CDC (pgoutput)' })).toBeDisabled();
+    });
+    expect(within(panel).getByTestId('wal-cdc-postgres-required-note')).toHaveTextContent(
+      /WAL CDC \(pgoutput\) requires a PostgreSQL source connection/i,
+    );
   });
 });

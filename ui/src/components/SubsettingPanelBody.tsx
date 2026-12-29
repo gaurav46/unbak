@@ -41,6 +41,7 @@ import type {
   TableSubsetEstimate,
 } from '../api/types';
 import { formatBytes, formatNumber } from '../lib/format';
+import { lazyWithRetry } from '../lib/lazyWithRetry';
 import { projectPolicyDefinitionForSubsetEstimate } from '../lib/subsetEstimate';
 import {
   buildSubsetGraphPreview,
@@ -49,7 +50,6 @@ import {
   type SubsetPreviewStep,
   type SubsetTableSummary,
 } from '../lib/subsetGraph';
-import { filterDagNodes, layoutSubsetGraph } from '../lib/subsetGraphLayout';
 import { useDebouncedValue } from '../lib/useDebouncedValue';
 import { useFilteredResultAnnouncement } from '../lib/useFilteredResultAnnouncement';
 import { observeElementRectWithFallback } from '../lib/virtualizer';
@@ -61,12 +61,18 @@ import {
   Select,
   TextInput,
 } from './FormControls';
+import { LazyInlineSection } from './LazyInlineSection';
 import { LiveStatusRegion, LoadingStatus, restoreFocusOrFallback } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
 import { ScrollableRegion } from './ScrollableRegion';
-import { SubsetCascadeGraph } from './SubsetCascadeGraph';
+import type { SubsetCascadeGraphHandle } from './SubsetCascadeGraph';
 import { VirtualizedList } from './VirtualizedList';
 import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
+
+const SubsetCascadeGraph = lazyWithRetry(
+  () => import('./SubsetCascadeGraph').then((m) => ({ default: m.SubsetCascadeGraph })),
+  { id: 'subset-cascade-graph' },
+);
 
 interface VirtualFkColumnPair {
   childColumn: string;
@@ -648,6 +654,7 @@ function CascadePreviewBody({
   const [zoom, setZoom] = useState(1);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const graphViewportRef = useRef<HTMLDivElement | null>(null);
+  const graphHandleRef = useRef<SubsetCascadeGraphHandle | null>(null);
   const zoomOutBtnRef = useRef<HTMLButtonElement | null>(null);
   const zoomInBtnRef = useRef<HTMLButtonElement | null>(null);
   const pendingZoomFocusRef = useRef<'in' | 'out' | null>(null);
@@ -689,11 +696,6 @@ function CascadePreviewBody({
     }
     return { roleCounts: counts, totalTableCount: count };
   }, [preview.waves]);
-
-  const dagLayout = useMemo(
-    () => (preview.valid && viewMode === 'graph' ? layoutSubsetGraph(preview) : null),
-    [preview, viewMode],
-  );
 
   const debouncedSearchQuery = useDebouncedValue(searchQuery, {
     delayMs: SEARCH_FILTER_DEBOUNCE_MS,
@@ -758,16 +760,11 @@ function CascadePreviewBody({
   );
 
   const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (
-      e.key === 'Enter' &&
-      normalizedLiveSearch.length > 0 &&
-      activeViewMode === 'graph' &&
-      dagLayout
-    ) {
-      const match = filterDagNodes(dagLayout.nodes, activeRoleFilter, normalizedLiveSearch)[0];
-      if (match) {
+    if (e.key === 'Enter' && normalizedLiveSearch.length > 0 && activeViewMode === 'graph') {
+      const matchId = graphHandleRef.current?.findFirstMatchingNodeId(normalizedLiveSearch);
+      if (matchId) {
         e.preventDefault();
-        setSelectedTable(match.id);
+        setSelectedTable(matchId);
       }
     }
   };
@@ -1170,25 +1167,32 @@ function CascadePreviewBody({
                   </button>
                 </div>
               </div>
-              <SubsetCascadeGraph
-                preview={preview}
-                estimateByTable={estimateByTable}
-                activeRoleFilter={null}
-                searchQuery=""
-                selectedTable={selectedTable}
-                onSelectTable={setSelectedTable}
-                zoom={zoom}
-                viewportRef={graphViewportRef}
-                onLayoutSizeChange={handleLayoutSizeChange}
-                editable={editable}
-                firstCycleBreakBtnRef={firstCycleBreakBtnRef}
-                onAddCycleBreak={onAddCycleBreak}
-                onRemoveVirtualFkByName={onRemoveVirtualFkByName}
-                roleBadgeClass={roleBadgeClass}
-                roleLabel={roleLabel}
-                formatTableRowFlow={formatTableRowFlow}
-                formatTableByteFlow={formatTableByteFlow}
-              />
+              <LazyInlineSection
+                loader={SubsetCascadeGraph}
+                title="Unable to load cascade graph."
+                loadingLabel="Loading cascade graph…"
+                headingLevel="h4"
+              >
+                <SubsetCascadeGraph
+                  preview={preview}
+                  estimateByTable={estimateByTable}
+                  activeRoleFilter={null}
+                  searchQuery=""
+                  selectedTable={selectedTable}
+                  onSelectTable={setSelectedTable}
+                  zoom={zoom}
+                  viewportRef={graphViewportRef}
+                  onLayoutSizeChange={handleLayoutSizeChange}
+                  editable={editable}
+                  firstCycleBreakBtnRef={firstCycleBreakBtnRef}
+                  onAddCycleBreak={onAddCycleBreak}
+                  onRemoveVirtualFkByName={onRemoveVirtualFkByName}
+                  roleBadgeClass={roleBadgeClass}
+                  roleLabel={roleLabel}
+                  formatTableRowFlow={formatTableRowFlow}
+                  formatTableByteFlow={formatTableByteFlow}
+                />
+              </LazyInlineSection>
             </div>
           )}
         </>
@@ -1413,27 +1417,34 @@ function CascadePreviewBody({
           )}
 
           {activeViewMode === 'graph' ? (
-            <SubsetCascadeGraph
-              preview={preview}
-              dagLayout={dagLayout}
-              estimateByTable={estimateByTable}
-              activeRoleFilter={activeRoleFilter}
-              roleFilterLabel={activeRoleFilterLabel}
-              searchQuery={debouncedSearchQuery}
-              selectedTable={selectedTable}
-              onSelectTable={setSelectedTable}
-              onClearFilters={handleClearFilters}
-              zoom={zoom}
-              viewportRef={graphViewportRef}
-              onLayoutSizeChange={handleLayoutSizeChange}
-              editable={editable}
-              onAddCycleBreak={onAddCycleBreak}
-              onRemoveVirtualFkByName={onRemoveVirtualFkByName}
-              roleBadgeClass={roleBadgeClass}
-              roleLabel={roleLabel}
-              formatTableRowFlow={formatTableRowFlow}
-              formatTableByteFlow={formatTableByteFlow}
-            />
+            <LazyInlineSection
+              loader={SubsetCascadeGraph}
+              title="Unable to load cascade graph."
+              loadingLabel="Loading cascade graph…"
+              headingLevel="h4"
+            >
+              <SubsetCascadeGraph
+                preview={preview}
+                graphRef={graphHandleRef}
+                estimateByTable={estimateByTable}
+                activeRoleFilter={activeRoleFilter}
+                roleFilterLabel={activeRoleFilterLabel}
+                searchQuery={debouncedSearchQuery}
+                selectedTable={selectedTable}
+                onSelectTable={setSelectedTable}
+                onClearFilters={handleClearFilters}
+                zoom={zoom}
+                viewportRef={graphViewportRef}
+                onLayoutSizeChange={handleLayoutSizeChange}
+                editable={editable}
+                onAddCycleBreak={onAddCycleBreak}
+                onRemoveVirtualFkByName={onRemoveVirtualFkByName}
+                roleBadgeClass={roleBadgeClass}
+                roleLabel={roleLabel}
+                formatTableRowFlow={formatTableRowFlow}
+                formatTableByteFlow={formatTableByteFlow}
+              />
+            </LazyInlineSection>
           ) : activeViewMode === 'waves' ? (
             flattenedWaveItems.length === 0 ? (
               <div className="rounded-md border border-slate-200 bg-white px-4 py-6 text-center text-xs text-slate-600 space-y-2">
