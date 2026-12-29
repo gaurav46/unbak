@@ -2644,6 +2644,12 @@ pub trait MetadataStore: Send + Sync {
     async fn is_service_account_username(&self, username: &str) -> Result<bool>;
 
     /// Verify username + password via Argon2id and return the authenticated user's profile.
+    ///
+    /// # Security invariants
+    /// Implementations must reject OIDC-provisioned accounts (`oidc_subject.is_some()`) by routing
+    /// them through the dummy Argon2id verification path and returning uniform
+    /// [`ServerError::Unauthorized`] (`"invalid credentials"`), even if a password hash was
+    /// previously stored.
     async fn authenticate_password(
         &self,
         username: &str,
@@ -3793,14 +3799,19 @@ pub trait MetadataStore: Send + Sync {
         device: &str,
     ) -> Result<LoginResponse>;
 
-    /// Create a 1-hour single-use password reset token if `identifier` matches an active user with
-    /// a configured email address; returns `Ok(None)` otherwise to avoid leaking account existence.
+    /// Create a 1-hour single-use password reset token if `identifier` matches an active local
+    /// (non-OIDC) user with a configured email address; returns `Ok(None)` otherwise (including
+    /// for OIDC-provisioned accounts with `oidc_subject.is_some()`) to avoid leaking account
+    /// existence without minting tokens or writing reset audit entries.
     async fn create_password_reset_for_identifier(
         &self,
         identifier: &str,
     ) -> Result<Option<CreatedPasswordReset>>;
 
     /// Validate a public password reset token without redeeming it.
+    ///
+    /// Implementations must fail closed with [`ServerError::Forbidden`] if the token's user is an
+    /// OIDC-provisioned account (`oidc_subject.is_some()`).
     async fn validate_password_reset(
         &self,
         raw_token: &str,
@@ -3808,6 +3819,9 @@ pub trait MetadataStore: Send + Sync {
 
     /// Atomically redeem a valid single-use password reset token, update the user's password hash,
     /// and revoke all existing active sessions.
+    ///
+    /// Implementations must fail closed with [`ServerError::Forbidden`] before mutating the
+    /// password hash if the token's user is an OIDC-provisioned account (`oidc_subject.is_some()`).
     async fn confirm_password_reset(
         &self,
         raw_token: &str,
@@ -3856,7 +3870,8 @@ pub trait MetadataStore: Send + Sync {
     /// password (an intentional exception to unconditional `#64` target-dominance). It is mitigated
     /// by mandatory `high_risk: true` `ML-DSA-65`-signed audit logging, immediate session revocation,
     /// strict non-self-escalation, and unconditional four-eyes policy enforcement (`author_id != approver_id`).
-    /// Returns [`ServerError::Forbidden`] if the target holds any permission outside the allowed set.
+    /// Returns [`ServerError::Forbidden`] if the target holds any permission outside the allowed
+    /// set or is an OIDC-provisioned account (`oidc_subject.is_some()`).
     async fn reset_user_password(
         &self,
         actor: &AuthUser,
@@ -3884,13 +3899,16 @@ pub trait MetadataStore: Send + Sync {
 
     /// Rotate the authenticated caller's own local password after verifying `current_password`.
     ///
-    /// Does not require `users:manage`. Implementations must verify `current_password` under the
-    /// bounded `Argon2Limiter` (returning [`ServerError::TooManyRequests`] under saturation and
-    /// [`ServerError::Unauthorized`] if incorrect), validate `new_password` strength, reject reuse
-    /// of the identical password, hash `new_password` under `Argon2Limiter`, atomically replace the
-    /// stored hash and revoke existing interactive sessions for `actor.id()` (and personal API
-    /// tokens only when `revoke_api_tokens` is `true`), and append an `auth.password_changed`
-    /// audit entry without leaking plaintext secrets.
+    /// Does not require `users:manage`. Implementations must reject OIDC-provisioned accounts
+    /// (`oidc_subject.is_some()`) with [`ServerError::Forbidden`] before password-strength
+    /// validation and again atomically under the write lock / transaction, verify
+    /// `current_password` under the bounded `Argon2Limiter` (returning
+    /// [`ServerError::TooManyRequests`] under saturation and [`ServerError::Unauthorized`] if
+    /// incorrect), validate `new_password` strength, reject reuse of the identical password, hash
+    /// `new_password` under `Argon2Limiter`, atomically replace the stored hash and revoke
+    /// existing interactive sessions for `actor.id()` (and personal API tokens only when
+    /// `revoke_api_tokens` is `true`), and append an `auth.password_changed` audit entry without
+    /// leaking plaintext secrets.
     ///
     /// Returns the separate counts of previously active interactive sessions and personal API
     /// tokens revoked.

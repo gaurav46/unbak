@@ -31563,8 +31563,6 @@ impl MetadataStore for InMemoryStore {
         revoke_api_tokens: bool,
         argon2_limiter: &Argon2Limiter,
     ) -> Result<PasswordChangeRevocations> {
-        validate_password_strength(&new_password)?;
-
         let stored_hash = {
             let guard = self.read()?;
             let user = guard.users.get(&actor.id()).ok_or_else(|| {
@@ -31582,6 +31580,8 @@ impl MetadataStore for InMemoryStore {
             }
             secret_string(user.password_hash.expose_secret().as_str())
         };
+
+        validate_password_strength(&new_password)?;
 
         let current_copy = secret_string(current_password.expose_secret().as_str());
         let stored_hash_for_verify = secret_string(stored_hash.expose_secret().as_str());
@@ -64368,6 +64368,23 @@ mod tests {
         assert!(
             matches!(change_err, ServerError::Forbidden(_)),
             "got: {change_err:?}"
+        );
+        // Even with a weak new_password, oidc_subject is checked before password strength
+        // validation so OIDC accounts always receive Forbidden rather than Validation.
+        let change_weak_err = store
+            .change_own_password(
+                &oidc_actor,
+                secret_string("InertTestPassword!2026"),
+                secret_string("short"),
+                "plaintext",
+                false,
+                &store.argon2_limiter,
+            )
+            .await
+            .expect_err("change_own_password must reject OIDC user before password validation");
+        assert!(
+            matches!(change_weak_err, ServerError::Forbidden(_)),
+            "got: {change_weak_err:?}"
         );
 
         // 5. Local accounts (oidc_subject: None) continue to work normally for reset and login.
