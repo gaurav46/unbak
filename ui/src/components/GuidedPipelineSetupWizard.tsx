@@ -38,6 +38,7 @@ import {
   useCreatePipeline,
   useCreatePolicy,
   useCreateSink,
+  useCredentialKeys,
   useDiscoveryJobs,
   useKeys,
   usePipelines,
@@ -95,7 +96,9 @@ import {
   type PipelineWizardRouteParams,
   type WizardStepNumber,
 } from '../lib/pipelineSetupWizard';
+import { inferDefaultConnectionCredentialFormat } from '../lib/connectionCredentialFormat';
 import {
+  creatableConnectorSecretPurposes,
   emptyConnectionForm,
   emptySinkForm,
   validateAndBuildConnectionPayload,
@@ -111,6 +114,7 @@ import { formatRbacRequirement } from '../lib/rbacGuidance';
 import { buildAbsoluteRouteUrl, type AppRoute, type PipelineWizardStepParam } from '../lib/router';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
 import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
+import { DialogErrorBoundary } from './DialogErrorBoundary';
 import { ErrorBoundary } from './ErrorBoundary';
 import {
   ActionButton,
@@ -123,6 +127,7 @@ import {
   Select,
   TextInput,
 } from './FormControls';
+import { LazyModalLoadingFallback } from './LazyModalLoadingFallback';
 import { LiveStatusRegion, LoadingStatus } from './LiveStatusRegion';
 import { PermissionNotice } from './PermissionNotice';
 import { ScrollableRegion } from './ScrollableRegion';
@@ -152,6 +157,16 @@ const DestinationNamingSection = lazyWithRetry(
     })),
   { id: 'wizard-destination-naming-section' },
 );
+
+const CreateSecretDialog = lazyWithRetry(
+  () =>
+    import('./CreateSecretDialog').then((m) => ({
+      default: m.CreateSecretDialog,
+    })),
+  { id: 'wizard-create-secret-dialog' },
+);
+
+type WizardSecretDialogTarget = 'source' | 'source-ssh' | 'source-tls' | 'sink' | 'sink-ssh';
 
 function LazyWizardFormFields({
   loader,
@@ -314,6 +329,7 @@ export function GuidedPipelineSetupWizard({
   const canManagePipelines = hasPermission('pipelines:manage');
   const canManageUsers = hasPermission('users:manage');
   const canReadKeys = hasPermission('keys:read');
+  const canReadCredentialKeys = canManageConnections || canReadKeys;
   const canManageKeys = hasPermission('keys:manage');
 
   const [wizardState, setWizardState] = useState<PipelineWizardPersistedState>(() =>
@@ -367,12 +383,16 @@ export function GuidedPipelineSetupWizard({
   const policiesQuery = usePolicies(canReadCatalog);
   const pipelinesQuery = usePipelines(canReadCatalog);
   const keysQuery = useKeys(canReadKeys);
+  const credentialKeysQuery = useCredentialKeys(canManageConnections && !canReadKeys);
 
   const connections = useMemo(() => connectionsQuery.data ?? [], [connectionsQuery.data]);
   const sinks = useMemo(() => sinksQuery.data ?? [], [sinksQuery.data]);
   const policies = useMemo(() => policiesQuery.data ?? [], [policiesQuery.data]);
   const allPipelines = useMemo(() => pipelinesQuery.data ?? [], [pipelinesQuery.data]);
-  const keys = useMemo(() => keysQuery.data ?? [], [keysQuery.data]);
+  const keys = useMemo(
+    () => (canReadKeys ? (keysQuery.data ?? []) : (credentialKeysQuery.data ?? [])),
+    [canReadKeys, keysQuery.data, credentialKeysQuery.data],
+  );
 
   const selectedConnection = useMemo(
     () => connections.find((c) => c.id === wizardState.connectionId) ?? null,
@@ -441,6 +461,90 @@ export function GuidedPipelineSetupWizard({
   const [sinkTestResult, setSinkTestResult] = useState<ConnectionTestResponse | null>(null);
   const testSink = useTestSink();
   const createSink = useCreateSink();
+
+  // Inline secret creation dialog state for Steps 1 and 2
+  const [secretDialogTarget, setSecretDialogTarget] = useState<WizardSecretDialogTarget | null>(
+    null,
+  );
+  const secretTriggerRef = useRef<HTMLElement | null>(null);
+
+  const openSecretDialog = (target: WizardSecretDialogTarget) => {
+    secretTriggerRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    CreateSecretDialog.resetIfFailed();
+    setSecretDialogTarget(target);
+  };
+
+  const handleCloseSecretDialog = () => {
+    CreateSecretDialog.resetIfFailed();
+    setSecretDialogTarget(null);
+  };
+
+  const isSshSecretDialog =
+    secretDialogTarget === 'source-ssh' || secretDialogTarget === 'sink-ssh';
+
+  const isTlsSecretDialog = secretDialogTarget === 'source-tls';
+
+  const defaultSshCredentialMode = (() => {
+    switch (secretDialogTarget) {
+      case 'source-ssh':
+        return sourceForm.sshTunnelMethod === 'password' ? 'password' : 'ssh_key';
+      case 'sink-ssh':
+        return sinkForm.sshTunnelMethod === 'password' ? 'password' : 'ssh_key';
+      default:
+        return 'ssh_key';
+    }
+  })();
+
+  const secretDialogConnectorKind = (() => {
+    switch (secretDialogTarget) {
+      case 'source':
+        return sourceForm.kind;
+      case 'sink':
+        return sinkForm.kind;
+      default:
+        return undefined;
+    }
+  })();
+
+  const defaultConnectionCredentialFormat = (() => {
+    switch (secretDialogTarget) {
+      case 'source':
+        return inferDefaultConnectionCredentialFormat(sourceForm.kind, sourceForm.uri);
+      case 'sink':
+        return inferDefaultConnectionCredentialFormat(sinkForm.kind, sinkForm.objectStoreUrl);
+      default:
+        return 'raw' as const;
+    }
+  })();
+
+  const secretDialogAllowedPurposes = (() => {
+    switch (secretDialogTarget) {
+      case 'source':
+        return creatableConnectorSecretPurposes('connection', sourceForm.kind);
+      case 'source-tls':
+        return ['tls_client_cert'] as const;
+      case 'sink':
+        return creatableConnectorSecretPurposes('sink', sinkForm.kind);
+      case 'source-ssh':
+      case 'sink-ssh':
+        return ['ssh_tunnel_credential'] as const;
+      case null:
+        return creatableConnectorSecretPurposes('connection', '');
+    }
+  })();
+
+  const secretDialogTitle = isSshSecretDialog
+    ? 'New SSH Tunnel Secret'
+    : isTlsSecretDialog
+      ? 'New TLS Client Certificate Secret'
+      : 'New Credential Secret';
+
+  const secretDialogErrorTitle = isSshSecretDialog
+    ? 'Unable to open New SSH Tunnel Secret'
+    : isTlsSecretDialog
+      ? 'Unable to open New TLS Client Certificate Secret'
+      : 'Unable to open New Credential Secret';
 
   // Step 3 catalog, classifications & inline policy draft creation
   const catalogQuery = useCatalog(canReadCatalog ? (effectiveSnapshot?.id ?? null) : null);
@@ -1482,9 +1586,12 @@ export function GuidedPipelineSetupWizard({
                     value={sourceForm}
                     onChange={setSourceForm}
                     fieldErrors={sourceFieldErrors}
-                    canReadKeys={canReadKeys}
+                    canReadKeys={canReadCredentialKeys}
                     canManageKeys={canManageKeys}
                     keys={keys}
+                    onCreateSecret={() => openSecretDialog('source')}
+                    onCreateSshTunnelSecret={() => openSecretDialog('source-ssh')}
+                    onCreateTlsSecret={() => openSecretDialog('source-tls')}
                   />
                 </LazyWizardFormFields>
                 {sourceTestResult && (
@@ -1693,9 +1800,11 @@ export function GuidedPipelineSetupWizard({
                     value={sinkForm}
                     onChange={setSinkForm}
                     fieldErrors={sinkFieldErrors}
-                    canReadKeys={canReadKeys}
+                    canReadKeys={canReadCredentialKeys}
                     canManageKeys={canManageKeys}
                     keys={keys}
+                    onCreateSecret={() => openSecretDialog('sink')}
+                    onCreateSshTunnelSecret={() => openSecretDialog('sink-ssh')}
                   />
                 </LazyWizardFormFields>
                 {sinkTestResult && (
@@ -2944,6 +3053,94 @@ export function GuidedPipelineSetupWizard({
           )}
         </div>
       </div>
+
+      {secretDialogTarget !== null && (
+        <DialogErrorBoundary
+          title={secretDialogErrorTitle}
+          chunkDescription="This dialog could not be loaded after a brief network interruption. Your wizard progress is still intact."
+          description="Something went wrong while opening this dialog. Your wizard progress is still intact."
+          dismissLabel="Close"
+          returnFocusRef={secretTriggerRef}
+          onReset={() => {
+            CreateSecretDialog.reset();
+          }}
+          onDismiss={handleCloseSecretDialog}
+        >
+          <Suspense
+            fallback={
+              <LazyModalLoadingFallback
+                title={secretDialogTitle}
+                loadingLabel="Loading secret dialog…"
+                returnFocusRef={secretTriggerRef}
+                onClose={handleCloseSecretDialog}
+              />
+            }
+          >
+            <CreateSecretDialog
+              open={true}
+              defaultPurpose={
+                isSshSecretDialog
+                  ? 'ssh_tunnel_credential'
+                  : isTlsSecretDialog
+                    ? 'tls_client_cert'
+                    : 'connection_credential'
+              }
+              defaultSshCredentialMode={defaultSshCredentialMode}
+              defaultConnectionCredentialFormat={defaultConnectionCredentialFormat}
+              connectorKind={secretDialogConnectorKind}
+              allowedPurposes={secretDialogAllowedPurposes}
+              title={secretDialogTitle}
+              returnFocusRef={secretTriggerRef}
+              onClose={handleCloseSecretDialog}
+              onCreated={(created) => {
+                if (secretDialogTarget === 'source') {
+                  setSourceForm((prev) => ({ ...prev, secretId: created.id }));
+                  setSourceFieldErrors((prev) => {
+                    if (!('secretId' in prev)) return prev;
+                    const next = { ...prev };
+                    delete next.secretId;
+                    return next;
+                  });
+                } else if (secretDialogTarget === 'source-ssh') {
+                  setSourceForm((prev) => ({ ...prev, sshTunnelSecretId: created.id }));
+                  setSourceFieldErrors((prev) => {
+                    if (!('sshTunnelSecretId' in prev)) return prev;
+                    const next = { ...prev };
+                    delete next.sshTunnelSecretId;
+                    return next;
+                  });
+                } else if (secretDialogTarget === 'source-tls') {
+                  setSourceForm((prev) => ({ ...prev, tlsClientSecretId: created.id }));
+                  setSourceFieldErrors((prev) => {
+                    if (!('tlsClientSecretId' in prev)) return prev;
+                    const next = { ...prev };
+                    delete next.tlsClientSecretId;
+                    return next;
+                  });
+                } else if (secretDialogTarget === 'sink') {
+                  setSinkForm((prev) => ({ ...prev, secretId: created.id }));
+                  setSinkFieldErrors((prev) => {
+                    if (!('secretId' in prev)) return prev;
+                    const next = { ...prev };
+                    delete next.secretId;
+                    return next;
+                  });
+                } else if (secretDialogTarget === 'sink-ssh') {
+                  setSinkForm((prev) => ({ ...prev, sshTunnelSecretId: created.id }));
+                  setSinkFieldErrors((prev) => {
+                    if (!('sshTunnelSecretId' in prev)) return prev;
+                    const next = { ...prev };
+                    delete next.sshTunnelSecretId;
+                    return next;
+                  });
+                }
+                CreateSecretDialog.resetIfFailed();
+                setSecretDialogTarget(null);
+              }}
+            />
+          </Suspense>
+        </DialogErrorBoundary>
+      )}
     </section>
   );
 }

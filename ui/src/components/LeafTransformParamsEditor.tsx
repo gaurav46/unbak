@@ -54,6 +54,16 @@ import {
 } from './FormControls';
 import { LiveStatusRegion } from './LiveStatusRegion';
 import { QueryBackedSelect, type PickerQueryStatus } from './PickerQueryState';
+import {
+  addPartitionColumnParams,
+  computePartitionCapMetrics,
+  MaxPartitionsField,
+  PartitionByField,
+  PartitionCardinalityPreview,
+  removePartitionColumnParams,
+  updateMaxPartitionsParams,
+  validateMaxPartitionsDraft,
+} from './PartitionControls';
 
 type TemporalGeneralizeModeKey =
   'year_only' | 'month_only' | 'day_only' | 'hour_only' | 'minute_only' | 'second_only';
@@ -859,8 +869,8 @@ function computeFlushedLeafTransformParams({
     if (!trimmed) {
       nextParams = clearOptionalParam(nextParams, 'max_partitions');
     } else {
-      const parsed = parseIntegerDraft(trimmed);
-      if (parsed !== null && parsed >= 1 && parsed <= 10000) {
+      const { parsed, error } = validateMaxPartitionsDraft(trimmed);
+      if (parsed !== null && error === null) {
         nextParams = { ...nextParams, max_partitions: parsed };
       }
     }
@@ -1045,7 +1055,6 @@ export function LeafTransformParamsEditor({
   const noiseModeRadioRefs = useRef<Map<NoiseMode, HTMLButtonElement>>(new Map());
   const firstCategoryValueInputRef = useRef<HTMLInputElement | null>(null);
   const addCategoryValueBtnRef = useRef<HTMLButtonElement | null>(null);
-  const partitionAddSelectRef = useRef<HTMLSelectElement | null>(null);
 
   const customCategoryEntries: CustomCategoryValue[] =
     action === 'custom_categorical' && Array.isArray(params?.values) ? params.values : [];
@@ -1060,12 +1069,6 @@ export function LeafTransformParamsEditor({
     Array.isArray(params?.partition_by)
       ? params.partition_by.map((col) => col.trim()).filter((col) => col.length > 0)
       : [];
-  const { armRemovalFocus: armPartitionRemovalFocus, getItemRef: getPartitionRemoveBtnRef } =
-    useListRemovalFocus({
-      itemCount: selectedPartitionBy.length,
-      fallbackRef: partitionAddSelectRef,
-      fallbackToMainContent: false,
-    });
   const armLoadDefaultsFocusRestore = useDismissFocusRestore({
     isVisible: action === 'custom_categorical' && customCategoryEntries.length === 0,
     returnFocusRef: firstCategoryValueInputRef,
@@ -1339,6 +1342,26 @@ export function LeafTransformParamsEditor({
   const labelClass = compact
     ? 'block text-[11px] font-medium text-slate-700'
     : 'block text-xs font-medium text-slate-700';
+
+  const showPartitionControls = tableColumns.length > 0 || selectedPartitionBy.length > 0;
+  const handleAddPartitionColumn = (colName: string) => {
+    const next = addPartitionColumnParams(params, selectedPartitionBy, colName);
+    if (next) {
+      onChange(next);
+    }
+  };
+  const handleRemovePartitionColumn = (colName: string) => {
+    onChange(removePartitionColumnParams(params, selectedPartitionBy, colName));
+  };
+  const handleMaxPartitionsDraftChange = (raw: string) => {
+    setMaxPartitionsDraft({ source: fullDraftSourceKey, value: raw });
+  };
+  const handleMaxPartitionsDraftClear = () => {
+    setMaxPartitionsDraft(null);
+  };
+  const handleMaxPartitionsCommit = (nextMaxPartitions: number | null) => {
+    onChange(updateMaxPartitionsParams(params, nextMaxPartitions));
+  };
 
   if (action === 'redact') {
     const maskCharInput = (extraProps?: Partial<ComponentProps<typeof TextInput>>) => (
@@ -2384,53 +2407,6 @@ export function LeafTransformParamsEditor({
         : null;
     const maxCategoriesErrorId = `${editorIdPrefix}-max-categories-error`;
 
-    const trimmedMaxPartitions = displayedMaxPartitions.trim();
-    const parsedMaxPartitions = parseIntegerDraft(displayedMaxPartitions);
-    const maxPartitionsError =
-      trimmedMaxPartitions !== '' &&
-      (parsedMaxPartitions === null || parsedMaxPartitions < 1 || parsedMaxPartitions > 10000)
-        ? 'Max partitions must be a whole number between 1 and 10000.'
-        : null;
-    const maxPartitionsErrorId = `${editorIdPrefix}-max-partitions-error`;
-    const partitionSelectId = `${editorIdPrefix}-partition-by-add`;
-
-    const selectedPartitionSet = new Set(selectedPartitionBy);
-    const eligiblePartitionColumns = tableColumns.filter(
-      (col) =>
-        col.name !== currentColumnName &&
-        !selectedPartitionSet.has(col.name) &&
-        (col.action === undefined || col.action === 'keep' || col.action === 'categorical'),
-    );
-
-    const handleAddPartitionColumn = (colName: string) => {
-      const trimmed = colName.trim();
-      if (!trimmed || selectedPartitionSet.has(trimmed)) return;
-      onChange({
-        ...params,
-        partition_by: [...selectedPartitionBy, trimmed],
-      });
-    };
-
-    const handleRemovePartitionColumn = (colName: string, index: number) => {
-      armPartitionRemovalFocus(index);
-      const remaining = selectedPartitionBy.filter((c) => c !== colName);
-      const next: TransformParams = { ...params };
-      if (remaining.length > 0) {
-        next.partition_by = remaining;
-      } else {
-        delete next.partition_by;
-      }
-      onChange(Object.keys(next).length > 0 ? next : null);
-    };
-
-    const showPartitionControls = tableColumns.length > 0 || selectedPartitionBy.length > 0;
-    const partitionRatio =
-      partitionSummary && partitionSummary.max_partitions > 0
-        ? partitionSummary.observed_partitions / partitionSummary.max_partitions
-        : 0;
-    const isNearPartitionCap = partitionSummary !== null && partitionRatio >= 0.8;
-    const partitionPercent = Math.min(100, Math.round(partitionRatio * 100));
-
     const dpEnabled = params?.differential_privacy === true;
     const dpSwitchId = `${editorIdPrefix}-dp-toggle`;
     const dpEpsilonErrorId = `${editorIdPrefix}-dp-epsilon-error`;
@@ -2728,72 +2704,19 @@ export function LeafTransformParamsEditor({
         </div>
 
         {showPartitionControls && (
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <label htmlFor={partitionSelectId} className={labelClass}>
-                Partition by
-              </label>
-              <span className="text-[10px] font-medium text-slate-500">Optional</span>
-            </div>
-
-            {selectedPartitionBy.length > 0 && (
-              <div
-                className="flex flex-wrap items-center gap-1.5"
-                role="list"
-                aria-label="Selected partition columns"
-              >
-                {selectedPartitionBy.map((colName, index) => (
-                  <span
-                    key={colName}
-                    role="listitem"
-                    className="inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-xs font-medium text-indigo-800"
-                  >
-                    <span className="font-mono text-[11px]">{colName}</span>
-                    {editable && (
-                      <button
-                        ref={getPartitionRemoveBtnRef(index)}
-                        type="button"
-                        onClick={() => handleRemovePartitionColumn(colName, index)}
-                        aria-label={`Remove partition column ${colName}`}
-                        className="ml-0.5 inline-flex h-4 w-4 items-center justify-center rounded text-indigo-600 hover:bg-indigo-100 hover:text-indigo-900 focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-indigo-500"
-                      >
-                        ×
-                      </button>
-                    )}
-                  </span>
-                ))}
-              </div>
-            )}
-
-            <Select
-              ref={partitionAddSelectRef}
-              id={partitionSelectId}
-              disabled={!editable || eligiblePartitionColumns.length === 0}
-              value=""
-              onChange={(e) => {
-                if (e.target.value) {
-                  handleAddPartitionColumn(e.target.value);
-                }
-              }}
-              className={selectClass}
-            >
-              <option value="">
-                {eligiblePartitionColumns.length > 0
-                  ? '+ Add column…'
-                  : 'No additional eligible columns'}
-              </option>
-              {eligiblePartitionColumns.map((col) => (
-                <option key={col.name} value={col.name}>
-                  {col.name}
-                  {col.action === undefined ? ' (hidden)' : ` (${col.action})`}
-                  {col.dataType ? ` · ${col.dataType}` : ''}
-                </option>
-              ))}
-            </Select>
-            <p className="text-[11px] text-slate-500 leading-snug">
-              Resamples within each unique tuple of sibling Keep, Categorical, or hidden columns.
-            </p>
-          </div>
+          <PartitionByField
+            selectedColumns={selectedPartitionBy}
+            tableColumns={tableColumns}
+            currentColumnName={currentColumnName}
+            editable={editable}
+            selectId={`${editorIdPrefix}-partition-by-add`}
+            labelClassName={labelClass}
+            selectClassName={selectClass}
+            showOptionalBadge
+            helperText="Resamples within each unique tuple of sibling Keep, Categorical, or hidden columns."
+            onAddColumn={handleAddPartitionColumn}
+            onRemoveColumn={handleRemovePartitionColumn}
+          />
         )}
 
         <div className={compact ? 'space-y-2' : 'grid grid-cols-1 gap-3 sm:grid-cols-2'}>
@@ -2858,122 +2781,21 @@ export function LeafTransformParamsEditor({
             )}
           </div>
 
-          <div>
-            <label className={labelClass}>
-              Max partitions
-              <TextInput
-                disabled={!editable}
-                invalid={Boolean(maxPartitionsError)}
-                aria-describedby={maxPartitionsError ? maxPartitionsErrorId : undefined}
-                type="number"
-                min={1}
-                max={10000}
-                placeholder="1024"
-                value={displayedMaxPartitions}
-                onChange={(e) => {
-                  const raw = e.target.value;
-                  setMaxPartitionsDraft({ source: fullDraftSourceKey, value: raw });
-                  const trimmed = raw.trim();
-                  if (!trimmed) {
-                    const next: TransformParams = { ...params };
-                    delete next.max_partitions;
-                    onChange(Object.keys(next).length > 0 ? next : null);
-                    return;
-                  }
-                  const parsed = parseIntegerDraft(trimmed);
-                  if (parsed !== null && parsed >= 1 && parsed <= 10000) {
-                    onChange({
-                      ...params,
-                      max_partitions: parsed,
-                    });
-                  }
-                }}
-                onBlur={() => {
-                  const trimmed = displayedMaxPartitions.trim();
-                  if (!trimmed) {
-                    setMaxPartitionsDraft(null);
-                    return;
-                  }
-                  const parsed = parseIntegerDraft(trimmed);
-                  if (parsed !== null && parsed >= 1 && parsed <= 10000) {
-                    setMaxPartitionsDraft(null);
-                    if (parsed !== params?.max_partitions) {
-                      onChange({
-                        ...params,
-                        max_partitions: parsed,
-                      });
-                    }
-                  }
-                }}
-                className={inputClass}
-              />
-            </label>
-            {maxPartitionsError && (
-              <p
-                id={maxPartitionsErrorId}
-                role="alert"
-                className="mt-1 text-[11px] font-medium text-rose-700"
-              >
-                {maxPartitionsError}
-              </p>
-            )}
-          </div>
+          <MaxPartitionsField
+            value={displayedMaxPartitions}
+            persistedValue={params?.max_partitions}
+            editable={editable}
+            errorId={`${editorIdPrefix}-max-partitions-error`}
+            labelClassName={labelClass}
+            inputClassName={inputClass}
+            onDraftChange={handleMaxPartitionsDraftChange}
+            onDraftClear={handleMaxPartitionsDraftClear}
+            onCommit={handleMaxPartitionsCommit}
+          />
         </div>
 
         {selectedPartitionBy.length > 0 && partitionSummary && (
-          <div
-            data-testid="partition-cardinality-preview"
-            className={`rounded-md border p-2.5 text-xs ${
-              isNearPartitionCap
-                ? 'border-amber-300 bg-amber-50/80 text-amber-950'
-                : 'border-slate-200 bg-slate-50 text-slate-800'
-            }`}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <span className="font-semibold text-[11px] tracking-tight">
-                Partition cardinality preview
-              </span>
-              <span
-                className={`rounded px-1.5 py-0.5 font-mono text-[11px] font-semibold tabular-nums ${
-                  isNearPartitionCap
-                    ? 'bg-amber-100 text-amber-900'
-                    : 'bg-slate-200/70 text-slate-700'
-                }`}
-              >
-                {partitionSummary.observed_partitions} / {partitionSummary.max_partitions}
-              </span>
-            </div>
-            <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
-              <div
-                className={`h-full rounded-full transition-all ${
-                  isNearPartitionCap ? 'bg-amber-500' : 'bg-indigo-500'
-                }`}
-                style={{ width: `${partitionPercent}%` }}
-              />
-            </div>
-            <dl className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 text-[11px]">
-              <div className="flex items-center justify-between gap-1">
-                <dt className="text-slate-500">Largest group</dt>
-                <dd className="font-mono font-medium tabular-nums">
-                  {partitionSummary.largest_group_size}{' '}
-                  {partitionSummary.largest_group_size === 1 ? 'row' : 'rows'}
-                </dd>
-              </div>
-              <div className="flex items-center justify-between gap-1">
-                <dt className="text-slate-500">Smallest group</dt>
-                <dd className="font-mono font-medium tabular-nums">
-                  {partitionSummary.smallest_group_size}{' '}
-                  {partitionSummary.smallest_group_size === 1 ? 'row' : 'rows'}
-                </dd>
-              </div>
-            </dl>
-            {isNearPartitionCap && (
-              <p className="mt-1.5 text-[11px] font-medium text-amber-900">
-                Approaching max_partitions cap — consider reducing partition columns or raising the
-                cap.
-              </p>
-            )}
-          </div>
+          <PartitionCardinalityPreview summary={partitionSummary} />
         )}
 
         <p className="text-[11px] text-slate-500 leading-snug">
@@ -2985,14 +2807,6 @@ export function LeafTransformParamsEditor({
 
   if (action === 'continuous') {
     const dpEnabled = Boolean(params?.differential_privacy);
-    const trimmedMaxPartitions = displayedMaxPartitions.trim();
-    const parsedMaxPartitions = parseIntegerDraft(displayedMaxPartitions);
-    const maxPartitionsError =
-      trimmedMaxPartitions !== '' &&
-      (parsedMaxPartitions === null || parsedMaxPartitions < 1 || parsedMaxPartitions > 10000)
-        ? 'Max partitions must be a whole number between 1 and 10000.'
-        : null;
-    const maxPartitionsErrorId = `${editorIdPrefix}-continuous-max-partitions-error`;
 
     const trimmedEpsilon = displayedContinuousEpsilon.trim();
     const parsedEpsilon = parseFiniteNumberDraft(displayedContinuousEpsilon);
@@ -3035,37 +2849,7 @@ export function LeafTransformParamsEditor({
       boundsError = 'Differential privacy requires finite min clip and max clip bounds.';
     }
     const boundsErrorId = `${editorIdPrefix}-continuous-bounds-error`;
-    const partitionSelectId = `${editorIdPrefix}-continuous-partition-by-add`;
     const dpSwitchId = `${editorIdPrefix}-continuous-dp-switch`;
-
-    const selectedPartitionSet = new Set(selectedPartitionBy);
-    const eligiblePartitionColumns = tableColumns.filter(
-      (col) =>
-        col.name !== currentColumnName &&
-        !selectedPartitionSet.has(col.name) &&
-        (col.action === undefined || col.action === 'keep' || col.action === 'categorical'),
-    );
-
-    const handleAddPartitionColumn = (colName: string) => {
-      const trimmed = colName.trim();
-      if (!trimmed || selectedPartitionSet.has(trimmed)) return;
-      onChange({
-        ...params,
-        partition_by: [...selectedPartitionBy, trimmed],
-      });
-    };
-
-    const handleRemovePartitionColumn = (colName: string, index: number) => {
-      armPartitionRemovalFocus(index);
-      const remaining = selectedPartitionBy.filter((c) => c !== colName);
-      const next: TransformParams = { ...params };
-      if (remaining.length > 0) {
-        next.partition_by = remaining;
-      } else {
-        delete next.partition_by;
-      }
-      onChange(Object.keys(next).length > 0 ? next : null);
-    };
 
     const handleToggleDp = () => {
       if (!editable) return;
@@ -3085,13 +2869,8 @@ export function LeafTransformParamsEditor({
       }
     };
 
-    const showPartitionControls = tableColumns.length > 0 || selectedPartitionBy.length > 0;
-    const partitionRatio =
-      continuousSummary && continuousSummary.max_partitions > 0
-        ? continuousSummary.observed_partitions / continuousSummary.max_partitions
-        : 0;
-    const isNearPartitionCap = continuousSummary !== null && partitionRatio >= 0.8;
-    const partitionPercent = Math.min(100, Math.round(partitionRatio * 100));
+    const { isNearCap: isNearPartitionCap, percent: partitionPercent } =
+      computePartitionCapMetrics(continuousSummary);
     const numberFormatter = new Intl.NumberFormat(undefined, {
       maximumFractionDigits: 2,
     });
@@ -3106,128 +2885,30 @@ export function LeafTransformParamsEditor({
 
         <div className={compact ? 'space-y-2' : 'grid grid-cols-1 gap-3 sm:grid-cols-[1fr_112px]'}>
           {showPartitionControls && (
-            <div className="space-y-1.5">
-              <label htmlFor={partitionSelectId} className={labelClass}>
-                Partition by
-              </label>
-
-              {selectedPartitionBy.length > 0 && (
-                <div
-                  className="flex flex-wrap items-center gap-1.5"
-                  role="list"
-                  aria-label="Selected partition columns"
-                >
-                  {selectedPartitionBy.map((colName, index) => (
-                    <span
-                      key={colName}
-                      role="listitem"
-                      className="inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-xs font-medium text-indigo-900"
-                    >
-                      <span className="font-mono text-[11px]">{colName}</span>
-                      {editable && (
-                        <button
-                          ref={getPartitionRemoveBtnRef(index)}
-                          type="button"
-                          onClick={() => handleRemovePartitionColumn(colName, index)}
-                          aria-label={`Remove partition column ${colName}`}
-                          className="ml-0.5 inline-flex h-4 w-4 items-center justify-center rounded text-indigo-700 hover:bg-indigo-100 hover:text-indigo-950 focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-indigo-500"
-                        >
-                          ×
-                        </button>
-                      )}
-                    </span>
-                  ))}
-                </div>
-              )}
-
-              <Select
-                ref={partitionAddSelectRef}
-                id={partitionSelectId}
-                disabled={!editable || eligiblePartitionColumns.length === 0}
-                value=""
-                onChange={(e) => {
-                  if (e.target.value) {
-                    handleAddPartitionColumn(e.target.value);
-                  }
-                }}
-                className={selectClass}
-              >
-                <option value="">
-                  {eligiblePartitionColumns.length > 0
-                    ? '+ Add column…'
-                    : 'No additional eligible columns'}
-                </option>
-                {eligiblePartitionColumns.map((col) => (
-                  <option key={col.name} value={col.name}>
-                    {col.name}
-                    {col.action === undefined ? ' (hidden)' : ` (${col.action})`}
-                    {col.dataType ? ` · ${col.dataType}` : ''}
-                  </option>
-                ))}
-              </Select>
-            </div>
+            <PartitionByField
+              selectedColumns={selectedPartitionBy}
+              tableColumns={tableColumns}
+              currentColumnName={currentColumnName}
+              editable={editable}
+              selectId={`${editorIdPrefix}-continuous-partition-by-add`}
+              labelClassName={labelClass}
+              selectClassName={selectClass}
+              onAddColumn={handleAddPartitionColumn}
+              onRemoveColumn={handleRemovePartitionColumn}
+            />
           )}
 
-          <div>
-            <label className={labelClass}>
-              Max partitions
-              <TextInput
-                disabled={!editable}
-                invalid={Boolean(maxPartitionsError)}
-                aria-describedby={maxPartitionsError ? maxPartitionsErrorId : undefined}
-                type="number"
-                min={1}
-                max={10000}
-                placeholder="1024"
-                value={displayedMaxPartitions}
-                onChange={(e) => {
-                  const raw = e.target.value;
-                  setMaxPartitionsDraft({ source: fullDraftSourceKey, value: raw });
-                  const trimmed = raw.trim();
-                  if (!trimmed) {
-                    const next: TransformParams = { ...params };
-                    delete next.max_partitions;
-                    onChange(Object.keys(next).length > 0 ? next : null);
-                    return;
-                  }
-                  const parsed = parseIntegerDraft(trimmed);
-                  if (parsed !== null && parsed >= 1 && parsed <= 10000) {
-                    onChange({
-                      ...params,
-                      max_partitions: parsed,
-                    });
-                  }
-                }}
-                onBlur={() => {
-                  const trimmed = displayedMaxPartitions.trim();
-                  if (!trimmed) {
-                    setMaxPartitionsDraft(null);
-                    return;
-                  }
-                  const parsed = parseIntegerDraft(trimmed);
-                  if (parsed !== null && parsed >= 1 && parsed <= 10000) {
-                    setMaxPartitionsDraft(null);
-                    if (parsed !== params?.max_partitions) {
-                      onChange({
-                        ...params,
-                        max_partitions: parsed,
-                      });
-                    }
-                  }
-                }}
-                className={`${inputClass} font-mono`}
-              />
-            </label>
-            {maxPartitionsError && (
-              <p
-                id={maxPartitionsErrorId}
-                role="alert"
-                className="mt-1 text-[11px] font-medium text-rose-700"
-              >
-                {maxPartitionsError}
-              </p>
-            )}
-          </div>
+          <MaxPartitionsField
+            value={displayedMaxPartitions}
+            persistedValue={params?.max_partitions}
+            editable={editable}
+            errorId={`${editorIdPrefix}-continuous-max-partitions-error`}
+            labelClassName={labelClass}
+            inputClassName={inputClass}
+            onDraftChange={handleMaxPartitionsDraftChange}
+            onDraftClear={handleMaxPartitionsDraftClear}
+            onCommit={handleMaxPartitionsCommit}
+          />
         </div>
 
         <div className="border-t border-slate-200 pt-3 space-y-3">
@@ -4100,83 +3781,6 @@ export function LeafTransformParamsEditor({
     const duplicateOrderConflict =
       parsedOrder !== null && chainStages.filter((s) => s.order === parsedOrder).length > 1;
 
-    const trimmedMaxPartitions = displayedMaxPartitions.trim();
-    const parsedMaxPartitions = parseIntegerDraft(displayedMaxPartitions);
-    const maxPartitionsError =
-      trimmedMaxPartitions !== '' &&
-      (parsedMaxPartitions === null || parsedMaxPartitions < 1 || parsedMaxPartitions > 10000)
-        ? 'Max partitions must be a whole number between 1 and 10000.'
-        : null;
-    const maxPartitionsErrorId = `${editorIdPrefix}-max-partitions-error`;
-    const partitionSelectId = `${editorIdPrefix}-partition-by-add`;
-
-    const selectedPartitionSet = new Set(selectedPartitionBy);
-    const tableColumnsByName = new Map(tableColumns.map((col) => [col.name, col]));
-    const eligiblePartitionColumns = tableColumns.filter(
-      (col) =>
-        !selectedPartitionSet.has(col.name) &&
-        getEventTimestampsPartitionColumnBlockReason({
-          columnName: col.name,
-          column: col,
-          currentColumnName,
-          environment,
-        }) === null,
-    );
-    const excludedPartitionColumnCount = tableColumns.filter(
-      (col) =>
-        col.name !== currentColumnName &&
-        !selectedPartitionSet.has(col.name) &&
-        getEventTimestampsPartitionColumnBlockReason({
-          columnName: col.name,
-          column: col,
-          currentColumnName,
-          environment,
-        }) !== null,
-    ).length;
-    const invalidSelectedPartitions = selectedPartitionBy
-      .map((colName) => ({
-        columnName: colName,
-        reason: getEventTimestampsPartitionColumnBlockReason({
-          columnName: colName,
-          column: tableColumnsByName.get(colName.trim()),
-          currentColumnName,
-          environment,
-        }),
-      }))
-      .filter((entry): entry is { columnName: string; reason: string } => entry.reason !== null);
-    const invalidPartitionReasonByName = new Map(
-      invalidSelectedPartitions.map((entry) => [entry.columnName, entry.reason]),
-    );
-
-    const handleAddPartitionColumn = (colName: string) => {
-      const trimmed = colName.trim();
-      if (!trimmed || selectedPartitionSet.has(trimmed)) return;
-      onChange({
-        ...params,
-        partition_by: [...selectedPartitionBy, trimmed],
-      });
-    };
-
-    const handleRemovePartitionColumn = (colName: string, index: number) => {
-      armPartitionRemovalFocus(index);
-      const remaining = selectedPartitionBy.filter((c) => c !== colName);
-      const next: TransformParams = { ...params };
-      if (remaining.length > 0) {
-        next.partition_by = remaining;
-      } else {
-        delete next.partition_by;
-      }
-      onChange(Object.keys(next).length > 0 ? next : null);
-    };
-
-    const showPartitionControls = tableColumns.length > 0 || selectedPartitionBy.length > 0;
-    const partitionRatio =
-      partitionSummary && partitionSummary.max_partitions > 0
-        ? partitionSummary.observed_partitions / partitionSummary.max_partitions
-        : 0;
-    const isNearPartitionCap = partitionSummary !== null && partitionRatio >= 0.8;
-    const partitionPercent = Math.min(100, Math.round(partitionRatio * 100));
-
     return (
       <div className={compact ? 'space-y-2' : 'space-y-3'}>
         {/* Sequence linking card */}
@@ -4377,214 +3981,68 @@ export function LeafTransformParamsEditor({
               <span className="text-[10px] font-medium text-slate-500">Optional</span>
             </div>
 
-            <div className="space-y-1.5">
-              <label htmlFor={partitionSelectId} className={labelClass}>
-                Partition by
-              </label>
+            <PartitionByField
+              selectedColumns={selectedPartitionBy}
+              tableColumns={tableColumns}
+              currentColumnName={currentColumnName}
+              editable={editable}
+              selectId={`${editorIdPrefix}-partition-by-add`}
+              labelClassName={labelClass}
+              selectClassName={selectClass}
+              getColumnBlockReason={(columnName, column) =>
+                getEventTimestampsPartitionColumnBlockReason({
+                  columnName,
+                  column,
+                  currentColumnName,
+                  environment,
+                })
+              }
+              formatOptionLabel={(col) =>
+                `${col.name}${col.action ? ` (${col.action})` : ''}${col.dataType ? ` · ${col.dataType}` : ''}`
+              }
+              errorTestId="event-timestamps-partition-by-error"
+              renderHint={(excludedPartitionColumnCount) =>
+                excludedPartitionColumnCount > 0 ? (
+                  <p
+                    data-testid="event-timestamps-partition-by-hint"
+                    className="text-[11px] text-slate-500"
+                  >
+                    Only included <code className="font-mono">keep</code> or{' '}
+                    <code className="font-mono">categorical</code> columns are eligible
+                    {environment === 'lower-env' ? (
+                      <>
+                        ; sensitive columns are excluded in{' '}
+                        <code className="font-mono">lower-env</code>
+                      </>
+                    ) : null}
+                    .
+                  </p>
+                ) : null
+              }
+              onAddColumn={handleAddPartitionColumn}
+              onRemoveColumn={handleRemovePartitionColumn}
+            />
 
-              {selectedPartitionBy.length > 0 && (
-                <div
-                  className="flex flex-wrap items-center gap-1.5"
-                  role="list"
-                  aria-label="Selected partition columns"
-                >
-                  {selectedPartitionBy.map((colName, index) => {
-                    const invalidReason = invalidPartitionReasonByName.get(colName) ?? null;
-                    return (
-                      <span
-                        key={colName}
-                        role="listitem"
-                        data-invalid={invalidReason ? 'true' : undefined}
-                        title={invalidReason ?? undefined}
-                        className={
-                          invalidReason
-                            ? 'inline-flex items-center gap-1 rounded-md border border-rose-300 bg-rose-50 px-2 py-0.5 text-xs font-medium text-rose-800'
-                            : 'inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-xs font-medium text-indigo-800'
-                        }
-                      >
-                        <span className="font-mono text-[11px]">{colName}</span>
-                        {editable && (
-                          <button
-                            ref={getPartitionRemoveBtnRef(index)}
-                            type="button"
-                            onClick={() => handleRemovePartitionColumn(colName, index)}
-                            aria-label={`Remove partition column ${colName}`}
-                            className={
-                              invalidReason
-                                ? 'ml-0.5 inline-flex h-4 w-4 items-center justify-center rounded text-rose-600 hover:bg-rose-100 hover:text-rose-900 focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-rose-500'
-                                : 'ml-0.5 inline-flex h-4 w-4 items-center justify-center rounded text-indigo-600 hover:bg-indigo-100 hover:text-indigo-900 focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-indigo-500'
-                            }
-                          >
-                            ×
-                          </button>
-                        )}
-                      </span>
-                    );
-                  })}
-                </div>
-              )}
-
-              {invalidSelectedPartitions.length > 0 && (
-                <div
-                  id={`${partitionSelectId}-error`}
-                  role="alert"
-                  data-testid="event-timestamps-partition-by-error"
-                  className="space-y-1 rounded-md border border-rose-200 bg-rose-50 px-2.5 py-2 text-[11px] font-medium text-rose-800"
-                >
-                  {invalidSelectedPartitions.map((entry) => (
-                    <p key={entry.columnName}>{entry.reason}</p>
-                  ))}
-                </div>
-              )}
-
-              <Select
-                ref={partitionAddSelectRef}
-                id={partitionSelectId}
-                disabled={!editable || eligiblePartitionColumns.length === 0}
-                aria-invalid={invalidSelectedPartitions.length > 0 || undefined}
-                aria-describedby={
-                  invalidSelectedPartitions.length > 0 ? `${partitionSelectId}-error` : undefined
-                }
-                value=""
-                onChange={(e) => {
-                  if (e.target.value) {
-                    handleAddPartitionColumn(e.target.value);
-                  }
-                }}
-                className={selectClass}
-              >
-                <option value="">
-                  {eligiblePartitionColumns.length > 0
-                    ? '+ Add column…'
-                    : 'No additional eligible columns'}
-                </option>
-                {eligiblePartitionColumns.map((col) => (
-                  <option key={col.name} value={col.name}>
-                    {col.name}
-                    {col.action ? ` (${col.action})` : ''}
-                    {col.dataType ? ` · ${col.dataType}` : ''}
-                  </option>
-                ))}
-              </Select>
-
-              {excludedPartitionColumnCount > 0 && (
-                <p
-                  data-testid="event-timestamps-partition-by-hint"
-                  className="text-[11px] text-slate-500"
-                >
-                  Only included <code className="font-mono">keep</code> or{' '}
-                  <code className="font-mono">categorical</code> columns are eligible
-                  {environment === 'lower-env' ? (
-                    <>
-                      ; sensitive columns are excluded in{' '}
-                      <code className="font-mono">lower-env</code>
-                    </>
-                  ) : null}
-                  .
-                </p>
-              )}
-            </div>
-
-            <div>
-              <label className={labelClass}>
-                Max partitions
-                <TextInput
-                  disabled={!editable}
-                  invalid={Boolean(maxPartitionsError)}
-                  aria-describedby={maxPartitionsError ? maxPartitionsErrorId : undefined}
-                  type="number"
-                  min={1}
-                  max={10000}
-                  placeholder="1000"
-                  value={displayedMaxPartitions}
-                  onChange={(e) => {
-                    const raw = e.target.value;
-                    setMaxPartitionsDraft({ source: fullDraftSourceKey, value: raw });
-                    const trimmed = raw.trim();
-                    if (!trimmed) {
-                      const next: TransformParams = { ...params };
-                      delete next.max_partitions;
-                      onChange(Object.keys(next).length > 0 ? next : null);
-                      return;
-                    }
-                    const parsed = parseIntegerDraft(trimmed);
-                    if (parsed !== null && parsed >= 1 && parsed <= 10000) {
-                      onChange({
-                        ...params,
-                        max_partitions: parsed,
-                      });
-                    }
-                  }}
-                  onBlur={() => {
-                    const trimmed = displayedMaxPartitions.trim();
-                    if (!trimmed) {
-                      setMaxPartitionsDraft(null);
-                      return;
-                    }
-                    const parsed = parseIntegerDraft(trimmed);
-                    if (parsed !== null && parsed >= 1 && parsed <= 10000) {
-                      setMaxPartitionsDraft(null);
-                      if (parsed !== params?.max_partitions) {
-                        onChange({
-                          ...params,
-                          max_partitions: parsed,
-                        });
-                      }
-                    }
-                  }}
-                  className={inputClass}
-                />
-              </label>
-              {maxPartitionsError && (
-                <p
-                  id={maxPartitionsErrorId}
-                  role="alert"
-                  className="mt-1 text-[11px] font-medium text-rose-700"
-                >
-                  {maxPartitionsError}
-                </p>
-              )}
-            </div>
+            <MaxPartitionsField
+              value={displayedMaxPartitions}
+              persistedValue={params?.max_partitions}
+              editable={editable}
+              errorId={`${editorIdPrefix}-max-partitions-error`}
+              labelClassName={labelClass}
+              inputClassName={inputClass}
+              onDraftChange={handleMaxPartitionsDraftChange}
+              onDraftClear={handleMaxPartitionsDraftClear}
+              onCommit={handleMaxPartitionsCommit}
+            />
 
             {selectedPartitionBy.length > 0 && partitionSummary && (
-              <div
-                data-testid="partition-cardinality-preview"
-                className={`rounded-md border p-2.5 text-xs ${
-                  isNearPartitionCap
-                    ? 'border-amber-300 bg-amber-50/80 text-amber-950'
-                    : 'border-slate-200 bg-white text-slate-800'
-                }`}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold text-[11px] tracking-tight">
-                    Observed partitions
-                  </span>
-                  <span
-                    className={`rounded px-1.5 py-0.5 font-mono text-[11px] font-semibold tabular-nums ${
-                      isNearPartitionCap
-                        ? 'bg-amber-100 text-amber-900'
-                        : 'bg-slate-100 text-slate-700'
-                    }`}
-                  >
-                    {partitionSummary.observed_partitions.toLocaleString()} /{' '}
-                    {partitionSummary.max_partitions.toLocaleString()}
-                  </span>
-                </div>
-                <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
-                  <div
-                    className={`h-full rounded-full transition-all ${
-                      isNearPartitionCap ? 'bg-amber-500' : 'bg-indigo-500'
-                    }`}
-                    style={{ width: `${partitionPercent}%` }}
-                  />
-                </div>
-                {isNearPartitionCap && (
-                  <p className="mt-1.5 text-[11px] font-medium text-amber-900">
-                    Approaching max_partitions cap — consider reducing partition columns or raising
-                    the cap.
-                  </p>
-                )}
-              </div>
+              <PartitionCardinalityPreview
+                summary={partitionSummary}
+                heading="Observed partitions"
+                localizedCounts
+                showGroupSizes={false}
+                surface="white"
+              />
             )}
           </section>
         )}

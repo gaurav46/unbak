@@ -663,7 +663,7 @@ export function ManagePipelineTagsModal({
   const editErrorId = useId();
   const newNameRef = useRef<HTMLInputElement | null>(null);
   const focusHandoff = useFocusHandoff([editingId, confirmDeleteId, tags.length]);
-  const { armRemovalFocus, getItemRef } = useListRemovalFocus({
+  const { armRemovalFocus, cancelRemovalFocus, getItemRef } = useListRemovalFocus({
     itemCount: tags.length,
     fallbackRef: newNameRef,
     fallbackToMainContent: false,
@@ -671,6 +671,7 @@ export function ManagePipelineTagsModal({
 
   const handleClose = () => {
     focusHandoff.cancelFocus();
+    cancelRemovalFocus();
     setEditingId(null);
     setConfirmDeleteId(null);
     setDeletingTagId(null);
@@ -760,17 +761,18 @@ export function ManagePipelineTagsModal({
     );
   };
 
+  const activeConfirmDeleteId = tags.some((t) => t.id === confirmDeleteId) ? confirmDeleteId : null;
+  const activeDeletingTagId = tags.some((t) => t.id === deletingTagId) ? deletingTagId : null;
+
   const handleConfirmDelete = (tag: PipelineTag, index: number) => {
     const { id: tagId, name: tagName } = tag;
-    if (deletingTagId === tagId) return;
+    if (activeDeletingTagId === tagId) return;
     setDeleteError(null);
     setStatusMessage(null);
     armRemovalFocus(index);
     setDeletingTagId(tagId);
     deleteTag.mutate(tagId, {
       onSuccess: () => {
-        setDeletingTagId((prev) => (prev === tagId ? null : prev));
-        setConfirmDeleteId((prev) => (prev === tagId ? null : prev));
         if (editingId === tagId) {
           setEditingId(null);
           setEditError(null);
@@ -778,7 +780,8 @@ export function ManagePipelineTagsModal({
         setStatusMessage(`Tag "${tagName}" deleted.`);
       },
       onError: (err) => {
-        setDeletingTagId(null);
+        cancelRemovalFocus();
+        setDeletingTagId((prev) => (prev === tagId ? null : prev));
         setDeleteError(errorMessage(err));
         setStatusMessage(null);
       },
@@ -890,8 +893,8 @@ export function ManagePipelineTagsModal({
             {tags.map((tag, index) => {
               const count = usageCounts.get(tag.id) ?? 0;
               const isEditing = editingId === tag.id;
-              const isConfirmingDelete = confirmDeleteId === tag.id;
-              const isDeletingTag = deleteTag.isPending || deletingTagId === tag.id;
+              const isConfirmingDelete = activeConfirmDeleteId === tag.id;
+              const isDeletingTag = deleteTag.isPending || activeDeletingTagId === tag.id;
               const editBtnHandoffRef = focusHandoff.register(`edit-btn:${tag.id}`);
               const itemRemovalRef = getItemRef(index);
               return (
