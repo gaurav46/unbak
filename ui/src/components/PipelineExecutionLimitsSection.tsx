@@ -1,4 +1,4 @@
-import { TriangleExclamationPoint } from 'lucide-react';
+import { RefreshCw, TriangleExclamationPoint } from 'lucide-react';
 import type { Pipeline } from '../api/types';
 import {
   BYTES_PER_MIB,
@@ -7,7 +7,7 @@ import {
   getMemoryBudgetClampState,
   type OnlineWorkerMemorySummary,
 } from '../lib/workerMemory';
-import { TextInput } from './FormControls';
+import { OutlinedButton, TextInput } from './FormControls';
 
 export interface ExecutionLimitsDraft {
   maxConcurrentInput: string;
@@ -43,6 +43,10 @@ function formatExecutionTimeoutCompact(secs: number): string {
   return `${secs / 60}m`;
 }
 
+function runTimeoutSecsToMinsInput(runTimeoutSecs: number | null | undefined): string {
+  return runTimeoutSecs != null ? String(Math.max(1, Math.round(runTimeoutSecs / 60))) : '';
+}
+
 export function createExecutionLimitsDraft(
   pipeline: Pick<
     Pipeline,
@@ -67,10 +71,7 @@ export function createExecutionLimitsDraft(
       pipeline.memory_limit_bytes != null
         ? String(bytesToPipelineMemoryMib(pipeline.memory_limit_bytes))
         : '',
-    runTimeoutMinsInput:
-      pipeline.run_timeout_secs != null
-        ? String(Math.max(1, Math.round(pipeline.run_timeout_secs / 60)))
-        : '',
+    runTimeoutMinsInput: runTimeoutSecsToMinsInput(pipeline.run_timeout_secs),
     partitionTimeoutSecsInput:
       pipeline.partition_timeout_secs != null ? String(pipeline.partition_timeout_secs) : '',
   };
@@ -105,11 +106,13 @@ export function formatExecutionLimitsPreview(
 export function validateExecutionLimitsDraft(
   draft: ExecutionLimitsDraft,
   initialMemoryLimitBytes: number | null,
+  initialRunTimeoutSecs: number | null = null,
 ): ExecutionLimitsValidation {
   const initialMemoryBudgetMibInput =
     initialMemoryLimitBytes != null
       ? String(bytesToPipelineMemoryMib(initialMemoryLimitBytes))
       : '';
+  const initialRunTimeoutMinsInput = runTimeoutSecsToMinsInput(initialRunTimeoutSecs);
 
   const trimmedMaxConcurrent = draft.maxConcurrentInput.trim();
   const parsedMaxConcurrent =
@@ -144,11 +147,13 @@ export function validateExecutionLimitsDraft(
         ? Number.parseInt(trimmedRunTimeoutMins, 10)
         : Number.NaN;
   const parsedRunTimeoutSecs =
-    parsedRunTimeoutMins === null
-      ? null
-      : Number.isInteger(parsedRunTimeoutMins)
-        ? parsedRunTimeoutMins * 60
-        : Number.NaN;
+    trimmedRunTimeoutMins === initialRunTimeoutMinsInput
+      ? initialRunTimeoutSecs
+      : parsedRunTimeoutMins === null
+        ? null
+        : Number.isInteger(parsedRunTimeoutMins)
+          ? parsedRunTimeoutMins * 60
+          : Number.NaN;
 
   const trimmedPartitionTimeoutSecs = draft.partitionTimeoutSecsInput.trim();
   const parsedPartitionTimeoutSecs =
@@ -228,6 +233,8 @@ export interface PipelineExecutionLimitsSectionProps {
   draft: ExecutionLimitsDraft;
   validation: ExecutionLimitsValidation;
   workerMemory: OnlineWorkerMemorySummary;
+  onRetryWorkerMemory?: () => void;
+  isRetryingWorkerMemory?: boolean;
   errorSummaryId?: string;
   disabled?: boolean;
   onChange: (patch: Partial<ExecutionLimitsDraft>) => void;
@@ -240,6 +247,8 @@ export function PipelineExecutionLimitsSection({
   draft,
   validation,
   workerMemory,
+  onRetryWorkerMemory,
+  isRetryingWorkerMemory = false,
   errorSummaryId,
   disabled = false,
   onChange,
@@ -321,14 +330,60 @@ export function PipelineExecutionLimitsSection({
           </label>
 
           <div className="sm:col-span-2 space-y-1.5">
-            <p
-              id={memoryBudgetHintId}
-              data-testid={`${idPrefix}-memory-ceiling-telemetry`}
-              className="text-[11px] text-slate-500"
-            >
-              {workerMemory.telemetryLabel}
-            </p>
-            {showClampWarning && (
+            {workerMemory.telemetryStatus === 'error' ? (
+              <div
+                id={memoryBudgetHintId}
+                role="status"
+                data-testid={`${idPrefix}-memory-ceiling-telemetry`}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-900 leading-snug"
+              >
+                <div className="flex items-start gap-2 min-w-0 flex-1">
+                  <TriangleExclamationPoint
+                    className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600"
+                    aria-hidden="true"
+                  />
+                  <span>{workerMemory.telemetryLabel}</span>
+                </div>
+                {onRetryWorkerMemory && (
+                  <OutlinedButton
+                    tone="warning"
+                    size="sm"
+                    data-testid={`${idPrefix}-memory-telemetry-retry`}
+                    aria-disabled={isRetryingWorkerMemory || undefined}
+                    aria-busy={isRetryingWorkerMemory || undefined}
+                    onClick={() => {
+                      if (isRetryingWorkerMemory) return;
+                      onRetryWorkerMemory();
+                    }}
+                    className="shrink-0"
+                  >
+                    <RefreshCw
+                      className={`h-3 w-3 ${isRetryingWorkerMemory ? 'animate-spin' : ''}`}
+                      aria-hidden="true"
+                    />
+                    <span>{isRetryingWorkerMemory ? 'Retrying…' : 'Retry'}</span>
+                  </OutlinedButton>
+                )}
+              </div>
+            ) : workerMemory.telemetryStatus === 'loading' ? (
+              <p
+                id={memoryBudgetHintId}
+                role="status"
+                data-testid={`${idPrefix}-memory-ceiling-telemetry`}
+                className="text-[11px] text-slate-500"
+              >
+                {workerMemory.telemetryLabel}
+              </p>
+            ) : (
+              <p
+                id={memoryBudgetHintId}
+                data-testid={`${idPrefix}-memory-ceiling-telemetry`}
+                className="text-[11px] text-slate-500"
+              >
+                {workerMemory.telemetryLabel}
+              </p>
+            )}
+            {workerMemory.telemetryStatus === 'ready' && showClampWarning && (
               <div
                 id={memoryClampWarnId}
                 role="status"
