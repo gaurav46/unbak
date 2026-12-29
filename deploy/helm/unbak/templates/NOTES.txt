@@ -75,8 +75,9 @@ unbak {{ .Chart.AppVersion }} has been deployed to namespace "{{ .Release.Namesp
      Supported CLI flags (14): --server-url, --worker-id, --username + --password-file (or --token-file),
      --memory-limit-bytes, --poll-interval-ms (all wired by the chart), optional
      --allow-private-probe-networks (wired when `probes.allowPrivateNetworks=true`, default false),
-     --max-memory-limit-bytes, --heartbeat-interval-ms, and --metrics-bind (falls back to
-     UNBAK_METRICS_BIND; supported by the binary, not yet wired by the chart), plus optional
+     --max-memory-limit-bytes (falls back to UNBAK_WORKER_MAX_MEMORY_LIMIT_BYTES),
+     --heartbeat-interval-ms, and --metrics-bind (falls back to UNBAK_METRICS_BIND; supported by the
+     binary, not yet wired by the chart), plus optional
      fail-closed --allowed-backup-dir, --kek-file (falls back to UNBAK_KEK_FILE), and dev-only
      --allow-loopback-probes (intentionally not wired by the chart; local mssql-bak backup reads fail
      closed if --allowed-backup-dir is omitted).
@@ -91,10 +92,13 @@ unbak {{ .Chart.AppVersion }} has been deployed to namespace "{{ .Release.Namesp
      InMemoryStore and whenever DATABASE_URL or UNBAK_DB_MAX_CONNECTIONS is set and ignored.
      unbak-worker reads RUST_LOG (defaults to unbak_worker=info,warn when unset), UNBAK_KEK_FILE
      (fallback when --kek-file is omitted, used to unwrap KEK-protected credentials during worker-side
-     probes), and UNBAK_METRICS_BIND (fallback socket address for the dedicated worker Prometheus
-     /metrics listener when --metrics-bind is omitted). Every other injected variable
-     (DATABASE_URL, other UNBAK_* incl. UNBAK_METRICS_ENABLED, and OTEL_EXPORTER_OTLP_ENDPOINT;
-     UNBAK_WORKER_ID is only substituted by Kubernetes into --worker-id) is ignored.
+     probes), UNBAK_WORKER_MAX_MEMORY_LIMIT_BYTES (fallback when --max-memory-limit-bytes is
+     omitted; blank values are treated as unset, while non-UTF-8, unparseable, or out-of-range
+     values fail closed at startup), and UNBAK_METRICS_BIND (fallback socket address for the
+     dedicated worker Prometheus /metrics listener when --metrics-bind is omitted). Every other
+     injected variable (DATABASE_URL, other UNBAK_* incl. UNBAK_METRICS_ENABLED, and
+     OTEL_EXPORTER_OTLP_ENDPOINT; UNBAK_WORKER_ID is only substituted by Kubernetes into
+     --worker-id) is ignored.
    - Shutdown signals: unbak-server handles only SIGINT (ctrl_c()), so server pods wait until
      terminationGracePeriodSeconds before SIGKILL on Kubernetes SIGTERM. unbak-worker handles both
      SIGINT and Unix SIGTERM for graceful shutdown.

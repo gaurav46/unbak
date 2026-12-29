@@ -254,7 +254,7 @@ It logs `starting lease loop` and polls until you press Ctrl-C (`SIGINT`) or sen
 Worker flags: `--server-url`, `--worker-id`, authentication via either `--token-file` or paired
 `--username` + `--password-file` (exchanges credentials via `POST /api/auth/login` and
 re-authenticates automatically on HTTP 401; mutually exclusive with `--token-file`),
-`--memory-limit-bytes` (the worker's `ByteBudget`), `--max-memory-limit-bytes` (optional hard ceiling for per-pipeline memory overrides), `--poll-interval-ms` (default 500; how often an
+`--memory-limit-bytes` (the worker's `ByteBudget`), `--max-memory-limit-bytes` (optional hard ceiling for per-pipeline memory overrides; falls back to `UNBAK_WORKER_MAX_MEMORY_LIMIT_BYTES` when unset, treating blank values as unset and failing closed on non-UTF-8, unparseable, or out-of-range values outside `--memory-limit-bytes` through `MAX_BUDGET_CAPACITY`), `--poll-interval-ms` (default 500; how often an
 idle worker polls), `--heartbeat-interval-ms` (optional partition lease heartbeat interval in
 milliseconds; must be > 0 and at most half the lease TTL), `--allowed-backup-dir` (allowed root
 directory for local `mssql-bak` backup files; fails closed if omitted), `--kek-file` (KEK file path
@@ -263,8 +263,11 @@ when unset), `--allow-private-probe-networks` (allows worker-side probes to reac
 and IPv6 ULA private networks while keeping loopback, link-local, and cloud metadata addresses
 blocked), and `--allow-loopback-probes` (dev-only: allows worker-side probes to reach `127.0.0.0/8`,
 `::1`, and `localhost` when running natively against local services; pair with
-`unbak-server --probe-allow-loopback` and never enable in production). `unbak-worker` defaults logging to `unbak_worker=info,warn`
-(overridable via `RUST_LOG`). Workers never open an inbound port. The
+`unbak-server --probe-allow-loopback` and never enable in production), and `--metrics-bind`
+(optional dedicated Prometheus `/metrics` listener; falls back to `UNBAK_METRICS_BIND` and disabled
+by default). `unbak-worker` defaults logging to `unbak_worker=info,warn`
+(overridable via `RUST_LOG`). Unless `--metrics-bind` / `UNBAK_METRICS_BIND` is set, workers do not
+open an inbound port. The
 standalone binary's partition handler is still a no-op (it acknowledges leased partitions without
 writing data); the real decode → de-id → sink path is exercised by the end-to-end tests in
 `crates/unbak-worker/tests/`.
