@@ -232,6 +232,7 @@ async fn run_benchmark() {
                 .iter()
                 .map(|c| PolicyColumnRule {
                     column: c.clone(),
+                    output_name: None,
                     classification: Some(ClassificationLabel::Public),
                     action: ColumnAction::Keep,
                     entity_type: None,

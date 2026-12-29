@@ -4144,6 +4144,7 @@ mod tests {
                             entity_key_column: None,
                             columns: vec![PolicyColumnRule {
                                 column: "id".to_owned(),
+                                output_name: None,
                                 classification: Some(ClassificationLabel::Public),
                                 action: ColumnAction::Keep,
                                 entity_type: None,
@@ -4294,6 +4295,7 @@ mod tests {
                 entity_key_column: None,
                 columns: vec![PolicyColumnRule {
                     column: "id".to_owned(),
+                    output_name: None,
                     classification: Some(ClassificationLabel::Public),
                     action: ColumnAction::Keep,
                     entity_type: None,

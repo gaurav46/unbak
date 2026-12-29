@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -21,6 +22,7 @@ import {
   Search,
   SlidersHorizontal,
   TriangleExclamationPoint,
+  X,
 } from 'lucide-react';
 import type {
   ClassificationLabel,
@@ -143,6 +145,7 @@ export function computePolicyColumnRowHeight(
   environment: PolicyEnvironment,
   col: PolicyColumnRule | undefined,
   fkInheritance: ColumnFkInheritanceDto | undefined,
+  hasOutputNameConflict = false,
 ): number {
   if (!col) return estimateRowHeight;
   const fkStatus = fkInheritance?.status;
@@ -162,13 +165,15 @@ export function computePolicyColumnRowHeight(
       col.transform_params,
     );
 
+  let base = estimateRowHeight;
   if (hasFkBadge) {
-    if (isForbidden) return Math.max(estimateRowHeight, 96);
-    if (hasLowerEnvGuardrail) return Math.max(estimateRowHeight, 80);
-    return Math.max(estimateRowHeight, 72);
+    if (isForbidden) base = Math.max(base, 96);
+    else if (hasLowerEnvGuardrail) base = Math.max(base, 80);
+    else base = Math.max(base, 72);
+  } else if (hasLowerEnvGuardrail) {
+    base = isForbidden ? Math.max(base, 84) : Math.max(base, 68);
   }
-  if (!hasLowerEnvGuardrail) return estimateRowHeight;
-  return isForbidden ? Math.max(estimateRowHeight, 84) : Math.max(estimateRowHeight, 68);
+  return hasOutputNameConflict ? Math.max(base, 72) : base;
 }
 
 export function defaultColumnAction(
@@ -318,6 +323,7 @@ export interface PolicyColumnGridRow {
   similarity?: RowSimilarityInfo;
   fkInheritance?: ColumnFkInheritanceDto;
   keyRole?: ColumnKeyRole;
+  outputNameConflict?: string;
 }
 
 interface PolicyColumnGridProps {
@@ -370,26 +376,162 @@ interface PolicyColumnGridProps {
 const GRID_LAYOUTS = {
   single: {
     preview: {
-      minWidthClass: 'min-w-[854px]',
-      gridColsClass: 'grid-cols-[36px_48px_minmax(130px,1fr)_48px_136px_220px_148px_64px]',
+      minWidthClass: 'min-w-[1022px]',
+      gridColsClass: 'grid-cols-[36px_48px_minmax(130px,1fr)_168px_48px_136px_220px_148px_64px]',
     },
     plain: {
-      minWidthClass: 'min-w-[790px]',
-      gridColsClass: 'grid-cols-[36px_48px_minmax(130px,1fr)_48px_136px_220px_148px]',
+      minWidthClass: 'min-w-[958px]',
+      gridColsClass: 'grid-cols-[36px_48px_minmax(130px,1fr)_168px_48px_136px_220px_148px]',
     },
   },
   crossTable: {
     preview: {
-      minWidthClass: 'min-w-[1064px]',
+      minWidthClass: 'min-w-[1220px]',
       gridColsClass:
-        'grid-cols-[36px_48px_148px_minmax(116px,1fr)_48px_128px_204px_128px_120px_64px]',
+        'grid-cols-[36px_48px_148px_minmax(116px,1fr)_156px_48px_128px_204px_128px_120px_64px]',
     },
     plain: {
-      minWidthClass: 'min-w-[1000px]',
-      gridColsClass: 'grid-cols-[36px_48px_148px_minmax(116px,1fr)_48px_128px_204px_128px_120px]',
+      minWidthClass: 'min-w-[1156px]',
+      gridColsClass:
+        'grid-cols-[36px_48px_148px_minmax(116px,1fr)_156px_48px_128px_204px_128px_120px]',
     },
   },
 } as const;
+
+const OUTPUT_COLUMN_NAME_REGEX = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const MAX_OUTPUT_COLUMN_NAME_LEN = 128;
+const RESERVED_OUTPUT_COLUMN_PREFIX = '_unbak_';
+
+function validateOutputColumnNameFormat(trimmed: string): string | undefined {
+  if (!trimmed) return undefined;
+  if (trimmed.length > MAX_OUTPUT_COLUMN_NAME_LEN) {
+    return `Must be at most ${MAX_OUTPUT_COLUMN_NAME_LEN} characters`;
+  }
+  if (!OUTPUT_COLUMN_NAME_REGEX.test(trimmed)) {
+    return 'Use ASCII letters, digits, or _ (start with letter or _)';
+  }
+  if (trimmed.toLowerCase().startsWith(RESERVED_OUTPUT_COLUMN_PREFIX)) {
+    return 'Cannot start with reserved prefix _unbak_';
+  }
+  return undefined;
+}
+
+interface OutputNameCellProps {
+  tableKey: string;
+  sourceName: string;
+  ariaLabelName: string;
+  outputName: string | null | undefined;
+  allowed: boolean;
+  editable: boolean;
+  readOnlyTitle?: string;
+  conflictMessage?: string;
+  onChangeOutputName: (nextOutputName: string | undefined) => void;
+}
+
+function OutputNameCell({
+  tableKey,
+  sourceName,
+  ariaLabelName,
+  outputName,
+  allowed,
+  editable,
+  readOnlyTitle,
+  conflictMessage,
+  onChangeOutputName,
+}: OutputNameCellProps) {
+  const errorId = useId();
+  const normalizedProp = outputName?.trim() ?? '';
+  const propValue = normalizedProp && normalizedProp !== sourceName ? normalizedProp : '';
+  const [draft, setDraft] = useState(propValue);
+  const [focused, setFocused] = useState(false);
+
+  const displayedValue = focused ? draft : propValue;
+  const trimmedDisplayed = displayedValue.trim();
+  const isRenamed = trimmedDisplayed.length > 0 && trimmedDisplayed !== sourceName;
+  const formatError = isRenamed ? validateOutputColumnNameFormat(trimmedDisplayed) : undefined;
+  const errorMessage = formatError ?? conflictMessage;
+
+  if (!allowed) {
+    return (
+      <input
+        type="text"
+        disabled
+        value={sourceName}
+        aria-label={`Output name for ${ariaLabelName}`}
+        className="w-full h-7 px-2 rounded-md border border-slate-200 bg-slate-100 font-mono text-[11px] text-slate-400 cursor-not-allowed"
+      />
+    );
+  }
+
+  return (
+    <div className="min-w-0 flex flex-col gap-0.5">
+      <div className="relative">
+        <input
+          type="text"
+          value={displayedValue}
+          placeholder={sourceName}
+          disabled={!editable}
+          aria-label={`Output name for ${ariaLabelName}`}
+          aria-invalid={errorMessage ? true : undefined}
+          aria-describedby={errorMessage ? errorId : undefined}
+          title={errorMessage ?? (!editable ? readOnlyTitle : undefined)}
+          onFocus={() => {
+            setDraft(propValue);
+            setFocused(true);
+          }}
+          onBlur={() => {
+            setFocused(false);
+            setDraft(propValue);
+          }}
+          onChange={(e) => {
+            const raw = e.target.value;
+            setDraft(raw);
+            const trimmed = raw.trim();
+            const next = !trimmed || trimmed === sourceName ? undefined : trimmed;
+            onChangeOutputName(next);
+          }}
+          className={`w-full h-7 rounded-md border pl-2 ${
+            editable && isRenamed ? 'pr-6' : 'pr-2'
+          } font-mono text-[11px] transition-colors focus:outline-hidden focus:ring-2 ${
+            errorMessage
+              ? 'border-rose-600 bg-rose-50/70 text-rose-950 focus:border-rose-600 focus:ring-rose-600/20'
+              : !editable
+                ? 'border-slate-200 bg-slate-50 text-slate-600 placeholder:text-slate-400 cursor-not-allowed'
+                : isRenamed
+                  ? 'border-primary bg-indigo-50/40 text-slate-900 focus:border-primary focus:ring-indigo-500/25'
+                  : 'border-outline bg-white text-slate-900 placeholder:text-placeholder placeholder:opacity-100 focus:border-primary focus:ring-indigo-500/25'
+          }`}
+        />
+        {editable && isRenamed && (
+          <button
+            type="button"
+            aria-label={`Reset output name for ${ariaLabelName}`}
+            title="Reset output name"
+            onClick={() => {
+              setDraft('');
+              onChangeOutputName(undefined);
+            }}
+            className="absolute right-1 top-1/2 -translate-y-1/2 inline-flex h-5 w-5 items-center justify-center rounded text-slate-400 hover:bg-slate-200/60 hover:text-slate-700"
+          >
+            <X className="h-3 w-3" aria-hidden="true" />
+          </button>
+        )}
+      </div>
+      {errorMessage && (
+        <span
+          id={errorId}
+          role="alert"
+          data-testid={`output-name-conflict-${tableKey}-${sourceName}`}
+          className="inline-flex items-center gap-1 text-[10px] font-medium leading-tight text-rose-700 truncate"
+          title={errorMessage}
+        >
+          <TriangleExclamationPoint className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+          <span className="truncate">{errorMessage}</span>
+        </span>
+      )}
+    </div>
+  );
+}
 
 interface ActiveCommentPopoverState {
   rowKey: string;
@@ -684,18 +826,69 @@ export function PolicyColumnGrid({
     [onPatchColumn],
   );
 
+  const rowHeightDependency =
+    rowHeightDataKey !== undefined ? rowHeightDataKey : (getRowRule ?? getRow);
+
+  const visibleDuplicateOutputNames = useMemo(() => {
+    const counts = new Map<string, number>();
+    const rowResolved = new Map<string, string>();
+    for (let i = 0; i < rowCount; i += 1) {
+      const row = getRow(i);
+      if (!row || !row.rule || row.rule.action === 'drop') continue;
+      const trimmed = row.rule.output_name?.trim();
+      const resolved = trimmed && trimmed.length > 0 ? trimmed : row.name;
+      const key = `${row.tableKey}\0${resolved.toLowerCase()}`;
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+      rowResolved.set(row.rowKey, resolved);
+    }
+    const conflicts = new Map<string, string>();
+    for (let i = 0; i < rowCount; i += 1) {
+      const row = getRow(i);
+      if (!row) continue;
+      const resolved = rowResolved.get(row.rowKey);
+      if (!resolved) continue;
+      if ((counts.get(`${row.tableKey}\0${resolved.toLowerCase()}`) ?? 0) > 1) {
+        conflicts.set(row.rowKey, `Duplicate output name "${resolved}"`);
+      }
+    }
+    return conflicts;
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- intentionally keyed on rowHeightDependency so unrelated parent renders with fresh inline getRow closures do not rescan all rows.
+  }, [rowCount, rowHeightDependency]);
+
   const getRowHeight = useCallback(
     (index: number): number => {
       const row = getRowRule ? undefined : getRow(index);
       const col = getRowRule ? getRowRule(index) : row?.rule;
       const fkInheritance = getRowFkInheritance ? getRowFkInheritance(index) : row?.fkInheritance;
-      return computePolicyColumnRowHeight(estimateRowHeight, environment, col, fkInheritance);
+      const hasFormatError = Boolean(
+        col &&
+        col.action !== 'drop' &&
+        col.output_name &&
+        validateOutputColumnNameFormat(col.output_name.trim()),
+      );
+      const hasConflict = Boolean(
+        hasFormatError ||
+        row?.outputNameConflict ||
+        (row && visibleDuplicateOutputNames.has(row.rowKey)),
+      );
+      return computePolicyColumnRowHeight(
+        estimateRowHeight,
+        environment,
+        col,
+        fkInheritance,
+        hasConflict,
+      );
     },
-    [environment, estimateRowHeight, getRow, getRowFkInheritance, getRowRule],
+    [
+      environment,
+      estimateRowHeight,
+      getRow,
+      getRowFkInheritance,
+      getRowRule,
+      visibleDuplicateOutputNames,
+    ],
   );
 
-  const rowHeightDependency =
-    rowHeightDataKey !== undefined ? rowHeightDataKey : (getRowRule ?? getRow);
   const rowHeightSignature = useMemo(() => {
     const baseSignature = `${environment}:${estimateRowHeight}:${rowCount}`;
     const parts: string[] = [];
@@ -705,19 +898,30 @@ export function PolicyColumnGrid({
       if (!col) continue;
       const fkInheritance = getRowFkInheritance ? getRowFkInheritance(i) : row?.fkInheritance;
       const fkStatus = fkInheritance?.status;
+      const hasFormatError = Boolean(
+        col.action !== 'drop' &&
+        col.output_name &&
+        validateOutputColumnNameFormat(col.output_name.trim()),
+      );
+      const hasConflict = Boolean(
+        hasFormatError ||
+        row?.outputNameConflict ||
+        (row && visibleDuplicateOutputNames.has(row.rowKey)),
+      );
       const height = computePolicyColumnRowHeight(
         estimateRowHeight,
         environment,
         col,
         fkInheritance,
+        hasConflict,
       );
-      if (fkStatus || height !== estimateRowHeight) {
-        parts.push(`${i}:${fkStatus ?? ''}:${height}`);
+      if (fkStatus || hasConflict || height !== estimateRowHeight) {
+        parts.push(`${i}:${fkStatus ?? ''}:${hasConflict ? '1' : '0'}:${height}`);
       }
     }
     return `${baseSignature}:${parts.join(',')}`;
     // eslint-disable-next-line react-hooks/exhaustive-deps -- intentionally keyed on rowHeightDataKey when provided so unrelated parent renders with fresh inline getRow/getRowRule closures do not rescan all rows.
-  }, [environment, estimateRowHeight, rowCount, rowHeightDependency]);
+  }, [environment, estimateRowHeight, rowCount, rowHeightDependency, visibleDuplicateOutputNames]);
 
   // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative accessors; React Compiler is not enabled.
   const rowVirtualizer = useVirtualizer({
@@ -744,7 +948,8 @@ export function PolicyColumnGrid({
 
   const tableColIndex = 3;
   const columnColIndex = hasTableColumn ? 4 : 3;
-  const notesColIndex = columnColIndex + 1;
+  const outputNameColIndex = columnColIndex + 1;
+  const notesColIndex = outputNameColIndex + 1;
   const classificationColIndex = notesColIndex + 1;
   const actionColIndex = classificationColIndex + 1;
   const keyNameColIndex = actionColIndex + 1;
@@ -826,6 +1031,9 @@ export function PolicyColumnGrid({
               <div role="columnheader" aria-colindex={columnColIndex}>
                 Column
               </div>
+              <div role="columnheader" aria-colindex={outputNameColIndex}>
+                Output name
+              </div>
               <div role="columnheader" aria-colindex={notesColIndex} className="text-center">
                 Notes
               </div>
@@ -886,7 +1094,10 @@ export function PolicyColumnGrid({
                   similarity,
                   fkInheritance,
                   keyRole,
+                  outputNameConflict,
                 } = row;
+                const resolvedOutputNameConflict =
+                  outputNameConflict ?? visibleDuplicateOutputNames.get(rowKey);
                 const isRowPreserved = Boolean(tablePreserved);
                 const isFkInherited = Boolean(col && fkInheritance?.status === 'inherited');
                 const isFkOverridden = Boolean(col && fkInheritance?.status === 'overridden');
@@ -1110,6 +1321,21 @@ export function PolicyColumnGrid({
                           </span>
                         </div>
                       )}
+                    </div>
+                    <div role="cell" aria-colindex={outputNameColIndex} className="pr-2 min-w-0">
+                      <OutputNameCell
+                        tableKey={tKey}
+                        sourceName={name}
+                        ariaLabelName={ariaLabelName}
+                        outputName={col?.output_name}
+                        allowed={Boolean(col && col.action !== 'drop')}
+                        editable={rowEditable}
+                        readOnlyTitle={preservedControlTitle ?? 'Policy version is read-only.'}
+                        conflictMessage={resolvedOutputNameConflict}
+                        onChangeOutputName={(nextOutputName) =>
+                          onPatchColumn(tKey, name, { output_name: nextOutputName })
+                        }
+                      />
                     </div>
                     <div
                       role="cell"

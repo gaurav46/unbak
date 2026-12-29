@@ -14,6 +14,10 @@ pub const LOGICAL_TYPE_METADATA_KEY: &str = "unbak.logical_type";
 /// Metadata tag value stored under [`LOGICAL_TYPE_METADATA_KEY`] for [`LogicalType::Uuid`].
 pub const LOGICAL_TYPE_UUID_TAG: &str = "uuid";
 
+/// Arrow field metadata key recording the original source column name when an output column is
+/// emitted under an alias (`output_name != source_name`).
+pub const SOURCE_COLUMN_METADATA_KEY: &str = "unbak.source_column";
+
 /// Maximum supported decimal precision (Arrow `Decimal128` / SQL Server `DECIMAL`).
 pub const MAX_DECIMAL_PRECISION: u8 = 38;
 

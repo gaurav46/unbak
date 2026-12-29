@@ -268,6 +268,7 @@ async fn setup_capped_and_uncapped_pipelines(
             entity_key_column: None,
             columns: vec![PolicyColumnRule {
                 column: "id".to_owned(),
+                output_name: None,
                 classification: Some(ClassificationLabel::Public),
                 action: ColumnAction::Keep,
                 entity_type: None,

@@ -32,6 +32,7 @@ fn col_meta(
 fn col_policy(name: &str, rule: ColumnRule) -> ColumnPolicy {
     ColumnPolicy {
         name: name.to_owned(),
+        output_name: None,
         rule,
         entity_override: None,
         fk_override: false,

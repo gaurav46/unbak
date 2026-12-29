@@ -47,6 +47,7 @@ fn build_synthetic_catalog(
         let mut col_policies = vec![
             ColumnPolicy {
                 name: "id".to_owned(),
+                output_name: None,
                 rule: ColumnRule::Keep,
                 entity_override: None,
                 comment: None,
@@ -54,6 +55,7 @@ fn build_synthetic_catalog(
             },
             ColumnPolicy {
                 name: "label".to_owned(),
+                output_name: None,
                 rule: ColumnRule::Keep,
                 entity_override: None,
                 comment: None,
@@ -75,6 +77,7 @@ fn build_synthetic_catalog(
             });
             col_policies.push(ColumnPolicy {
                 name: "parent_id".to_owned(),
+                output_name: None,
                 rule: ColumnRule::Keep,
                 entity_override: None,
                 comment: None,
