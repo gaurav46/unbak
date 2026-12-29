@@ -5451,6 +5451,11 @@ impl StoreInner {
                 "this account is deactivated; contact an administrator".to_owned(),
             ));
         }
+        if user.oidc_subject.is_some() {
+            return Err(ServerError::Forbidden(
+                "password reset is not allowed for SSO-managed accounts".to_owned(),
+            ));
+        }
         Ok((reset, user))
     }
 
@@ -17019,6 +17024,7 @@ impl MetadataStore for InMemoryStore {
                 .users
                 .values()
                 .find(|u| u.username == username)
+                .filter(|found| found.active && found.oidc_subject.is_none())
                 .map(|found| {
                     (
                         guard.user_profile(found),
@@ -17028,9 +17034,10 @@ impl MetadataStore for InMemoryStore {
         };
 
         // Always perform Argon2id verification on the blocking pool (using a dummy hash for
-        // missing or inactive users) and return a uniform error to prevent user enumeration.
+        // missing, inactive, or SSO-managed users) and return a uniform error to prevent user
+        // enumeration.
         match lookup {
-            Some((profile, hash_copy)) if profile.active => {
+            Some((profile, hash_copy)) => {
                 self.argon2_limiter
                     .try_verify_password_async(password, hash_copy)
                     .await?;
@@ -31117,6 +31124,7 @@ impl MetadataStore for InMemoryStore {
             .audited_write_optional(|guard| {
                 let candidate = guard.users.values().find(|u| {
                     u.active
+                        && u.oidc_subject.is_none()
                         && (u.username == trimmed
                             || u.email
                                 .as_deref()
@@ -31469,6 +31477,11 @@ impl MetadataStore for InMemoryStore {
                         resource: "user",
                         id: user_id.to_string(),
                     })?;
+                    if user.oidc_subject.is_some() {
+                        return Err(ServerError::Forbidden(
+                            "cannot set a local password for an SSO-managed account".to_owned(),
+                        ));
+                    }
                     user.password_hash = secret_string(password_hash);
                     user.username.clone()
                 };
@@ -31562,6 +31575,11 @@ impl MetadataStore for InMemoryStore {
                     "invalid or expired bearer token".to_owned(),
                 ));
             }
+            if user.oidc_subject.is_some() {
+                return Err(ServerError::Forbidden(
+                    "password change is not allowed for SSO-managed accounts".to_owned(),
+                ));
+            }
             secret_string(user.password_hash.expose_secret().as_str())
         };
 
@@ -31600,6 +31618,11 @@ impl MetadataStore for InMemoryStore {
                 if !user.active {
                     return Err(ServerError::Unauthorized(
                         "invalid or expired bearer token".to_owned(),
+                    ));
+                }
+                if user.oidc_subject.is_some() {
+                    return Err(ServerError::Forbidden(
+                        "password change is not allowed for SSO-managed accounts".to_owned(),
                     ));
                 }
                 if !bool::from(
@@ -64194,6 +64217,200 @@ mod tests {
                 "unexpected error: {err:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn oidc_provisioned_account_is_blocked_from_all_local_password_flows() {
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "sso_guard_admin", vec![Role::Admin]).await;
+
+        let oidc_profile = store
+            .upsert_oidc_user(OidcUserUpsert {
+                issuer: "https://idp.example.test".to_owned(),
+                subject: "sub-oidc-guard-1".to_owned(),
+                preferred_username: Some("oidc.user".to_owned()),
+                display_name: "OIDC User".to_owned(),
+                email: Some("oidc.user@example.test".to_owned()),
+                roles: vec!["viewer".to_owned()],
+            })
+            .await
+            .expect("upsert oidc user");
+        let oidc_user_id = oidc_profile.id;
+        let oidc_actor = AuthUser::interactive(oidc_profile.clone());
+
+        // 1. Self-service password reset creation silently returns None (anti-enumeration)
+        //    for both username and email, without minting tokens or writing audit entries.
+        assert!(
+            store
+                .create_password_reset_for_identifier("oidc.user")
+                .await
+                .expect("reset by username")
+                .is_none()
+        );
+        assert!(
+            store
+                .create_password_reset_for_identifier("oidc.user@example.test")
+                .await
+                .expect("reset by email")
+                .is_none()
+        );
+        let audit_after_req = store.list_audit(Default::default()).await.expect("audit");
+        assert!(
+            !audit_after_req
+                .entries
+                .iter()
+                .any(|e| e.action == "auth.password_reset.request"),
+            "no password reset audit entry may be written for OIDC accounts"
+        );
+
+        // 2. Even if a reset token record exists for the OIDC user, resolve/validate/confirm
+        //    all reject it with Forbidden and leave the oidc-only sentinel intact.
+        let now = Timestamp::now();
+        let reset_id = Uuid::new_v4();
+        let (raw_token, token_salt, token_hash) =
+            generate_salted_token(reset_id, RESET_TOKEN_PREFIX, RESET_HASH_DOMAIN)
+                .expect("generate reset token");
+        let raw_token_str = raw_token.expose_secret().as_str().to_owned();
+        {
+            let mut guard = store.write().expect("write store");
+            guard.password_resets.insert(
+                reset_id,
+                StoredPasswordReset {
+                    id: reset_id,
+                    user_id: oidc_user_id,
+                    token_salt,
+                    token_hash,
+                    expires_at: now + SignedDuration::from_hours(1),
+                    redeemed_at: None,
+                    revoked_at: None,
+                },
+            );
+            let err = guard
+                .resolve_active_password_reset_locked(&raw_token_str, now)
+                .map(|(reset, user)| (reset.id, user.id))
+                .expect_err("oidc reset token must be rejected");
+            assert!(matches!(err, ServerError::Forbidden(_)), "got: {err:?}");
+        }
+        let validate_err = store
+            .validate_password_reset(&raw_token_str)
+            .await
+            .expect_err("validate_password_reset must reject OIDC user");
+        assert!(
+            matches!(validate_err, ServerError::Forbidden(_)),
+            "got: {validate_err:?}"
+        );
+        let valid_hash = store
+            .argon2_limiter
+            .hash_password_async(secret_string("InertTestPassword!2026"))
+            .await
+            .expect("hash password");
+        let confirm_err = store
+            .confirm_password_reset(&raw_token_str, valid_hash.clone(), "plaintext")
+            .await
+            .expect_err("confirm_password_reset must reject OIDC user");
+        assert!(
+            matches!(confirm_err, ServerError::Forbidden(_)),
+            "got: {confirm_err:?}"
+        );
+
+        // 3. Admin password reset rejects OIDC accounts with Forbidden and preserves the sentinel.
+        let admin_reset_err = store
+            .reset_user_password(&admin, oidc_user_id, valid_hash.clone(), "plaintext")
+            .await
+            .expect_err("reset_user_password must reject OIDC user");
+        assert!(
+            matches!(admin_reset_err, ServerError::Forbidden(_)),
+            "got: {admin_reset_err:?}"
+        );
+        {
+            let guard = store.read().expect("read store");
+            let stored = guard.users.get(&oidc_user_id).expect("oidc user exists");
+            assert!(
+                stored
+                    .password_hash
+                    .expose_secret()
+                    .as_str()
+                    .starts_with("oidc-only:"),
+                "oidc-only sentinel must remain unchanged"
+            );
+        }
+
+        // 4. Even if password_hash was previously overwritten with a valid Argon2id hash in
+        //    persisted state, authenticate_password rejects with uniform Unauthorized and
+        //    change_own_password rejects with Forbidden.
+        {
+            let mut guard = store.write().expect("write store");
+            guard
+                .users
+                .get_mut(&oidc_user_id)
+                .expect("oidc user exists")
+                .password_hash = secret_string(valid_hash.clone());
+        }
+        let auth_err = store
+            .authenticate_password("oidc.user", secret_string("InertTestPassword!2026"))
+            .await
+            .expect_err("authenticate_password must reject OIDC user even with valid hash");
+        assert!(
+            matches!(auth_err, ServerError::Unauthorized(ref m) if m == "invalid credentials"),
+            "got: {auth_err:?}"
+        );
+        let change_err = store
+            .change_own_password(
+                &oidc_actor,
+                secret_string("InertTestPassword!2026"),
+                secret_string("AnotherTestPassword!2026"),
+                "plaintext",
+                false,
+                &store.argon2_limiter,
+            )
+            .await
+            .expect_err("change_own_password must reject OIDC user");
+        assert!(
+            matches!(change_err, ServerError::Forbidden(_)),
+            "got: {change_err:?}"
+        );
+
+        // 5. Local accounts (oidc_subject: None) continue to work normally for reset and login.
+        let local_user = store
+            .create_user(NewUser {
+                username: "local.user".to_owned(),
+                display_name: "Local User".to_owned(),
+                password_hash: valid_hash.clone(),
+                roles: vec![Role::Viewer],
+            })
+            .await
+            .expect("create local user");
+        {
+            let mut guard = store.write().expect("write store");
+            guard
+                .users
+                .get_mut(&local_user.id)
+                .expect("local user exists")
+                .email = Some("local.user@example.test".to_owned());
+        }
+        let created_reset = store
+            .create_password_reset_for_identifier("local.user@example.test")
+            .await
+            .expect("local reset")
+            .expect("local user should receive a reset token");
+        let new_local_hash = store
+            .argon2_limiter
+            .hash_password_async(secret_string("LocalNewPassword!2026"))
+            .await
+            .expect("hash new local password");
+        store
+            .confirm_password_reset(
+                created_reset.raw_token.expose_secret().as_str(),
+                new_local_hash,
+                "plaintext",
+            )
+            .await
+            .expect("local reset confirm should succeed");
+        let authed = store
+            .authenticate_password("local.user", secret_string("LocalNewPassword!2026"))
+            .await
+            .expect("local user login should succeed");
+        assert_eq!(authed.id, local_user.id);
     }
 
     #[tokio::test]

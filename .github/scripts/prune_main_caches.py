@@ -4,6 +4,7 @@
 Retention policy (applied exclusively to caches scoped to ``refs/heads/main``):
 - Keep the newest 2 ``v0-rust-rust-workspace-*`` entries.
 - Keep the newest 2 ``v0-rust-integration-full-*`` entries.
+- Keep the newest 2 ``v0-rust-nightly-benchmarks-*`` entries.
 - Keep the newest 2 ``v0-rust-fuzz-*`` entries.
 - Keep the newest 2 ``codeql-overlay-base-database-*`` entries.
 - Keep the latest ``index-ci-containers-builder`` revision (deleting older
@@ -12,8 +13,8 @@ Retention policy (applied exclusively to caches scoped to ``refs/heads/main``):
 - Keep any ``buildkit-blob-1-*`` entry accessed or created during or after the
   latest successful ``main`` container build; delete older blobs only when the
   active index and a valid build start cutoff exist.
-- Never delete protected caches (``nightly``, ``playwright``, ``node-cache``,
-  ``unbak-testdata-p0``) or any unmanaged key.
+- Never delete other protected caches (``nightly``, ``playwright``,
+  ``node-cache``, ``unbak-testdata-p0``) or any unmanaged key.
 """
 
 from __future__ import annotations
@@ -36,6 +37,7 @@ DEFAULT_REF = "refs/heads/main"
 DEFAULT_CI_WORKFLOW = "ci.yml"
 DEFAULT_RUST_KEEP = 2
 DEFAULT_INTEGRATION_FULL_KEEP = 2
+DEFAULT_NIGHTLY_BENCHMARKS_KEEP = 2
 DEFAULT_FUZZ_KEEP = 2
 DEFAULT_CODEQL_KEEP = 2
 API_VERSION = "2022-11-28"
@@ -49,6 +51,7 @@ ISO_FRAC_RE = re.compile(r"(\.\d+)")
 
 RUST_WORKSPACE_PREFIX = "v0-rust-rust-workspace-"
 RUST_INTEGRATION_FULL_PREFIX = "v0-rust-integration-full-"
+RUST_NIGHTLY_BENCHMARKS_PREFIX = "v0-rust-nightly-benchmarks-"
 RUST_FUZZ_PREFIX = "v0-rust-fuzz-"
 CODEQL_OVERLAY_PREFIX = "codeql-overlay-base-database-"
 BUILDKIT_INDEX_KEYS = ("index-ci-containers-builder",)
@@ -123,6 +126,9 @@ def parse_iso_timestamp(value: str) -> datetime:
 def is_protected_cache_key(key: str) -> bool:
     """Return True if a cache key belongs to a protected long-lived cache class."""
     lowered = key.lower()
+    if key.startswith(RUST_NIGHTLY_BENCHMARKS_PREFIX):
+        suffix = lowered[len(RUST_NIGHTLY_BENCHMARKS_PREFIX) :]
+        return any(token in suffix for token in PROTECTED_KEY_TOKENS)
     return any(token in lowered for token in PROTECTED_KEY_TOKENS)
 
 
@@ -207,6 +213,7 @@ def plan_prune(
     target_ref: str = DEFAULT_REF,
     rust_keep: int = DEFAULT_RUST_KEEP,
     integration_full_keep: int = DEFAULT_INTEGRATION_FULL_KEEP,
+    nightly_benchmarks_keep: int = DEFAULT_NIGHTLY_BENCHMARKS_KEEP,
     fuzz_keep: int = DEFAULT_FUZZ_KEEP,
     codeql_keep: int = DEFAULT_CODEQL_KEEP,
     buildkit_cutoff: datetime | None = None,
@@ -216,6 +223,8 @@ def plan_prune(
         raise ValueError("rust_keep must be >= 1")
     if integration_full_keep < 1:
         raise ValueError("integration_full_keep must be >= 1")
+    if nightly_benchmarks_keep < 1:
+        raise ValueError("nightly_benchmarks_keep must be >= 1")
     if fuzz_keep < 1:
         raise ValueError("fuzz_keep must be >= 1")
     if codeql_keep < 1:
@@ -225,6 +234,7 @@ def plan_prune(
 
     rust_entries: list[CacheEntry] = []
     integration_full_entries: list[CacheEntry] = []
+    nightly_benchmarks_entries: list[CacheEntry] = []
     fuzz_entries: list[CacheEntry] = []
     codeql_entries: list[CacheEntry] = []
     buildkit_indexes_by_scope: dict[str, list[CacheEntry]] = {
@@ -245,6 +255,8 @@ def plan_prune(
             rust_entries.append(entry)
         elif entry.key.startswith(RUST_INTEGRATION_FULL_PREFIX):
             integration_full_entries.append(entry)
+        elif entry.key.startswith(RUST_NIGHTLY_BENCHMARKS_PREFIX):
+            nightly_benchmarks_entries.append(entry)
         elif entry.key.startswith(RUST_FUZZ_PREFIX):
             fuzz_entries.append(entry)
         elif entry.key.startswith(CODEQL_OVERLAY_PREFIX):
@@ -268,17 +280,22 @@ def plan_prune(
     plan.keep.extend(sorted_integration_full[:integration_full_keep])
     plan.delete.extend(sorted_integration_full[integration_full_keep:])
 
-    # 3. Keep newest N v0-rust-fuzz-* entries.
+    # 3. Keep newest N v0-rust-nightly-benchmarks-* entries.
+    sorted_nightly_benchmarks = _sort_newest_first(nightly_benchmarks_entries)
+    plan.keep.extend(sorted_nightly_benchmarks[:nightly_benchmarks_keep])
+    plan.delete.extend(sorted_nightly_benchmarks[nightly_benchmarks_keep:])
+
+    # 4. Keep newest N v0-rust-fuzz-* entries.
     sorted_fuzz = _sort_newest_first(fuzz_entries)
     plan.keep.extend(sorted_fuzz[:fuzz_keep])
     plan.delete.extend(sorted_fuzz[fuzz_keep:])
 
-    # 4. Keep newest N codeql-overlay-base-database-* entries.
+    # 5. Keep newest N codeql-overlay-base-database-* entries.
     sorted_codeql = _sort_newest_first(codeql_entries)
     plan.keep.extend(sorted_codeql[:codeql_keep])
     plan.delete.extend(sorted_codeql[codeql_keep:])
 
-    # 5. Keep latest revision for the active CI BuildKit index; delete older
+    # 6. Keep latest revision for the active CI BuildKit index; delete older
     #    revisions and retired legacy indexes only after the active index
     #    exists on target_ref.
     missing_scopes: list[str] = []
@@ -301,7 +318,7 @@ def plan_prune(
                 f"Missing active BuildKit index(es) ({missing_list}) on target ref; skipping legacy index and BuildKit blob pruning."
             )
 
-    # 6. Keep buildkit-blob-1-* entries accessed or created at/after the latest
+    # 7. Keep buildkit-blob-1-* entries accessed or created at/after the latest
     #    successful main container build start.
     if buildkit_blobs:
         if not all_active_indexes_present:
@@ -474,6 +491,7 @@ def prune_main_caches(
     ref: str = DEFAULT_REF,
     rust_keep: int = DEFAULT_RUST_KEEP,
     integration_full_keep: int = DEFAULT_INTEGRATION_FULL_KEEP,
+    nightly_benchmarks_keep: int = DEFAULT_NIGHTLY_BENCHMARKS_KEEP,
     fuzz_keep: int = DEFAULT_FUZZ_KEEP,
     codeql_keep: int = DEFAULT_CODEQL_KEEP,
     buildkit_cutoff: datetime | None = None,
@@ -532,6 +550,7 @@ def prune_main_caches(
         target_ref=ref,
         rust_keep=rust_keep,
         integration_full_keep=integration_full_keep,
+        nightly_benchmarks_keep=nightly_benchmarks_keep,
         fuzz_keep=fuzz_keep,
         codeql_keep=codeql_keep,
         buildkit_cutoff=resolved_cutoff,
@@ -593,6 +612,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=f"Number of newest v0-rust-integration-full-* caches to retain (default: {DEFAULT_INTEGRATION_FULL_KEEP}).",
     )
     parser.add_argument(
+        "--nightly-benchmarks-keep",
+        type=int,
+        default=DEFAULT_NIGHTLY_BENCHMARKS_KEEP,
+        help=f"Number of newest v0-rust-nightly-benchmarks-* caches to retain (default: {DEFAULT_NIGHTLY_BENCHMARKS_KEEP}).",
+    )
+    parser.add_argument(
         "--fuzz-keep",
         type=int,
         default=DEFAULT_FUZZ_KEEP,
@@ -649,6 +674,7 @@ def main(
             ref=args.ref,
             rust_keep=args.rust_keep,
             integration_full_keep=args.integration_full_keep,
+            nightly_benchmarks_keep=args.nightly_benchmarks_keep,
             fuzz_keep=args.fuzz_keep,
             codeql_keep=args.codeql_keep,
             buildkit_cutoff=cutoff,

@@ -107,7 +107,7 @@ spec:
             - name: UNBAK_OIDC_CLIENT_SECRET
               valueFrom:
                 secretKeyRef:
-                  name: {{ required "oidc.existingSecretName is required when oidc.enabled is true" .Values.oidc.existingSecretName }}
+                  name: {{ include "unbak.oidc.secretName" . }}
                   key: {{ .Values.oidc.clientSecretKey | quote }}
             - name: UNBAK_OIDC_REDIRECT_URL
               value: {{ required "oidc.redirectUrl is required when oidc.enabled is true" .Values.oidc.redirectUrl | quote }}
