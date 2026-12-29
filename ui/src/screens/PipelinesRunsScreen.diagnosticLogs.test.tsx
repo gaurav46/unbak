@@ -7,6 +7,7 @@ import { API_BASE } from '../api/client';
 import { setRunPollIntervalMs } from '../api/hooks';
 import type { Run, RunLogsResponse } from '../api/types';
 import * as RealtimeContext from '../context/RealtimeContext';
+import { publishMockRealtimePacket } from '../lib/realtime/mockRealtimeBus';
 import { PIPELINE_CLINICAL } from '../mocks/data';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
@@ -1045,5 +1046,244 @@ describe('PipelinesRunsScreen diagnostic run logs', () => {
     expect(screen.getByText('Showing 2 of 2 lines · Active run')).toBeInTheDocument();
     expect(await screen.findByText('No newer log lines yet.')).toBeInTheDocument();
     expect(diagnosticCursors).toEqual([null, '2']);
+  });
+
+  it('unpins stale appended nextCursor when a background poll replaces page-one data', async () => {
+    const user = userEvent.setup();
+    const activeRun = makeDiagnosticFailedRun({
+      status: 'running',
+      finished_at: null,
+      partitions: [
+        {
+          id: '00000000-0000-4000-8000-00000000p1a9',
+          run_id: '00000000-0000-4000-8000-00000000d1a9',
+          partition_id: 'dbo.Patients#0',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: {},
+          status: 'leased',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: 'worker-01',
+          lease_expires_at: null,
+          next_attempt_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: null,
+          started_at: '2026-12-28T02:14:08Z',
+          finished_at: null,
+          wave_index: 0,
+          attempt_history: [],
+        },
+      ],
+    });
+    let pageOneShrunk = false;
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () =>
+        HttpResponse.json({
+          runs: [activeRun],
+          total: 1,
+          limit: 50,
+          offset: 0,
+          has_more: false,
+        }),
+      ),
+      http.get(`${API_BASE}/runs/${activeRun.id}`, () => HttpResponse.json(activeRun)),
+      http.get(`${API_BASE}/runs/${activeRun.id}/logs`, ({ request }) => {
+        const url = new URL(request.url);
+        const cursor = url.searchParams.get('cursor');
+        if (cursor === '1') {
+          return HttpResponse.json({
+            ...makeLogsResponse(activeRun, 'redacted'),
+            entries: [
+              {
+                seq: 2,
+                timestamp: '2026-12-28T02:14:10Z',
+                level: 'info',
+                partition_id: 'dbo.Patients#0',
+                attempt: 1,
+                message: 'Appended redacted line seq 2',
+              },
+            ],
+            total_retained: 3,
+            total_matching: 3,
+            next_cursor: 2,
+          });
+        }
+        return HttpResponse.json({
+          ...makeLogsResponse(activeRun, 'redacted'),
+          entries: [
+            {
+              seq: 1,
+              timestamp: '2026-12-28T02:14:09Z',
+              level: 'info',
+              partition_id: 'dbo.Patients#0',
+              attempt: 1,
+              message: 'Initial redacted line seq 1',
+            },
+          ],
+          total_retained: pageOneShrunk ? 2 : 3,
+          total_matching: pageOneShrunk ? 2 : 3,
+          next_cursor: pageOneShrunk ? null : 1,
+        });
+      }),
+    );
+
+    window.history.replaceState({}, '', `/pipelines?runId=${activeRun.id}`);
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByTestId('run-detail-diagnostic-badge');
+    await user.click(screen.getByRole('tab', { name: /job log/i }));
+    await screen.findByText('Initial redacted line seq 1');
+
+    await user.click(screen.getByRole('button', { name: /^load more logs$/i }));
+    await screen.findByText('Appended redacted line seq 2');
+    expect(screen.getByText('Showing 2 of 3 lines · Active run')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^load more logs$/i })).toBeInTheDocument();
+
+    // Background poll / realtime invalidation replaces page-one data with fewer total lines and no next cursor.
+    pageOneShrunk = true;
+    act(() => {
+      publishMockRealtimePacket({
+        event: {
+          id: '00000000-0000-4000-800e-00000000d1a1',
+          seq: 201,
+          kind: 'run_updated',
+          resource_id: activeRun.id,
+          resource_kind: 'run',
+          screen: 'pipelines',
+          severity: 'info',
+          actor_id: null,
+          actor_username: 'worker-01',
+          actor_role: 'worker',
+          summary: 'Run logs updated',
+          occurred_at: '2026-12-28T02:14:15Z',
+        },
+      });
+    });
+
+    expect(
+      await screen.findByRole('button', { name: /^check for newer logs$/i }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^load more logs$/i })).not.toBeInTheDocument();
+    expect(screen.getByText('Showing 2 of 2 lines · Active run')).toBeInTheDocument();
+  });
+
+  it('preserves newer page total_matching when page-one data refetches while Load more logs is in flight', async () => {
+    const user = userEvent.setup();
+    const activeRun = makeDiagnosticFailedRun({
+      status: 'running',
+      finished_at: null,
+      partitions: [
+        {
+          id: '00000000-0000-4000-8000-00000000p1a9',
+          run_id: '00000000-0000-4000-8000-00000000d1a9',
+          partition_id: 'dbo.Patients#0',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: {},
+          status: 'leased',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: 'worker-01',
+          lease_expires_at: null,
+          next_attempt_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: null,
+          started_at: '2026-12-28T02:14:08Z',
+          finished_at: null,
+          wave_index: 0,
+          attempt_history: [],
+        },
+      ],
+    });
+    let pageOneFetchCount = 0;
+    const loadMoreDeferred: { resolve: (() => void) | null } = { resolve: null };
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () =>
+        HttpResponse.json({
+          runs: [activeRun],
+          total: 1,
+          limit: 50,
+          offset: 0,
+          has_more: false,
+        }),
+      ),
+      http.get(`${API_BASE}/runs/${activeRun.id}`, () => HttpResponse.json(activeRun)),
+      http.get(`${API_BASE}/runs/${activeRun.id}/logs`, async ({ request }) => {
+        const url = new URL(request.url);
+        const cursor = url.searchParams.get('cursor');
+        if (cursor === '2') {
+          await new Promise<void>((resolve) => {
+            loadMoreDeferred.resolve = resolve;
+          });
+          return HttpResponse.json({
+            ...makeLogsResponse(activeRun, 'redacted'),
+            entries: [],
+            total_retained: 2,
+            total_matching: 2,
+            next_cursor: null,
+          });
+        }
+        pageOneFetchCount += 1;
+        return HttpResponse.json({
+          ...makeLogsResponse(activeRun, 'redacted'),
+          total_retained: pageOneFetchCount === 1 ? 5 : 4,
+          total_matching: pageOneFetchCount === 1 ? 5 : 4,
+          next_cursor: 2,
+        });
+      }),
+    );
+
+    window.history.replaceState({}, '', `/pipelines?runId=${activeRun.id}`);
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByTestId('run-detail-diagnostic-badge');
+    await user.click(screen.getByRole('tab', { name: /job log/i }));
+    await screen.findByText('Showing 2 of 5 lines · Active run');
+
+    await user.click(screen.getByRole('button', { name: /^load more logs$/i }));
+    await waitFor(() => {
+      expect(loadMoreDeferred.resolve).not.toBeNull();
+    });
+
+    // While handleLoadMore is in flight, page-one data refetches and replaces `data`.
+    act(() => {
+      publishMockRealtimePacket({
+        event: {
+          id: '00000000-0000-4000-800e-00000000d1a2',
+          seq: 202,
+          kind: 'run_updated',
+          resource_id: activeRun.id,
+          resource_kind: 'run',
+          screen: 'pipelines',
+          severity: 'info',
+          actor_id: null,
+          actor_username: 'worker-01',
+          actor_role: 'worker',
+          summary: 'Run logs refetched in flight',
+          occurred_at: '2026-12-28T02:14:16Z',
+        },
+      });
+    });
+
+    await screen.findByText('Showing 2 of 4 lines · Active run');
+
+    // Now the in-flight Load more logs resolves with newer server total_matching = 2 and next_cursor = null.
+    act(() => {
+      loadMoreDeferred.resolve?.();
+    });
+
+    expect(
+      await screen.findByRole('button', { name: /^check for newer logs$/i }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^load more logs$/i })).not.toBeInTheDocument();
+    expect(screen.getByText('Showing 2 of 2 lines · Active run')).toBeInTheDocument();
+    expect(await screen.findByText('No newer log lines yet.')).toBeInTheDocument();
   });
 });
