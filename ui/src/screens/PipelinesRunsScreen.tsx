@@ -1403,6 +1403,12 @@ export function PipelinesRunsScreen({
         onSelectStage={handleSelectStage}
         action={stageAction}
       />
+      <WorkerOfflineBanner
+        workflowContext="snapshot discovery scans and pipeline runs"
+        onOpenSystemStatus={
+          onNavigate ? () => onNavigate({ screen: 'system', params: {} }) : undefined
+        }
+      />
       {isWizardOpen ? (
         <LazyInlineSection
           loader={GuidedPipelineSetupWizard}
@@ -1425,12 +1431,6 @@ export function PipelinesRunsScreen({
         </LazyInlineSection>
       ) : (
         <>
-          <WorkerOfflineBanner
-            workflowContext="pipeline runs"
-            onOpenSystemStatus={
-              onNavigate ? () => onNavigate({ screen: 'system', params: {} }) : undefined
-            }
-          />
           {accessNotice && (
             <PermissionNotice
               title={accessNotice.title}

@@ -1764,4 +1764,406 @@ describe('GuidedPipelineSetupWizard', () => {
     expect(sinkNewSecretBtn).toHaveAttribute('aria-disabled', 'true');
     expect(sinkNewSecretBtn).toHaveAccessibleDescription(/ask an admin to create a new secret/i);
   });
+
+  it('displays WorkerOfflineBanner above the open wizard when zero workers are online and navigates to System Status', async () => {
+    const user = userEvent.setup();
+
+    server.use(
+      http.get(`${API_BASE}/system/status`, () =>
+        HttpResponse.json({
+          control_plane: 'healthy',
+          metadata_db: 'connected',
+          active_workers_count: 0,
+          active_workers: [],
+          version: '0.1.0',
+          uptime_seconds: 120,
+          auth_mode: 'local',
+        }),
+      ),
+    );
+
+    window.history.replaceState(null, '', '/pipelines?wizard=setup&step=1');
+    renderAppAs('casey.admin', 'pipelines');
+
+    await screen.findByTestId('guided-pipeline-setup-wizard');
+    const banner = await screen.findByTestId('worker-offline-preflight-banner');
+    expect(banner).toBeVisible();
+    expect(
+      within(banner).getByText(/no active unbak-worker instances online/i),
+    ).toBeInTheDocument();
+    expect(
+      within(banner).getByText(/snapshot discovery scans and pipeline runs/i),
+    ).toBeInTheDocument();
+
+    await user.click(within(banner).getByRole('button', { name: /open system status/i }));
+    await waitFor(() => {
+      expect(screen.queryByTestId('guided-pipeline-setup-wizard')).not.toBeInTheDocument();
+    });
+    expect(window.location.pathname).toBe('/system');
+  });
+
+  it('renders QueryErrorBanner with Retry for failed connectionsQuery in Step 1 and recovers on retry', async () => {
+    const user = userEvent.setup();
+    let failConnections = true;
+
+    server.use(
+      http.get(`${API_BASE}/connections`, () => {
+        if (failConnections) {
+          return HttpResponse.json(
+            { error: 'Source catalog backend unavailable (503)' },
+            { status: 503 },
+          );
+        }
+        return HttpResponse.json([
+          {
+            id: CONN_CLINICAL,
+            name: 'clinical-primary-bak',
+            kind: 'mssql-bak',
+            config: { uri: 's3://synthetic-backups/clinical/' },
+            secret_id: null,
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-20T00:00:00Z',
+          },
+        ]);
+      }),
+    );
+
+    window.history.replaceState(null, '', '/pipelines?wizard=setup&step=1');
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    const errorBanner = await within(wizard).findByTestId('wizard-connections-error');
+    expect(errorBanner).toHaveAttribute('role', 'alert');
+    expect(within(errorBanner).getByText(/unable to load source connections/i)).toBeInTheDocument();
+    expect(
+      within(wizard).queryByText(/no source connections registered yet/i),
+    ).not.toBeInTheDocument();
+
+    failConnections = false;
+    await user.click(within(errorBanner).getByRole('button', { name: /retry/i }));
+
+    await waitFor(() => {
+      expect(
+        within(wizard).getByRole('radio', { name: /clinical-primary-bak/i }),
+      ).toBeInTheDocument();
+    });
+    expect(within(wizard).queryByTestId('wizard-connections-error')).not.toBeInTheDocument();
+  });
+
+  it('shows inline discovery error alert in Step 1 on triggerDiscovery failure and clears it on source change', async () => {
+    const user = userEvent.setup();
+    const CONN_ALT = '00000000-0000-4000-8002-000000000099';
+
+    server.use(
+      http.get(`${API_BASE}/connections`, () =>
+        HttpResponse.json([
+          {
+            id: CONN_CLINICAL,
+            name: 'clinical-primary-bak',
+            kind: 'mssql-bak',
+            config: { uri: 's3://synthetic-backups/clinical/' },
+            secret_id: null,
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-20T00:00:00Z',
+          },
+          {
+            id: CONN_ALT,
+            name: 'billing-secondary-pg',
+            kind: 'postgres',
+            config: { host: 'pg.synthetic.local', port: 5432, database: 'billing' },
+            secret_id: null,
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-20T00:00:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/connections/:id/snapshots`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections/:id/discovery-jobs`, () => HttpResponse.json([])),
+      http.post(`${API_BASE}/connections/${CONN_CLINICAL}/discover`, () =>
+        HttpResponse.json(
+          {
+            error: {
+              code: 'SERVICE_UNAVAILABLE',
+              message: 'Service unavailable while queueing discovery scan.',
+            },
+          },
+          { status: 503 },
+        ),
+      ),
+    );
+
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=1&connectionId=${CONN_CLINICAL}`,
+    );
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    const discoverBtn = await within(wizard).findByRole('button', { name: /discover snapshots/i });
+    await user.click(discoverBtn);
+
+    const discoveryAlert = await within(wizard).findByTestId('wizard-discovery-error');
+    expect(discoveryAlert).toHaveAttribute('role', 'alert');
+    expect(
+      within(discoveryAlert).getByText(
+        /snapshot discovery failed:.*service unavailable while queueing discovery scan/i,
+      ),
+    ).toBeInTheDocument();
+
+    // Switching to another source clears the previous source's discovery error
+    await user.click(within(wizard).getByRole('radio', { name: /billing-secondary-pg/i }));
+    await waitFor(() => {
+      expect(within(wizard).queryByTestId('wizard-discovery-error')).not.toBeInTheDocument();
+    });
+  });
+
+  it('renders QueryErrorBanner with Retry for failed sinksQuery in Step 2 and recovers on retry', async () => {
+    const user = userEvent.setup();
+    let failSinks = true;
+
+    server.use(
+      http.get(`${API_BASE}/sinks`, () => {
+        if (failSinks) {
+          return HttpResponse.json({ error: 'Sinks registry unavailable (503)' }, { status: 503 });
+        }
+        return HttpResponse.json([
+          {
+            id: SINK_CH,
+            name: 'ch-analytics-lower',
+            kind: 'clickhouse',
+            config: { endpoint: 'https://ch.synthetic.local:8443', database: 'analytics' },
+            secret_id: null,
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-20T00:00:00Z',
+          },
+        ]);
+      }),
+    );
+
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=2&connectionId=${CONN_CLINICAL}`,
+    );
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    const errorBanner = await within(wizard).findByTestId('wizard-sinks-error');
+    expect(errorBanner).toHaveAttribute('role', 'alert');
+    expect(within(errorBanner).getByText(/unable to load target sinks/i)).toBeInTheDocument();
+    expect(within(wizard).queryByText(/no target sinks registered yet/i)).not.toBeInTheDocument();
+
+    failSinks = false;
+    await user.click(within(errorBanner).getByRole('button', { name: /retry/i }));
+
+    await waitFor(() => {
+      expect(
+        within(wizard).getByRole('radio', { name: /ch-analytics-lower/i }),
+      ).toBeInTheDocument();
+    });
+    expect(within(wizard).queryByTestId('wizard-sinks-error')).not.toBeInTheDocument();
+  });
+
+  it('renders QueryErrorBanner for failed catalogQuery and inline alert for failed classification reviews in Step 3', async () => {
+    const user = userEvent.setup();
+    const SUGGESTION_FAIL = '00000000-0000-4000-8007-000000000951';
+    let failCatalog = true;
+    let failReview = true;
+
+    server.use(
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections/${CONN_CLINICAL}/snapshots`, () =>
+        HttpResponse.json([
+          {
+            id: SNAP_CLINICAL,
+            connection_id: CONN_CLINICAL,
+            snapshot_key: 'clinical-2026-12-20.bak',
+            database_name: 'clinical',
+            discovered_at: '2026-12-20T00:00:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/snapshots/${SNAP_CLINICAL}/catalog`, () => {
+        if (failCatalog) {
+          return HttpResponse.json({ error: 'Catalog query timed out' }, { status: 504 });
+        }
+        return HttpResponse.json({
+          snapshot_id: SNAP_CLINICAL,
+          tables: [
+            {
+              schema_name: 'dbo',
+              table_name: 'encounters',
+              columns: [{ name: 'id', data_type: 'int', nullable: false }],
+            },
+          ],
+        });
+      }),
+      http.get(`${API_BASE}/snapshots/${SNAP_CLINICAL}/classifications`, () =>
+        HttpResponse.json({
+          items: [
+            {
+              id: SUGGESTION_FAIL,
+              snapshot_id: SNAP_CLINICAL,
+              table_ref: 'dbo.encounters',
+              column_name: 'patient_ssn',
+              suggested_label: 'PHI.SSN',
+              confidence: 0.99,
+              detector: 'regex',
+              evidence: {},
+              masked_samples: [],
+              recommended_action: 'drop',
+              status: 'pending',
+            },
+          ],
+          total: 1,
+          snapshot_total: 1,
+          limit: 100,
+          offset: 0,
+          has_more: false,
+          has_reviewed: false,
+          tables: ['dbo.encounters'],
+        }),
+      ),
+      http.post(`${API_BASE}/classifications/${SUGGESTION_FAIL}/review`, () => {
+        if (failReview) {
+          return HttpResponse.json(
+            {
+              error: {
+                code: 'CONFLICT',
+                message: 'Classification review write conflict',
+              },
+            },
+            { status: 409 },
+          );
+        }
+        return HttpResponse.json({
+          id: SUGGESTION_FAIL,
+          snapshot_id: SNAP_CLINICAL,
+          table_ref: 'dbo.encounters',
+          column_name: 'patient_ssn',
+          suggested_label: 'PHI.SSN',
+          status: 'accepted',
+        });
+      }),
+    );
+
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=3&connectionId=${CONN_CLINICAL}&snapshotId=${SNAP_CLINICAL}&sinkId=${SINK_CH}`,
+    );
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+
+    // Catalog error banner appears instead of empty tables state
+    const catalogBanner = await within(wizard).findByTestId('wizard-catalog-error');
+    expect(catalogBanner).toHaveAttribute('role', 'alert');
+    expect(
+      within(catalogBanner).getByText(/unable to load discovered tables/i),
+    ).toBeInTheDocument();
+    expect(
+      within(wizard).queryByText(/no discovered tables loaded for this snapshot yet/i),
+    ).not.toBeInTheDocument();
+
+    // Retry catalog query restores table allow-list
+    failCatalog = false;
+    await user.click(within(catalogBanner).getByRole('button', { name: /retry/i }));
+    expect(
+      await within(wizard).findByRole('checkbox', { name: /dbo\.encounters/i }),
+    ).toBeInTheDocument();
+    expect(within(wizard).queryByTestId('wizard-catalog-error')).not.toBeInTheDocument();
+
+    // Classification review failure surfaces inline alert naming the column and error
+    const acceptBtn = await within(wizard).findByRole('button', { name: /^accept$/i });
+    await user.click(acceptBtn);
+    const reviewAlert = await within(wizard).findByTestId('wizard-classification-review-error');
+    expect(reviewAlert).toHaveAttribute('role', 'alert');
+    expect(
+      within(reviewAlert).getByText(
+        /failed to review patient_ssn \(dbo\.encounters\):.*classification review write conflict/i,
+      ),
+    ).toBeInTheDocument();
+
+    // Retrying classification review clears the alert on success
+    failReview = false;
+    await user.click(acceptBtn);
+    await waitFor(() => {
+      expect(
+        within(wizard).queryByTestId('wizard-classification-review-error'),
+      ).not.toBeInTheDocument();
+    });
+  });
+
+  it('renders QueryErrorBanner with Retry for failed allVersionsQuery in Step 4 instead of approval-unavailable-card', async () => {
+    const user = userEvent.setup();
+    const PENDING_POLICY_ID = '00000000-0000-4000-8008-000000000888';
+    const PENDING_VERSION_ID = '00000000-0000-4000-8009-000000000888';
+    let failVersions = true;
+
+    server.use(
+      http.get(`${API_BASE}/policies`, () =>
+        HttpResponse.json([
+          {
+            id: PENDING_POLICY_ID,
+            name: 'Clinical Retry De-ID',
+            description: 'Lower-env clinical de-id',
+            environment: 'lower-env',
+            target_mode: 'lake',
+            connection_id: CONN_CLINICAL,
+            sink_id: SINK_CH,
+            latest_version: 1,
+            latest_version_state: 'in_review',
+            latest_approved_version: null,
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-01T00:00:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/policies/${PENDING_POLICY_ID}/versions`, () => {
+        if (failVersions) {
+          return HttpResponse.json(
+            { error: 'Policy versions service unavailable' },
+            { status: 503 },
+          );
+        }
+        return HttpResponse.json([
+          {
+            id: PENDING_VERSION_ID,
+            policy_id: PENDING_POLICY_ID,
+            version: 1,
+            state: 'in_review',
+            definition_hash: 'fnv1a:v1',
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-01T00:00:00Z',
+            submitted_at: '2026-12-01T00:05:00Z',
+          },
+        ]);
+      }),
+    );
+
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=4&connectionId=${CONN_CLINICAL}&sinkId=${SINK_CH}&policyId=${PENDING_POLICY_ID}&version=1`,
+    );
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    const errorBanner = await within(wizard).findByTestId('wizard-policy-versions-error');
+    expect(errorBanner).toHaveAttribute('role', 'alert');
+    expect(
+      within(errorBanner).getByText(/unable to load policy approval status/i),
+    ).toBeInTheDocument();
+    expect(within(wizard).queryByTestId('approval-unavailable-card')).not.toBeInTheDocument();
+
+    failVersions = false;
+    await user.click(within(errorBanner).getByRole('button', { name: /retry/i }));
+
+    await waitFor(() => {
+      expect(within(wizard).getByTestId('peer-approval-status-card')).toBeInTheDocument();
+    });
+    expect(within(wizard).queryByTestId('wizard-policy-versions-error')).not.toBeInTheDocument();
+  });
 });
