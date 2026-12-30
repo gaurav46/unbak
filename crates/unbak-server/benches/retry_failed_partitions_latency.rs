@@ -66,6 +66,10 @@ fn build_failed_run(
             wave_index: None,
             attempt_history: Vec::new(),
             memory_limit_bytes: None,
+            rows_rejected: 0,
+            rejection_reasons: std::collections::BTreeMap::new(),
+            dead_letter_artifacts: Vec::new(),
+            dead_letter_policy: None,
         });
     }
     let finished_at = (status == RunStatus::Failed).then_some(now);
@@ -85,6 +89,8 @@ fn build_failed_run(
         key_versions: BTreeMap::new(),
         rows_in: 0,
         rows_out: 0,
+        rows_rejected: 0,
+        rejection_reasons: std::collections::BTreeMap::new(),
         bytes_written: 0,
         triggered_by: template.triggered_by,
         started_at: now,
@@ -101,6 +107,7 @@ fn build_failed_run(
         destination_namespace_format: None,
         destination_table_prefix: None,
         include_destination_metadata_columns: false,
+        dead_letter_policy: None,
         destination_targets: Vec::new(),
         selected_tables: None,
         policy_tables_total: None,
@@ -110,6 +117,7 @@ fn build_failed_run(
         diagnostic_expires_at: None,
         diagnostic_reason: None,
         partitions: stored_parts,
+        worker_zone: None,
     };
     (run, keys)
 }

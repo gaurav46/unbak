@@ -25,6 +25,7 @@ import {
 } from '../lib/runTimeline';
 import { useLiveClock } from '../lib/useLiveClock';
 import { observeElementRectWithFallback } from '../lib/virtualizer';
+import { LiveStatusRegion } from './LiveStatusRegion';
 import { ScrollableRegion } from './ScrollableRegion';
 
 const COLLAPSE_THRESHOLD_PARTITIONS = 100;
@@ -808,19 +809,19 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
       </div>
 
       {/* Historical Run Notice */}
-      {model.isHistoricalFallback && (
-        <div
-          role="status"
-          data-testid="timeline-historical-notice"
-          className="flex items-start gap-2 rounded-lg border border-outline-variant bg-surface-container-low px-3 py-2 text-xs text-on-surface-variant"
-        >
+      <LiveStatusRegion
+        message={
+          model.isHistoricalFallback
+            ? 'Historical run without recorded wave or stage commit timestamps. Commit duration is inferred from partition completion to run finish.'
+            : null
+        }
+        tone="neutral"
+        bannerTestId="timeline-historical-notice"
+        icon={
           <Info className="h-4 w-4 shrink-0 mt-0.5 text-on-surface-variant" aria-hidden="true" />
-          <span>
-            Historical run without recorded wave or stage commit timestamps. Commit duration is
-            inferred from partition completion to run finish.
-          </span>
-        </div>
-      )}
+        }
+        className="rounded-lg border-outline-variant bg-surface-container-low px-3 py-2 text-xs font-normal text-on-surface-variant"
+      />
 
       {/* Active Tooltip Card (hover or keyboard focus) */}
       <div ref={chartWrapperRef} className="relative">

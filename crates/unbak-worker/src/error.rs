@@ -1,7 +1,25 @@
 //! Typed worker execution and lease-client errors.
 
+use std::collections::BTreeMap;
+
 use thiserror::Error;
 pub use unbak_core::FailureOrigin;
+use unbak_server::models::DeadLetterArtifact;
+
+/// Value-free details attached when a partition exceeds `max_rejected_rows_per_partition`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeadLetterThresholdExceeded {
+    /// Deterministic partition identifier.
+    pub partition_id: String,
+    /// Number of rejected rows observed before halting.
+    pub rows_rejected: u64,
+    /// Configured maximum rejected rows allowed per partition.
+    pub max_rejected_rows: u64,
+    /// Value-free rejection reason counts observed before halting.
+    pub rejection_reasons: BTreeMap<String, u64>,
+    /// Optional partial dead-letter artifact references flushed for triage.
+    pub dead_letter_artifacts: Vec<DeadLetterArtifact>,
+}
 
 /// Error type returned by worker partition execution and control-plane lease calls.
 #[derive(Debug, Error)]
@@ -65,6 +83,15 @@ pub enum WorkerError {
     /// Background worker task panicked or exited unexpectedly.
     #[error("worker task join failure: {0}")]
     TaskJoin(String),
+
+    /// Partition rejected-row count exceeded `max_rejected_rows_per_partition`.
+    #[error(
+        "dead-letter rejection threshold exceeded for partition {}: {} rejected rows > {} max per partition",
+        .0.partition_id,
+        .0.rows_rejected,
+        .0.max_rejected_rows
+    )]
+    DeadLetterThresholdExceeded(Box<DeadLetterThresholdExceeded>),
 }
 
 impl WorkerError {
@@ -99,7 +126,8 @@ impl WorkerError {
             | Self::ControlPlaneLeaseLost { .. }
             | Self::InvalidConfig(_)
             | Self::LocalSourceUnavailable(_)
-            | Self::TaskJoin(_) => false,
+            | Self::TaskJoin(_)
+            | Self::DeadLetterThresholdExceeded(_) => false,
         }
     }
 
@@ -126,6 +154,7 @@ impl WorkerError {
             | Self::ControlPlaneLeaseLost { .. } => FailureOrigin::ControlPlane,
             Self::LocalSourceUnavailable(_) => FailureOrigin::Source,
             Self::InvalidConfig(_) | Self::TaskJoin(_) => FailureOrigin::Worker,
+            Self::DeadLetterThresholdExceeded(_) => FailureOrigin::Policy,
         }
     }
 
@@ -145,6 +174,7 @@ impl WorkerError {
             Self::ControlPlaneLeaseLost { .. } => "lease_lost",
             Self::InvalidConfig(_) | Self::LocalSourceUnavailable(_) => "config",
             Self::TaskJoin(_) => "bug",
+            Self::DeadLetterThresholdExceeded(_) => "data",
         }
     }
 
@@ -164,7 +194,8 @@ impl WorkerError {
             | Self::Stage { .. }
             | Self::InvalidConfig(_)
             | Self::LocalSourceUnavailable(_)
-            | Self::TaskJoin(_) => None,
+            | Self::TaskJoin(_)
+            | Self::DeadLetterThresholdExceeded(_) => None,
         }
     }
 
@@ -187,7 +218,8 @@ impl WorkerError {
             | Self::Stage { .. }
             | Self::InvalidConfig(_)
             | Self::LocalSourceUnavailable(_)
-            | Self::TaskJoin(_) => None,
+            | Self::TaskJoin(_)
+            | Self::DeadLetterThresholdExceeded(_) => None,
         }
     }
 
@@ -205,6 +237,7 @@ impl WorkerError {
             Self::InvalidConfig(_) => "invalid_config",
             Self::LocalSourceUnavailable(_) => "local_source_unavailable",
             Self::TaskJoin(_) => "task_join",
+            Self::DeadLetterThresholdExceeded(_) => "dead_letter_threshold_exceeded",
         }
     }
 }

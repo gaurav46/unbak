@@ -6640,6 +6640,9 @@ async fn pipeline_timeline_enforces_rbac_merges_sources_filters_and_preserves_au
                 failure_origin: None,
                 error_category: None,
                 log_entries: Vec::new(),
+                rows_rejected: 0,
+                rejection_reasons: Default::default(),
+                dead_letter_artifacts: Vec::new(),
             },
             t0,
         )
@@ -6682,6 +6685,9 @@ async fn pipeline_timeline_enforces_rbac_merges_sources_filters_and_preserves_au
                 failure_origin: None,
                 error_category: None,
                 log_entries: Vec::new(),
+                rows_rejected: 0,
+                rejection_reasons: Default::default(),
+                dead_letter_artifacts: Vec::new(),
             },
             t2,
         )

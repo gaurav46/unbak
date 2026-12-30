@@ -1,4 +1,4 @@
--- 0033_user_groups.down.sql
+-- 0036_user_groups.down.sql
 -- Roll back native user groups tables.
 
 DROP TABLE IF EXISTS user_group_members;

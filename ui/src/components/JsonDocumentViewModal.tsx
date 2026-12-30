@@ -1,0 +1,1265 @@
+import {
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type ReactNode,
+  type RefObject,
+} from 'react';
+import {
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Info,
+  Plus,
+  Search,
+  TriangleExclamationPoint,
+} from 'lucide-react';
+import type {
+  ClassificationLabel,
+  ColumnAction,
+  JsonColumnSchema,
+  JsonSchemaNode,
+  PathRuleParam,
+  PolicyEnvironment,
+  SecretRef,
+} from '../api/types';
+import {
+  buildHybridSchemaTree,
+  buildSingleDocumentTree,
+  evaluateJsonMaskPreview,
+  jsonPathRuleMatchesNormalizedPath,
+  type HybridSchemaTreeNode,
+  type SingleDocumentTreeNode,
+} from '../lib/jsonDocumentPreview';
+import {
+  actionSupportsKeyName,
+  allowedLowerEnvLeafActions,
+  defaultPathRuleForAction,
+  isLowerEnvLeafActionBlocked,
+  LEAF_COLUMN_ACTIONS,
+  MAX_PATH_RULES,
+  pickPriorityDiscoveredJsonPath,
+  type PolicyColumnContext,
+} from '../lib/transformParams';
+import { patchLeafSubRule } from './CompositeSubRuleControls';
+import { ActionButton, OutlinedButton, Select, TextInput } from './FormControls';
+import { KeyReferenceField, LeafTransformParamsEditor } from './LeafTransformParamsEditor';
+import { ModalDialog } from './ModalDialog';
+import type { PickerQueryStatus } from './PickerQueryState';
+import { ScrollableRegion } from './ScrollableRegion';
+
+export interface JsonDocumentViewModalProps {
+  open: boolean;
+  onClose: () => void;
+  returnFocusRef?: RefObject<HTMLElement | null>;
+  tableRef: string;
+  columnName: string;
+  jsonSchema: JsonColumnSchema | null;
+  pathRules: readonly PathRuleParam[];
+  environment: PolicyEnvironment;
+  classification: ClassificationLabel | null | undefined;
+  editable: boolean;
+  maxKeepLast: number;
+  isLowerEnvPhiDirect: boolean;
+  tokenizationKeys: readonly SecretRef[];
+  canReadKeys: boolean;
+  keysQueryStatus?: PickerQueryStatus;
+  draftSourceKey: string;
+  onApplyRules: (nextRules: PathRuleParam[]) => void;
+}
+
+type ViewMode = 'hybrid' | 'single';
+type FieldFilter = 'all' | 'masked' | 'sensitive';
+
+function formatFrequencyPct(frequency: number): string {
+  const clamped = Math.max(0, Math.min(1, Number.isFinite(frequency) ? frequency : 0));
+  return `${Math.round(clamped * 100)}%`;
+}
+
+function primaryValueTypeLabel(node: JsonSchemaNode): string {
+  if (node.path === '$') return 'root';
+  if (node.value_types.length === 0) return 'unknown';
+  if (node.value_types.length === 1) return node.value_types[0]!;
+  const nonNull = node.value_types.filter((t) => t !== 'null');
+  return nonNull.length > 0 ? nonNull.join(' | ') : 'null';
+}
+
+function formatChildPathForPreview(parent: string, key: string): string {
+  return /^[A-Za-z0-9_-]+$/.test(key)
+    ? `${parent}.${key}`
+    : `${parent}['${key.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}']`;
+}
+
+function renderFormattedJsonValue(
+  value: unknown,
+  currentPath: string,
+  highlightedPaths: ReadonlySet<string>,
+  indentLevel = 0,
+): ReactNode {
+  const indent = '  '.repeat(indentLevel);
+  const childIndent = '  '.repeat(indentLevel + 1);
+
+  if (value === null || value === undefined) {
+    const isHighlighted = highlightedPaths.has(currentPath);
+    return isHighlighted ? (
+      <span className="rounded-full bg-emerald-100 px-1.5 py-0.5 text-emerald-950">null</span>
+    ) : (
+      <span className="text-slate-500">null</span>
+    );
+  }
+
+  if (typeof value !== 'object') {
+    const literal = JSON.stringify(value);
+    const isHighlighted = highlightedPaths.has(currentPath);
+    return isHighlighted ? (
+      <span className="rounded-full bg-emerald-100 px-1.5 py-0.5 font-medium text-emerald-950">
+        {literal}
+      </span>
+    ) : (
+      <span className="text-slate-600">{literal}</span>
+    );
+  }
+
+  if (Array.isArray(value)) {
+    if (value.length === 0) return <span className="text-slate-500">[]</span>;
+    return (
+      <>
+        <span className="text-slate-500">{'[\n'}</span>
+        {value.map((item, idx) => (
+          <span key={`${currentPath}[${idx}]`}>
+            {childIndent}
+            {renderFormattedJsonValue(item, `${currentPath}[*]`, highlightedPaths, indentLevel + 1)}
+            {idx < value.length - 1 ? ',' : ''}
+            {'\n'}
+          </span>
+        ))}
+        {indent}
+        <span className="text-slate-500">{']'}</span>
+      </>
+    );
+  }
+
+  const entries = Object.entries(value as Record<string, unknown>);
+  if (entries.length === 0) return <span className="text-slate-500">{'{}'}</span>;
+  return (
+    <>
+      <span className="text-slate-500">{'{\n'}</span>
+      {entries.map(([k, v], idx) => {
+        const childPath = formatChildPathForPreview(currentPath, k);
+        return (
+          <span key={childPath}>
+            {childIndent}
+            <span className="font-medium text-slate-900">{JSON.stringify(k)}</span>
+            <span className="text-slate-500">: </span>
+            {renderFormattedJsonValue(v, childPath, highlightedPaths, indentLevel + 1)}
+            {idx < entries.length - 1 ? ',' : ''}
+            {'\n'}
+          </span>
+        );
+      })}
+      {indent}
+      <span className="text-slate-500">{'}'}</span>
+    </>
+  );
+}
+
+export function JsonDocumentViewModal({
+  open,
+  onClose,
+  returnFocusRef,
+  tableRef,
+  columnName,
+  jsonSchema,
+  pathRules,
+  environment,
+  classification,
+  editable,
+  maxKeepLast,
+  isLowerEnvPhiDirect,
+  tokenizationKeys,
+  canReadKeys,
+  keysQueryStatus,
+  draftSourceKey,
+  onApplyRules,
+}: JsonDocumentViewModalProps) {
+  const titleId = useId();
+  const hybridTabId = useId();
+  const singleTabId = useId();
+  const treeTabPanelId = useId();
+  const searchInputId = useId();
+  const transformSelectId = useId();
+  const manualPathInputId = useId();
+  const blockedWarningId = useId();
+  const hybridTabRef = useRef<HTMLButtonElement | null>(null);
+  const singleTabRef = useRef<HTMLButtonElement | null>(null);
+
+  const columnContext = useMemo<PolicyColumnContext>(
+    () => ({
+      environment,
+      classification: classification ?? undefined,
+    }),
+    [environment, classification],
+  );
+  const allowedLowerEnvLeafActionSet = useMemo(
+    () => new Set(allowedLowerEnvLeafActions(columnContext)),
+    [columnContext],
+  );
+
+  const [draftRules, setDraftRules] = useState<PathRuleParam[]>(() =>
+    pathRules.map((r) => ({
+      ...r,
+      transform_params: r.transform_params ? structuredClone(r.transform_params) : undefined,
+    })),
+  );
+  const [viewMode, setViewMode] = useState<ViewMode>('hybrid');
+  const [livePreview, setLivePreview] = useState<boolean>(true);
+  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [fieldFilter, setFieldFilter] = useState<FieldFilter>('all');
+  const [collapsedPaths, setCollapsedPaths] = useState<ReadonlySet<string>>(() => new Set());
+  const [rowIndex, setRowIndex] = useState<number>(0);
+
+  const nodesByPath = useMemo(() => {
+    const map = new Map<string, JsonSchemaNode>();
+    for (const n of jsonSchema?.nodes ?? []) {
+      map.set(n.path, n);
+    }
+    return map;
+  }, [jsonSchema]);
+
+  const initialSelectedPath = useMemo(() => {
+    const firstRulePath = pathRules[0]?.path?.trim();
+    if (firstRulePath && nodesByPath.has(firstRulePath)) return firstRulePath;
+    const priority = pickPriorityDiscoveredJsonPath(jsonSchema);
+    if (priority) return priority;
+    return firstRulePath || null;
+  }, [jsonSchema, nodesByPath, pathRules]);
+
+  const [selectedPath, setSelectedPath] = useState<string | null>(initialSelectedPath);
+  const [selectedManualRuleIndex, setSelectedManualRuleIndex] = useState<number | null>(() => {
+    if (initialSelectedPath && !nodesByPath.has(initialSelectedPath) && pathRules.length > 0) {
+      return 0;
+    }
+    return null;
+  });
+
+  const sampleDocuments = useMemo(
+    () => jsonSchema?.sample_documents ?? [],
+    [jsonSchema?.sample_documents],
+  );
+  const safeRowIndex =
+    sampleDocuments.length > 0 ? Math.min(rowIndex, sampleDocuments.length - 1) : 0;
+  const activeSampleDoc = sampleDocuments[safeRowIndex];
+
+  const hybridRoots = useMemo(
+    () => buildHybridSchemaTree(jsonSchema?.nodes ?? []),
+    [jsonSchema?.nodes],
+  );
+
+  const singleDocRoot = useMemo(
+    () => (activeSampleDoc !== undefined ? buildSingleDocumentTree(activeSampleDoc) : null),
+    [activeSampleDoc],
+  );
+
+  const hasDiscoveredSchema = Boolean(jsonSchema && jsonSchema.nodes.length > 0);
+  const scannedRowsCount = jsonSchema?.sampled_rows ?? 0;
+
+  const findRuleIndexForPath = (targetPath: string): number =>
+    draftRules.findIndex((r) => r.path.trim() === targetPath);
+
+  const findMatchingRuleForPath = (targetPath: string): PathRuleParam | undefined => {
+    const exact = draftRules.find((r) => r.path.trim() === targetPath);
+    if (exact) return exact;
+    return draftRules.find((r) => jsonPathRuleMatchesNormalizedPath(r.path, targetPath));
+  };
+
+  const maskedFieldCount = useMemo(() => {
+    if (!hasDiscoveredSchema) return draftRules.length;
+    let count = 0;
+    for (const node of jsonSchema?.nodes ?? []) {
+      if (
+        node.is_leaf &&
+        draftRules.some((r) => jsonPathRuleMatchesNormalizedPath(r.path, node.path))
+      ) {
+        count += 1;
+      }
+    }
+    return count;
+  }, [hasDiscoveredSchema, jsonSchema?.nodes, draftRules]);
+
+  const customRules = useMemo(
+    () =>
+      draftRules
+        .map((rule, index) => ({ rule, index }))
+        .filter(({ rule }) => !nodesByPath.has(rule.path.trim())),
+    [draftRules, nodesByPath],
+  );
+
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+
+  const matchesHybridFilter = (node: JsonSchemaNode): boolean => {
+    if (!node.is_leaf) return false;
+    if (
+      normalizedQuery &&
+      !node.path.toLowerCase().includes(normalizedQuery) &&
+      !node.key.toLowerCase().includes(normalizedQuery)
+    ) {
+      return false;
+    }
+    if (fieldFilter === 'masked') {
+      return Boolean(findMatchingRuleForPath(node.path));
+    }
+    if (fieldFilter === 'sensitive') {
+      return Boolean(node.sensitivity_hint);
+    }
+    return true;
+  };
+
+  const hybridSubtreeHasMatch = (treeNode: HybridSchemaTreeNode): boolean => {
+    if (matchesHybridFilter(treeNode.node)) return true;
+    return treeNode.children.some(hybridSubtreeHasMatch);
+  };
+
+  const matchesSingleFilter = (treeNode: SingleDocumentTreeNode): boolean => {
+    if (!treeNode.isLeaf) return false;
+    if (
+      normalizedQuery &&
+      !treeNode.normalizedPath.toLowerCase().includes(normalizedQuery) &&
+      !treeNode.key.toLowerCase().includes(normalizedQuery)
+    ) {
+      return false;
+    }
+    if (fieldFilter === 'masked') {
+      return Boolean(findMatchingRuleForPath(treeNode.normalizedPath));
+    }
+    if (fieldFilter === 'sensitive') {
+      return Boolean(nodesByPath.get(treeNode.normalizedPath)?.sensitivity_hint);
+    }
+    return true;
+  };
+
+  const singleSubtreeHasMatch = (treeNode: SingleDocumentTreeNode): boolean => {
+    if (matchesSingleFilter(treeNode)) return true;
+    return treeNode.children.some(singleSubtreeHasMatch);
+  };
+
+  const toggleCollapse = (path: string) => {
+    setCollapsedPaths((prev) => {
+      const next = new Set(prev);
+      if (next.has(path)) {
+        next.delete(path);
+      } else {
+        next.add(path);
+      }
+      return next;
+    });
+  };
+
+  // Resolve currently inspected rule & metadata
+  const inspectedRuleIndex =
+    selectedManualRuleIndex !== null && selectedManualRuleIndex < draftRules.length
+      ? selectedManualRuleIndex
+      : selectedPath
+        ? findRuleIndexForPath(selectedPath)
+        : -1;
+  const inspectedRule = inspectedRuleIndex >= 0 ? draftRules[inspectedRuleIndex] : null;
+  const inspectedPath =
+    selectedManualRuleIndex !== null && inspectedRule ? inspectedRule.path : (selectedPath ?? '');
+  const inspectedNode = inspectedPath ? (nodesByPath.get(inspectedPath) ?? null) : null;
+  const isManualPathSelection = selectedManualRuleIndex !== null || !inspectedNode;
+
+  const isInspectedActionBlocked = inspectedRule
+    ? isLowerEnvLeafActionBlocked(inspectedRule.action, columnContext)
+    : false;
+
+  const isAtMaxPathRules = draftRules.length >= MAX_PATH_RULES;
+  const exceedsMaxPathRules = draftRules.length > MAX_PATH_RULES;
+
+  const hasInvalidDraftRule = useMemo(
+    () =>
+      draftRules.length === 0 ||
+      draftRules.length > MAX_PATH_RULES ||
+      draftRules.some(
+        (r) =>
+          !r.path.trim().startsWith('$') || isLowerEnvLeafActionBlocked(r.action, columnContext),
+      ),
+    [draftRules, columnContext],
+  );
+
+  const handleViewTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
+    if (
+      event.key !== 'ArrowLeft' &&
+      event.key !== 'ArrowRight' &&
+      event.key !== 'Home' &&
+      event.key !== 'End'
+    ) {
+      return;
+    }
+    event.preventDefault();
+    const nextMode: ViewMode =
+      event.key === 'Home'
+        ? 'hybrid'
+        : event.key === 'End'
+          ? 'single'
+          : viewMode === 'hybrid'
+            ? 'single'
+            : 'hybrid';
+    setViewMode(nextMode);
+    if (nextMode === 'hybrid') {
+      hybridTabRef.current?.focus();
+    } else {
+      singleTabRef.current?.focus();
+    }
+  };
+
+  const handleSelectLeafTransform = (nextValue: string) => {
+    if (!editable || !inspectedPath) return;
+    if (nextValue === 'unmasked') {
+      if (inspectedRuleIndex >= 0) {
+        setDraftRules((prev) => prev.filter((_, idx) => idx !== inspectedRuleIndex));
+        if (selectedManualRuleIndex !== null) {
+          setSelectedManualRuleIndex(null);
+        }
+      }
+      return;
+    }
+
+    const nextAction = nextValue as ColumnAction;
+    if (inspectedRuleIndex >= 0) {
+      setDraftRules((prev) =>
+        prev.map((rule, idx) =>
+          idx === inspectedRuleIndex
+            ? patchLeafSubRule(rule, { action: nextAction }, columnContext)
+            : rule,
+        ),
+      );
+    } else {
+      if (draftRules.length >= MAX_PATH_RULES) return;
+      const seeded = patchLeafSubRule(
+        defaultPathRuleForAction('json_mask', inspectedPath, columnContext, jsonSchema),
+        { action: nextAction },
+        columnContext,
+      );
+      setDraftRules((prev) => [...prev, seeded]);
+    }
+  };
+
+  const handlePatchInspectedRule = (patch: Partial<PathRuleParam>) => {
+    if (!editable || inspectedRuleIndex < 0) return;
+    setDraftRules((prev) =>
+      prev.map((rule, idx) =>
+        idx === inspectedRuleIndex ? patchLeafSubRule(rule, patch, columnContext) : rule,
+      ),
+    );
+  };
+
+  const handleRemoveInspectedRule = () => {
+    if (!editable || inspectedRuleIndex < 0) return;
+    setDraftRules((prev) => prev.filter((_, idx) => idx !== inspectedRuleIndex));
+    if (selectedManualRuleIndex !== null) {
+      setSelectedManualRuleIndex(null);
+      setSelectedPath(null);
+    }
+  };
+
+  const handleAddManualRule = () => {
+    if (!editable || draftRules.length >= MAX_PATH_RULES) return;
+    const existingSet = new Set(draftRules.map((r) => r.path.trim()));
+    const seededPath = pickPriorityDiscoveredJsonPath(jsonSchema, existingSet) ?? '$.patient.name';
+    const nextRule = defaultPathRuleForAction('json_mask', seededPath, columnContext, jsonSchema);
+    const nextIndex = draftRules.length;
+    setDraftRules((prev) => [...prev, nextRule]);
+    setSelectedPath(nextRule.path);
+    setSelectedManualRuleIndex(nodesByPath.has(nextRule.path) ? null : nextIndex);
+  };
+
+  const previewResult = useMemo(() => {
+    if (!livePreview || activeSampleDoc === undefined) return null;
+    return evaluateJsonMaskPreview(activeSampleDoc, draftRules);
+  }, [livePreview, activeSampleDoc, draftRules]);
+
+  const stepRow = (delta: -1 | 1) => {
+    if (sampleDocuments.length === 0) return;
+    setRowIndex((prev) => (prev + delta + sampleDocuments.length) % sampleDocuments.length);
+  };
+
+  const renderHybridNode = (treeNode: HybridSchemaTreeNode): ReactNode => {
+    if (!hybridSubtreeHasMatch(treeNode)) return null;
+    const { node, children } = treeNode;
+    const isContainer = children.length > 0;
+    const isCollapsed = collapsedPaths.has(node.path);
+    const matchingRule = findMatchingRuleForPath(node.path);
+    const isSelected = selectedManualRuleIndex === null && selectedPath === node.path;
+
+    return (
+      <div key={node.path} className={node.depth > 0 ? 'pl-4' : ''}>
+        {isContainer ? (
+          <>
+            <button
+              type="button"
+              onClick={() => toggleCollapse(node.path)}
+              className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-xs text-slate-800 hover:bg-slate-100"
+            >
+              <span className="flex min-w-0 items-center gap-1.5">
+                {isCollapsed ? (
+                  <ChevronRight
+                    className="h-3.5 w-3.5 shrink-0 text-slate-500"
+                    aria-hidden="true"
+                  />
+                ) : (
+                  <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-500" aria-hidden="true" />
+                )}
+                <span className="truncate font-mono font-medium">{node.key}</span>
+                <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
+                  {primaryValueTypeLabel(node)}
+                </span>
+              </span>
+              <span className="shrink-0 font-mono text-[11px] tabular-nums text-slate-500">
+                {formatFrequencyPct(node.frequency)}
+              </span>
+            </button>
+            {!isCollapsed && (
+              <div className="space-y-0.5">{children.map((child) => renderHybridNode(child))}</div>
+            )}
+          </>
+        ) : (
+          <button
+            type="button"
+            data-testid={`doc-tree-node-${node.path}`}
+            onClick={() => {
+              setSelectedPath(node.path);
+              setSelectedManualRuleIndex(null);
+            }}
+            className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+              isSelected
+                ? 'bg-emerald-50 text-slate-950 ring-1 ring-emerald-300'
+                : 'text-slate-800 hover:bg-slate-100'
+            }`}
+          >
+            <span className="flex min-w-0 items-center gap-2">
+              <span className="truncate font-mono font-medium">{node.key}</span>
+              <span className="shrink-0 rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
+                {primaryValueTypeLabel(node)}
+              </span>
+            </span>
+            <span className="flex shrink-0 items-center gap-2">
+              <span className="font-mono text-[11px] tabular-nums text-slate-500">
+                {formatFrequencyPct(node.frequency)}
+              </span>
+              {matchingRule ? (
+                <span className="rounded-full bg-emerald-100 px-2 py-0.5 font-mono text-[11px] font-medium text-emerald-900">
+                  {matchingRule.action}
+                </span>
+              ) : (
+                <span className="text-[11px] text-slate-500">Unmasked</span>
+              )}
+            </span>
+          </button>
+        )}
+      </div>
+    );
+  };
+
+  const renderSingleNode = (treeNode: SingleDocumentTreeNode): ReactNode => {
+    if (!singleSubtreeHasMatch(treeNode)) return null;
+    const isContainer = treeNode.children.length > 0;
+    const isCollapsed = collapsedPaths.has(treeNode.instancePath);
+    const matchingRule = findMatchingRuleForPath(treeNode.normalizedPath);
+    const isSelected = selectedManualRuleIndex === null && selectedPath === treeNode.normalizedPath;
+
+    return (
+      <div key={treeNode.instancePath} className={treeNode.depth > 0 ? 'pl-4' : ''}>
+        {isContainer ? (
+          <>
+            <button
+              type="button"
+              onClick={() => toggleCollapse(treeNode.instancePath)}
+              className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-xs text-slate-800 hover:bg-slate-100"
+            >
+              <span className="flex min-w-0 items-center gap-1.5">
+                {isCollapsed ? (
+                  <ChevronRight
+                    className="h-3.5 w-3.5 shrink-0 text-slate-500"
+                    aria-hidden="true"
+                  />
+                ) : (
+                  <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-500" aria-hidden="true" />
+                )}
+                <span className="truncate font-mono font-medium">{treeNode.key}</span>
+                <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
+                  {treeNode.instancePath === '$' ? 'root' : treeNode.valueType}
+                </span>
+              </span>
+            </button>
+            {!isCollapsed && (
+              <div className="space-y-0.5">
+                {treeNode.children.map((child) => renderSingleNode(child))}
+              </div>
+            )}
+          </>
+        ) : (
+          <button
+            type="button"
+            data-testid={`single-tree-node-${treeNode.instancePath}`}
+            onClick={() => {
+              setSelectedPath(treeNode.normalizedPath);
+              setSelectedManualRuleIndex(null);
+            }}
+            className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+              isSelected
+                ? 'bg-emerald-50 text-slate-950 ring-1 ring-emerald-300'
+                : 'text-slate-800 hover:bg-slate-100'
+            }`}
+          >
+            <span className="flex min-w-0 items-center gap-2">
+              <span className="shrink-0 font-mono font-medium">{treeNode.key}</span>
+              <span className="truncate font-mono text-[11px] text-slate-500">
+                {treeNode.leafValue}
+              </span>
+            </span>
+            <span className="shrink-0">
+              {matchingRule ? (
+                <span className="rounded-full bg-emerald-100 px-2 py-0.5 font-mono text-[11px] font-medium text-emerald-900">
+                  {matchingRule.action}
+                </span>
+              ) : (
+                <span className="text-[11px] text-slate-500">Unmasked</span>
+              )}
+            </span>
+          </button>
+        )}
+      </div>
+    );
+  };
+
+  return (
+    <ModalDialog
+      open={open}
+      onClose={onClose}
+      labelledBy={titleId}
+      returnFocusRef={returnFocusRef}
+      dialogTestId="json-document-view-modal"
+      className="flex h-[min(760px,90vh)] w-[min(1260px,96vw)] max-w-none flex-col overflow-hidden rounded-xl border border-slate-200 bg-white p-0 shadow-2xl"
+    >
+      {/* Top Header Bar */}
+      <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-5 py-3">
+        {/* Left: Breadcrumb & Compact Badge */}
+        <div className="flex min-w-0 items-center gap-2.5">
+          <h2
+            id={titleId}
+            className="flex min-w-0 items-center gap-1.5 truncate font-mono text-sm text-slate-600"
+          >
+            <span className="truncate">{tableRef}</span>
+            <span className="text-slate-400" aria-hidden="true">
+              /
+            </span>
+            <span className="truncate font-semibold text-slate-950">{columnName}</span>
+          </h2>
+          <span
+            data-testid="document-view-scan-badge"
+            className="inline-flex shrink-0 items-center rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-xs font-medium text-slate-600"
+          >
+            {hasDiscoveredSchema
+              ? `json_mask · ${scannedRowsCount} ${scannedRowsCount === 1 ? 'row' : 'rows'} scanned`
+              : 'json_mask · No discovery data'}
+          </span>
+        </div>
+
+        {/* Center: Hybrid / Single Segmented Toggle */}
+        <div
+          className="inline-flex shrink-0 items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5"
+          role="tablist"
+          aria-label="Document view mode"
+        >
+          <button
+            ref={hybridTabRef}
+            id={hybridTabId}
+            type="button"
+            role="tab"
+            aria-selected={viewMode === 'hybrid'}
+            aria-controls={viewMode === 'hybrid' ? treeTabPanelId : undefined}
+            tabIndex={viewMode === 'hybrid' ? 0 : -1}
+            data-testid="doc-view-tab-hybrid"
+            onClick={() => setViewMode('hybrid')}
+            onKeyDown={handleViewTabKeyDown}
+            className={`rounded-md px-3 py-1 text-xs font-medium transition-colors ${
+              viewMode === 'hybrid'
+                ? 'bg-emerald-700 text-white shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Hybrid view
+          </button>
+          <button
+            ref={singleTabRef}
+            id={singleTabId}
+            type="button"
+            role="tab"
+            aria-selected={viewMode === 'single'}
+            aria-controls={viewMode === 'single' ? treeTabPanelId : undefined}
+            tabIndex={viewMode === 'single' ? 0 : -1}
+            data-testid="doc-view-tab-single"
+            onClick={() => setViewMode('single')}
+            onKeyDown={handleViewTabKeyDown}
+            className={`rounded-md px-3 py-1 text-xs font-medium transition-colors ${
+              viewMode === 'single'
+                ? 'bg-emerald-700 text-white shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Single view
+          </button>
+        </div>
+
+        {/* Right: Live preview toggle, Cancel, Apply */}
+        <div className="flex shrink-0 items-center gap-3">
+          <div className="inline-flex items-center gap-2">
+            <span className="text-xs font-medium text-slate-800">Live preview</span>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={livePreview}
+              aria-label="Live preview"
+              data-testid="doc-view-live-preview-toggle"
+              onClick={() => setLivePreview((prev) => !prev)}
+              className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors ${
+                livePreview ? 'bg-emerald-700' : 'bg-slate-300'
+              }`}
+            >
+              <span
+                className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
+                  livePreview ? 'translate-x-4' : 'translate-x-1'
+                }`}
+              />
+            </button>
+          </div>
+          <div className="h-5 w-px bg-slate-200" aria-hidden="true" />
+          <OutlinedButton type="button" size="sm" onClick={onClose}>
+            Cancel
+          </OutlinedButton>
+          <ActionButton
+            type="button"
+            size="sm"
+            data-testid="doc-view-apply-button"
+            disabled={!editable || hasInvalidDraftRule}
+            onClick={() => {
+              onApplyRules(draftRules);
+              onClose();
+            }}
+          >
+            Apply {draftRules.length} {draftRules.length === 1 ? 'rule' : 'rules'}
+          </ActionButton>
+        </div>
+      </header>
+
+      {/* Main 3-Pane Body */}
+      <div className="flex min-h-0 flex-1 divide-x divide-slate-200">
+        {/* 1. Left Pane: Search, Filter Chips, Schema Tree / Single View */}
+        <div className={`flex min-h-0 flex-col bg-white ${livePreview ? 'w-[36%]' : 'w-[54%]'}`}>
+          {/* Search & Filter Controls */}
+          <div className="shrink-0 space-y-2.5 border-b border-slate-200 p-3.5">
+            <div className="relative">
+              <Search
+                className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400"
+                aria-hidden="true"
+              />
+              <input
+                id={searchInputId}
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                aria-label="Filter JSON fields"
+                data-testid="doc-view-field-search"
+                placeholder="Filter JSON fields..."
+                className="h-9 w-full rounded-lg border border-slate-300 bg-white pl-8 pr-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:outline-hidden focus:ring-2 focus:ring-emerald-600/20"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5" role="group" aria-label="Field filters">
+                <button
+                  type="button"
+                  data-testid="doc-view-filter-all"
+                  onClick={() => setFieldFilter('all')}
+                  className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                    fieldFilter === 'all'
+                      ? 'bg-emerald-700 text-white'
+                      : 'border border-slate-200 bg-slate-50 text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  All fields
+                </button>
+                <button
+                  type="button"
+                  data-testid="doc-view-filter-masked"
+                  onClick={() => setFieldFilter('masked')}
+                  className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                    fieldFilter === 'masked'
+                      ? 'bg-emerald-700 text-white'
+                      : 'border border-slate-200 bg-slate-50 text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Masked ({maskedFieldCount})
+                </button>
+                <button
+                  type="button"
+                  data-testid="doc-view-filter-sensitive"
+                  onClick={() => setFieldFilter('sensitive')}
+                  className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                    fieldFilter === 'sensitive'
+                      ? 'bg-emerald-700 text-white'
+                      : 'border border-slate-200 bg-slate-50 text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Sensitive
+                </button>
+              </div>
+
+              {editable && (
+                <button
+                  type="button"
+                  data-testid="doc-view-add-manual-rule"
+                  disabled={isAtMaxPathRules}
+                  onClick={handleAddManualRule}
+                  title={
+                    isAtMaxPathRules
+                      ? `Maximum of ${MAX_PATH_RULES} JSONPath rules reached`
+                      : undefined
+                  }
+                  className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-emerald-700 hover:bg-emerald-50 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <Plus className="h-3 w-3" aria-hidden="true" />
+                  Manual path
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Single view row stepper bar */}
+          {viewMode === 'single' && sampleDocuments.length > 0 && (
+            <div className="flex shrink-0 items-center justify-between border-b border-slate-200 bg-slate-50/80 px-3.5 py-2">
+              <span className="text-[11px] font-medium text-slate-600">Sampled document</span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  aria-label="Previous sampled row"
+                  data-testid="single-view-prev-row"
+                  onClick={() => stepRow(-1)}
+                  className="flex h-6 w-6 items-center justify-center rounded border border-slate-200 bg-white text-slate-600 hover:bg-slate-100"
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+                <span
+                  data-testid="single-view-row-counter"
+                  className="px-1 font-mono text-[11px] font-medium tabular-nums text-slate-800"
+                >
+                  Row {safeRowIndex + 1} / {sampleDocuments.length}
+                </span>
+                <button
+                  type="button"
+                  aria-label="Next sampled row"
+                  data-testid="single-view-next-row"
+                  onClick={() => stepRow(1)}
+                  className="flex h-6 w-6 items-center justify-center rounded border border-slate-200 bg-white text-slate-600 hover:bg-slate-100"
+                >
+                  <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Tree / Empty-discovery Content */}
+          <div
+            id={treeTabPanelId}
+            role="tabpanel"
+            aria-labelledby={viewMode === 'hybrid' ? hybridTabId : singleTabId}
+            className="min-h-0 flex-1 overflow-y-auto px-2 py-2"
+            data-testid="doc-view-tree"
+          >
+            {jsonSchema?.truncated && (
+              <div className="mb-2 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-900">
+                <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>
+                  Discovery schema was truncated to stay within depth/path limits. Use{' '}
+                  <strong>Manual path</strong> for deeper keys.
+                </span>
+              </div>
+            )}
+
+            {viewMode === 'hybrid' ? (
+              hasDiscoveredSchema ? (
+                <div className="space-y-0.5">
+                  {hybridRoots.map((root) => renderHybridNode(root))}
+                </div>
+              ) : (
+                <div
+                  data-testid="document-view-empty-discovery"
+                  className="m-2 space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-3.5 text-xs text-slate-700"
+                >
+                  <div className="flex items-start gap-2">
+                    <Info className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700" />
+                    <div className="space-y-1">
+                      <p className="font-semibold text-slate-900">
+                        No discovered JSON schema available
+                      </p>
+                      <p className="text-[11px] text-slate-600">
+                        Run snapshot discovery to inspect nested keys and field frequencies
+                        automatically, or author manual JSONPath rules below without losing existing
+                        rules.
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              )
+            ) : singleDocRoot ? (
+              <div className="space-y-0.5">{renderSingleNode(singleDocRoot)}</div>
+            ) : (
+              <div
+                data-testid="document-view-empty-single"
+                className="m-2 rounded-lg border border-slate-200 bg-slate-50 p-3.5 text-xs text-slate-600"
+              >
+                No sampled JSON rows were captured for Single view. Switch to Hybrid view or add
+                manual JSONPath rules.
+              </div>
+            )}
+
+            {/* Custom / Manual rules not in the discovered tree */}
+            {customRules.length > 0 && (
+              <div className="mt-3 border-t border-slate-200 pt-2.5">
+                <p className="px-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                  Manual JSONPath rules
+                </p>
+                <div className="space-y-0.5">
+                  {customRules.map(({ rule, index }) => {
+                    const isSelected = selectedManualRuleIndex === index;
+                    return (
+                      <button
+                        key={`manual-${index}`}
+                        type="button"
+                        data-testid={`doc-manual-rule-${index}`}
+                        onClick={() => {
+                          setSelectedManualRuleIndex(index);
+                          setSelectedPath(rule.path);
+                        }}
+                        className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+                          isSelected
+                            ? 'bg-emerald-50 text-slate-950 ring-1 ring-emerald-300'
+                            : 'text-slate-800 hover:bg-slate-100'
+                        }`}
+                      >
+                        <span className="truncate font-mono font-medium">
+                          {rule.path || '(empty path)'}
+                        </span>
+                        <span className="shrink-0 rounded-full bg-emerald-100 px-2 py-0.5 font-mono text-[11px] font-medium text-emerald-900">
+                          {rule.action}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* 2. Middle Pane: Field Inspector */}
+        <div
+          data-testid="doc-view-inspector"
+          className={`flex min-h-0 flex-col overflow-y-auto bg-white p-4 ${
+            livePreview ? 'w-[28%]' : 'w-[46%]'
+          }`}
+        >
+          <div className="mb-4 flex items-center justify-between border-b border-slate-200 pb-3">
+            <h3 className="text-sm font-semibold text-slate-950">Field Inspector</h3>
+            <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+              Rule config
+            </span>
+          </div>
+
+          {inspectedPath || isManualPathSelection ? (
+            <div className="space-y-4">
+              {/* JSONPath display / manual input */}
+              <div>
+                <label
+                  htmlFor={isManualPathSelection ? manualPathInputId : undefined}
+                  className="mb-1.5 block text-xs font-medium text-slate-600"
+                >
+                  JSONPath
+                </label>
+                {isManualPathSelection && inspectedRuleIndex >= 0 ? (
+                  <TextInput
+                    id={manualPathInputId}
+                    disabled={!editable}
+                    value={inspectedPath}
+                    placeholder="$.patient.ssn"
+                    onChange={(e) => {
+                      const nextPath = e.target.value;
+                      handlePatchInspectedRule({ path: nextPath });
+                      setSelectedPath(nextPath);
+                    }}
+                    className="w-full rounded-lg bg-white px-3 py-2 font-mono text-xs"
+                  />
+                ) : (
+                  <div
+                    data-testid="inspector-jsonpath"
+                    className="select-all rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900"
+                  >
+                    {inspectedPath}
+                  </div>
+                )}
+
+                {inspectedNode && (
+                  <p data-testid="inspector-occurrence" className="mt-1.5 text-xs text-slate-500">
+                    {formatFrequencyPct(inspectedNode.frequency)} of sampled rows
+                    {inspectedNode.sensitivity_hint ? (
+                      <span className="ml-2 rounded bg-amber-100 px-1.5 py-0.5 font-mono text-[10px] text-amber-900">
+                        {inspectedNode.sensitivity_hint}
+                      </span>
+                    ) : null}
+                  </p>
+                )}
+
+                {inspectedNode &&
+                  inspectedNode.masked_samples &&
+                  inspectedNode.masked_samples.length > 0 && (
+                    <div className="mt-2 flex flex-wrap gap-1">
+                      {inspectedNode.masked_samples.map((sample) => (
+                        <span
+                          key={sample}
+                          className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-[10px] text-slate-600"
+                        >
+                          {sample}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+              </div>
+
+              {/* Leaf transform selector */}
+              <div>
+                <label
+                  htmlFor={transformSelectId}
+                  className="mb-1.5 block text-xs font-medium text-slate-600"
+                >
+                  Leaf transform
+                </label>
+                <Select
+                  id={transformSelectId}
+                  data-testid="inspector-transform-select"
+                  disabled={!editable || (inspectedRule === null && isAtMaxPathRules)}
+                  aria-invalid={isInspectedActionBlocked || undefined}
+                  aria-describedby={isInspectedActionBlocked ? blockedWarningId : undefined}
+                  value={inspectedRule ? inspectedRule.action : 'unmasked'}
+                  onChange={(e) => handleSelectLeafTransform(e.target.value)}
+                  className="h-9 w-full rounded-lg bg-white px-3 text-xs"
+                >
+                  <option value="unmasked">Unmasked</option>
+                  {LEAF_COLUMN_ACTIONS.map((leaf) => {
+                    const disabledOption = !allowedLowerEnvLeafActionSet.has(leaf);
+                    return (
+                      <option key={leaf} value={leaf} disabled={disabledOption}>
+                        {leaf}
+                        {disabledOption ? ' (blocked in lower-env)' : ''}
+                      </option>
+                    );
+                  })}
+                </Select>
+              </div>
+
+              {/* Lower-env blocked action guardrail warning */}
+              {inspectedRule && isInspectedActionBlocked && (
+                <p
+                  id={blockedWarningId}
+                  role="alert"
+                  data-testid="inspector-blocked-action-warning"
+                  className="flex items-start gap-1.5 rounded-md border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900"
+                >
+                  <TriangleExclamationPoint
+                    className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600"
+                    aria-hidden="true"
+                  />
+                  <span>
+                    Leaf action <span className="font-mono">{inspectedRule.action}</span> is blocked
+                    in <span className="font-mono">lower-env</span> for{' '}
+                    <span className="font-mono">{classification}</span> columns. Choose an allowed
+                    action before applying.
+                  </span>
+                </p>
+              )}
+
+              {/* Key reference + Leaf transform parameters */}
+              {inspectedRule && (
+                <div className="space-y-3">
+                  {actionSupportsKeyName(
+                    inspectedRule.action,
+                    inspectedRule.transform_params ?? null,
+                  ) && (
+                    <KeyReferenceField
+                      label="Key reference"
+                      emptyOptionLabel="Default preview key"
+                      placeholder="patient-key"
+                      value={inspectedRule.key_name}
+                      tokenizationKeys={tokenizationKeys}
+                      canReadKeys={canReadKeys}
+                      keysQueryStatus={keysQueryStatus}
+                      editable={editable}
+                      compact
+                      showUnregisteredBadge
+                      onChange={(nextKey) =>
+                        handlePatchInspectedRule({
+                          key_name: nextKey?.trim() || undefined,
+                        })
+                      }
+                    />
+                  )}
+
+                  <LeafTransformParamsEditor
+                    action={inspectedRule.action}
+                    params={inspectedRule.transform_params ?? null}
+                    editable={editable}
+                    maxKeepLast={maxKeepLast}
+                    isLowerEnvPhiDirect={isLowerEnvPhiDirect}
+                    environment={environment}
+                    draftSourceKey={`${draftSourceKey}:doc:${inspectedPath}`}
+                    compact
+                    onChange={(nextSubParams) =>
+                      handlePatchInspectedRule({
+                        transform_params: nextSubParams ?? undefined,
+                      })
+                    }
+                  />
+                </div>
+              )}
+
+              {/* Remove rule action */}
+              {editable && inspectedRule && (
+                <div className="border-t border-slate-200 pt-3">
+                  <button
+                    type="button"
+                    data-testid="inspector-remove-rule"
+                    onClick={handleRemoveInspectedRule}
+                    className="text-xs font-medium text-rose-700 hover:underline"
+                  >
+                    Remove rule
+                  </button>
+                </div>
+              )}
+
+              {draftRules.length === 0 && (
+                <p
+                  role="alert"
+                  className="rounded-md border border-amber-200 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-900"
+                >
+                  At least one JSONPath rule is required for{' '}
+                  <span className="font-mono">json_mask</span>.
+                </p>
+              )}
+
+              {(isAtMaxPathRules || exceedsMaxPathRules) && (
+                <p
+                  role="alert"
+                  data-testid="inspector-max-rules-warning"
+                  className="rounded-md border border-amber-200 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-900"
+                >
+                  {exceedsMaxPathRules
+                    ? `Too many JSONPath rules (${draftRules.length}/${MAX_PATH_RULES}). Remove rules before applying.`
+                    : `Maximum of ${MAX_PATH_RULES} JSONPath rules reached.`}
+                </p>
+              )}
+            </div>
+          ) : (
+            <p className="text-xs text-slate-500">
+              Select a field from the JSON tree or click <strong>Manual path</strong> to configure a
+              masking rule.
+            </p>
+          )}
+        </div>
+
+        {/* 3. Right Pane: Live Masked Preview (Side-by-Side Original vs Transformed) */}
+        {livePreview && (
+          <div
+            data-testid="doc-view-live-preview"
+            className="flex min-h-0 w-[36%] flex-col bg-white"
+          >
+            <div className="flex h-11 shrink-0 items-center justify-between border-b border-slate-200 bg-slate-50 px-4">
+              <span className="text-xs font-semibold text-slate-900">Live masked preview</span>
+              {sampleDocuments.length > 0 && (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    aria-label="Previous preview row"
+                    data-testid="preview-prev-row"
+                    onClick={() => stepRow(-1)}
+                    className="flex h-6 w-6 items-center justify-center rounded border border-slate-200 bg-white text-slate-600 hover:bg-slate-100"
+                  >
+                    <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                  <span
+                    data-testid="preview-row-counter"
+                    className="px-1 font-mono text-xs tabular-nums text-slate-800"
+                  >
+                    Row {safeRowIndex + 1} / {sampleDocuments.length}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="Next preview row"
+                    data-testid="preview-next-row"
+                    onClick={() => stepRow(1)}
+                    className="flex h-6 w-6 items-center justify-center rounded border border-slate-200 bg-white text-slate-600 hover:bg-slate-100"
+                  >
+                    <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {previewResult ? (
+              <div className="grid min-h-0 flex-1 grid-cols-1 divide-y divide-slate-200 overflow-y-auto">
+                {/* Original masked sample */}
+                <div className="flex min-h-0 flex-col p-3.5">
+                  <p className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                    Masked sample (worker-masked)
+                  </p>
+                  <ScrollableRegion axis="x" ariaLabel="Masked sample JSON">
+                    <pre
+                      data-testid="preview-original-json"
+                      className="whitespace-pre font-mono text-xs leading-5 text-slate-800"
+                    >
+                      {renderFormattedJsonValue(previewResult.original, '$', new Set<string>())}
+                    </pre>
+                  </ScrollableRegion>
+                </div>
+
+                {/* Transformed output */}
+                <div className="flex min-h-0 flex-col p-3.5">
+                  <p className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-emerald-700">
+                    Transformed output ({draftRules.length}{' '}
+                    {draftRules.length === 1 ? 'rule' : 'rules'})
+                  </p>
+                  <ScrollableRegion axis="x" ariaLabel="Transformed output JSON">
+                    <pre
+                      data-testid="preview-transformed-json"
+                      className="whitespace-pre font-mono text-xs leading-5 text-slate-800"
+                    >
+                      {renderFormattedJsonValue(
+                        previewResult.transformed,
+                        '$',
+                        previewResult.transformedPaths,
+                      )}
+                    </pre>
+                  </ScrollableRegion>
+                </div>
+              </div>
+            ) : (
+              <div className="flex flex-1 items-center justify-center p-6 text-center text-xs text-slate-500">
+                No masked JSON sample rows are available for this column yet. Run snapshot discovery
+                to enable live document preview.
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </ModalDialog>
+  );
+}

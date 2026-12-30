@@ -1,6 +1,6 @@
--- 0033_user_groups.up.sql
+-- 0036_user_groups.up.sql
 -- Add native user groups with RBAC role inheritance and optional OIDC IdP claim bindings.
--- Reversible via 0033_user_groups.down.sql.
+-- Reversible via 0036_user_groups.down.sql.
 
 CREATE TABLE user_groups (
     id             UUID PRIMARY KEY,

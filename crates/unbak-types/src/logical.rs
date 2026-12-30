@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 
 use arrow_schema::{DataType, Field, TimeUnit};
 
@@ -20,6 +21,9 @@ pub const SOURCE_COLUMN_METADATA_KEY: &str = "unbak.source_column";
 
 /// Maximum supported decimal precision (Arrow `Decimal128` / SQL Server `DECIMAL`).
 pub const MAX_DECIMAL_PRECISION: u8 = 38;
+
+/// Maximum permitted nesting depth for [`LogicalType::List`] (1D-only across sources and sinks).
+pub const MAX_LIST_DEPTH: usize = 1;
 
 /// Canonical logical types shared across all unbak sources, transforms, and sinks.
 ///
@@ -71,6 +75,9 @@ pub enum LogicalType {
     /// RFC 4122 128-bit UUID, represented physically as Arrow `FixedSizeBinary(16)` with
     /// field metadata `unbak.logical_type = "uuid"`.
     Uuid,
+    /// Homogeneous single-dimensional list of elements, represented physically as Arrow
+    /// `DataType::List` with a nullable `"item"` child field preserving element metadata.
+    List(Box<LogicalType>),
 }
 
 impl LogicalType {
@@ -113,19 +120,49 @@ impl LogicalType {
         Ok(Self::FixedSizeBinary(length))
     }
 
-    /// Validate invariants of this logical type (decimal bounds and fixed-size binary width).
+    /// Construct and validate a 1D [`LogicalType::List`].
     ///
     /// # Errors
-    /// Returns [`TypeError::InvalidDecimal`] or [`TypeError::InvalidFixedSizeBinary`] if invalid.
+    /// Returns [`TypeError::NestedListUnsupported`] if `element` is itself a [`LogicalType::List`],
+    /// or propagates [`TypeError`] if `element` fails [`Self::validate`].
+    ///
+    /// # Examples
+    /// ```
+    /// use unbak_types::LogicalType;
+    ///
+    /// let tags = LogicalType::list(LogicalType::Utf8)?;
+    /// assert_eq!(tags, LogicalType::List(Box::new(LogicalType::Utf8)));
+    /// # Ok::<(), unbak_types::TypeError>(())
+    /// ```
+    pub fn list(element: Self) -> Result<Self, TypeError> {
+        if matches!(element, Self::List(_)) {
+            return Err(TypeError::NestedListUnsupported);
+        }
+        element.validate()?;
+        Ok(Self::List(Box::new(element)))
+    }
+
+    /// Validate invariants of this logical type (decimal bounds, fixed-size binary width, and
+    /// 1D list element invariants).
+    ///
+    /// # Errors
+    /// Returns [`TypeError::InvalidDecimal`], [`TypeError::InvalidFixedSizeBinary`], or
+    /// [`TypeError::NestedListUnsupported`] if invalid.
     pub fn validate(&self) -> Result<(), TypeError> {
-        match *self {
-            Self::Decimal { precision, scale } => validate_decimal(precision, scale),
+        match self {
+            Self::Decimal { precision, scale } => validate_decimal(*precision, *scale),
             Self::FixedSizeBinary(length) => {
-                if length <= 0 {
-                    Err(TypeError::InvalidFixedSizeBinary { length })
+                if *length <= 0 {
+                    Err(TypeError::InvalidFixedSizeBinary { length: *length })
                 } else {
                     Ok(())
                 }
+            }
+            Self::List(element) => {
+                if matches!(element.as_ref(), Self::List(_)) {
+                    return Err(TypeError::NestedListUnsupported);
+                }
+                element.validate()
             }
             _ => Ok(()),
         }
@@ -141,7 +178,7 @@ impl LogicalType {
     /// Returns [`TypeError`] if the logical type fails [`Self::validate`].
     pub fn to_arrow_type(&self) -> Result<DataType, TypeError> {
         self.validate()?;
-        Ok(match *self {
+        Ok(match self {
             Self::Boolean => DataType::Boolean,
             Self::Int8 => DataType::Int8,
             Self::Int16 => DataType::Int16,
@@ -150,17 +187,18 @@ impl LogicalType {
             Self::UInt8 => DataType::UInt8,
             Self::Float32 => DataType::Float32,
             Self::Float64 => DataType::Float64,
-            Self::Decimal { precision, scale } => DataType::Decimal128(precision, scale),
+            Self::Decimal { precision, scale } => DataType::Decimal128(*precision, *scale),
             Self::Utf8 => DataType::Utf8,
             Self::LargeUtf8 => DataType::LargeUtf8,
             Self::Binary => DataType::Binary,
             Self::LargeBinary => DataType::LargeBinary,
-            Self::FixedSizeBinary(length) => DataType::FixedSizeBinary(length),
+            Self::FixedSizeBinary(length) => DataType::FixedSizeBinary(*length),
             Self::Date32 => DataType::Date32,
             Self::Time64Nanosecond => DataType::Time64(TimeUnit::Nanosecond),
             Self::TimestampMicrosecond => DataType::Timestamp(TimeUnit::Microsecond, None),
             Self::TimestampNanosecond => DataType::Timestamp(TimeUnit::Nanosecond, None),
             Self::Uuid => DataType::FixedSizeBinary(16),
+            Self::List(element) => DataType::List(Arc::new(element.to_arrow_field("item", true)?)),
         })
     }
 
@@ -234,7 +272,7 @@ impl LogicalType {
     /// Returns [`TypeError::UnsupportedArrowType`], [`TypeError::InvalidDecimal`], or
     /// [`TypeError::InvalidFixedSizeBinary`].
     pub fn from_arrow_type(data_type: &DataType) -> Result<Self, TypeError> {
-        match *data_type {
+        match data_type {
             DataType::Boolean => Ok(Self::Boolean),
             DataType::Int8 => Ok(Self::Int8),
             DataType::Int16 => Ok(Self::Int16),
@@ -243,16 +281,22 @@ impl LogicalType {
             DataType::UInt8 => Ok(Self::UInt8),
             DataType::Float32 => Ok(Self::Float32),
             DataType::Float64 => Ok(Self::Float64),
-            DataType::Decimal128(precision, scale) => Self::decimal(precision, scale),
+            DataType::Decimal128(precision, scale) => Self::decimal(*precision, *scale),
             DataType::Utf8 => Ok(Self::Utf8),
             DataType::LargeUtf8 => Ok(Self::LargeUtf8),
             DataType::Binary => Ok(Self::Binary),
             DataType::LargeBinary => Ok(Self::LargeBinary),
-            DataType::FixedSizeBinary(length) => Self::fixed_size_binary(length),
+            DataType::FixedSizeBinary(length) => Self::fixed_size_binary(*length),
             DataType::Date32 => Ok(Self::Date32),
             DataType::Time64(TimeUnit::Nanosecond) => Ok(Self::Time64Nanosecond),
             DataType::Timestamp(TimeUnit::Microsecond, None) => Ok(Self::TimestampMicrosecond),
             DataType::Timestamp(TimeUnit::Nanosecond, None) => Ok(Self::TimestampNanosecond),
+            DataType::List(item_field) => {
+                if matches!(item_field.data_type(), DataType::List(_)) {
+                    return Err(TypeError::NestedListUnsupported);
+                }
+                Self::list(Self::from_arrow_field(item_field.as_ref())?)
+            }
             _ => Err(TypeError::UnsupportedArrowType {
                 arrow_type: format!("{data_type:?}"),
             }),
@@ -262,7 +306,7 @@ impl LogicalType {
 
 impl fmt::Display for LogicalType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
+        match self {
             Self::Boolean => f.write_str("boolean"),
             Self::Int8 => f.write_str("int8"),
             Self::Int16 => f.write_str("int16"),
@@ -282,6 +326,27 @@ impl fmt::Display for LogicalType {
             Self::TimestampMicrosecond => f.write_str("timestamp_us"),
             Self::TimestampNanosecond => f.write_str("timestamp_ns"),
             Self::Uuid => f.write_str("uuid"),
+            Self::List(_) => {
+                let mut depth = 0usize;
+                let mut cur = self;
+                while let Self::List(inner) = cur {
+                    if depth >= MAX_LIST_DEPTH {
+                        f.write_str("list<...>")?;
+                        for _ in 0..depth {
+                            f.write_str(">")?;
+                        }
+                        return Ok(());
+                    }
+                    f.write_str("list<")?;
+                    depth += 1;
+                    cur = inner.as_ref();
+                }
+                write!(f, "{cur}")?;
+                for _ in 0..depth {
+                    f.write_str(">")?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -443,9 +508,70 @@ mod tests {
             (LogicalType::TimestampMicrosecond, "timestamp_us"),
             (LogicalType::TimestampNanosecond, "timestamp_ns"),
             (LogicalType::Uuid, "uuid"),
+            (LogicalType::List(Box::new(LogicalType::Utf8)), "list<utf8>"),
+            (LogicalType::List(Box::new(LogicalType::Uuid)), "list<uuid>"),
         ];
         for (logical, expected) in cases {
             assert_eq!(logical.to_string(), expected);
         }
+    }
+
+    #[test]
+    fn list_logical_type_round_trips_through_arrow_field_including_uuid_metadata() {
+        let cases = [
+            LogicalType::list(LogicalType::Utf8).expect("list utf8"),
+            LogicalType::list(LogicalType::Int32).expect("list int32"),
+            LogicalType::list(LogicalType::Uuid).expect("list uuid"),
+            LogicalType::list(LogicalType::FixedSizeBinary(16)).expect("list bin16"),
+            LogicalType::list(LogicalType::decimal(18, 4).expect("dec")).expect("list dec"),
+        ];
+
+        for logical in cases {
+            let field = logical
+                .to_arrow_field("col", true)
+                .expect("list arrow field");
+            assert!(matches!(field.data_type(), DataType::List(_)));
+            let recovered =
+                LogicalType::from_arrow_field(&field).expect("recover list logical type");
+            assert_eq!(recovered, logical);
+        }
+
+        // Verify invalid inner element types are rejected.
+        assert!(LogicalType::list(LogicalType::FixedSizeBinary(0)).is_err());
+        assert!(
+            LogicalType::List(Box::new(LogicalType::Decimal {
+                precision: 0,
+                scale: 0,
+            }))
+            .to_arrow_field("bad", true)
+            .is_err()
+        );
+
+        // Verify nested 2D+ lists are rejected across constructor, validate, and Arrow conversion.
+        let one_d = LogicalType::list(LogicalType::Utf8).expect("1D list");
+        assert_eq!(
+            LogicalType::list(one_d.clone()),
+            Err(TypeError::NestedListUnsupported)
+        );
+        let manual_nested = LogicalType::List(Box::new(one_d));
+        assert_eq!(
+            manual_nested.validate(),
+            Err(TypeError::NestedListUnsupported)
+        );
+        assert_eq!(
+            manual_nested.to_arrow_type(),
+            Err(TypeError::NestedListUnsupported)
+        );
+        assert_eq!(manual_nested.to_string(), "list<list<...>>");
+
+        let nested_arrow = DataType::List(Arc::new(Field::new(
+            "item",
+            DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+            true,
+        )));
+        assert_eq!(
+            LogicalType::from_arrow_type(&nested_arrow),
+            Err(TypeError::NestedListUnsupported)
+        );
     }
 }

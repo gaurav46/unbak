@@ -13,6 +13,7 @@ import { errorMessage } from '../api/client';
 import type {
   CatalogTable,
   ClassificationLabel,
+  JsonColumnSchema,
   PolicyColumnRule,
   PolicyEnvironment,
   PolicyTableRule,
@@ -63,6 +64,8 @@ export interface TablePreviewPanelProps {
   catalogTables?: ReadonlyMap<string, CatalogTable>;
   /** Policy-scoped virtual foreign keys (used for `cross_table_sum` join discovery). */
   virtualForeignKeys?: readonly PolicyVirtualForeignKey[];
+  /** Worker-discovered JSON column schemas keyed by `schema.table:column`. */
+  jsonSchemasByColumn?: ReadonlyMap<string, JsonColumnSchema>;
   onManagePresets?: () => void;
 }
 
@@ -148,6 +151,7 @@ export function TablePreviewPanel({
   allTables,
   catalogTables,
   virtualForeignKeys,
+  jsonSchemasByColumn,
   onManagePresets,
 }: TablePreviewPanelProps) {
   const { hasPermission } = useSession();
@@ -541,18 +545,17 @@ export function TablePreviewPanel({
             </div>
 
             <div className="flex items-center gap-2 text-xs text-slate-600">
-              {isLoading && (
-                <LoadingStatus
-                  data-testid="table-preview-loading"
-                  className="inline-flex items-center gap-1.5 text-xs text-indigo-700"
-                >
-                  <span
-                    className="inline-block h-2 w-2 animate-pulse rounded-full bg-indigo-600"
-                    aria-hidden="true"
-                  />
-                  Updating…
-                </LoadingStatus>
-              )}
+              <LoadingStatus
+                active={isLoading}
+                testId={isLoading ? 'table-preview-loading' : undefined}
+                className="inline-flex items-center gap-1.5 text-xs text-indigo-700"
+              >
+                <span
+                  className="inline-block h-2 w-2 animate-pulse rounded-full bg-indigo-600"
+                  aria-hidden="true"
+                />
+                Updating…
+              </LoadingStatus>
               <span
                 data-testid="table-preview-row-count"
                 role="status"
@@ -840,6 +843,9 @@ export function TablePreviewPanel({
           allTables={allTables}
           catalogTables={catalogTables}
           virtualForeignKeys={virtualForeignKeys}
+          jsonColumnSchema={
+            jsonSchemasByColumn?.get(`${tableRef}:${activeColumnRule.column}`) ?? null
+          }
         />
       )}
     </div>

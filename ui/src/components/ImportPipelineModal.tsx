@@ -50,6 +50,7 @@ import {
   TextInput,
   Heading,
 } from './FormControls';
+import { LiveStatusRegion } from './LiveStatusRegion';
 import { ModalDialog, useModalFocusContext } from './ModalDialog';
 import { QueryBackedSelect, type PickerQueryStatus } from './PickerQueryState';
 import { QueryErrorBanner } from './QueryErrorBanner';
@@ -565,18 +566,18 @@ function ImportPipelineModalBody({
       </div>
 
       {/* 2. File upload dropzone / loaded summary bar / paste editor */}
-      {isLoadedSummaryVisible && bundle ? (
-        <div className="rounded-lg border border-outline bg-slate-50/80 p-3.5 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div role="status" aria-live="polite" className="flex items-center gap-2 min-w-0">
-              <FileBraces className="h-4 w-4 shrink-0 text-indigo-700" aria-hidden="true" />
-              <span className="truncate font-mono text-xs font-semibold text-slate-900">
-                {sourceFileName ?? `${bundle.pipeline.name}.json`}
-              </span>
-              <span className="text-slate-600">
-                · Valid v{bundle.export_version} config · {parsed.fieldCount} fields
-              </span>
-            </div>
+      <LiveStatusRegion
+        tone="neutral"
+        testId="import-loaded-summary-status"
+        icon={<FileBraces className="h-4 w-4 shrink-0 text-indigo-700" aria-hidden="true" />}
+        message={
+          isLoadedSummaryVisible && bundle
+            ? `${sourceFileName ?? `${bundle.pipeline.name}.json`} · Valid v${bundle.export_version} config · ${parsed.fieldCount} fields`
+            : null
+        }
+        className="rounded-lg border-outline bg-slate-50/80 p-3.5 text-xs font-normal text-slate-700"
+        actionSlot={
+          isLoadedSummaryVisible && bundle ? (
             <div className="flex items-center gap-3 shrink-0">
               <button
                 ref={summaryActionRef}
@@ -611,20 +612,22 @@ function ImportPipelineModalBody({
                 )}
               </button>
             </div>
-          </div>
-          {showJsonPreview && (
-            <ScrollableRegion
-              id={jsonPreviewId}
-              ariaLabel="Imported pipeline JSON preview"
-              className="max-h-48 rounded-lg border border-slate-200 bg-white p-3"
-            >
-              <pre className="font-mono text-[11px] leading-relaxed text-slate-800 whitespace-pre">
-                {JSON.stringify(bundle, null, 2)}
-              </pre>
-            </ScrollableRegion>
-          )}
-        </div>
-      ) : (
+          ) : undefined
+        }
+      >
+        {isLoadedSummaryVisible && bundle && showJsonPreview && (
+          <ScrollableRegion
+            id={jsonPreviewId}
+            ariaLabel="Imported pipeline JSON preview"
+            className="mt-2 max-h-48 rounded-lg border border-slate-200 bg-white p-3"
+          >
+            <pre className="font-mono text-[11px] leading-relaxed text-slate-800 whitespace-pre">
+              {JSON.stringify(bundle, null, 2)}
+            </pre>
+          </ScrollableRegion>
+        )}
+      </LiveStatusRegion>
+      {!(isLoadedSummaryVisible && bundle) && (
         <div className="rounded-lg border border-outline bg-slate-50/70 p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-slate-700">

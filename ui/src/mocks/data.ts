@@ -21,6 +21,7 @@ import type {
   GroupMembershipSource,
   InvitationDeliveryStatus,
   InvitationStatus,
+  JsonColumnSchema,
   LineageEdge,
   NotificationChannel,
   NotificationDelivery,
@@ -1120,6 +1121,221 @@ const CLAIMS_TABLES: TableSeed[] = [
 interface MockCatalog {
   snapshotId: string;
   tables: CatalogTable[];
+  json_schemas?: JsonColumnSchema[];
+}
+
+function mockClinicalJsonSchemas(): JsonColumnSchema[] {
+  return [
+    {
+      table_ref: 'dbo.Patients',
+      column_name: 'intake_notes',
+      sampled_rows: 100,
+      parse_error_rows: 2,
+      truncated: false,
+      nodes: [
+        {
+          path: '$',
+          parent_path: null,
+          key: '$',
+          depth: 0,
+          value_types: ['object'],
+          present_count: 98,
+          frequency: 1,
+          is_leaf: false,
+          masked_samples: [],
+          sensitivity_hint: null,
+        },
+        {
+          path: '$.patient',
+          parent_path: '$',
+          key: 'patient',
+          depth: 1,
+          value_types: ['object'],
+          present_count: 98,
+          frequency: 1,
+          is_leaf: false,
+          masked_samples: [],
+          sensitivity_hint: null,
+        },
+        {
+          path: '$.patient.ssn',
+          parent_path: '$.patient',
+          key: 'ssn',
+          depth: 2,
+          value_types: ['string'],
+          present_count: 92,
+          frequency: 0.94,
+          is_leaf: true,
+          masked_samples: ['***-**-****'],
+          sensitivity_hint: 'phi.direct',
+        },
+        {
+          path: '$.patient.full_name',
+          parent_path: '$.patient',
+          key: 'full_name',
+          depth: 2,
+          value_types: ['string'],
+          present_count: 98,
+          frequency: 1,
+          is_leaf: true,
+          masked_samples: ['A*** S***'],
+          sensitivity_hint: 'phi.direct',
+        },
+        {
+          path: '$.patient.email',
+          parent_path: '$.patient',
+          key: 'email',
+          depth: 2,
+          value_types: ['string'],
+          present_count: 85,
+          frequency: 0.87,
+          is_leaf: true,
+          masked_samples: ['a***@e***.org'],
+          sensitivity_hint: 'phi.direct',
+        },
+        {
+          path: '$.patient.dob',
+          parent_path: '$.patient',
+          key: 'dob',
+          depth: 2,
+          value_types: ['string'],
+          present_count: 96,
+          frequency: 0.98,
+          is_leaf: true,
+          masked_samples: ['19**-**-**'],
+          sensitivity_hint: 'phi.quasi',
+        },
+        {
+          path: '$.patient.contacts',
+          parent_path: '$.patient',
+          key: 'contacts',
+          depth: 2,
+          value_types: ['array'],
+          present_count: 71,
+          frequency: 0.72,
+          is_leaf: false,
+          masked_samples: [],
+          sensitivity_hint: null,
+        },
+        {
+          path: '$.patient.contacts[*].phone',
+          parent_path: '$.patient.contacts',
+          key: 'phone',
+          depth: 4,
+          value_types: ['string'],
+          present_count: 71,
+          frequency: 0.72,
+          is_leaf: true,
+          masked_samples: ['(***) ***-****'],
+          sensitivity_hint: 'phi.direct',
+        },
+        {
+          path: '$.patient.contacts[*].relation',
+          parent_path: '$.patient.contacts',
+          key: 'relation',
+          depth: 4,
+          value_types: ['string'],
+          present_count: 71,
+          frequency: 0.72,
+          is_leaf: true,
+          masked_samples: ['S*****'],
+          sensitivity_hint: null,
+        },
+        {
+          path: '$.visit',
+          parent_path: '$',
+          key: 'visit',
+          depth: 1,
+          value_types: ['object'],
+          present_count: 94,
+          frequency: 0.96,
+          is_leaf: false,
+          masked_samples: [],
+          sensitivity_hint: null,
+        },
+        {
+          path: '$.visit.triage_level',
+          parent_path: '$.visit',
+          key: 'triage_level',
+          depth: 2,
+          value_types: ['number'],
+          present_count: 94,
+          frequency: 0.96,
+          is_leaf: true,
+          masked_samples: ['*'],
+          sensitivity_hint: null,
+        },
+        {
+          path: '$.visit.consent_signed',
+          parent_path: '$.visit',
+          key: 'consent_signed',
+          depth: 2,
+          value_types: ['boolean'],
+          present_count: 94,
+          frequency: 0.96,
+          is_leaf: true,
+          masked_samples: ['****'],
+          sensitivity_hint: null,
+        },
+        {
+          path: '$.visit.department',
+          parent_path: '$.visit',
+          key: 'department',
+          depth: 2,
+          value_types: ['string'],
+          present_count: 94,
+          frequency: 0.96,
+          is_leaf: true,
+          masked_samples: ['C*********'],
+          sensitivity_hint: null,
+        },
+      ],
+      sample_documents: [
+        {
+          patient: {
+            ssn: '***-**-****',
+            full_name: 'A*** S***',
+            email: 'a***@e***.org',
+            dob: '19**-**-**',
+            contacts: [
+              { phone: '(***) ***-****', relation: 'S*****' },
+              { phone: '(***) ***-****', relation: 'P*****' },
+            ],
+          },
+          visit: {
+            triage_level: '*',
+            consent_signed: '****',
+            department: 'C*********',
+          },
+        },
+        {
+          patient: {
+            ssn: '***-**-****',
+            full_name: 'M*** R***',
+            email: 'm***@e***.org',
+            dob: '19**-**-**',
+            contacts: [{ phone: '(***) ***-****', relation: 'S*****' }],
+          },
+          visit: {
+            triage_level: '*',
+            consent_signed: '****',
+            department: 'O*********',
+          },
+        },
+        {
+          patient: {
+            full_name: 'J*** D***',
+            dob: '19**-**-**',
+          },
+          visit: {
+            triage_level: '*',
+            consent_signed: '****',
+            department: 'E********',
+          },
+        },
+      ],
+    },
+  ];
 }
 
 function buildCatalog(snapshotIndex: number, snapshotId: string, seeds: TableSeed[]): MockCatalog {
@@ -1163,7 +1379,11 @@ function buildCatalog(snapshotIndex: number, snapshotId: string, seeds: TableSee
       columns,
     };
   });
-  return { snapshotId, tables };
+  return {
+    snapshotId,
+    tables,
+    json_schemas: seeds === CLINICAL_TABLES ? mockClinicalJsonSchemas() : [],
+  };
 }
 
 interface SuggestionSeed {
@@ -3021,6 +3241,13 @@ export function createInitialMockState(): MockState {
       destination_namespace_format: null,
       destination_table_prefix: null,
       include_destination_metadata_columns: false,
+      dead_letter_policy: {
+        mode: 'quarantine_continue',
+        max_rejected_rows_per_partition: 500,
+        uri_prefix: 's3://clinical-dlq-prod/unbak',
+        encryption_key_id: 'dlq-kek',
+        encryption_key_version: 3,
+      },
       tags: [TAG_CLINICAL, TAG_LOWER_ENV],
       created_by: OPERATOR,
       created_at: '2026-11-19T09:00:00Z',

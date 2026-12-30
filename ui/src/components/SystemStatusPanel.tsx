@@ -28,6 +28,14 @@ import {
   validateWorkerPath,
 } from '../lib/workerCommand';
 import { formatWorkerMemoryLimitsCompact } from '../lib/workerMemory';
+import {
+  DEFAULT_ZONE_FILTER_VALUE,
+  collectKnownZones,
+  formatWorkerZoneLabel,
+  normalizeWorkerZoneOrNull,
+  summarizeWorkerZones,
+  validateWorkerZone,
+} from '../lib/workerZone';
 import { FormField, OutlinedButton, Select, TextInput, Heading } from './FormControls';
 import { LoadingStatus } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
@@ -52,9 +60,12 @@ export interface SystemStatusPanelProps {
 export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
   const announce = useLiveAnnounce();
   const [searchQuery, setSearchQuery] = useState('');
+  const [zoneFilter, setZoneFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<WorkerHealthStatus | 'all'>('all');
+  const [remediationZone, setRemediationZone] = useState('');
   const [kekFile, setKekFile] = useState(DEFAULT_REMEDIATION_KEK_FILE);
   const [allowedBackupDir, setAllowedBackupDir] = useState(DEFAULT_REMEDIATION_ALLOWED_BACKUP_DIR);
+  const [copiedInlineZoneKey, setCopiedInlineZoneKey] = useState<string | null>(null);
   const pendingFilterAnnouncementRef = useRef<'search' | 'select' | null>(null);
   const {
     status: copyCommandStatus,
@@ -66,6 +77,16 @@ export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
     onSuccess: () => announce('Worker start command copied to clipboard.'),
     onError: () => announce('Failed to copy worker start command to clipboard.'),
   });
+  const {
+    status: inlineCopyStatus,
+    copy: copyInlineCommand,
+    reset: resetInlineCopy,
+  } = useCopyFeedback({
+    allowExecCommandFallback: true,
+    resetStatusOnTimeout: true,
+    onSuccess: () => announce('Zone worker start command copied to clipboard.'),
+    onError: () => announce('Failed to copy zone worker start command to clipboard.'),
+  });
 
   const systemStatusQuery = useSystemStatus({ active: true });
   const workersQuery = useSystemWorkers({ active: true });
@@ -76,14 +97,17 @@ export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
   const isWorkersOnlyError = hasWorkersError && !hasStatusError;
   const isWorkerAgingPaused = hasWorkersError;
   const isStatusAgingPaused = hasStatusError;
+  const remediationZoneValidation = validateWorkerZone(remediationZone);
   const kekFileValidation = validateWorkerPath(kekFile, 'KEK file path');
   const allowedBackupDirValidation = validateWorkerPath(
     allowedBackupDir,
     'Allowed backup directory',
   );
-  const canCopyRemediationCommand = kekFileValidation.ok && allowedBackupDirValidation.ok;
+  const canCopyRemediationCommand =
+    remediationZoneValidation.ok && kekFileValidation.ok && allowedBackupDirValidation.ok;
   const remediationCommand = canCopyRemediationCommand
     ? buildWorkerRemediationCommand({
+        zone: remediationZoneValidation.value,
         kekFile: kekFileValidation.value,
         allowedBackupDir: allowedBackupDirValidation.value,
       })
@@ -108,23 +132,46 @@ export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
     ? workersQuery.dataUpdatedAt || nowMs
     : Math.max(nowMs, workersQuery.dataUpdatedAt);
 
+  const knownZones = useMemo(() => collectKnownZones(workers), [workers]);
+  const zoneSummaries = useMemo(() => summarizeWorkerZones(workers), [workers]);
+
+  const inlineRemediationZones = useMemo(() => {
+    if (display.fleet.activeCount === 0) return [];
+    if (zoneFilter !== 'all') {
+      const selected = zoneSummaries.find((summary) => summary.key === zoneFilter);
+      return selected && selected.onlineCount === 0 ? [selected] : [];
+    }
+    return zoneSummaries.filter((summary) => summary.zone !== null && summary.onlineCount === 0);
+  }, [display.fleet.activeCount, zoneFilter, zoneSummaries]);
+
   const filteredWorkers = useMemo(() => {
     const needle = searchQuery.trim().toLowerCase();
     return workers.filter((worker) => {
       if (statusFilter !== 'all' && worker.status !== statusFilter) {
         return false;
       }
+      if (zoneFilter === DEFAULT_ZONE_FILTER_VALUE) {
+        if (normalizeWorkerZoneOrNull(worker.zone) !== null) {
+          return false;
+        }
+      } else if (zoneFilter !== 'all') {
+        if (normalizeWorkerZoneOrNull(worker.zone) !== zoneFilter) {
+          return false;
+        }
+      }
       if (needle) {
         const activity = formatWorkerActivity(worker).toLowerCase();
+        const zoneLabel = formatWorkerZoneLabel(worker.zone).toLowerCase();
         return (
           worker.worker_id.toLowerCase().includes(needle) ||
+          zoneLabel.includes(needle) ||
           activity.includes(needle) ||
           (worker.active_job_id?.toLowerCase().includes(needle) ?? false)
         );
       }
       return true;
     });
-  }, [workers, searchQuery, statusFilter]);
+  }, [workers, searchQuery, statusFilter, zoneFilter]);
 
   useEffect(() => {
     const source = pendingFilterAnnouncementRef.current;
@@ -157,6 +204,7 @@ export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
     filteredWorkers.length,
     searchQuery,
     statusFilter,
+    zoneFilter,
     workers.length,
     workersQuery.isLoading,
   ]);
@@ -316,7 +364,38 @@ export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
             </div>
           </div>
 
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+            <FormField
+              label="Worker zone (optional)"
+              labelClassName="mb-1 text-amber-950"
+              hint={
+                remediationZone.trim()
+                  ? 'Included as --zone for strict zone routing.'
+                  : 'Empty: registers as an unzoned default worker.'
+              }
+              hintClassName="text-amber-900"
+              error={remediationZoneValidation.ok ? null : remediationZoneValidation.error}
+              errorLive="polite"
+            >
+              {(controlProps) => (
+                <TextInput
+                  {...controlProps}
+                  type="text"
+                  value={remediationZone}
+                  placeholder="e.g. us-east-vpc"
+                  onChange={(e) => {
+                    setRemediationZone(e.target.value);
+                    if (copyCommandStatus !== 'idle') {
+                      resetCopyCommand();
+                    }
+                  }}
+                  className={`w-full rounded-lg bg-white px-3 py-1.5 font-mono text-xs ${
+                    remediationZoneValidation.ok ? 'border-amber-200' : 'border-rose-600'
+                  }`}
+                />
+              )}
+            </FormField>
+
             <FormField
               label="KEK file path"
               labelClassName="mb-1 text-amber-950"
@@ -444,11 +523,28 @@ export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
                   pendingFilterAnnouncementRef.current = 'search';
                   setSearchQuery(e.target.value);
                 }}
-                placeholder="Filter by worker ID or job…"
+                placeholder="Filter by worker ID, zone, or job…"
                 aria-label="Filter workers by ID or activity"
                 className="w-56 rounded-full pl-8 pr-3 py-1.5 text-xs"
               />
             </div>
+            <Select
+              aria-label="Filter workers by zone"
+              value={zoneFilter}
+              onChange={(e) => {
+                pendingFilterAnnouncementRef.current = 'select';
+                setZoneFilter(e.target.value);
+              }}
+              className="rounded-full px-3 py-1.5 text-xs"
+            >
+              <option value="all">Zone: All zones</option>
+              {knownZones.map((zone) => (
+                <option key={zone} value={zone}>
+                  Zone: {zone}
+                </option>
+              ))}
+              <option value={DEFAULT_ZONE_FILTER_VALUE}>Zone: Default</option>
+            </Select>
             <Select
               aria-label="Filter workers by health status"
               value={statusFilter}
@@ -466,7 +562,128 @@ export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
           </div>
         </div>
 
+        {zoneSummaries.length > 0 && (
+          <div
+            data-testid="worker-zone-summary-strip"
+            role="group"
+            aria-label="Per-zone worker health summary"
+            className="flex flex-wrap items-center gap-2"
+          >
+            {zoneSummaries.map((summary) => {
+              const isSelected = zoneFilter === summary.key;
+              const isZeroOnline = summary.onlineCount === 0;
+              const countDetail = isZeroOnline
+                ? `0 online${
+                    summary.offlineCount > 0
+                      ? ` (${summary.offlineCount} offline)`
+                      : summary.staleCount > 0
+                        ? ` (${summary.staleCount} stale)`
+                        : ''
+                  }`
+                : `${summary.onlineCount} online${
+                    summary.offlineCount > 0 ? ` (${summary.offlineCount} offline)` : ''
+                  }`;
+              const chipToneClasses = isZeroOnline
+                ? 'border-amber-300 bg-amber-50 text-amber-950 hover:bg-amber-100/80'
+                : summary.zone !== null
+                  ? 'border-emerald-200 bg-emerald-50/70 text-emerald-950 hover:bg-emerald-100/70'
+                  : 'border-slate-200 bg-surface-container-low text-on-surface hover:bg-slate-100';
+              const dotClass = isZeroOnline ? 'bg-amber-500' : 'bg-emerald-600';
+              return (
+                <button
+                  key={summary.key}
+                  type="button"
+                  data-testid={`worker-zone-chip-${summary.key}`}
+                  aria-pressed={isSelected}
+                  onClick={() => {
+                    pendingFilterAnnouncementRef.current = 'select';
+                    setZoneFilter(isSelected ? 'all' : summary.key);
+                  }}
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors ${chipToneClasses} ${
+                    isSelected ? 'ring-2 ring-primary/40 ring-offset-1' : ''
+                  }`}
+                >
+                  <span className={`h-1.5 w-1.5 rounded-full ${dotClass}`} aria-hidden="true" />{' '}
+                  <span className={summary.zone ? 'font-mono font-semibold' : 'font-semibold'}>
+                    {summary.label}
+                  </span>{' '}
+                  <span className="text-[11px] opacity-80">· {countDetail}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {inlineRemediationZones.map((summary) => {
+          const inlineCmd = buildWorkerRemediationCommand({
+            zone: summary.zone,
+            kekFile: kekFileValidation.ok ? kekFileValidation.value : DEFAULT_REMEDIATION_KEK_FILE,
+            allowedBackupDir: allowedBackupDirValidation.ok
+              ? allowedBackupDirValidation.value
+              : DEFAULT_REMEDIATION_ALLOWED_BACKUP_DIR,
+          });
+          const isCopied = copiedInlineZoneKey === summary.key && inlineCopyStatus === 'copied';
+          return (
+            <div
+              key={summary.key}
+              data-testid={`worker-zone-remediation-${summary.key}`}
+              className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50/80 px-4 py-3 text-xs text-amber-950"
+            >
+              <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                <TriangleExclamationPoint
+                  className="mt-0.5 h-4 w-4 shrink-0 text-amber-700"
+                  aria-hidden="true"
+                />
+                <div className="min-w-0 flex-1 space-y-1.5">
+                  <p role="status" className="font-medium">
+                    No online workers in zone{' '}
+                    <code className="font-mono font-semibold">{summary.label}</code>. Queued jobs
+                    will wait until a worker joins.
+                  </p>
+                  <ScrollableRegion
+                    axis="x"
+                    ariaLabel={`Worker start command for zone ${summary.label}`}
+                    className="rounded-lg border border-amber-200 bg-white/90 px-2.5 py-1.5"
+                  >
+                    <code
+                      data-testid={`worker-zone-remediation-command-${summary.key}`}
+                      className="block whitespace-nowrap font-mono text-[11px] text-slate-900 select-all"
+                    >
+                      {inlineCmd}
+                    </code>
+                  </ScrollableRegion>
+                </div>
+              </div>
+              <OutlinedButton
+                size="sm"
+                className="shrink-0 bg-white"
+                onClick={() => {
+                  setCopiedInlineZoneKey(summary.key);
+                  if (inlineCopyStatus !== 'idle') {
+                    resetInlineCopy();
+                  }
+                  void copyInlineCommand(inlineCmd);
+                }}
+              >
+                {isCopied ? (
+                  <Check className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                {isCopied ? 'Copied' : 'Copy command'}
+              </OutlinedButton>
+            </div>
+          );
+        })}
+
         <div className="rounded-xl border border-slate-200 bg-white shadow-xs">
+          <LoadingStatus
+            active={!(hasError && workers.length === 0) && workersQuery.isLoading}
+            as="p"
+            className="p-6 text-center text-xs text-on-surface-variant"
+          >
+            Loading tracked workers…
+          </LoadingStatus>
           {hasError && workers.length === 0 ? (
             <div
               data-testid="system-status-workers-unavailable"
@@ -481,11 +698,7 @@ export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
                   : 'Worker list unavailable while control plane API is unreachable.'}
               </p>
             </div>
-          ) : workersQuery.isLoading ? (
-            <LoadingStatus as="p" className="p-6 text-center text-xs text-on-surface-variant">
-              Loading tracked workers…
-            </LoadingStatus>
-          ) : filteredWorkers.length === 0 ? (
+          ) : workersQuery.isLoading ? null : filteredWorkers.length === 0 ? (
             <div className="flex flex-col items-center justify-center gap-2 p-8 text-center">
               <Server className="h-6 w-6 text-on-surface-variant" aria-hidden="true" />
               <p className="text-sm font-medium text-on-surface">
@@ -506,6 +719,9 @@ export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
                   <tr className="border-b border-slate-200 bg-surface-container-low text-[11px] font-semibold uppercase tracking-wide text-on-surface-variant">
                     <th scope="col" className="px-4 py-2.5 whitespace-nowrap">
                       Worker ID
+                    </th>
+                    <th scope="col" className="px-4 py-2.5 whitespace-nowrap">
+                      Zone
                     </th>
                     <th scope="col" className="px-4 py-2.5 whitespace-nowrap">
                       Status
@@ -535,6 +751,20 @@ export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
                       >
                         <td className="px-4 py-3 font-mono font-medium text-on-surface whitespace-nowrap">
                           {worker.worker_id}
+                        </td>
+                        <td
+                          data-testid={`system-status-worker-zone-${worker.worker_id}`}
+                          className="px-4 py-3 whitespace-nowrap"
+                        >
+                          {normalizeWorkerZoneOrNull(worker.zone) ? (
+                            <span className="inline-flex items-center rounded-md border border-slate-200 bg-surface-container-low px-2 py-0.5 font-mono text-[11px] font-medium text-on-surface">
+                              {normalizeWorkerZoneOrNull(worker.zone)}
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center rounded-md border border-slate-200/80 bg-white px-2 py-0.5 text-[11px] text-on-surface-variant">
+                              Default
+                            </span>
+                          )}
                         </td>
                         <td className="px-4 py-3 whitespace-nowrap">
                           <span

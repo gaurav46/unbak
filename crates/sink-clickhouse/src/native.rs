@@ -19,8 +19,8 @@ use arrow_array::types::{BinaryType, ByteArrayType, LargeBinaryType, LargeUtf8Ty
 use arrow_array::{
     Array, ArrowPrimitiveType, BooleanArray, Date32Array, Decimal128Array, FixedSizeBinaryArray,
     Float32Array, Float64Array, GenericByteArray, Int8Array, Int16Array, Int32Array, Int64Array,
-    OffsetSizeTrait, PrimitiveArray, RecordBatch, Time64NanosecondArray, TimestampMicrosecondArray,
-    TimestampNanosecondArray, UInt8Array,
+    ListArray, OffsetSizeTrait, PrimitiveArray, RecordBatch, Time64NanosecondArray,
+    TimestampMicrosecondArray, TimestampNanosecondArray, UInt8Array,
 };
 use arrow_schema::{Field, SchemaRef};
 use unbak_core::{Error, Result, WriteMode};
@@ -371,13 +371,17 @@ fn resolve_column_schema(
     let name = field.name();
     validate_ident(name, "column")?;
     let logical = LogicalType::from_arrow_field(field)?;
-    let target_nullable = match mode {
-        WriteMode::Raw => field.is_nullable(),
-        WriteMode::Lake | WriteMode::Incremental => {
-            if pk_set.contains(name.as_str()) {
-                field.is_nullable()
-            } else {
-                true
+    let target_nullable = if matches!(logical, LogicalType::List(_)) {
+        false
+    } else {
+        match mode {
+            WriteMode::Raw => field.is_nullable(),
+            WriteMode::Lake | WriteMode::Incremental => {
+                if pk_set.contains(name.as_str()) {
+                    field.is_nullable()
+                } else {
+                    true
+                }
             }
         }
     };
@@ -779,7 +783,7 @@ fn estimate_block_byte_bounds(
 }
 
 fn estimate_column_payload_bounds(col: &ColumnPlan<'_>, num_rows: usize) -> Result<(usize, usize)> {
-    match col.logical {
+    match &col.logical {
         LogicalType::Boolean | LogicalType::Int8 | LogicalType::UInt8 => Ok((num_rows, num_rows)),
         LogicalType::Int16 => {
             let n = checked_mul_bytes(num_rows, 2)?;
@@ -802,12 +806,12 @@ fn estimate_column_payload_bounds(col: &ColumnPlan<'_>, num_rows: usize) -> Resu
             Ok((n, n))
         }
         LogicalType::Decimal { precision, .. } => {
-            let width = decimal_wire_width(precision)?;
+            let width = decimal_wire_width(*precision)?;
             let n = checked_mul_bytes(num_rows, width.byte_len())?;
             Ok((n, n))
         }
         LogicalType::FixedSizeBinary(expected_len) => {
-            let (_, width) = validate_fixed_size_binary(col, expected_len)?;
+            let (_, width) = validate_fixed_size_binary(col, *expected_len)?;
             let n = checked_mul_bytes(num_rows, width)?;
             Ok((n, n))
         }
@@ -829,6 +833,28 @@ fn estimate_column_payload_bounds(col: &ColumnPlan<'_>, num_rows: usize) -> Resu
             "LargeBinaryArray",
             offset_span_i64,
         ),
+        LogicalType::List(elem) => {
+            let arr = downcast_array::<ListArray>(col, "ListArray")?;
+            let offsets_bytes = checked_mul_bytes(num_rows, 8)?;
+            let child_slice = extract_list_child_slice(arr, num_rows)?;
+            let total_elems = child_slice.len();
+            if total_elems == 0 {
+                return Ok((offsets_bytes, offsets_bytes));
+            }
+            let child_plan = ColumnPlan {
+                name: col.name,
+                logical: elem.as_ref().clone(),
+                target_nullable: true,
+                ch_type: Cow::Borrowed(""),
+                array: child_slice.as_ref(),
+            };
+            let (child_min, child_hint) = estimate_column_payload_bounds(&child_plan, total_elems)?;
+            let min_bytes =
+                checked_add_bytes(offsets_bytes, checked_add_bytes(total_elems, child_min)?)?;
+            let hint_bytes =
+                checked_add_bytes(offsets_bytes, checked_add_bytes(total_elems, child_hint)?)?;
+            Ok((min_bytes, hint_bytes))
+        }
     }
 }
 
@@ -1162,7 +1188,7 @@ fn compute_block_byte_len(columns: &[ColumnPlan<'_>], num_rows: usize) -> Result
 }
 
 fn compute_column_payload_len(col: &ColumnPlan<'_>, num_rows: usize) -> Result<usize> {
-    match col.logical {
+    match &col.logical {
         LogicalType::Boolean | LogicalType::Int8 | LogicalType::UInt8 => Ok(num_rows),
         LogicalType::Int16 => checked_mul_bytes(num_rows, 2),
         LogicalType::Int32 | LogicalType::Float32 | LogicalType::Date32 => {
@@ -1175,11 +1201,11 @@ fn compute_column_payload_len(col: &ColumnPlan<'_>, num_rows: usize) -> Result<u
         | LogicalType::TimestampNanosecond => checked_mul_bytes(num_rows, 8),
         LogicalType::Uuid => checked_mul_bytes(num_rows, 16),
         LogicalType::Decimal { precision, .. } => {
-            let width = decimal_wire_width(precision)?;
+            let width = decimal_wire_width(*precision)?;
             checked_mul_bytes(num_rows, width.byte_len())
         }
         LogicalType::FixedSizeBinary(expected_len) => {
-            let (_, width) = validate_fixed_size_binary(col, expected_len)?;
+            let (_, width) = validate_fixed_size_binary(col, *expected_len)?;
             checked_mul_bytes(num_rows, width)
         }
         LogicalType::Utf8 => {
@@ -1200,7 +1226,43 @@ fn compute_column_payload_len(col: &ColumnPlan<'_>, num_rows: usize) -> Result<u
             "LargeBinaryArray",
             "large_binary_len",
         ),
+        LogicalType::List(elem) => {
+            let arr = downcast_array::<ListArray>(col, "ListArray")?;
+            let offsets_bytes = checked_mul_bytes(num_rows, 8)?;
+            let child_slice = extract_list_child_slice(arr, num_rows)?;
+            let total_elems = child_slice.len();
+            if total_elems == 0 {
+                return Ok(offsets_bytes);
+            }
+            let child_plan = ColumnPlan {
+                name: col.name,
+                logical: elem.as_ref().clone(),
+                target_nullable: true,
+                ch_type: Cow::Borrowed(""),
+                array: child_slice.as_ref(),
+            };
+            let child_payload = compute_column_payload_len(&child_plan, total_elems)?;
+            checked_add_bytes(
+                offsets_bytes,
+                checked_add_bytes(total_elems, child_payload)?,
+            )
+        }
     }
+}
+
+fn extract_list_child_slice(arr: &ListArray, num_rows: usize) -> Result<arrow_array::ArrayRef> {
+    if num_rows == 0 {
+        return Ok(arr.values().slice(0, 0));
+    }
+    let offsets = arr.value_offsets();
+    let start = usize::try_from(offsets[0])
+        .map_err(|_| Error::data("encode_record_batch", "negative ListArray start offset"))?;
+    let end = usize::try_from(offsets[num_rows])
+        .map_err(|_| Error::data("encode_record_batch", "negative ListArray end offset"))?;
+    let len = end
+        .checked_sub(start)
+        .ok_or_else(|| Error::data("encode_record_batch", "non-monotonic ListArray offsets"))?;
+    Ok(arr.values().slice(start, len))
 }
 
 trait NativeLeBytes: Copy {
@@ -2054,6 +2116,37 @@ fn write_column_payload_bounded(
         LogicalType::Uuid => {
             let arr = downcast_array::<FixedSizeBinaryArray>(col, "FixedSizeBinaryArray(16)")?;
             write_uuid_column_bounded(arr, col.name, num_rows, writer)?;
+        }
+        LogicalType::List(ref elem) => {
+            let arr = downcast_array::<ListArray>(col, "ListArray")?;
+            let offsets = arr.value_offsets();
+            let base_off = usize::try_from(offsets[0]).map_err(|_| {
+                Error::data("encode_record_batch", "negative ListArray start offset")
+            })?;
+            let offsets_bytes = checked_mul_bytes(num_rows, 8)?;
+            writer.ensure_additional(offsets_bytes)?;
+            for i in 0..num_rows {
+                let end = usize::try_from(offsets[i + 1])
+                    .map_err(|_| Error::data("encode_record_batch", "negative ListArray offset"))?;
+                let rel = end.checked_sub(base_off).ok_or_else(|| {
+                    Error::data("encode_record_batch", "non-monotonic ListArray offsets")
+                })?;
+                let rel_u64 = usize_to_u64(rel, "array_offset")?;
+                writer.out.extend_from_slice(&rel_u64.to_le_bytes());
+            }
+            let child_slice = extract_list_child_slice(arr, num_rows)?;
+            let total_elems = child_slice.len();
+            if total_elems > 0 {
+                write_null_map(child_slice.as_ref(), total_elems, writer)?;
+                let child_plan = ColumnPlan {
+                    name: col.name,
+                    logical: elem.as_ref().clone(),
+                    target_nullable: true,
+                    ch_type: Cow::Borrowed(""),
+                    array: child_slice.as_ref(),
+                };
+                write_column_payload_bounded(&child_plan, total_elems, writer)?;
+            }
         }
     }
     Ok(())

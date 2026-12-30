@@ -704,14 +704,18 @@ export function InviteUserForm({
         </span>
       </div>
 
-      {requireSsoAuth && (
-        <div
-          role="status"
-          className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900"
-        >
-          Local user invitations are disabled because SSO authentication is required.
-        </div>
-      )}
+      <div
+        role="status"
+        className={
+          requireSsoAuth
+            ? 'rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900'
+            : 'sr-only'
+        }
+      >
+        {requireSsoAuth
+          ? 'Local user invitations are disabled because SSO authentication is required.'
+          : null}
+      </div>
 
       {!requireSsoAuth && !smtpConfigured && (
         <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
@@ -816,6 +820,13 @@ export function InviteUserForm({
           fieldErrors.roles ? 'border-rose-600 ring-2 ring-rose-600/20' : 'border-slate-200'
         }`}
       >
+        <LoadingStatus
+          active={!rolesError && rolesLoading}
+          as="p"
+          className="pt-1 text-xs text-slate-600"
+        >
+          Loading roles…
+        </LoadingStatus>
         {rolesError ? (
           <QueryErrorBanner
             error={rolesError}
@@ -827,11 +838,7 @@ export function InviteUserForm({
             className="mt-1"
             testId="invite-user-roles-error-banner"
           />
-        ) : rolesLoading ? (
-          <LoadingStatus as="p" className="pt-1 text-xs text-slate-600">
-            Loading roles…
-          </LoadingStatus>
-        ) : (
+        ) : rolesLoading ? null : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
             {roles.map((role) => {
               const missingPerms = missingGrantablePermissions(

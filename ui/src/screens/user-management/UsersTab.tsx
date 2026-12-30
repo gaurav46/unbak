@@ -989,29 +989,35 @@ export function UsersTab({
                       </div>
                     </div>
 
-                    {requireSsoAuth && (
-                      <div
-                        role="status"
-                        aria-label="Single Sign-On required"
-                        className="mt-3 flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-950"
-                      >
-                        <KeyRound
-                          className="mt-0.5 h-4 w-4 shrink-0 text-amber-700"
-                          aria-hidden="true"
-                        />
-                        <p className="leading-relaxed">
-                          <span className="font-semibold">Single Sign-On (SSO) is required.</span>{' '}
-                          Local user invitations and invitation resends are disabled — users sign in
-                          through{' '}
-                          {ssoProviderLabel ? (
-                            <span className="font-medium">{ssoProviderLabel}</span>
-                          ) : (
-                            'your identity provider'
-                          )}
-                          . You can still revoke legacy pending invitations below.
-                        </p>
-                      </div>
-                    )}
+                    <div
+                      role="status"
+                      aria-label={requireSsoAuth ? 'Single Sign-On required' : undefined}
+                      className={
+                        requireSsoAuth
+                          ? 'mt-3 flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-950'
+                          : 'sr-only'
+                      }
+                    >
+                      {requireSsoAuth ? (
+                        <>
+                          <KeyRound
+                            className="mt-0.5 h-4 w-4 shrink-0 text-amber-700"
+                            aria-hidden="true"
+                          />
+                          <p className="leading-relaxed">
+                            <span className="font-semibold">Single Sign-On (SSO) is required.</span>{' '}
+                            Local user invitations and invitation resends are disabled — users sign
+                            in through{' '}
+                            {ssoProviderLabel ? (
+                              <span className="font-medium">{ssoProviderLabel}</span>
+                            ) : (
+                              'your identity provider'
+                            )}
+                            . You can still revoke legacy pending invitations below.
+                          </p>
+                        </>
+                      ) : null}
+                    </div>
 
                     <LiveStatusRegion
                       message={feedback?.text ?? null}
@@ -1956,6 +1962,13 @@ function CreateUserForm({
         )}
       </div>
 
+      <LoadingStatus
+        active={Boolean(webCryptoAvailable && !pqcKeysError && pqcKeysLoading && !pqcKeys)}
+        as="p"
+        className="text-xs text-slate-600"
+      >
+        Loading server encryption key…
+      </LoadingStatus>
       {!webCryptoAvailable ? (
         <SecureContextBanner ariaLabel="Post-quantum transport status" />
       ) : pqcKeysError ? (
@@ -1966,14 +1979,7 @@ function CreateUserForm({
           onRetry={onRetryPqcKeys}
           isRetrying={pqcKeysFetching}
         />
-      ) : (
-        pqcKeysLoading &&
-        !pqcKeys && (
-          <LoadingStatus as="p" className="text-xs text-slate-600">
-            Loading server encryption key…
-          </LoadingStatus>
-        )
-      )}
+      ) : null}
 
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
         <FormField id="new-user-username" label="Username" error={fieldErrors.username}>
@@ -2064,6 +2070,13 @@ function CreateUserForm({
           fieldErrors.roles ? 'border-rose-600 ring-2 ring-rose-600/20' : 'border-slate-200'
         }`}
       >
+        <LoadingStatus
+          active={!rolesError && rolesLoading}
+          as="p"
+          className="pt-1 text-xs text-slate-600"
+        >
+          Loading roles…
+        </LoadingStatus>
         {rolesError ? (
           <QueryErrorBanner
             error={rolesError}
@@ -2075,11 +2088,7 @@ function CreateUserForm({
             className="mt-1"
             testId="create-user-roles-error-banner"
           />
-        ) : rolesLoading ? (
-          <LoadingStatus as="p" className="pt-1 text-xs text-slate-600">
-            Loading roles…
-          </LoadingStatus>
-        ) : (
+        ) : rolesLoading ? null : (
           (() => {
             const roleEntries = roles.map((r) => {
               const checked = rbac.selectedRoles.includes(r.name);
@@ -2634,6 +2643,13 @@ function EditUserAccessPanel({
             fieldErrors.roles ? 'border-rose-600 ring-2 ring-rose-600/20' : 'border-slate-200'
           }`}
         >
+          <LoadingStatus
+            active={!rolesError && rolesLoading}
+            as="p"
+            className="pt-1 text-xs text-slate-600"
+          >
+            Loading roles…
+          </LoadingStatus>
           {rolesError ? (
             <QueryErrorBanner
               error={rolesError}
@@ -2645,11 +2661,7 @@ function EditUserAccessPanel({
               className="mt-1"
               testId="edit-user-roles-error-banner"
             />
-          ) : rolesLoading ? (
-            <LoadingStatus as="p" className="pt-1 text-xs text-slate-600">
-              Loading roles…
-            </LoadingStatus>
-          ) : (
+          ) : rolesLoading ? null : (
             (() => {
               const roleEntries = roles.map((r) => {
                 const checked = rbac.selectedRoles.includes(r.name);
@@ -2930,6 +2942,13 @@ function ResetPasswordPanel({
       aria-label={`Reset password for ${user.username}`}
       className="border-t border-slate-200 pt-3 flex flex-wrap items-end gap-3"
     >
+      <LoadingStatus
+        active={Boolean(webCryptoAvailable && !pqcKeysError && pqcKeysLoading && !pqcKeys)}
+        as="p"
+        className="w-full text-xs text-slate-600"
+      >
+        Loading server encryption key…
+      </LoadingStatus>
       {!webCryptoAvailable ? (
         <div className="w-full">
           <SecureContextBanner ariaLabel="Post-quantum transport status" />
@@ -2944,14 +2963,7 @@ function ResetPasswordPanel({
             isRetrying={pqcKeysFetching}
           />
         </div>
-      ) : (
-        pqcKeysLoading &&
-        !pqcKeys && (
-          <LoadingStatus as="p" className="w-full text-xs text-slate-600">
-            Loading server encryption key…
-          </LoadingStatus>
-        )
-      )}
+      ) : null}
       <FormField
         id={`reset-pw-${user.id}`}
         label={`New password for ${user.username} (encrypted · revokes sessions)`}

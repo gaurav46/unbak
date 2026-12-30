@@ -477,7 +477,8 @@ describe('WorkerFleetStatus and System Status', () => {
     const row = within(panel).getByText('worker-offline-9').closest('tr');
     expect(row).not.toBeNull();
     const cells = within(row!).getAllByRole('cell');
-    expect(cells[2]).toHaveTextContent('—');
+    expect(cells[1]).toHaveTextContent('Default');
+    expect(cells[3]).toHaveTextContent('—');
     expect(
       within(row!).getByTestId('system-status-worker-memory-worker-offline-9'),
     ).toHaveTextContent('—');
