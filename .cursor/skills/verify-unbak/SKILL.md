@@ -161,7 +161,8 @@ curl -fsS -H "Authorization: Bearer ${ADMIN_TOKEN}" "${SERVER_URL}/api/audit/ver
 ```bash
 source "$STATE_FILE"
 
-# Synthetic dry-run read plan (schema_version = "1")
+# Synthetic catalog and dry-run read plan (schema_version = "1")
+"${CLI_BIN}" --json catalog --demo --source mssql-bak
 "${CLI_BIN}" --json plan --demo --source mssql-bak --table dbo.patients --columns patient_id,status --partitions 4
 
 # Synthetic partitioned execution under bounded ByteBudget
