@@ -500,6 +500,8 @@ describe('AccountScreen', () => {
     const toggle = within(profileCard).getByRole('button', {
       name: /personal api tokens can be scoped to any subset of your 7 effective permissions/i,
     });
+    expect(toggle.className).toContain('min-h-6');
+    expect(toggle.className).toContain('py-1.5');
     expect(toggle).toHaveAttribute('aria-expanded', 'false');
     expect(within(profileCard).queryByText('catalog:read')).not.toBeInTheDocument();
 

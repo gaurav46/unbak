@@ -474,4 +474,65 @@ test.describe('Accessibility: skip link, document titles, landmarks, and live an
     await expect(mobileMenuBtn).not.toHaveAttribute('aria-controls');
     await expectValidAriaControls('AppShell mobile menu (re-collapsed)');
   });
+
+  test('Account Settings permissions disclosure meets 24px target-size in Light and Dark themes with desktop account menu closed and open', async ({
+    page,
+  }) => {
+    async function expectZeroTargetSizeViolations(context: string) {
+      const results = await new AxeBuilder({ page }).withRules(['target-size']).analyze();
+      const summary = results.violations.map((v) => ({
+        id: v.id,
+        nodes: v.nodes.map((n) => ({
+          target: n.target,
+          html: n.html,
+          failureSummary: n.failureSummary,
+        })),
+      }));
+      expect(summary, `Expected zero target-size violations on ${context}`).toEqual([]);
+    }
+
+    async function setDesktopTheme(theme: 'Light' | 'Dark') {
+      const themeGroup = page.getByRole('group', { name: 'Theme' });
+      await themeGroup.getByRole('button', { name: theme, exact: true }).click();
+      if (theme === 'Dark') {
+        await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+      } else {
+        await expect(page.locator('html')).not.toHaveAttribute('data-theme', 'dark');
+      }
+    }
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto('/');
+    await signIn(page, 'casey.admin');
+
+    const desktopMenuBtn = page.getByRole('button', { name: /^casey\.admin account menu$/i });
+    await desktopMenuBtn.click();
+    await page
+      .getByRole('menu', { name: /^account menu$/i })
+      .getByRole('menuitem', { name: /account & api tokens/i })
+      .click();
+    await expect(page).toHaveTitle('Account Settings - unbak');
+
+    const permissionsBtn = page.getByRole('button', {
+      name: /personal api tokens can be scoped/i,
+    });
+    await expect(permissionsBtn).toBeVisible();
+
+    for (const theme of ['Light', 'Dark'] as const) {
+      await setDesktopTheme(theme);
+
+      const box = await permissionsBtn.boundingBox();
+      expect(box, `Expected bounding box for permissions disclosure (${theme})`).not.toBeNull();
+      expect(box!.height).toBeGreaterThanOrEqual(24);
+
+      await expectZeroTargetSizeViolations(`Account Settings (${theme}, menu closed)`);
+
+      await desktopMenuBtn.click();
+      await expect(page.getByRole('menu', { name: /^account menu$/i })).toBeVisible();
+      await expectZeroTargetSizeViolations(`Account Settings (${theme}, menu open)`);
+
+      await page.keyboard.press('Escape');
+      await expect(page.getByRole('menu', { name: /^account menu$/i })).toBeHidden();
+    }
+  });
 });
