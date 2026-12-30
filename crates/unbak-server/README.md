@@ -113,8 +113,10 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     `POST /api/pipelines/import`) also support multi-schedule `schedules` arrays (up to 10 entries;
     `import_pipeline` strips caller-supplied schedule UUIDs on import). `PATCH /api/pipelines/{id}`
     also accepts optional `drift_policy` updates on `UpdatePipelineRequest` (omitted leaves
-    unchanged). Operators can list pipelines with `GET /api/pipelines` (`catalog:read`) and inspect
-    aggregate health via `GET /api/pipelines/health-summary` (`catalog:read`), both supporting
+    unchanged). Operators can list pipelines with `GET /api/pipelines` (`catalog:read`), fetch a
+    single pipeline via `GET /api/pipelines/{id}` (`catalog:read`), and inspect
+    aggregate health via `GET /api/pipelines/health-summary` (`catalog:read`), both list and health
+    summary supporting
     multi-facet query filters (`connection_id`, `sink_id`, `health_status`, `q`, `schedule_status`,
     and `tag_ids`). Operators can also duplicate existing
     pipelines via `POST /api/pipelines/{id}/clone` (`pipelines:manage`, emitting `pipeline_created`),
@@ -210,9 +212,11 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     isolated single-token revocation (closing matching WebSocket sessions with `4401` while
     preserving browser sessions), and are immediately revoked alongside browser sessions on admin
     `revoke-sessions`, password reset, deactivation, or permission reduction.
-  - **Self-service interactive session management (`GET /api/auth/sessions`, `DELETE /api/auth/sessions/{id}`, `POST /api/auth/logout-all`):**
+  - **Self-service interactive session management (`GET /api/auth/sessions`, `DELETE /api/auth/sessions/{id}`, `POST /api/auth/logout-all`) & password change (`POST /api/auth/change-password`):**
     require an interactive login session and reject bearer personal API tokens with HTTP
-    `403 Forbidden` via `AuthUser::require_interactive_session`. `GET /api/auth/sessions` lists the
+    `403 Forbidden` via `AuthUser::require_interactive_session`. `POST /api/auth/change-password`
+    additionally rejects non-service accounts with HTTP `403 Forbidden` when `require_sso_auth` is
+    enabled. `GET /api/auth/sessions` lists the
     caller's active interactive login sessions (flagging the current session),
     `DELETE /api/auth/sessions/{id}` revokes a single interactive session (recording
     `auth.session_revoked`), and `POST /api/auth/logout-all` revokes all other active interactive
@@ -223,19 +227,26 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     - `GET /api/users/invitations` and `POST /api/users/invitations` (`users:manage`, HTTP `201`),
       `POST /api/users/invitations/{id}/resend` (`users:manage`), and
       `POST /api/users/invitations/{id}/revoke` (`users:manage`) manage pending user invitations
-      (emitting `user_updated`). Creation and resend attempt transactional delivery via
-      `send_transactional_email` over workspace SMTP (`email_sent` / `email_failed`) and fall back
+      (emitting `user_updated`). Creation and resend check `is_sso_required` (returning HTTP
+      `403 Forbidden` when SSO-only mode is active), attempt transactional delivery via
+      `send_transactional_email` over workspace SMTP (`email_sent` / `email_failed`), and fall back
       to `manual_link` delivery with the one-time invite path/URL when workspace SMTP is
       unconfigured.
-    - Public `GET /api/invitations/{token}` and `POST /api/invitations/{token}/accept` validate and
-      redeem invitation tokens (returning a `LoginResponse` and emitting `user_created`); accept
+    - Public `GET /api/invitations/{token}` and `POST /api/invitations/{token}/accept` enforce
+      `is_sso_required` (returning HTTP `403 Forbidden` when SSO-only mode is active) and validate
+      and redeem invitation tokens (returning a `LoginResponse` and emitting `user_created`); accept
       binds the PQC-encrypted password to AAD `auth.invite.accept:<invitation_id>:<challenge>`,
       hashes it through `Argon2Limiter`, and is gated by `login_semaphore` (HTTP `429` when
       saturated).
     - Public `GET /api/auth/password-reset/status`, `POST /api/auth/password-reset/request`,
       `GET /api/auth/password-reset/{token}`, and `POST /api/auth/password-reset/{token}/confirm`
-      implement self-service password resets. `GET /api/auth/password-reset/status` reports whether
-      workspace SMTP is configured; `POST /api/auth/password-reset/request` returns
+      implement self-service password resets and check `is_sso_required`:
+      `GET /api/auth/password-reset/status` reports `smtp_configured: false` when SSO-only mode is
+      active (otherwise reporting whether workspace SMTP is configured);
+      `POST /api/auth/password-reset/request`, `GET /api/auth/password-reset/{token}`, and
+      `POST /api/auth/password-reset/{token}/confirm` return HTTP `403 Forbidden` when
+      `is_sso_required` is true. When local resets are permitted,
+      `POST /api/auth/password-reset/request` returns
       `accepted: false` (`smtp_configured: false`) when workspace SMTP is unconfigured and otherwise
       dispatches a 1-hour reset link via `send_transactional_email` without exposing account
       existence; `POST /api/auth/password-reset/{token}/confirm` binds the new PQC-encrypted
@@ -256,8 +267,11 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
       `LOGIN_MAX_BODY_BYTES` (`16 KiB`) body cap and `DEFAULT_LOGIN_REQUEST_TIMEOUT` (`10 s`)
       timeout.
     - Implements PKCE (`S256`), `state`/`nonce`/`unbak_oidc_tx` cookie CSRF verification,
-      JWKS-backed ID token signature validation, single-use callback exchange codes, and automatic
-      IdP group-to-RBAC role synchronization.
+      JWKS-backed ID token signature validation, single-use callback exchange codes, automatic
+      IdP group-to-RBAC role synchronization, and typed OIDC error redirects via
+      `build_oidc_error_redirect` (redirecting to `/auth/oidc/callback` with a typed `OidcErrorCode`
+      `error_code` query parameter and `Cache-Control: no-store`). `UserProfile` exposes account
+      provenance via `auth_source` (`local` or `oidc`, alongside optional `sso_issuer`).
     - Configured via `UNBAK_OIDC_*` environment variables at startup (`UNBAK_OIDC_ENABLED`,
       `UNBAK_OIDC_ISSUER_URL`, `UNBAK_OIDC_CLIENT_ID`, `UNBAK_OIDC_CLIENT_SECRET`,
       `UNBAK_OIDC_REDIRECT_URL`, `UNBAK_OIDC_SCOPES`, `UNBAK_OIDC_GROUPS_CLAIM`,
@@ -266,10 +280,13 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   - **Opt-in self-service signup (`GET /api/auth/signup/status`, `POST /api/auth/signup`, `GET`/`PUT /api/settings/signup`):**
     - Disabled by default; public `GET /api/auth/signup/status` reports whether self-service
       registration is currently enabled (automatically returning `enabled: false` when
-      `UNBAK_OIDC_REQUIRE_SSO_AUTH` is active), while `POST /api/auth/signup` registers accounts
-      with a PQC-encrypted password bound to AAD `auth.signup:<username>:<challenge>`.
+      `UNBAK_OIDC_REQUIRE_SSO_AUTH` is active), while `POST /api/auth/signup` enforces
+      `is_sso_required` (returning HTTP `403 Forbidden` when SSO-only mode is active) and registers
+      accounts with a PQC-encrypted password bound to AAD `auth.signup:<username>:<challenge>`.
     - Administrators with `users:manage` inspect and update workspace signup policy via
-      `GET /api/settings/signup` and `PUT /api/settings/signup`.
+      `GET /api/settings/signup` and `PUT /api/settings/signup`, which return
+      `WorkspaceSignupSettings` including `overridden_by_sso` to indicate when `require_sso_auth`
+      currently overrides and blocks self-service signup.
     - Startup defaults can be configured with `--signup-enabled` (`UNBAK_SIGNUP_ENABLED`),
       repeatable `--signup-allowed-domain` (`UNBAK_SIGNUP_ALLOWED_EMAIL_DOMAINS`, comma-separated),
       and `--signup-default-role` (`UNBAK_SIGNUP_DEFAULT_ROLE`, defaulting to `viewer`).
@@ -324,6 +341,7 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   `regex_mask_array`, `find_and_replace_array`, `noise_array`, `constant_array`,
   `categorical_array`, `categorical_array_partitioned`, `continuous_arrays_partitioned`,
   `custom_categorical_array`, `sequential_integer_array`, `random_number_array`,
+  `random_boolean_array`,
   `event_timestamps_sequence_arrays`, `evaluate_template_row`, and `evaluate_algebraic_preview_row`,
   while emitting a warning and omitting output for `cross_table_sum`, which aggregates child rows at
   pipeline execution time) on `tokio::task::spawn_blocking` with
@@ -379,7 +397,8 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   `min`, `max`, `differential_privacy`, `epsilon`, `min_partition_size`, `preserve_nulls`,
   `consistent`, `consistent_with`), `custom_categorical` (`values`, `consistent`,
   `consistent_with`), `sequential_integer` (`start`, `step`, `preserve_nulls`), `random_number`
-  (`min`, `max`, `preserve_nulls`, `consistent`, `consistent_with`), `event_timestamps`
+  (`min`, `max`, `preserve_nulls`, `consistent`, `consistent_with`), `random_boolean`
+  (`percent_true`, `preserve_nulls`, `consistent`, `consistent_with`), `event_timestamps`
   (`sequence_group`, `sequence_order`, `preserve_nulls`, `consistent`, `consistent_with`),
   `template` (`template`, `preserve_nulls`, `on_null_reference`), `algebraic` (`expression`,
   `algebraic_on_null`, `on_divide_by_zero`), and `cross_table_sum` (`child_table`, `child_column`,
@@ -400,6 +419,7 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   `insert_lineage_edge_if_absent` (keyed by `LineageEdgeKey`) in `InMemoryStore`, matching the
   unique index defined in `migrations/0004_lineage_edges_unique_index.up.sql`.
 - **Immutable policy versions:** once approved, policy versions cannot be mutated.
+  - `GET /api/policies/{id}` (`catalog:read`) fetches a single policy by ID.
   - `GET /api/policies/{id}/versions` (`catalog:read`) lists versions for a policy ordered by
     `version DESC` as `PolicyVersionSummary` records, with an optional `state` filter (`draft`,
     `in_review`, `approved`, `retired`, `rejected`) and `include_definition=false` (default `true`)
@@ -446,8 +466,11 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     `POST /api/keys/validate-external-ref` without persisting credential ciphertext in the metadata
     store.
   - `GET /api/keys/metadata` (`keys:read` or `keys:manage`) returns `KeyMetadataResponse`
-    (`{ active_kek_id }`) so clients can discover the server's active KEK identifier without ever
-    exposing raw key bytes.
+    (`{ active_kek_id, external_backends }`, where `external_backends: Vec<ExternalBackendHealth>`
+    reports non-sensitive configuration and health status for supported external secret store
+    backends) so clients can discover the server's active KEK identifier and external backend health
+    without ever exposing raw key bytes.
+  - `GET /api/keys/{id}` (`keys:read`) fetches a single secret metadata record (`SecretRef`) by ID.
   - `POST /api/keys` (`keys:manage`) treats `CreateSecretRequest.kek_id` as optional: when omitted,
     `null`, or blank, the server defaults to its active KEK ID.
   - `PATCH /api/keys/{id}` (`keys:manage`) updates logical secret metadata, re-wraps under a target
@@ -557,6 +580,8 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   falls strictly inside that prefix. Local discovery fails closed on the worker unless the worker is
   also started with `--allowed-backup-dir`.
 - **Connection & sink CRUD and worker-dispatched test probes:**
+  - `GET /api/connections/{id}` and `GET /api/sinks/{id}` (`catalog:read`) fetch a single
+    connection or sink by ID.
   - `PATCH /api/connections/{id}`, `DELETE /api/connections/{id}`, `PATCH /api/sinks/{id}`, and
     `DELETE /api/sinks/{id}` (`connections:manage`) support double-option `null` clearing for
     optional fields (`secret_id`, `object_store_url`) — except that Apache Iceberg sinks require a
@@ -648,7 +673,7 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     (`notifications:manage`) validates draft SMTP settings, `keys:manage` secret-binding rules, and
     `ProbePolicy` SSRF checks before running a TLS/STARTTLS/AUTH `NOOP` connection check (or
     sending a metadata-only synthetic test email when `test_recipient` is supplied).
-  - `GET` / `POST /api/notifications/channels`, `PATCH` / `DELETE /api/notifications/channels/{id}`,
+  - `GET` / `POST /api/notifications/channels`, `GET` / `PATCH` / `DELETE /api/notifications/channels/{id}`,
     `POST /api/notifications/channels/test` (draft channel pre-save test with `keys:manage`
     secret-binding validation), `POST /api/notifications/channels/{id}/test`,
     `GET /api/notifications/deliveries`, and `POST /api/notifications/deliveries/{id}/retry` manage
