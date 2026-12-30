@@ -619,7 +619,7 @@ export function Checkbox({
       aria-invalid={resolvedAriaInvalid}
       aria-describedby={resolvedAriaDescribedBy}
       className={cx(
-        'h-4 w-4 rounded border accent-primary',
+        'h-4 w-4 shrink-0 rounded border accent-primary',
         isInvalid ? INVALID_BORDER_CLASS : VALID_BORDER_CLASS,
         className,
       )}

@@ -1434,105 +1434,109 @@ const PolicyTableSidebarRow = memo(function PolicyTableSidebarRow({
 
   return (
     <>
-      <Checkbox
-        aria-label={`Select table ${key}`}
-        checked={selected}
-        disabled={!editable}
-        onClick={(e) => {
-          pendingShiftKeyRef.current = e.shiftKey;
-        }}
-        onChange={(e) => {
-          const shiftKey = pendingShiftKeyRef.current;
-          pendingShiftKeyRef.current = false;
-          onToggleSelectTable(key, e.target.checked, shiftKey);
-        }}
-      />
-      <button
-        type="button"
-        aria-label={key}
-        aria-pressed={isActiveTable}
-        onClick={() => onSelectTable(key)}
-        className={`min-w-0 flex-1 wrap-break-word text-left font-mono text-xs ${
-          isActiveTable
-            ? 'font-bold text-indigo-800'
-            : included
-              ? 'text-slate-800'
-              : 'text-slate-600'
-        }`}
-      >
-        {tableName}
-      </button>
-      {included ? (
-        tableMode === 'truncate' ? (
-          <span className="shrink-0 rounded-full border border-amber-200 bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
-            Truncate
-          </span>
-        ) : tableMode === 'preserve_destination' ? (
-          <span className="shrink-0 rounded-full border border-sky-200 bg-sky-100 px-1.5 py-0.5 text-[10px] font-semibold text-sky-900">
-            Preserved
-          </span>
-        ) : tableMode === 'incremental' ? (
-          <span className="shrink-0 rounded-full border border-emerald-200 bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-900">
-            Incremental
-          </span>
-        ) : (
-          <span className="shrink-0 rounded-full border border-indigo-200 bg-indigo-100 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-900">
-            De-ID
-          </span>
-        )
-      ) : (
-        <span className="shrink-0 rounded-full border border-slate-200 bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
-          Excluded
-        </span>
-      )}
-      {included &&
-        (tableMode === 'truncate' || tableMode === 'preserve_destination') &&
-        atRiskCount === 0 && (
-          <span
-            data-testid={`table-zero-row-protected-badge-${key}`}
-            title="No source rows are emitted"
-            className="inline-flex items-center gap-1 shrink-0 whitespace-nowrap rounded-full border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800"
-          >
-            <CircleCheck className="h-3 w-3 shrink-0" aria-hidden="true" />
-            <span>Protected · 0 rows</span>
-          </span>
-        )}
-      {atRiskCount > 0 && (
-        <span
-          data-testid={`table-at-risk-badge-${key}`}
-          title={`${atRiskCount} at-risk sensitive ${atRiskCount === 1 ? 'column' : 'columns'}`}
-          className="shrink-0 rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[10px] font-semibold text-rose-800 tabular-nums"
-        >
-          {atRiskCount} at risk
-        </span>
-      )}
-      {driftCount > 0 && (
-        <span
-          data-testid={`table-drift-badge-${key}`}
-          title={`${driftCount} ${driftSuffix}`}
-          className={`inline-flex items-center gap-1 shrink-0 whitespace-nowrap tabular-nums rounded-full border px-1.5 py-0.5 text-[10px] font-bold ${
-            hasBreakingDrift
-              ? 'border-rose-200 bg-rose-100 text-rose-800'
-              : 'border-amber-200 bg-amber-100 text-amber-900'
+      <div className="flex min-w-36 max-w-full flex-1 items-center gap-2">
+        <Checkbox
+          aria-label={`Select table ${key}`}
+          checked={selected}
+          disabled={!editable}
+          onClick={(e) => {
+            pendingShiftKeyRef.current = e.shiftKey;
+          }}
+          onChange={(e) => {
+            const shiftKey = pendingShiftKeyRef.current;
+            pendingShiftKeyRef.current = false;
+            onToggleSelectTable(key, e.target.checked, shiftKey);
+          }}
+        />
+        <button
+          type="button"
+          aria-label={key}
+          aria-pressed={isActiveTable}
+          onClick={() => onSelectTable(key)}
+          className={`min-w-0 flex-1 wrap-break-word text-left font-mono text-xs ${
+            isActiveTable
+              ? 'font-bold text-indigo-800'
+              : included
+                ? 'text-slate-800'
+                : 'text-slate-600'
           }`}
         >
-          {hasBreakingDrift ? (
-            <TriangleExclamationPoint className="h-3 w-3 shrink-0" aria-hidden="true" />
+          {tableName}
+        </button>
+      </div>
+      <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-1.5">
+        {included ? (
+          tableMode === 'truncate' ? (
+            <span className="shrink-0 rounded-full border border-amber-200 bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
+              Truncate
+            </span>
+          ) : tableMode === 'preserve_destination' ? (
+            <span className="shrink-0 rounded-full border border-sky-200 bg-sky-100 px-1.5 py-0.5 text-[10px] font-semibold text-sky-900">
+              Preserved
+            </span>
+          ) : tableMode === 'incremental' ? (
+            <span className="shrink-0 rounded-full border border-emerald-200 bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-900">
+              Incremental
+            </span>
           ) : (
-            <GitCompare className="h-3 w-3 shrink-0" aria-hidden="true" />
+            <span className="shrink-0 rounded-full border border-indigo-200 bg-indigo-100 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-900">
+              De-ID
+            </span>
+          )
+        ) : (
+          <span className="shrink-0 rounded-full border border-slate-200 bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
+            Excluded
+          </span>
+        )}
+        {included &&
+          (tableMode === 'truncate' || tableMode === 'preserve_destination') &&
+          atRiskCount === 0 && (
+            <span
+              data-testid={`table-zero-row-protected-badge-${key}`}
+              title="No source rows are emitted"
+              className="inline-flex items-center gap-1 shrink-0 whitespace-nowrap rounded-full border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800"
+            >
+              <CircleCheck className="h-3 w-3 shrink-0" aria-hidden="true" />
+              <span>Protected · 0 rows</span>
+            </span>
           )}
-          <span>{driftCount}</span>{' '}
-          <span aria-hidden="true">{hasBreakingDrift ? 'breaking' : 'drift'}</span>{' '}
-          <span className="sr-only">{driftSuffix}</span>
-        </span>
-      )}
-      <Switch
-        size="sm"
-        checked={included}
-        disabled={!editable}
-        aria-label={`Include table ${key}`}
-        onClick={() => onToggleTable(key, !included)}
-      />
+        {atRiskCount > 0 && (
+          <span
+            data-testid={`table-at-risk-badge-${key}`}
+            title={`${atRiskCount} at-risk sensitive ${atRiskCount === 1 ? 'column' : 'columns'}`}
+            className="shrink-0 rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[10px] font-semibold text-rose-800 tabular-nums"
+          >
+            {atRiskCount} at risk
+          </span>
+        )}
+        {driftCount > 0 && (
+          <span
+            data-testid={`table-drift-badge-${key}`}
+            title={`${driftCount} ${driftSuffix}`}
+            className={`inline-flex items-center gap-1 shrink-0 whitespace-nowrap tabular-nums rounded-full border px-1.5 py-0.5 text-[10px] font-bold ${
+              hasBreakingDrift
+                ? 'border-rose-200 bg-rose-100 text-rose-800'
+                : 'border-amber-200 bg-amber-100 text-amber-900'
+            }`}
+          >
+            {hasBreakingDrift ? (
+              <TriangleExclamationPoint className="h-3 w-3 shrink-0" aria-hidden="true" />
+            ) : (
+              <GitCompare className="h-3 w-3 shrink-0" aria-hidden="true" />
+            )}
+            <span>{driftCount}</span>{' '}
+            <span aria-hidden="true">{hasBreakingDrift ? 'breaking' : 'drift'}</span>{' '}
+            <span className="sr-only">{driftSuffix}</span>
+          </span>
+        )}
+        <Switch
+          size="sm"
+          checked={included}
+          disabled={!editable}
+          aria-label={`Include table ${key}`}
+          onClick={() => onToggleTable(key, !included)}
+        />
+      </div>
     </>
   );
 });
@@ -1770,7 +1774,7 @@ export const PolicyTableSidebarList = memo(function PolicyTableSidebarList({
       if (item.kind === 'schema') {
         return 'flex items-center gap-2 rounded-md px-1.5 py-1 hover:bg-slate-50';
       }
-      return `flex items-center gap-2 rounded-md pl-6 pr-2 py-1 ${
+      return `flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md pl-6 pr-2 py-1 ${
         activeTableKey === item.tableKey ? 'bg-indigo-50/50' : 'hover:bg-slate-50'
       }`;
     },
@@ -6725,25 +6729,17 @@ function TableRuleEditor({
     },
     [visible, fkInheritanceByColumn, currentTableRef],
   );
-  const outputNameConflictByColumn = useMemo(() => {
-    const counts = new Map<string, number>();
-    const resolvedByCol = new Map<string, string>();
-    for (const c of rule.columns) {
-      if (c.action === 'drop') continue;
-      const trimmed = c.output_name?.trim();
-      const resolved = trimmed && trimmed.length > 0 ? trimmed : c.column;
-      const lower = resolved.toLowerCase();
-      counts.set(lower, (counts.get(lower) ?? 0) + 1);
-      resolvedByCol.set(c.column, resolved);
-    }
-    const conflicts = new Map<string, string>();
-    for (const [colName, resolved] of resolvedByCol) {
-      if ((counts.get(resolved.toLowerCase()) ?? 0) > 1) {
-        conflicts.set(colName, `Duplicate output name "${resolved}"`);
-      }
-    }
-    return conflicts;
-  }, [rule.columns]);
+  const outputNameConflictByColumn = useMemo(
+    () => computeTableOutputNameConflicts(rule.columns),
+    [rule.columns],
+  );
+  const getTableRowOutputNameConflict = useCallback(
+    (index: number) => {
+      const item = visible[index];
+      return item ? outputNameConflictByColumn.get(item.name) : undefined;
+    },
+    [visible, outputNameConflictByColumn],
+  );
   const tableRowHeightDataKey = useMemo(
     () => ({ visible, fkInheritanceByColumn, outputNameConflictByColumn }),
     [visible, fkInheritanceByColumn, outputNameConflictByColumn],
@@ -7460,6 +7456,7 @@ function TableRuleEditor({
                 rowHeightDataKey={tableRowHeightDataKey}
                 getRowRule={getTableRowRule}
                 getRowFkInheritance={getTableRowFkInheritance}
+                getRowOutputNameConflict={getTableRowOutputNameConflict}
                 getRow={(index): PolicyColumnGridRow | undefined => {
                   const item = visible[index];
                   if (!item) return undefined;
@@ -7825,6 +7822,28 @@ function crossTableRowKey(tKey: string, columnName: string): string {
   return `${tKey}\0${columnName}`;
 }
 
+function computeTableOutputNameConflicts(
+  columns: readonly PolicyColumnRule[],
+): Map<string, string> {
+  const counts = new Map<string, number>();
+  const resolvedByCol = new Map<string, string>();
+  for (const c of columns) {
+    if (c.action === 'drop') continue;
+    const trimmed = c.output_name?.trim();
+    const resolved = trimmed && trimmed.length > 0 ? trimmed : c.column;
+    const lower = resolved.toLowerCase();
+    counts.set(lower, (counts.get(lower) ?? 0) + 1);
+    resolvedByCol.set(c.column, resolved);
+  }
+  const conflicts = new Map<string, string>();
+  for (const [colName, resolved] of resolvedByCol) {
+    if ((counts.get(resolved.toLowerCase()) ?? 0) > 1) {
+      conflicts.set(colName, `Duplicate output name "${resolved}"`);
+    }
+  }
+  return conflicts;
+}
+
 function buildCrossTableRows(
   allTableKeys: readonly string[],
   tables: readonly PolicyTableRule[],
@@ -8073,9 +8092,27 @@ function AllColumnsRuleEditor({
     },
     [visible, fkInheritanceByColumn],
   );
+  const outputNameConflictByRowKey = useMemo(() => {
+    const conflicts = new Map<string, string>();
+    for (const table of tables) {
+      const tKey = tableKey(table);
+      const tableConflicts = computeTableOutputNameConflicts(table.columns);
+      for (const [colName, message] of tableConflicts) {
+        conflicts.set(crossTableRowKey(tKey, colName), message);
+      }
+    }
+    return conflicts;
+  }, [tables]);
+  const getAllColumnsRowOutputNameConflict = useCallback(
+    (index: number) => {
+      const item = visible[index];
+      return item ? outputNameConflictByRowKey.get(item.rowKey) : undefined;
+    },
+    [visible, outputNameConflictByRowKey],
+  );
   const allColumnsRowHeightDataKey = useMemo(
-    () => ({ visible, fkInheritanceByColumn }),
-    [visible, fkInheritanceByColumn],
+    () => ({ visible, fkInheritanceByColumn, outputNameConflictByRowKey }),
+    [visible, fkInheritanceByColumn, outputNameConflictByRowKey],
   );
   const visibleSelectedRows = useMemo(
     () => visible.filter((r) => selectedRowKeys.has(r.rowKey)),
@@ -8857,6 +8894,7 @@ function AllColumnsRuleEditor({
         rowHeightDataKey={allColumnsRowHeightDataKey}
         getRowRule={getAllColumnsRowRule}
         getRowFkInheritance={getAllColumnsRowFkInheritance}
+        getRowOutputNameConflict={getAllColumnsRowOutputNameConflict}
         getRow={(index): PolicyColumnGridRow | undefined => {
           const item = visible[index];
           if (!item) return undefined;
@@ -8888,6 +8926,7 @@ function AllColumnsRuleEditor({
             fkInheritance: fkInheritanceByColumn?.get(fkKey),
             policyInheritance: policyInheritanceByColumn?.get(fkKey),
             keyRole: keyRoleByColumn?.get(fkKey),
+            outputNameConflict: outputNameConflictByRowKey.get(rowKey),
             allowDisabledTitle: !tableIncluded
               ? `${tKey} is excluded from the policy allow-list. Include the table in the sidebar or use bulk auto-include.`
               : tablePreserved

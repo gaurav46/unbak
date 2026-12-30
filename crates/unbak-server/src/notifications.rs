@@ -103,7 +103,7 @@ pub const DEFAULT_NOTIFICATION_CHANNEL_QUEUE_CAPACITY: usize = 1024;
 pub const DEFAULT_NOTIFICATION_MAX_CONCURRENCY_PER_CHANNEL: usize = 2;
 
 /// Default duration an idle per-channel worker waits after draining its queue before exiting.
-pub const DEFAULT_NOTIFICATION_CHANNEL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+pub const DEFAULT_NOTIFICATION_CHANNEL_IDLE_TIMEOUT: Duration = Duration::from_mins(1);
 
 /// Maximum raw response body bytes read off the wire per attempt before sanitization/truncation.
 const MAX_RESPONSE_BODY_READ_BYTES: usize = 4096;
