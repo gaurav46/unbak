@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "dagster-unbak"
 version = "0.1.0"
 description = "Dagster integration for discovering and materializing unbak pipelines as software-defined assets."
-readme = "../README.md"
+readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.10"
 dependencies = [
