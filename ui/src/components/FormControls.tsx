@@ -580,7 +580,11 @@ export function focusFirstCheckbox(target: ParentNode | string | null | undefine
   if (!container) return false;
   const checkboxes = container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
   for (const checkbox of checkboxes) {
-    if (!checkbox.disabled && !checkbox.closest('fieldset[disabled]')) {
+    if (
+      !checkbox.disabled &&
+      checkbox.getAttribute('aria-disabled') !== 'true' &&
+      !checkbox.closest('fieldset[disabled]')
+    ) {
       checkbox.focus();
       return true;
     }
@@ -588,188 +592,20 @@ export function focusFirstCheckbox(target: ParentNode | string | null | undefine
   return false;
 }
 
-export interface CheckboxProps extends Omit<ComponentPropsWithRef<'input'>, 'type'> {
-  /** Marks the checkbox invalid with `aria-invalid="true"` and a rose error border/ring. */
-  invalid?: boolean;
-  /**
-   * Wraps the 16x16px native checkbox in a centered 24x24 CSS pixel clickable `<label>` hit
-   * target (WCAG 2.2 SC 2.5.8 / Technique C42). Use for standalone checkboxes that are not already
-   * enclosed in an outer `<label>`.
-   */
-  minTargetSize?: boolean;
-  /** Optional classes applied to the 24x24 `<label>` wrapper when `minTargetSize` is enabled. */
-  wrapperClassName?: string;
-}
-
-/**
- * Shared native checkbox that preserves `appearance: auto` and the global
- * `accent-color: var(--md-primary)` while applying the `--md-outline` border token.
- * When rendered inside a `CheckboxGroup` with an active error, enabled checkboxes automatically
- * receive `aria-invalid="true"` and merge the group's error ID into `aria-describedby`.
- * Pass `minTargetSize` for standalone checkboxes (not already inside a `<label>`) to wrap the
- * 16x16px input in a 24x24 CSS pixel clickable `<label>` target (WCAG 2.2 SC 2.5.8 / C42).
- */
-export function Checkbox({
-  invalid = false,
-  minTargetSize = false,
-  wrapperClassName,
-  className,
-  disabled,
-  title,
-  'aria-invalid': ariaInvalid,
-  'aria-describedby': ariaDescribedBy,
-  ...props
-}: CheckboxProps) {
-  const group = useContext(CheckboxGroupContext);
-  const isDisabled = Boolean(disabled || group?.disabled);
-  const applyGroupError = Boolean(group?.hasError && !isDisabled);
-
-  const resolvedAriaInvalid = invalid
-    ? true
-    : ariaInvalid !== undefined
-      ? ariaInvalid
-      : applyGroupError
-        ? true
-        : undefined;
-  const isInvalid = Boolean(
-    resolvedAriaInvalid !== undefined &&
-    resolvedAriaInvalid !== false &&
-    resolvedAriaInvalid !== 'false',
-  );
-
-  const resolvedAriaDescribedBy = mergeDescribedBy(
-    ariaDescribedBy,
-    applyGroupError && group?.errorId,
-  );
-
-  const input = (
-    <input
-      {...props}
-      type="checkbox"
-      disabled={disabled}
-      title={title}
-      aria-invalid={resolvedAriaInvalid}
-      aria-describedby={resolvedAriaDescribedBy}
-      className={cx(
-        'h-4 w-4 shrink-0 rounded border accent-primary focus-ring-visible disabled:cursor-not-allowed disabled:opacity-50',
-        isInvalid ? INVALID_BORDER_CLASS : VALID_BORDER_CLASS,
-        className,
-      )}
-    />
-  );
-
-  if (!minTargetSize) {
-    return input;
-  }
-
-  return (
-    <label
-      title={title}
-      className={cx(
-        'inline-flex shrink-0 items-center justify-center',
-        MIN_TARGET_SIZE_CLASS,
-        isDisabled ? 'cursor-not-allowed' : 'cursor-pointer',
-        wrapperClassName,
-      )}
-    >
-      {input}
-    </label>
-  );
-}
-
-type ButtonSize = 'sm' | 'md' | 'lg';
-
-const BUTTON_SIZES: Record<ButtonSize, string> = {
-  sm: 'min-h-7 px-3 py-1 text-xs leading-4',
-  md: 'min-h-9 px-4 py-2 text-xs leading-4',
-  lg: 'min-h-10 px-5 py-2.5 text-sm leading-5',
-};
-
-const ICON_ONLY_BUTTON_SIZES: Record<ButtonSize, string> = {
-  sm: 'h-7 w-7 p-0 text-xs',
-  md: 'h-8 w-8 p-0 text-xs',
-  lg: 'h-10 w-10 p-0 text-sm',
-};
-
-export interface SoftDisableProps {
-  /** True while the mutation or async action triggered by this control is in flight. */
-  pending?: boolean;
-  /**
-   * When `true` (default), keeps the control focusable while `pending` (using `aria-disabled="true"`
-   * instead of native `disabled`) so activating the control does not drop keyboard focus.
-   * Pass `false` to opt into native `disabled` while pending.
-   */
-  preserveFocusWhenPending?: boolean;
-  /** Plain-language explanation surfaced via `title` and `aria-describedby` when disabled. */
-  disabledReason?: string;
-  /**
-   * Accessible name (`aria-label`) applied while `pending` is true so the accessible name
-   * stays aligned with the visible pending label (WCAG 2.2 SC 2.5.3 / SC 4.1.2).
-   */
-  pendingAriaLabel?: string;
-}
-
-const SOFT_DISABLE_CLASSES =
-  'disabled:cursor-not-allowed disabled:opacity-50 aria-disabled:cursor-not-allowed aria-disabled:opacity-50';
-
 const TOOLTIP_VIEWPORT_MARGIN = 8;
 const TOOLTIP_GAP = 6;
 const TOOLTIP_HOVER_CLOSE_DELAY_MS = 150;
 
-type SoftDisabledButtonProps = ComponentPropsWithRef<'button'> & SoftDisableProps;
-
-export function SoftDisabledButton({
-  type = 'button',
-  pending = false,
-  preserveFocusWhenPending = true,
-  pendingAriaLabel,
-  disabled,
-  disabledReason,
-  title,
-  'aria-label': ariaLabel,
-  'aria-describedby': ariaDescribedBy,
-  'aria-disabled': ariaDisabledProp,
-  'aria-busy': ariaBusyProp,
-  onClick,
-  onKeyDown,
-  onFocus,
-  onBlur,
-  onMouseEnter,
-  onMouseLeave,
-  ref,
-  className,
-  ...props
-}: SoftDisabledButtonProps) {
+function useDisabledReasonTooltip(showReason: boolean, trimmedReason: string) {
   const reasonId = useId();
-  const internalButtonRef = useRef<HTMLButtonElement | null>(null);
+  const triggerRef = useRef<HTMLElement | null>(null);
   const tooltipRef = useRef<HTMLDivElement | null>(null);
   const hoverTimerRef = useRef<number | null>(null);
   const isFocusedRef = useRef(false);
   const isHoveredRef = useRef(false);
   const [tooltipOpen, setTooltipOpen] = useState(false);
 
-  const setButtonRef = useCallback(
-    (node: HTMLButtonElement | null) => {
-      internalButtonRef.current = node;
-      if (typeof ref === 'function') {
-        ref(node);
-      } else if (ref) {
-        ref.current = node;
-      }
-    },
-    [ref],
-  );
-
-  const trimmedReason = disabledReason?.trim() ?? '';
-  const isPendingSoftDisabled = Boolean(preserveFocusWhenPending && pending);
-  const isReasonSoftDisabled = Boolean(
-    disabled && trimmedReason.length > 0 && !isPendingSoftDisabled,
-  );
-  const isSoftDisabled = isPendingSoftDisabled || isReasonSoftDisabled;
-  const isNativeDisabled = Boolean((disabled || pending) && !isSoftDisabled);
-  const showReason = isReasonSoftDisabled;
   const isTooltipVisible = showReason && tooltipOpen;
-  const describedBy = mergeDescribedBy(ariaDescribedBy, showReason && reasonId);
 
   const clearHoverTimer = useCallback(() => {
     if (hoverTimerRef.current !== null) {
@@ -777,6 +613,13 @@ export function SoftDisabledButton({
       hoverTimerRef.current = null;
     }
   }, []);
+
+  const openTooltip = useCallback(() => {
+    if (showReason) {
+      clearHoverTimer();
+      setTooltipOpen(true);
+    }
+  }, [clearHoverTimer, showReason]);
 
   const dismissTooltip = useCallback(() => {
     clearHoverTimer();
@@ -794,7 +637,7 @@ export function SoftDisabledButton({
   }, [clearHoverTimer]);
 
   const updateTooltipPosition = useCallback(() => {
-    const triggerEl = internalButtonRef.current;
+    const triggerEl = triggerRef.current;
     const tooltipEl = tooltipRef.current;
     if (!triggerEl || !tooltipEl) return;
 
@@ -845,7 +688,7 @@ export function SoftDisabledButton({
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target;
       if (!(target instanceof Node)) return;
-      if (internalButtonRef.current?.contains(target) || tooltipRef.current?.contains(target)) {
+      if (triggerRef.current?.contains(target) || tooltipRef.current?.contains(target)) {
         return;
       }
       isHoveredRef.current = false;
@@ -871,14 +714,449 @@ export function SoftDisabledButton({
     };
   }, [clearHoverTimer]);
 
+  const handleTriggerFocus = useCallback(() => {
+    isFocusedRef.current = true;
+    openTooltip();
+  }, [openTooltip]);
+
+  const handleTriggerBlur = useCallback(() => {
+    isFocusedRef.current = false;
+    if (!isHoveredRef.current) {
+      dismissTooltip();
+    }
+  }, [dismissTooltip]);
+
+  const handleTriggerMouseEnter = useCallback(() => {
+    isHoveredRef.current = true;
+    openTooltip();
+  }, [openTooltip]);
+
+  const handleTriggerMouseLeave = useCallback(() => {
+    isHoveredRef.current = false;
+    if (!isFocusedRef.current) {
+      scheduleHoverClose();
+    }
+  }, [scheduleHoverClose]);
+
+  const handleTooltipMouseEnter = useCallback(() => {
+    isHoveredRef.current = true;
+    clearHoverTimer();
+  }, [clearHoverTimer]);
+
+  const handleTooltipMouseLeave = useCallback(() => {
+    isHoveredRef.current = false;
+    if (!isFocusedRef.current) {
+      scheduleHoverClose();
+    }
+  }, [scheduleHoverClose]);
+
+  return {
+    reasonId,
+    triggerRef,
+    tooltipRef,
+    isTooltipVisible,
+    openTooltip,
+    dismissTooltip,
+    handleTriggerFocus,
+    handleTriggerBlur,
+    handleTriggerMouseEnter,
+    handleTriggerMouseLeave,
+    handleTooltipMouseEnter,
+    handleTooltipMouseLeave,
+  };
+}
+
+function DisabledReasonTooltipPortal({
+  showReason,
+  isTooltipVisible,
+  reasonId,
+  trimmedReason,
+  tooltipRef,
+  onMouseEnter,
+  onMouseLeave,
+}: {
+  showReason: boolean;
+  isTooltipVisible: boolean;
+  reasonId: string;
+  trimmedReason: string;
+  tooltipRef: React.RefObject<HTMLDivElement | null>;
+  onMouseEnter: () => void;
+  onMouseLeave: () => void;
+}) {
+  if (!showReason || typeof document === 'undefined') {
+    return null;
+  }
+
+  return createPortal(
+    isTooltipVisible ? (
+      <div
+        ref={tooltipRef}
+        id={reasonId}
+        role="tooltip"
+        onMouseEnter={onMouseEnter}
+        onMouseLeave={onMouseLeave}
+        style={{
+          position: 'fixed',
+          top: TOOLTIP_VIEWPORT_MARGIN,
+          left: TOOLTIP_VIEWPORT_MARGIN,
+        }}
+        className="z-[70] max-w-xs rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-left text-xs font-normal leading-snug text-slate-700 shadow-lg"
+      >
+        {trimmedReason}
+      </div>
+    ) : (
+      <span id={reasonId} hidden>
+        {trimmedReason}
+      </span>
+    ),
+    document.body,
+  );
+}
+
+export interface CheckboxProps extends Omit<ComponentPropsWithRef<'input'>, 'type'> {
+  /** Marks the checkbox invalid with `aria-invalid="true"` and a rose error border/ring. */
+  invalid?: boolean;
+  /**
+   * Plain-language explanation surfaced via `aria-disabled="true"` and an accessible
+   * `aria-describedby` tooltip when `disabled` is true, keeping the checkbox keyboard-focusable.
+   */
+  disabledReason?: string;
+  /**
+   * Wraps the 16x16px native checkbox in a centered 24x24 CSS pixel clickable `<label>` hit
+   * target (WCAG 2.2 SC 2.5.8 / Technique C42). Use for standalone checkboxes that are not already
+   * enclosed in an outer `<label>`.
+   */
+  minTargetSize?: boolean;
+  /** Optional classes applied to the 24x24 `<label>` wrapper when `minTargetSize` is enabled. */
+  wrapperClassName?: string;
+}
+
+/**
+ * Shared native checkbox that preserves `appearance: auto` and the global
+ * `accent-color: var(--md-primary)` while applying the `--md-outline` border token.
+ * When rendered inside a `CheckboxGroup` with an active error, enabled checkboxes automatically
+ * receive `aria-invalid="true"` and merge the group's error ID into `aria-describedby`.
+ * Pass `minTargetSize` for standalone checkboxes (not already inside a `<label>`) to wrap the
+ * 16x16px input in a 24x24 CSS pixel clickable `<label>` target (WCAG 2.2 SC 2.5.8 / C42).
+ */
+export function Checkbox({
+  invalid = false,
+  disabledReason,
+  minTargetSize = false,
+  wrapperClassName,
+  className,
+  disabled,
+  title,
+  'aria-invalid': ariaInvalid,
+  'aria-describedby': ariaDescribedBy,
+  'aria-disabled': ariaDisabledProp,
+  onClick,
+  onChange,
+  onKeyDown,
+  onFocus,
+  onBlur,
+  onMouseEnter,
+  onMouseLeave,
+  ref,
+  ...props
+}: CheckboxProps) {
+  const group = useContext(CheckboxGroupContext);
+  const trimmedReason = disabledReason?.trim() ?? '';
+  const isSoftDisabled = Boolean(disabled && trimmedReason.length > 0 && !group?.disabled);
+  const isNativeDisabled = Boolean(disabled && !isSoftDisabled);
+  const isDisabled = Boolean(disabled || group?.disabled);
+  const showReason = isSoftDisabled;
+  const applyGroupError = Boolean(group?.hasError && !isDisabled);
+
+  const {
+    reasonId,
+    triggerRef,
+    tooltipRef,
+    isTooltipVisible,
+    openTooltip,
+    dismissTooltip,
+    handleTriggerFocus,
+    handleTriggerBlur,
+    handleTriggerMouseEnter,
+    handleTriggerMouseLeave,
+    handleTooltipMouseEnter,
+    handleTooltipMouseLeave,
+  } = useDisabledReasonTooltip(showReason, trimmedReason);
+
+  const setInputRef = useCallback(
+    (node: HTMLInputElement | null) => {
+      if (!minTargetSize) {
+        triggerRef.current = node;
+      }
+      if (typeof ref === 'function') {
+        ref(node);
+      } else if (ref) {
+        ref.current = node;
+      }
+    },
+    [minTargetSize, ref, triggerRef],
+  );
+
+  const setLabelRef = useCallback(
+    (node: HTMLLabelElement | null) => {
+      if (minTargetSize) {
+        triggerRef.current = node;
+      }
+    },
+    [minTargetSize, triggerRef],
+  );
+
+  const resolvedAriaInvalid = invalid
+    ? true
+    : ariaInvalid !== undefined
+      ? ariaInvalid
+      : applyGroupError
+        ? true
+        : undefined;
+  const isInvalid = Boolean(
+    resolvedAriaInvalid !== undefined &&
+    resolvedAriaInvalid !== false &&
+    resolvedAriaInvalid !== 'false',
+  );
+
+  const resolvedAriaDescribedBy = mergeDescribedBy(
+    ariaDescribedBy,
+    applyGroupError && group?.errorId,
+    showReason && reasonId,
+  );
+  const resolvedTitle = showReason ? (title ?? trimmedReason) : title;
+
+  const handleClick: ComponentPropsWithRef<'input'>['onClick'] = (event) => {
+    if (isSoftDisabled) {
+      event.preventDefault();
+      event.stopPropagation();
+      openTooltip();
+      return;
+    }
+    onClick?.(event);
+  };
+
+  const handleChange: ComponentPropsWithRef<'input'>['onChange'] = (event) => {
+    if (isSoftDisabled) {
+      event.preventDefault();
+      return;
+    }
+    onChange?.(event);
+  };
+
+  const handleKeyDown: ComponentPropsWithRef<'input'>['onKeyDown'] = (event) => {
+    if (event.key === 'Escape' && isTooltipVisible) {
+      event.preventDefault();
+      event.stopPropagation();
+      dismissTooltip();
+      return;
+    }
+    if (isSoftDisabled && (event.key === ' ' || event.key === 'Enter')) {
+      event.preventDefault();
+      event.stopPropagation();
+      openTooltip();
+      return;
+    }
+    onKeyDown?.(event);
+  };
+
+  const handleFocus: ComponentPropsWithRef<'input'>['onFocus'] = (event) => {
+    handleTriggerFocus();
+    onFocus?.(event);
+  };
+
+  const handleBlur: ComponentPropsWithRef<'input'>['onBlur'] = (event) => {
+    handleTriggerBlur();
+    onBlur?.(event);
+  };
+
+  const handleInputMouseEnter: ComponentPropsWithRef<'input'>['onMouseEnter'] = (event) => {
+    if (!minTargetSize) {
+      handleTriggerMouseEnter();
+    }
+    onMouseEnter?.(event);
+  };
+
+  const handleInputMouseLeave: ComponentPropsWithRef<'input'>['onMouseLeave'] = (event) => {
+    if (!minTargetSize) {
+      handleTriggerMouseLeave();
+    }
+    onMouseLeave?.(event);
+  };
+
+  const input = (
+    <input
+      {...props}
+      ref={setInputRef}
+      type="checkbox"
+      disabled={isNativeDisabled}
+      title={minTargetSize ? undefined : resolvedTitle}
+      aria-disabled={isSoftDisabled ? true : ariaDisabledProp}
+      aria-invalid={resolvedAriaInvalid}
+      aria-describedby={resolvedAriaDescribedBy}
+      onClick={onClick || isSoftDisabled ? handleClick : undefined}
+      onChange={onChange || isSoftDisabled ? handleChange : undefined}
+      onKeyDown={onKeyDown || isSoftDisabled || showReason ? handleKeyDown : undefined}
+      onFocus={onFocus || showReason ? handleFocus : undefined}
+      onBlur={onBlur || showReason ? handleBlur : undefined}
+      onMouseEnter={
+        onMouseEnter || (!minTargetSize && showReason) ? handleInputMouseEnter : undefined
+      }
+      onMouseLeave={
+        onMouseLeave || (!minTargetSize && showReason) ? handleInputMouseLeave : undefined
+      }
+      className={cx(
+        'h-4 w-4 shrink-0 rounded border accent-primary focus-ring-visible disabled:cursor-not-allowed disabled:opacity-50 aria-disabled:cursor-not-allowed aria-disabled:opacity-50',
+        isInvalid ? INVALID_BORDER_CLASS : VALID_BORDER_CLASS,
+        className,
+      )}
+    />
+  );
+
+  const tooltip = (
+    <DisabledReasonTooltipPortal
+      showReason={showReason}
+      isTooltipVisible={isTooltipVisible}
+      reasonId={reasonId}
+      trimmedReason={trimmedReason}
+      tooltipRef={tooltipRef}
+      onMouseEnter={handleTooltipMouseEnter}
+      onMouseLeave={handleTooltipMouseLeave}
+    />
+  );
+
+  if (!minTargetSize) {
+    return (
+      <>
+        {input}
+        {tooltip}
+      </>
+    );
+  }
+
+  return (
+    <>
+      <label
+        ref={setLabelRef}
+        title={resolvedTitle}
+        onMouseEnter={showReason ? handleTriggerMouseEnter : undefined}
+        onMouseLeave={showReason ? handleTriggerMouseLeave : undefined}
+        className={cx(
+          'inline-flex shrink-0 items-center justify-center',
+          MIN_TARGET_SIZE_CLASS,
+          isDisabled ? 'cursor-not-allowed' : 'cursor-pointer',
+          wrapperClassName,
+        )}
+      >
+        {input}
+      </label>
+      {tooltip}
+    </>
+  );
+}
+
+type ButtonSize = 'sm' | 'md' | 'lg';
+
+const BUTTON_SIZES: Record<ButtonSize, string> = {
+  sm: 'min-h-7 px-3 py-1 text-xs leading-4',
+  md: 'min-h-9 px-4 py-2 text-xs leading-4',
+  lg: 'min-h-10 px-5 py-2.5 text-sm leading-5',
+};
+
+const ICON_ONLY_BUTTON_SIZES: Record<ButtonSize, string> = {
+  sm: 'h-7 w-7 p-0 text-xs',
+  md: 'h-8 w-8 p-0 text-xs',
+  lg: 'h-10 w-10 p-0 text-sm',
+};
+
+export interface SoftDisableProps {
+  /** True while the mutation or async action triggered by this control is in flight. */
+  pending?: boolean;
+  /**
+   * When `true` (default), keeps the control focusable while `pending` (using `aria-disabled="true"`
+   * instead of native `disabled`) so activating the control does not drop keyboard focus.
+   * Pass `false` to opt into native `disabled` while pending.
+   */
+  preserveFocusWhenPending?: boolean;
+  /** Plain-language explanation surfaced via `title` and `aria-describedby` when disabled. */
+  disabledReason?: string;
+  /**
+   * Accessible name (`aria-label`) applied while `pending` is true so the accessible name
+   * stays aligned with the visible pending label (WCAG 2.2 SC 2.5.3 / SC 4.1.2).
+   */
+  pendingAriaLabel?: string;
+}
+
+const SOFT_DISABLE_CLASSES =
+  'disabled:cursor-not-allowed disabled:opacity-50 aria-disabled:cursor-not-allowed aria-disabled:opacity-50';
+
+type SoftDisabledButtonProps = ComponentPropsWithRef<'button'> & SoftDisableProps;
+
+export function SoftDisabledButton({
+  type = 'button',
+  pending = false,
+  preserveFocusWhenPending = true,
+  pendingAriaLabel,
+  disabled,
+  disabledReason,
+  title,
+  'aria-label': ariaLabel,
+  'aria-describedby': ariaDescribedBy,
+  'aria-disabled': ariaDisabledProp,
+  'aria-busy': ariaBusyProp,
+  onClick,
+  onKeyDown,
+  onFocus,
+  onBlur,
+  onMouseEnter,
+  onMouseLeave,
+  ref,
+  className,
+  ...props
+}: SoftDisabledButtonProps) {
+  const trimmedReason = disabledReason?.trim() ?? '';
+  const isPendingSoftDisabled = Boolean(preserveFocusWhenPending && pending);
+  const isReasonSoftDisabled = Boolean(
+    disabled && trimmedReason.length > 0 && !isPendingSoftDisabled,
+  );
+  const isSoftDisabled = isPendingSoftDisabled || isReasonSoftDisabled;
+  const isNativeDisabled = Boolean((disabled || pending) && !isSoftDisabled);
+  const showReason = isReasonSoftDisabled;
+
+  const {
+    reasonId,
+    triggerRef,
+    tooltipRef,
+    isTooltipVisible,
+    openTooltip,
+    dismissTooltip,
+    handleTriggerFocus,
+    handleTriggerBlur,
+    handleTriggerMouseEnter,
+    handleTriggerMouseLeave,
+    handleTooltipMouseEnter,
+    handleTooltipMouseLeave,
+  } = useDisabledReasonTooltip(showReason, trimmedReason);
+
+  const describedBy = mergeDescribedBy(ariaDescribedBy, showReason && reasonId);
+
+  const setButtonRef = useCallback(
+    (node: HTMLButtonElement | null) => {
+      triggerRef.current = node;
+      if (typeof ref === 'function') {
+        ref(node);
+      } else if (ref) {
+        ref.current = node;
+      }
+    },
+    [ref, triggerRef],
+  );
+
   const handleClick: ComponentPropsWithRef<'button'>['onClick'] = (event) => {
     if (isSoftDisabled) {
       event.preventDefault();
       event.stopPropagation();
-      if (showReason) {
-        clearHoverTimer();
-        setTooltipOpen(true);
-      }
+      openTooltip();
       return;
     }
     onClick?.(event);
@@ -900,49 +1178,23 @@ export function SoftDisabledButton({
   };
 
   const handleFocus: ComponentPropsWithRef<'button'>['onFocus'] = (event) => {
-    isFocusedRef.current = true;
-    if (showReason) {
-      clearHoverTimer();
-      setTooltipOpen(true);
-    }
+    handleTriggerFocus();
     onFocus?.(event);
   };
 
   const handleBlur: ComponentPropsWithRef<'button'>['onBlur'] = (event) => {
-    isFocusedRef.current = false;
-    if (!isHoveredRef.current) {
-      dismissTooltip();
-    }
+    handleTriggerBlur();
     onBlur?.(event);
   };
 
   const handleMouseEnter: ComponentPropsWithRef<'button'>['onMouseEnter'] = (event) => {
-    isHoveredRef.current = true;
-    if (showReason) {
-      clearHoverTimer();
-      setTooltipOpen(true);
-    }
+    handleTriggerMouseEnter();
     onMouseEnter?.(event);
   };
 
   const handleMouseLeave: ComponentPropsWithRef<'button'>['onMouseLeave'] = (event) => {
-    isHoveredRef.current = false;
-    if (!isFocusedRef.current) {
-      scheduleHoverClose();
-    }
+    handleTriggerMouseLeave();
     onMouseLeave?.(event);
-  };
-
-  const handleTooltipMouseEnter = () => {
-    isHoveredRef.current = true;
-    clearHoverTimer();
-  };
-
-  const handleTooltipMouseLeave = () => {
-    isHoveredRef.current = false;
-    if (!isFocusedRef.current) {
-      scheduleHoverClose();
-    }
   };
 
   return (
@@ -965,32 +1217,15 @@ export function SoftDisabledButton({
         aria-describedby={describedBy}
         className={cx(SOFT_DISABLE_CLASSES, className)}
       />
-      {showReason &&
-        typeof document !== 'undefined' &&
-        createPortal(
-          isTooltipVisible ? (
-            <div
-              ref={tooltipRef}
-              id={reasonId}
-              role="tooltip"
-              onMouseEnter={handleTooltipMouseEnter}
-              onMouseLeave={handleTooltipMouseLeave}
-              style={{
-                position: 'fixed',
-                top: TOOLTIP_VIEWPORT_MARGIN,
-                left: TOOLTIP_VIEWPORT_MARGIN,
-              }}
-              className="z-[70] max-w-xs rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-left text-xs font-normal leading-snug text-slate-700 shadow-lg"
-            >
-              {trimmedReason}
-            </div>
-          ) : (
-            <span id={reasonId} hidden>
-              {trimmedReason}
-            </span>
-          ),
-          document.body,
-        )}
+      <DisabledReasonTooltipPortal
+        showReason={showReason}
+        isTooltipVisible={isTooltipVisible}
+        reasonId={reasonId}
+        trimmedReason={trimmedReason}
+        tooltipRef={tooltipRef}
+        onMouseEnter={handleTooltipMouseEnter}
+        onMouseLeave={handleTooltipMouseLeave}
+      />
     </>
   );
 }

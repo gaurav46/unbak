@@ -2125,6 +2125,15 @@ describe('PipelinesRunsScreen', () => {
       'Creating pipelines requires the Operator or Admin role.',
     );
 
+    const selectPipelineCheckbox = screen.getByRole('checkbox', {
+      name: /select pipeline clinical-lowerenv-to-clickhouse/i,
+    });
+    expect(selectPipelineCheckbox).not.toBeDisabled();
+    expect(selectPipelineCheckbox).toHaveAttribute('aria-disabled', 'true');
+    expect(selectPipelineCheckbox).toHaveAccessibleDescription(
+      'Managing pipeline schedules requires the Operator or Admin role.',
+    );
+
     const editBtn = screen.getByRole('button', { name: /edit clinical-lowerenv-to-clickhouse/i });
     expect(editBtn).toHaveAttribute('aria-disabled', 'true');
     expect(editBtn).toHaveAccessibleDescription(

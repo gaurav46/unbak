@@ -1750,6 +1750,7 @@ describe('FormControls', () => {
       '-mt-0.5',
     );
     expect(wrapper).toHaveAttribute('title', 'Select row');
+    expect(checkbox).not.toHaveAttribute('title');
     expect(checkbox).toHaveClass('h-4', 'w-4', 'focus-ring-visible');
     expect(checkbox).not.toHaveAttribute('minTargetSize');
     expect(checkbox).not.toHaveAttribute('wrapperClassName');
@@ -1775,7 +1776,55 @@ describe('FormControls', () => {
     });
     expect(disabledCheckbox).toBeDisabled();
     expect(disabledCheckbox.closest('label')).toHaveClass('cursor-not-allowed');
+    expect(disabledCheckbox.closest('label')).toHaveAttribute('title', 'Operator role required');
+    expect(disabledCheckbox).not.toHaveAttribute('title');
     expect(disabledCheckbox).not.toHaveAttribute('aria-invalid');
+  });
+
+  it('keeps Checkbox focusable with aria-disabled and accessible tooltip when disabledReason is provided', async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+
+    render(
+      <Checkbox
+        minTargetSize
+        aria-label="Select pipeline claims-nightly"
+        checked={false}
+        onChange={onChange}
+        disabled
+        disabledReason="Managing pipeline schedules requires the Operator or Admin role."
+      />,
+    );
+
+    const checkbox = screen.getByRole('checkbox', { name: 'Select pipeline claims-nightly' });
+    const wrapper = checkbox.closest('label');
+    expect(wrapper).not.toBeNull();
+    expect(wrapper).toHaveClass('cursor-not-allowed');
+    expect(wrapper).toHaveAttribute(
+      'title',
+      'Managing pipeline schedules requires the Operator or Admin role.',
+    );
+    expect(checkbox).not.toHaveAttribute('title');
+    expect(checkbox).not.toBeDisabled();
+    expect(checkbox).toHaveAttribute('aria-disabled', 'true');
+    expect(checkbox).toHaveAccessibleDescription(
+      'Managing pipeline schedules requires the Operator or Admin role.',
+    );
+
+    // Tabbing into the checkbox reveals the accessible tooltip and Escape dismisses it.
+    await user.tab();
+    expect(checkbox).toHaveFocus();
+    expect(screen.getByRole('tooltip')).toHaveTextContent(
+      'Managing pipeline schedules requires the Operator or Admin role.',
+    );
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+
+    // Clicking the 24x24 label or pressing Space/Enter does not toggle or fire onChange.
+    await user.click(wrapper!);
+    await user.keyboard(' ');
+    await user.keyboard('{Enter}');
+    expect(onChange).not.toHaveBeenCalled();
   });
 
   it('renders CompactPillButton with 24x24px minimum target floor and tone/shape presets', async () => {

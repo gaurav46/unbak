@@ -2479,11 +2479,7 @@ const PipelineCard = memo(function PipelineCard({
                     minTargetSize
                     checked={isSelected}
                     disabled={!canCreate}
-                    title={
-                      !canCreate
-                        ? 'Managing pipeline schedules requires the Operator or Admin role.'
-                        : undefined
-                    }
+                    disabledReason="Managing pipeline schedules requires the Operator or Admin role."
                     aria-label={`Select pipeline ${pipe.name}`}
                     onChange={() => onToggleSelection(pipe.id)}
                     wrapperClassName="-mt-0.5"
