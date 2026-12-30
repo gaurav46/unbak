@@ -2884,15 +2884,48 @@ function advanceRun(run: Run): 'committed' | 'progressed' | 'unchanged' {
         },
       ];
     }
+    const dlqActive = !isClearOnly && run.dead_letter_policy?.mode === 'quarantine_continue';
+    const partRejected = dlqActive && idx === 1 ? 31 : dlqActive && idx === 3 ? 11 : 0;
+    const partReason = idx === 1 ? 'Transform: invalid date format' : 'Sink: UTF-8 encoding error';
+    const partPrefix = (
+      run.dead_letter_policy?.uri_prefix ?? 's3://clinical-dlq-prod/unbak'
+    ).replace(/\/+$/, '');
+    const partArtifact =
+      partRejected > 0
+        ? [
+            {
+              uri: `${partPrefix}/run-${run.id.slice(0, 8)}/part-${String(idx + 1).padStart(2, '0')}-dlq.parquet.enc`,
+              row_count: partRejected,
+              byte_size: idx === 1 ? 14_540 : 5_939,
+              key_id: run.dead_letter_policy?.encryption_key_id ?? 'dlq-kek',
+              key_version: run.dead_letter_policy?.encryption_key_version ?? 3,
+            },
+          ]
+        : [];
+    const partReasons = partRejected > 0 ? { [partReason]: partRejected } : {};
+
+    next.rows_rejected = partRejected;
+    next.rejection_reasons = partReasons;
+    next.dead_letter_artifacts = partArtifact;
     next.write_manifest = {
       partition_id: next.partition_id,
       rows_in: rows,
       rows_out: rowsOut,
       bytes_written: bytesWritten,
       artifact_ids: isClearOnly ? [] : [`part-${next.partition_id}`],
+      rows_rejected: partRejected,
+      rejection_reasons: partReasons,
+      dead_letter_artifacts: partArtifact,
     };
     run.rows_in += rows;
     run.rows_out += rowsOut;
+    run.rows_rejected = (run.rows_rejected ?? 0) + partRejected;
+    if (partRejected > 0) {
+      run.rejection_reasons = {
+        ...(run.rejection_reasons ?? {}),
+        [partReason]: ((run.rejection_reasons ?? {})[partReason] ?? 0) + partRejected,
+      };
+    }
     run.bytes_written += bytesWritten;
     run.partitions_total = run.partitions.length;
     run.partitions_completed = run.partitions.filter((p) => p.status === 'completed').length;
@@ -2969,6 +3002,9 @@ function advanceRun(run: Run): 'committed' | 'progressed' | 'unchanged' {
     key_versions: run.key_versions,
     rows_in: run.rows_in,
     rows_out: run.rows_out,
+    rows_rejected: run.rows_rejected ?? 0,
+    rejection_reasons: run.rejection_reasons ?? {},
+    dead_letter_artifacts: run.partitions.flatMap((p) => p.dead_letter_artifacts ?? []),
     leak_scan_passed: true,
     fuzzy_pages_measured: 0,
     snapshot_hash: 'sha256:synthetic-snapshot',
@@ -12270,6 +12306,7 @@ export const handlers: HttpHandler[] = [
         destination_namespace_format: destFormat,
         destination_table_prefix: destPrefix,
         include_destination_metadata_columns: Boolean(body.include_destination_metadata_columns),
+        dead_letter_policy: body.dead_letter_policy ?? { mode: 'fail_partition' },
         tags: resolveMockPipelineTags(state, body.tag_ids ?? []),
         worker_zone: body.worker_zone?.trim().toLowerCase() || null,
         created_by: caller.id,
@@ -12620,6 +12657,9 @@ export const handlers: HttpHandler[] = [
     existing.destination_table_prefix = nextDestPrefix;
     if (body.include_destination_metadata_columns !== undefined) {
       existing.include_destination_metadata_columns = body.include_destination_metadata_columns;
+    }
+    if (body.dead_letter_policy !== undefined) {
+      existing.dead_letter_policy = body.dead_letter_policy ?? { mode: 'fail_partition' };
     }
     if (body.tag_ids !== undefined) {
       existing.tags = resolveMockPipelineTags(state, body.tag_ids);
@@ -14019,6 +14059,7 @@ export const handlers: HttpHandler[] = [
         include_destination_metadata_columns: Boolean(
           pipeline.include_destination_metadata_columns,
         ),
+        dead_letter_policy: pipeline.dead_letter_policy ?? { mode: 'fail_partition' },
         destination_targets: destinationTargets,
         ...(rawSelected !== null ? { selected_tables: [...rawSelected] } : {}),
         policy_tables_total: policyTablesTotal,
@@ -14026,6 +14067,8 @@ export const handlers: HttpHandler[] = [
         partitions,
         rows_in: 0,
         rows_out: 0,
+        rows_rejected: 0,
+        rejection_reasons: {},
         bytes_written: 0,
         key_versions: Object.fromEntries([...keyNames].map((k) => [k as string, 3])),
         triggered_by: caller.id,

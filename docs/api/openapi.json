@@ -1238,6 +1238,16 @@
             "format": "uuid",
             "type": "string"
           },
+          "dead_letter_policy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeadLetterPolicy"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "destination_namespace_format": {
             "type": [
               "string",
@@ -1933,6 +1943,12 @@
             "format": "date-time",
             "type": "string"
           },
+          "dead_letter_artifacts": {
+            "items": {
+              "$ref": "#/components/schemas/DeadLetterArtifact"
+            },
+            "type": "array"
+          },
           "fuzzy_pages_measured": {
             "minimum": 0,
             "type": "integer"
@@ -1954,6 +1970,13 @@
             "format": "uuid",
             "type": "string"
           },
+          "rejection_reasons": {
+            "additionalProperties": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "object"
+          },
           "report_hash": {
             "type": "string"
           },
@@ -1968,6 +1991,10 @@
             "type": "integer"
           },
           "rows_out": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rows_rejected": {
             "minimum": 0,
             "type": "integer"
           },
@@ -2461,6 +2488,16 @@
           "connection_id": {
             "format": "uuid",
             "type": "string"
+          },
+          "dead_letter_policy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeadLetterPolicy"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "destination_namespace_format": {
             "type": [
@@ -3035,6 +3072,98 @@
         },
         "required": [
           "value"
+        ],
+        "type": "object"
+      },
+      "DeadLetterArtifact": {
+        "properties": {
+          "byte_size": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "key_id": {
+            "maxLength": 128,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key_version": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "row_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "uri": {
+            "maxLength": 512,
+            "type": "string"
+          }
+        },
+        "required": [
+          "uri",
+          "row_count",
+          "byte_size"
+        ],
+        "type": "object"
+      },
+      "DeadLetterMode": {
+        "enum": [
+          "fail_partition",
+          "quarantine_continue"
+        ],
+        "type": "string"
+      },
+      "DeadLetterPolicy": {
+        "properties": {
+          "allowed_columns": {
+            "items": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 128,
+            "type": "array"
+          },
+          "encryption_key_id": {
+            "maxLength": 128,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "encryption_key_version": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "max_rejected_rows_per_partition": {
+            "maximum": 1000000,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "mode": {
+            "$ref": "#/components/schemas/DeadLetterMode"
+          },
+          "uri_prefix": {
+            "maxLength": 512,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "mode"
         ],
         "type": "object"
       },
@@ -3689,6 +3818,12 @@
       },
       "FailPartitionRequest": {
         "properties": {
+          "dead_letter_artifacts": {
+            "items": {
+              "$ref": "#/components/schemas/DeadLetterArtifact"
+            },
+            "type": "array"
+          },
           "error_category": {
             "type": [
               "string",
@@ -3713,8 +3848,19 @@
             },
             "type": "array"
           },
+          "rejection_reasons": {
+            "additionalProperties": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "object"
+          },
           "retryable": {
             "type": "boolean"
+          },
+          "rows_rejected": {
+            "minimum": 0,
+            "type": "integer"
           },
           "worker_id": {
             "type": "string"
@@ -5289,14 +5435,31 @@
             "minimum": 0,
             "type": "integer"
           },
+          "dead_letter_artifacts": {
+            "items": {
+              "$ref": "#/components/schemas/DeadLetterArtifact"
+            },
+            "type": "array"
+          },
           "partition_id": {
             "type": "string"
+          },
+          "rejection_reasons": {
+            "additionalProperties": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "object"
           },
           "rows_in": {
             "minimum": 0,
             "type": "integer"
           },
           "rows_out": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rows_rejected": {
             "minimum": 0,
             "type": "integer"
           }
@@ -5462,6 +5625,16 @@
           "created_by": {
             "format": "uuid",
             "type": "string"
+          },
+          "dead_letter_policy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeadLetterPolicy"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "destination_namespace_format": {
             "type": [
@@ -5748,6 +5921,16 @@
           "connection_id": {
             "format": "uuid",
             "type": "string"
+          },
+          "dead_letter_policy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeadLetterPolicy"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "destination_namespace_format": {
             "type": [
@@ -9791,6 +9974,16 @@
           "data_committed": {
             "type": "boolean"
           },
+          "dead_letter_policy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeadLetterPolicy"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "destination_namespace_format": {
             "type": [
               "string",
@@ -9922,11 +10115,22 @@
           "read_mode": {
             "$ref": "#/components/schemas/PlannedReadMode"
           },
+          "rejection_reasons": {
+            "additionalProperties": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "object"
+          },
           "rows_in": {
             "minimum": 0,
             "type": "integer"
           },
           "rows_out": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rows_rejected": {
             "minimum": 0,
             "type": "integer"
           },
@@ -10224,6 +10428,22 @@
             "type": "integer"
           },
           "checkpoint": {},
+          "dead_letter_artifacts": {
+            "items": {
+              "$ref": "#/components/schemas/DeadLetterArtifact"
+            },
+            "type": "array"
+          },
+          "dead_letter_policy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeadLetterPolicy"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "error_category": {
             "type": [
               "string",
@@ -10293,6 +10513,17 @@
           },
           "partition_id": {
             "type": "string"
+          },
+          "rejection_reasons": {
+            "additionalProperties": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "object"
+          },
+          "rows_rejected": {
+            "minimum": 0,
+            "type": "integer"
           },
           "run_id": {
             "format": "uuid",
@@ -12929,6 +13160,16 @@
           "connection_id": {
             "format": "uuid",
             "type": "string"
+          },
+          "dead_letter_policy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeadLetterPolicy"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "destination_namespace_format": {
             "type": [

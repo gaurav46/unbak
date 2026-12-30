@@ -3742,6 +3742,7 @@ dependencies = [
  "hex",
  "hmac",
  "jiff",
+ "parquet",
  "prometheus-client",
  "reqwest",
  "russh",

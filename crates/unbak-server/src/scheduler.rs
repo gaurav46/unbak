@@ -556,6 +556,7 @@ mod tests {
             destination_namespace_format: None,
             destination_table_prefix: None,
             include_destination_metadata_columns: false,
+            dead_letter_policy: None,
             tags: Vec::new(),
             created_by: Uuid::new_v4(),
             created_at: Timestamp::UNIX_EPOCH,
@@ -582,6 +583,8 @@ mod tests {
             key_versions: BTreeMap::new(),
             rows_in: 0,
             rows_out: 0,
+            rows_rejected: 0,
+            rejection_reasons: std::collections::BTreeMap::new(),
             bytes_written: 0,
             triggered_by: Uuid::new_v4(),
             started_at: Timestamp::UNIX_EPOCH,
@@ -598,6 +601,7 @@ mod tests {
             destination_namespace_format: None,
             destination_table_prefix: None,
             include_destination_metadata_columns: false,
+            dead_letter_policy: None,
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
@@ -636,6 +640,10 @@ mod tests {
             wave_index: None,
             attempt_history: Vec::new(),
             memory_limit_bytes: None,
+            rows_rejected: 0,
+            rejection_reasons: std::collections::BTreeMap::new(),
+            dead_letter_artifacts: Vec::new(),
+            dead_letter_policy: None,
         }
     }
 

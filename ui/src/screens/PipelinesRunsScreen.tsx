@@ -87,6 +87,7 @@ import {
   validateExecutionLimitsDraft,
   type ExecutionLimitsDraft,
 } from '../components/PipelineExecutionLimitsSection';
+import { RunRejectedRecordsPanel } from '../components/RunRejectedRecordsPanel';
 import {
   bytesToPipelineMemoryMib,
   getMemoryBudgetClampState,
@@ -10577,9 +10578,9 @@ function RunDetail({
   const { mutateAsync: mutateResetCheckpointAsync, isPending: isResetCheckpointPending } =
     useResetPartitionCheckpoint();
   const downloadLogs = useDownloadRunLogs();
-  const [activeTab, setActiveTab] = useState<'partitions' | 'timeline' | 'logs' | 'post_job'>(
-    'partitions',
-  );
+  const [activeTab, setActiveTab] = useState<
+    'partitions' | 'timeline' | 'logs' | 'post_job' | 'rejected'
+  >('partitions');
   const [rerunError, setRerunError] = useState<string | null>(null);
   const [retryError, setRetryError] = useState<string | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
@@ -10823,7 +10824,7 @@ function RunDetail({
 
   const currentRunId = run?.id;
   const handleActiveTabChange = useCallback(
-    (nextTab: 'partitions' | 'timeline' | 'logs' | 'post_job') => {
+    (nextTab: 'partitions' | 'timeline' | 'logs' | 'post_job' | 'rejected') => {
       setActiveTab(nextTab);
       if (nextTab !== 'partitions') {
         setHighlightedPartitionKey(null);
@@ -11100,7 +11101,10 @@ function RunDetail({
   const postJobResults = run.post_job_results ?? [];
   const postJobFailedCount = postJobResults.filter((r) => r.status === 'failed').length;
   const postJobWarnedCount = postJobResults.filter((r) => r.status === 'warned').length;
-  const detailTabs: readonly TabItem<'partitions' | 'timeline' | 'logs' | 'post_job'>[] = [
+  const rowsRejectedCount = run.rows_rejected ?? 0;
+  const detailTabs: readonly TabItem<
+    'partitions' | 'timeline' | 'logs' | 'post_job' | 'rejected'
+  >[] = [
     {
       id: 'partitions',
       label:
@@ -11111,6 +11115,7 @@ function RunDetail({
     { id: 'timeline', label: 'Timeline' },
     { id: 'logs', label: 'Job Log' },
     { id: 'post_job', label: `Post-Job Scripts (${postJobResults.length})` },
+    { id: 'rejected', label: `Rejected Records (${formatNumber(rowsRejectedCount)})` },
   ];
 
   return (
@@ -11622,8 +11627,16 @@ function RunDetail({
               )}
             </span>
             <span className="tabular-nums">
-              {formatNumber(run.rows_in)} rows in · {formatNumber(run.rows_out)} rows out ·{' '}
-              {formatBytes(run.bytes_written)}
+              {formatNumber(run.rows_in)} rows in · {formatNumber(run.rows_out)} rows out
+              {rowsRejectedCount > 0 && (
+                <>
+                  {' · '}
+                  <span className="font-medium text-amber-800">
+                    {formatNumber(rowsRejectedCount)} rows rejected
+                  </span>
+                </>
+              )}{' '}
+              · {formatBytes(run.bytes_written)}
               <RunThroughputSummary
                 startedAt={run.started_at}
                 finishedAt={run.finished_at}
@@ -12247,7 +12260,7 @@ function RunDetail({
               </LazyInlineSection>
             ) : tabId === 'logs' ? (
               <JobLogPanel key={run.id} run={run} canViewDiagnosticLogs={canDiagnosticLogs} />
-            ) : (
+            ) : tabId === 'post_job' ? (
               <div className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs">
                   <div className="flex flex-wrap items-center gap-2">
@@ -12336,6 +12349,8 @@ function RunDetail({
                   </ScrollableRegion>
                 )}
               </div>
+            ) : (
+              <RunRejectedRecordsPanel run={run} />
             )
           }
         />
@@ -12459,8 +12474,64 @@ function RunDetail({
                   <div>
                     Rows: <strong>{formatNumber(report.rows_in)}</strong> in →{' '}
                     <strong>{formatNumber(report.rows_out)}</strong> out
+                    {(report.rows_rejected ?? 0) > 0 && (
+                      <>
+                        {' · '}
+                        <strong className="text-amber-800">
+                          {formatNumber(report.rows_rejected ?? 0)} rejected
+                        </strong>
+                      </>
+                    )}
                   </div>
                   <div className="font-mono">Report hash {formatShortHash(report.report_hash)}</div>
+                  {((report.rows_rejected ?? 0) > 0 ||
+                    (report.dead_letter_artifacts?.length ?? 0) > 0) && (
+                    <div className="sm:col-span-2 rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 space-y-1.5">
+                      <div className="flex flex-wrap items-center gap-2 font-medium text-amber-900">
+                        <TriangleExclamationPoint
+                          className="h-3.5 w-3.5 shrink-0 text-amber-700"
+                          aria-hidden="true"
+                        />
+                        <span>
+                          Dead-letter quarantine: {formatNumber(report.rows_rejected ?? 0)} rows
+                          rejected
+                        </span>
+                      </div>
+                      {Object.keys(report.rejection_reasons ?? {}).length > 0 && (
+                        <div className="flex flex-wrap gap-1.5">
+                          {Object.entries(report.rejection_reasons ?? {}).map(([reason, count]) => (
+                            <span
+                              key={reason}
+                              className="rounded bg-white border border-amber-200 px-2 py-0.5 text-[11px] text-amber-900"
+                            >
+                              {reason}: <strong>{formatNumber(count)}</strong>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      {(report.dead_letter_artifacts?.length ?? 0) > 0 && (
+                        <div className="flex flex-wrap gap-1.5">
+                          {(report.dead_letter_artifacts ?? []).map((artifact) => (
+                            <span
+                              key={artifact.uri}
+                              className="rounded bg-white border border-amber-200 px-2 py-0.5 font-mono text-[11px] text-slate-800 break-all"
+                            >
+                              {artifact.uri} ({formatNumber(artifact.row_count)} rows
+                              {artifact.key_id
+                                ? `, ${artifact.key_id}${
+                                    artifact.key_version !== null &&
+                                    artifact.key_version !== undefined
+                                      ? ` v${artifact.key_version}`
+                                      : ''
+                                  }`
+                                : ''}
+                              )
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
                   <div className="sm:col-span-2 flex flex-wrap items-center gap-2">
                     <KeyRound className="h-3.5 w-3.5 text-slate-500" aria-hidden="true" />
                     Key versions:{' '}

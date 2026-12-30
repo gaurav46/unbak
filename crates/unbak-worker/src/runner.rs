@@ -9,6 +9,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use arrow_array::RecordBatch;
+use arrow_select::concat::concat_batches;
 use futures::{Stream, StreamExt};
 use jiff::Timestamp;
 use tokio::sync::mpsc;
@@ -33,10 +34,11 @@ use unbak_server::store::{
 };
 
 use crate::client::{DiscoveryLeaseClient, PartitionLeaseClient, ProbeLeaseClient};
+use crate::dead_letter::{DeadLetterAccumulator, DeadLetterContext};
 use crate::discovery::{
     DiscoveryOptions, execute_leased_discovery, poll_discovery_once_with_options,
 };
-use crate::error::{FailureOrigin, Result, WorkerError};
+use crate::error::{DeadLetterThresholdExceeded, FailureOrigin, Result, WorkerError};
 use crate::lineage::{PartitionExecutionReport, PartitionStats};
 use crate::metrics::WorkerMetrics;
 use crate::probes::{
@@ -89,6 +91,9 @@ pub struct WorkerConfig {
     /// Optional local backup root directory confining local `mssql-bak` discovery and probes.
     /// When `None`, local `mssql-bak` discovery and local file probes fail closed.
     pub allowed_backup_dir: Option<PathBuf>,
+    /// Optional local dead-letter root directory confining local `file://` dead-letter writes.
+    /// When `None`, local `file://` dead-letter destinations fail closed.
+    pub allowed_dead_letter_dir: Option<PathBuf>,
     /// Optional KEK provider used by worker-side authenticated probes to unwrap KEK-protected
     /// credential envelopes (ADR 0008).
     pub kek_provider: Option<Arc<dyn KekProvider>>,
@@ -119,6 +124,7 @@ impl fmt::Debug for WorkerConfig {
             .field("cancel_grace_period", &self.cancel_grace_period)
             .field("poll_interval", &self.poll_interval)
             .field("allowed_backup_dir", &self.allowed_backup_dir)
+            .field("allowed_dead_letter_dir", &self.allowed_dead_letter_dir)
             .field("has_kek_provider", &self.kek_provider.is_some())
             .field(
                 "has_external_secret_stores",
@@ -148,6 +154,7 @@ impl WorkerConfig {
             cancel_grace_period: DEFAULT_CANCEL_GRACE_PERIOD,
             poll_interval: Duration::from_millis(250),
             allowed_backup_dir: None,
+            allowed_dead_letter_dir: None,
             kek_provider: None,
             external_secret_stores: Arc::new(ExternalSecretStoreRegistry::new()),
             probe_policy: ProbePolicy::strict(),
@@ -224,9 +231,18 @@ fn run_blocking_transform_worker(
     parent_cancel: &CancellationToken,
     tx: &mpsc::Sender<unbak_core::Result<BudgetedBatch>>,
     tracker: &CheckpointTracker,
+    dead_letter: Option<DeadLetterContext>,
 ) -> Result<(PartitionStats, Option<arrow_schema::SchemaRef>)> {
     let mut stats = PartitionStats::default();
     let mut observed_output_schema: Option<arrow_schema::SchemaRef> = None;
+    let mut dlq = match dead_letter.filter(DeadLetterContext::is_quarantine_continue) {
+        Some(ctx) => Some(DeadLetterAccumulator::new(
+            ctx,
+            budget.clone(),
+            worker_cancel.clone(),
+        )?),
+        None => None,
+    };
 
     loop {
         let item = match handle.block_on(recv_cancellable(&mut raw_rx, worker_cancel)) {
@@ -248,16 +264,31 @@ fn run_blocking_transform_worker(
             .rows_in
             .saturating_add(u64::try_from(raw_batch.num_rows()).unwrap_or(0));
 
-        let mut current = raw_batch;
+        let raw_for_quarantine = if dlq.is_some() {
+            Some(raw_batch.clone())
+        } else {
+            None
+        };
+        let mut current = Some(raw_batch);
+        let mut batch_data_err = false;
         for transform in transforms.iter() {
             if worker_cancel.is_cancelled() {
+                drop(raw_for_quarantine);
                 drop(raw_permit);
                 let _ = tx.try_send(Err(Error::Cancelled));
                 return Err(WorkerError::Core(Error::Cancelled));
             }
-            current = match transform.apply(current) {
-                Ok(transformed) => transformed,
+            let Some(batch_in) = current.take() else {
+                break;
+            };
+            match transform.apply(batch_in) {
+                Ok(transformed) => current = Some(transformed),
+                Err(err) if err.kind() == unbak_core::ErrorKind::Data && dlq.is_some() => {
+                    batch_data_err = true;
+                    break;
+                }
                 Err(err) => {
+                    drop(raw_for_quarantine);
                     drop(raw_permit);
                     handle.block_on(send_error_cancellable(
                         tx,
@@ -266,8 +297,146 @@ fn run_blocking_transform_worker(
                     ));
                     return Err(WorkerError::stage(FailureOrigin::Policy, err));
                 }
-            };
+            }
         }
+
+        let current = if batch_data_err {
+            let Some(raw_batch) = raw_for_quarantine else {
+                drop(raw_permit);
+                return Err(WorkerError::stage(
+                    FailureOrigin::Worker,
+                    Error::bug("missing raw batch during dead-letter quarantine"),
+                ));
+            };
+            let mut valid_rows: Vec<RecordBatch> = Vec::new();
+            let mut valid_row_permits: Vec<BudgetPermit> = Vec::new();
+            for row_idx in 0..raw_batch.num_rows() {
+                if worker_cancel.is_cancelled() {
+                    drop(valid_rows);
+                    drop(valid_row_permits);
+                    drop(raw_batch);
+                    drop(raw_permit);
+                    let _ = tx.try_send(Err(Error::Cancelled));
+                    return Err(WorkerError::Core(Error::Cancelled));
+                }
+                let raw_row = raw_batch.slice(row_idx, 1);
+                let mut row_current = Some(raw_row.clone());
+                let mut row_rejected = false;
+                for transform in transforms.iter() {
+                    let Some(row_in) = row_current.take() else {
+                        break;
+                    };
+                    match transform.apply(row_in) {
+                        Ok(transformed) => row_current = Some(transformed),
+                        Err(row_err) if row_err.kind() == unbak_core::ErrorKind::Data => {
+                            if let Some(acc) = dlq.as_mut()
+                                && let Err(dlq_err) = acc.record_rejected_batch(
+                                    handle,
+                                    &raw_row,
+                                    transform.name(),
+                                    &row_err,
+                                )
+                            {
+                                drop(valid_rows);
+                                drop(valid_row_permits);
+                                drop(raw_batch);
+                                drop(raw_permit);
+                                handle.block_on(send_error_cancellable(
+                                    tx,
+                                    Error::data("dead_letter_threshold", dlq_err.to_string()),
+                                    parent_cancel,
+                                ));
+                                return Err(dlq_err);
+                            }
+                            row_rejected = true;
+                            break;
+                        }
+                        Err(row_err) => {
+                            drop(valid_rows);
+                            drop(valid_row_permits);
+                            drop(raw_batch);
+                            drop(raw_permit);
+                            handle.block_on(send_error_cancellable(
+                                tx,
+                                Error::data("worker_transform", row_err.to_string()),
+                                parent_cancel,
+                            ));
+                            return Err(WorkerError::stage(FailureOrigin::Policy, row_err));
+                        }
+                    }
+                }
+                if !row_rejected
+                    && let Some(valid_row) = row_current
+                    && valid_row.num_rows() > 0
+                {
+                    let row_bytes = valid_row.get_array_memory_size().max(1);
+                    let row_permit = match budget.try_acquire(row_bytes) {
+                        Ok(Some(p)) => p,
+                        Ok(None) => {
+                            drop(valid_rows);
+                            drop(valid_row_permits);
+                            drop(raw_batch);
+                            drop(raw_permit);
+                            let err = Error::BudgetExceeded {
+                                requested: row_bytes,
+                                capacity: budget.capacity(),
+                            };
+                            handle.block_on(send_error_cancellable(
+                                tx,
+                                Error::data("worker_transform", err.to_string()),
+                                parent_cancel,
+                            ));
+                            return Err(WorkerError::Core(err));
+                        }
+                        Err(err) => {
+                            drop(valid_rows);
+                            drop(valid_row_permits);
+                            drop(raw_batch);
+                            drop(raw_permit);
+                            let _ = tx.try_send(Err(Error::Cancelled));
+                            return Err(WorkerError::Core(err));
+                        }
+                    };
+                    valid_rows.push(valid_row);
+                    valid_row_permits.push(row_permit);
+                }
+            }
+            drop(raw_batch);
+
+            if valid_rows.is_empty() {
+                drop(valid_row_permits);
+                drop(raw_permit);
+                continue;
+            }
+            let valid_schema = valid_rows[0].schema();
+            let combined_valid = match concat_batches(&valid_schema, &valid_rows) {
+                Ok(batch) => batch,
+                Err(err) => {
+                    drop(valid_rows);
+                    drop(valid_row_permits);
+                    drop(raw_permit);
+                    let core_err = Error::data("worker_transform", err.to_string());
+                    handle.block_on(send_error_cancellable(
+                        tx,
+                        Error::data("worker_transform", core_err.to_string()),
+                        parent_cancel,
+                    ));
+                    return Err(WorkerError::stage(FailureOrigin::Policy, core_err));
+                }
+            };
+            drop(valid_rows);
+            drop(valid_row_permits);
+            combined_valid
+        } else {
+            drop(raw_for_quarantine);
+            match current {
+                Some(batch) => batch,
+                None => {
+                    drop(raw_permit);
+                    continue;
+                }
+            }
+        };
 
         // Release the input raw-batch permit before acquiring the output permit to prevent
         // FIFO hold-and-wait deadlocks on a shared ByteBudget.
@@ -312,6 +481,23 @@ fn run_blocking_transform_worker(
                 return Err(WorkerError::Core(Error::Cancelled));
             }
         }
+    }
+
+    if let Some(acc) = dlq {
+        let summary = match acc.finish(handle) {
+            Ok(summary) => summary,
+            Err(err) => {
+                handle.block_on(send_error_cancellable(
+                    tx,
+                    Error::transient("dead_letter_flush", err.to_string()),
+                    parent_cancel,
+                ));
+                return Err(err);
+            }
+        };
+        stats.rows_rejected = summary.rows_rejected;
+        stats.rejection_reasons = summary.rejection_reasons;
+        stats.dead_letter_artifacts = summary.artifacts;
     }
 
     Ok((stats, observed_output_schema))
@@ -406,6 +592,7 @@ async fn pump_budgeted_source_to_worker(
     None
 }
 
+#[expect(clippy::too_many_arguments)]
 fn spawn_transformed_producer(
     source_stream: SendableBatchStream,
     shared_transforms: Arc<[Arc<dyn Transform>]>,
@@ -414,6 +601,7 @@ fn spawn_transformed_producer(
     tx: mpsc::Sender<unbak_core::Result<BudgetedBatch>>,
     channel_capacity: usize,
     tracker: Arc<CheckpointTracker>,
+    dead_letter: Option<DeadLetterContext>,
 ) -> CancelAndAbortOnDrop<Result<(PartitionStats, Option<arrow_schema::SchemaRef>)>> {
     let worker_cancel = cancel.child_token();
     let worker_cancel_for_guard = worker_cancel.clone();
@@ -438,6 +626,7 @@ fn spawn_transformed_producer(
                 &parent_cancel_for_task,
                 &tx_for_worker,
                 &tracker_for_worker,
+                dead_letter,
             )
         });
 
@@ -797,9 +986,41 @@ impl WorkerRunner {
         checkpoint: Option<&PartitionCheckpoint>,
         tracker: Option<Arc<CheckpointTracker>>,
     ) -> Result<PartitionExecutionReport> {
+        self.execute_partition_with_dead_letter(
+            ctx, source, transforms, sink, stage, partition, checkpoint, tracker, None,
+        )
+        .await
+    }
+
+    /// Execute a single leased [`Partition`] with an optional [`DeadLetterContext`] controlling
+    /// row-level quarantine and governed object-store dead-letter capture.
+    ///
+    /// When `dead_letter` is `None` or configured with `fail_partition`, any non-retryable data
+    /// error aborts the partition immediately. When configured with `quarantine_continue`, valid
+    /// rows continue streaming to `sink` while rejected rows are written as Parquet (and
+    /// envelope-encrypted when a KEK provider is supplied) up to
+    /// `max_rejected_rows_per_partition`.
+    #[expect(clippy::too_many_arguments)]
+    pub async fn execute_partition_with_dead_letter(
+        &self,
+        ctx: &Ctx,
+        source: &dyn Source,
+        transforms: &[Arc<dyn Transform>],
+        sink: &dyn Sink,
+        stage: &StageHandle,
+        partition: &Partition,
+        checkpoint: Option<&PartitionCheckpoint>,
+        tracker: Option<Arc<CheckpointTracker>>,
+        dead_letter: Option<DeadLetterContext>,
+    ) -> Result<PartitionExecutionReport> {
         if ctx.is_cancelled() {
             return Err(WorkerError::Core(Error::Cancelled));
         }
+
+        let dlq_limit_check = dead_letter
+            .as_ref()
+            .filter(|dlq| dlq.is_quarantine_continue())
+            .map(|dlq| (dlq.partition_id.clone(), dlq.max_rejected_rows()));
 
         let active_tracker = tracker
             .or_else(|| ctx.checkpoint_tracker().map(Arc::clone))
@@ -903,6 +1124,7 @@ impl WorkerRunner {
                 tx,
                 self.config.channel_capacity,
                 Arc::clone(&active_tracker),
+                dead_letter,
             );
             tokio::join!(producer_handle, sink_fut)
         };
@@ -923,6 +1145,20 @@ impl WorkerRunner {
             }
         };
         stats.bytes_written = write.bytes_written;
+
+        if let Some((partition_id_label, max_rejected)) = dlq_limit_check
+            && stats.rows_rejected > max_rejected
+        {
+            return Err(WorkerError::DeadLetterThresholdExceeded(Box::new(
+                DeadLetterThresholdExceeded {
+                    partition_id: partition_id_label,
+                    rows_rejected: stats.rows_rejected,
+                    max_rejected_rows: max_rejected,
+                    rejection_reasons: stats.rejection_reasons,
+                    dead_letter_artifacts: stats.dead_letter_artifacts,
+                },
+            )));
+        }
 
         let rule_chain = if transforms.is_empty() {
             "keep".to_owned()
@@ -1694,14 +1930,20 @@ impl WorkerRunner {
 
         match outcome {
             Ok((manifest, lineage)) => {
+                let rejected_note = if manifest.rows_rejected > 0 {
+                    format!(", {} rows rejected", manifest.rows_rejected)
+                } else {
+                    String::new()
+                };
                 log_shipper.record(
                     RunLogLevel::Info,
                     "complete",
                     &format!(
-                        "Completed partition {} ({} rows in, {} rows out, {} bytes written, {} artifact(s))",
+                        "Completed partition {} ({} rows in, {} rows out{}, {} bytes written, {} artifact(s))",
                         partition_id,
                         manifest.rows_in,
                         manifest.rows_out,
+                        rejected_note,
                         manifest.bytes_written,
                         manifest.artifact_ids.len()
                     ),
@@ -1790,18 +2032,38 @@ impl WorkerRunner {
                 );
                 let log_entries = log_shipper.take_batch();
 
-                if let Err(fail_err) = client
-                    .fail_with_classification(
-                        row_id,
-                        &self.config.worker_id,
-                        err.kind_label(),
-                        &err.to_string(),
-                        err.is_retryable(),
-                        Some(err.failure_origin().as_str()),
-                        Some(err.error_category()),
-                        log_entries,
-                    )
-                    .await
+                let fail_res = if let WorkerError::DeadLetterThresholdExceeded(ref info) = err {
+                    client
+                        .fail_with_classification_and_dead_letter(
+                            row_id,
+                            &self.config.worker_id,
+                            err.kind_label(),
+                            &err.to_string(),
+                            err.is_retryable(),
+                            Some(err.failure_origin().as_str()),
+                            Some(err.error_category()),
+                            log_entries,
+                            info.rows_rejected,
+                            info.rejection_reasons.clone(),
+                            info.dead_letter_artifacts.clone(),
+                        )
+                        .await
+                } else {
+                    client
+                        .fail_with_classification(
+                            row_id,
+                            &self.config.worker_id,
+                            err.kind_label(),
+                            &err.to_string(),
+                            err.is_retryable(),
+                            Some(err.failure_origin().as_str()),
+                            Some(err.error_category()),
+                            log_entries,
+                        )
+                        .await
+                };
+
+                if let Err(fail_err) = fail_res
                     && fail_err.is_fatal_auth()
                 {
                     tracing::error!(
@@ -2695,6 +2957,10 @@ mod tests {
             wave_index: None,
             attempt_history: Vec::new(),
             memory_limit_bytes: None,
+            rows_rejected: 0,
+            rejection_reasons: std::collections::BTreeMap::new(),
+            dead_letter_artifacts: Vec::new(),
+            dead_letter_policy: None,
         }
     }
 
@@ -2751,6 +3017,9 @@ mod tests {
                             rows_out: 10,
                             bytes_written: 128,
                             artifact_ids: vec!["art-1".to_owned()],
+                            rows_rejected: 0,
+                            rejection_reasons: Default::default(),
+                            dead_letter_artifacts: Vec::new(),
                         },
                         Vec::new(),
                     ))
@@ -2982,6 +3251,9 @@ mod tests {
                             rows_out: 1,
                             bytes_written: 16,
                             artifact_ids: vec![],
+                            rows_rejected: 0,
+                            rejection_reasons: Default::default(),
+                            dead_letter_artifacts: Vec::new(),
                         },
                         vec![],
                     ))
@@ -3016,6 +3288,9 @@ mod tests {
                                 rows_out: 1,
                                 bytes_written: 16,
                                 artifact_ids: vec![],
+                                rows_rejected: 0,
+                                rejection_reasons: Default::default(),
+                                dead_letter_artifacts: Vec::new(),
                             },
                             vec![],
                         ))
@@ -3144,6 +3419,9 @@ mod tests {
                                 rows_out: 100,
                                 bytes_written: 8192,
                                 artifact_ids: vec!["part-ckpt-00000.parquet".to_owned()],
+                                rows_rejected: 0,
+                                rejection_reasons: Default::default(),
+                                dead_letter_artifacts: Vec::new(),
                             },
                             vec![],
                         ))
@@ -3559,6 +3837,9 @@ mod tests {
                                 rows_out: 1,
                                 bytes_written: 64,
                                 artifact_ids: vec!["a".to_owned()],
+                                rows_rejected: 0,
+                                rejection_reasons: Default::default(),
+                                dead_letter_artifacts: Vec::new(),
                             },
                             vec![],
                         ))

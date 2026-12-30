@@ -3023,6 +3023,7 @@ export interface components {
         ClonePipelineRequest: {
             /** Format: uuid */
             connection_id?: string;
+            dead_letter_policy?: components["schemas"]["DeadLetterPolicy"] | null;
             destination_namespace_format?: string | null;
             destination_namespace_mode?: components["schemas"]["DestinationNamespaceMode"];
             destination_table_prefix?: string | null;
@@ -3160,6 +3161,7 @@ export interface components {
             column_summary: components["schemas"]["ComplianceColumnSummary"][];
             /** Format: date-time */
             created_at: string;
+            dead_letter_artifacts?: components["schemas"]["DeadLetterArtifact"][];
             fuzzy_pages_measured: number;
             /** Format: uuid */
             id: string;
@@ -3169,12 +3171,16 @@ export interface components {
             leak_scan_passed: boolean;
             /** Format: uuid */
             policy_version_id: string;
+            rejection_reasons?: {
+                [key: string]: number;
+            };
             report_hash: string;
             row_rule_hits: {
                 [key: string]: number;
             };
             rows_in: number;
             rows_out: number;
+            rows_rejected?: number;
             /** Format: uuid */
             run_id: string;
             snapshot_hash: string;
@@ -3293,6 +3299,7 @@ export interface components {
         CreatePipelineRequest: {
             /** Format: uuid */
             connection_id: string;
+            dead_letter_policy?: components["schemas"]["DeadLetterPolicy"] | null;
             destination_namespace_format?: string | null;
             destination_namespace_mode?: components["schemas"]["DestinationNamespaceMode"];
             destination_table_prefix?: string | null;
@@ -3415,6 +3422,23 @@ export interface components {
         CustomCategoryValue: {
             value: string;
             weight?: number | null;
+        };
+        DeadLetterArtifact: {
+            byte_size: number;
+            key_id?: string | null;
+            key_version?: number | null;
+            row_count: number;
+            uri: string;
+        };
+        /** @enum {string} */
+        DeadLetterMode: "fail_partition" | "quarantine_continue";
+        DeadLetterPolicy: {
+            allowed_columns?: string[];
+            encryption_key_id?: string | null;
+            encryption_key_version?: number | null;
+            max_rejected_rows_per_partition?: number | null;
+            mode: components["schemas"]["DeadLetterMode"];
+            uri_prefix?: string | null;
         };
         DeleteClassificationRulePackResponse: {
             deleted: boolean;
@@ -3581,12 +3605,17 @@ export interface components {
             worker_id: string;
         };
         FailPartitionRequest: {
+            dead_letter_artifacts?: components["schemas"]["DeadLetterArtifact"][];
             error_category?: string | null;
             error_detail: string;
             error_kind: string;
             failure_origin?: string | null;
             log_entries?: components["schemas"]["PushPartitionLogItem"][];
+            rejection_reasons?: {
+                [key: string]: number;
+            };
             retryable: boolean;
+            rows_rejected?: number;
             worker_id: string;
         };
         FailProbeJobRequest: {
@@ -3936,9 +3965,14 @@ export interface components {
         PartitionWriteManifest: {
             artifact_ids: string[];
             bytes_written: number;
+            dead_letter_artifacts?: components["schemas"]["DeadLetterArtifact"][];
             partition_id: string;
+            rejection_reasons?: {
+                [key: string]: number;
+            };
             rows_in: number;
             rows_out: number;
+            rows_rejected?: number;
         };
         PasswordResetStatusResponse: {
             smtp_configured: boolean;
@@ -3976,6 +4010,7 @@ export interface components {
             created_at: string;
             /** Format: uuid */
             created_by: string;
+            dead_letter_policy?: components["schemas"]["DeadLetterPolicy"] | null;
             destination_namespace_format?: string | null;
             destination_namespace_mode: components["schemas"]["DestinationNamespaceMode"];
             destination_table_prefix?: string | null;
@@ -4039,6 +4074,7 @@ export interface components {
         PipelineExportConfig: {
             /** Format: uuid */
             connection_id: string;
+            dead_letter_policy?: components["schemas"]["DeadLetterPolicy"] | null;
             destination_namespace_format?: string | null;
             destination_namespace_mode?: components["schemas"]["DestinationNamespaceMode"];
             destination_table_prefix?: string | null;
@@ -4963,6 +4999,7 @@ export interface components {
             /** Format: uuid */
             connection_id?: string | null;
             data_committed: boolean;
+            dead_letter_policy?: components["schemas"]["DeadLetterPolicy"] | null;
             destination_namespace_format?: string | null;
             destination_namespace_mode?: components["schemas"]["DestinationNamespaceMode"] | null;
             destination_table_prefix?: string | null;
@@ -4995,8 +5032,12 @@ export interface components {
             /** Format: date-time */
             post_job_started_at?: string | null;
             read_mode: components["schemas"]["PlannedReadMode"];
+            rejection_reasons?: {
+                [key: string]: number;
+            };
             rows_in: number;
             rows_out: number;
+            rows_rejected?: number;
             selected_tables?: string[] | null;
             /** Format: uuid */
             sink_id?: string | null;
@@ -5068,6 +5109,8 @@ export interface components {
             attempt_history?: components["schemas"]["PartitionAttemptInterval"][];
             attempts: number;
             checkpoint?: unknown;
+            dead_letter_artifacts?: components["schemas"]["DeadLetterArtifact"][];
+            dead_letter_policy?: components["schemas"]["DeadLetterPolicy"] | null;
             error_category?: string | null;
             error_detail?: string | null;
             error_kind?: string | null;
@@ -5084,6 +5127,10 @@ export interface components {
             /** Format: date-time */
             next_attempt_at?: string | null;
             partition_id: string;
+            rejection_reasons?: {
+                [key: string]: number;
+            };
+            rows_rejected?: number;
             /** Format: uuid */
             run_id: string;
             spec: unknown;
@@ -5641,6 +5688,7 @@ export interface components {
         UpdatePipelineRequest: {
             /** Format: uuid */
             connection_id?: string;
+            dead_letter_policy?: components["schemas"]["DeadLetterPolicy"] | null;
             destination_namespace_format?: string | null;
             destination_namespace_mode?: components["schemas"]["DestinationNamespaceMode"];
             destination_table_prefix?: string | null;

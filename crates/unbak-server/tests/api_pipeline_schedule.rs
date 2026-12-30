@@ -736,6 +736,9 @@ async fn failure_thresholds_warning_auto_pause_commit_reset_and_resume() {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 ts,
             )
@@ -1085,6 +1088,9 @@ async fn failure_thresholds_validation_explicit_disable_and_http_events() {
                 failure_origin: None,
                 error_category: None,
                 log_entries: Vec::new(),
+                rows_rejected: 0,
+                rejection_reasons: Default::default(),
+                dead_letter_artifacts: Vec::new(),
             },
             two_hours_ago,
         )

@@ -1091,6 +1091,9 @@ pub fn sanitize_discovery_error(err: &WorkerError) -> String {
             format!("control-plane {context} lease lost (HTTP {status}): {detail}")
         }
         WorkerError::TaskJoin(_) => "discovery worker task failed unexpectedly".to_owned(),
+        WorkerError::DeadLetterThresholdExceeded(_) => {
+            "dead-letter rejection threshold exceeded".to_owned()
+        }
         WorkerError::Core(core_err)
         | WorkerError::Stage {
             source: core_err, ..

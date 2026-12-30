@@ -349,6 +349,8 @@ async fn run_worker_with_options(
         );
     }
     let metrics = WorkerMetrics::new();
+    let dlq_kek_provider = cfg.kek_provider.clone();
+    let dlq_allowed_dir = cfg.allowed_dead_letter_dir.clone();
     let runner = WorkerRunner::new(cfg)?.with_metrics(metrics.clone());
 
     let metrics_cancel = cancel.child_token();
@@ -374,26 +376,41 @@ async fn run_worker_with_options(
             None,
             &cancel,
             max_idle_polls,
-            |part, part_cancel, _checkpoint_tracker, partition_budget| async move {
-                if part_cancel.is_cancelled() {
-                    return Err(unbak_worker::WorkerError::Core(
-                        unbak_core::Error::Cancelled,
-                    ));
+            move |part, part_cancel, _checkpoint_tracker, partition_budget| {
+                let kek_provider = dlq_kek_provider.clone();
+                let allowed_dlq_dir = dlq_allowed_dir.clone();
+                async move {
+                    if part_cancel.is_cancelled() {
+                        return Err(unbak_worker::WorkerError::Core(
+                            unbak_core::Error::Cancelled,
+                        ));
+                    }
+                    let dead_letter_ctx = unbak_worker::build_dead_letter_context_for_partition(
+                        &part,
+                        kek_provider,
+                        allowed_dlq_dir.as_deref(),
+                        None,
+                        None,
+                    )?;
+                    tracing::info!(
+                        partition_id = %part.partition_id,
+                        table = %part.table_name,
+                        memory_budget_bytes = partition_budget.stats().capacity,
+                        dead_letter_enabled = dead_letter_ctx.is_some(),
+                        "leased partition"
+                    );
+                    let manifest = PartitionWriteManifest {
+                        partition_id: part.partition_id.clone(),
+                        rows_in: 0,
+                        rows_out: 0,
+                        bytes_written: 0,
+                        artifact_ids: vec![format!("noop-{}", part.partition_id)],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
+                    };
+                    Ok((manifest, Vec::new()))
                 }
-                tracing::info!(
-                    partition_id = %part.partition_id,
-                    table = %part.table_name,
-                    memory_budget_bytes = partition_budget.stats().capacity,
-                    "leased partition"
-                );
-                let manifest = PartitionWriteManifest {
-                    partition_id: part.partition_id.clone(),
-                    rows_in: 0,
-                    rows_out: 0,
-                    bytes_written: 0,
-                    artifact_ids: vec![format!("noop-{}", part.partition_id)],
-                };
-                Ok((manifest, Vec::new()))
             },
         )
         .await;
@@ -552,6 +569,10 @@ mod tests {
             wave_index: None,
             attempt_history: Vec::new(),
             memory_limit_bytes: None,
+            rows_rejected: 0,
+            rejection_reasons: std::collections::BTreeMap::new(),
+            dead_letter_artifacts: Vec::new(),
+            dead_letter_policy: None,
         };
         let mut done_part = part.clone();
         done_part.status = PartitionStatus::Completed;
@@ -721,6 +742,10 @@ mod tests {
             wave_index: None,
             attempt_history: Vec::new(),
             memory_limit_bytes: None,
+            rows_rejected: 0,
+            rejection_reasons: std::collections::BTreeMap::new(),
+            dead_letter_artifacts: Vec::new(),
+            dead_letter_policy: None,
         };
         let mut done_part = part.clone();
         done_part.status = PartitionStatus::Completed;
@@ -1079,6 +1104,10 @@ mod tests {
             wave_index: None,
             attempt_history: Vec::new(),
             memory_limit_bytes: Some(cap_512_mib as u64),
+            rows_rejected: 0,
+            rejection_reasons: std::collections::BTreeMap::new(),
+            dead_letter_artifacts: Vec::new(),
+            dead_letter_policy: None,
         };
         let mut done_part = part.clone();
         done_part.status = PartitionStatus::Completed;
@@ -1240,6 +1269,10 @@ mod tests {
             wave_index: None,
             attempt_history: Vec::new(),
             memory_limit_bytes: None,
+            rows_rejected: 0,
+            rejection_reasons: std::collections::BTreeMap::new(),
+            dead_letter_artifacts: Vec::new(),
+            dead_letter_policy: None,
         };
         let mut done_part = part.clone();
         done_part.status = PartitionStatus::Completed;

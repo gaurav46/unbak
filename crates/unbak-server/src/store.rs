@@ -721,6 +721,348 @@ pub fn resolve_azure_account_name(
     }
 }
 
+/// Maximum permitted byte length for a dead-letter object-store URI prefix or artifact URI.
+pub const MAX_DEAD_LETTER_URI_LEN: usize = 512;
+
+/// Maximum permitted number of distinct rejection reason keys recorded per partition or run.
+pub const MAX_REJECTION_REASON_CATEGORIES: usize = 64;
+
+/// Maximum permitted number of dead-letter artifact entries recorded per partition.
+pub const MAX_DEAD_LETTER_ARTIFACTS_PER_PARTITION: usize = 32;
+
+/// Validate and normalize an optional pipeline [`crate::models::DeadLetterPolicy`].
+///
+/// Enforces fail-closed validation:
+/// - `quarantine_continue` requires a valid object-store URI prefix (`s3://`, `gs://`, `az://`,
+///   `abfs://`, `abfss://`, or `file:///`) with no embedded credentials, query/fragment delimiters,
+///   or path traversal (`..`), and defaults `max_rejected_rows_per_partition` to `500`.
+/// - `max_rejected_rows_per_partition`, when present, must be within
+///   `1..=MAX_REJECTED_ROWS_PER_PARTITION_LIMIT`.
+/// - `encryption_key_id`, when present, must be non-empty, `<= 128` ASCII identifier characters;
+///   `encryption_key_version` must be `>= 1` and requires `encryption_key_id`.
+///
+/// # Errors
+/// Returns [`crate::error::ServerError::Validation`] if any field is invalid.
+pub fn validate_dead_letter_policy(
+    policy: Option<crate::models::DeadLetterPolicy>,
+) -> crate::error::Result<Option<crate::models::DeadLetterPolicy>> {
+    use crate::models::{
+        DEFAULT_MAX_REJECTED_ROWS_PER_PARTITION, DeadLetterMode, DeadLetterPolicy,
+        MAX_REJECTED_ROWS_PER_PARTITION_LIMIT,
+    };
+
+    let Some(mut policy) = policy else {
+        return Ok(None);
+    };
+
+    policy.uri_prefix = match policy.uri_prefix {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(validate_dead_letter_uri_prefix(trimmed)?)
+            }
+        }
+        None => None,
+    };
+
+    if let Some(limit) = policy.max_rejected_rows_per_partition
+        && !(1..=MAX_REJECTED_ROWS_PER_PARTITION_LIMIT).contains(&limit)
+    {
+        return Err(crate::error::ServerError::Validation(format!(
+            "dead_letter_policy.max_rejected_rows_per_partition must be between 1 and {MAX_REJECTED_ROWS_PER_PARTITION_LIMIT}"
+        )));
+    }
+
+    policy.encryption_key_id = match policy.encryption_key_id {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.len() > 128
+                || !trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+            {
+                return Err(crate::error::ServerError::Validation(
+                    "dead_letter_policy.encryption_key_id must be 1-128 safe ASCII characters ([A-Za-z0-9._:-])"
+                        .to_owned(),
+                ));
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        None => None,
+    };
+
+    if let Some(ver) = policy.encryption_key_version {
+        if ver == 0 {
+            return Err(crate::error::ServerError::Validation(
+                "dead_letter_policy.encryption_key_version must be >= 1".to_owned(),
+            ));
+        }
+        if policy.encryption_key_id.is_none() {
+            return Err(crate::error::ServerError::Validation(
+                "dead_letter_policy.encryption_key_version requires encryption_key_id".to_owned(),
+            ));
+        }
+    }
+
+    const MAX_DEAD_LETTER_ALLOWED_COLUMNS: usize = 128;
+    if policy.allowed_columns.len() > MAX_DEAD_LETTER_ALLOWED_COLUMNS {
+        return Err(crate::error::ServerError::Validation(format!(
+            "dead_letter_policy.allowed_columns must not exceed {MAX_DEAD_LETTER_ALLOWED_COLUMNS} columns"
+        )));
+    }
+    let mut normalized_allowed_columns: Vec<String> =
+        Vec::with_capacity(policy.allowed_columns.len());
+    let mut seen_allowed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for raw_col in policy.allowed_columns {
+        let trimmed = raw_col.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 128
+            || trimmed
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\'))
+        {
+            return Err(crate::error::ServerError::Validation(
+                "dead_letter_policy.allowed_columns entries must be 1-128 non-whitespace characters without control characters or path separators"
+                    .to_owned(),
+            ));
+        }
+        let lowered = trimmed.to_ascii_lowercase();
+        if lowered.starts_with("_unbak_") {
+            return Err(crate::error::ServerError::Validation(
+                "dead_letter_policy.allowed_columns must not include reserved _unbak_* metadata columns"
+                    .to_owned(),
+            ));
+        }
+        if seen_allowed.insert(lowered) {
+            normalized_allowed_columns.push(trimmed.to_owned());
+        }
+    }
+
+    if policy.mode == DeadLetterMode::QuarantineContinue {
+        if policy.uri_prefix.is_none() {
+            return Err(crate::error::ServerError::Validation(
+                "dead_letter_policy.uri_prefix is required when mode is quarantine_continue"
+                    .to_owned(),
+            ));
+        }
+        if policy.encryption_key_id.is_none() {
+            return Err(crate::error::ServerError::Validation(
+                "dead_letter_policy.encryption_key_id is required when mode is quarantine_continue (ADR 0008)"
+                    .to_owned(),
+            ));
+        }
+        if policy.max_rejected_rows_per_partition.is_none() {
+            policy.max_rejected_rows_per_partition = Some(DEFAULT_MAX_REJECTED_ROWS_PER_PARTITION);
+        }
+    }
+
+    Ok(Some(DeadLetterPolicy {
+        mode: policy.mode,
+        max_rejected_rows_per_partition: policy.max_rejected_rows_per_partition,
+        uri_prefix: policy.uri_prefix,
+        encryption_key_id: policy.encryption_key_id,
+        encryption_key_version: policy.encryption_key_version,
+        allowed_columns: normalized_allowed_columns,
+    }))
+}
+
+fn validate_dead_letter_uri_prefix(raw: &str) -> crate::error::Result<String> {
+    if raw.len() > MAX_DEAD_LETTER_URI_LEN {
+        return Err(crate::error::ServerError::Validation(format!(
+            "dead_letter_policy.uri_prefix must not exceed {MAX_DEAD_LETTER_URI_LEN} bytes"
+        )));
+    }
+    if raw.contains('?')
+        || raw.contains('#')
+        || raw.contains('\\')
+        || raw.contains("..")
+        || raw.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(crate::error::ServerError::Validation(
+            "dead_letter_policy.uri_prefix must not contain query parameters, fragments, backslashes, whitespace, control characters, or '..' segments"
+                .to_owned(),
+        ));
+    }
+
+    let Some((raw_scheme, rest)) = raw.split_once("://") else {
+        return Err(crate::error::ServerError::Validation(
+            "dead_letter_policy.uri_prefix must use an object-store URI scheme (s3://, gs://, az://, abfs://, or abfss://)"
+                .to_owned(),
+        ));
+    };
+    let scheme = raw_scheme.to_ascii_lowercase();
+    match scheme.as_str() {
+        "s3" | "gs" => {
+            let (bucket, prefix) = match rest.split_once('/') {
+                Some((b, p)) => (b, p),
+                None => (rest, ""),
+            };
+            if bucket.contains('@') || !is_valid_object_store_bucket(bucket) {
+                return Err(crate::error::ServerError::Validation(
+                    "dead_letter_policy.uri_prefix contains an invalid bucket name".to_owned(),
+                ));
+            }
+            let normalized_prefix = prefix.trim_matches('/');
+            if normalized_prefix.is_empty() {
+                Ok(format!("{scheme}://{bucket}/"))
+            } else {
+                Ok(format!("{scheme}://{bucket}/{normalized_prefix}/"))
+            }
+        }
+        "az" | "abfs" | "abfss" => {
+            let _parsed = parse_azure_uri(raw)
+                .map_err(crate::error::ServerError::Validation)?
+                .ok_or_else(|| {
+                    crate::error::ServerError::Validation(
+                        "dead_letter_policy.uri_prefix is not a valid Azure object-store URI"
+                            .to_owned(),
+                    )
+                })?;
+            if raw.ends_with('/') {
+                Ok(raw.to_owned())
+            } else {
+                Ok(format!("{raw}/"))
+            }
+        }
+        _ => Err(crate::error::ServerError::Validation(
+            "dead_letter_policy.uri_prefix must use an object-store URI scheme (s3://, gs://, az://, abfs://, or abfss://); file:// URIs are not permitted via the API"
+                .to_owned(),
+        )),
+    }
+}
+
+/// Overflow bucket key used when distinct rejection reason categories exceed
+/// [`MAX_REJECTION_REASON_CATEGORIES`].
+pub const REJECTION_REASON_OVERFLOW_KEY: &str = "other:additional_reasons";
+
+/// Validate and normalize a single structured rejection reason code (`<stage>:<code_slug>`).
+///
+/// Enforces a closed ASCII slug grammar so free-form error strings (which might contain
+/// unquoted SSNs, emails, MRNs, dates, or JSON payloads) can never enter control-plane metadata.
+#[must_use]
+pub fn normalize_rejection_reason_code(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((stage_raw, code_raw)) = trimmed.split_once(':') {
+        let stage = stage_raw.trim().to_ascii_lowercase();
+        let code = code_raw.trim().to_ascii_lowercase();
+        let valid_stage = !stage.is_empty()
+            && stage.len() <= 32
+            && stage
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'));
+        let valid_code = !code.is_empty()
+            && code.len() <= 48
+            && code
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'));
+        if valid_stage && valid_code {
+            return format!("{stage}:{code}");
+        }
+    }
+    "data:malformed_record".to_owned()
+}
+
+/// Sanitize and bound value-free rejection reason counts before persisting to control-plane state.
+#[must_use]
+pub fn sanitize_rejection_reasons(
+    reasons: &std::collections::BTreeMap<String, u64>,
+) -> std::collections::BTreeMap<String, u64> {
+    let mut clean: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    for (reason, count) in reasons {
+        if *count == 0 {
+            continue;
+        }
+        let key = normalize_rejection_reason_code(reason);
+        if let Some(existing) = clean.get_mut(&key) {
+            *existing = existing.saturating_add(*count);
+            continue;
+        }
+        if clean.len() >= MAX_REJECTION_REASON_CATEGORIES {
+            if !clean.contains_key(REJECTION_REASON_OVERFLOW_KEY)
+                && let Some((evicted_key, evicted_count)) = clean.pop_last()
+            {
+                let _ = evicted_key;
+                let entry = clean
+                    .entry(REJECTION_REASON_OVERFLOW_KEY.to_owned())
+                    .or_insert(0);
+                *entry = entry.saturating_add(evicted_count);
+            }
+            let entry = clean
+                .entry(REJECTION_REASON_OVERFLOW_KEY.to_owned())
+                .or_insert(0);
+            *entry = entry.saturating_add(*count);
+            continue;
+        }
+        clean.insert(key, *count);
+    }
+    clean
+}
+
+/// Sanitize and bound dead-letter artifact metadata before persisting to control-plane state.
+#[must_use]
+pub fn sanitize_dead_letter_artifacts(
+    artifacts: &[crate::models::DeadLetterArtifact],
+) -> Vec<crate::models::DeadLetterArtifact> {
+    artifacts
+        .iter()
+        .take(MAX_DEAD_LETTER_ARTIFACTS_PER_PARTITION)
+        .filter_map(|artifact| {
+            let uri = artifact.uri.trim();
+            if uri.is_empty()
+                || uri.len() > MAX_DEAD_LETTER_URI_LEN
+                || uri.contains('?')
+                || uri.contains('#')
+                || uri.contains('\\')
+                || uri.contains("..")
+                || uri.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
+                return None;
+            }
+            let (raw_scheme, rest) = uri.split_once("://")?;
+            let scheme = raw_scheme.to_ascii_lowercase();
+            match scheme.as_str() {
+                "s3" | "gs" => {
+                    let (bucket, path) = rest.split_once('/')?;
+                    if bucket.contains('@')
+                        || !is_valid_object_store_bucket(bucket)
+                        || path.trim_matches('/').is_empty()
+                    {
+                        return None;
+                    }
+                }
+                "az" | "abfs" | "abfss" => {
+                    parse_azure_uri(uri).ok()??;
+                }
+                _ => return None,
+            }
+            let key_id = artifact
+                .key_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.len() <= 128
+                        && s.bytes().all(|b| {
+                            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':')
+                        })
+                })
+                .map(str::to_owned);
+            Some(crate::models::DeadLetterArtifact {
+                uri: uri.to_owned(),
+                row_count: artifact.row_count,
+                byte_size: artifact.byte_size,
+                key_id,
+                key_version: artifact.key_version.filter(|v| *v >= 1),
+            })
+        })
+        .collect()
+}
+
 fn normalize_uri_target(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
