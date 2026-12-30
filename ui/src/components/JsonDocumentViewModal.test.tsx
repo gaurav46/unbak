@@ -272,8 +272,10 @@ describe('JsonDocumentViewModal', () => {
     expect(searchInput).not.toHaveClass('border-slate-300');
 
     // Unchecked Live preview switch uses FormControls Switch border-outline token (>= 3:1 contrast)
+    // and clicking the associated <label htmlFor> toggles the switch
     expect(livePreviewToggle).toHaveAttribute('aria-checked', 'true');
-    fireEvent.click(livePreviewToggle);
+    expect(within(dialog).getByRole('switch', { name: 'Live preview' })).toBe(livePreviewToggle);
+    fireEvent.click(within(dialog).getByText('Live preview'));
     expect(livePreviewToggle).toHaveAttribute('aria-checked', 'false');
     expect(livePreviewToggle).toHaveClass('border-outline');
     expect(livePreviewToggle).not.toHaveClass('bg-slate-300');
@@ -309,7 +311,8 @@ describe('JsonDocumentViewModal', () => {
     expect(marks).toHaveLength(2);
 
     for (const mark of marks) {
-      expect(mark).toHaveClass('border', 'border-emerald-600/60');
+      expect(mark).toHaveClass('border', 'border-emerald-600');
+      expect(mark).not.toHaveClass('border-emerald-600/60');
       const srPrefix = mark.querySelector('.sr-only');
       expect(srPrefix).toHaveTextContent('Masked value:');
       const badge = within(mark).getByText('Masked');

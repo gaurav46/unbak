@@ -95,7 +95,7 @@ function formatChildPathForPreview(parent: string, key: string): string {
 function renderHighlightedJsonLiteral(content: string, mediumWeight = false): ReactNode {
   return (
     <mark
-      className={`inline-flex items-center gap-1.5 rounded border border-emerald-600/60 bg-emerald-100 px-1.5 py-0.5 text-emerald-950 ${
+      className={`inline-flex items-center gap-1.5 rounded border border-emerald-600 bg-emerald-100 px-1.5 py-0.5 text-emerald-950 ${
         mediumWeight ? 'font-medium' : ''
       }`}
     >
@@ -206,6 +206,7 @@ export function JsonDocumentViewModal({
   const singleTabId = useId();
   const treeTabPanelId = useId();
   const searchInputId = useId();
+  const livePreviewToggleId = useId();
   const transformSelectId = useId();
   const manualPathInputId = useId();
   const blockedWarningId = useId();
@@ -732,11 +733,16 @@ export function JsonDocumentViewModal({
         {/* Right: Live preview toggle, Cancel, Apply */}
         <div className="flex min-w-0 flex-wrap items-center gap-3">
           <div className="inline-flex items-center gap-2">
-            <span className="text-xs font-medium text-slate-800">Live preview</span>
+            <label
+              htmlFor={livePreviewToggleId}
+              className="cursor-pointer text-xs font-medium text-slate-800"
+            >
+              Live preview
+            </label>
             <Switch
+              id={livePreviewToggleId}
               size="sm"
               checked={livePreview}
-              aria-label="Live preview"
               data-testid="doc-view-live-preview-toggle"
               onClick={() => setLivePreview((prev) => !prev)}
             />
