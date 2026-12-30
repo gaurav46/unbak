@@ -994,6 +994,7 @@ async fn discovery_job_transitions_emit_realtime_events() {
     );
 
     // 2. Lease emits DiscoveryJobUpdated with resource_id = job.id and parent_id = Some(conn_id).
+    // (First-seen worker heartbeats also emit WorkerFleetUpdated.)
     let (status, _) = send_json(
         &app,
         Method::POST,
@@ -1004,7 +1005,12 @@ async fn discovery_job_transitions_emit_realtime_events() {
     .await;
     assert_eq!(status, StatusCode::OK);
 
-    let lease_ev = rx.recv().await.expect("lease event");
+    let lease_ev = loop {
+        let ev = rx.recv().await.expect("lease event");
+        if ev.event.kind != RealtimeEventKind::WorkerFleetUpdated {
+            break ev;
+        }
+    };
     assert_eq!(lease_ev.event.kind, RealtimeEventKind::DiscoveryJobUpdated);
     assert_eq!(lease_ev.event.resource_id, job.id.to_string());
     assert_eq!(
@@ -1023,7 +1029,12 @@ async fn discovery_job_transitions_emit_realtime_events() {
     .await;
     assert_eq!(status, StatusCode::OK);
 
-    let fail_ev = rx.recv().await.expect("fail event");
+    let fail_ev = loop {
+        let ev = rx.recv().await.expect("fail event");
+        if ev.event.kind != RealtimeEventKind::WorkerFleetUpdated {
+            break ev;
+        }
+    };
     assert_eq!(fail_ev.event.kind, RealtimeEventKind::DiscoveryJobUpdated);
     assert_eq!(fail_ev.event.resource_id, job.id.to_string());
     assert_eq!(

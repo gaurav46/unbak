@@ -775,6 +775,7 @@ export function PolicyEditorScreen({
                 const selected = policy?.id === p.id;
                 const children = policyTree.childrenByParent.get(p.id) ?? [];
                 const isExpanded = !collapsedParentIds.has(p.id);
+                const childListId = `policy-children-${p.id}`;
                 return (
                   <li key={p.id}>
                     <div className="flex items-start gap-1">
@@ -782,6 +783,7 @@ export function PolicyEditorScreen({
                         <button
                           type="button"
                           aria-expanded={isExpanded}
+                          aria-controls={isExpanded ? childListId : undefined}
                           aria-label={`${isExpanded ? 'Collapse' : 'Expand'} child policies of ${p.name}`}
                           onClick={() => toggleParentExpanded(p.id)}
                           className="mt-2 shrink-0 rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
@@ -821,6 +823,7 @@ export function PolicyEditorScreen({
                     </div>
                     {children.length > 0 && isExpanded && (
                       <ul
+                        id={childListId}
                         className="mt-1 ml-3.5 space-y-1 border-l border-slate-200 pl-2.5"
                         aria-label={`Child policies of ${p.name}`}
                       >

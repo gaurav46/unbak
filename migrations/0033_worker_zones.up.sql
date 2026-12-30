@@ -22,6 +22,11 @@ ALTER TABLE discovery_jobs
     ADD COLUMN IF NOT EXISTS worker_zone TEXT
     CHECK (worker_zone IS NULL OR (char_length(worker_zone) BETWEEN 1 AND 63 AND worker_zone ~ '^[a-z0-9]([a-z0-9-]*[a-z0-9])?$'));
 
-ALTER TABLE probe_jobs
-    ADD COLUMN IF NOT EXISTS worker_zone TEXT
-    CHECK (worker_zone IS NULL OR (char_length(worker_zone) BETWEEN 1 AND 63 AND worker_zone ~ '^[a-z0-9]([a-z0-9-]*[a-z0-9])?$'));
+DO $$
+BEGIN
+    IF to_regclass('public.probe_jobs') IS NOT NULL THEN
+        ALTER TABLE probe_jobs
+            ADD COLUMN IF NOT EXISTS worker_zone TEXT
+            CHECK (worker_zone IS NULL OR (char_length(worker_zone) BETWEEN 1 AND 63 AND worker_zone ~ '^[a-z0-9]([a-z0-9-]*[a-z0-9])?$'));
+    END IF;
+END $$;
