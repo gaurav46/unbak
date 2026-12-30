@@ -44,3 +44,7 @@ unbak-keys = { path = ".", features = ["test-support"] }
 [[bench]]
 name = "batch_rotation"
 harness = false
+
+[[bench]]
+name = "external_token_cache"
+harness = false

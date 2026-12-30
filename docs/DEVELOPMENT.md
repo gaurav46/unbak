@@ -517,6 +517,7 @@ cargo bench -p unbak-deid --bench concurrent_key_fetch
 cargo bench -p unbak-deid --bench deid_batch_throughput
 cargo bench -p unbak-deid --bench deid_throughput_50k
 cargo bench -p unbak-keys --bench batch_rotation
+cargo bench -p unbak-keys --bench external_token_cache
 cargo bench -p unbak-policy --bench fk_propagation_scaling
 cargo bench -p unbak-policy --bench policy_compilation_scaling
 cargo bench -p unbak-policy --bench predicate_throughput
