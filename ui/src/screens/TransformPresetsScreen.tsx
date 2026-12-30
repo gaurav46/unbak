@@ -126,6 +126,7 @@ const NON_LEAF_ACTIONS: ReadonlySet<ColumnAction> = new Set([
   'algebraic',
   'cross_table_sum',
   'template',
+  'geo',
 ]);
 
 function isNonLeafAction(action: ColumnAction): boolean {
@@ -1861,7 +1862,7 @@ export function TransformPresetsScreen({
         <FormField
           id={actionFieldId}
           label="Transform action"
-          hint="Leaf transform actions only; edit JSON, XML, HTML, CSV, regex, algebraic, cross-table sum, and template rules in Policy Editor."
+          hint="Leaf transform actions only; edit JSON, XML, HTML, CSV, regex, algebraic, cross-table sum, template, and paired geo rules in Policy Editor."
         >
           {(controlProps) => (
             <Select
@@ -1921,7 +1922,8 @@ export function TransformPresetsScreen({
             <p className="text-xs leading-relaxed text-slate-600">
               {draftAction === 'algebraic' ||
               draftAction === 'cross_table_sum' ||
-              draftAction === 'template'
+              draftAction === 'template' ||
+              draftAction === 'geo'
                 ? `Table-contextual transform rules (${formatColumnActionLabel(draftAction)}) must be edited in the Policy Editor drawer. Saving here updates preset metadata while preserving its existing rules.`
                 : `Composite transform rules (${formatColumnActionLabel(draftAction)}) must be edited in the Policy Editor drawer. Saving here updates preset metadata while preserving its existing rules.`}
             </p>
