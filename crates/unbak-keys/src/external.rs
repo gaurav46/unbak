@@ -57,6 +57,10 @@ const TOKEN_REFRESH_MARGIN: Duration = Duration::from_mins(1);
 /// Conservative fallback TTL used when a provider omits token lifetime fields (effective 30s after margin).
 const DEFAULT_TOKEN_TTL: Duration = Duration::from_mins(1);
 
+/// Upper bound on cached external token lifetimes (24 hours) so extreme provider TTLs cannot
+/// overflow `Instant` arithmetic or pin tokens indefinitely.
+const MAX_TOKEN_CACHE_TTL: Duration = Duration::from_hours(24);
+
 type HmacSha256 = Hmac<Sha256>;
 
 /// Storage backend where a secret's material lives.
@@ -491,6 +495,22 @@ async fn read_bounded_body(
 struct FileFingerprint {
     modified: Option<SystemTime>,
     len: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl FileFingerprint {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+
+        Self {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -560,22 +580,23 @@ impl AsyncTokenCache {
             return Ok(lease);
         }
 
+        let fetch_started = Instant::now();
         let (token, raw_ttl) = fetch().await?;
         let effective_ttl = compute_cache_ttl(raw_ttl);
-        let refresh_at = Instant::now() + effective_ttl;
+        let refresh_at = if effective_ttl.is_zero() {
+            None
+        } else {
+            fetch_started.checked_add(effective_ttl)
+        };
 
         let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
         guard.next_generation = guard.next_generation.wrapping_add(1);
         let generation = guard.next_generation;
-        if effective_ttl.is_zero() {
-            guard.entry = None;
-        } else {
-            guard.entry = Some(CachedTokenEntry {
-                token: token.clone(),
-                refresh_at,
-                generation,
-            });
-        }
+        guard.entry = refresh_at.map(|refresh_at| CachedTokenEntry {
+            token: token.clone(),
+            refresh_at,
+            generation,
+        });
         drop(guard);
 
         Ok(CachedTokenLease {
@@ -608,7 +629,8 @@ struct TokenFileCacheState {
     next_generation: u64,
 }
 
-/// Non-blocking singleflight cache for mounted token and JWT files keyed by `(mtime, size)`.
+/// Non-blocking singleflight cache for mounted token and JWT files keyed by `(mtime, size)`
+/// (plus inode on Unix).
 #[derive(Default)]
 struct TokenFileCache {
     state: RwLock<TokenFileCacheState>,
@@ -724,7 +746,7 @@ fn compute_cache_ttl(raw_ttl: Option<Duration>) -> Duration {
         return Duration::ZERO;
     }
     let margin = TOKEN_REFRESH_MARGIN.min(ttl / 2);
-    ttl.saturating_sub(margin)
+    ttl.saturating_sub(margin).min(MAX_TOKEN_CACHE_TTL)
 }
 
 fn deserialize_optional_u64_from_int_or_str<'de, D>(
@@ -775,10 +797,7 @@ where
 
 fn stat_secret_file(path: &Path, context: &'static str) -> Result<FileFingerprint> {
     let meta = std::fs::metadata(path).map_err(|source| KeyError::Io { context, source })?;
-    Ok(FileFingerprint {
-        modified: meta.modified().ok(),
-        len: meta.len(),
-    })
+    Ok(FileFingerprint::from_metadata(&meta))
 }
 
 fn read_secret_file_blocking(
@@ -789,10 +808,7 @@ fn read_secret_file_blocking(
     let meta = file
         .metadata()
         .map_err(|source| KeyError::Io { context, source })?;
-    let fingerprint = FileFingerprint {
-        modified: meta.modified().ok(),
-        len: meta.len(),
-    };
+    let fingerprint = FileFingerprint::from_metadata(&meta);
     let mut raw = Zeroizing::new(Vec::new());
     file.take(MAX_TOKEN_FILE_BYTES.saturating_add(1))
         .read_to_end(&mut raw)
@@ -2033,6 +2049,7 @@ impl HashiCorpVaultStore {
         let status = resp.status();
         let raw_body = read_bounded_body(resp, backend).await?;
         if status.as_u16() == 400 || status.as_u16() == 403 {
+            self.token_caches.invalidate(jwt_lease.source);
             return Err(KeyError::ExternalAccessDenied {
                 backend,
                 hint: "Vault Kubernetes authentication failed; verify UNBAK_VAULT_K8S_ROLE and ServiceAccount binding.".to_owned(),
@@ -3331,6 +3348,192 @@ mod tests {
         assert_eq!(v2.expose_secret(), b"secret-v2");
 
         server_handle.abort();
+        let _ = std::fs::remove_file(&token_path);
+    }
+
+    #[tokio::test]
+    async fn token_cache_clamps_extreme_ttl_without_panicking() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        assert_eq!(
+            compute_cache_ttl(Some(Duration::from_hours(48))),
+            MAX_TOKEN_CACHE_TTL
+        );
+        assert_eq!(
+            compute_cache_ttl(Some(Duration::from_secs(u64::MAX))),
+            MAX_TOKEN_CACHE_TTL
+        );
+        assert_eq!(compute_cache_ttl(Some(Duration::MAX)), MAX_TOKEN_CACHE_TTL);
+
+        let cache = AsyncTokenCache::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let lease1 = cache
+            .get_or_refresh(|| {
+                let c = Arc::clone(&calls);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok((
+                        Zeroizing::new("tok-extreme-ttl".to_owned()),
+                        Some(Duration::from_secs(u64::MAX)),
+                    ))
+                }
+            })
+            .await
+            .expect("extreme TTL must not panic");
+        assert_eq!(lease1.token.as_str(), "tok-extreme-ttl");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let lease2 = cache
+            .get_or_refresh(|| async {
+                Ok((
+                    Zeroizing::new("unexpected".to_owned()),
+                    Some(Duration::from_secs(60)),
+                ))
+            })
+            .await
+            .expect("clamped token remains cached");
+        assert_eq!(lease2.token.as_str(), "tok-extreme-ttl");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn vault_k8s_login_403_invalidates_cached_jwt_for_next_attempt() {
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let jwt_path = std::env::temp_dir().join(format!(
+            "unbak-vault-k8s-stale-jwt-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&jwt_path, "jwt-v1\n").expect("write initial jwt");
+        let orig_mtime = std::fs::metadata(&jwt_path)
+            .expect("stat jwt")
+            .modified()
+            .expect("jwt mtime");
+
+        let login_calls = Arc::new(AtomicUsize::new(0));
+        let login_calls_srv = Arc::clone(&login_calls);
+        let (v_url, v_srv) = spawn_multi_mock_http_server(move |req| {
+            if req.starts_with("POST /v1/auth/kubernetes/login ") {
+                let n = login_calls_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 && req.contains("jwt-v1") {
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "auth": { "client_token": "hvs.tok-1", "lease_duration": 0 }
+                        })
+                        .to_string(),
+                        None,
+                    )
+                } else if req.contains("jwt-v2") {
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "auth": { "client_token": "hvs.tok-2", "lease_duration": 3600 }
+                        })
+                        .to_string(),
+                        None,
+                    )
+                } else {
+                    (
+                        "403 Forbidden",
+                        r#"{"errors":["stale jwt"]}"#.to_owned(),
+                        None,
+                    )
+                }
+            } else {
+                (
+                    "200 OK",
+                    serde_json::json!({ "data": { "data": { "cred": "vault-ok" } } }).to_string(),
+                    None,
+                )
+            }
+        })
+        .await;
+
+        let vault = HashiCorpVaultStore::new(HashiCorpVaultConfig {
+            address: v_url,
+            namespace: None,
+            kv_version: 2,
+            auth: HashiCorpVaultAuth::Kubernetes {
+                mount: "kubernetes".to_owned(),
+                role: "unbak-reader".to_owned(),
+                jwt_path: jwt_path.clone(),
+            },
+        })
+        .expect("vault store");
+
+        // First call caches "jwt-v1" in TokenFileCache; lease_duration=0 leaves HTTP cache empty.
+        let v1 = vault
+            .resolve_secret("secret/prod/pg#cred")
+            .await
+            .expect("first resolve");
+        assert_eq!(v1.expose_secret(), b"vault-ok");
+
+        // Overwrite JWT in place with identical length, inode, and mtime so fingerprint matches.
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&jwt_path)
+            .expect("open jwt in place");
+        f.write_all(b"jwt-v2\n").expect("overwrite jwt");
+        f.set_modified(orig_mtime).expect("preserve mtime");
+        drop(f);
+
+        // Second call sends cached "jwt-v1", receives 403, and invalidates the cached JWT.
+        let err = vault
+            .resolve_secret("secret/prod/pg#cred")
+            .await
+            .expect_err("stale cached jwt fails with 403");
+        assert!(matches!(err, KeyError::ExternalAccessDenied { .. }));
+
+        // Third call re-reads "jwt-v2" from disk despite unchanged fingerprint and succeeds.
+        let v2 = vault
+            .resolve_secret("secret/prod/pg#cred")
+            .await
+            .expect("re-read jwt succeeds");
+        assert_eq!(v2.expose_secret(), b"vault-ok");
+        assert_eq!(login_calls.load(Ordering::SeqCst), 3);
+
+        v_srv.abort();
+        let _ = std::fs::remove_file(&jwt_path);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn token_file_cache_detects_atomic_rename_with_same_mtime_and_len() {
+        let dir = std::env::temp_dir();
+        let token_path = dir.join(format!("unbak-inode-rot-{}.txt", std::process::id()));
+        let tmp_path = dir.join(format!("unbak-inode-rot-{}.tmp", std::process::id()));
+
+        std::fs::write(&token_path, "tok-a1\n").expect("write v1");
+        let orig_mtime = std::fs::metadata(&token_path)
+            .expect("stat v1")
+            .modified()
+            .expect("v1 mtime");
+
+        let cache = TokenFileCache::new();
+        let l1 = cache
+            .read_or_cached(&token_path, "test")
+            .await
+            .expect("read v1");
+        assert_eq!(l1.token.as_str(), "tok-a1");
+
+        // Atomic rename with identical length and mtime produces a new inode.
+        std::fs::write(&tmp_path, "tok-a2\n").expect("write v2");
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&tmp_path)
+            .expect("open v2");
+        f.set_modified(orig_mtime).expect("preserve mtime");
+        drop(f);
+        std::fs::rename(&tmp_path, &token_path).expect("atomic rename");
+
+        let l2 = cache
+            .read_or_cached(&token_path, "test")
+            .await
+            .expect("read v2");
+        assert_eq!(l2.token.as_str(), "tok-a2");
+
         let _ = std::fs::remove_file(&token_path);
     }
 }
