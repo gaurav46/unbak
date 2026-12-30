@@ -8,6 +8,7 @@ import { validateEmailDomain, validateRandomTimestampBounds } from '../lib/trans
 import type {
   ApprovalRecord,
   AuditEntry,
+  AuthSource,
   CatalogColumn,
   CatalogTable,
   ClassificationLabel,
@@ -418,6 +419,8 @@ export interface MockUser {
   roles: string[];
   permission_overrides: PermissionOverride[];
   active: boolean;
+  auth_source?: AuthSource;
+  sso_issuer?: string | null;
   created_at: string;
   password: string;
 }
@@ -471,6 +474,8 @@ export function toProfile(u: MockUser, state?: MockState): UserProfile {
     permission_overrides: u.permission_overrides.map((ov) => ({ ...ov })),
     active: u.active,
     active_sessions: activeSessions,
+    auth_source: u.auth_source ?? 'local',
+    ...(u.sso_issuer ? { sso_issuer: u.sso_issuer } : {}),
     created_at: u.created_at,
   };
 }

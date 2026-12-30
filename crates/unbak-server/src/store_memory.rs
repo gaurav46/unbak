@@ -60,7 +60,7 @@ use crate::models::{
     AbortRunRequest, ActiveSessionSummary, ApiTokenStatus, ApiTokenSummary,
     ApplyDriftColumnOverride, ApplySchemaChangesToDraftRequest, ApplySchemaChangesToDraftResponse,
     ApprovalDecision, ApprovalDecisionRequest, ApprovalQueueEntry, ApprovalRecord, AuditEntry,
-    AuditListResponse, AuditStatus, AuditVerifyResponse, BulkPipelineScheduleError,
+    AuditListResponse, AuditStatus, AuditVerifyResponse, AuthSource, BulkPipelineScheduleError,
     BulkPipelineScheduleRequest, BulkPipelineScheduleResponse, BulkPipelineScheduleSkipped,
     CatalogResponse, CatalogTableDto, ClassificationLabel, ClassificationListResponse,
     ClassificationRecord, ClassificationRulePackRecord, ClassificationSuggestion,
@@ -5093,6 +5093,11 @@ impl StoreInner {
             .unwrap_or(u32::MAX)
         });
 
+        let (auth_source, sso_issuer) = match &user.oidc_subject {
+            Some((issuer, _subject)) => (AuthSource::Oidc, Some(issuer.clone())),
+            None => (AuthSource::Local, None),
+        };
+
         UserProfile {
             id: user.id,
             username: user.username.clone(),
@@ -5107,6 +5112,8 @@ impl StoreInner {
             permission_overrides: user.permission_overrides.clone(),
             active: user.active,
             active_sessions,
+            auth_source,
+            sso_issuer,
             created_at: user.created_at,
         }
     }

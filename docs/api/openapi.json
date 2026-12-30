@@ -537,6 +537,13 @@
         ],
         "type": "object"
       },
+      "AuthSource": {
+        "enum": [
+          "local",
+          "oidc"
+        ],
+        "type": "string"
+      },
       "BulkPipelineScheduleError": {
         "properties": {
           "code": {
@@ -12871,6 +12878,9 @@
             "minimum": 0,
             "type": "integer"
           },
+          "auth_source": {
+            "$ref": "#/components/schemas/AuthSource"
+          },
           "created_at": {
             "format": "date-time",
             "type": "string"
@@ -12907,6 +12917,12 @@
             },
             "type": "array"
           },
+          "sso_issuer": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "username": {
             "type": "string"
           }
@@ -12920,6 +12936,7 @@
           "permission_overrides",
           "active",
           "active_sessions",
+          "auth_source",
           "created_at"
         ],
         "type": "object"
