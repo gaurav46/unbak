@@ -60,7 +60,7 @@ use crate::models::{
     AbortRunRequest, ActiveSessionSummary, ApiTokenStatus, ApiTokenSummary,
     ApplyDriftColumnOverride, ApplySchemaChangesToDraftRequest, ApplySchemaChangesToDraftResponse,
     ApprovalDecision, ApprovalDecisionRequest, ApprovalQueueEntry, ApprovalRecord, AuditEntry,
-    AuditListResponse, AuditStatus, AuditVerifyResponse, BulkPipelineScheduleError,
+    AuditListResponse, AuditStatus, AuditVerifyResponse, AuthSource, BulkPipelineScheduleError,
     BulkPipelineScheduleRequest, BulkPipelineScheduleResponse, BulkPipelineScheduleSkipped,
     CatalogResponse, CatalogTableDto, ClassificationLabel, ClassificationListResponse,
     ClassificationRecord, ClassificationRulePackRecord, ClassificationSuggestion,
@@ -2815,6 +2815,20 @@ where
     }
 }
 
+/// Startup initialization failure returned by [`InMemoryStore::try_from_env`].
+///
+/// Separates KEK provider errors (`UNBAK_KEK_FILE`) from external secret store backend
+/// initialization errors so operators receive accurate remediation context.
+#[derive(Debug, thiserror::Error)]
+pub enum StoreInitError {
+    /// Failed to initialize the metadata store KEK provider from `UNBAK_KEK_FILE`.
+    #[error("failed to initialize metadata store KEK provider from UNBAK_KEK_FILE: {0}")]
+    KekProvider(#[source] KeyError),
+    /// Failed to initialize one or more external secret store backends from environment variables.
+    #[error("failed to initialize external secret store backends from environment: {0}")]
+    ExternalSecretStores(#[source] KeyError),
+}
+
 fn try_default_kek_provider() -> unbak_keys::Result<Arc<dyn KekProvider>> {
     resolve_kek_provider_with(FileKekProvider::from_env)
 }
@@ -5079,6 +5093,11 @@ impl StoreInner {
             .unwrap_or(u32::MAX)
         });
 
+        let (auth_source, sso_issuer) = match &user.oidc_subject {
+            Some((issuer, _subject)) => (AuthSource::Oidc, Some(issuer.clone())),
+            None => (AuthSource::Local, None),
+        };
+
         UserProfile {
             id: user.id,
             username: user.username.clone(),
@@ -5093,6 +5112,8 @@ impl StoreInner {
             permission_overrides: user.permission_overrides.clone(),
             active: user.active,
             active_sessions,
+            auth_source,
+            sso_issuer,
             created_at: user.created_at,
         }
     }
@@ -10715,19 +10736,22 @@ impl InMemoryStore {
         Ok(())
     }
 
-    /// Create a fresh empty store resolving the ADR 0008 [`KekProvider`] from `UNBAK_KEK_FILE`.
+    /// Create a fresh empty store resolving the ADR 0008 [`KekProvider`] from `UNBAK_KEK_FILE`
+    /// and any explicitly configured external secret store backends from environment variables.
     ///
     /// Falls back to an ephemeral in-memory KEK provider only when `UNBAK_KEK_FILE` is unset or
-    /// empty/whitespace-only. Any other error (such as insecure Unix file permissions, missing
-    /// file, or malformed key material) fails closed.
+    /// empty/whitespace-only. Any other KEK error (such as insecure Unix file permissions, missing
+    /// file, or malformed key material) or invalid external secret store configuration fails
+    /// closed.
     ///
     /// # Errors
-    /// Returns any non-[`KeyError::MissingEnvVar`] error from [`FileKekProvider::from_env`],
-    /// including [`KeyError::InsecurePermissions`], [`KeyError::InvalidKeyFile`],
-    /// [`KeyError::InvalidKekLength`], and [`KeyError::Io`].
-    pub fn try_from_env() -> unbak_keys::Result<Self> {
-        let kek_provider = try_default_kek_provider()?;
-        let external_secret_stores = ExternalSecretStoreRegistry::from_env()?;
+    /// Returns [`StoreInitError::KekProvider`] for any non-[`KeyError::MissingEnvVar`] error from
+    /// [`FileKekProvider::from_env`], or [`StoreInitError::ExternalSecretStores`] if an explicitly
+    /// configured external secret store backend fails initialization.
+    pub fn try_from_env() -> std::result::Result<Self, StoreInitError> {
+        let kek_provider = try_default_kek_provider().map_err(StoreInitError::KekProvider)?;
+        let external_secret_stores = ExternalSecretStoreRegistry::from_env()
+            .map_err(StoreInitError::ExternalSecretStores)?;
         Ok(Self::with_limits_kek_and_external_stores(
             Argon2Limiter::default(),
             MAX_CONCURRENT_AUDIT_VERIFICATIONS,
@@ -10996,6 +11020,7 @@ impl InMemoryStore {
             allowed_domains: normalized_domains,
             default_role: role_record.name.clone(),
             updated_at: Some(Timestamp::now()),
+            overridden_by_sso: false,
         };
         guard.signup_settings = settings.clone();
         Ok(settings)
@@ -11703,7 +11728,7 @@ impl InMemoryStore {
         let mut target_pv = None;
 
         for i in 0..num_pipelines {
-            let env = if i % 2 == 0 {
+            let env = if i.is_multiple_of(2) {
                 PolicyEnvironment::ProdAnalytics
             } else {
                 PolicyEnvironment::LowerEnv
@@ -12510,6 +12535,31 @@ impl InMemoryStore {
         let audit_permit = self.reserve_audit_slot().await?;
         let audit_rx = audit_permit.enqueue(event);
         await_audit_entry(audit_rx).await
+    }
+
+    /// Enqueue a batch of audit events in bounded chunks onto the FIFO signing worker and await
+    /// all committed entries.
+    ///
+    /// Chunking by [`AUDIT_WORKER_MAX_BATCH_SIZE`] (strictly below [`AUDIT_QUEUE_CAPACITY`])
+    /// enables parallel `ML-DSA-65` signing and one `audit_log` write lock per batch while
+    /// preventing `reserve_audit_slots` from deadlocking on bursts larger than the queue capacity.
+    async fn append_audit_events(&self, mut events: Vec<AuditEvent>) -> Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+
+        while !events.is_empty() {
+            let chunk_len = events.len().min(AUDIT_WORKER_MAX_BATCH_SIZE);
+            let mut chunk_permits = self.reserve_audit_slots(chunk_len).await?;
+            let mut chunk_rxs = Vec::with_capacity(chunk_len);
+            for event in events.drain(..chunk_len) {
+                chunk_rxs.push(chunk_permits.take_slot()?.enqueue(event));
+            }
+            drop(chunk_permits);
+            await_audit_entries(chunk_rxs).await?;
+        }
+
+        Ok(())
     }
 
     async fn audited_write_optional<T, F>(&self, mutate: F) -> Result<T>
@@ -16372,12 +16422,10 @@ impl InMemoryStore {
         for item in entries {
             let ts = item.timestamp.unwrap_or(now);
             let stage = crate::store::sanitize_run_log_stage(&item.stage);
-            let redacted_msg = crate::store::sanitize_run_log_message(&item.message);
-            if capture_diagnostic {
-                let diag_msg = Zeroizing::new(crate::store::sanitize_diagnostic_run_log_message(
-                    &item.message,
-                ));
-                prepared_diag_plain.push((ts, item.level, stage.clone(), diag_msg));
+            let (redacted_msg, diag_msg) =
+                crate::store::sanitize_run_log_message_pair(&item.message, capture_diagnostic);
+            if let Some(diag_msg) = diag_msg {
+                prepared_diag_plain.push((ts, item.level, stage.clone(), Zeroizing::new(diag_msg)));
             }
             prepared_redacted.push(RunLogEntry {
                 seq: 0,
@@ -18438,6 +18486,20 @@ impl MetadataStore for InMemoryStore {
         Ok(guard.secrets.get(&secret_id).map(|s| s.meta.clone()))
     }
 
+    async fn get_secret(&self, secret_id: Uuid) -> Result<SecretRef> {
+        let guard = self.read()?;
+        let mut secret = guard
+            .secrets
+            .get(&secret_id)
+            .map(|s| s.meta.clone())
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "secret",
+                id: secret_id.to_string(),
+            })?;
+        compute_secrets_used_by(&guard, std::slice::from_mut(&mut secret));
+        Ok(secret)
+    }
+
     async fn create_secret(&self, actor: &AuthUser, req: CreateSecretRequest) -> Result<SecretRef> {
         let name = req.name.trim().to_owned();
         let purpose = req.purpose.trim().to_owned();
@@ -19804,9 +19866,7 @@ impl MetadataStore for InMemoryStore {
             (outcomes, audit_events)
         };
 
-        for event in audit_events {
-            self.append_audit(event).await?;
-        }
+        self.append_audit_events(audit_events).await?;
 
         Ok(outcomes)
     }
@@ -21989,6 +22049,26 @@ impl MetadataStore for InMemoryStore {
             .collect())
     }
 
+    async fn get_policy(&self, policy_id: Uuid) -> Result<Policy> {
+        let guard = self.read()?;
+        let mut policy =
+            guard
+                .policies
+                .get(&policy_id)
+                .cloned()
+                .ok_or_else(|| ServerError::NotFound {
+                    resource: "policy",
+                    id: policy_id.to_string(),
+                })?;
+        policy.latest_approved_version = guard
+            .policy_versions
+            .range((policy.id, 0)..=(policy.id, u32::MAX))
+            .rev()
+            .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
+            .map(|((_, v), _)| *v);
+        Ok(policy)
+    }
+
     async fn create_policy(&self, actor: &AuthUser, req: CreatePolicyRequest) -> Result<Policy> {
         if req.name.trim().is_empty() {
             return Err(ServerError::Validation(
@@ -23132,6 +23212,18 @@ impl MetadataStore for InMemoryStore {
     async fn list_pipelines(&self) -> Result<Vec<Pipeline>> {
         self.list_pipelines_filtered(PipelineListParams::default())
             .await
+    }
+
+    async fn get_pipeline(&self, pipeline_id: Uuid) -> Result<Pipeline> {
+        let guard = self.read()?;
+        guard
+            .pipelines
+            .get(&pipeline_id)
+            .cloned()
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "pipeline",
+                id: pipeline_id.to_string(),
+            })
     }
 
     async fn list_pipelines_filtered(&self, params: PipelineListParams) -> Result<Vec<Pipeline>> {
@@ -31744,6 +31836,7 @@ impl MetadataStore for InMemoryStore {
         revoke_api_tokens: bool,
         argon2_limiter: &Argon2Limiter,
     ) -> Result<PasswordChangeRevocations> {
+        actor.require_interactive_session()?;
         validate_password_strength(&new_password)?;
 
         let stored_hash = {
@@ -32752,6 +32845,7 @@ impl MetadataStore for InMemoryStore {
                 allowed_domains: normalized_domains,
                 default_role: role_record.name.clone(),
                 updated_at: Some(now),
+                overridden_by_sso: false,
             };
             guard.signup_settings = updated.clone();
             let audit_event = AuditEvent {
@@ -38345,7 +38439,7 @@ mod tests {
                 .await
                 .expect("lease")
                 .expect("partition");
-            let edges_for_partition = if idx % 2 == 0 {
+            let edges_for_partition = if idx.is_multiple_of(2) {
                 reverse_edges.clone()
             } else {
                 forward_edges.clone()
@@ -41179,7 +41273,7 @@ mod tests {
             for idx in 0..7u32 {
                 let run_id = Uuid::new_v4();
                 let ts = base_ts + SignedDuration::from_secs(i64::from(idx));
-                let pipe_id = if idx % 3 == 0 {
+                let pipe_id = if idx.is_multiple_of(3) {
                     other_pipeline_id
                 } else {
                     pipeline.id
@@ -43469,7 +43563,7 @@ mod tests {
             } else {
                 0.50 + ((i % 50) as f64) * 0.01
             };
-            let suggested_label = if i % 3 == 0 {
+            let suggested_label = if i.is_multiple_of(3) {
                 ClassificationLabel::PhiDirect
             } else if i % 3 == 1 {
                 ClassificationLabel::Pii
@@ -43703,12 +43797,12 @@ mod tests {
             } else {
                 "dbo.beta".to_owned()
             };
-            let suggested_label = if i % 2 == 0 {
+            let suggested_label = if i.is_multiple_of(2) {
                 ClassificationLabel::Pii
             } else {
                 ClassificationLabel::Confidential
             };
-            let score = if i % 4 == 0 { 0.90 } else { 0.60 };
+            let score = if i.is_multiple_of(4) { 0.90 } else { 0.60 };
             store
                 .register_classification_suggestion(NewClassificationSuggestion {
                     snapshot_id: snap.id,
@@ -52198,7 +52292,7 @@ mod tests {
             let entries: Vec<PushPartitionLogItem> = (0..MAX_RUN_LOG_BATCH_ENTRIES)
                 .map(|i| PushPartitionLogItem {
                     timestamp: Some(t0),
-                    level: if i % 50 == 0 {
+                    level: if i.is_multiple_of(50) {
                         RunLogLevel::Warn
                     } else {
                         RunLogLevel::Info
@@ -57053,7 +57147,7 @@ mod tests {
         {
             let mut guard = store.write().expect("write 500 changes");
             for i in 0..500u128 {
-                let is_breaking = i % 2 == 0;
+                let is_breaking = i.is_multiple_of(2);
                 let severity = if is_breaking {
                     SchemaChangeSeverity::Breaking
                 } else {
@@ -57061,7 +57155,7 @@ mod tests {
                 };
                 // Half target tables near the end of the 500-table policy (worst case for linear scan),
                 // half target unreferenced tables.
-                let (tbl, col, affected) = if i % 4 == 0 {
+                let (tbl, col, affected) = if i.is_multiple_of(4) {
                     (
                         format!("tbl_{:04}", 400 + (i % 100)),
                         Some("col_09"),
@@ -61351,7 +61445,7 @@ mod tests {
             let mut cols = Vec::with_capacity(COLS_PER_TABLE);
             for c in 0..COLS_PER_TABLE {
                 let col_id = Uuid::new_v4();
-                if t % 10 == 0 && c % 10 == 0 {
+                if t.is_multiple_of(10) && c.is_multiple_of(10) {
                     classified_col_ids.push(col_id);
                 }
                 cols.push((col_id, format!("col_{c:02}"), None));
@@ -63395,7 +63489,7 @@ mod tests {
                 let mut by_run = BTreeSet::new();
 
                 for table_idx in 0..num_tables {
-                    let schema = if table_idx % 2 == 0 {
+                    let schema = if table_idx.is_multiple_of(2) {
                         "dbo"
                     } else {
                         "analytics"
@@ -76737,7 +76831,7 @@ mod tests {
                 };
                 // Even runs have 3 distinct tables (3 export rows each); odd runs have 0 completed
                 // partitions (1 fallback export row each). Total = 4*3 + 4*1 = 16 rows.
-                if i % 2 == 0 {
+                if i.is_multiple_of(2) {
                     let mut rollup = RunTableUsageRollup::default();
                     rollup.record("analytics", "events", 10, 10, 100);
                     rollup.record("dbo", "accounts", 20, 20, 200);
@@ -77241,6 +77335,348 @@ mod tests {
         );
         assert_eq!(ext_lease.external_ref, aws_arn_v2);
         assert_eq!(ext_lease.purpose, "connection_credential");
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn mk_leased_run_for_timeout_batch_test(
+        run_id: Uuid,
+        pipeline_id: Uuid,
+        pipeline_name: &str,
+        policy_version_id: Uuid,
+        triggered_by: Uuid,
+        run_started_at: Timestamp,
+        part_started_at: Timestamp,
+        leased_count: usize,
+        max_attempts: u32,
+        part_id_prefix: u128,
+    ) -> Run {
+        let mut partitions = Vec::with_capacity(leased_count);
+        for idx in 0..leased_count {
+            let part_id = Uuid::from_u128((part_id_prefix << 64) | (idx as u128 + 1));
+            partitions.push(RunPartition {
+                id: part_id,
+                run_id,
+                table_schema: "dbo".to_owned(),
+                table_name: "Patients".to_owned(),
+                spec: json!({}),
+                partition_id: format!("p{idx:05}"),
+                wave_index: Some(0),
+                status: PartitionStatus::Leased,
+                lease_owner: Some(format!("worker-{}", idx % 4)),
+                lease_expires_at: Some(part_started_at + SignedDuration::from_secs(3600)),
+                checkpoint: None,
+                write_manifest: None,
+                attempts: 1,
+                max_attempts,
+                next_attempt_at: None,
+                error_kind: None,
+                error_detail: None,
+                failure_origin: None,
+                error_category: None,
+                started_at: Some(part_started_at),
+                finished_at: None,
+                attempt_history: vec![PartitionAttemptInterval {
+                    attempt: 1,
+                    worker_id: format!("worker-{}", idx % 4),
+                    started_at: part_started_at,
+                    finished_at: None,
+                    outcome: PartitionAttemptOutcome::Running,
+                    error_kind: None,
+                }],
+                memory_limit_bytes: None,
+            });
+        }
+
+        Run {
+            id: run_id,
+            pipeline_id: Some(pipeline_id),
+            pipeline_name: Some(pipeline_name.to_owned()),
+            connection_id: None,
+            sink_id: None,
+            policy_id: None,
+            snapshot_id: None,
+            policy_version_id,
+            status: RunStatus::Running,
+            read_mode: PlannedReadMode::Streaming,
+            stage_id: Some(format!("stage_{run_id}")),
+            commit_id: None,
+            key_versions: BTreeMap::new(),
+            rows_in: 0,
+            rows_out: 0,
+            bytes_written: 0,
+            triggered_by,
+            started_at: run_started_at,
+            finished_at: None,
+            commit_started_at: None,
+            commit_finished_at: None,
+            post_job_started_at: None,
+            wave_order: Vec::new(),
+            partitions_total: u32::try_from(leased_count).expect("leased_count fits u32"),
+            partitions_completed: 0,
+            data_committed: false,
+            post_job_results: Vec::new(),
+            destination_namespace_mode: None,
+            destination_namespace_format: None,
+            destination_table_prefix: None,
+            include_destination_metadata_columns: false,
+            destination_targets: Vec::new(),
+            selected_tables: None,
+            policy_tables_total: None,
+            clear_only: false,
+            failure_reason: None,
+            partitions,
+            diagnostic_logging: false,
+            diagnostic_expires_at: None,
+            diagnostic_reason: None,
+            worker_zone: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn reap_timed_out_executions_batches_timeout_and_auto_disable_audits() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "op-rb", vec![Role::DataSteward, Role::Operator]).await;
+        let approver = mk_fast_user(&store, "app-rb", vec![Role::Approver]).await;
+        let (pipe_id, _, _) = setup_retry_test_pipeline(&store, &op, &approver, "rb").await;
+        store
+            .update_pipeline(
+                &op,
+                pipe_id,
+                UpdatePipelineRequest {
+                    schedule_cron: Some(Some("0 * * * *".to_owned())),
+                    retry_max_attempts: Some(3),
+                    retry_initial_delay_secs: Some(5),
+                    run_timeout_secs: Some(Some(300)),
+                    partition_timeout_secs: Some(Some(30)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("configure timeouts and schedule");
+
+        let (pipeline_name, pv_id) = {
+            let mut guard = store.write().expect("write lock");
+            guard.mutate_pipeline(pipe_id, |pipeline| {
+                for entry in &mut pipeline.schedules {
+                    entry.enabled = true;
+                }
+                sync_pipeline_schedule_projections(pipeline);
+                pipeline.failure_auto_disable_count = Some(2);
+                pipeline.failure_auto_disable_window_hours = 0;
+            });
+            let pipe = guard.pipelines.get(&pipe_id).expect("pipeline").clone();
+            let pv_id = guard
+                .policy_versions
+                .values()
+                .find(|pv| pv.policy_id == pipe.policy_id)
+                .expect("policy version")
+                .id;
+            (pipe.name, pv_id)
+        };
+
+        // Empty append_audit_events must not touch the audit worker or acquire the audit write lock.
+        let empty_locks_before = store.audit_log_write_lock_count();
+        store
+            .append_audit_events(Vec::new())
+            .await
+            .expect("empty append_audit_events");
+        assert_eq!(store.audit_log_write_lock_count(), empty_locks_before);
+
+        let t0 = Timestamp::now();
+        let run1_id = Uuid::from_u128(1);
+        let run2_id = Uuid::from_u128(2);
+        let run3_id = Uuid::from_u128(3);
+
+        // Two runs that exceed run_timeout_secs (300s) at t0 + 301s.
+        // Failing run2 reaches consecutive_failures == 2 and triggers auto-disable.
+        let run1 = mk_leased_run_for_timeout_batch_test(
+            run1_id,
+            pipe_id,
+            &pipeline_name,
+            pv_id,
+            op.id(),
+            t0,
+            t0,
+            1,
+            3,
+            1,
+        );
+        let run2 = mk_leased_run_for_timeout_batch_test(
+            run2_id,
+            pipe_id,
+            &pipeline_name,
+            pv_id,
+            op.id(),
+            t0 + SignedDuration::from_secs(1),
+            t0 + SignedDuration::from_secs(1),
+            1,
+            3,
+            2,
+        );
+        // Active run started later (not exceeding run_timeout_secs) with 32 leased partitions
+        // that exceed partition_timeout_secs (30s) at t0 + 301s.
+        let part_burst_count = 32usize;
+        let run3_started = t0 + SignedDuration::from_secs(200);
+        let run3 = mk_leased_run_for_timeout_batch_test(
+            run3_id,
+            pipe_id,
+            &pipeline_name,
+            pv_id,
+            op.id(),
+            run3_started,
+            run3_started,
+            part_burst_count,
+            3,
+            3,
+        );
+        let expected_part_ids: Vec<String> =
+            run3.partitions.iter().map(|p| p.id.to_string()).collect();
+
+        store
+            .seed_historical_run_for_bench(run1)
+            .expect("seed run1");
+        store
+            .seed_historical_run_for_bench(run2)
+            .expect("seed run2");
+        store
+            .seed_historical_run_for_bench(run3)
+            .expect("seed run3");
+
+        // No-op tick before any timeout expires must not acquire the audit write lock.
+        let noop_locks_before = store.audit_log_write_lock_count();
+        let noop_outcomes = store
+            .reap_timed_out_executions(t0 + SignedDuration::from_secs(10))
+            .await
+            .expect("noop reap");
+        assert!(noop_outcomes.is_empty());
+        assert_eq!(store.audit_log_write_lock_count(), noop_locks_before);
+
+        // Burst tick: 2 expired runs (1 auto-disable) + 32 expired leased partitions = 35 audit events.
+        let audit_start = store.audit_read().expect("audit read").entries.len();
+        let locks_before = store.audit_log_write_lock_count();
+        let outcomes = store
+            .reap_timed_out_executions(t0 + SignedDuration::from_secs(302))
+            .await
+            .expect("burst reap");
+        let locks_after = store.audit_log_write_lock_count();
+
+        assert_eq!(
+            locks_after - locks_before,
+            1,
+            "35 timeout/auto-disable audit events must be signed in 1 batch"
+        );
+        assert_eq!(outcomes.len(), 2 + part_burst_count);
+
+        let entries = audit_entries_since(&store, audit_start);
+        assert_eq!(entries.len(), 3 + part_burst_count);
+        for (idx, entry) in entries.iter().enumerate() {
+            assert_eq!(entry.seq, entries[0].seq + idx as u64);
+        }
+        assert_eq!(entries[0].action, "run.timeout");
+        assert_eq!(entries[0].resource_id, run1_id.to_string());
+        assert_eq!(entries[1].action, "pipeline.schedule.auto_disabled");
+        assert_eq!(entries[1].resource_id, pipe_id.to_string());
+        assert_eq!(entries[2].action, "run.timeout");
+        assert_eq!(entries[2].resource_id, run2_id.to_string());
+        for (idx, entry) in entries[3..].iter().enumerate() {
+            assert_eq!(entry.action, "partition.timeout");
+            assert_eq!(entry.resource_id, expected_part_ids[idx]);
+        }
+
+        let verify = store.verify_audit_log().await.expect("verify_audit_log");
+        assert!(verify.chain_valid, "chain invalid: {:?}", verify.error);
+        assert!(
+            verify.pqc_signatures_valid,
+            "pqc signatures invalid: {:?}",
+            verify.error
+        );
+    }
+
+    #[tokio::test]
+    async fn reap_timed_out_executions_chunks_oversized_burst_above_queue_capacity() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "op-ro", vec![Role::DataSteward, Role::Operator]).await;
+        let approver = mk_fast_user(&store, "app-ro", vec![Role::Approver]).await;
+        let (pipe_id, _, _) = setup_retry_test_pipeline(&store, &op, &approver, "ro").await;
+        store
+            .update_pipeline(
+                &op,
+                pipe_id,
+                UpdatePipelineRequest {
+                    retry_max_attempts: Some(3),
+                    retry_initial_delay_secs: Some(5),
+                    run_timeout_secs: Some(Some(3600)),
+                    partition_timeout_secs: Some(Some(30)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("configure timeouts");
+
+        let (pipeline_name, pv_id) = {
+            let guard = store.read().expect("read lock");
+            let pipe = guard.pipelines.get(&pipe_id).expect("pipeline").clone();
+            let pv_id = guard
+                .policy_versions
+                .values()
+                .find(|pv| pv.policy_id == pipe.policy_id)
+                .expect("policy version")
+                .id;
+            (pipe.name, pv_id)
+        };
+
+        let oversized_count = AUDIT_QUEUE_CAPACITY + 32;
+        let t0 = Timestamp::now();
+        let run_id = Uuid::from_u128(100);
+        let run = mk_leased_run_for_timeout_batch_test(
+            run_id,
+            pipe_id,
+            &pipeline_name,
+            pv_id,
+            op.id(),
+            t0,
+            t0,
+            oversized_count,
+            3,
+            100,
+        );
+        let expected_part_ids: Vec<String> =
+            run.partitions.iter().map(|p| p.id.to_string()).collect();
+        store.seed_historical_run_for_bench(run).expect("seed run");
+
+        let audit_start = store.audit_read().expect("audit read").entries.len();
+        let locks_before = store.audit_log_write_lock_count();
+        let outcomes = tokio::time::timeout(
+            Duration::from_secs(30),
+            store.reap_timed_out_executions(t0 + SignedDuration::from_secs(31)),
+        )
+        .await
+        .expect("oversized timeout burst must not deadlock")
+        .expect("oversized reap succeeds");
+        let locks_after = store.audit_log_write_lock_count();
+
+        assert_eq!(outcomes.len(), oversized_count);
+        assert_eq!(
+            locks_after - locks_before,
+            oversized_count.div_ceil(AUDIT_WORKER_MAX_BATCH_SIZE),
+            "oversized burst must commit in bounded chunks of AUDIT_WORKER_MAX_BATCH_SIZE"
+        );
+
+        let entries = audit_entries_since(&store, audit_start);
+        assert_eq!(entries.len(), oversized_count);
+        for (idx, entry) in entries.iter().enumerate() {
+            assert_eq!(entry.seq, entries[0].seq + idx as u64);
+            assert_eq!(entry.action, "partition.timeout");
+            assert_eq!(entry.resource_id, expected_part_ids[idx]);
+        }
+
+        let verify = store.verify_audit_log().await.expect("verify_audit_log");
+        assert!(verify.chain_valid, "chain invalid: {:?}", verify.error);
+        assert!(
+            verify.pqc_signatures_valid,
+            "pqc signatures invalid: {:?}",
+            verify.error
+        );
     }
 }
 

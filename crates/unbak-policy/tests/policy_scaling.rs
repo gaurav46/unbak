@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 
 use unbak_core::{Catalog, ColumnMeta, ForeignKeyMeta, TableId, TableMeta};
 use unbak_policy::{
-    ClassificationLabel, ColumnPolicy, ColumnRule, EnvironmentTag, LookupTableMode, PolicyCompiler,
-    PolicySpec, PolicyState, SubsetTableRole, SubsetTarget, SubsettingConfig, TableMode,
-    TablePolicy, VirtualForeignKey,
+    ClassificationLabel, ColumnPolicy, ColumnRule, EmptyGroupFallback, EnvironmentTag,
+    LookupTableMode, PolicyCompiler, PolicySpec, PolicyState, SubsetTableRole, SubsetTarget,
+    SubsettingConfig, TableMode, TablePolicy, VirtualForeignKey,
 };
 use unbak_types::{LogicalType, NativeType};
 
@@ -362,4 +362,103 @@ fn wide_table_high_edge_scaling_produces_expected_waves() {
         .expect("wide-table compilation should succeed");
     assert_eq!(plan.tables.len(), TABLES);
     assert_eq!(plan.waves.len(), TABLES);
+}
+
+fn build_fk_chain_with_rollup_catalog(
+    table_count: usize,
+) -> (
+    Catalog,
+    PolicySpec,
+    BTreeMap<TableId, BTreeMap<String, ClassificationLabel>>,
+) {
+    assert!(
+        table_count >= 3,
+        "FK chain with rollup scaling test requires at least 3 tables"
+    );
+    let (mut catalog, mut policy, mut classifications) = build_synthetic_catalog(table_count, true);
+
+    let root_id = table_id(0);
+    let child_id = table_id(1);
+
+    catalog.tables[0]
+        .columns
+        .push(col("total_amount", 2, LogicalType::Int64, false));
+    policy.tables[0].columns.push(ColumnPolicy {
+        name: "total_amount".to_owned(),
+        output_name: None,
+        rule: ColumnRule::CrossTableSum {
+            child_table: child_id.clone(),
+            child_column: "amount".to_owned(),
+            child_key_columns: vec!["parent_id".to_owned()],
+            parent_key_columns: vec!["id".to_owned()],
+            foreign_key_name: Some("fk_table_0001_parent".to_owned()),
+            on_empty_group: EmptyGroupFallback::Zero,
+            preserve_nulls: false,
+        },
+        entity_override: None,
+        comment: None,
+        fk_override: false,
+    });
+    classifications
+        .entry(root_id)
+        .or_default()
+        .insert("total_amount".to_owned(), ClassificationLabel::Public);
+
+    catalog.tables[1]
+        .columns
+        .push(col("amount", 3, LogicalType::Int64, false));
+    policy.tables[1].columns.push(ColumnPolicy {
+        name: "amount".to_owned(),
+        output_name: None,
+        rule: ColumnRule::Keep,
+        entity_override: None,
+        comment: None,
+        fk_override: false,
+    });
+    classifications
+        .entry(child_id)
+        .or_default()
+        .insert("amount".to_owned(), ClassificationLabel::Public);
+
+    (catalog, policy, classifications)
+}
+
+#[test]
+fn deep_fk_chain_with_rollup_200_and_1000_tables_compile_deterministically() {
+    for count in [200usize, 1_000] {
+        let (catalog, policy, classifications) = build_fk_chain_with_rollup_catalog(count);
+
+        let approved = PolicyCompiler::compile_policy(&policy, &catalog, &classifications)
+            .expect("chain+rollup approved policy compilation should succeed");
+        let preview = PolicyCompiler::compile_policy_preview(&policy, &catalog, &classifications)
+            .expect("chain+rollup preview policy compilation should succeed");
+
+        assert_eq!(approved, preview);
+        assert_eq!(approved.tables.len(), count);
+        // Wave 0: KeyScan(table_0000); Wave 1: Write(table_0001);
+        // Wave 2: Write(table_0000) + Write(table_0002); Waves 3..count-1: Write(table_i).
+        assert_eq!(approved.waves.len(), count);
+        let total_steps: usize = approved.waves.iter().map(|w| w.tables.len()).sum();
+        assert_eq!(total_steps, count + 1);
+
+        assert_eq!(approved.waves[0].tables.len(), 1);
+        assert_eq!(approved.waves[0].tables[0].table, table_id(0));
+        assert!(approved.waves[0].tables[0].key_scan_only);
+        assert_eq!(approved.waves[0].tables[0].emit_key_sets.len(), 1);
+        assert_eq!(approved.waves[0].tables[0].import_aggregates.len(), 0);
+
+        assert_eq!(approved.waves[1].tables.len(), 1);
+        assert_eq!(approved.waves[1].tables[0].table, table_id(1));
+        assert!(!approved.waves[1].tables[0].key_scan_only);
+        assert_eq!(approved.waves[1].tables[0].emit_aggregates.len(), 1);
+        assert_eq!(approved.waves[1].tables[0].emit_key_sets.len(), 1);
+
+        assert_eq!(approved.waves[2].tables.len(), 2);
+        assert_eq!(approved.waves[2].tables[0].table, table_id(0));
+        assert!(!approved.waves[2].tables[0].key_scan_only);
+        assert_eq!(approved.waves[2].tables[0].emit_key_sets.len(), 0);
+        assert_eq!(approved.waves[2].tables[0].import_aggregates.len(), 1);
+        assert_eq!(approved.waves[2].tables[1].table, table_id(2));
+        assert!(!approved.waves[2].tables[1].key_scan_only);
+    }
 }

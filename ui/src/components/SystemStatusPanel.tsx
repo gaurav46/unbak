@@ -626,7 +626,6 @@ export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
           return (
             <div
               key={summary.key}
-              role="status"
               data-testid={`worker-zone-remediation-${summary.key}`}
               className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50/80 px-4 py-3 text-xs text-amber-950"
             >
@@ -636,7 +635,7 @@ export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
                   aria-hidden="true"
                 />
                 <div className="min-w-0 flex-1 space-y-1.5">
-                  <p className="font-medium">
+                  <p role="status" className="font-medium">
                     No online workers in zone{' '}
                     <code className="font-mono font-semibold">{summary.label}</code>. Queued jobs
                     will wait until a worker joins.
@@ -678,6 +677,13 @@ export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
         })}
 
         <div className="rounded-xl border border-slate-200 bg-white shadow-xs">
+          <LoadingStatus
+            active={!(hasError && workers.length === 0) && workersQuery.isLoading}
+            as="p"
+            className="p-6 text-center text-xs text-on-surface-variant"
+          >
+            Loading tracked workers…
+          </LoadingStatus>
           {hasError && workers.length === 0 ? (
             <div
               data-testid="system-status-workers-unavailable"
@@ -692,11 +698,7 @@ export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
                   : 'Worker list unavailable while control plane API is unreachable.'}
               </p>
             </div>
-          ) : workersQuery.isLoading ? (
-            <LoadingStatus as="p" className="p-6 text-center text-xs text-on-surface-variant">
-              Loading tracked workers…
-            </LoadingStatus>
-          ) : filteredWorkers.length === 0 ? (
+          ) : workersQuery.isLoading ? null : filteredWorkers.length === 0 ? (
             <div className="flex flex-col items-center justify-center gap-2 p-8 text-center">
               <Server className="h-6 w-6 text-on-surface-variant" aria-hidden="true" />
               <p className="text-sm font-medium text-on-surface">

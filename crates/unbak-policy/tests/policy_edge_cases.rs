@@ -2513,24 +2513,44 @@ fn fake_unique_email_and_email_domain_validation() {
         }
     );
 
-    // Reject email_domain on non-email FakeKind (top-level)
-    let bad_kind = make_policy(
-        EnvironmentTag::LowerEnv,
-        vec![ColumnPolicy::new(
-            "name",
-            ColumnRule::Fake {
-                key_ref: "k-fake".to_owned(),
-                kind: FakeKind::FirstName,
-                link_group: None,
-                consistent_with: None,
-                email_domain: Some("qa.example.test".to_owned()),
-            },
-        )],
-    );
-    assert!(matches!(
-        PolicyCompiler::compile(&bad_kind, &tbl, &cls).unwrap_err(),
-        PolicyError::InvalidRule { .. }
-    ));
+    // Reject email_domain on non-email FakeKind (top-level), including Iban and Sin
+    for kind in [FakeKind::FirstName, FakeKind::Iban, FakeKind::Sin] {
+        let bad_kind = make_policy(
+            EnvironmentTag::LowerEnv,
+            vec![ColumnPolicy::new(
+                "name",
+                ColumnRule::Fake {
+                    key_ref: "k-fake".to_owned(),
+                    kind,
+                    link_group: None,
+                    consistent_with: None,
+                    email_domain: Some("qa.example.test".to_owned()),
+                },
+            )],
+        );
+        assert!(matches!(
+            PolicyCompiler::compile(&bad_kind, &tbl, &cls).unwrap_err(),
+            PolicyError::InvalidRule { .. }
+        ));
+    }
+
+    // Valid Iban and Sin rules without email_domain compile cleanly
+    for kind in [FakeKind::Iban, FakeKind::Sin] {
+        let valid_kind = make_policy(
+            EnvironmentTag::LowerEnv,
+            vec![ColumnPolicy::new(
+                "name",
+                ColumnRule::Fake {
+                    key_ref: "k-fake".to_owned(),
+                    kind,
+                    link_group: None,
+                    consistent_with: None,
+                    email_domain: None,
+                },
+            )],
+        );
+        assert!(PolicyCompiler::compile(&valid_kind, &tbl, &cls).is_ok());
+    }
 
     // Reject invalid email_domain on UniqueEmail
     let bad_domain = make_policy(

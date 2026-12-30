@@ -1536,4 +1536,34 @@ describe('RecommendedRulesDrawer', () => {
     });
     expect(refreshBtn).toHaveTextContent('Refresh masked preview');
   });
+
+  it('wires conditional aria-controls on group headers to currently mounted item rows only', async () => {
+    const user = userEvent.setup();
+    renderDrawer();
+
+    const toggleBtn = await screen.findByRole('button', {
+      name: /collapse phi\.direct group/i,
+    });
+    expect(toggleBtn).toHaveAttribute('aria-expanded', 'true');
+    const expandedControls = toggleBtn.getAttribute('aria-controls');
+    expect(expandedControls).toBeTruthy();
+
+    const idRefs = expandedControls!.split(/\s+/).filter(Boolean);
+    expect(idRefs.length).toBeGreaterThan(0);
+    for (const idRef of idRefs) {
+      const target = document.getElementById(idRef);
+      expect(target).toBeInTheDocument();
+      expect(target?.getAttribute('data-testid')).toMatch(/^recommendation-row-/);
+    }
+
+    await user.click(toggleBtn);
+    const collapsedBtn = screen.getByRole('button', {
+      name: /expand phi\.direct group/i,
+    });
+    expect(collapsedBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(collapsedBtn).not.toHaveAttribute('aria-controls');
+    for (const idRef of idRefs) {
+      expect(document.getElementById(idRef)).toBeNull();
+    }
+  });
 });

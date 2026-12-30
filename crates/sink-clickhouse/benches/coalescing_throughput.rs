@@ -334,7 +334,7 @@ fn make_utf8_batch(schema: &Arc<Schema>, batch_idx: usize, rows: usize) -> Recor
         .collect();
     let payloads: Vec<Option<String>> = (0..rows)
         .map(|i| {
-            if i % 11 == 0 {
+            if i.is_multiple_of(11) {
                 None
             } else {
                 let repeat = (i % 6) + 1;
@@ -500,7 +500,7 @@ fn make_native_bool_uuid_decimal_batch(rows: usize, nullable: bool) -> RecordBat
         BooleanArray::from(
             (0..rows)
                 .map(|i| {
-                    if i % 10 == 0 {
+                    if i.is_multiple_of(10) {
                         None
                     } else {
                         Some((i.wrapping_mul(37) ^ (i >> 3)) & 1 == 0)
@@ -530,7 +530,7 @@ fn make_native_bool_uuid_decimal_batch(rows: usize, nullable: bool) -> RecordBat
     let uuid_arr = if nullable {
         FixedSizeBinaryArray::try_from_sparse_iter_with_size(
             uuid_bytes.iter().enumerate().map(|(i, b)| {
-                if i % 10 == 0 {
+                if i.is_multiple_of(10) {
                     None
                 } else {
                     Some(b.as_slice())
@@ -547,7 +547,7 @@ fn make_native_bool_uuid_decimal_batch(rows: usize, nullable: bool) -> RecordBat
         Decimal128Array::from(
             (0..rows)
                 .map(|i| {
-                    if i % 10 == 0 {
+                    if i.is_multiple_of(10) {
                         None
                     } else {
                         Some(i128::from(
@@ -571,7 +571,7 @@ fn make_native_bool_uuid_decimal_batch(rows: usize, nullable: bool) -> RecordBat
         Decimal128Array::from(
             (0..rows)
                 .map(|i| {
-                    if i % 10 == 0 {
+                    if i.is_multiple_of(10) {
                         None
                     } else {
                         Some(i128::from(
@@ -679,6 +679,175 @@ fn bench_native_bool_uuid_decimal_encoders() {
             "Native encoder ({label}, {ROWS} rows x {ITERS} iters, {expected_bytes} B/block):\n  CachedNativeSchema::append_batch_bounded: {bounded_elapsed:?} ({bounded_mib_s:.1} MiB/s)\n  PreparedNativeBlock::append_to:           {prepared_elapsed:?} ({prepared_mib_s:.1} MiB/s)"
         );
     }
+}
+
+fn make_native_sparse_null_batch(rows: usize, null_stride: usize) -> RecordBatch {
+    let schema = Arc::new(Schema::new(vec![
+        LogicalType::Int64.to_arrow_field("c_i64", true).unwrap(),
+        LogicalType::Uuid.to_arrow_field("c_uuid", true).unwrap(),
+        LogicalType::Decimal {
+            precision: 9,
+            scale: 2,
+        }
+        .to_arrow_field("c_dec32", true)
+        .unwrap(),
+        LogicalType::Decimal {
+            precision: 18,
+            scale: 4,
+        }
+        .to_arrow_field("c_dec64", true)
+        .unwrap(),
+    ]));
+
+    let i64_arr = Int64Array::from(
+        (0..rows)
+            .map(|i| {
+                if i.is_multiple_of(null_stride) {
+                    None
+                } else {
+                    Some(i64::try_from(i).expect("i64").wrapping_mul(1_000_003))
+                }
+            })
+            .collect::<Vec<_>>(),
+    );
+
+    let uuid_bytes: Vec<[u8; 16]> = (0..rows)
+        .map(|i| {
+            let v = u64::try_from(i).expect("u64");
+            let hi = v.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_be_bytes();
+            let lo = v.wrapping_mul(0xBF58_476D_1CE4_E5B9).to_be_bytes();
+            let mut out = [0u8; 16];
+            out[..8].copy_from_slice(&hi);
+            out[8..].copy_from_slice(&lo);
+            out
+        })
+        .collect();
+    let uuid_arr = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+        uuid_bytes.iter().enumerate().map(|(i, b)| {
+            if i.is_multiple_of(null_stride) {
+                None
+            } else {
+                Some(b.as_slice())
+            }
+        }),
+        16,
+    )
+    .unwrap();
+
+    let dec32_arr = Decimal128Array::from(
+        (0..rows)
+            .map(|i| {
+                if i.is_multiple_of(null_stride) {
+                    None
+                } else {
+                    Some(i128::from(
+                        i32::try_from((i % 200_000) as isize - 100_000).expect("i32"),
+                    ))
+                }
+            })
+            .collect::<Vec<_>>(),
+    )
+    .with_precision_and_scale(9, 2)
+    .unwrap();
+
+    let dec64_arr = Decimal128Array::from(
+        (0..rows)
+            .map(|i| {
+                if i.is_multiple_of(null_stride) {
+                    None
+                } else {
+                    Some(i128::from(
+                        i64::try_from(i).expect("i64").wrapping_mul(10_007) - 500_000_000,
+                    ))
+                }
+            })
+            .collect::<Vec<_>>(),
+    )
+    .with_precision_and_scale(18, 4)
+    .unwrap();
+
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(i64_arr),
+            Arc::new(uuid_arr),
+            Arc::new(dec32_arr),
+            Arc::new(dec64_arr),
+        ],
+    )
+    .unwrap()
+}
+
+fn bench_native_sparse_null_encoders() {
+    const ROWS: usize = 65_536;
+    const NULL_STRIDE: usize = 256;
+    const WARMUP: usize = 10;
+    const ITERS: usize = 200;
+
+    let batch = make_native_sparse_null_batch(ROWS, NULL_STRIDE);
+    let cached = CachedNativeSchema::prepare(batch.schema_ref(), WriteMode::Raw, &[]).unwrap();
+    let prepared = PreparedNativeBlock::prepare(&batch, WriteMode::Raw, &[]).unwrap();
+    let expected_bytes = prepared.encoded_bytes();
+
+    let mut buf = Vec::with_capacity(expected_bytes);
+
+    for _ in 0..WARMUP {
+        buf.clear();
+        let outcome = cached
+            .append_batch_bounded(&batch, &mut buf, expected_bytes)
+            .unwrap();
+        assert_eq!(
+            outcome,
+            AppendBoundedOutcome::Appended {
+                bytes_written: expected_bytes,
+                rows: u64::try_from(ROWS).unwrap(),
+            }
+        );
+        black_box(buf.as_slice());
+    }
+    let t0 = Instant::now();
+    let mut bounded_total = 0usize;
+    for _ in 0..ITERS {
+        buf.clear();
+        let outcome = cached
+            .append_batch_bounded(black_box(&batch), &mut buf, expected_bytes)
+            .unwrap();
+        assert_eq!(
+            outcome,
+            AppendBoundedOutcome::Appended {
+                bytes_written: expected_bytes,
+                rows: u64::try_from(ROWS).unwrap(),
+            }
+        );
+        bounded_total += expected_bytes;
+        black_box(buf.as_slice());
+    }
+    let bounded_elapsed = t0.elapsed();
+    assert_eq!(bounded_total, expected_bytes * ITERS);
+    let bounded_mib_s = (bounded_total as f64 / (1024.0 * 1024.0)) / bounded_elapsed.as_secs_f64();
+
+    for _ in 0..WARMUP {
+        buf.clear();
+        let written = prepared.append_to(&mut buf).unwrap();
+        assert_eq!(written, expected_bytes);
+        black_box(buf.as_slice());
+    }
+    let t1 = Instant::now();
+    let mut prepared_total = 0usize;
+    for _ in 0..ITERS {
+        buf.clear();
+        let written = prepared.append_to(&mut buf).unwrap();
+        prepared_total += written;
+        black_box(buf.as_slice());
+    }
+    let prepared_elapsed = t1.elapsed();
+    assert_eq!(prepared_total, expected_bytes * ITERS);
+    let prepared_mib_s =
+        (prepared_total as f64 / (1024.0 * 1024.0)) / prepared_elapsed.as_secs_f64();
+
+    println!(
+        "Native sparse-null fixed/uuid/decimal encoder (1/{NULL_STRIDE} nulls, {ROWS} rows x {ITERS} iters, {expected_bytes} B/block):\n  CachedNativeSchema::append_batch_bounded: {bounded_elapsed:?} ({bounded_mib_s:.1} MiB/s)\n  PreparedNativeBlock::append_to:           {prepared_elapsed:?} ({prepared_mib_s:.1} MiB/s)"
+    );
 }
 
 fn make_native_varlen_batch(rows: usize, nullable: bool) -> RecordBatch {
@@ -840,6 +1009,7 @@ fn main() {
         bench_utf8_small_batches_zero_rtt().await;
         bench_high_batch_count_small_batches_zero_rtt().await;
         bench_native_bool_uuid_decimal_encoders();
+        bench_native_sparse_null_encoders();
         bench_native_varlen_encoders();
     });
 }

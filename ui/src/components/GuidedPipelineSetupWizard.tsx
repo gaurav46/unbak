@@ -57,6 +57,7 @@ import {
   useTriggerDiscovery,
 } from '../api/hooks';
 import type {
+  ClassificationSuggestion,
   ConnectionTestResponse,
   DriftPolicy,
   Pipeline,
@@ -68,6 +69,7 @@ import type {
 } from '../api/types';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useRealtimeConnectionState } from '../context/RealtimeContext';
+import { StatusIndicator } from './StatusIndicator';
 import { useSession } from '../context/SessionContext';
 import {
   DEFAULT_PRESET_CRON,
@@ -213,6 +215,87 @@ function LazyWizardFormFields({
         {children}
       </Suspense>
     </ErrorBoundary>
+  );
+}
+
+function Step3DiscoveryCallout({
+  title,
+  description,
+  compact = false,
+  canManageConnections,
+  hasSelectedConnection,
+  hasActiveDiscoveryJob,
+  isDiscoveryPending,
+  discoveryError,
+  onTriggerDiscovery,
+  onBackToStep1,
+}: {
+  title: string;
+  description: string;
+  compact?: boolean;
+  canManageConnections: boolean;
+  hasSelectedConnection: boolean;
+  hasActiveDiscoveryJob: boolean;
+  isDiscoveryPending: boolean;
+  discoveryError: string | null;
+  onTriggerDiscovery: () => void;
+  onBackToStep1: () => void;
+}) {
+  return (
+    <div
+      className={`rounded-lg border border-amber-200 bg-amber-50/80 ${compact ? 'p-3.5' : 'p-4'}`}
+    >
+      <div className="flex items-start gap-2.5">
+        <TriangleExclamationPoint
+          className="h-4 w-4 text-amber-700 mt-0.5 shrink-0"
+          aria-hidden="true"
+        />
+        <div className={`flex-1 min-w-0 ${compact ? 'space-y-2' : 'space-y-2.5'}`}>
+          <div>
+            <p className="font-semibold text-amber-950">{title}</p>
+            <p className={`text-amber-900 ${compact ? 'mt-0.5' : 'mt-1'}`}>{description}</p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {canManageConnections && (
+              <ActionButton
+                tone="outlined"
+                size="sm"
+                pending={isDiscoveryPending}
+                pendingLabel="Scanning…"
+                disabled={!hasSelectedConnection || hasActiveDiscoveryJob}
+                disabledReason={
+                  hasActiveDiscoveryJob
+                    ? 'A snapshot discovery scan is already running for this source.'
+                    : !hasSelectedConnection
+                      ? 'Select a source connection on Step 1 first.'
+                      : undefined
+                }
+                onClick={onTriggerDiscovery}
+                icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
+              >
+                {hasActiveDiscoveryJob ? 'Discovery in progress…' : 'Discover Snapshots'}
+              </ActionButton>
+            )}
+            <OutlinedButton size="sm" onClick={onBackToStep1}>
+              Back to Step 1
+            </OutlinedButton>
+          </div>
+          {discoveryError && (
+            <div
+              role="alert"
+              data-testid="wizard-discovery-error"
+              className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-900"
+            >
+              <CircleExclamationPoint
+                className="mt-0.5 h-4 w-4 shrink-0 text-rose-600"
+                aria-hidden="true"
+              />
+              <p className="font-medium wrap-break-word">{discoveryError}</p>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
   );
 }
 
@@ -1445,6 +1528,73 @@ export function GuidedPipelineSetupWizard({
       fallbackRefs: [createPolicyDraftButtonRef],
     });
 
+  const handleReviewClassification = (
+    item: ClassificationSuggestion,
+    itemIndex: number,
+    decision: 'accept' | 'reject',
+  ) => {
+    const itemLabel = `${item.column_name} (${item.table_ref})`;
+    const targetSnapshotId = effectiveSnapshot?.id ?? null;
+    setClassificationReviewErrorState(null);
+    armClassificationRemovalFocus(itemIndex);
+    reviewClassifications.mutate(
+      [
+        {
+          suggestionId: item.id,
+          body:
+            decision === 'accept'
+              ? {
+                  decision: 'accept',
+                  label: item.suggested_label,
+                }
+              : { decision: 'reject' },
+        },
+      ],
+      {
+        onSuccess: (result) => {
+          if (result.failures.length > 0) {
+            const first = result.failures[0]!;
+            const suffix =
+              result.failures.length > 1 ? ` (+${result.failures.length - 1} more)` : '';
+            setClassificationReviewErrorState({
+              snapshotId: targetSnapshotId,
+              message: `Failed to review ${itemLabel}: ${errorMessage(
+                first.error,
+                'Unable to save classification review.',
+              )}${suffix}`,
+            });
+          }
+        },
+        onError: (err) => {
+          setClassificationReviewErrorState({
+            snapshotId: targetSnapshotId,
+            message: `Failed to review ${itemLabel}: ${errorMessage(
+              err,
+              'Unable to save classification review.',
+            )}`,
+          });
+        },
+      },
+    );
+  };
+
+  const handleStep3TriggerDiscovery = () => {
+    if (!selectedConnection) return;
+    const targetConnectionId = selectedConnection.id;
+    setDiscoveryErrorState(null);
+    triggerDiscovery.mutate(undefined, {
+      onError: (err) => {
+        setDiscoveryErrorState({
+          connectionId: targetConnectionId,
+          message: `Snapshot discovery failed: ${errorMessage(
+            err,
+            'Unable to start snapshot discovery.',
+          )}`,
+        });
+      },
+    });
+  };
+
   const armClearTablesFocusRestore = useDismissFocusRestore({
     isVisible: selectedEligibleCount > 0,
     returnFocusRef: selectAllTablesRef,
@@ -2289,22 +2439,25 @@ export function GuidedPipelineSetupWizard({
                         </OutlinedButton>
                       </div>
                     )}
-                    {effectiveSnapshot?.id &&
-                      !classificationsFailed &&
-                      (classificationsQuery.isLoading ||
-                        isFetchingMoreClassifications ||
-                        hasMoreClassifications) && (
-                        <LoadingStatus className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs text-slate-700">
-                          <LoaderCircle
-                            className="h-3.5 w-3.5 animate-spin text-indigo-600"
-                            aria-hidden="true"
-                          />
-                          <span>
-                            Loading all classification suggestions ({classifications.length} loaded
-                            so far)…
-                          </span>
-                        </LoadingStatus>
+                    <LoadingStatus
+                      active={Boolean(
+                        effectiveSnapshot?.id &&
+                        !classificationsFailed &&
+                        (classificationsQuery.isLoading ||
+                          isFetchingMoreClassifications ||
+                          hasMoreClassifications),
                       )}
+                      className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs text-slate-700"
+                    >
+                      <LoaderCircle
+                        className="h-3.5 w-3.5 animate-spin text-indigo-600"
+                        aria-hidden="true"
+                      />
+                      <span>
+                        Loading all classification suggestions ({classifications.length} loaded so
+                        far)…
+                      </span>
+                    </LoadingStatus>
 
                     {/* Inline PHI / Secret classification review */}
                     {pendingClassifications.length > 0 && (
@@ -2364,97 +2517,18 @@ export function GuidedPipelineSetupWizard({
                                       ref={getClassificationItemRef(itemIndex)}
                                       size="sm"
                                       pending={reviewClassifications.isPending}
-                                      onClick={() => {
-                                        const itemLabel = `${item.column_name} (${item.table_ref})`;
-                                        const targetSnapshotId = effectiveSnapshot?.id ?? null;
-                                        setClassificationReviewErrorState(null);
-                                        armClassificationRemovalFocus(itemIndex);
-                                        reviewClassifications.mutate(
-                                          [
-                                            {
-                                              suggestionId: item.id,
-                                              body: {
-                                                decision: 'accept',
-                                                label: item.suggested_label,
-                                              },
-                                            },
-                                          ],
-                                          {
-                                            onSuccess: (result) => {
-                                              if (result.failures.length > 0) {
-                                                const first = result.failures[0]!;
-                                                const suffix =
-                                                  result.failures.length > 1
-                                                    ? ` (+${result.failures.length - 1} more)`
-                                                    : '';
-                                                setClassificationReviewErrorState({
-                                                  snapshotId: targetSnapshotId,
-                                                  message: `Failed to review ${itemLabel}: ${errorMessage(
-                                                    first.error,
-                                                    'Unable to save classification review.',
-                                                  )}${suffix}`,
-                                                });
-                                              }
-                                            },
-                                            onError: (err) => {
-                                              setClassificationReviewErrorState({
-                                                snapshotId: targetSnapshotId,
-                                                message: `Failed to review ${itemLabel}: ${errorMessage(
-                                                  err,
-                                                  'Unable to save classification review.',
-                                                )}`,
-                                              });
-                                            },
-                                          },
-                                        );
-                                      }}
+                                      onClick={() =>
+                                        handleReviewClassification(item, itemIndex, 'accept')
+                                      }
                                     >
                                       Accept
                                     </OutlinedButton>
                                     <OutlinedButton
                                       size="sm"
                                       pending={reviewClassifications.isPending}
-                                      onClick={() => {
-                                        const itemLabel = `${item.column_name} (${item.table_ref})`;
-                                        const targetSnapshotId = effectiveSnapshot?.id ?? null;
-                                        setClassificationReviewErrorState(null);
-                                        armClassificationRemovalFocus(itemIndex);
-                                        reviewClassifications.mutate(
-                                          [
-                                            {
-                                              suggestionId: item.id,
-                                              body: { decision: 'reject' },
-                                            },
-                                          ],
-                                          {
-                                            onSuccess: (result) => {
-                                              if (result.failures.length > 0) {
-                                                const first = result.failures[0]!;
-                                                const suffix =
-                                                  result.failures.length > 1
-                                                    ? ` (+${result.failures.length - 1} more)`
-                                                    : '';
-                                                setClassificationReviewErrorState({
-                                                  snapshotId: targetSnapshotId,
-                                                  message: `Failed to review ${itemLabel}: ${errorMessage(
-                                                    first.error,
-                                                    'Unable to save classification review.',
-                                                  )}${suffix}`,
-                                                });
-                                              }
-                                            },
-                                            onError: (err) => {
-                                              setClassificationReviewErrorState({
-                                                snapshotId: targetSnapshotId,
-                                                message: `Failed to review ${itemLabel}: ${errorMessage(
-                                                  err,
-                                                  'Unable to save classification review.',
-                                                )}`,
-                                              });
-                                            },
-                                          },
-                                        );
-                                      }}
+                                      onClick={() =>
+                                        handleReviewClassification(item, itemIndex, 'reject')
+                                      }
                                     >
                                       Reject
                                     </OutlinedButton>
@@ -2533,15 +2607,17 @@ export function GuidedPipelineSetupWizard({
                           fallbackToMainContent={false}
                           className="text-[11px] text-amber-800"
                         />
-                        {isCatalogLoading ? (
-                          <LoadingStatus className="flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-xs text-slate-700">
-                            <LoaderCircle
-                              className="h-3.5 w-3.5 animate-spin text-indigo-600"
-                              aria-hidden="true"
-                            />
-                            <span>Loading discovered tables for this snapshot…</span>
-                          </LoadingStatus>
-                        ) : isCatalogError ? (
+                        <LoadingStatus
+                          active={isCatalogLoading}
+                          className="flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-xs text-slate-700"
+                        >
+                          <LoaderCircle
+                            className="h-3.5 w-3.5 animate-spin text-indigo-600"
+                            aria-hidden="true"
+                          />
+                          <span>Loading discovered tables for this snapshot…</span>
+                        </LoadingStatus>
+                        {isCatalogLoading ? null : isCatalogError ? (
                           <QueryErrorBanner
                             title={
                               snapshotsQuery.isError && !catalogQuery.isError
@@ -2561,173 +2637,32 @@ export function GuidedPipelineSetupWizard({
                             testId="wizard-catalog-error"
                           />
                         ) : catalogTables.length === 0 ? (
-                          <div className="rounded-lg border border-amber-200 bg-amber-50/80 p-4">
-                            <div className="flex items-start gap-2.5">
-                              <TriangleExclamationPoint
-                                className="h-4 w-4 text-amber-700 mt-0.5 shrink-0"
-                                aria-hidden="true"
-                              />
-                              <div className="flex-1 min-w-0 space-y-2.5">
-                                <div>
-                                  <p className="font-semibold text-amber-950">
-                                    Snapshot discovery required for a new policy draft
-                                  </p>
-                                  <p className="text-amber-900 mt-1">
-                                    Run snapshot discovery to load tables with supported columns
-                                    before creating a new deny-by-default draft, or switch to an
-                                    existing policy.
-                                  </p>
-                                </div>
-                                <div className="flex flex-wrap items-center gap-2">
-                                  {canManageConnections && (
-                                    <ActionButton
-                                      tone="outlined"
-                                      size="sm"
-                                      pending={triggerDiscovery.isPending}
-                                      pendingLabel="Scanning…"
-                                      disabled={!selectedConnection || Boolean(activeDiscoveryJob)}
-                                      disabledReason={
-                                        activeDiscoveryJob
-                                          ? 'A snapshot discovery scan is already running for this source.'
-                                          : !selectedConnection
-                                            ? 'Select a source connection on Step 1 first.'
-                                            : undefined
-                                      }
-                                      onClick={() => {
-                                        if (!selectedConnection) return;
-                                        const targetConnectionId = selectedConnection.id;
-                                        setDiscoveryErrorState(null);
-                                        triggerDiscovery.mutate(undefined, {
-                                          onError: (err) => {
-                                            setDiscoveryErrorState({
-                                              connectionId: targetConnectionId,
-                                              message: `Snapshot discovery failed: ${errorMessage(
-                                                err,
-                                                'Unable to start snapshot discovery.',
-                                              )}`,
-                                            });
-                                          },
-                                        });
-                                      }}
-                                      icon={
-                                        <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                                      }
-                                    >
-                                      {activeDiscoveryJob
-                                        ? 'Discovery in progress…'
-                                        : 'Discover Snapshots'}
-                                    </ActionButton>
-                                  )}
-                                  <OutlinedButton
-                                    size="sm"
-                                    onClick={() => commitState({ activeStep: 1 })}
-                                  >
-                                    Back to Step 1
-                                  </OutlinedButton>
-                                </div>
-                                {discoveryError && (
-                                  <div
-                                    role="alert"
-                                    data-testid="wizard-discovery-error"
-                                    className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-900"
-                                  >
-                                    <CircleExclamationPoint
-                                      className="mt-0.5 h-4 w-4 shrink-0 text-rose-600"
-                                      aria-hidden="true"
-                                    />
-                                    <p className="font-medium wrap-break-word">{discoveryError}</p>
-                                  </div>
-                                )}
-                              </div>
-                            </div>
-                          </div>
+                          <Step3DiscoveryCallout
+                            title="Snapshot discovery required for a new policy draft"
+                            description="Run snapshot discovery to load tables with supported columns before creating a new deny-by-default draft, or switch to an existing policy."
+                            canManageConnections={canManageConnections}
+                            hasSelectedConnection={Boolean(selectedConnection)}
+                            hasActiveDiscoveryJob={Boolean(activeDiscoveryJob)}
+                            isDiscoveryPending={triggerDiscovery.isPending}
+                            discoveryError={discoveryError}
+                            onTriggerDiscovery={handleStep3TriggerDiscovery}
+                            onBackToStep1={() => commitState({ activeStep: 1 })}
+                          />
                         ) : (
                           <div className="space-y-2.5">
                             {eligibleTables.length === 0 && (
-                              <div className="rounded-lg border border-amber-200 bg-amber-50/80 p-3.5">
-                                <div className="flex items-start gap-2.5">
-                                  <TriangleExclamationPoint
-                                    className="h-4 w-4 text-amber-700 mt-0.5 shrink-0"
-                                    aria-hidden="true"
-                                  />
-                                  <div className="flex-1 min-w-0 space-y-2">
-                                    <div>
-                                      <p className="font-semibold text-amber-950">
-                                        No tables with supported columns discovered
-                                      </p>
-                                      <p className="text-amber-900 mt-0.5">
-                                        At least one discovered table with a supported column is
-                                        required to create a new deny-by-default draft, or switch to
-                                        an existing policy.
-                                      </p>
-                                    </div>
-                                    <div className="flex flex-wrap items-center gap-2">
-                                      {canManageConnections && (
-                                        <ActionButton
-                                          tone="outlined"
-                                          size="sm"
-                                          pending={triggerDiscovery.isPending}
-                                          pendingLabel="Scanning…"
-                                          disabled={
-                                            !selectedConnection || Boolean(activeDiscoveryJob)
-                                          }
-                                          disabledReason={
-                                            activeDiscoveryJob
-                                              ? 'A snapshot discovery scan is already running for this source.'
-                                              : !selectedConnection
-                                                ? 'Select a source connection on Step 1 first.'
-                                                : undefined
-                                          }
-                                          onClick={() => {
-                                            if (!selectedConnection) return;
-                                            const targetConnectionId = selectedConnection.id;
-                                            setDiscoveryErrorState(null);
-                                            triggerDiscovery.mutate(undefined, {
-                                              onError: (err) => {
-                                                setDiscoveryErrorState({
-                                                  connectionId: targetConnectionId,
-                                                  message: `Snapshot discovery failed: ${errorMessage(
-                                                    err,
-                                                    'Unable to start snapshot discovery.',
-                                                  )}`,
-                                                });
-                                              },
-                                            });
-                                          }}
-                                          icon={
-                                            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                                          }
-                                        >
-                                          {activeDiscoveryJob
-                                            ? 'Discovery in progress…'
-                                            : 'Discover Snapshots'}
-                                        </ActionButton>
-                                      )}
-                                      <OutlinedButton
-                                        size="sm"
-                                        onClick={() => commitState({ activeStep: 1 })}
-                                      >
-                                        Back to Step 1
-                                      </OutlinedButton>
-                                    </div>
-                                    {discoveryError && (
-                                      <div
-                                        role="alert"
-                                        data-testid="wizard-discovery-error"
-                                        className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-900"
-                                      >
-                                        <CircleExclamationPoint
-                                          className="mt-0.5 h-4 w-4 shrink-0 text-rose-600"
-                                          aria-hidden="true"
-                                        />
-                                        <p className="font-medium wrap-break-word">
-                                          {discoveryError}
-                                        </p>
-                                      </div>
-                                    )}
-                                  </div>
-                                </div>
-                              </div>
+                              <Step3DiscoveryCallout
+                                title="No tables with supported columns discovered"
+                                description="At least one discovered table with a supported column is required to create a new deny-by-default draft, or switch to an existing policy."
+                                compact
+                                canManageConnections={canManageConnections}
+                                hasSelectedConnection={Boolean(selectedConnection)}
+                                hasActiveDiscoveryJob={Boolean(activeDiscoveryJob)}
+                                isDiscoveryPending={triggerDiscovery.isPending}
+                                discoveryError={discoveryError}
+                                onTriggerDiscovery={handleStep3TriggerDiscovery}
+                                onBackToStep1={() => commitState({ activeStep: 1 })}
+                              />
                             )}
                             <ScrollableRegion
                               axis="y"
@@ -2816,6 +2751,18 @@ export function GuidedPipelineSetupWizard({
         {/* STEP 4: Approval Handoff (matches approved Stitch design mockup) */}
         {wizardState.activeStep === 4 && (
           <div className="space-y-4" data-testid="wizard-step-4">
+            <LoadingStatus
+              active={
+                !(allVersionsQuery.isError && allVersions.length === 0) &&
+                allVersionsQuery.isLoading &&
+                !selectedVersionSummary &&
+                !isSelectedVersionApproved
+              }
+              className="rounded-xl border border-slate-200 bg-slate-50/70 p-6 text-xs text-slate-600 flex items-center gap-2"
+            >
+              <RefreshCw className="h-4 w-4 animate-spin text-indigo-700" aria-hidden="true" />
+              <span>Loading policy approval status…</span>
+            </LoadingStatus>
             {allVersionsQuery.isError && allVersions.length === 0 ? (
               <QueryErrorBanner
                 title="Unable to load policy approval status"
@@ -2826,12 +2773,7 @@ export function GuidedPipelineSetupWizard({
               />
             ) : allVersionsQuery.isLoading &&
               !selectedVersionSummary &&
-              !isSelectedVersionApproved ? (
-              <LoadingStatus className="rounded-xl border border-slate-200 bg-slate-50/70 p-6 text-xs text-slate-600 flex items-center gap-2">
-                <RefreshCw className="h-4 w-4 animate-spin text-indigo-700" aria-hidden="true" />
-                <span>Loading policy approval status…</span>
-              </LoadingStatus>
-            ) : isSelectedVersionApproved ? (
+              !isSelectedVersionApproved ? null : isSelectedVersionApproved ? (
               <div
                 data-testid="approval-ready-card"
                 className="rounded-xl bg-emerald-50 border border-emerald-200 p-6 space-y-3"
@@ -2964,10 +2906,7 @@ export function GuidedPipelineSetupWizard({
                     title="Check approval status now"
                     className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white border border-indigo-200 text-xs font-medium text-indigo-800 hover:bg-indigo-50/60 transition-colors shrink-0 self-start cursor-pointer"
                   >
-                    <span
-                      className="w-2 h-2 rounded-full bg-indigo-600 animate-pulse"
-                      aria-hidden="true"
-                    />
+                    <StatusIndicator tone="active" visual="dot" />
                     <span>
                       {realtimeState === 'connected'
                         ? 'Listening for approval updates'
@@ -3114,15 +3053,16 @@ export function GuidedPipelineSetupWizard({
               </div>
             )}
 
-            {resumeSavedNotice && (
-              <div
-                role="status"
-                className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-700 flex flex-wrap items-center justify-between gap-2"
-              >
-                <span>
-                  Progress saved. Bookmark or copy this URL to resume Step 4 once peer approval
-                  completes.
-                </span>
+            <LiveStatusRegion
+              message={
+                resumeSavedNotice
+                  ? 'Progress saved. Bookmark or copy this URL to resume Step 4 once peer approval completes.'
+                  : null
+              }
+              tone="neutral"
+              icon={null}
+              className="rounded-lg px-4 py-3 text-xs font-normal"
+              actionSlot={
                 <OutlinedButton
                   size="sm"
                   onClick={() =>
@@ -3132,8 +3072,8 @@ export function GuidedPipelineSetupWizard({
                   <Copy className="h-3.5 w-3.5" aria-hidden="true" />
                   {handoffCopy.status === 'copied' ? 'Resume URL copied' : 'Copy resume URL'}
                 </OutlinedButton>
-              </div>
-            )}
+              }
+            />
           </div>
         )}
 

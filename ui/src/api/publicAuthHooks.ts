@@ -1,5 +1,6 @@
 import { useMutation, useQuery } from '@tanstack/react-query';
-import { apiCall } from './client';
+import { queryRetryDelay, shouldRetryQuery } from '../lib/queryRetry';
+import { apiCall, buildApiUrl } from './client';
 import type {
   AcceptInvitationRequest,
   ConfirmPasswordResetRequest,
@@ -8,11 +9,26 @@ import type {
   SignupRequest,
 } from './types';
 
+export function formatSsoSignInLabel(providerLabel?: string | null): string {
+  const trimmed = providerLabel?.trim();
+  return trimmed ? `Sign in with SSO (${trimmed})` : 'Sign in with SSO';
+}
+
+export function buildSsoAuthorizeUrl(returnTo?: string): string {
+  return buildApiUrl(
+    '/auth/oidc/authorize',
+    undefined,
+    returnTo ? { return_to: returnTo } : undefined,
+  );
+}
+
 export function useOidcStatus(enabled = true) {
   return useQuery({
     queryKey: ['auth', 'oidc', 'status'],
     enabled,
-    retry: false,
+    retry: shouldRetryQuery,
+    retryDelay: queryRetryDelay,
+    refetchOnWindowFocus: true,
     queryFn: ({ signal }) =>
       apiCall('get', '/auth/oidc/status', {
         signal,
@@ -35,7 +51,9 @@ export function useSignupStatus(enabled = true) {
   return useQuery({
     queryKey: ['auth', 'signup', 'status'],
     enabled,
-    retry: false,
+    retry: shouldRetryQuery,
+    retryDelay: queryRetryDelay,
+    refetchOnWindowFocus: true,
     queryFn: ({ signal }) =>
       apiCall('get', '/auth/signup/status', {
         signal,
@@ -54,10 +72,10 @@ export function useSignup() {
   });
 }
 
-export function useValidateInvitation(token: string) {
+export function useValidateInvitation(token: string, enabled = true) {
   return useQuery({
     queryKey: ['invitations', 'validate', token],
-    enabled: token.length > 0,
+    enabled: enabled && token.length > 0,
     queryFn: ({ signal }) =>
       apiCall('get', '/invitations/{token}', {
         path: { token },
@@ -101,10 +119,10 @@ export function useRequestPasswordReset() {
   });
 }
 
-export function useValidatePasswordReset(token: string) {
+export function useValidatePasswordReset(token: string, enabled = true) {
   return useQuery({
     queryKey: ['auth', 'password-reset', 'validate', token],
-    enabled: token.length > 0,
+    enabled: enabled && token.length > 0,
     queryFn: ({ signal }) =>
       apiCall('get', '/auth/password-reset/{token}', {
         path: { token },

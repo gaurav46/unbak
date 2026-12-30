@@ -343,21 +343,46 @@ export function PipelineExecutionLimitsSection({
           </label>
 
           <div className="sm:col-span-2 space-y-1.5">
-            {workerMemory.telemetryStatus === 'error' ? (
-              <div
-                id={memoryBudgetHintId}
-                role="status"
-                data-testid={`${idPrefix}-memory-ceiling-telemetry`}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-900 leading-snug"
-              >
-                <div className="flex items-start gap-2 min-w-0 flex-1">
+            <LiveStatusRegion
+              id={
+                workerMemory.telemetryStatus === 'error' ||
+                workerMemory.telemetryStatus === 'loading'
+                  ? memoryBudgetHintId
+                  : undefined
+              }
+              message={
+                workerMemory.telemetryStatus === 'error' ||
+                workerMemory.telemetryStatus === 'loading'
+                  ? workerMemory.telemetryLabel
+                  : null
+              }
+              tone={workerMemory.telemetryStatus === 'error' ? 'warning' : 'neutral'}
+              variant={workerMemory.telemetryStatus === 'error' ? 'banner' : 'inline'}
+              icon={
+                workerMemory.telemetryStatus === 'error' ? (
                   <TriangleExclamationPoint
                     className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600"
                     aria-hidden="true"
                   />
-                  <span>{workerMemory.telemetryLabel}</span>
-                </div>
-                {onRetryWorkerMemory && (
+                ) : null
+              }
+              bannerTestId={
+                workerMemory.telemetryStatus === 'error'
+                  ? `${idPrefix}-memory-ceiling-telemetry`
+                  : undefined
+              }
+              testId={
+                workerMemory.telemetryStatus === 'loading'
+                  ? `${idPrefix}-memory-ceiling-telemetry`
+                  : undefined
+              }
+              className={
+                workerMemory.telemetryStatus === 'error'
+                  ? 'rounded-md border-amber-300 px-2.5 py-2 text-[11px] font-normal text-amber-900 leading-snug'
+                  : 'text-[11px] text-slate-500'
+              }
+              actionSlot={
+                workerMemory.telemetryStatus === 'error' && onRetryWorkerMemory ? (
                   <OutlinedButton
                     tone="warning"
                     size="sm"
@@ -376,26 +401,19 @@ export function PipelineExecutionLimitsSection({
                     />
                     <span>{isRetryingWorkerMemory ? 'Retrying…' : 'Retry'}</span>
                   </OutlinedButton>
-                )}
-              </div>
-            ) : workerMemory.telemetryStatus === 'loading' ? (
-              <p
-                id={memoryBudgetHintId}
-                role="status"
-                data-testid={`${idPrefix}-memory-ceiling-telemetry`}
-                className="text-[11px] text-slate-500"
-              >
-                {workerMemory.telemetryLabel}
-              </p>
-            ) : (
-              <p
-                id={memoryBudgetHintId}
-                data-testid={`${idPrefix}-memory-ceiling-telemetry`}
-                className="text-[11px] text-slate-500"
-              >
-                {workerMemory.telemetryLabel}
-              </p>
-            )}
+                ) : undefined
+              }
+            />
+            {workerMemory.telemetryStatus !== 'error' &&
+              workerMemory.telemetryStatus !== 'loading' && (
+                <p
+                  id={memoryBudgetHintId}
+                  data-testid={`${idPrefix}-memory-ceiling-telemetry`}
+                  className="text-[11px] text-slate-500"
+                >
+                  {workerMemory.telemetryLabel}
+                </p>
+              )}
             <LiveStatusRegion
               id={memoryClampWarnId}
               message={clampWarningMessage}

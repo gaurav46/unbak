@@ -194,6 +194,17 @@ export const TablePreviewGrid = memo(function TablePreviewGrid({
               const hasWarnings = (colResult?.warnings.length ?? 0) > 0;
               const linkGroup =
                 col.action === 'fake' ? col.transform_params?.link_group?.trim() : undefined;
+              const trimmedOutputName = col.action !== 'drop' ? col.output_name?.trim() : undefined;
+              const outputAlias =
+                trimmedOutputName &&
+                trimmedOutputName.length > 0 &&
+                trimmedOutputName !== col.column
+                  ? trimmedOutputName
+                  : undefined;
+              const primaryColumnName = outputAlias ?? col.column;
+              const headerTitle = outputAlias
+                ? `${outputAlias} (source: ${col.column})`
+                : col.column;
 
               return (
                 <th
@@ -217,9 +228,9 @@ export const TablePreviewGrid = memo(function TablePreviewGrid({
                         className={`truncate font-mono text-xs font-semibold ${
                           isSelected ? 'text-indigo-900' : 'text-slate-900'
                         }`}
-                        title={col.column}
+                        title={headerTitle}
                       >
-                        {col.column}
+                        {primaryColumnName}
                       </span>
                       <span className="inline-flex shrink-0 items-center gap-1">
                         {hasWarnings && (
@@ -234,6 +245,14 @@ export const TablePreviewGrid = memo(function TablePreviewGrid({
                         />
                       </span>
                     </span>
+                    {outputAlias && (
+                      <span
+                        className="truncate font-mono text-[10px] font-normal text-slate-600"
+                        title={headerTitle}
+                      >
+                        from {col.column}
+                      </span>
+                    )}
                     <span className="flex flex-wrap items-center gap-1">
                       <span
                         className={`inline-flex items-center rounded border px-1.5 py-0.25 font-mono text-[10px] font-semibold ${actionBadgeTone(

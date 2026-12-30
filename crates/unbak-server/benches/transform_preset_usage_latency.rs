@@ -144,7 +144,7 @@ async fn seed_workspace(dense: bool) -> (Arc<InMemoryStore>, AuthUser, Vec<Uuid>
             let mut columns = Vec::with_capacity(COLS_PER_TABLE);
             for c_idx in 0..COLS_PER_TABLE {
                 let attach_preset = uses_preset && (c_idx == 1 || (dense && c_idx == 2));
-                let is_override = attach_preset && (t_idx % 4 == 0);
+                let is_override = attach_preset && t_idx.is_multiple_of(4);
                 columns.push(PolicyColumnRule {
                     column: format!("col_{c_idx:02}"),
                     output_name: None,

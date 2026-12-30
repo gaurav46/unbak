@@ -1094,8 +1094,8 @@ describe('policyJson and policyDiff with transform_params', () => {
     expect(parsePolicyImportJson(badScaleJson).ok).toBe(false);
   });
 
-  it('supports categorical, custom_categorical, and all 20 fake kinds', () => {
-    expect(FAKE_KINDS).toHaveLength(20);
+  it('supports categorical, custom_categorical, and all 22 fake kinds', () => {
+    expect(FAKE_KINDS).toHaveLength(22);
     expect(FAKE_KINDS).toContain('ssn');
     expect(FAKE_KINDS).toContain('credit_card');
     expect(FAKE_KINDS).toContain('ip_address');
@@ -1106,11 +1106,17 @@ describe('policyJson and policyDiff with transform_params', () => {
     expect(FAKE_KINDS).toContain('state');
     expect(FAKE_KINDS).toContain('zip');
     expect(FAKE_KINDS).toContain('country');
+    expect(FAKE_KINDS).toContain('iban');
+    expect(FAKE_KINDS).toContain('sin');
     expect(formatFakeKind('ssn')).toBe('SSN');
     expect(formatFakeKind('ip_address')).toBe('IP address');
     expect(formatFakeKind('url')).toBe('URL');
     expect(formatFakeKind('hostname')).toBe('Hostname');
     expect(formatFakeKind('mac_address')).toBe('MAC address');
+    expect(formatFakeKind('iban')).toBe('IBAN');
+    expect(formatFakeKind('sin')).toBe('SIN');
+    expect(isEmailFakeKind('iban')).toBe(false);
+    expect(isEmailFakeKind('sin')).toBe(false);
 
     expect(actionSupportsKeyName('categorical')).toBe(false);
     expect(actionSupportsKeyName('categorical', { consistent: true })).toBe(true);
@@ -2915,5 +2921,105 @@ describe('policyJson and policyDiff with transform_params', () => {
         'dbo.Patients.name',
       ),
     ).toMatch(/email_domain/i);
+  });
+
+  it('supports random_boolean labels, seeding, sanitizing, summarizing, diff formatting, and validation', () => {
+    expect(formatColumnActionLabel('random_boolean')).toBe('Random boolean');
+    expect(LEAF_COLUMN_ACTIONS).toContain('random_boolean');
+    expect(POLICY_COLUMN_ACTIONS).toContain('random_boolean');
+    expect(isLowerEnvLeafActionBlocked('random_boolean')).toBe(false);
+    expect(allowedLowerEnvLeafActions()).toContain('random_boolean');
+
+    expect(actionSupportsKeyName('random_boolean', null)).toBe(false);
+    expect(actionSupportsKeyName('random_boolean', { consistent: false })).toBe(false);
+    expect(actionSupportsKeyName('random_boolean', { consistent: true })).toBe(true);
+    expect(actionSupportsConsistentWith('random_boolean', null)).toBe(false);
+    expect(actionSupportsConsistentWith('random_boolean', { consistent: true })).toBe(true);
+
+    expect(seedTransformParamsForAction('random_boolean', null)).toEqual({
+      percent_true: 50,
+      preserve_nulls: true,
+    });
+
+    expect(
+      sanitizeTransformParamsForAction('random_boolean', {
+        percent_true: 30,
+        consistent: true,
+        consistent_with: '  patient_id  ',
+        preserve_nulls: false,
+        min: 1,
+        max: 10,
+      }),
+    ).toEqual({
+      percent_true: 30,
+      consistent: true,
+      consistent_with: 'patient_id',
+      preserve_nulls: false,
+    });
+
+    expect(
+      sanitizeTransformParamsForAction('random_boolean', {
+        percent_true: 25,
+        consistent: false,
+        consistent_with: 'patient_id',
+      }),
+    ).toEqual({
+      percent_true: 25,
+      consistent: false,
+    });
+
+    expect(
+      summarizeColumnParams({
+        column: 'is_vip_patient',
+        action: 'random_boolean',
+        transform_params: { percent_true: 30 },
+      }),
+    ).toBe('30% true');
+
+    expect(
+      summarizeColumnParams({
+        column: 'is_vip_patient',
+        action: 'random_boolean',
+        transform_params: { percent_true: 75, consistent: true, preserve_nulls: false },
+      }),
+    ).toBe('75% true, keyed · overwrite nulls');
+
+    expect(
+      formatTransformParamsForDiff({
+        percent_true: 30,
+        consistent: true,
+        preserve_nulls: false,
+      }),
+    ).toEqual(['consistent=true', 'preserve_nulls=false', 'percent_true=30']);
+
+    expect(
+      validateTransformParams(
+        'random_boolean',
+        'lower-env',
+        'phi.direct',
+        { percent_true: 30, preserve_nulls: true },
+        'dbo.Patients.is_vip_patient',
+      ),
+    ).toBeNull();
+
+    expect(
+      validateTransformParams(
+        'random_boolean',
+        'lower-env',
+        'phi.direct',
+        { percent_true: -1 },
+        'dbo.Patients.is_vip_patient',
+      ),
+    ).toMatch(/percent_true/i);
+
+    expect(
+      validateTransformParams(
+        'random_boolean',
+        'lower-env',
+        'phi.direct',
+        { percent_true: 100.5 },
+        'dbo.Patients.is_vip_patient',
+      ),
+    ).toMatch(/percent_true/i);
   });
 });

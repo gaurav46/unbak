@@ -15,11 +15,9 @@ function ConfirmListHarness() {
       <h2 ref={headingRef} tabIndex={-1}>
         Items
       </h2>
-      {status && (
-        <div ref={statusRef} tabIndex={-1} role="status">
-          {status}
-        </div>
-      )}
+      <div ref={statusRef} tabIndex={-1} role="status">
+        {status}
+      </div>
       {items.map((item) => (
         <div key={item} data-testid={`row-${item}`}>
           <span>{item}</span>
@@ -47,11 +45,9 @@ function DelayedUnmountControlledHarness() {
 
   return (
     <div>
-      {status && (
-        <div ref={statusRef} tabIndex={-1} role="status">
-          {status}
-        </div>
-      )}
+      <div ref={statusRef} tabIndex={-1} role="status">
+        {status}
+      </div>
       <button type="button">Other control</button>
       <button type="button" onClick={() => setMounted(false)}>
         Unmount row

@@ -181,7 +181,13 @@ fn build_encounters_batch(patients: &RecordBatch, meta: &TableMeta) -> RecordBat
         .map(|i| dobs.value(i) + 10_000 + i32::try_from(i * 7).expect("offset"))
         .collect();
     let visit_types: Vec<&str> = (0..n)
-        .map(|i| if i % 2 == 0 { "outpatient" } else { "lab" })
+        .map(|i| {
+            if i.is_multiple_of(2) {
+                "outpatient"
+            } else {
+                "lab"
+            }
+        })
         .collect();
 
     RecordBatch::try_new(

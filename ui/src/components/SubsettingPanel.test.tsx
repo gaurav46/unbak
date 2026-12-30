@@ -4391,4 +4391,47 @@ describe('SubsettingPanel', () => {
     expect(childSelect).toHaveAttribute('aria-invalid', 'true');
     expect(childSelect).toHaveFocus();
   });
+
+  it('omits aria-controls on Virtual foreign keys toggle when collapsed and links to the mounted container when expanded', async () => {
+    const user = userEvent.setup();
+    render(
+      <SubsettingPanel
+        tables={TABLES}
+        catalogTables={CATALOG}
+        subsetting={{
+          targets: [
+            {
+              target_schema: 'dbo',
+              target_table: 'Patients',
+              sample_percent: 10,
+              root_predicate: null,
+            },
+          ],
+          seed_ref: 'vfk-disclosure-aria',
+          lookup_mode: 'full',
+          cycle_break_edges: [],
+          virtual_foreign_keys: [],
+        }}
+        editable={true}
+        onChange={vi.fn()}
+      />,
+    );
+
+    const vfkToggle = screen.getByRole('button', { name: /virtual foreign keys \(0\)/i });
+    expect(vfkToggle).toHaveAttribute('aria-expanded', 'false');
+    expect(vfkToggle).not.toHaveAttribute('aria-controls');
+
+    await user.click(vfkToggle);
+    expect(vfkToggle).toHaveAttribute('aria-expanded', 'true');
+    const panelId = vfkToggle.getAttribute('aria-controls');
+    expect(panelId).toBeTruthy();
+    const panel = document.getElementById(panelId!);
+    expect(panel).toBeInTheDocument();
+    expect(panel).toHaveTextContent(/define logical relationships/i);
+
+    await user.click(vfkToggle);
+    expect(vfkToggle).toHaveAttribute('aria-expanded', 'false');
+    expect(vfkToggle).not.toHaveAttribute('aria-controls');
+    expect(document.getElementById(panelId!)).toBeNull();
+  });
 });

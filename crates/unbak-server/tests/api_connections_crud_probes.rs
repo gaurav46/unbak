@@ -4097,7 +4097,7 @@ async fn concurrent_probes_filter_unrelated_broadcast_wakeups() {
     for (idx, leased) in &leased_jobs {
         let worker_id = format!("worker-probe-{idx}");
         let job_id = leased.job.id;
-        if idx % 2 == 0 {
+        if idx.is_multiple_of(2) {
             let steps = vec![unbak_server::models::ProbeStepResult {
                 name: "Worker verification".to_owned(),
                 status: ProbeStepStatus::Pass,
@@ -4160,7 +4160,7 @@ async fn concurrent_probes_filter_unrelated_broadcast_wakeups() {
             .expect("missing response for leased job");
         let expected_worker = format!("worker-probe-{idx}");
         assert_eq!(resp.worker_id.as_deref(), Some(expected_worker.as_str()));
-        if idx % 2 == 0 {
+        if idx.is_multiple_of(2) {
             assert!(resp.ok, "expected even probe {idx} to succeed");
             assert_eq!(resp.status, ProbeStepStatus::Pass);
             assert!(

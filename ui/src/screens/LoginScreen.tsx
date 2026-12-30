@@ -17,8 +17,10 @@ import {
   TriangleExclamationPoint,
   UserPlus,
 } from 'lucide-react';
-import { buildApiUrl, errorMessage } from '../api/client';
+import { errorMessage } from '../api/client';
 import {
+  buildSsoAuthorizeUrl,
+  formatSsoSignInLabel,
   useOidcStatus,
   usePasswordResetStatus,
   useRequestPasswordReset,
@@ -43,8 +45,8 @@ import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { ThemeSwitcher } from '../components/ThemeSwitcher';
 import { useSession } from '../context/SessionContext';
 import { getUserPolicyDraftSummary, subscribePolicyDrafts } from '../lib/policyDraftStorage';
-import { serializeRoute } from '../lib/router';
-import { getScreenMeta, type ScreenId } from '../lib/screenMeta';
+import { serializeRoute, type AppRoute } from '../lib/router';
+import { getScreenMeta } from '../lib/screenMeta';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 import { MOCK_LOGIN_HINT } from '../mocks/loginHint';
 import { validateEmailAddress, validateUsername } from './user-management/rbacValidation';
@@ -65,14 +67,14 @@ function deriveUsernameFromEmail(email: string): string {
 }
 
 export interface LoginScreenProps {
-  /** Preserved destination screen to return to when the expired user signs back in. */
-  preservedScreen?: ScreenId | null;
+  /** Preserved destination route to return to when the expired user signs back in. */
+  preservedRoute?: AppRoute | null;
   /** Moves keyboard focus to the Sign in heading after programmatic navigation from a public auth route. */
   focusHeadingOnMount?: boolean;
 }
 
 export function LoginScreen({
-  preservedScreen = null,
+  preservedRoute = null,
   focusHeadingOnMount = false,
 }: LoginScreenProps) {
   const {
@@ -107,8 +109,6 @@ export function LoginScreen({
   const [signupSubmitError, setSignupSubmitError] = useState<string | null>(null);
   const [signupPending, setSignupPending] = useState(false);
 
-  useDocumentTitle(signupOpen ? 'Create account' : 'Sign in');
-
   const mainRef = useRef<HTMLElement | null>(null);
   const headingRef = useRef<HTMLHeadingElement | null>(null);
   const usernameInputRef = useRef<HTMLInputElement | null>(null);
@@ -119,41 +119,83 @@ export function LoginScreen({
   const forgotPasswordButtonRef = useRef<HTMLButtonElement | null>(null);
   const prevForgotPasswordOpenRef = useRef(forgotPasswordOpen);
   const prevSignupOpenRef = useRef(signupOpen);
+  const wasPqcOfflineRef = useRef(false);
 
+  const oidcStatusQuery = useOidcStatus();
+  const signupStatusQuery = useSignupStatus();
   const pqcStatus = usePqcKeyStatus({
     onRecovered: () => {
       setError(null);
       setSignupSubmitError(null);
+      if (wasPqcOfflineRef.current) {
+        wasPqcOfflineRef.current = false;
+        void oidcStatusQuery.refetch();
+        void signupStatusQuery.refetch();
+      }
     },
   });
-  const oidcStatusQuery = useOidcStatus();
-  const signupStatusQuery = useSignupStatus();
   const signupMutation = useSignup();
   const resetStatusQuery = usePasswordResetStatus(forgotPasswordOpen);
   const requestPasswordReset = useRequestPasswordReset();
 
+  useEffect(() => {
+    if (pqcStatus.isOffline) {
+      wasPqcOfflineRef.current = true;
+    }
+  }, [pqcStatus.isOffline]);
+
   const oidcStatus = oidcStatusQuery.data;
   const oidcEnabled = oidcStatus?.enabled ?? false;
   const requireSsoAuth = Boolean(oidcEnabled && oidcStatus?.require_sso_auth);
+  const isSignupView = signupOpen && !requireSsoAuth;
   const signupEnabled = !requireSsoAuth && signupStatusQuery.data?.enabled === true;
-  const ssoProviderLabel = oidcStatus?.provider_label?.trim() || null;
-  const ssoButtonLabel = ssoProviderLabel
-    ? `Sign in with SSO (${ssoProviderLabel})`
-    : 'Sign in with SSO';
+  const documentTitle =
+    forgotPasswordOpen && !requireSsoAuth
+      ? 'Reset password'
+      : signupOpen
+        ? 'Create account'
+        : 'Sign in';
+  useDocumentTitle(documentTitle);
+  const ssoButtonLabel = formatSsoSignInLabel(oidcStatus?.provider_label);
+
+  const authStatusError = oidcStatusQuery.isError
+    ? oidcStatusQuery.error
+    : signupStatusQuery.isError
+      ? signupStatusQuery.error
+      : null;
+  const showAuthStatusErrorBanner =
+    !pqcStatus.isOffline && (oidcStatusQuery.isError || signupStatusQuery.isError);
+  const authStatusErrorTitle =
+    oidcStatusQuery.isError && signupStatusQuery.isError
+      ? 'Unable to check sign-in options'
+      : oidcStatusQuery.isError
+        ? 'Unable to check SSO sign-in availability'
+        : 'Unable to check account registration availability';
+  const isRetryingAuthStatus =
+    (oidcStatusQuery.isError && oidcStatusQuery.isFetching) ||
+    (signupStatusQuery.isError && signupStatusQuery.isFetching);
+
+  const handleRetryAuthStatus = () => {
+    if (oidcStatusQuery.isError) {
+      void oidcStatusQuery.refetch();
+    }
+    if (signupStatusQuery.isError) {
+      void signupStatusQuery.refetch();
+    }
+  };
+
+  useDocumentTitle(isSignupView ? 'Create account' : 'Sign in');
+
+  const preservedScreen = preservedRoute?.screen ?? null;
 
   const handleSsoSignIn = () => {
     const preservedPath =
-      isInvoluntaryExpiry && preservedScreen
-        ? serializeRoute({ screen: preservedScreen, params: {} })
+      isInvoluntaryExpiry && preservedRoute
+        ? serializeRoute(preservedRoute)
         : window.location.pathname !== '/' && !window.location.pathname.startsWith('/auth/')
           ? `${window.location.pathname}${window.location.search}`
           : undefined;
-    const authorizeUrl = buildApiUrl(
-      '/auth/oidc/authorize',
-      undefined,
-      preservedPath ? { return_to: preservedPath } : undefined,
-    );
-    window.location.assign(authorizeUrl);
+    window.location.assign(buildSsoAuthorizeUrl(preservedPath));
   };
 
   const getDraftSnapshot = useCallback(
@@ -337,7 +379,7 @@ export function LoginScreen({
       <div className="absolute right-4 top-4">
         <ThemeSwitcher />
       </div>
-      <div className={`w-full space-y-4 ${signupOpen ? 'max-w-md' : 'max-w-sm'}`}>
+      <div className={`w-full space-y-4 ${isSignupView ? 'max-w-md' : 'max-w-sm'}`}>
         <div className="flex items-center gap-3">
           <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-primary-container text-on-primary-container">
             <Shield className="h-5 w-5" aria-hidden="true" />
@@ -350,28 +392,29 @@ export function LoginScreen({
               tabIndex={-1}
               className="focus-ring-visible rounded-sm"
             >
-              {signupOpen ? 'Create your unbak account' : 'Sign in to unbak'}
+              {isSignupView ? 'Create your unbak account' : 'Sign in to unbak'}
             </Heading>
             <p className="text-xs text-slate-500">Governance console</p>
           </div>
         </div>
 
         <PqcKeyStatusBanner
-          ariaLabel={signupOpen ? 'Registration security status' : 'Sign-in security status'}
+          ariaLabel={isSignupView ? 'Registration security status' : 'Sign-in security status'}
           webCryptoAvailable={pqcStatus.webCryptoAvailable}
           isError={pqcStatus.isOffline}
           error={pqcStatus.offlineError}
           isRetrying={pqcStatus.isRetrying}
           onRetry={() => void pqcStatus.handleRetry()}
           kemKey={pqcStatus.kemKey}
-          readyLabel={signupOpen ? 'Encrypted registration active' : 'Encrypted sign-in active'}
+          readyLabel={isSignupView ? 'Encrypted registration active' : 'Encrypted sign-in active'}
           loadingLabel={
-            signupOpen ? 'Preparing encrypted registration…' : 'Preparing encrypted sign-in…'
+            isSignupView ? 'Preparing encrypted registration…' : 'Preparing encrypted sign-in…'
           }
           showSecurityDetails
           detailsId="login-security-details"
+          hideWhenReady={requireSsoAuth}
           retryReturnFocusRef={
-            signupOpen
+            isSignupView
               ? signupDisplayNameRef
               : expiredUsername
                 ? passwordInputRef
@@ -379,6 +422,18 @@ export function LoginScreen({
           }
           retryFallbackRef={mainRef}
         />
+
+        {showAuthStatusErrorBanner && (
+          <QueryErrorBanner
+            error={authStatusError}
+            title={authStatusErrorTitle}
+            fallback="Cannot reach unbak-server to verify workspace sign-in options."
+            onRetry={handleRetryAuthStatus}
+            isRetrying={isRetryingAuthStatus}
+            returnFocusRef={headingRef}
+            compact
+          />
+        )}
 
         <LiveStatusRegion
           tone="warning"
@@ -389,7 +444,7 @@ export function LoginScreen({
             />
           }
           message={
-            sessionEndedReason && !signupOpen
+            sessionEndedReason && !isSignupView
               ? [
                   `Session expired. ${sessionEndedReason}`,
                   preservedScreenLabel
@@ -560,7 +615,7 @@ export function LoginScreen({
               <span>Back to sign in</span>
             </button>
           </section>
-        ) : signupOpen ? (
+        ) : isSignupView ? (
           <form
             noValidate
             onSubmit={(e) => void handleSignupSubmit(e)}
@@ -851,7 +906,7 @@ export function LoginScreen({
           </div>
         )}
 
-        {MOCK_LOGIN_HINT && !signupOpen && (
+        {MOCK_LOGIN_HINT && !isSignupView && (
           <p className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-600">
             {MOCK_LOGIN_HINT}
           </p>

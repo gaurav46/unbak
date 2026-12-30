@@ -1,6 +1,7 @@
 //! Control-plane metadata store contract ([`MetadataStore`]), governance validation helpers,
 //! DuckDB SQL view rendering, and configuration credential-leak guards.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -2770,6 +2771,10 @@ pub trait MetadataStore: Send + Sync {
     /// `used_by` references (never returns plaintext).
     async fn get_secret_metadata(&self, secret_id: Uuid) -> Result<Option<SecretRef>>;
 
+    /// Fetch a single envelope-encrypted secret reference by ID including `used_by` references
+    /// (never returns plaintext).
+    async fn get_secret(&self, secret_id: Uuid) -> Result<SecretRef>;
+
     /// Register or generate an envelope-encrypted secret (ADR 0008) and append an audit entry.
     async fn create_secret(&self, actor: &AuthUser, req: CreateSecretRequest) -> Result<SecretRef>;
 
@@ -3146,6 +3151,9 @@ pub trait MetadataStore: Send + Sync {
     /// List governance policies (active only by default; include archived when `include_archived` is `true`).
     async fn list_policies(&self, include_archived: bool) -> Result<Vec<Policy>>;
 
+    /// Fetch a single governance policy by ID.
+    async fn get_policy(&self, policy_id: Uuid) -> Result<Policy>;
+
     /// Create a policy header and append an audit entry.
     async fn create_policy(&self, actor: &AuthUser, req: CreatePolicyRequest) -> Result<Policy>;
 
@@ -3303,6 +3311,9 @@ pub trait MetadataStore: Send + Sync {
 
     /// List all pipelines.
     async fn list_pipelines(&self) -> Result<Vec<Pipeline>>;
+
+    /// Fetch a single pipeline by ID.
+    async fn get_pipeline(&self, pipeline_id: Uuid) -> Result<Pipeline>;
 
     /// List pipelines filtered by optional name substring, schedule status, tags, health status,
     /// source connection, and destination sink.
@@ -5602,6 +5613,7 @@ pub fn validate_transform_params(
         CustomCategorical,
         SequentialInteger,
         RandomNumber,
+        RandomBoolean,
         RandomTimestamp,
         Template,
         Algebraic,
@@ -5632,6 +5644,7 @@ pub fn validate_transform_params(
         ColumnAction::CustomCategorical => Some(ParamGroup::CustomCategorical),
         ColumnAction::SequentialInteger => Some(ParamGroup::SequentialInteger),
         ColumnAction::RandomNumber => Some(ParamGroup::RandomNumber),
+        ColumnAction::RandomBoolean => Some(ParamGroup::RandomBoolean),
         ColumnAction::RandomTimestamp => Some(ParamGroup::RandomTimestamp),
         ColumnAction::Template => Some(ParamGroup::Template),
         ColumnAction::Algebraic => Some(ParamGroup::Algebraic),
@@ -5660,7 +5673,7 @@ pub fn validate_transform_params(
         (false, false, true) => Some("email_domain"),
         (false, false, false) => None,
     };
-    let set_groups: [(ParamGroup, Option<&'static str>); 23] = [
+    let set_groups: [(ParamGroup, Option<&'static str>); 24] = [
         (
             ParamGroup::Redact,
             (params.mask_char.is_some() || params.keep_last.is_some())
@@ -5795,6 +5808,10 @@ pub fn validate_transform_params(
             (params.start_timestamp.is_some() || params.end_timestamp.is_some())
                 .then_some("start_timestamp/end_timestamp"),
         ),
+        (
+            ParamGroup::RandomBoolean,
+            params.percent_true.is_some().then_some("percent_true"),
+        ),
     ];
 
     let wrong_field = match allowed_group {
@@ -5834,6 +5851,7 @@ pub fn validate_transform_params(
                             | ParamGroup::Categorical
                             | ParamGroup::CustomCategorical
                             | ParamGroup::RandomNumber
+                            | ParamGroup::RandomBoolean
                             | ParamGroup::RandomTimestamp
                             | ParamGroup::Continuous
                             | ParamGroup::EventTimestamps
@@ -5850,6 +5868,7 @@ pub fn validate_transform_params(
                             | ParamGroup::Categorical
                             | ParamGroup::CustomCategorical
                             | ParamGroup::RandomNumber
+                            | ParamGroup::RandomBoolean
                             | ParamGroup::RandomTimestamp
                             | ParamGroup::DateShift
                             | ParamGroup::Fake
@@ -5867,6 +5886,7 @@ pub fn validate_transform_params(
                             | ParamGroup::Constant
                             | ParamGroup::SequentialInteger
                             | ParamGroup::RandomNumber
+                            | ParamGroup::RandomBoolean
                             | ParamGroup::RandomTimestamp
                             | ParamGroup::Template
                             | ParamGroup::Continuous
@@ -5908,6 +5928,16 @@ pub fn validate_transform_params(
                 max.get()
             )));
         }
+    }
+
+    if action == ColumnAction::RandomBoolean
+        && let Some(percent_true) = params.percent_true
+        && !(0.0..=100.0).contains(&percent_true.get())
+    {
+        return Err(ServerError::Validation(format!(
+            "{target_desc} `random_boolean` requires `percent_true` in 0.0..=100.0 (got {})",
+            percent_true.get()
+        )));
     }
 
     if action == ColumnAction::RandomTimestamp {
@@ -6007,6 +6037,7 @@ pub fn validate_transform_params(
                 | ColumnAction::Categorical
                 | ColumnAction::CustomCategorical
                 | ColumnAction::RandomNumber
+                | ColumnAction::RandomBoolean
                 | ColumnAction::RandomTimestamp
                 | ColumnAction::Continuous
                 | ColumnAction::EventTimestamps
@@ -6605,6 +6636,7 @@ const fn semi_structured_leaf_action(
         ColumnAction::CustomCategorical => SemiStructuredLeafAction::CustomCategorical,
         ColumnAction::SequentialInteger => SemiStructuredLeafAction::SequentialInteger,
         ColumnAction::RandomNumber => SemiStructuredLeafAction::RandomNumber,
+        ColumnAction::RandomBoolean => SemiStructuredLeafAction::RandomBoolean,
         ColumnAction::RandomTimestamp => SemiStructuredLeafAction::RandomTimestamp,
         ColumnAction::Template | ColumnAction::Algebraic | ColumnAction::CrossTableSum => {
             SemiStructuredLeafAction::Template
@@ -7654,6 +7686,49 @@ const REDACTED_ERROR_PLACEHOLDER: &str = "<redacted>";
 /// legacy opaque bearer issuance.
 const LEGACY_TOKEN_PREFIX: &str = "unbak_tok_";
 
+fn chain_cow<'a, F>(input: Cow<'a, str>, f: F) -> Cow<'a, str>
+where
+    F: for<'b> FnOnce(&'b str) -> Cow<'b, str>,
+{
+    match input {
+        Cow::Borrowed(s) => f(s),
+        Cow::Owned(s) => match f(&s) {
+            Cow::Borrowed(out) => {
+                if out.len() == s.len() && out.as_ptr() == s.as_ptr() {
+                    Cow::Owned(s)
+                } else {
+                    Cow::Owned(out.to_owned())
+                }
+            }
+            Cow::Owned(out) => Cow::Owned(out),
+        },
+    }
+}
+
+/// Core credential-scrubbing pipeline (passes 1–5): strips control characters, scrubs URI
+/// credentials/queries, unbak tokens, HTTP auth schemes, and credential key-value pairs.
+/// Returns `Cow::Borrowed` when no normalization or redaction occurs.
+fn scrub_credentials(raw: &str) -> Cow<'_, str> {
+    let normalized = strip_control_chars(raw);
+    if normalized.is_empty() {
+        return normalized;
+    }
+    let scrubbed_uris = chain_cow(normalized, scrub_uri_credentials);
+    let scrubbed_unbak = chain_cow(scrubbed_uris, scrub_unbak_tokens);
+    let scrubbed_auth = chain_cow(scrubbed_unbak, scrub_auth_schemes);
+    chain_cow(scrubbed_auth, scrub_credential_kv_pairs)
+}
+
+/// Sensitive data value redaction pipeline (passes 6–10): scrubs quoted SQL literals, emails,
+/// SSNs, card numbers, and phone numbers.
+fn scrub_pii_and_sql<'a>(input: Cow<'a, str>) -> Cow<'a, str> {
+    let scrubbed_sql = chain_cow(input, scrub_quoted_sql_literals);
+    let scrubbed_emails = chain_cow(scrubbed_sql, scrub_emails);
+    let scrubbed_ssns = chain_cow(scrubbed_emails, scrub_ssns);
+    let scrubbed_cards = chain_cow(scrubbed_ssns, scrub_card_numbers);
+    chain_cow(scrubbed_cards, scrub_phone_numbers)
+}
+
 /// Sanitize and length-bound an operator-visible error detail string before persistence
 /// (`docs/CODING_GUIDELINES.md` §1).
 ///
@@ -7669,12 +7744,11 @@ const LEGACY_TOKEN_PREFIX: &str = "unbak_tok_";
 /// - caps the output at [`MAX_ERROR_DETAIL_CHARS`] Unicode scalar values.
 #[must_use]
 pub fn sanitize_error_detail(raw: &str) -> String {
-    let normalized = strip_control_chars(raw);
-    let scrubbed_uris = scrub_uri_credentials(&normalized);
-    let scrubbed_unbak = scrub_unbak_tokens(&scrubbed_uris);
-    let scrubbed_auth = scrub_auth_schemes(&scrubbed_unbak);
-    let scrubbed_kv = scrub_credential_kv_pairs(&scrubbed_auth);
-    truncate_error_detail(&scrubbed_kv, MAX_ERROR_DETAIL_CHARS)
+    let scrubbed = scrub_credentials(raw);
+    chain_cow(scrubbed, |s| {
+        truncate_error_detail(s, MAX_ERROR_DETAIL_CHARS)
+    })
+    .into_owned()
 }
 
 /// Sanitize a diagnostic run log message by scrubbing control characters, URI credentials,
@@ -7682,12 +7756,11 @@ pub fn sanitize_error_detail(raw: &str) -> String {
 /// for authorized troubleshooting, capped at [`MAX_RUN_LOG_MESSAGE_CHARS`] Unicode scalar values.
 #[must_use]
 pub fn sanitize_diagnostic_run_log_message(raw: &str) -> String {
-    let normalized = strip_control_chars(raw);
-    let scrubbed_uris = scrub_uri_credentials(&normalized);
-    let scrubbed_unbak = scrub_unbak_tokens(&scrubbed_uris);
-    let scrubbed_auth = scrub_auth_schemes(&scrubbed_unbak);
-    let scrubbed_kv = scrub_credential_kv_pairs(&scrubbed_auth);
-    truncate_error_detail(&scrubbed_kv, MAX_RUN_LOG_MESSAGE_CHARS)
+    let scrubbed = scrub_credentials(raw);
+    chain_cow(scrubbed, |s| {
+        truncate_error_detail(s, MAX_RUN_LOG_MESSAGE_CHARS)
+    })
+    .into_owned()
 }
 
 /// Sanitize a structured run log message for the default redacted stream by running the full
@@ -7696,17 +7769,35 @@ pub fn sanitize_diagnostic_run_log_message(raw: &str) -> String {
 /// at [`MAX_RUN_LOG_MESSAGE_CHARS`] Unicode scalar values.
 #[must_use]
 pub fn sanitize_run_log_message(raw: &str) -> String {
-    let normalized = strip_control_chars(raw);
-    let scrubbed_uris = scrub_uri_credentials(&normalized);
-    let scrubbed_unbak = scrub_unbak_tokens(&scrubbed_uris);
-    let scrubbed_auth = scrub_auth_schemes(&scrubbed_unbak);
-    let scrubbed_kv = scrub_credential_kv_pairs(&scrubbed_auth);
-    let scrubbed_sql = scrub_quoted_sql_literals(&scrubbed_kv);
-    let scrubbed_emails = scrub_emails(&scrubbed_sql);
-    let scrubbed_ssns = scrub_ssns(&scrubbed_emails);
-    let scrubbed_cards = scrub_card_numbers(&scrubbed_ssns);
-    let scrubbed_phones = scrub_phone_numbers(&scrubbed_cards);
-    truncate_error_detail(&scrubbed_phones, MAX_RUN_LOG_MESSAGE_CHARS)
+    let scrubbed = scrub_credentials(raw);
+    let redacted = scrub_pii_and_sql(scrubbed);
+    chain_cow(redacted, |s| {
+        truncate_error_detail(s, MAX_RUN_LOG_MESSAGE_CHARS)
+    })
+    .into_owned()
+}
+
+/// Sanitize a structured run log message into the default redacted message and, when
+/// `capture_diagnostic` is `true`, an opt-in diagnostic message that shares the first 5
+/// credential-scrubbing passes instead of running them twice.
+///
+/// The diagnostic message is truncated at [`MAX_RUN_LOG_MESSAGE_CHARS`] from the
+/// credential-scrubbed intermediate string before PII and SQL literal redaction runs, matching
+/// [`sanitize_diagnostic_run_log_message`] byte for byte.
+#[must_use]
+pub fn sanitize_run_log_message_pair(
+    raw: &str,
+    capture_diagnostic: bool,
+) -> (String, Option<String>) {
+    let scrubbed = scrub_credentials(raw);
+    let diagnostic = capture_diagnostic
+        .then(|| truncate_error_detail(&scrubbed, MAX_RUN_LOG_MESSAGE_CHARS).into_owned());
+    let redacted = scrub_pii_and_sql(scrubbed);
+    let redacted = chain_cow(redacted, |s| {
+        truncate_error_detail(s, MAX_RUN_LOG_MESSAGE_CHARS)
+    })
+    .into_owned();
+    (redacted, diagnostic)
 }
 
 /// Sanitize an optional operator-supplied diagnostic reason by stripping control characters,
@@ -7714,28 +7805,31 @@ pub fn sanitize_run_log_message(raw: &str) -> String {
 /// Returns `None` if empty after trimming.
 #[must_use]
 pub fn sanitize_diagnostic_reason(raw: Option<&str>) -> Option<String> {
-    let normalized = strip_control_chars(raw?);
-    if normalized.is_empty() {
+    let scrubbed = scrub_credentials(raw?);
+    if scrubbed.is_empty() {
         return None;
     }
-    let scrubbed_uris = scrub_uri_credentials(&normalized);
-    let scrubbed_unbak = scrub_unbak_tokens(&scrubbed_uris);
-    let scrubbed_auth = scrub_auth_schemes(&scrubbed_unbak);
-    let scrubbed_kv = scrub_credential_kv_pairs(&scrubbed_auth);
-    Some(truncate_error_detail(
-        &scrubbed_kv,
-        MAX_DIAGNOSTIC_REASON_CHARS,
-    ))
+    Some(
+        chain_cow(scrubbed, |s| {
+            truncate_error_detail(s, MAX_DIAGNOSTIC_REASON_CHARS)
+        })
+        .into_owned(),
+    )
 }
 
 fn is_value_boundary_char(ch: Option<char>) -> bool {
     ch.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
 }
 
-fn scrub_quoted_sql_literals(input: &str) -> String {
+fn scrub_quoted_sql_literals(input: &str) -> Cow<'_, str> {
     let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0;
+    if !bytes.contains(&b'\'') {
+        return Cow::Borrowed(input);
+    }
+
+    let mut out: Option<String> = None;
+    let mut flushed = 0usize;
+    let mut i = 0usize;
 
     while i < bytes.len() {
         let is_unicode_prefix = (bytes[i] == b'N' || bytes[i] == b'n')
@@ -7776,21 +7870,25 @@ fn scrub_quoted_sql_literals(input: &str) -> String {
                 j += 1;
             }
             if let Some(end) = closed_end {
-                out.push_str(REDACTED_ERROR_PLACEHOLDER);
+                let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                buf.push_str(&input[flushed..i]);
+                buf.push_str(REDACTED_ERROR_PLACEHOLDER);
                 i = end;
+                flushed = end;
                 continue;
             }
         }
 
-        if let Some(ch) = input[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
+        i += 1;
     }
 
-    out
+    match out {
+        None => Cow::Borrowed(input),
+        Some(mut buf) => {
+            buf.push_str(&input[flushed..]);
+            Cow::Owned(buf)
+        }
+    }
 }
 
 fn is_email_local_byte(b: u8) -> bool {
@@ -7801,10 +7899,15 @@ fn is_email_domain_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')
 }
 
-fn scrub_emails(input: &str) -> String {
+fn scrub_emails(input: &str) -> Cow<'_, str> {
     let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut cursor = 0;
+    if !bytes.contains(&b'@') {
+        return Cow::Borrowed(input);
+    }
+
+    let mut out: Option<String> = None;
+    let mut flushed = 0usize;
+    let mut cursor = 0usize;
 
     while let Some(rel_at) = input[cursor..].find('@') {
         let at_pos = cursor + rel_at;
@@ -7841,33 +7944,43 @@ fn scrub_emails(input: &str) -> String {
                 .is_some_and(|tld| tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic()));
 
         if valid_local && valid_domain {
-            out.push_str(&input[cursor..local_start]);
-            out.push_str(REDACTED_ERROR_PLACEHOLDER);
+            let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+            buf.push_str(&input[flushed..local_start]);
+            buf.push_str(REDACTED_ERROR_PLACEHOLDER);
             cursor = domain_end;
+            flushed = domain_end;
         } else {
-            out.push_str(&input[cursor..=at_pos]);
             cursor = at_pos + 1;
         }
     }
 
-    out.push_str(&input[cursor..]);
-    out
+    match out {
+        None => Cow::Borrowed(input),
+        Some(mut buf) => {
+            buf.push_str(&input[flushed..]);
+            Cow::Owned(buf)
+        }
+    }
 }
 
-fn scrub_ssns(input: &str) -> String {
+fn scrub_ssns(input: &str) -> Cow<'_, str> {
     let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0;
+    if bytes.len() < 11 || !bytes.contains(&b'-') {
+        return Cow::Borrowed(input);
+    }
 
-    while i < bytes.len() {
-        if i + 11 <= bytes.len()
+    let mut out: Option<String> = None;
+    let mut flushed = 0usize;
+    let mut i = 0usize;
+
+    while i + 11 <= bytes.len() {
+        if bytes[i + 3] == b'-'
+            && bytes[i + 6] == b'-'
             && bytes[i].is_ascii_digit()
             && bytes[i + 1].is_ascii_digit()
             && bytes[i + 2].is_ascii_digit()
-            && bytes[i + 3] == b'-'
             && bytes[i + 4].is_ascii_digit()
             && bytes[i + 5].is_ascii_digit()
-            && bytes[i + 6] == b'-'
             && bytes[i + 7].is_ascii_digit()
             && bytes[i + 8].is_ascii_digit()
             && bytes[i + 9].is_ascii_digit()
@@ -7880,20 +7993,24 @@ fn scrub_ssns(input: &str) -> String {
                 && is_value_boundary_char(next)
                 && next != Some('.')
             {
-                out.push_str(REDACTED_ERROR_PLACEHOLDER);
+                let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                buf.push_str(&input[flushed..i]);
+                buf.push_str(REDACTED_ERROR_PLACEHOLDER);
                 i += 11;
+                flushed = i;
                 continue;
             }
         }
-        if let Some(ch) = input[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
+        i += 1;
     }
 
-    out
+    match out {
+        None => Cow::Borrowed(input),
+        Some(mut buf) => {
+            buf.push_str(&input[flushed..]);
+            Cow::Owned(buf)
+        }
+    }
 }
 
 fn passes_luhn(digits: &[u8]) -> bool {
@@ -7913,64 +8030,87 @@ fn passes_luhn(digits: &[u8]) -> bool {
     sum.is_multiple_of(10)
 }
 
-fn scrub_card_numbers(input: &str) -> String {
+fn scrub_card_numbers(input: &str) -> Cow<'_, str> {
     let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0;
-
-    while i < bytes.len() {
-        let prev = input[..i].chars().next_back();
-        if bytes[i].is_ascii_digit() && is_value_boundary_char(prev) && prev != Some('.') {
-            let mut j = i;
-            let mut digits = Vec::with_capacity(20);
-            let mut groups = Vec::with_capacity(6);
-            let mut current_group = 0usize;
-            let mut last_was_sep = false;
-
-            while j < bytes.len() && digits.len() <= 20 {
-                if bytes[j].is_ascii_digit() {
-                    digits.push(bytes[j] - b'0');
-                    current_group += 1;
-                    last_was_sep = false;
-                    j += 1;
-                } else if (bytes[j] == b'-' || bytes[j] == b' ')
-                    && !last_was_sep
-                    && j + 1 < bytes.len()
-                    && bytes[j + 1].is_ascii_digit()
-                {
-                    groups.push(current_group);
-                    current_group = 0;
-                    last_was_sep = true;
-                    j += 1;
-                } else {
-                    break;
-                }
-            }
-            if current_group > 0 {
-                groups.push(current_group);
-            }
-
-            let next = input[j..].chars().next();
-            let valid_end = is_value_boundary_char(next) && next != Some('.');
-            let is_card_len = (13..=19).contains(&digits.len());
-            let is_four_by_four = groups.as_slice() == [4, 4, 4, 4];
-
-            if valid_end && is_card_len && (passes_luhn(&digits) || is_four_by_four) {
-                out.push_str(REDACTED_ERROR_PLACEHOLDER);
-                i = j;
-                continue;
-            }
-        }
-
-        if let Some(ch) = input[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
+    if bytes.len() < 13 || !bytes.iter().any(u8::is_ascii_digit) {
+        return Cow::Borrowed(input);
     }
 
-    out
+    let mut out: Option<String> = None;
+    let mut flushed = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let prev = input[..i].chars().next_back();
+            if is_value_boundary_char(prev) && prev != Some('.') {
+                let mut j = i;
+                let mut digits = [0u8; 21];
+                let mut digit_len = 0usize;
+                let mut groups = [0usize; 5];
+                let mut group_len = 0usize;
+                let mut current_group = 0usize;
+                let mut last_was_sep = false;
+
+                while j < bytes.len() && digit_len <= 20 {
+                    if bytes[j].is_ascii_digit() {
+                        digits[digit_len] = bytes[j] - b'0';
+                        digit_len += 1;
+                        current_group += 1;
+                        last_was_sep = false;
+                        j += 1;
+                    } else if (bytes[j] == b'-' || bytes[j] == b' ')
+                        && !last_was_sep
+                        && j + 1 < bytes.len()
+                        && bytes[j + 1].is_ascii_digit()
+                    {
+                        if group_len < groups.len() {
+                            groups[group_len] = current_group;
+                        }
+                        group_len += 1;
+                        current_group = 0;
+                        last_was_sep = true;
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if current_group > 0 {
+                    if group_len < groups.len() {
+                        groups[group_len] = current_group;
+                    }
+                    group_len += 1;
+                }
+
+                let next = input[j..].chars().next();
+                let valid_end = is_value_boundary_char(next) && next != Some('.');
+                let is_card_len = (13..=19).contains(&digit_len);
+                let is_four_by_four = group_len == 4 && groups[..4] == [4, 4, 4, 4];
+
+                if valid_end
+                    && is_card_len
+                    && (passes_luhn(&digits[..digit_len]) || is_four_by_four)
+                {
+                    let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                    buf.push_str(&input[flushed..i]);
+                    buf.push_str(REDACTED_ERROR_PLACEHOLDER);
+                    i = j;
+                    flushed = j;
+                    continue;
+                }
+            }
+        }
+
+        i += 1;
+    }
+
+    match out {
+        None => Cow::Borrowed(input),
+        Some(mut buf) => {
+            buf.push_str(&input[flushed..]);
+            Cow::Owned(buf)
+        }
+    }
 }
 
 fn match_phone_at(input: &str, start: usize) -> Option<usize> {
@@ -8056,25 +8196,38 @@ fn match_phone_at(input: &str, start: usize) -> Option<usize> {
     None
 }
 
-fn scrub_phone_numbers(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0;
-
-    while i < input.len() {
-        if let Some(end) = match_phone_at(input, i) {
-            out.push_str(REDACTED_ERROR_PLACEHOLDER);
-            i = end;
-            continue;
-        }
-        if let Some(ch) = input[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
+fn scrub_phone_numbers(input: &str) -> Cow<'_, str> {
+    let bytes = input.as_bytes();
+    if bytes.len() < 12 {
+        return Cow::Borrowed(input);
     }
 
-    out
+    let mut out: Option<String> = None;
+    let mut flushed = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if (b.is_ascii_digit() || b == b'(' || b == b'+')
+            && let Some(end) = match_phone_at(input, i)
+        {
+            let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+            buf.push_str(&input[flushed..i]);
+            buf.push_str(REDACTED_ERROR_PLACEHOLDER);
+            i = end;
+            flushed = end;
+            continue;
+        }
+        i += 1;
+    }
+
+    match out {
+        None => Cow::Borrowed(input),
+        Some(mut buf) => {
+            buf.push_str(&input[flushed..]);
+            Cow::Owned(buf)
+        }
+    }
 }
 
 /// Sanitize a structured run log stage label by stripping control characters, defaulting empty
@@ -8085,7 +8238,10 @@ pub fn sanitize_run_log_stage(raw: &str) -> String {
     if normalized.is_empty() {
         return "execute".to_owned();
     }
-    truncate_error_detail(&normalized, MAX_RUN_LOG_STAGE_CHARS)
+    chain_cow(normalized, |s| {
+        truncate_error_detail(s, MAX_RUN_LOG_STAGE_CHARS)
+    })
+    .into_owned()
 }
 
 /// Sanitize arbitrary diagnostic text (such as a webhook response body snippet or redacted
@@ -8093,12 +8249,23 @@ pub fn sanitize_run_log_stage(raw: &str) -> String {
 /// and truncating safely at a UTF-8 character boundary to at most `max_bytes` bytes.
 #[must_use]
 pub fn sanitize_text_bounded_bytes(raw: &str, max_bytes: usize) -> String {
-    let normalized = strip_control_chars(raw);
-    let scrubbed_uris = scrub_uri_credentials(&normalized);
-    let scrubbed_unbak = scrub_unbak_tokens(&scrubbed_uris);
-    let scrubbed_auth = scrub_auth_schemes(&scrubbed_unbak);
-    let scrubbed_kv = scrub_credential_kv_pairs(&scrubbed_auth);
-    truncate_utf8_bytes(&scrubbed_kv, max_bytes)
+    let scrubbed = scrub_credentials(raw);
+    chain_cow(scrubbed, |s| truncate_utf8_bytes_cow(s, max_bytes)).into_owned()
+}
+
+fn truncate_utf8_bytes_cow(s: &str, max_bytes: usize) -> Cow<'_, str> {
+    if s.len() <= max_bytes {
+        return Cow::Borrowed(s);
+    }
+    if max_bytes < 3 {
+        let end = s.floor_char_boundary(max_bytes);
+        return Cow::Borrowed(s.get(..end).unwrap_or(""));
+    }
+    let end = s.floor_char_boundary(max_bytes - 3);
+    let mut out = String::with_capacity(end + 3);
+    out.push_str(s.get(..end).unwrap_or(""));
+    out.push_str("...");
+    Cow::Owned(out)
 }
 
 /// Truncate `s` to at most `max_bytes` UTF-8 bytes without splitting a multi-byte character.
@@ -8106,24 +8273,56 @@ pub fn sanitize_text_bounded_bytes(raw: &str, max_bytes: usize) -> String {
 /// When truncation occurs and `max_bytes >= 3`, appends `"..."` within the `max_bytes` budget.
 #[must_use]
 pub fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_owned();
-    }
-    if max_bytes < 3 {
-        let end = s.floor_char_boundary(max_bytes);
-        return s.get(..end).unwrap_or("").to_owned();
-    }
-    let end = s.floor_char_boundary(max_bytes - 3);
-    let mut out = String::with_capacity(end + 3);
-    out.push_str(s.get(..end).unwrap_or(""));
-    out.push_str("...");
-    out
+    truncate_utf8_bytes_cow(s, max_bytes).into_owned()
 }
 
-fn strip_control_chars(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
+fn strip_control_chars(raw: &str) -> Cow<'_, str> {
+    let trimmed = raw.trim();
+    let is_clean = if trimmed.is_ascii() {
+        let mut prev_space = false;
+        let mut clean = true;
+        for &b in trimmed.as_bytes() {
+            if b == b' ' {
+                if prev_space {
+                    clean = false;
+                    break;
+                }
+                prev_space = true;
+            } else if b < 0x20 || b == 0x7F {
+                clean = false;
+                break;
+            } else {
+                prev_space = false;
+            }
+        }
+        clean
+    } else {
+        let mut prev_space = false;
+        let mut clean = true;
+        for ch in trimmed.chars() {
+            if ch == ' ' {
+                if prev_space {
+                    clean = false;
+                    break;
+                }
+                prev_space = true;
+            } else if matches!(ch, '\r' | '\n' | '\t') || ch.is_control() {
+                clean = false;
+                break;
+            } else {
+                prev_space = false;
+            }
+        }
+        clean
+    };
+
+    if is_clean {
+        return Cow::Borrowed(trimmed);
+    }
+
+    let mut out = String::with_capacity(trimmed.len());
     let mut prev_space = false;
-    for ch in raw.chars() {
+    for ch in trimmed.chars() {
         if matches!(ch, '\r' | '\n' | '\t' | ' ') {
             if !prev_space {
                 out.push(' ');
@@ -8136,7 +8335,13 @@ fn strip_control_chars(raw: &str) -> String {
             prev_space = false;
         }
     }
-    out.trim().to_owned()
+    let trimmed_end = out.trim_end().len();
+    out.truncate(trimmed_end);
+    let leading_ws = out.len() - out.trim_start().len();
+    if leading_ws > 0 {
+        out.drain(..leading_ws);
+    }
+    Cow::Owned(out)
 }
 
 fn is_uri_scheme_char(b: u8) -> bool {
@@ -8155,9 +8360,14 @@ fn is_uri_tail_delimiter(ch: char) -> bool {
     ch.is_whitespace() || matches!(ch, '"' | '\'' | ')' | ']' | '}' | '>' | ',' | ';' | '`')
 }
 
-fn scrub_uri_credentials(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut cursor = 0;
+fn scrub_uri_credentials(input: &str) -> Cow<'_, str> {
+    if !input.contains("://") {
+        return Cow::Borrowed(input);
+    }
+
+    let mut out: Option<String> = None;
+    let mut flushed = 0usize;
+    let mut cursor = 0usize;
 
     while let Some(rel) = input[cursor..].find("://") {
         let sep_idx = cursor + rel;
@@ -8176,7 +8386,6 @@ fn scrub_uri_credentials(input: &str) -> String {
 
         let after_sep = sep_idx + 3;
         if !valid_scheme {
-            out.push_str(&input[cursor..after_sep]);
             cursor = after_sep;
             continue;
         }
@@ -8186,14 +8395,12 @@ fn scrub_uri_credentials(input: &str) -> String {
         let authority = &rest[..auth_len];
 
         if let Some(at_rel) = authority.rfind('@') {
-            out.push_str(&input[cursor..after_sep]);
-            out.push_str(REDACTED_ERROR_PLACEHOLDER);
-            out.push_str(&authority[at_rel..]);
-            cursor = after_sep + auth_len;
-        } else {
-            out.push_str(&input[cursor..after_sep + auth_len]);
-            cursor = after_sep + auth_len;
+            let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+            buf.push_str(&input[flushed..after_sep]);
+            buf.push_str(REDACTED_ERROR_PLACEHOLDER);
+            flushed = after_sep + at_rel;
         }
+        cursor = after_sep + auth_len;
 
         let tail = &input[cursor..];
         let tail_end = tail.find(is_uri_tail_delimiter).unwrap_or(tail.len());
@@ -8202,19 +8409,26 @@ fn scrub_uri_credentials(input: &str) -> String {
             let frag_start = uri_tail.find('#').unwrap_or(uri_tail.len());
             let before_frag = &uri_tail[..frag_start];
             if let Some((prefix, query_val)) = before_frag.split_once('?') {
-                out.push_str(prefix);
-                out.push('?');
                 if !query_val.is_empty() {
-                    out.push_str(REDACTED_ERROR_PLACEHOLDER);
+                    let query_start = cursor + prefix.len() + 1;
+                    let query_end = cursor + frag_start;
+                    let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                    buf.push_str(&input[flushed..query_start]);
+                    buf.push_str(REDACTED_ERROR_PLACEHOLDER);
+                    flushed = query_end;
                 }
-                out.push_str(&uri_tail[frag_start..]);
                 cursor += tail_end;
             }
         }
     }
 
-    out.push_str(&input[cursor..]);
-    out
+    match out {
+        None => Cow::Borrowed(input),
+        Some(mut buf) => {
+            buf.push_str(&input[flushed..]);
+            Cow::Owned(buf)
+        }
+    }
 }
 
 fn is_token_delimiter(ch: char) -> bool {
@@ -8228,94 +8442,148 @@ fn starts_with_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
-fn scrub_unbak_tokens(input: &str) -> String {
+fn scrub_unbak_tokens(input: &str) -> Cow<'_, str> {
+    const MIN_PREFIX_LEN: usize = 10;
+    let bytes = input.as_bytes();
+    if bytes.len() < MIN_PREFIX_LEN {
+        return Cow::Borrowed(input);
+    }
+
     let prefixes = [LEGACY_TOKEN_PREFIX, crate::auth::PQC_TOKEN_PREFIX];
-    let mut out = String::with_capacity(input.len());
-    let mut iter = input.char_indices().peekable();
+    let mut out: Option<String> = None;
+    let mut flushed = 0usize;
+    let mut i = 0usize;
 
-    while let Some((idx, ch)) = iter.next() {
-        let rest = &input[idx..];
-        if prefixes
+    while i + MIN_PREFIX_LEN <= bytes.len() {
+        if matches!(bytes[i], b'u' | b'U') {
+            let rest = &input[i..];
+            if prefixes
+                .iter()
+                .any(|p| starts_with_ignore_ascii_case(rest, p))
+            {
+                let end = i + rest.find(is_token_delimiter).unwrap_or(rest.len());
+                let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                buf.push_str(&input[flushed..i]);
+                buf.push_str(REDACTED_ERROR_PLACEHOLDER);
+                i = end;
+                flushed = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    match out {
+        None => Cow::Borrowed(input),
+        Some(mut buf) => {
+            buf.push_str(&input[flushed..]);
+            Cow::Owned(buf)
+        }
+    }
+}
+
+fn scrub_auth_schemes(input: &str) -> Cow<'_, str> {
+    let bytes = input.as_bytes();
+    if bytes.len() < 7 {
+        return Cow::Borrowed(input);
+    }
+
+    let mut out: Option<String> = None;
+    let mut flushed = 0usize;
+    let mut cursor = 0usize;
+
+    while cursor < bytes.len() {
+        if matches!(bytes[cursor], b'b' | b'B') {
+            let at_boundary = cursor == 0
+                || !(bytes[cursor - 1].is_ascii_alphanumeric() || bytes[cursor - 1] == b'_');
+            if at_boundary {
+                let rest = &input[cursor..];
+                let matched_scheme = ["bearer", "basic"]
+                    .into_iter()
+                    .find(|scheme| starts_with_ignore_ascii_case(rest, scheme));
+
+                if let Some(scheme) = matched_scheme {
+                    let after_scheme = &rest[scheme.len()..];
+                    let mut sep_len = 0;
+                    let mut saw_sep = false;
+                    for &b in after_scheme.as_bytes() {
+                        if b == b' ' || (!saw_sep && matches!(b, b':' | b'=')) {
+                            sep_len += 1;
+                            saw_sep = true;
+                        } else {
+                            break;
+                        }
+                    }
+                    if saw_sep {
+                        let value_rest = &after_scheme[sep_len..];
+                        let val_len = value_rest
+                            .find(is_token_delimiter)
+                            .unwrap_or(value_rest.len());
+                        if val_len > 0 {
+                            let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                            buf.push_str(&input[flushed..cursor + scheme.len() + sep_len]);
+                            buf.push_str(REDACTED_ERROR_PLACEHOLDER);
+                            cursor += scheme.len() + sep_len + val_len;
+                            flushed = cursor;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        cursor += 1;
+    }
+
+    match out {
+        None => Cow::Borrowed(input),
+        Some(mut buf) => {
+            buf.push_str(&input[flushed..]);
+            Cow::Owned(buf)
+        }
+    }
+}
+
+fn is_ident_key_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+}
+
+#[inline]
+fn normalize_key_byte(b: u8) -> u8 {
+    if b == b'-' {
+        b'_'
+    } else {
+        b.to_ascii_lowercase()
+    }
+}
+
+fn normalized_key_eq(key: &[u8], target: &[u8]) -> bool {
+    key.len() == target.len()
+        && key
             .iter()
-            .any(|p| starts_with_ignore_ascii_case(rest, p))
-        {
-            out.push_str(REDACTED_ERROR_PLACEHOLDER);
-            while let Some(&(_, next_ch)) = iter.peek() {
-                if is_token_delimiter(next_ch) {
-                    break;
-                }
-                iter.next();
-            }
-        } else {
-            out.push(ch);
-        }
+            .zip(target.iter())
+            .all(|(&k, &t)| normalize_key_byte(k) == t)
+}
+
+fn normalized_key_contains(key: &[u8], needle: &[u8]) -> bool {
+    if needle.len() > key.len() {
+        return false;
     }
-
-    out
+    key.windows(needle.len()).any(|win| {
+        win.iter()
+            .zip(needle.iter())
+            .all(|(&k, &n)| normalize_key_byte(k) == n)
+    })
 }
 
-fn is_word_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || ch == '_'
-}
-
-fn scrub_auth_schemes(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut cursor = 0;
-
-    while cursor < input.len() {
-        let rest = &input[cursor..];
-        let at_boundary = input[..cursor]
-            .chars()
-            .next_back()
-            .is_none_or(|prev| !is_word_char(prev));
-
-        let matched_scheme = if at_boundary {
-            ["bearer", "basic"]
-                .into_iter()
-                .find(|scheme| starts_with_ignore_ascii_case(rest, scheme))
-        } else {
-            None
-        };
-
-        if let Some(scheme) = matched_scheme {
-            let after_scheme = &rest[scheme.len()..];
-            let mut sep_len = 0;
-            let mut saw_sep = false;
-            for ch in after_scheme.chars() {
-                if ch == ' ' || (!saw_sep && matches!(ch, ':' | '=')) {
-                    sep_len += ch.len_utf8();
-                    saw_sep = true;
-                } else {
-                    break;
-                }
-            }
-            if saw_sep {
-                let value_rest = &after_scheme[sep_len..];
-                let val_len = value_rest
-                    .find(is_token_delimiter)
-                    .unwrap_or(value_rest.len());
-                if val_len > 0 {
-                    out.push_str(&rest[..scheme.len() + sep_len]);
-                    out.push_str(REDACTED_ERROR_PLACEHOLDER);
-                    cursor += scheme.len() + sep_len + val_len;
-                    continue;
-                }
-            }
-        }
-
-        if let Some(ch) = rest.chars().next() {
-            out.push(ch);
-            cursor += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-
-    out
-}
-
-fn is_ident_key_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-')
+fn is_forbidden_credential_key(key: &str) -> bool {
+    let kb = key.as_bytes();
+    FORBIDDEN_CONFIG_CREDENTIAL_TOKENS
+        .iter()
+        .any(|tok| normalized_key_contains(kb, tok.as_bytes()))
+        || normalized_key_eq(kb, b"sig")
+        || normalized_key_eq(kb, b"signature")
+        || normalized_key_eq(kb, b"x_amz_signature")
+        || normalized_key_eq(kb, b"x_amz_credential")
 }
 
 fn consume_quoted_value(s: &str, quote: char) -> usize {
@@ -8338,122 +8606,118 @@ fn consume_quoted_value(s: &str, quote: char) -> usize {
     s.len()
 }
 
-fn scrub_credential_kv_pairs(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut cursor = 0;
+fn scrub_credential_kv_pairs(input: &str) -> Cow<'_, str> {
+    let bytes = input.as_bytes();
+    if !bytes.contains(&b'=') && !bytes.contains(&b':') {
+        return Cow::Borrowed(input);
+    }
 
-    while cursor < input.len() {
-        let rest = &input[cursor..];
-        let at_boundary = input[..cursor]
-            .chars()
-            .next_back()
-            .is_none_or(|prev| !is_ident_key_char(prev));
+    let mut out: Option<String> = None;
+    let mut flushed = 0usize;
+    let mut cursor = 0usize;
 
-        if at_boundary {
-            let opening_quote = rest.chars().next().filter(|&c| c == '"' || c == '\'');
-            let key_offset = opening_quote.map_or(0, char::len_utf8);
-            let key_slice = &rest[key_offset..];
-            let key_len = key_slice
-                .find(|c: char| !is_ident_key_char(c))
-                .unwrap_or(key_slice.len());
+    while cursor < bytes.len() {
+        let cur = bytes[cursor];
+        let is_quote = matches!(cur, b'"' | b'\'');
+        if is_quote || is_ident_key_byte(cur) {
+            let at_boundary = cursor == 0 || !is_ident_key_byte(bytes[cursor - 1]);
+            if at_boundary {
+                let opening_quote = if is_quote { Some(cur) } else { None };
+                let key_offset = usize::from(is_quote);
+                let key_start = cursor + key_offset;
+                let mut key_end = key_start;
+                while key_end < bytes.len() && is_ident_key_byte(bytes[key_end]) {
+                    key_end += 1;
+                }
+                let key_len = key_end - key_start;
 
-            if key_len > 0 {
-                let key = &key_slice[..key_len];
-                let after_key = &key_slice[key_len..];
-                let closing_quote_len = match opening_quote {
-                    Some(q) if after_key.starts_with(q) => q.len_utf8(),
-                    Some(_) => 0,
-                    None => 0,
-                };
-                let quote_matched = opening_quote.is_none() || closing_quote_len > 0;
+                if key_len > 0 {
+                    let closing_quote_len = match opening_quote {
+                        Some(q) if bytes.get(key_end) == Some(&q) => 1,
+                        Some(_) | None => 0,
+                    };
+                    let quote_matched = opening_quote.is_none() || closing_quote_len > 0;
 
-                if quote_matched {
-                    let normalized = key.to_ascii_lowercase().replace('-', "_");
-                    let is_forbidden = FORBIDDEN_CONFIG_CREDENTIAL_TOKENS
-                        .iter()
-                        .any(|tok| normalized.contains(tok))
-                        || matches!(
-                            normalized.as_str(),
-                            "sig" | "signature" | "x_amz_signature" | "x_amz_credential"
-                        );
+                    if quote_matched {
+                        let mut pos = key_end + closing_quote_len;
+                        while pos < bytes.len() && bytes[pos] == b' ' {
+                            pos += 1;
+                        }
+                        if matches!(bytes.get(pos), Some(b'=' | b':')) {
+                            let key = &input[key_start..key_end];
+                            if is_forbidden_credential_key(key) {
+                                pos += 1; // skip delimiter
+                                while pos < bytes.len() && bytes[pos] == b' ' {
+                                    pos += 1;
+                                }
+                                let header_end = pos;
+                                let val_rest = &input[header_end..];
 
-                    if is_forbidden {
-                        let after_key_token = &after_key[closing_quote_len..];
-                        let pre_delim_ws = after_key_token
-                            .find(|c: char| c != ' ')
-                            .unwrap_or(after_key_token.len());
-                        let at_delim = &after_key_token[pre_delim_ws..];
+                                if let Some(val_quote) =
+                                    val_rest.chars().next().filter(|&c| c == '"' || c == '\'')
+                                {
+                                    let val_len = consume_quoted_value(val_rest, val_quote);
+                                    let buf = out
+                                        .get_or_insert_with(|| String::with_capacity(input.len()));
+                                    buf.push_str(&input[flushed..header_end]);
+                                    buf.push(val_quote);
+                                    buf.push_str(REDACTED_ERROR_PLACEHOLDER);
+                                    buf.push(val_quote);
+                                    cursor = header_end + val_len;
+                                    flushed = cursor;
+                                    continue;
+                                }
 
-                        if let Some(delim) =
-                            at_delim.chars().next().filter(|&c| c == '=' || c == ':')
-                        {
-                            let after_delim = &at_delim[delim.len_utf8()..];
-                            let post_delim_ws = after_delim
-                                .find(|c: char| c != ' ')
-                                .unwrap_or(after_delim.len());
-                            let val_rest = &after_delim[post_delim_ws..];
-                            let header_len = key_offset
-                                + key_len
-                                + closing_quote_len
-                                + pre_delim_ws
-                                + delim.len_utf8()
-                                + post_delim_ws;
-
-                            if let Some(val_quote) =
-                                val_rest.chars().next().filter(|&c| c == '"' || c == '\'')
-                            {
-                                let val_len = consume_quoted_value(val_rest, val_quote);
-                                out.push_str(&rest[..header_len]);
-                                out.push(val_quote);
-                                out.push_str(REDACTED_ERROR_PLACEHOLDER);
-                                out.push(val_quote);
-                                cursor += header_len + val_len;
-                                continue;
-                            }
-
-                            let val_len =
-                                val_rest.find(is_token_delimiter).unwrap_or(val_rest.len());
-                            if val_len > 0 {
-                                out.push_str(&rest[..header_len]);
-                                out.push_str(REDACTED_ERROR_PLACEHOLDER);
-                                cursor += header_len + val_len;
-                                continue;
+                                let val_len =
+                                    val_rest.find(is_token_delimiter).unwrap_or(val_rest.len());
+                                if val_len > 0 {
+                                    let buf = out
+                                        .get_or_insert_with(|| String::with_capacity(input.len()));
+                                    buf.push_str(&input[flushed..header_end]);
+                                    buf.push_str(REDACTED_ERROR_PLACEHOLDER);
+                                    cursor = header_end + val_len;
+                                    flushed = cursor;
+                                    continue;
+                                }
                             }
                         }
                     }
                 }
             }
         }
+        cursor += 1;
+    }
 
-        if let Some(ch) = rest.chars().next() {
-            out.push(ch);
-            cursor += ch.len_utf8();
-        } else {
-            break;
+    match out {
+        None => Cow::Borrowed(input),
+        Some(mut buf) => {
+            buf.push_str(&input[flushed..]);
+            Cow::Owned(buf)
         }
     }
-
-    out
 }
 
-fn truncate_error_detail(s: &str, max_chars: usize) -> String {
+fn truncate_error_detail(s: &str, max_chars: usize) -> Cow<'_, str> {
     if max_chars == 0 {
-        return String::new();
+        return Cow::Borrowed("");
+    }
+    if s.len() <= max_chars {
+        return Cow::Borrowed(s);
     }
     let mut chars = s.char_indices();
-    if chars.clone().count() <= max_chars {
-        return s.to_owned();
+    let Some((cut_byte, _)) = chars.nth(max_chars - 1) else {
+        return Cow::Borrowed(s);
+    };
+    if chars.next().is_none() {
+        return Cow::Borrowed(s);
     }
     if max_chars == 1 {
-        return "…".to_owned();
+        return Cow::Borrowed("…");
     }
-    let cut_byte = chars
-        .nth(max_chars - 1)
-        .map_or(s.len(), |(byte_idx, _)| byte_idx);
     let mut out = String::with_capacity(cut_byte + '…'.len_utf8());
     out.push_str(&s[..cut_byte]);
     out.push('…');
-    out
+    Cow::Owned(out)
 }
 
 /// Compute a deterministic SHA-256 hex digest of a [`PolicyDefinition`].
@@ -9067,6 +9331,7 @@ pub const fn action_supports_key_name_with_params(
         | ColumnAction::Categorical
         | ColumnAction::CustomCategorical
         | ColumnAction::RandomNumber
+        | ColumnAction::RandomBoolean
         | ColumnAction::RandomTimestamp
         | ColumnAction::Continuous
         | ColumnAction::EventTimestamps
@@ -9285,6 +9550,7 @@ pub fn action_supports_consistent_with(
         | ColumnAction::Categorical
         | ColumnAction::CustomCategorical
         | ColumnAction::RandomNumber
+        | ColumnAction::RandomBoolean
         | ColumnAction::RandomTimestamp
         | ColumnAction::Continuous
         | ColumnAction::EventTimestamps
@@ -12435,6 +12701,7 @@ mod tests {
             scale: None,
             min: None,
             max: None,
+            percent_true: None,
             value: None,
             preserve_nulls: None,
             values: None,
@@ -13815,6 +14082,148 @@ mod tests {
         assert!(!cleaned.contains("eyJhbGciOiJIUzI1NiJ9"));
         assert_eq!(sanitize_diagnostic_reason(Some("   \n\t  ")), None);
         assert_eq!(sanitize_diagnostic_reason(None), None);
+    }
+
+    #[test]
+    fn sanitize_run_log_message_pair_matches_individual_sanitizers_across_inputs() {
+        let oversized_clean = "stage=extract rows=42000 ".repeat(60);
+        let oversized_unicode = "é🎉partition=7 ".repeat(100);
+        let oversized_mixed = format!(
+            "{} email=alice@example.org card=4111-1111-1111-1111 uri=postgres://u:pw@db.local:5432/app {}",
+            "prefix_token ".repeat(80),
+            "suffix_val ".repeat(40),
+        );
+        let oversized_sql_truncation = format!(
+            "err=bad literal '{}' {}",
+            "x".repeat(MAX_RUN_LOG_MESSAGE_CHARS + 50),
+            "tail"
+        );
+
+        let cases: &[&str] = &[
+            "",
+            "   \r\n\t  ",
+            "diag b=12 i=199",
+            "stage=transform partition=3 rows=128000 elapsed_ms=42",
+            "https://example.invalid/v1/status#ok",
+            "https://example.invalid/v1/status?#frag",
+            "can't parse column don't fail",
+            "  \x00\x1b[31m  line1\r\n\tline2  \x07 ",
+            "\u{00A0}unicode\u{00A0}middle\u{00A0}",
+            "stage=transform partition=3 run=550e8400-e29b-41d4-a716-446655440000 ts=2026-12-28T03:00:00Z col=dbo.Patients.DateOfBirth err=invalid literal '1984-13-42' unicode=N'Jane Doe' email=jane.doe@example.org id=123-45-6789 phone=(415) 555-0192 card=4111-1111-1111-1111 auth=Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig uri=postgres://svc:hunter2@db.example:5432/prod",
+            r#"config password=pw_1 api-key: "k_2" 'sas-token'="s_3" sig=abc x-amz-signature=def x-amz-credential=ghi"#,
+            "tok=UNBAK_TOK_ABC123 pqc=Unbak_Pqt_xyz.sig Basic: dXNlcjpwYXNz BEARER=jwt_val",
+            "escaped 'it''s \\'quoted\\'' and phone +1 415 555 0199 or 415.555.0199 and ssn 987-65-4321",
+            "non-card 123456789012345678901 and luhn-card 4242424242424242 and 4x4 1111-2222-3333-4444",
+            &oversized_clean,
+            &oversized_unicode,
+            &oversized_mixed,
+            &oversized_sql_truncation,
+        ];
+
+        for raw in cases {
+            let expected_redacted = sanitize_run_log_message(raw);
+            let expected_diag = sanitize_diagnostic_run_log_message(raw);
+
+            let (pair_redacted, pair_diag) = sanitize_run_log_message_pair(raw, true);
+            assert_eq!(
+                pair_redacted, expected_redacted,
+                "redacted mismatch for `{raw}`"
+            );
+            assert_eq!(
+                pair_diag.as_deref(),
+                Some(expected_diag.as_str()),
+                "diagnostic mismatch for `{raw}`"
+            );
+
+            let (pair_redacted_only, pair_diag_none) = sanitize_run_log_message_pair(raw, false);
+            assert_eq!(
+                pair_redacted_only, expected_redacted,
+                "redacted-only mismatch for `{raw}`"
+            );
+            assert_eq!(pair_diag_none, None);
+        }
+    }
+
+    #[test]
+    fn clean_log_messages_borrow_across_all_cow_sanitization_passes() {
+        let clean_inputs = [
+            "diag b=0 i=42",
+            "stage=decode partition=12 rows=50000 bytes=1048576 elapsed_ms=18",
+            "https://storage.example.invalid/container/path#section",
+            "worker-01 can't retry partition 550e8400-e29b-41d4-a716-446655440000 at 2026-12-30T12:00:00Z",
+            "  trimmed cleanly without interior control chars  ",
+            "unicode status: café naïve résumé",
+        ];
+
+        for raw in clean_inputs {
+            let p1 = strip_control_chars(raw);
+            assert!(
+                matches!(p1, Cow::Borrowed(_)),
+                "strip_control_chars allocated for `{raw}`"
+            );
+            let p2 = scrub_uri_credentials(&p1);
+            assert!(
+                matches!(p2, Cow::Borrowed(_)),
+                "scrub_uri_credentials allocated for `{raw}`"
+            );
+            let p3 = scrub_unbak_tokens(&p2);
+            assert!(
+                matches!(p3, Cow::Borrowed(_)),
+                "scrub_unbak_tokens allocated for `{raw}`"
+            );
+            let p4 = scrub_auth_schemes(&p3);
+            assert!(
+                matches!(p4, Cow::Borrowed(_)),
+                "scrub_auth_schemes allocated for `{raw}`"
+            );
+            let p5 = scrub_credential_kv_pairs(&p4);
+            assert!(
+                matches!(p5, Cow::Borrowed(_)),
+                "scrub_credential_kv_pairs allocated for `{raw}`"
+            );
+            let p6 = scrub_quoted_sql_literals(&p5);
+            assert!(
+                matches!(p6, Cow::Borrowed(_)),
+                "scrub_quoted_sql_literals allocated for `{raw}`"
+            );
+            let p7 = scrub_emails(&p6);
+            assert!(
+                matches!(p7, Cow::Borrowed(_)),
+                "scrub_emails allocated for `{raw}`"
+            );
+            let p8 = scrub_ssns(&p7);
+            assert!(
+                matches!(p8, Cow::Borrowed(_)),
+                "scrub_ssns allocated for `{raw}`"
+            );
+            let p9 = scrub_card_numbers(&p8);
+            assert!(
+                matches!(p9, Cow::Borrowed(_)),
+                "scrub_card_numbers allocated for `{raw}`"
+            );
+            let p10 = scrub_phone_numbers(&p9);
+            assert!(
+                matches!(p10, Cow::Borrowed(_)),
+                "scrub_phone_numbers allocated for `{raw}`"
+            );
+            let p11 = truncate_error_detail(&p10, MAX_RUN_LOG_MESSAGE_CHARS);
+            assert!(
+                matches!(p11, Cow::Borrowed(_)),
+                "truncate_error_detail allocated for `{raw}`"
+            );
+
+            // End-to-end internal pipeline also stays borrowed.
+            let cred = scrub_credentials(raw);
+            assert!(
+                matches!(cred, Cow::Borrowed(_)),
+                "scrub_credentials allocated for `{raw}`"
+            );
+            let full = scrub_pii_and_sql(cred);
+            assert!(
+                matches!(full, Cow::Borrowed(_)),
+                "scrub_pii_and_sql allocated for `{raw}`"
+            );
+        }
     }
 
     #[test]

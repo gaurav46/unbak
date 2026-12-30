@@ -77,7 +77,7 @@ fn synthetic_decimal_wire(num_rows: usize) -> (SchemaRef, Vec<u8>) {
 
     for i in 0..num_rows {
         let idx = i128::try_from(i).expect("i128");
-        let sign = if i % 2 == 0 { 1_i128 } else { -1_i128 };
+        let sign = if i.is_multiple_of(2) { 1_i128 } else { -1_i128 };
         amounts.push(sign * (123_456_789_012_345_i128 + idx * 9_876_543_i128));
         balances.push(sign * (98_765_432_109_876_543_210_123_i128 + idx * 1_234_567_890_123_i128));
         metrics.push(
@@ -182,29 +182,33 @@ fn synthetic_wide_wire(num_rows: usize) -> (SchemaRef, Vec<u8>) {
         let i32_val = i32::try_from(i).expect("i32");
         let i16_val = i16::try_from(i % 30_000).expect("i16");
         id.push(i64_val + 1);
-        active.push(i % 2 == 0);
-        opt_flag.push((i % 5 != 0).then_some(i % 3 == 0));
+        active.push(i.is_multiple_of(2));
+        opt_flag.push((!i.is_multiple_of(5)).then_some(i.is_multiple_of(3)));
         code_i16.push(i16_val);
-        opt_i16.push((i % 7 != 0).then_some(i16_val.wrapping_mul(3)));
+        opt_i16.push((!i.is_multiple_of(7)).then_some(i16_val.wrapping_mul(3)));
         count_i32.push(i32_val * 10);
         rank_i32.push(i32_val % 1024);
-        opt_i32.push((i % 4 != 0).then_some(i32_val + 42));
+        opt_i32.push((!i.is_multiple_of(4)).then_some(i32_val + 42));
         metric_i64.push(i64_val * 1_000_003);
-        delta_i64.push(if i % 2 == 0 { i64_val } else { -i64_val });
-        opt_i64.push((i % 6 != 0).then_some(i64_val * 17));
+        delta_i64.push(if i.is_multiple_of(2) {
+            i64_val
+        } else {
+            -i64_val
+        });
+        opt_i64.push((!i.is_multiple_of(6)).then_some(i64_val * 17));
         ratio_f32.push((i as f32) * 0.25);
-        opt_f32.push((i % 8 != 0).then_some((i as f32) * 0.125));
+        opt_f32.push((!i.is_multiple_of(8)).then_some((i as f32) * 0.125));
         score_f64.push((i as f64) * 1.5);
-        opt_f64.push((i % 9 != 0).then_some((i as f64) * 0.0625));
+        opt_f64.push((!i.is_multiple_of(9)).then_some((i as f64) * 0.0625));
         event_date.push(19_000 + (i32_val % 1_000));
         let base_ts = 1_700_000_000_000_000_i64 + i64_val * 1_000_000;
         created_ts.push(base_ts);
-        updated_ts.push((i % 3 != 0).then_some(base_ts + 500_000));
+        updated_ts.push((!i.is_multiple_of(3)).then_some(base_ts + 500_000));
         tag_a.push(format!("cat-{:03}", i % 128));
         tag_b.push(format!("region-{:02}", i % 16));
         tag_c.push(format!("tier-{}", i % 4));
-        label_a.push((i % 5 != 0).then(|| format!("synthetic-label-{i:06}")));
-        label_b.push((i % 10 != 0).then(|| format!("group-{:04}", i % 256)));
+        label_a.push((!i.is_multiple_of(5)).then(|| format!("synthetic-label-{i:06}")));
+        label_b.push((!i.is_multiple_of(10)).then(|| format!("group-{:04}", i % 256)));
         note.push(format!("synthetic-wide-row-{i:06}-payload-data"));
     }
 

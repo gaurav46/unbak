@@ -1166,7 +1166,7 @@ fn synthetic_rolling_batch(
     for i in 0..rows {
         let id = start_id + i64::try_from(i).expect("i64");
         ids.push(id);
-        if i % 10 == 0 {
+        if i.is_multiple_of(10) {
             payloads.push(None);
         } else {
             // Deterministic varied string so ZSTD does not collapse the entire batch to a few bytes.
@@ -1179,9 +1179,9 @@ fn synthetic_rolling_batch(
             s.truncate(payload_bytes);
             payloads.push(Some(s));
         }
-        if i % 7 == 0 {
+        if i.is_multiple_of(7) {
             metrics.push(None);
-        } else if i % 11 == 0 {
+        } else if i.is_multiple_of(11) {
             metrics.push(Some(f64::NAN));
         } else {
             metrics.push(Some(f64::from(u32::try_from(i).expect("u32")) * 0.5));
