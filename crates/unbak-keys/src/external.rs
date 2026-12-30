@@ -2391,21 +2391,22 @@ impl ExternalSecretStoreRegistry {
 
     /// Return non-sensitive configuration and health status for all external backends.
     pub async fn backend_statuses(&self) -> Vec<ExternalBackendHealth> {
-        let mut out = Vec::with_capacity(SecretStorageBackend::ALL_EXTERNAL.len());
-        for backend in SecretStorageBackend::ALL_EXTERNAL {
-            if let Some(store) = self.stores.get(&backend) {
-                out.push(store.health_check().await);
-            } else {
-                out.push(ExternalBackendHealth {
-                    backend,
-                    label: backend.label().to_owned(),
-                    configured: false,
-                    healthy: false,
-                    message: Some(backend.configuration_hint().to_owned()),
-                });
-            }
-        }
-        out
+        let probes = SecretStorageBackend::ALL_EXTERNAL
+            .into_iter()
+            .map(|backend| async move {
+                if let Some(store) = self.stores.get(&backend) {
+                    store.health_check().await
+                } else {
+                    ExternalBackendHealth {
+                        backend,
+                        label: backend.label().to_owned(),
+                        configured: false,
+                        healthy: false,
+                        message: Some(backend.configuration_hint().to_owned()),
+                    }
+                }
+            });
+        futures::future::join_all(probes).await
     }
 }
 
@@ -3469,5 +3470,162 @@ mod tests {
 
         server_handle.abort();
         let _ = std::fs::remove_file(&token_path);
+    }
+
+    struct StubHealthStore {
+        backend: SecretStorageBackend,
+        delay: Duration,
+        healthy: bool,
+        message: Option<String>,
+        barrier: Option<Arc<tokio::sync::Barrier>>,
+        in_flight: Option<Arc<std::sync::atomic::AtomicUsize>>,
+        max_in_flight: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    }
+
+    #[async_trait]
+    impl ExternalSecretStore for StubHealthStore {
+        fn backend(&self) -> SecretStorageBackend {
+            self.backend
+        }
+
+        async fn resolve_secret(&self, _external_ref: &str) -> Result<SecretBytes> {
+            Err(KeyError::ExternalStoreError {
+                backend: self.backend.as_str(),
+                reason: "stub store does not resolve secrets".to_owned(),
+            })
+        }
+
+        async fn health_check(&self) -> ExternalBackendHealth {
+            use std::sync::atomic::Ordering;
+
+            if let (Some(in_flight), Some(max_in_flight)) = (&self.in_flight, &self.max_in_flight) {
+                let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                max_in_flight.fetch_max(current, Ordering::SeqCst);
+            }
+            if let Some(barrier) = &self.barrier {
+                barrier.wait().await;
+            }
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
+            if let Some(in_flight) = &self.in_flight {
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+            }
+            ExternalBackendHealth {
+                backend: self.backend,
+                label: self.backend.label().to_owned(),
+                configured: true,
+                healthy: self.healthy,
+                message: self.message.clone(),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn backend_statuses_runs_health_checks_concurrently_and_preserves_canonical_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(
+            SecretStorageBackend::ALL_EXTERNAL.len(),
+        ));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let delays = [
+            (
+                SecretStorageBackend::AwsSecretsManager,
+                Duration::from_millis(80),
+            ),
+            (
+                SecretStorageBackend::GcpSecretManager,
+                Duration::from_millis(60),
+            ),
+            (
+                SecretStorageBackend::AzureKeyVault,
+                Duration::from_millis(30),
+            ),
+            (
+                SecretStorageBackend::HashiCorpVault,
+                Duration::from_millis(10),
+            ),
+        ];
+
+        let mut registry = ExternalSecretStoreRegistry::new();
+        for (backend, delay) in delays {
+            registry.register(Arc::new(StubHealthStore {
+                backend,
+                delay,
+                healthy: true,
+                message: Some(format!("{} ok", backend.as_str())),
+                barrier: Some(Arc::clone(&barrier)),
+                in_flight: Some(Arc::clone(&in_flight)),
+                max_in_flight: Some(Arc::clone(&max_in_flight)),
+            }));
+        }
+
+        let statuses = tokio::time::timeout(Duration::from_secs(2), registry.backend_statuses())
+            .await
+            .expect("all external health checks must execute concurrently");
+
+        assert_eq!(max_in_flight.load(Ordering::SeqCst), 4);
+        assert_eq!(in_flight.load(Ordering::SeqCst), 0);
+
+        let returned_backends: Vec<SecretStorageBackend> =
+            statuses.iter().map(|status| status.backend).collect();
+        assert_eq!(returned_backends, SecretStorageBackend::ALL_EXTERNAL);
+        assert!(
+            statuses
+                .iter()
+                .all(|status| status.configured && status.healthy)
+        );
+    }
+
+    #[tokio::test]
+    async fn backend_statuses_reports_mixed_configured_unhealthy_and_unconfigured_in_order() {
+        let mut registry = ExternalSecretStoreRegistry::new();
+        registry.register(Arc::new(StubHealthStore {
+            backend: SecretStorageBackend::AwsSecretsManager,
+            delay: Duration::from_millis(40),
+            healthy: false,
+            message: Some("probe timed out".to_owned()),
+            barrier: None,
+            in_flight: None,
+            max_in_flight: None,
+        }));
+        registry.register(Arc::new(StubHealthStore {
+            backend: SecretStorageBackend::AzureKeyVault,
+            delay: Duration::from_millis(10),
+            healthy: true,
+            message: Some("reachable".to_owned()),
+            barrier: None,
+            in_flight: None,
+            max_in_flight: None,
+        }));
+
+        let statuses = registry.backend_statuses().await;
+        let returned_backends: Vec<SecretStorageBackend> =
+            statuses.iter().map(|status| status.backend).collect();
+        assert_eq!(returned_backends, SecretStorageBackend::ALL_EXTERNAL);
+
+        assert!(statuses[0].configured);
+        assert!(!statuses[0].healthy);
+        assert_eq!(statuses[0].message.as_deref(), Some("probe timed out"));
+
+        assert!(!statuses[1].configured);
+        assert!(!statuses[1].healthy);
+        assert_eq!(
+            statuses[1].message.as_deref(),
+            Some(SecretStorageBackend::GcpSecretManager.configuration_hint())
+        );
+
+        assert!(statuses[2].configured);
+        assert!(statuses[2].healthy);
+        assert_eq!(statuses[2].message.as_deref(), Some("reachable"));
+
+        assert!(!statuses[3].configured);
+        assert!(!statuses[3].healthy);
+        assert_eq!(
+            statuses[3].message.as_deref(),
+            Some(SecretStorageBackend::HashiCorpVault.configuration_hint())
+        );
     }
 }
