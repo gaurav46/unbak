@@ -65,6 +65,209 @@ pub fn wrap_longitude(lon: f64) -> f64 {
     wrapped
 }
 
+/// Floating-point slack added to the unit-sphere squared chord distance pruning bound so
+/// `GeoKdTree` never prunes a cell whose `haversine_km` distance is less than or equal to the
+/// current best (preserving exact `GeoCellKey` tie-breaking under IEEE 754 rounding).
+const CHORD_SQ_TOLERANCE: f64 = 1e-11;
+
+/// Sentinel child index in [`GeoKdTree`] indicating an absent child subtree.
+const NO_CHILD: usize = usize::MAX;
+
+/// Project a `(lat, lon)` degree pair onto the unit sphere in 3D ECEF coordinates.
+#[inline]
+fn lat_lon_to_ecef(lat: f64, lon: f64) -> [f64; 3] {
+    let lat_rad = clamp_latitude(lat).to_radians();
+    let lon_rad = wrap_longitude(lon).to_radians();
+    let (sin_lat, cos_lat) = lat_rad.sin_cos();
+    let (sin_lon, cos_lon) = lon_rad.sin_cos();
+    [cos_lat * cos_lon, cos_lat * sin_lon, sin_lat]
+}
+
+/// Squared 3D Euclidean (chord) distance between two unit-sphere ECEF points.
+#[inline]
+fn squared_chord_dist(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    dx * dx + dy * dy + dz * dz
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GeoKdEntry {
+    point: [f64; 3],
+    center_lat: f64,
+    center_lon: f64,
+    qualifying_idx: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GeoKdNode {
+    point: [f64; 3],
+    center_lat: f64,
+    center_lon: f64,
+    qualifying_idx: usize,
+    left: usize,
+    right: usize,
+    axis: u8,
+}
+
+/// Balanced 3D unit-sphere ECEF KD-tree indexing qualifying geo cell centers for `O(log Q)`
+/// exact nearest-cell lookup with deterministic `GeoCellKey` tie-breaking.
+#[derive(Debug, Clone)]
+struct GeoKdTree {
+    nodes: Vec<GeoKdNode>,
+}
+
+struct NearestSearchState {
+    query_lat: f64,
+    query_lon: f64,
+    query_ecef: [f64; 3],
+    best_dist: f64,
+    best_chord_sq: f64,
+    best_idx: usize,
+}
+
+impl GeoKdTree {
+    /// Build a balanced flat-array KD-tree over `qualifying` (which must already be sorted by
+    /// `GeoCellKey` so `qualifying_idx` encodes deterministic tie-breaking order).
+    fn build(qualifying: &[(GeoCellKey, GeoCellBounds, u64)]) -> Self {
+        if qualifying.is_empty() {
+            return Self { nodes: Vec::new() };
+        }
+        let mut entries: Vec<GeoKdEntry> = qualifying
+            .iter()
+            .enumerate()
+            .map(|(qualifying_idx, &(_key, bounds, _count))| GeoKdEntry {
+                point: lat_lon_to_ecef(bounds.center_lat, bounds.center_lon),
+                center_lat: bounds.center_lat,
+                center_lon: bounds.center_lon,
+                qualifying_idx,
+            })
+            .collect();
+        let mut nodes = Vec::with_capacity(entries.len());
+        Self::build_subtree(&mut entries, &mut nodes);
+        Self { nodes }
+    }
+
+    fn build_subtree(entries: &mut [GeoKdEntry], nodes: &mut Vec<GeoKdNode>) -> usize {
+        if entries.is_empty() {
+            return NO_CHILD;
+        }
+        let axis = Self::widest_axis(entries);
+        let axis_idx = usize::from(axis);
+        let mid = entries.len() / 2;
+        entries.select_nth_unstable_by(mid, |a, b| a.point[axis_idx].total_cmp(&b.point[axis_idx]));
+
+        let median = entries[mid];
+        let node_idx = nodes.len();
+        nodes.push(GeoKdNode {
+            point: median.point,
+            center_lat: median.center_lat,
+            center_lon: median.center_lon,
+            qualifying_idx: median.qualifying_idx,
+            left: NO_CHILD,
+            right: NO_CHILD,
+            axis,
+        });
+
+        let (left_slice, right_with_mid) = entries.split_at_mut(mid);
+        let right_slice = &mut right_with_mid[1..];
+        let left = Self::build_subtree(left_slice, nodes);
+        let right = Self::build_subtree(right_slice, nodes);
+        nodes[node_idx].left = left;
+        nodes[node_idx].right = right;
+        node_idx
+    }
+
+    fn widest_axis(entries: &[GeoKdEntry]) -> u8 {
+        let mut min = [f64::INFINITY; 3];
+        let mut max = [f64::NEG_INFINITY; 3];
+        for entry in entries {
+            for axis in 0..3 {
+                min[axis] = min[axis].min(entry.point[axis]);
+                max[axis] = max[axis].max(entry.point[axis]);
+            }
+        }
+        let sx = max[0] - min[0];
+        let sy = max[1] - min[1];
+        let sz = max[2] - min[2];
+        if sx >= sy && sx >= sz {
+            0
+        } else if sy >= sz {
+            1
+        } else {
+            2
+        }
+    }
+
+    /// Return the `qualifying` index with the smallest `(haversine_km, qualifying_idx)` for
+    /// `(lat, lon)`, or `None` if the tree is empty.
+    fn nearest_idx(&self, lat: f64, lon: f64) -> Option<usize> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        if !lat.is_finite() || !lon.is_finite() {
+            return Some(0);
+        }
+        if self.nodes.len() == 1 {
+            return Some(self.nodes[0].qualifying_idx);
+        }
+        let mut state = NearestSearchState {
+            query_lat: lat,
+            query_lon: lon,
+            query_ecef: lat_lon_to_ecef(lat, lon),
+            best_dist: f64::INFINITY,
+            best_chord_sq: f64::INFINITY,
+            best_idx: usize::MAX,
+        };
+        self.search_node(0, &mut state);
+        Some(state.best_idx)
+    }
+
+    fn search_node(&self, node_idx: usize, state: &mut NearestSearchState) {
+        if node_idx == NO_CHILD {
+            return;
+        }
+        let node = self.nodes[node_idx];
+        let chord_sq = squared_chord_dist(state.query_ecef, node.point);
+        if chord_sq <= state.best_chord_sq + CHORD_SQ_TOLERANCE {
+            let dist = haversine_km(
+                state.query_lat,
+                state.query_lon,
+                node.center_lat,
+                node.center_lon,
+            );
+            match dist.total_cmp(&state.best_dist) {
+                std::cmp::Ordering::Less => {
+                    state.best_dist = dist;
+                    state.best_idx = node.qualifying_idx;
+                    state.best_chord_sq = chord_sq;
+                }
+                std::cmp::Ordering::Equal => {
+                    if node.qualifying_idx < state.best_idx {
+                        state.best_idx = node.qualifying_idx;
+                    }
+                    state.best_chord_sq = state.best_chord_sq.max(chord_sq);
+                }
+                std::cmp::Ordering::Greater => {}
+            }
+        }
+
+        let axis = usize::from(node.axis);
+        let diff = state.query_ecef[axis] - node.point[axis];
+        let (near, far) = if diff <= 0.0 {
+            (node.left, node.right)
+        } else {
+            (node.right, node.left)
+        };
+
+        self.search_node(near, state);
+        if diff * diff <= state.best_chord_sq + CHORD_SQ_TOLERANCE {
+            self.search_node(far, state);
+        }
+    }
+}
+
 /// Great-circle Haversine distance in kilometers between two `(lat, lon)` degree pairs.
 #[must_use]
 pub fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
@@ -507,17 +710,19 @@ impl GeoProfiler {
             cumulative_weights.push(total_qualifying_weight);
         }
 
+        // Build a balanced 3D ECEF KD-tree once for O(log Q) nearest-cell queries in both
+        // sparse precomputation and Pass 2 cache misses.
+        let kdtree = GeoKdTree::build(&qualifying);
+
         // Precompute nearest qualifying cell for every observed sparse cell.
         let mut sparse_fallback: HashMap<GeoCellKey, usize> = HashMap::new();
         if !qualifying.is_empty() {
             for (&key, &count) in &all_counts {
                 if count < min_count {
                     let src_bounds = cell_bounds(key, self.grid_size_km);
-                    let nearest_idx = find_nearest_qualifying_idx(
-                        src_bounds.center_lat,
-                        src_bounds.center_lon,
-                        &qualifying,
-                    );
+                    let nearest_idx = kdtree
+                        .nearest_idx(src_bounds.center_lat, src_bounds.center_lon)
+                        .unwrap_or(0);
                     sparse_fallback.insert(key, nearest_idx);
                 }
             }
@@ -531,12 +736,14 @@ impl GeoProfiler {
             qualifying_counts,
             all_counts,
             sparse_fallback,
+            kdtree,
             cumulative_weights,
             total_qualifying_weight,
         }
     }
 }
 
+#[cfg(test)]
 fn find_nearest_qualifying_idx(
     lat: f64,
     lon: f64,
@@ -565,6 +772,7 @@ pub struct GeoProfile {
     qualifying_counts: HashMap<GeoCellKey, u64>,
     all_counts: HashMap<GeoCellKey, u64>,
     sparse_fallback: HashMap<GeoCellKey, usize>,
+    kdtree: GeoKdTree,
     cumulative_weights: Vec<u64>,
     total_qualifying_weight: u64,
 }
@@ -617,11 +825,9 @@ impl GeoProfile {
             .copied()
             .unwrap_or_else(|| {
                 let src_bounds = cell_bounds(src_key, self.grid_size_km);
-                find_nearest_qualifying_idx(
-                    src_bounds.center_lat,
-                    src_bounds.center_lon,
-                    &self.qualifying,
-                )
+                self.kdtree
+                    .nearest_idx(src_bounds.center_lat, src_bounds.center_lon)
+                    .unwrap_or(0)
             });
         let (target_cell, target_bounds, target_cell_count) = self.qualifying[target_idx];
         Ok(GeoCellResolution {
@@ -721,6 +927,8 @@ fn sample_in_bounds(bounds: GeoCellBounds, u_lat: f64, u_lon: f64) -> (f64, f64)
     (lat, lon)
 }
 
+const MAX_UNIFORM_CACHE_ENTRIES: usize = 1_024;
+
 fn derive_consistent_uniforms<'a>(
     prefix: &CompiledGeoPrefix,
     entity_keys: Option<&'a EntityKeyColumn<'_>>,
@@ -728,9 +936,14 @@ fn derive_consistent_uniforms<'a>(
     cache: &mut HashMap<&'a [u8], (f64, f64, f64)>,
 ) -> (f64, f64, f64) {
     if let Some(key_bytes) = entity_keys.and_then(|k| k.get(row)).map(str::as_bytes) {
-        *cache
-            .entry(key_bytes)
-            .or_insert_with(|| prefix.derive_uniforms(Some(key_bytes), None))
+        if let Some(&cached) = cache.get(key_bytes) {
+            return cached;
+        }
+        let uniforms = prefix.derive_uniforms(Some(key_bytes), None);
+        if cache.len() < MAX_UNIFORM_CACHE_ENTRIES {
+            cache.insert(key_bytes, uniforms);
+        }
+        uniforms
     } else {
         prefix.derive_uniforms(None, Some(row as u64))
     }
@@ -1289,5 +1502,233 @@ mod tests {
             err,
             DeidError::MissingKey { ref key_ref } if key_ref == "missing_key_group"
         ));
+    }
+
+    #[test]
+    fn kdtree_empty_and_single_cell_edge_cases() {
+        let empty = GeoKdTree::build(&[]);
+        assert_eq!(empty.nearest_idx(0.0, 0.0), None);
+
+        let key = cell_key_for_point(37.7749, -122.4194, 10.0);
+        let bounds = cell_bounds(key, 10.0);
+        let single = GeoKdTree::build(&[(key, bounds, 5)]);
+        assert_eq!(single.nearest_idx(-89.0, 179.0), Some(0));
+        assert_eq!(single.nearest_idx(37.7749, -122.4194), Some(0));
+    }
+
+    #[test]
+    fn kdtree_antimeridian_and_polar_equivalence() {
+        let grid_size_km = 50.0;
+        let seed_points = [
+            // Antimeridian pairs
+            (0.0, 179.95),
+            (0.0, -179.95),
+            (10.0, 179.8),
+            (10.0, -179.8),
+            (-15.0, 180.0),
+            (-15.0, -180.0),
+            // Polar pairs
+            (89.9, -170.0),
+            (89.9, 10.0),
+            (89.9, 120.0),
+            (-89.9, -45.0),
+            (-89.9, 135.0),
+            (90.0, 0.0),
+            (-90.0, 0.0),
+            // Mid-latitude anchors
+            (37.7749, -122.4194),
+            (51.5074, -0.1278),
+            (-33.8688, 151.2093),
+        ];
+
+        let mut qualifying_map: HashMap<GeoCellKey, (GeoCellBounds, u64)> = HashMap::new();
+        for (lat, lon) in seed_points {
+            let key = cell_key_for_point(lat, lon, grid_size_km);
+            qualifying_map
+                .entry(key)
+                .or_insert_with(|| (cell_bounds(key, grid_size_km), 10));
+        }
+        let mut qualifying: Vec<(GeoCellKey, GeoCellBounds, u64)> = qualifying_map
+            .into_iter()
+            .map(|(k, (b, c))| (k, b, c))
+            .collect();
+        qualifying.sort_by_key(|(k, _, _)| *k);
+
+        let tree = GeoKdTree::build(&qualifying);
+        let queries = [
+            (0.0, 179.99),
+            (0.0, -179.99),
+            (0.0, 180.5),
+            (0.0, -180.5),
+            (10.0, 179.9),
+            (10.0, -179.9),
+            (89.95, 175.0),
+            (95.0, 42.0),
+            (-89.95, -175.0),
+            (-95.0, -42.0),
+            (0.0, 0.0),
+            (-15.0, 179.999),
+            (-15.0, -179.999),
+        ];
+        for (lat, lon) in queries {
+            let expected = find_nearest_qualifying_idx(lat, lon, &qualifying);
+            let actual = tree.nearest_idx(lat, lon).unwrap();
+            assert_eq!(
+                actual, expected,
+                "mismatch for query ({lat}, {lon}): tree={actual}, linear={expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn kdtree_equidistant_ties_resolve_to_smallest_key_index() {
+        // Construct exact symmetric qualifying cell centers around (0.0, 0.0) so multiple cells
+        // have identical haversine_km distances.
+        let make_bounds = |center_lat: f64, center_lon: f64| GeoCellBounds {
+            lat_min: center_lat - 0.5,
+            lat_max: center_lat + 0.5,
+            lon_min: center_lon - 0.5,
+            lon_max: center_lon + 0.5,
+            center_lat,
+            center_lon,
+        };
+        let mut qualifying = vec![
+            (
+                GeoCellKey {
+                    lat_idx: 10,
+                    lon_idx: 20,
+                },
+                make_bounds(0.0, 10.0),
+                10,
+            ),
+            (
+                GeoCellKey {
+                    lat_idx: 10,
+                    lon_idx: 10,
+                },
+                make_bounds(0.0, -10.0),
+                10,
+            ),
+            (
+                GeoCellKey {
+                    lat_idx: 20,
+                    lon_idx: 15,
+                },
+                make_bounds(10.0, 0.0),
+                10,
+            ),
+            (
+                GeoCellKey {
+                    lat_idx: 5,
+                    lon_idx: 15,
+                },
+                make_bounds(-10.0, 0.0),
+                10,
+            ),
+            // Exact duplicate coordinates at a higher key index
+            (
+                GeoCellKey {
+                    lat_idx: 30,
+                    lon_idx: 30,
+                },
+                make_bounds(-10.0, 0.0),
+                10,
+            ),
+        ];
+        qualifying.sort_by_key(|(k, _, _)| *k);
+
+        // Verify the first four are truly equidistant from (0.0, 0.0).
+        let d0 = haversine_km(
+            0.0,
+            0.0,
+            qualifying[0].1.center_lat,
+            qualifying[0].1.center_lon,
+        );
+        for &(_, b, _) in &qualifying {
+            let d = haversine_km(0.0, 0.0, b.center_lat, b.center_lon);
+            assert!((d - d0).abs() <= 1e-12);
+        }
+
+        let tree = GeoKdTree::build(&qualifying);
+        let expected = find_nearest_qualifying_idx(0.0, 0.0, &qualifying);
+        let actual = tree.nearest_idx(0.0, 0.0).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(actual, 0);
+    }
+
+    #[test]
+    fn resolve_point_cache_miss_matches_bruteforce() {
+        let grid_size_km = 25.0;
+        let mut lats = Vec::new();
+        let mut lons = Vec::new();
+        // 50 qualifying cells spread across the globe
+        for i in 0..50 {
+            let lat = -60.0 + f64::from(i) * 2.5;
+            let lon = -170.0 + f64::from((i * 37) % 340);
+            for _ in 0..3 {
+                lats.push(lat);
+                lons.push(lon);
+            }
+        }
+        let lat_arr = Float64Array::from(lats);
+        let lon_arr = Float64Array::from(lons);
+        let mut profiler = GeoProfiler::new("global_miss_check", grid_size_km, 3);
+        profiler
+            .observe_pair_arrays("lat", &lat_arr, "lon", &lon_arr)
+            .unwrap();
+        let profile = profiler.finish();
+        assert_eq!(profile.qualifying_cell_count(), 50);
+
+        // Query unseen coordinates (guaranteed sparse_fallback misses).
+        for q in 0..100 {
+            let lat = -85.0 + f64::from(q) * 1.7;
+            let lon = -180.0 + f64::from((q * 53) % 360);
+            let res = profile.resolve_point(lat, lon).unwrap();
+            let src_key = cell_key_for_point(lat, lon, grid_size_km);
+            if !profile.qualifying_counts.contains_key(&src_key) {
+                assert!(res.is_fallback);
+                let src_bounds = cell_bounds(src_key, grid_size_km);
+                let expected_idx = find_nearest_qualifying_idx(
+                    src_bounds.center_lat,
+                    src_bounds.center_lon,
+                    &profile.qualifying,
+                );
+                assert_eq!(res.target_cell, profile.qualifying[expected_idx].0);
+            }
+        }
+    }
+
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(64))]
+
+            #[test]
+            fn kdtree_matches_linear_scan_on_random_grids(
+                grid_size_km in 1.0_f64..500.0_f64,
+                qual_coords in proptest::collection::vec((-90.0_f64..=90.0_f64, -180.0_f64..=180.0_f64), 1..120),
+                query_coords in proptest::collection::vec((-95.0_f64..=95.0_f64, -200.0_f64..=200.0_f64), 1..60),
+            ) {
+                let mut seen: HashMap<GeoCellKey, GeoCellBounds> = HashMap::new();
+                for (lat, lon) in qual_coords {
+                    let key = cell_key_for_point(lat, lon, grid_size_km);
+                    seen.entry(key).or_insert_with(|| cell_bounds(key, grid_size_km));
+                }
+                let mut qualifying: Vec<(GeoCellKey, GeoCellBounds, u64)> = seen
+                    .into_iter()
+                    .map(|(k, b)| (k, b, 5))
+                    .collect();
+                qualifying.sort_by_key(|(k, _, _)| *k);
+
+                let tree = GeoKdTree::build(&qualifying);
+                for (qlat, qlon) in query_coords {
+                    let expected = find_nearest_qualifying_idx(qlat, qlon, &qualifying);
+                    let actual = tree.nearest_idx(qlat, qlon).unwrap();
+                    prop_assert_eq!(actual, expected);
+                }
+            }
+        }
     }
 }

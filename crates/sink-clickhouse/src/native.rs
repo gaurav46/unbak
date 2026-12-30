@@ -1539,6 +1539,16 @@ fn write_uuid_column_bounded(
     let (src_chunks, _) = payload_src.as_chunks::<16>();
     let out = &mut *writer.out;
     if let Some(nulls) = arr.nulls().filter(|_| null_count > 0) {
+        if nulls.len() < num_rows {
+            return Err(Error::data(
+                "encode_record_batch",
+                format!(
+                    "column '{col_name}' null bitmap has length {} < {num_rows}",
+                    nulls.len()
+                ),
+            )
+            .into());
+        }
         let sliced_nulls;
         let bit_buf = if nulls.inner().len() == num_rows {
             nulls.inner()
@@ -1638,9 +1648,22 @@ where
 
     let start = writer.out.len();
     let out = &mut *writer.out;
+    const {
+        assert!(std::mem::size_of::<T>() <= 8);
+    }
     let chunk_bytes = 64 * elem_width;
 
     let overflow_row = if let Some(nulls) = arr.nulls().filter(|_| null_count > 0) {
+        if nulls.len() < num_rows {
+            return Err(Error::data(
+                "encode_record_batch",
+                format!(
+                    "column '{col_name}' null bitmap has length {} < {num_rows}",
+                    nulls.len()
+                ),
+            )
+            .into());
+        }
         let sliced_nulls;
         let bit_buf = if nulls.inner().len() == num_rows {
             nulls.inner()

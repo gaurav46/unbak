@@ -3083,6 +3083,7 @@ struct WavePartitionTask {
 /// array, so capping the cached high-water mark prevents a single oversized batch from inflating
 /// `ByteBudget` permits for subsequent small batches.
 const DESTINATION_METADATA_CACHE_MAX_ROWS: usize = 65_536;
+const DESTINATION_METADATA_CACHE_MAX_BYTES: usize = 256 * 1024;
 
 type CachedMetadataSchema = (SchemaRef, SchemaRef);
 type CachedMetadataArrays = (Arc<dyn Array>, Arc<dyn Array>);
@@ -3138,7 +3139,7 @@ impl DestinationMetadataTransform {
                 if cached_len == num_rows {
                     return Ok((Arc::clone(cached_run_id), Arc::clone(cached_extracted_at)));
                 }
-                if cached_len > num_rows {
+                if cached_len > num_rows && num_rows.saturating_mul(2) >= cached_len {
                     return Ok((
                         cached_run_id.slice(0, num_rows),
                         cached_extracted_at.slice(0, num_rows),
@@ -3160,7 +3161,12 @@ impl DestinationMetadataTransform {
             num_rows,
         ));
 
-        if num_rows <= DESTINATION_METADATA_CACHE_MAX_ROWS {
+        let cached_bytes = run_id_array
+            .get_array_memory_size()
+            .saturating_add(extracted_at_array.get_array_memory_size());
+        if num_rows <= DESTINATION_METADATA_CACHE_MAX_ROWS
+            && cached_bytes <= DESTINATION_METADATA_CACHE_MAX_BYTES
+        {
             let mut guard = self
                 .array_cache
                 .write()
@@ -7962,15 +7968,19 @@ mod tests {
             .apply(make_metadata_test_batch(&schema, 16))
             .expect("second batch");
         let third = transform
+            .apply(make_metadata_test_batch(&equal_schema, 8))
+            .expect("third batch with equal schema and fewer rows within 2x reuse threshold");
+        let fourth = transform
             .apply(make_metadata_test_batch(&equal_schema, 4))
-            .expect("third batch with equal schema and fewer rows");
+            .expect("fourth batch below 2x reuse threshold");
 
         assert!(Arc::ptr_eq(first.schema_ref(), second.schema_ref()));
         assert!(Arc::ptr_eq(first.schema_ref(), third.schema_ref()));
+        assert!(Arc::ptr_eq(first.schema_ref(), fourth.schema_ref()));
         assert!(Arc::ptr_eq(first.column(2), second.column(2)));
         assert!(Arc::ptr_eq(first.column(3), second.column(3)));
 
-        // Shrinking batch should zero-copy slice the cached backing buffers.
+        // Shrinking batch within 2x of the cached length should zero-copy slice the backing buffers.
         assert_eq!(
             first.column(2).to_data().buffers()[0].as_ptr(),
             third.column(2).to_data().buffers()[0].as_ptr()
@@ -7979,9 +7989,15 @@ mod tests {
             first.column(3).to_data().buffers()[0].as_ptr(),
             third.column(3).to_data().buffers()[0].as_ptr()
         );
+        // Shrinking well below the cached length rebuilds a right-sized array.
+        assert_ne!(
+            first.column(2).to_data().buffers()[0].as_ptr(),
+            fourth.column(2).to_data().buffers()[0].as_ptr()
+        );
         assert_metadata_columns(&first, "run-cache-1", extracted_at_us);
         assert_metadata_columns(&second, "run-cache-1", extracted_at_us);
         assert_metadata_columns(&third, "run-cache-1", extracted_at_us);
+        assert_metadata_columns(&fourth, "run-cache-1", extracted_at_us);
     }
 
     #[test]
