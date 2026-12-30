@@ -34989,7 +34989,8 @@ impl MetadataStore for InMemoryStore {
                 ));
             }
             let needs_touch = tok.last_used_at.is_none_or(|prev| {
-                now.as_second() - prev.as_second() >= API_TOKEN_LAST_USED_THROTTLE_SECS
+                now.as_second().saturating_sub(prev.as_second())
+                    >= API_TOKEN_LAST_USED_THROTTLE_SECS
             });
             let auth = ScimTokenAuth {
                 token_id: tok.id,
@@ -35006,7 +35007,8 @@ impl MetadataStore for InMemoryStore {
             && tok.revoked_at.is_none()
             && tok.expires_at.is_none_or(|exp| exp > now)
             && tok.last_used_at.is_none_or(|prev| {
-                now.as_second() - prev.as_second() >= API_TOKEN_LAST_USED_THROTTLE_SECS
+                now.as_second().saturating_sub(prev.as_second())
+                    >= API_TOKEN_LAST_USED_THROTTLE_SECS
             })
         {
             tok.last_used_at = Some(now);
