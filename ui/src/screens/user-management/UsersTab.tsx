@@ -1256,6 +1256,19 @@ export function UsersTab({
                                 SSO
                               </span>
                             )}
+                            {u.provisioning_source === 'scim' && (
+                              <span
+                                data-testid="user-scim-badge"
+                                title={
+                                  u.scim_external_id
+                                    ? `Provisioned via SCIM 2.0 (externalId: ${u.scim_external_id})`
+                                    : 'Provisioned via SCIM 2.0 directory sync'
+                                }
+                                className="inline-flex items-center gap-1 rounded-full border border-sky-200 bg-sky-50 px-2 py-0.5 text-xs font-semibold text-sky-800"
+                              >
+                                SCIM
+                              </span>
+                            )}
                             {isSelf && (
                               <span className="rounded-full bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-xs font-semibold text-indigo-800">
                                 You
@@ -2562,6 +2575,26 @@ function EditUserAccessPanel({
               Return to users
             </OutlinedButton>
           )}
+        </div>
+      )}
+
+      {user.provisioning_source === 'scim' && !deletedByOtherAdmin && (
+        <div
+          role="note"
+          aria-label="SCIM managed user warning"
+          data-testid="scim-overwrite-warning"
+          className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 flex items-start gap-2.5 text-xs text-amber-950"
+        >
+          <TriangleExclamationPoint
+            className="h-4 w-4 text-amber-700 shrink-0 mt-0.5"
+            aria-hidden="true"
+          />
+          <p className="leading-relaxed">
+            <strong className="font-semibold">Managed via SCIM 2.0</strong> — Profile details,
+            active status, and group-mapped roles for this user are synchronized from your identity
+            provider and may be overwritten on the next SCIM sync. Explicit per-user permission
+            overrides are preserved across SCIM updates.
+          </p>
         </div>
       )}
 

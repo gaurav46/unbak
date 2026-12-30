@@ -84,6 +84,8 @@ use crate::models::{
     CreatePolicyRequest,
     CreatePolicyVersionRequest,
     CreateRoleRequest,
+    CreateScimTokenRequest,
+    CreateScimTokenResponse,
     CreateSecretRequest,
     CreateSinkRequest,
     CreateTransformPresetRequest,
@@ -173,6 +175,7 @@ use crate::models::{
     PropagatePolicyDraftResult,
     PropagateTransformPresetRequest,
     PropagateTransformPresetResponse,
+    ProvisioningSource,
     PushPartitionLogItem,
     PushPartitionLogsRequest,
     PushPartitionLogsResponse,
@@ -212,6 +215,20 @@ use crate::models::{
     SchemaChangeSeverity,
     SchemaChangeStatus,
     SchemaChangesSummary,
+    ScimActivityEntry,
+    ScimGroupMemberRef,
+    ScimGroupMutationResult,
+    ScimGroupPatchInput,
+    ScimGroupRecord,
+    ScimGroupRef,
+    ScimGroupSummary,
+    ScimGroupWriteInput,
+    ScimTokenAuth,
+    ScimTokenSummary,
+    ScimUserCreateInput,
+    ScimUserMutationResult,
+    ScimUserPatchInput,
+    ScimUserRecord,
     SecretRef,
     SecretUsageRef,
     SeedSampleDatasetResponse,
@@ -249,6 +266,7 @@ use crate::models::{
     UpdatePipelineTagRequest,
     UpdatePolicyRequest,
     UpdateRoleRequest,
+    UpdateScimGroupMappingRequest,
     UpdateSecretRequest,
     UpdateSinkRequest,
     UpdateTransformPresetRequest,
@@ -2629,6 +2647,127 @@ struct StoredUser {
     password_hash: ZeroizingSecret,
     oidc_subject: Option<(String, String)>,
     is_service_account: bool,
+    provisioning_source: ProvisioningSource,
+    scim_external_id: Option<String>,
+    scim_managed_roles: BTreeSet<String>,
+}
+
+const SCIM_TOKEN_PREFIX: &str = "scim_live_";
+
+struct StoredScimToken {
+    id: Uuid,
+    name: String,
+    token_prefix: String,
+    token_hash: [u8; 32],
+    created_at: Timestamp,
+    expires_at: Option<Timestamp>,
+    last_used_at: Option<Timestamp>,
+    revoked_at: Option<Timestamp>,
+}
+
+impl StoredScimToken {
+    fn summary(&self, now: Timestamp) -> ScimTokenSummary {
+        let is_expired = self.expires_at.is_some_and(|exp| exp <= now);
+        ScimTokenSummary {
+            id: self.id,
+            name: self.name.clone(),
+            token_prefix: self.token_prefix.clone(),
+            created_at: self.created_at,
+            expires_at: self.expires_at,
+            last_used_at: self.last_used_at,
+            revoked_at: self.revoked_at,
+            active: self.revoked_at.is_none() && !is_expired,
+        }
+    }
+}
+
+struct StoredScimGroup {
+    id: Uuid,
+    display_name: String,
+    external_id: Option<String>,
+    mapped_role: Option<String>,
+    member_ids: BTreeSet<Uuid>,
+    created_at: Timestamp,
+    updated_at: Timestamp,
+}
+
+fn generate_scim_bearer_token() -> Result<(ZeroizingSecret, String, [u8; 32])> {
+    let mut secret_bytes = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *secret_bytes)
+        .map_err(|e| ServerError::Internal(format!("OS CSPRNG failed for SCIM token: {e}")))?;
+    let encoded = Zeroizing::new(URL_SAFE_NO_PAD.encode(*secret_bytes));
+    let raw = format!("{SCIM_TOKEN_PREFIX}{}", encoded.as_str());
+    let prefix_chars: String = encoded.as_str().chars().take(4).collect();
+    let display_prefix = format!("{SCIM_TOKEN_PREFIX}{prefix_chars}...");
+    let secret = secret_string(raw);
+    let hash = hash_bearer_token(&secret);
+    Ok((secret, display_prefix, hash))
+}
+
+fn validate_scim_username(username: &str) -> Result<String> {
+    let trimmed = username.trim();
+    if trimmed.is_empty() || trimmed.len() > 254 {
+        return Err(ServerError::Validation(
+            "SCIM userName must be between 1 and 254 characters".to_owned(),
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(ServerError::Validation(
+            "SCIM userName cannot contain whitespace or control characters".to_owned(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn scim_activity_from_audit_entry(entry: &AuditEntry) -> ScimActivityEntry {
+    let meta = &entry.metadata;
+    let target = meta
+        .get("target")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| meta.get("username").and_then(serde_json::Value::as_str))
+        .or_else(|| meta.get("group_name").and_then(serde_json::Value::as_str))
+        .or_else(|| meta.get("token_name").and_then(serde_json::Value::as_str))
+        .unwrap_or(&entry.resource_id)
+        .to_owned();
+    let outcome = meta
+        .get("outcome")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("Completed")
+        .to_owned();
+    let event_label = match entry.action.as_str() {
+        "scim.user.created" => "User provisioned",
+        "scim.user.updated" => "User updated",
+        "scim.user.deactivated" => "User deactivated",
+        "scim.user.deleted" => "User deactivated",
+        "scim.group.created" => "Group created",
+        "scim.group.updated" => "Group updated",
+        "scim.group.member_added" => "Group member added",
+        "scim.group.member_removed" => "Group member removed",
+        "scim.group.deleted" => "Group deleted",
+        "scim.group.mapping_updated" => "Group role mapping updated",
+        "scim.token.created" => "SCIM token generated",
+        "scim.token.revoked" => "SCIM token revoked",
+        _ => "SCIM event",
+    }
+    .to_owned();
+    let actor = meta
+        .get("token_name")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            meta.get("actor_username")
+                .and_then(serde_json::Value::as_str)
+        })
+        .unwrap_or(&entry.actor_role)
+        .to_owned();
+    ScimActivityEntry {
+        seq: entry.seq,
+        timestamp: entry.occurred_at,
+        action: entry.action.clone(),
+        event_label,
+        target,
+        outcome,
+        actor,
+    }
 }
 
 const INVITE_TOKEN_PREFIX: &str = "unbak_inv_";
@@ -4599,6 +4738,9 @@ struct StoreInner {
     user_personal_tokens: HashMap<Uuid, Vec<Uuid>>,
     oauth_applications: HashMap<Uuid, StoredOAuthApplication>,
     oauth_applications_by_client_id: HashMap<String, Uuid>,
+    scim_tokens: BTreeMap<Uuid, StoredScimToken>,
+    scim_token_ids_by_hash: HashMap<TokenHashKey, Uuid>,
+    scim_groups: BTreeMap<Uuid, StoredScimGroup>,
     secrets: BTreeMap<Uuid, StoredSecret>,
     secrets_by_name: HashMap<String, Uuid>,
     connections: BTreeMap<Uuid, Connection>,
@@ -5094,6 +5236,9 @@ impl StoreInner {
             user_personal_tokens: HashMap::new(),
             oauth_applications: HashMap::new(),
             oauth_applications_by_client_id: HashMap::new(),
+            scim_tokens: BTreeMap::new(),
+            scim_token_ids_by_hash: HashMap::new(),
+            scim_groups: BTreeMap::new(),
             secrets: BTreeMap::new(),
             secrets_by_name: HashMap::new(),
             connections: BTreeMap::new(),
@@ -5975,8 +6120,164 @@ impl StoreInner {
             active_sessions,
             auth_source,
             sso_issuer,
+            provisioning_source: user.provisioning_source,
+            scim_external_id: user.scim_external_id.clone(),
             created_at: user.created_at,
         }
+    }
+
+    fn scim_user_record(&self, user: &StoredUser) -> ScimUserRecord {
+        let groups: Vec<ScimGroupRef> = self
+            .scim_groups
+            .values()
+            .filter(|g| g.member_ids.contains(&user.id))
+            .map(|g| ScimGroupRef {
+                id: g.id,
+                display_name: g.display_name.clone(),
+            })
+            .collect();
+        ScimUserRecord {
+            profile: self.user_profile(user),
+            groups,
+        }
+    }
+
+    fn scim_group_record(&self, group: &StoredScimGroup) -> ScimGroupRecord {
+        let members: Vec<ScimGroupMemberRef> = group
+            .member_ids
+            .iter()
+            .filter_map(|uid| {
+                self.users.get(uid).map(|u| ScimGroupMemberRef {
+                    user_id: u.id,
+                    username: u.username.clone(),
+                    display_name: u.display_name.clone(),
+                })
+            })
+            .collect();
+        ScimGroupRecord {
+            id: group.id,
+            display_name: group.display_name.clone(),
+            external_id: group.external_id.clone(),
+            mapped_role: group.mapped_role.clone(),
+            members,
+            created_at: group.created_at,
+            updated_at: group.updated_at,
+        }
+    }
+
+    fn scim_group_summary(&self, group: &StoredScimGroup) -> ScimGroupSummary {
+        let member_count = u32::try_from(
+            group
+                .member_ids
+                .iter()
+                .filter(|uid| self.users.contains_key(uid))
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
+        ScimGroupSummary {
+            id: group.id,
+            display_name: group.display_name.clone(),
+            external_id: group.external_id.clone(),
+            member_count,
+            mapped_role: group.mapped_role.clone(),
+            created_at: group.created_at,
+            updated_at: group.updated_at,
+        }
+    }
+
+    fn compute_scim_roles_for_user(&self, user: &StoredUser) -> (Vec<String>, BTreeSet<String>) {
+        // Preserve every role that was NOT granted by SCIM group sync (e.g. local admin/operator
+        // assignments or manually assigned roles on SCIM users).
+        let non_scim_roles: BTreeSet<String> = user
+            .roles
+            .iter()
+            .filter(|r| !user.scim_managed_roles.contains(*r))
+            .cloned()
+            .collect();
+
+        let mut desired_scim_roles: BTreeSet<String> = BTreeSet::new();
+        for group in self.scim_groups.values() {
+            if group.member_ids.contains(&user.id)
+                && let Some(ref role_slug) = group.mapped_role
+                && self.role_ids_by_name.contains_key(role_slug)
+            {
+                desired_scim_roles.insert(role_slug.clone());
+            }
+        }
+
+        let mut combined = non_scim_roles.clone();
+        combined.extend(desired_scim_roles.iter().cloned());
+
+        let mut next_scim_managed: BTreeSet<String> = desired_scim_roles
+            .into_iter()
+            .filter(|r| !non_scim_roles.contains(r))
+            .collect();
+
+        if combined.is_empty() {
+            let fallback = Role::Viewer.as_str().to_owned();
+            combined.insert(fallback.clone());
+            next_scim_managed.insert(fallback);
+        }
+
+        (combined.into_iter().collect(), next_scim_managed)
+    }
+
+    fn sync_scim_roles_for_users(&mut self, user_ids: &[Uuid]) -> Result<Vec<Uuid>> {
+        let mut unique_ids: BTreeSet<Uuid> = BTreeSet::new();
+        for &uid in user_ids {
+            unique_ids.insert(uid);
+        }
+
+        // First pass: validate service-account and last-admin invariants before mutating any user.
+        let mut planned: Vec<(Uuid, Vec<String>, BTreeSet<String>)> = Vec::new();
+        for &uid in &unique_ids {
+            let Some(user) = self.users.get(&uid) else {
+                continue;
+            };
+            if user.is_service_account {
+                return Err(ServerError::Forbidden(
+                    "SCIM provisioning cannot modify local service accounts".to_owned(),
+                ));
+            }
+            let (next_roles, next_scim_managed) = self.compute_scim_roles_for_user(user);
+            if next_roles != user.roles || next_scim_managed != user.scim_managed_roles {
+                let current_admins = self.count_active_full_admins(None, None, None);
+                if current_admins > 0 {
+                    let overrides = user.permission_overrides.clone();
+                    let remaining = self.count_active_full_admins(
+                        None,
+                        Some((uid, user.active, &next_roles, &overrides)),
+                        None,
+                    );
+                    if remaining == 0 {
+                        return Err(ServerError::Conflict(
+                            "last-admin protection: cannot remove the last active administrator via SCIM group sync"
+                                .to_owned(),
+                        ));
+                    }
+                }
+                planned.push((uid, next_roles, next_scim_managed));
+            }
+        }
+
+        let mut changed = Vec::new();
+        for (uid, next_roles, next_scim_managed) in planned {
+            let (old_roles, roles_changed) = {
+                let user = self.users.get_mut(&uid).ok_or_else(|| {
+                    ServerError::Internal("user vanished during SCIM role sync".to_owned())
+                })?;
+                let prev = user.roles.clone();
+                let did_change = prev != next_roles;
+                user.roles = next_roles;
+                user.scim_managed_roles = next_scim_managed;
+                (prev, did_change)
+            };
+            if roles_changed {
+                self.reindex_user_roles(uid, &old_roles);
+                changed.push(uid);
+            }
+        }
+        Ok(changed)
     }
 
     fn resolve_actor(&self, user_id: Uuid) -> (Option<String>, Option<String>) {
@@ -18483,6 +18784,9 @@ impl MetadataStore for InMemoryStore {
             password_hash: secret_string(user.password_hash),
             oidc_subject: None,
             is_service_account: false,
+            provisioning_source: ProvisioningSource::Local,
+            scim_external_id: None,
+            scim_managed_roles: BTreeSet::new(),
         };
         let profile = guard.user_profile(&stored);
         guard.insert_user(stored);
@@ -18574,6 +18878,9 @@ impl MetadataStore for InMemoryStore {
                 password_hash: secret_string(unmatchable_hash),
                 oidc_subject: Some(key),
                 is_service_account: false,
+                provisioning_source: ProvisioningSource::Oidc,
+                scim_external_id: None,
+                scim_managed_roles: BTreeSet::new(),
             };
             guard.insert_user(stored);
             guard.reconcile_oidc_group_memberships(new_id, &matched_group_ids);
@@ -33503,6 +33810,9 @@ impl MetadataStore for InMemoryStore {
                 password_hash: secret_string(password_hash),
                 oidc_subject: None,
                 is_service_account: false,
+                provisioning_source: ProvisioningSource::Local,
+                scim_external_id: None,
+                scim_managed_roles: BTreeSet::new(),
             };
             let profile = guard.user_profile(&stored);
             let high_risk = profile.permissions.iter().any(|p| p.is_high_risk());
@@ -33887,6 +34197,9 @@ impl MetadataStore for InMemoryStore {
                     password_hash: secret_string(password_hash),
                     oidc_subject: None,
                     is_service_account: false,
+                    provisioning_source: ProvisioningSource::Local,
+                    scim_external_id: None,
+                    scim_managed_roles: BTreeSet::new(),
                 };
                 let profile = guard.user_profile(&stored);
                 let high_risk = profile.permissions.iter().any(|p| p.is_high_risk());
@@ -34258,7 +34571,9 @@ impl MetadataStore for InMemoryStore {
                     }
                     u.active = next_active;
                     let replaced_roles = if req.roles.is_some() {
-                        Some(std::mem::replace(&mut u.roles, next_roles))
+                        let prev = std::mem::replace(&mut u.roles, next_roles);
+                        u.scim_managed_roles.retain(|r| u.roles.contains(r));
+                        Some(prev)
                     } else {
                         None
                     };
@@ -34566,6 +34881,9 @@ impl MetadataStore for InMemoryStore {
 
             let revoked = guard.revoke_all_user_tokens_count_locked(user_id);
             guard.remove_user_personal_tokens_locked(user_id);
+            for group in guard.scim_groups.values_mut() {
+                group.member_ids.remove(&user_id);
+            }
             guard.remove_user(user_id);
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
@@ -34589,6 +34907,1223 @@ impl MetadataStore for InMemoryStore {
             ))
         })
         .await
+    }
+
+    async fn create_scim_token(
+        &self,
+        actor: &AuthUser,
+        req: CreateScimTokenRequest,
+    ) -> Result<CreateScimTokenResponse> {
+        let name = req.name.trim().to_owned();
+        if name.is_empty() || name.len() > 120 {
+            return Err(ServerError::Validation(
+                "SCIM token name must be between 1 and 120 characters".to_owned(),
+            ));
+        }
+        if let Some(days) = req.expires_in_days
+            && !(1..=3650).contains(&days)
+        {
+            return Err(ServerError::Validation(
+                "SCIM token expires_in_days must be between 1 and 3650".to_owned(),
+            ));
+        }
+        let (raw_secret, token_prefix, token_hash) = generate_scim_bearer_token()?;
+        let bearer_token = raw_secret.expose_secret().as_str().to_owned();
+        self.audited_write(|guard| {
+            let (_actor_roles, actor_perms) =
+                guard.actor_effective_state(actor, Permission::UsersManage)?;
+            if !has_full_admin_permissions(&actor_perms) {
+                return Err(ServerError::Forbidden(
+                    "creating SCIM bearer tokens requires full admin permissions (users:manage and roles:manage)".to_owned(),
+                ));
+            }
+            let delegable_perms = delegable_permissions_for(&actor_perms);
+            for group in guard.scim_groups.values() {
+                if let Some(ref role_slug) = group.mapped_role
+                    && let Some(role_id) = guard.role_ids_by_name.get(role_slug).copied()
+                    && let Some(role) = guard.roles.get(&role_id)
+                {
+                    require_permission_subset(
+                        &delegable_perms,
+                        &role.permissions,
+                        &format!(
+                            "privilege escalation blocked: cannot mint SCIM token while group '{}' is mapped to role '{}' with permissions you do not hold",
+                            group.display_name, role_slug
+                        ),
+                    )?;
+                }
+            }
+            let now = Timestamp::now();
+            let expires_at = req
+                .expires_in_days
+                .map(|days| now + jiff::SignedDuration::from_hours(i64::from(days) * 24));
+            let id = Uuid::new_v4();
+            let stored = StoredScimToken {
+                id,
+                name: name.clone(),
+                token_prefix: token_prefix.clone(),
+                token_hash,
+                created_at: now,
+                expires_at,
+                last_used_at: None,
+                revoked_at: None,
+            };
+            let summary = stored.summary(now);
+            guard
+                .scim_token_ids_by_hash
+                .insert(TokenHashKey(token_hash), id);
+            guard.scim_tokens.insert(id, stored);
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "scim.token.created".to_owned(),
+                resource_kind: "scim_token".to_owned(),
+                resource_id: id.to_string(),
+                metadata: json!({
+                    "token_id": id.to_string(),
+                    "token_name": name,
+                    "token_prefix": token_prefix,
+                    "expires_at": expires_at.map(|ts| ts.to_string()),
+                    "actor_username": actor.profile.username,
+                    "target": name,
+                    "outcome": "Bearer token generated",
+                }),
+                ..Default::default()
+            };
+            Ok((
+                CreateScimTokenResponse {
+                    token: summary,
+                    bearer_token,
+                    token_type: "Bearer".to_owned(),
+                },
+                audit_event,
+            ))
+        })
+        .await
+    }
+
+    async fn list_scim_tokens(&self) -> Result<Vec<ScimTokenSummary>> {
+        let guard = self.read()?;
+        let now = Timestamp::now();
+        let mut tokens: Vec<ScimTokenSummary> = guard
+            .scim_tokens
+            .values()
+            .map(|tok| tok.summary(now))
+            .collect();
+        tokens.sort_by(|a, b| {
+            b.active
+                .cmp(&a.active)
+                .then_with(|| b.created_at.cmp(&a.created_at))
+        });
+        Ok(tokens)
+    }
+
+    async fn revoke_scim_token(
+        &self,
+        actor: &AuthUser,
+        token_id: Uuid,
+    ) -> Result<ScimTokenSummary> {
+        self.audited_write(|guard| {
+            let (_actor_roles, actor_perms) =
+                guard.actor_effective_state(actor, Permission::UsersManage)?;
+            if !has_full_admin_permissions(&actor_perms) {
+                return Err(ServerError::Forbidden(
+                    "revoking SCIM bearer tokens requires full admin permissions (users:manage and roles:manage)".to_owned(),
+                ));
+            }
+            let now = Timestamp::now();
+            let (summary, token_name, token_prefix) =
+                {
+                    let tok = guard.scim_tokens.get_mut(&token_id).ok_or_else(|| {
+                        ServerError::NotFound {
+                            resource: "scim_token",
+                            id: token_id.to_string(),
+                        }
+                    })?;
+                    if tok.revoked_at.is_none() {
+                        tok.revoked_at = Some(now);
+                    }
+                    (tok.summary(now), tok.name.clone(), tok.token_prefix.clone())
+                };
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "scim.token.revoked".to_owned(),
+                resource_kind: "scim_token".to_owned(),
+                resource_id: token_id.to_string(),
+                metadata: json!({
+                    "token_id": token_id.to_string(),
+                    "token_name": token_name,
+                    "token_prefix": token_prefix,
+                    "actor_username": actor.profile.username,
+                    "target": token_name,
+                    "outcome": "Bearer token revoked",
+                }),
+                ..Default::default()
+            };
+            Ok((summary, audit_event))
+        })
+        .await
+    }
+
+    async fn authenticate_scim_token(&self, token_hash: &[u8; 32]) -> Result<ScimTokenAuth> {
+        let mut guard = self.write()?;
+        let now = Timestamp::now();
+        let token_id = *guard
+            .scim_token_ids_by_hash
+            .get(&TokenHashKey(*token_hash))
+            .ok_or_else(|| {
+                ServerError::Unauthorized("invalid or revoked SCIM bearer token".to_owned())
+            })?;
+        let tok = guard.scim_tokens.get_mut(&token_id).ok_or_else(|| {
+            ServerError::Unauthorized("invalid or revoked SCIM bearer token".to_owned())
+        })?;
+        if tok.revoked_at.is_some()
+            || tok.expires_at.is_some_and(|exp| exp <= now)
+            || !token_hashes_equal(&tok.token_hash, token_hash)
+        {
+            return Err(ServerError::Unauthorized(
+                "invalid, expired, or revoked SCIM bearer token".to_owned(),
+            ));
+        }
+        tok.last_used_at = Some(now);
+        Ok(ScimTokenAuth {
+            token_id: tok.id,
+            token_name: tok.name.clone(),
+            token_prefix: tok.token_prefix.clone(),
+        })
+    }
+
+    async fn scim_list_users(&self) -> Result<Vec<ScimUserRecord>> {
+        let guard = self.read()?;
+        let mut users: Vec<ScimUserRecord> = guard
+            .users
+            .values()
+            .filter(|u| !u.is_service_account)
+            .map(|u| guard.scim_user_record(u))
+            .collect();
+        users.sort_by_key(|a| a.profile.created_at);
+        Ok(users)
+    }
+
+    async fn scim_get_user(&self, user_id: Uuid) -> Result<ScimUserRecord> {
+        let guard = self.read()?;
+        let user = guard
+            .users
+            .get(&user_id)
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "user",
+                id: user_id.to_string(),
+            })?;
+        if user.is_service_account {
+            return Err(ServerError::NotFound {
+                resource: "user",
+                id: user_id.to_string(),
+            });
+        }
+        Ok(guard.scim_user_record(user))
+    }
+
+    async fn scim_create_user(
+        &self,
+        caller: &ScimTokenAuth,
+        input: ScimUserCreateInput,
+    ) -> Result<ScimUserRecord> {
+        let username = validate_scim_username(&input.username)?;
+        let display_name = {
+            let trimmed = input.display_name.trim();
+            if trimmed.is_empty() {
+                username.clone()
+            } else if trimmed.len() > MAX_DISPLAY_NAME_LEN {
+                return Err(ServerError::Validation(format!(
+                    "displayName cannot exceed {MAX_DISPLAY_NAME_LEN} characters"
+                )));
+            } else {
+                trimmed.to_owned()
+            }
+        };
+        let email = input
+            .email
+            .map(|e| e.trim().to_owned())
+            .filter(|e| !e.is_empty());
+        let external_id = input
+            .external_id
+            .map(|e| e.trim().to_owned())
+            .filter(|e| !e.is_empty());
+
+        self.audited_write(|guard| {
+            if guard
+                .users
+                .values()
+                .any(|u| u.username.eq_ignore_ascii_case(&username))
+            {
+                return Err(ServerError::Conflict(format!(
+                    "SCIM user with userName '{username}' already exists"
+                )));
+            }
+            if let Some(ref ext) = external_id
+                && guard
+                    .users
+                    .values()
+                    .any(|u| u.scim_external_id.as_deref() == Some(ext.as_str()))
+            {
+                return Err(ServerError::Conflict(format!(
+                    "SCIM user with externalId '{ext}' already exists"
+                )));
+            }
+
+            let user_id = Uuid::new_v4();
+            let unmatchable_hash = format!("scim-only:{}", Uuid::new_v4());
+            let stored = StoredUser {
+                id: user_id,
+                username: username.clone(),
+                display_name,
+                email,
+                roles: vec![Role::Viewer.as_str().to_owned()],
+                permission_overrides: Vec::new(),
+                active: input.active,
+                created_at: Timestamp::now(),
+                password_hash: secret_string(unmatchable_hash),
+                oidc_subject: None,
+                is_service_account: false,
+                provisioning_source: ProvisioningSource::Scim,
+                scim_external_id: external_id,
+                scim_managed_roles: BTreeSet::from([Role::Viewer.as_str().to_owned()]),
+            };
+            let record = guard.scim_user_record(&stored);
+            guard.insert_user(stored);
+
+            let outcome = if input.active {
+                "Active account created"
+            } else {
+                "Inactive account created"
+            };
+            let audit_event = AuditEvent {
+                actor_id: None,
+                actor_role: "scim".to_owned(),
+                action: "scim.user.created".to_owned(),
+                resource_kind: "user".to_owned(),
+                resource_id: user_id.to_string(),
+                metadata: json!({
+                    "token_id": caller.token_id.to_string(),
+                    "token_name": caller.token_name,
+                    "token_prefix": caller.token_prefix,
+                    "username": username,
+                    "target": username,
+                    "active": input.active,
+                    "outcome": outcome,
+                }),
+                ..Default::default()
+            };
+            Ok((record, audit_event))
+        })
+        .await
+    }
+
+    async fn scim_update_user(
+        &self,
+        caller: &ScimTokenAuth,
+        user_id: Uuid,
+        patch: ScimUserPatchInput,
+        _is_replace: bool,
+    ) -> Result<ScimUserMutationResult> {
+        let next_username = match patch.username {
+            Some(ref u) => Some(validate_scim_username(u)?),
+            None => None,
+        };
+        if let Some(ref dn) = patch.display_name {
+            let trimmed = dn.trim();
+            if trimmed.is_empty() || trimmed.len() > MAX_DISPLAY_NAME_LEN {
+                return Err(ServerError::Validation(format!(
+                    "displayName must be between 1 and {MAX_DISPLAY_NAME_LEN} characters"
+                )));
+            }
+        }
+
+        self.audited_write(|guard| {
+            let existing = guard.users.get(&user_id).ok_or_else(|| ServerError::NotFound {
+                resource: "user",
+                id: user_id.to_string(),
+            })?;
+            if existing.is_service_account {
+                return Err(ServerError::Forbidden(
+                    "SCIM provisioning cannot modify local service accounts".to_owned(),
+                ));
+            }
+            if existing.provisioning_source != ProvisioningSource::Scim {
+                return Err(ServerError::Forbidden(
+                    "SCIM provisioning cannot modify non-SCIM accounts".to_owned(),
+                ));
+            }
+            if let Some(ref new_un) = next_username
+                && guard
+                    .users
+                    .values()
+                    .any(|u| u.id != user_id && u.username.eq_ignore_ascii_case(new_un))
+            {
+                return Err(ServerError::Conflict(format!(
+                    "SCIM user with userName '{new_un}' already exists"
+                )));
+            }
+            if let Some(Some(ref new_ext)) = patch.external_id
+                && guard.users.values().any(|u| {
+                    u.id != user_id && u.scim_external_id.as_deref() == Some(new_ext.as_str())
+                })
+            {
+                return Err(ServerError::Conflict(format!(
+                    "SCIM user with externalId '{new_ext}' already exists"
+                )));
+            }
+
+            let was_active = existing.active;
+            let next_active = patch.active.unwrap_or(was_active);
+            if was_active && !next_active {
+                let current_admins = guard.count_active_full_admins(None, None, None);
+                if current_admins > 0
+                    && guard.count_active_full_admins(Some(user_id), None, None) == 0
+                {
+                    return Err(ServerError::Conflict(
+                        "last-admin protection: cannot deactivate the last active administrator via SCIM"
+                            .to_owned(),
+                    ));
+                }
+            }
+
+            let target_username = {
+                let user = guard.users.get_mut(&user_id).ok_or_else(|| {
+                    ServerError::Internal("user vanished during SCIM update".to_owned())
+                })?;
+                if let Some(un) = next_username {
+                    user.username = un;
+                }
+                if let Some(dn) = patch.display_name {
+                    user.display_name = dn.trim().to_owned();
+                }
+                if let Some(email_opt) = patch.email {
+                    user.email = email_opt
+                        .map(|e| e.trim().to_owned())
+                        .filter(|e| !e.is_empty());
+                }
+                if let Some(ext_opt) = patch.external_id {
+                    user.scim_external_id = ext_opt
+                        .map(|e| e.trim().to_owned())
+                        .filter(|e| !e.is_empty());
+                }
+                user.active = next_active;
+                user.username.clone()
+            };
+
+            let mut revoked_sessions = 0u32;
+            let mut revoked_api_tokens = 0u32;
+            if !next_active {
+                let revoked = guard.revoke_user_tokens_locked(user_id, true);
+                revoked_sessions = revoked.revoked_sessions;
+                revoked_api_tokens = revoked.revoked_api_tokens;
+            }
+
+            let record = {
+                let user = guard.users.get(&user_id).ok_or_else(|| {
+                    ServerError::Internal("user vanished after SCIM update".to_owned())
+                })?;
+                guard.scim_user_record(user)
+            };
+
+            let (action, outcome) = if !next_active && was_active {
+                let total_revoked = revoked_sessions.saturating_add(revoked_api_tokens);
+                let detail = if total_revoked == 0 {
+                    "Account disabled, 0 active sessions revoked".to_owned()
+                } else if revoked_api_tokens == 0 {
+                    format!(
+                        "Account disabled, {revoked_sessions} active session{} revoked",
+                        if revoked_sessions == 1 { "" } else { "s" }
+                    )
+                } else {
+                    format!(
+                        "Account disabled, {revoked_sessions} session(s) and {revoked_api_tokens} API token(s) revoked"
+                    )
+                };
+                ("scim.user.deactivated", detail)
+            } else {
+                ("scim.user.updated", "Profile attributes synchronized".to_owned())
+            };
+
+            let audit_event = AuditEvent {
+                actor_id: None,
+                actor_role: "scim".to_owned(),
+                action: action.to_owned(),
+                resource_kind: "user".to_owned(),
+                resource_id: user_id.to_string(),
+                metadata: json!({
+                    "token_id": caller.token_id.to_string(),
+                    "token_name": caller.token_name,
+                    "token_prefix": caller.token_prefix,
+                    "username": target_username,
+                    "target": target_username,
+                    "active": next_active,
+                    "revoked_sessions": revoked_sessions,
+                    "revoked_api_tokens": revoked_api_tokens,
+                    "outcome": outcome,
+                }),
+                ..Default::default()
+            };
+
+            Ok((
+                ScimUserMutationResult {
+                    user: record,
+                    revoked_sessions,
+                    revoked_api_tokens,
+                },
+                audit_event,
+            ))
+        })
+        .await
+    }
+
+    async fn scim_deactivate_user(
+        &self,
+        caller: &ScimTokenAuth,
+        user_id: Uuid,
+    ) -> Result<ScimUserMutationResult> {
+        self.audited_write(|guard| {
+            let existing = guard.users.get(&user_id).ok_or_else(|| ServerError::NotFound {
+                resource: "user",
+                id: user_id.to_string(),
+            })?;
+            if existing.is_service_account {
+                return Err(ServerError::Forbidden(
+                    "SCIM provisioning cannot deactivate local service accounts".to_owned(),
+                ));
+            }
+            if existing.provisioning_source != ProvisioningSource::Scim {
+                return Err(ServerError::Forbidden(
+                    "SCIM provisioning cannot deactivate non-SCIM accounts".to_owned(),
+                ));
+            }
+            if existing.active {
+                let current_admins = guard.count_active_full_admins(None, None, None);
+                if current_admins > 0
+                    && guard.count_active_full_admins(Some(user_id), None, None) == 0
+                {
+                    return Err(ServerError::Conflict(
+                        "last-admin protection: cannot deactivate the last active administrator via SCIM"
+                            .to_owned(),
+                    ));
+                }
+            }
+
+            let target_username = {
+                let user = guard.users.get_mut(&user_id).ok_or_else(|| {
+                    ServerError::Internal("user vanished during SCIM deactivation".to_owned())
+                })?;
+                user.active = false;
+                user.username.clone()
+            };
+
+            let revoked = guard.revoke_user_tokens_locked(user_id, true);
+            let record = {
+                let user = guard.users.get(&user_id).ok_or_else(|| {
+                    ServerError::Internal("user vanished after SCIM deactivation".to_owned())
+                })?;
+                guard.scim_user_record(user)
+            };
+
+            let outcome = if revoked.revoked_api_tokens == 0 {
+                format!(
+                    "Account disabled, {} active session{} revoked",
+                    revoked.revoked_sessions,
+                    if revoked.revoked_sessions == 1 { "" } else { "s" }
+                )
+            } else {
+                format!(
+                    "Account disabled, {} session(s) and {} API token(s) revoked",
+                    revoked.revoked_sessions, revoked.revoked_api_tokens
+                )
+            };
+
+            let audit_event = AuditEvent {
+                actor_id: None,
+                actor_role: "scim".to_owned(),
+                action: "scim.user.deleted".to_owned(),
+                resource_kind: "user".to_owned(),
+                resource_id: user_id.to_string(),
+                metadata: json!({
+                    "token_id": caller.token_id.to_string(),
+                    "token_name": caller.token_name,
+                    "token_prefix": caller.token_prefix,
+                    "username": target_username,
+                    "target": target_username,
+                    "active": false,
+                    "revoked_sessions": revoked.revoked_sessions,
+                    "revoked_api_tokens": revoked.revoked_api_tokens,
+                    "outcome": outcome,
+                }),
+                ..Default::default()
+            };
+
+            Ok((
+                ScimUserMutationResult {
+                    user: record,
+                    revoked_sessions: revoked.revoked_sessions,
+                    revoked_api_tokens: revoked.revoked_api_tokens,
+                },
+                audit_event,
+            ))
+        })
+        .await
+    }
+
+    async fn scim_list_groups(&self) -> Result<Vec<ScimGroupRecord>> {
+        let guard = self.read()?;
+        let mut groups: Vec<ScimGroupRecord> = guard
+            .scim_groups
+            .values()
+            .map(|g| guard.scim_group_record(g))
+            .collect();
+        groups.sort_by(|a, b| a.display_name.cmp(&b.display_name));
+        Ok(groups)
+    }
+
+    async fn list_scim_group_summaries(&self) -> Result<Vec<ScimGroupSummary>> {
+        let guard = self.read()?;
+        let mut groups: Vec<ScimGroupSummary> = guard
+            .scim_groups
+            .values()
+            .map(|g| guard.scim_group_summary(g))
+            .collect();
+        groups.sort_by(|a, b| a.display_name.cmp(&b.display_name));
+        Ok(groups)
+    }
+
+    async fn scim_get_group(&self, group_id: Uuid) -> Result<ScimGroupRecord> {
+        let guard = self.read()?;
+        let group = guard
+            .scim_groups
+            .get(&group_id)
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "scim_group",
+                id: group_id.to_string(),
+            })?;
+        Ok(guard.scim_group_record(group))
+    }
+
+    async fn scim_create_group(
+        &self,
+        caller: &ScimTokenAuth,
+        input: ScimGroupWriteInput,
+    ) -> Result<ScimGroupMutationResult> {
+        let display_name = input.display_name.trim().to_owned();
+        if display_name.is_empty() || display_name.len() > MAX_DISPLAY_NAME_LEN {
+            return Err(ServerError::Validation(format!(
+                "SCIM group displayName must be between 1 and {MAX_DISPLAY_NAME_LEN} characters"
+            )));
+        }
+        let external_id = input
+            .external_id
+            .map(|e| e.trim().to_owned())
+            .filter(|e| !e.is_empty());
+
+        self.audited_write(|guard| {
+            if guard
+                .scim_groups
+                .values()
+                .any(|g| g.display_name.eq_ignore_ascii_case(&display_name))
+            {
+                return Err(ServerError::Conflict(format!(
+                    "SCIM group '{display_name}' already exists"
+                )));
+            }
+            if let Some(ref ext) = external_id
+                && guard
+                    .scim_groups
+                    .values()
+                    .any(|g| g.external_id.as_deref() == Some(ext.as_str()))
+            {
+                return Err(ServerError::Conflict(format!(
+                    "SCIM group with externalId '{ext}' already exists"
+                )));
+            }
+
+            let mut member_ids = BTreeSet::new();
+            for uid in &input.member_ids {
+                let user = guard.users.get(uid).ok_or_else(|| ServerError::NotFound {
+                    resource: "user",
+                    id: uid.to_string(),
+                })?;
+                if user.is_service_account {
+                    return Err(ServerError::Forbidden(
+                        "SCIM group membership cannot include local service accounts".to_owned(),
+                    ));
+                }
+                member_ids.insert(*uid);
+            }
+
+            let now = Timestamp::now();
+            let group_id = Uuid::new_v4();
+            let stored = StoredScimGroup {
+                id: group_id,
+                display_name: display_name.clone(),
+                external_id,
+                mapped_role: None,
+                member_ids: member_ids.clone(),
+                created_at: now,
+                updated_at: now,
+            };
+            guard.scim_groups.insert(group_id, stored);
+
+            let affected: Vec<Uuid> = member_ids.iter().copied().collect();
+            let changed = guard.sync_scim_roles_for_users(&affected)?;
+            let record = {
+                let g = guard.scim_groups.get(&group_id).ok_or_else(|| {
+                    ServerError::Internal("SCIM group vanished after create".to_owned())
+                })?;
+                guard.scim_group_record(g)
+            };
+
+            let audit_event = AuditEvent {
+                actor_id: None,
+                actor_role: "scim".to_owned(),
+                action: "scim.group.created".to_owned(),
+                resource_kind: "scim_group".to_owned(),
+                resource_id: group_id.to_string(),
+                metadata: json!({
+                    "token_id": caller.token_id.to_string(),
+                    "token_name": caller.token_name,
+                    "token_prefix": caller.token_prefix,
+                    "group_name": display_name,
+                    "target": display_name,
+                    "member_count": member_ids.len(),
+                    "outcome": format!("Group created with {} member(s)", member_ids.len()),
+                }),
+                ..Default::default()
+            };
+
+            Ok((
+                ScimGroupMutationResult {
+                    group: record,
+                    affected_user_ids: changed,
+                },
+                audit_event,
+            ))
+        })
+        .await
+    }
+
+    async fn scim_replace_group(
+        &self,
+        caller: &ScimTokenAuth,
+        group_id: Uuid,
+        input: ScimGroupWriteInput,
+    ) -> Result<ScimGroupMutationResult> {
+        let display_name = input.display_name.trim().to_owned();
+        if display_name.is_empty() || display_name.len() > MAX_DISPLAY_NAME_LEN {
+            return Err(ServerError::Validation(format!(
+                "SCIM group displayName must be between 1 and {MAX_DISPLAY_NAME_LEN} characters"
+            )));
+        }
+        let external_id = input
+            .external_id
+            .map(|e| e.trim().to_owned())
+            .filter(|e| !e.is_empty());
+
+        self.audited_write(|guard| {
+            if !guard.scim_groups.contains_key(&group_id) {
+                return Err(ServerError::NotFound {
+                    resource: "scim_group",
+                    id: group_id.to_string(),
+                });
+            }
+            if guard
+                .scim_groups
+                .values()
+                .any(|g| g.id != group_id && g.display_name.eq_ignore_ascii_case(&display_name))
+            {
+                return Err(ServerError::Conflict(format!(
+                    "SCIM group '{display_name}' already exists"
+                )));
+            }
+            if let Some(ref ext) = external_id
+                && guard
+                    .scim_groups
+                    .values()
+                    .any(|g| g.id != group_id && g.external_id.as_deref() == Some(ext.as_str()))
+            {
+                return Err(ServerError::Conflict(format!(
+                    "SCIM group with externalId '{ext}' already exists"
+                )));
+            }
+
+            let mut next_members = BTreeSet::new();
+            for uid in &input.member_ids {
+                let user = guard.users.get(uid).ok_or_else(|| ServerError::NotFound {
+                    resource: "user",
+                    id: uid.to_string(),
+                })?;
+                if user.is_service_account {
+                    return Err(ServerError::Forbidden(
+                        "SCIM group membership cannot include local service accounts".to_owned(),
+                    ));
+                }
+                next_members.insert(*uid);
+            }
+
+            let prev_members = guard
+                .scim_groups
+                .get(&group_id)
+                .map(|g| g.member_ids.clone())
+                .unwrap_or_default();
+            let prev_display_name = guard
+                .scim_groups
+                .get(&group_id)
+                .map(|g| g.display_name.clone())
+                .unwrap_or_default();
+            let prev_external_id = guard
+                .scim_groups
+                .get(&group_id)
+                .and_then(|g| g.external_id.clone());
+            let prev_updated_at = guard
+                .scim_groups
+                .get(&group_id)
+                .map(|g| g.updated_at)
+                .unwrap_or_else(Timestamp::now);
+
+            {
+                let group = guard.scim_groups.get_mut(&group_id).ok_or_else(|| {
+                    ServerError::Internal("SCIM group vanished during replace".to_owned())
+                })?;
+                group.display_name = display_name.clone();
+                group.external_id = external_id;
+                group.member_ids = next_members.clone();
+                group.updated_at = Timestamp::now();
+            }
+
+            let affected: Vec<Uuid> = prev_members.union(&next_members).copied().collect();
+            let changed = match guard.sync_scim_roles_for_users(&affected) {
+                Ok(c) => c,
+                Err(err) => {
+                    if let Some(group) = guard.scim_groups.get_mut(&group_id) {
+                        group.display_name = prev_display_name;
+                        group.external_id = prev_external_id;
+                        group.member_ids = prev_members;
+                        group.updated_at = prev_updated_at;
+                    }
+                    return Err(err);
+                }
+            };
+
+            let record = {
+                let g = guard.scim_groups.get(&group_id).ok_or_else(|| {
+                    ServerError::Internal("SCIM group vanished after replace".to_owned())
+                })?;
+                guard.scim_group_record(g)
+            };
+
+            let audit_event = AuditEvent {
+                actor_id: None,
+                actor_role: "scim".to_owned(),
+                action: "scim.group.updated".to_owned(),
+                resource_kind: "scim_group".to_owned(),
+                resource_id: group_id.to_string(),
+                metadata: json!({
+                    "token_id": caller.token_id.to_string(),
+                    "token_name": caller.token_name,
+                    "token_prefix": caller.token_prefix,
+                    "group_name": display_name,
+                    "target": display_name,
+                    "member_count": next_members.len(),
+                    "outcome": format!("Group synchronized ({} member(s))", next_members.len()),
+                }),
+                ..Default::default()
+            };
+
+            Ok((
+                ScimGroupMutationResult {
+                    group: record,
+                    affected_user_ids: changed,
+                },
+                audit_event,
+            ))
+        })
+        .await
+    }
+
+    async fn scim_patch_group(
+        &self,
+        caller: &ScimTokenAuth,
+        group_id: Uuid,
+        patch: ScimGroupPatchInput,
+    ) -> Result<ScimGroupMutationResult> {
+        if let Some(ref dn) = patch.display_name {
+            let trimmed = dn.trim();
+            if trimmed.is_empty() || trimmed.len() > MAX_DISPLAY_NAME_LEN {
+                return Err(ServerError::Validation(format!(
+                    "SCIM group displayName must be between 1 and {MAX_DISPLAY_NAME_LEN} characters"
+                )));
+            }
+        }
+
+        self.audited_write(|guard| {
+            let existing =
+                guard
+                    .scim_groups
+                    .get(&group_id)
+                    .ok_or_else(|| ServerError::NotFound {
+                        resource: "scim_group",
+                        id: group_id.to_string(),
+                    })?;
+            let prev_members = existing.member_ids.clone();
+            let prev_display_name = existing.display_name.clone();
+            let prev_external_id = existing.external_id.clone();
+            let prev_updated_at = existing.updated_at;
+            let mapped_role = existing.mapped_role.clone();
+
+            let next_display_name = patch
+                .display_name
+                .as_deref()
+                .map(|s| s.trim().to_owned())
+                .unwrap_or_else(|| prev_display_name.clone());
+            if guard.scim_groups.values().any(|g| {
+                g.id != group_id && g.display_name.eq_ignore_ascii_case(&next_display_name)
+            }) {
+                return Err(ServerError::Conflict(format!(
+                    "SCIM group '{next_display_name}' already exists"
+                )));
+            }
+
+            let next_external_id = match patch.external_id {
+                Some(opt) => opt.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
+                None => prev_external_id.clone(),
+            };
+            if let Some(ref ext) = next_external_id
+                && guard
+                    .scim_groups
+                    .values()
+                    .any(|g| g.id != group_id && g.external_id.as_deref() == Some(ext.as_str()))
+            {
+                return Err(ServerError::Conflict(format!(
+                    "SCIM group with externalId '{ext}' already exists"
+                )));
+            }
+
+            let mut next_members = match patch.replace_members {
+                Some(ids) => ids.into_iter().collect::<BTreeSet<Uuid>>(),
+                None => prev_members.clone(),
+            };
+            for uid in &patch.add_members {
+                next_members.insert(*uid);
+            }
+            for uid in &patch.remove_members {
+                next_members.remove(uid);
+            }
+
+            for uid in &next_members {
+                let user = guard.users.get(uid).ok_or_else(|| ServerError::NotFound {
+                    resource: "user",
+                    id: uid.to_string(),
+                })?;
+                if user.is_service_account {
+                    return Err(ServerError::Forbidden(
+                        "SCIM group membership cannot include local service accounts".to_owned(),
+                    ));
+                }
+            }
+
+            {
+                let group = guard.scim_groups.get_mut(&group_id).ok_or_else(|| {
+                    ServerError::Internal("SCIM group vanished during patch".to_owned())
+                })?;
+                group.display_name = next_display_name.clone();
+                group.external_id = next_external_id;
+                group.member_ids = next_members.clone();
+                group.updated_at = Timestamp::now();
+            }
+
+            let affected: Vec<Uuid> = prev_members.union(&next_members).copied().collect();
+            let changed = match guard.sync_scim_roles_for_users(&affected) {
+                Ok(c) => c,
+                Err(err) => {
+                    if let Some(group) = guard.scim_groups.get_mut(&group_id) {
+                        group.display_name = prev_display_name;
+                        group.external_id = prev_external_id;
+                        group.member_ids = prev_members;
+                        group.updated_at = prev_updated_at;
+                    }
+                    return Err(err);
+                }
+            };
+
+            let added: Vec<Uuid> = next_members.difference(&prev_members).copied().collect();
+            let removed: Vec<Uuid> = prev_members.difference(&next_members).copied().collect();
+            let (action, target, outcome) = if !added.is_empty() && removed.is_empty() {
+                let first_name = guard
+                    .users
+                    .get(&added[0])
+                    .map(|u| u.username.clone())
+                    .unwrap_or_else(|| added[0].to_string());
+                let target = if added.len() == 1 {
+                    format!("{first_name} -> {next_display_name}")
+                } else {
+                    format!("{} users -> {next_display_name}", added.len())
+                };
+                let outcome = match mapped_role.as_deref() {
+                    Some(role) => format!("{role} role granted"),
+                    None => format!("Added to {next_display_name}"),
+                };
+                ("scim.group.member_added", target, outcome)
+            } else if !removed.is_empty() && added.is_empty() {
+                let first_name = guard
+                    .users
+                    .get(&removed[0])
+                    .map(|u| u.username.clone())
+                    .unwrap_or_else(|| removed[0].to_string());
+                let target = if removed.len() == 1 {
+                    format!("{first_name} -> {next_display_name}")
+                } else {
+                    format!("{} users -> {next_display_name}", removed.len())
+                };
+                let outcome = match mapped_role.as_deref() {
+                    Some(role) => format!("{role} role revoked"),
+                    None => format!("Removed from {next_display_name}"),
+                };
+                ("scim.group.member_removed", target, outcome)
+            } else {
+                (
+                    "scim.group.updated",
+                    next_display_name.clone(),
+                    format!("Group updated ({} member(s))", next_members.len()),
+                )
+            };
+
+            let record = {
+                let g = guard.scim_groups.get(&group_id).ok_or_else(|| {
+                    ServerError::Internal("SCIM group vanished after patch".to_owned())
+                })?;
+                guard.scim_group_record(g)
+            };
+
+            let audit_event = AuditEvent {
+                actor_id: None,
+                actor_role: "scim".to_owned(),
+                action: action.to_owned(),
+                resource_kind: "scim_group".to_owned(),
+                resource_id: group_id.to_string(),
+                metadata: json!({
+                    "token_id": caller.token_id.to_string(),
+                    "token_name": caller.token_name,
+                    "token_prefix": caller.token_prefix,
+                    "group_name": next_display_name,
+                    "target": target,
+                    "added_count": added.len(),
+                    "removed_count": removed.len(),
+                    "outcome": outcome,
+                }),
+                ..Default::default()
+            };
+
+            Ok((
+                ScimGroupMutationResult {
+                    group: record,
+                    affected_user_ids: changed,
+                },
+                audit_event,
+            ))
+        })
+        .await
+    }
+
+    async fn scim_delete_group(
+        &self,
+        caller: &ScimTokenAuth,
+        group_id: Uuid,
+    ) -> Result<ScimGroupMutationResult> {
+        self.audited_write(|guard| {
+            let removed_group = guard.scim_groups.remove(&group_id).ok_or_else(|| {
+                ServerError::NotFound {
+                    resource: "scim_group",
+                    id: group_id.to_string(),
+                }
+            })?;
+            let record = guard.scim_group_record(&removed_group);
+            let former_members: Vec<Uuid> = removed_group.member_ids.iter().copied().collect();
+            let changed = match guard.sync_scim_roles_for_users(&former_members) {
+                Ok(c) => c,
+                Err(err) => {
+                    guard.scim_groups.insert(group_id, removed_group);
+                    return Err(err);
+                }
+            };
+
+            let audit_event = AuditEvent {
+                actor_id: None,
+                actor_role: "scim".to_owned(),
+                action: "scim.group.deleted".to_owned(),
+                resource_kind: "scim_group".to_owned(),
+                resource_id: group_id.to_string(),
+                metadata: json!({
+                    "token_id": caller.token_id.to_string(),
+                    "token_name": caller.token_name,
+                    "token_prefix": caller.token_prefix,
+                    "group_name": record.display_name,
+                    "target": record.display_name,
+                    "outcome": format!("Group deleted ({} member(s) resynced)", former_members.len()),
+                }),
+                ..Default::default()
+            };
+
+            Ok((
+                ScimGroupMutationResult {
+                    group: record,
+                    affected_user_ids: changed,
+                },
+                audit_event,
+            ))
+        })
+        .await
+    }
+
+    async fn update_scim_group_mapping(
+        &self,
+        actor: &AuthUser,
+        group_id: Uuid,
+        req: UpdateScimGroupMappingRequest,
+    ) -> Result<(ScimGroupSummary, Vec<Uuid>)> {
+        let normalized_role = req
+            .mapped_role
+            .map(|r| r.trim().to_owned())
+            .filter(|r| !r.is_empty());
+
+        self.audited_write(|guard| {
+            let (_actor_roles, actor_perms) =
+                guard.actor_effective_state(actor, Permission::UsersManage)?;
+            let delegable_perms = delegable_permissions_for(&actor_perms);
+            let target_role_perms = match normalized_role.as_deref() {
+                Some(role_slug) => {
+                    let role_id = guard
+                        .role_ids_by_name
+                        .get(role_slug)
+                        .copied()
+                        .ok_or_else(|| {
+                            ServerError::Validation(format!("unknown RBAC role '{role_slug}'"))
+                        })?;
+                    let role = guard.roles.get(&role_id).ok_or_else(|| {
+                        ServerError::Validation(format!("unknown RBAC role '{role_slug}'"))
+                    })?;
+                    Some(role.permissions.clone())
+                }
+                None => None,
+            };
+            let (prev_role, prev_updated_at, member_ids, display_name) = {
+                let g = guard
+                    .scim_groups
+                    .get(&group_id)
+                    .ok_or_else(|| ServerError::NotFound {
+                        resource: "scim_group",
+                        id: group_id.to_string(),
+                    })?;
+                (
+                    g.mapped_role.clone(),
+                    g.updated_at,
+                    g.member_ids.iter().copied().collect::<Vec<_>>(),
+                    g.display_name.clone(),
+                )
+            };
+
+            let actor_is_member = member_ids.contains(&actor.id());
+            if let Some(ref role_perms) = target_role_perms {
+                require_permission_subset(
+                    &delegable_perms,
+                    role_perms,
+                    "privilege escalation blocked: cannot map SCIM group to a role with permissions you do not hold",
+                )?;
+                if actor_is_member {
+                    require_permission_subset(
+                        &actor_perms,
+                        role_perms,
+                        "self-escalation blocked: cannot map a SCIM group you belong to to a role with permissions you do not hold",
+                    )?;
+                }
+            }
+            if prev_role != normalized_role
+                && let Some(ref prev_slug) = prev_role
+                && let Some(prev_role_id) = guard.role_ids_by_name.get(prev_slug).copied()
+                && let Some(prev_role_rec) = guard.roles.get(&prev_role_id)
+            {
+                require_permission_subset(
+                    &delegable_perms,
+                    &prev_role_rec.permissions,
+                    "target-dominance violation: cannot modify SCIM group mapped to a role with permissions you do not hold",
+                )?;
+            }
+
+            {
+                let g = guard.scim_groups.get_mut(&group_id).ok_or_else(|| {
+                    ServerError::Internal("SCIM group vanished during mapping update".to_owned())
+                })?;
+                g.mapped_role = normalized_role.clone();
+                g.updated_at = Timestamp::now();
+            }
+
+            let changed = match guard.sync_scim_roles_for_users(&member_ids) {
+                Ok(c) => c,
+                Err(err) => {
+                    if let Some(g) = guard.scim_groups.get_mut(&group_id) {
+                        g.mapped_role = prev_role;
+                        g.updated_at = prev_updated_at;
+                    }
+                    return Err(err);
+                }
+            };
+
+            let summary = {
+                let g = guard.scim_groups.get(&group_id).ok_or_else(|| {
+                    ServerError::Internal("SCIM group vanished after mapping update".to_owned())
+                })?;
+                guard.scim_group_summary(g)
+            };
+
+            let outcome = match normalized_role.as_deref() {
+                Some(role) => format!("Mapped to {role} ({} member(s) synced)", member_ids.len()),
+                None => format!(
+                    "Role mapping cleared ({} member(s) synced)",
+                    member_ids.len()
+                ),
+            };
+
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "scim.group.mapping_updated".to_owned(),
+                resource_kind: "scim_group".to_owned(),
+                resource_id: group_id.to_string(),
+                metadata: json!({
+                    "group_name": display_name,
+                    "mapped_role": normalized_role,
+                    "actor_username": actor.profile.username,
+                    "target": display_name,
+                    "outcome": outcome,
+                }),
+                ..Default::default()
+            };
+
+            Ok(((summary, changed), audit_event))
+        })
+        .await
+    }
+
+    async fn list_scim_activity(&self, limit: usize) -> Result<Vec<ScimActivityEntry>> {
+        let clamped = limit.clamp(1, 200);
+        let page = self
+            .list_audit(AuditListParams {
+                action: Some("scim.".to_owned()),
+                order: AuditSortOrder::Desc,
+                limit: Some(clamped),
+                ..Default::default()
+            })
+            .await?;
+        Ok(page
+            .entries
+            .iter()
+            .map(scim_activity_from_audit_entry)
+            .collect())
     }
 
     async fn list_roles(&self) -> Result<Vec<RoleRecord>> {
@@ -36159,6 +37694,9 @@ impl MetadataStore for InMemoryStore {
                     password_hash: secret_string(password_hash),
                     oidc_subject: None,
                     is_service_account: false,
+                    provisioning_source: ProvisioningSource::Local,
+                    scim_external_id: None,
+                    scim_managed_roles: BTreeSet::new(),
                 };
                 let profile = guard.user_profile(&stored);
                 guard.insert_user(stored);
@@ -70741,6 +72279,9 @@ mod tests {
                         created_at: base_ts,
                         oidc_subject: None,
                         is_service_account: false,
+                        provisioning_source: ProvisioningSource::Local,
+                        scim_external_id: None,
+                        scim_managed_roles: BTreeSet::new(),
                     },
                 );
             }

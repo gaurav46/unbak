@@ -1047,7 +1047,8 @@ function AuthenticatedWorkspaceContent({
                 route.params.tab === 'users' ||
                 route.params.tab === 'groups' ||
                 route.params.tab === 'roles' ||
-                route.params.tab === 'applications'
+                route.params.tab === 'applications' ||
+                route.params.tab === 'scim'
                   ? route.params.tab
                   : null
               }

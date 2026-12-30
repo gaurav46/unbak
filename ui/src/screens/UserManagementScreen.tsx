@@ -11,6 +11,7 @@ import { ApplicationsTab } from './user-management/ApplicationsTab';
 import { GroupsTab } from './user-management/GroupsTab';
 import { OidcStatusCard } from './user-management/OidcStatusCard';
 import { RolesTab } from './user-management/RolesTab';
+import { ScimProvisioningTab } from './user-management/ScimProvisioningTab';
 import { UsersTab } from './user-management/UsersTab';
 
 export interface UserManagementScreenProps {
@@ -52,6 +53,7 @@ export function UserManagementScreen({
     if (canManageUsers || canManageRoles) tabs.push({ id: 'groups', label: 'Groups' });
     if (canManageRoles) tabs.push({ id: 'roles', label: 'Roles & Permissions' });
     if (canManageUsers) tabs.push({ id: 'applications', label: 'Applications' });
+    if (canManageUsers) tabs.push({ id: 'scim', label: 'SCIM Provisioning' });
     return tabs;
   }, [canManageUsers, canManageRoles]);
 
@@ -169,6 +171,9 @@ export function UserManagementScreen({
                       permissions={permissions}
                     />
                   );
+                }
+                if (tabId === 'scim' && canManageUsers) {
+                  return <ScimProvisioningTab />;
                 }
                 return null;
               }}

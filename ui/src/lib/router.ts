@@ -1,7 +1,7 @@
 import type { RealtimeEvent } from '../api/types';
 import type { ScreenId } from './screenMeta';
 
-export type AccessTab = 'users' | 'groups' | 'roles' | 'applications';
+export type AccessTab = 'users' | 'groups' | 'roles' | 'applications' | 'scim';
 export type CatalogView = 'tree' | 'changes';
 export type ClassificationTab = 'queue' | 'rules';
 export type KeysTab = 'secrets' | 'pqc';
@@ -199,7 +199,7 @@ const VALID_SCREENS = new Set<ScreenId>([
   'account',
 ]);
 
-const VALID_ACCESS_TABS = new Set<AccessTab>(['users', 'groups', 'roles', 'applications']);
+const VALID_ACCESS_TABS = new Set<AccessTab>(['users', 'groups', 'roles', 'applications', 'scim']);
 const VALID_CLASSIFICATION_TABS = new Set<ClassificationTab>(['queue', 'rules']);
 const VALID_KEYS_TABS = new Set<KeysTab>(['secrets', 'pqc']);
 const VALID_SYSTEM_TABS = new Set<SystemTab>(['status', 'settings']);

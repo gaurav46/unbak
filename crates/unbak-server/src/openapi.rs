@@ -716,6 +716,51 @@ fn build_paths() -> Value {
         json!({ "post": op("revokeUserSessions", "users", "Immediately revoke all active bearer tokens for a user (users:manage)", true, json!([id_param.clone()]), None, "200", ref_schema("RevokeSessionsResponse")) }),
     );
     add(
+        "/api/scim/tokens",
+        json!({
+            "get": op("listScimTokens", "scim", "List SCIM 2.0 bearer tokens and lifecycle metadata without exposing hashes or plaintext (users:manage)", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("ScimTokenSummary") })),
+            "post": op("createScimToken", "scim", "Generate a new SCIM 2.0 bearer token for IdP provisioning; plaintext returned once (users:manage, roles:manage)", true, json!([]), Some(req_body("CreateScimTokenRequest")), "201", ref_schema("CreateScimTokenResponse"))
+        }),
+    );
+    add(
+        "/api/scim/tokens/{id}",
+        json!({
+            "delete": op("revokeScimToken", "scim", "Revoke a SCIM 2.0 bearer token immediately (users:manage, roles:manage)", true, json!([id_param.clone()]), None, "200", ref_schema("ScimTokenSummary"))
+        }),
+    );
+    add(
+        "/api/scim/groups",
+        json!({
+            "get": op("listScimGroups", "scim", "List synced SCIM 2.0 IdP groups, member counts, and mapped unbak RBAC roles (users:manage)", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("ScimGroupSummary") }))
+        }),
+    );
+    add(
+        "/api/scim/groups/{id}/mapping",
+        json!({
+            "put": op("updateScimGroupMapping", "scim", "Map or unmap a synced SCIM 2.0 IdP group to an unbak RBAC role and sync member roles immediately (users:manage)", true, json!([id_param.clone()]), Some(req_body("UpdateScimGroupMappingRequest")), "200", ref_schema("ScimGroupSummary"))
+        }),
+    );
+    add(
+        "/api/scim/activity",
+        json!({
+            "get": op(
+                "listScimActivity",
+                "scim",
+                "List recent PQC-signed SCIM 2.0 provisioning activity entries from the audit log (users:manage)",
+                true,
+                json!([{
+                    "name": "limit",
+                    "in": "query",
+                    "required": false,
+                    "schema": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 }
+                }]),
+                None,
+                "200",
+                json!({ "type": "array", "items": ref_schema("ScimActivityEntry") })
+            )
+        }),
+    );
+    add(
         "/api/roles",
         json!({
             "get": op("listRoles", "roles", "List built-in and custom roles with granular permission matrices (users:manage or roles:manage)", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("RoleRecord") })),
@@ -3540,10 +3585,18 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "ProvisioningSource",
+        json!({
+            "type": "string",
+            "enum": ["local", "oidc", "scim"],
+            "description": "Origin of the user account lifecycle (local admin console, OIDC JIT, or SCIM 2.0 directory sync)."
+        }),
+    );
+    add(
         "UserProfile",
         json!({
             "type": "object",
-            "required": ["id", "username", "display_name", "roles", "permissions", "permission_overrides", "active", "active_sessions", "auth_source", "created_at"],
+            "required": ["id", "username", "display_name", "roles", "permissions", "permission_overrides", "active", "active_sessions", "auth_source", "provisioning_source", "created_at"],
             "properties": {
                 "id": { "type": "string", "format": "uuid" },
                 "username": { "type": "string" },
@@ -3557,7 +3610,90 @@ fn build_schemas() -> Value {
                 "active_sessions": { "type": "integer", "minimum": 0 },
                 "auth_source": ref_schema("AuthSource"),
                 "sso_issuer": { "type": ["string", "null"] },
+                "provisioning_source": ref_schema("ProvisioningSource"),
+                "scim_external_id": { "type": ["string", "null"] },
                 "created_at": { "type": "string", "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "CreateScimTokenRequest",
+        json!({
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+                "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+                "expires_in_days": { "type": ["integer", "null"], "minimum": 1, "maximum": 3650 }
+            }
+        }),
+    );
+    add(
+        "ScimTokenSummary",
+        json!({
+            "type": "object",
+            "required": ["id", "name", "token_prefix", "created_at", "active"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "name": { "type": "string" },
+                "token_prefix": { "type": "string" },
+                "created_at": { "type": "string", "format": "date-time" },
+                "expires_at": { "type": ["string", "null"], "format": "date-time" },
+                "last_used_at": { "type": ["string", "null"], "format": "date-time" },
+                "revoked_at": { "type": ["string", "null"], "format": "date-time" },
+                "active": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
+        "CreateScimTokenResponse",
+        json!({
+            "type": "object",
+            "required": ["token", "bearer_token", "token_type"],
+            "properties": {
+                "token": ref_schema("ScimTokenSummary"),
+                "bearer_token": { "type": "string" },
+                "token_type": { "type": "string" }
+            }
+        }),
+    );
+    add(
+        "ScimGroupSummary",
+        json!({
+            "type": "object",
+            "required": ["id", "display_name", "member_count", "created_at", "updated_at"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "display_name": { "type": "string" },
+                "external_id": { "type": ["string", "null"] },
+                "member_count": { "type": "integer", "minimum": 0 },
+                "mapped_role": { "type": ["string", "null"] },
+                "created_at": { "type": "string", "format": "date-time" },
+                "updated_at": { "type": "string", "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "UpdateScimGroupMappingRequest",
+        json!({
+            "type": "object",
+            "properties": {
+                "mapped_role": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "ScimActivityEntry",
+        json!({
+            "type": "object",
+            "required": ["seq", "timestamp", "action", "event_label", "target", "outcome", "actor"],
+            "properties": {
+                "seq": { "type": "integer", "minimum": 0 },
+                "timestamp": { "type": "string", "format": "date-time" },
+                "action": { "type": "string" },
+                "event_label": { "type": "string" },
+                "target": { "type": "string" },
+                "outcome": { "type": "string" },
+                "actor": { "type": "string" }
             }
         }),
     );
@@ -9533,6 +9669,11 @@ mod tests {
         assert!(paths.contains_key("/api/users/{id}"));
         assert!(paths.contains_key("/api/users/{id}/reset-password"));
         assert!(paths.contains_key("/api/users/{id}/revoke-sessions"));
+        assert!(paths.contains_key("/api/scim/tokens"));
+        assert!(paths.contains_key("/api/scim/tokens/{id}"));
+        assert!(paths.contains_key("/api/scim/groups"));
+        assert!(paths.contains_key("/api/scim/groups/{id}/mapping"));
+        assert!(paths.contains_key("/api/scim/activity"));
         assert!(paths.contains_key("/api/roles"));
         assert!(paths.contains_key("/api/roles/{id}"));
         assert!(paths.contains_key("/api/connections/{id}"));

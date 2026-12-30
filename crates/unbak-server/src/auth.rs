@@ -818,6 +818,8 @@ mod tests {
             active_sessions: 0,
             auth_source: crate::models::AuthSource::Local,
             sso_issuer: None,
+            provisioning_source: crate::models::ProvisioningSource::Local,
+            scim_external_id: None,
             created_at: Timestamp::now(),
         });
         assert_eq!(user.primary_role_label(), "viewer");

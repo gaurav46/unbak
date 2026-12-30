@@ -15,7 +15,14 @@ export type RuntimeEnvironmentSettingsResponse = Schemas['RuntimeEnvironmentSett
 export type UpdateRuntimeEnvironmentSettingRequest =
   Schemas['UpdateRuntimeEnvironmentSettingRequest'];
 export type AuthSource = Schemas['AuthSource'];
+export type ProvisioningSource = Schemas['ProvisioningSource'];
 export type UserProfile = Schemas['UserProfile'];
+export type CreateScimTokenRequest = Schemas['CreateScimTokenRequest'];
+export type ScimTokenSummary = Schemas['ScimTokenSummary'];
+export type CreateScimTokenResponse = Schemas['CreateScimTokenResponse'];
+export type ScimGroupSummary = Schemas['ScimGroupSummary'];
+export type UpdateScimGroupMappingRequest = Schemas['UpdateScimGroupMappingRequest'];
+export type ScimActivityEntry = Schemas['ScimActivityEntry'];
 export type LoginRequest = Schemas['LoginRequest'];
 export type LoginResponse = Schemas['LoginResponse'];
 export type OidcAdminConfigResponse = Schemas['OidcAdminConfigResponse'];

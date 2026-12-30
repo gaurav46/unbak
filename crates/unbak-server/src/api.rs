@@ -59,6 +59,8 @@ use crate::models::{
     CreatePolicyRequest,
     CreatePolicyVersionRequest,
     CreateRoleRequest,
+    CreateScimTokenRequest,
+    CreateScimTokenResponse,
     CreateSecretRequest,
     CreateSinkRequest,
     CreateTransformPresetRequest,
@@ -191,6 +193,9 @@ use crate::models::{
     SchemaChangeSeverity,
     SchemaChangeStatus,
     SchemaChangesSummary,
+    ScimActivityEntry,
+    ScimGroupSummary,
+    ScimTokenSummary,
     SecretRef,
     SeedSampleDatasetResponse,
     SetGroupRolesRequest,
@@ -230,6 +235,7 @@ use crate::models::{
     UpdatePolicyRequest,
     UpdateRoleRequest,
     UpdateRuntimeEnvironmentSettingRequest,
+    UpdateScimGroupMappingRequest,
     UpdateSecretRequest,
     UpdateSinkRequest,
     UpdateTransformPresetRequest,
@@ -1311,6 +1317,18 @@ pub fn build_router(mut state: AppState) -> Router {
             delete(remove_group_member),
         )
         .route("/api/groups/{id}/roles", put(set_group_roles))
+        .route(
+            "/api/scim/tokens",
+            get(list_scim_tokens).post(create_scim_token),
+        )
+        .route("/api/scim/tokens/{id}", delete(revoke_scim_token))
+        .route("/api/scim/groups", get(list_scim_groups))
+        .route(
+            "/api/scim/groups/{id}/mapping",
+            put(update_scim_group_mapping),
+        )
+        .route("/api/scim/activity", get(list_scim_activity))
+        .merge(crate::scim::build_scim_router())
         .route(
             "/api/connections",
             get(list_connections).post(create_connection),
@@ -4114,6 +4132,89 @@ async fn revoke_user_sessions(
         EventSeverity::Warning,
     );
     Ok(Json(res))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ScimActivityQuery {
+    limit: Option<usize>,
+}
+
+async fn list_scim_tokens(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<ScimTokenSummary>>> {
+    user.require_permission(Permission::UsersManage)?;
+    Ok(Json(state.store.list_scim_tokens().await?))
+}
+
+async fn create_scim_token(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<CreateScimTokenRequest>,
+) -> Result<(StatusCode, Json<CreateScimTokenResponse>)> {
+    user.require_permission(Permission::UsersManage)?;
+    user.require_permission(Permission::RolesManage)?;
+    let created = state.store.create_scim_token(&user, req).await?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn revoke_scim_token(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(token_id): ApiPath<Uuid>,
+) -> Result<Json<ScimTokenSummary>> {
+    user.require_permission(Permission::UsersManage)?;
+    user.require_permission(Permission::RolesManage)?;
+    let revoked = state.store.revoke_scim_token(&user, token_id).await?;
+    Ok(Json(revoked))
+}
+
+async fn list_scim_groups(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<ScimGroupSummary>>> {
+    user.require_permission(Permission::UsersManage)?;
+    Ok(Json(state.store.list_scim_group_summaries().await?))
+}
+
+async fn update_scim_group_mapping(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(group_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<UpdateScimGroupMappingRequest>,
+) -> Result<Json<ScimGroupSummary>> {
+    user.require_permission(Permission::UsersManage)?;
+    let (summary, affected_users) = state
+        .store
+        .update_scim_group_mapping(&user, group_id, req)
+        .await?;
+    if !affected_users.is_empty() {
+        emit_event(
+            &state,
+            &user,
+            RealtimeEventKind::UserUpdated,
+            "user",
+            group_id.to_string(),
+            None,
+            format!(
+                "{} updated SCIM role mapping for group {}",
+                user.profile.username, summary.display_name
+            ),
+            Some(affected_users),
+            EventSeverity::Info,
+        );
+    }
+    Ok(Json(summary))
+}
+
+async fn list_scim_activity(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<ScimActivityQuery>,
+) -> Result<Json<Vec<ScimActivityEntry>>> {
+    user.require_permission(Permission::UsersManage)?;
+    let limit = query.limit.unwrap_or(50);
+    Ok(Json(state.store.list_scim_activity(limit).await?))
 }
 
 async fn list_roles(

@@ -4725,6 +4725,7 @@ export const handlers: HttpHandler[] = [
         roles: [...inv.roles],
         permission_overrides: inv.permission_overrides.map((ov) => ({ ...ov })),
         active: true,
+        provisioning_source: 'local' as const,
         created_at: nowIso,
         password,
       };
@@ -4913,6 +4914,7 @@ export const handlers: HttpHandler[] = [
         roles: [roleRec.name],
         permission_overrides: [] as PermissionOverride[],
         active: true,
+        provisioning_source: 'local' as const,
         created_at: nowIso,
         password,
       };
@@ -5144,6 +5146,7 @@ export const handlers: HttpHandler[] = [
         roles,
         permission_overrides: overrides,
         active: true,
+        provisioning_source: 'local' as const,
         created_at: new Date().toISOString(),
         password,
       };
@@ -5433,6 +5436,125 @@ export const handlers: HttpHandler[] = [
       revokedUserIds: [userId],
     });
     return { user_id: userId, revoked_count: revoked };
+  }),
+  route('get', '/scim/tokens', ({ caller }) => {
+    requirePermission(caller, 'users:manage');
+    return state.scimTokens.map((t) => ({ ...t }));
+  }),
+  route('post', '/scim/tokens', async ({ request, caller }) => {
+    requirePermission(caller, 'users:manage');
+    requirePermission(caller, 'roles:manage');
+    const body = (await request.json()) as { name?: string };
+    const name = (body.name ?? '').trim();
+    if (!name || name.length > 120) {
+      throw badRequest('SCIM token name must be 1..=120 characters');
+    }
+    const id = nextMockId(MOCK_ID_KIND.user);
+    const suffix = id.replace(/-/g, '').slice(0, 24);
+    const bearerToken = `scim_live_${suffix}`;
+    const tokenSummary = {
+      id,
+      name,
+      token_prefix: `scim_live_${suffix.slice(0, 4)}...`,
+      created_at: new Date().toISOString(),
+      last_used_at: null,
+      revoked_at: null,
+      active: true,
+    };
+    state.scimTokens.unshift(tokenSummary);
+    state.scimActivity.unshift({
+      seq: (state.scimActivity[0]?.seq ?? 100) + 1,
+      timestamp: tokenSummary.created_at,
+      action: 'scim.token.created',
+      event_label: 'SCIM token generated',
+      target: name,
+      outcome: `Prefix ${tokenSummary.token_prefix}`,
+      actor: caller.username,
+    });
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'scim.token.created',
+      resource_kind: 'scim_token',
+      resource_id: id,
+      metadata: { name, token_prefix: tokenSummary.token_prefix },
+    });
+    return {
+      token: { ...tokenSummary },
+      bearer_token: bearerToken,
+      token_type: 'Bearer',
+    };
+  }),
+  route('delete', '/scim/tokens/{id}', async ({ params, caller }) => {
+    requirePermission(caller, 'users:manage');
+    requirePermission(caller, 'roles:manage');
+    const tokenId = params.id ?? '';
+    const existing = state.scimTokens.find((t) => t.id === tokenId);
+    if (!existing) throw notFound('scim_token', tokenId);
+    if (existing.active) {
+      existing.active = false;
+      existing.revoked_at = new Date().toISOString();
+      state.scimActivity.unshift({
+        seq: (state.scimActivity[0]?.seq ?? 100) + 1,
+        timestamp: existing.revoked_at,
+        action: 'scim.token.revoked',
+        event_label: 'SCIM token revoked',
+        target: existing.name,
+        outcome: `Prefix ${existing.token_prefix} revoked`,
+        actor: caller.username,
+      });
+      await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: primaryRoleOf(caller),
+        action: 'scim.token.revoked',
+        resource_kind: 'scim_token',
+        resource_id: tokenId,
+        metadata: { name: existing.name, token_prefix: existing.token_prefix },
+      });
+    }
+    return { ...existing };
+  }),
+  route('get', '/scim/groups', ({ caller }) => {
+    requirePermission(caller, 'users:manage');
+    return state.scimGroups.map((g) => ({ ...g }));
+  }),
+  route('put', '/scim/groups/{id}/mapping', async ({ params, request, caller }) => {
+    requirePermission(caller, 'users:manage');
+    const groupId = params.id ?? '';
+    const existing = state.scimGroups.find((g) => g.id === groupId);
+    if (!existing) throw notFound('scim_group', groupId);
+    const body = (await request.json()) as { mapped_role?: string | null };
+    const mappedRole = body.mapped_role ? body.mapped_role.trim() : null;
+    if (mappedRole && !state.roles.some((r) => r.name === mappedRole)) {
+      throw badRequest(`Unknown role: ${mappedRole}`);
+    }
+    existing.mapped_role = mappedRole;
+    existing.updated_at = new Date().toISOString();
+    state.scimActivity.unshift({
+      seq: (state.scimActivity[0]?.seq ?? 100) + 1,
+      timestamp: existing.updated_at,
+      action: 'scim.group.mapping_updated',
+      event_label: 'Group role mapping updated',
+      target: existing.display_name,
+      outcome: mappedRole ? `Mapped to ${mappedRole}` : 'Role mapping cleared',
+      actor: caller.username,
+    });
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'scim.group.mapping_updated',
+      resource_kind: 'scim_group',
+      resource_id: groupId,
+      metadata: { display_name: existing.display_name, mapped_role: mappedRole },
+    });
+    return { ...existing };
+  }),
+  route('get', '/scim/activity', ({ request, caller }) => {
+    requirePermission(caller, 'users:manage');
+    const url = new URL(request.url);
+    const limitParam = Number(url.searchParams.get('limit') ?? '50');
+    const limit = Number.isFinite(limitParam) ? Math.max(1, Math.min(200, limitParam)) : 50;
+    return state.scimActivity.slice(0, limit).map((a) => ({ ...a }));
   }),
   route('get', '/roles', ({ caller }) => {
     requireAnyPermission(caller, ['users:manage', 'roles:manage']);
