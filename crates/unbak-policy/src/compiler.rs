@@ -1307,8 +1307,8 @@ pub(crate) fn enforce_lower_env_rule(
                 on_no_match,
                 ..
             } => is_lower_env_regex_mask_forbidden(label, regex_rules, *on_no_match),
-            // Note: `SequentialInteger`, `RandomNumber`, and `RandomTimestamp` are permitted on
-            // sensitive lower-env columns because source cell values are discarded.
+            // Note: `SequentialInteger`, `RandomNumber`, `RandomBoolean`, and `RandomTimestamp`
+            // are permitted on sensitive lower-env columns because source cell values are discarded.
             // `SequentialInteger` intentionally preserves source row order (and
             // `preserve_nulls: true` preserves the nullness pattern), matching other row-aligned
             // data-free transforms such as `Constant`/`Null`.
@@ -1353,7 +1353,7 @@ pub(crate) fn enforce_lower_env_rule(
                 on_no_match,
                 ..
             } => is_lower_env_regex_mask_forbidden(label, regex_rules, *on_no_match),
-            // Same policy intent as above for `SequentialInteger`, `RandomNumber`, and `RandomTimestamp`.
+            // Same policy intent as above for `SequentialInteger`, `RandomNumber`, `RandomBoolean`, and `RandomTimestamp`.
             _ => false,
         },
         ClassificationLabel::PhiQuasi
@@ -2709,6 +2709,67 @@ fn validate_column_rule(
                 Ok(plain_rule(col_meta.logical_type.clone(), nullable))
             }
         }
+        ColumnRule::RandomBoolean {
+            percent_true,
+            consistent,
+            key_ref,
+            preserve_nulls,
+            consistent_with,
+        } => {
+            if col_meta.logical_type != LogicalType::Boolean {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_meta.name.clone(),
+                    reason: format!(
+                        "`random_boolean` requires a Boolean column, got `{}`",
+                        col_meta.logical_type
+                    ),
+                });
+            }
+            validate_random_boolean_params(
+                table_name,
+                &col_meta.name,
+                None,
+                percent_true.get(),
+                *consistent,
+                key_ref.as_deref(),
+                required_key_refs,
+            )?;
+            let nullable = col_meta.nullable && *preserve_nulls;
+            if *consistent {
+                let consistency_key_column = validate_consistent_with(
+                    table_name,
+                    &col_meta.name,
+                    "random_boolean",
+                    consistent_with.as_deref(),
+                    catalog_cols,
+                )?;
+                let effective_entity = entity_override
+                    .cloned()
+                    .or(default_entity)
+                    .unwrap_or(EntityType::Patient);
+                Ok(ValidatedColumnRule {
+                    output_type: col_meta.logical_type.clone(),
+                    nullable,
+                    entity_type: Some(effective_entity),
+                    entity_key_column: None,
+                    link_group: None,
+                    consistency_key_column,
+                    partition_by_columns: Vec::new(),
+                })
+            } else {
+                if consistent_with.is_some() {
+                    return Err(PolicyError::InvalidRule {
+                        table: table_name.to_owned(),
+                        column: col_meta.name.clone(),
+                        reason:
+                            "`random_boolean` cannot specify `consistent_with` when `consistent` is false"
+                                .to_owned(),
+                    });
+                }
+                Ok(plain_rule(col_meta.logical_type.clone(), nullable))
+            }
+        }
         ColumnRule::RandomTimestamp {
             start_timestamp,
             end_timestamp,
@@ -3896,6 +3957,40 @@ fn validate_composite_leaf_rule(
                 );
             }
         }
+        ColumnRule::RandomBoolean {
+            percent_true,
+            consistent,
+            key_ref,
+            consistent_with,
+            ..
+        } => {
+            if consistent_with.is_some() {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_name.to_owned(),
+                    reason: format!(
+                        "`random_boolean` at {location} cannot specify `consistent_with` inside a composite rule"
+                    ),
+                });
+            }
+            validate_random_boolean_params(
+                table_name,
+                col_name,
+                Some(location),
+                percent_true.get(),
+                *consistent,
+                key_ref.as_deref(),
+                required_key_refs,
+            )?;
+            if *consistent && resolved_entity.is_none() {
+                *resolved_entity = Some(
+                    entity_override
+                        .cloned()
+                        .or_else(|| default_entity.cloned())
+                        .unwrap_or(EntityType::Patient),
+                );
+            }
+        }
         ColumnRule::RandomTimestamp {
             start_timestamp,
             end_timestamp,
@@ -4355,6 +4450,48 @@ fn validate_random_number_params(
             column: col_name.to_owned(),
             reason: format!(
                 "`random_number`{at} cannot specify `key_ref` when `consistent` is false"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn validate_random_boolean_params(
+    table_name: &str,
+    col_name: &str,
+    location: Option<&str>,
+    percent_true: f64,
+    consistent: bool,
+    key_ref: Option<&str>,
+    required_key_refs: &mut BTreeSet<String>,
+) -> Result<()> {
+    let at = location.map_or_else(String::new, |loc| format!(" at {loc}"));
+    if !percent_true.is_finite() || !(0.0..=100.0).contains(&percent_true) {
+        return Err(PolicyError::InvalidRule {
+            table: table_name.to_owned(),
+            column: col_name.to_owned(),
+            reason: format!(
+                "`random_boolean`{at} requires `percent_true` in 0.0..=100.0 (got {percent_true})"
+            ),
+        });
+    }
+    if consistent {
+        let kr = key_ref.unwrap_or("");
+        require_key_ref(
+            table_name,
+            col_name,
+            "random_boolean",
+            kr,
+            required_key_refs,
+        )?;
+    } else if let Some(kr) = key_ref
+        && !kr.trim().is_empty()
+    {
+        return Err(PolicyError::InvalidRule {
+            table: table_name.to_owned(),
+            column: col_name.to_owned(),
+            reason: format!(
+                "`random_boolean`{at} cannot specify `key_ref` when `consistent` is false"
             ),
         });
     }
@@ -5810,6 +5947,172 @@ mod semi_structured_tests {
         )
         .expect_err("SequentialInteger must reject start exceeding UInt8::MAX");
         assert!(matches!(err, PolicyError::InvalidRule { .. }));
+    }
+
+    #[test]
+    fn random_boolean_lower_env_and_range_validation() {
+        use crate::FiniteF64;
+
+        // Accepts Boolean columns and permits lower-env on sensitive labels.
+        for label in [
+            ClassificationLabel::PhiDirect,
+            ClassificationLabel::FreeTextPossiblePhi,
+            ClassificationLabel::Secret,
+        ] {
+            for pct in [0.0, 30.0, 50.0, 100.0] {
+                let rule = ColumnRule::RandomBoolean {
+                    percent_true: FiniteF64::new(pct).unwrap(),
+                    consistent: false,
+                    key_ref: None,
+                    preserve_nulls: true,
+                    consistent_with: None,
+                };
+                compile_typed_rule(
+                    EnvironmentTag::LowerEnv,
+                    label,
+                    "is_vip",
+                    LogicalType::Boolean,
+                    rule,
+                )
+                .expect("RandomBoolean must be permitted on Boolean columns in lower-env");
+            }
+        }
+
+        // Rejects non-Boolean columns.
+        for logical_type in [LogicalType::Utf8, LogicalType::Int64, LogicalType::Float64] {
+            let err = compile_typed_rule(
+                EnvironmentTag::LowerEnv,
+                ClassificationLabel::Public,
+                "bad_col",
+                logical_type,
+                ColumnRule::RandomBoolean {
+                    percent_true: FiniteF64::new(50.0).unwrap(),
+                    consistent: false,
+                    key_ref: None,
+                    preserve_nulls: true,
+                    consistent_with: None,
+                },
+            )
+            .expect_err("RandomBoolean must reject non-Boolean columns");
+            assert!(matches!(err, PolicyError::InvalidRule { .. }));
+        }
+
+        // Rejects out-of-range percent_true.
+        for bad_pct in [-0.1, -50.0, 100.1, 200.0] {
+            let err = compile_typed_rule(
+                EnvironmentTag::LowerEnv,
+                ClassificationLabel::Public,
+                "is_vip",
+                LogicalType::Boolean,
+                ColumnRule::RandomBoolean {
+                    percent_true: FiniteF64::new(bad_pct).unwrap(),
+                    consistent: false,
+                    key_ref: None,
+                    preserve_nulls: true,
+                    consistent_with: None,
+                },
+            )
+            .expect_err("RandomBoolean must reject out-of-range percent_true");
+            assert!(matches!(err, PolicyError::InvalidRule { .. }));
+        }
+    }
+
+    #[test]
+    fn random_boolean_consistency_and_serde_defaults() {
+        use crate::FiniteF64;
+
+        // Consistent mode requires key_ref.
+        let err = compile_typed_rule(
+            EnvironmentTag::LowerEnv,
+            ClassificationLabel::PhiDirect,
+            "is_vip",
+            LogicalType::Boolean,
+            ColumnRule::RandomBoolean {
+                percent_true: FiniteF64::new(30.0).unwrap(),
+                consistent: true,
+                key_ref: None,
+                preserve_nulls: true,
+                consistent_with: None,
+            },
+        )
+        .expect_err("RandomBoolean consistent=true without key_ref must fail");
+        assert!(matches!(err, PolicyError::InvalidRule { .. }));
+
+        // Non-consistent mode rejects key_ref and consistent_with.
+        let err = compile_typed_rule(
+            EnvironmentTag::LowerEnv,
+            ClassificationLabel::PhiDirect,
+            "is_vip",
+            LogicalType::Boolean,
+            ColumnRule::RandomBoolean {
+                percent_true: FiniteF64::new(30.0).unwrap(),
+                consistent: false,
+                key_ref: Some("k1".to_owned()),
+                preserve_nulls: true,
+                consistent_with: None,
+            },
+        )
+        .expect_err("RandomBoolean consistent=false with key_ref must fail");
+        assert!(matches!(err, PolicyError::InvalidRule { .. }));
+
+        let err = compile_typed_rule(
+            EnvironmentTag::LowerEnv,
+            ClassificationLabel::PhiDirect,
+            "is_vip",
+            LogicalType::Boolean,
+            ColumnRule::RandomBoolean {
+                percent_true: FiniteF64::new(30.0).unwrap(),
+                consistent: false,
+                key_ref: None,
+                preserve_nulls: true,
+                consistent_with: Some("patient_id".to_owned()),
+            },
+        )
+        .expect_err("RandomBoolean consistent=false with consistent_with must fail");
+        assert!(matches!(err, PolicyError::InvalidRule { .. }));
+
+        // Consistent mode with key_ref succeeds and records required_key_refs.
+        let plan = compile_typed_rule(
+            EnvironmentTag::LowerEnv,
+            ClassificationLabel::PhiDirect,
+            "is_vip",
+            LogicalType::Boolean,
+            ColumnRule::RandomBoolean {
+                percent_true: FiniteF64::new(30.0).unwrap(),
+                consistent: true,
+                key_ref: Some("k-bool".to_owned()),
+                preserve_nulls: false,
+                consistent_with: None,
+            },
+        )
+        .expect("RandomBoolean consistent=true with key_ref must succeed");
+        assert!(plan.required_key_refs.contains("k-bool"));
+        let col_plan = plan
+            .output_columns
+            .iter()
+            .find(|c| c.name == "is_vip")
+            .unwrap();
+        assert!(!col_plan.nullable);
+
+        // Serde default percent_true == 50.0 and preserve_nulls == true.
+        let parsed: ColumnRule =
+            serde_json::from_str(r#"{"random_boolean":{}}"#).expect("serde default");
+        match parsed {
+            ColumnRule::RandomBoolean {
+                percent_true,
+                consistent,
+                key_ref,
+                preserve_nulls,
+                consistent_with,
+            } => {
+                assert!((percent_true.get() - 50.0).abs() < f64::EPSILON);
+                assert!(!consistent);
+                assert!(key_ref.is_none());
+                assert!(preserve_nulls);
+                assert!(consistent_with.is_none());
+            }
+            other => panic!("expected RandomBoolean, got {other:?}"),
+        }
     }
 
     #[test]
