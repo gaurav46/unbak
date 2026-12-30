@@ -22,6 +22,7 @@
 use arrow_array::Array;
 
 pub mod algebraic;
+pub mod array_map;
 pub mod categorical;
 pub mod character_scramble;
 mod composite_string;

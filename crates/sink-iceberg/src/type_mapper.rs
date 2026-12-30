@@ -154,7 +154,7 @@ impl IcebergTypeMapper {
         logical: &LogicalType,
     ) -> std::result::Result<IcebergPrimitiveType, TypeError> {
         logical.validate()?;
-        Ok(match *logical {
+        Ok(match logical {
             LogicalType::Boolean => IcebergPrimitiveType::Boolean,
             LogicalType::Int8 | LogicalType::Int16 | LogicalType::Int32 | LogicalType::UInt8 => {
                 IcebergPrimitiveType::Int
@@ -162,18 +162,26 @@ impl IcebergTypeMapper {
             LogicalType::Int64 => IcebergPrimitiveType::Long,
             LogicalType::Float32 => IcebergPrimitiveType::Float,
             LogicalType::Float64 => IcebergPrimitiveType::Double,
-            LogicalType::Decimal { precision, scale } => {
-                IcebergPrimitiveType::Decimal { precision, scale }
-            }
+            LogicalType::Decimal { precision, scale } => IcebergPrimitiveType::Decimal {
+                precision: *precision,
+                scale: *scale,
+            },
             LogicalType::Utf8 | LogicalType::LargeUtf8 => IcebergPrimitiveType::String,
             LogicalType::Binary | LogicalType::LargeBinary => IcebergPrimitiveType::Binary,
-            LogicalType::FixedSizeBinary(len) => IcebergPrimitiveType::Fixed(len),
+            LogicalType::FixedSizeBinary(len) => IcebergPrimitiveType::Fixed(*len),
             LogicalType::Date32 => IcebergPrimitiveType::Date,
             LogicalType::Time64Nanosecond => IcebergPrimitiveType::Time,
             LogicalType::TimestampMicrosecond | LogicalType::TimestampNanosecond => {
                 IcebergPrimitiveType::Timestamp
             }
             LogicalType::Uuid => IcebergPrimitiveType::Uuid,
+            LogicalType::List(_) => {
+                return Err(TypeError::UnsupportedSinkType {
+                    sink_kind: self.kind(),
+                    logical_type: logical.to_string(),
+                    reason: "list type is not an Iceberg primitive type",
+                });
+            }
         })
     }
 
@@ -326,6 +334,17 @@ impl TypeMapper for IcebergTypeMapper {
         logical: &LogicalType,
         _nullable: bool,
     ) -> std::result::Result<String, TypeError> {
+        if let LogicalType::List(elem) = logical {
+            if matches!(elem.as_ref(), LogicalType::List(_)) {
+                return Err(TypeError::UnsupportedSinkType {
+                    sink_kind: self.kind(),
+                    logical_type: logical.to_string(),
+                    reason: "nested list types are not supported; only 1D lists are supported",
+                });
+            }
+            let elem_type = self.to_iceberg_primitive(elem)?.as_iceberg_type();
+            return Ok(format!("list<{elem_type}>"));
+        }
         self.to_iceberg_primitive(logical)
             .map(|primitive| primitive.as_iceberg_type())
     }
@@ -743,5 +762,32 @@ mod tests {
                 "mode {mode:?} should keep _unbak_extracted_at optional"
             );
         }
+    }
+
+    #[test]
+    fn maps_list_logical_types_to_iceberg_list_ddl() {
+        let mapper = IcebergTypeMapper;
+        let text_list = LogicalType::list(LogicalType::Utf8).expect("list utf8");
+        let int_list = LogicalType::list(LogicalType::Int32).expect("list int32");
+        let uuid_list = LogicalType::list(LogicalType::Uuid).expect("list uuid");
+
+        assert_eq!(
+            mapper.to_sink_ddl(&text_list, true).expect("list string"),
+            "list<string>"
+        );
+        assert_eq!(
+            mapper.to_sink_ddl(&int_list, false).expect("list int"),
+            "list<int>"
+        );
+        assert_eq!(
+            mapper.to_sink_ddl(&uuid_list, true).expect("list uuid"),
+            "list<uuid>"
+        );
+
+        let nested = LogicalType::List(Box::new(text_list));
+        assert!(matches!(
+            mapper.to_sink_ddl(&nested, true),
+            Err(TypeError::UnsupportedSinkType { .. })
+        ));
     }
 }

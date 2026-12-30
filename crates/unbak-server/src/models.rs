@@ -2970,6 +2970,8 @@ pub enum ColumnAction {
     EventTimestamps,
     /// Two-pass density-aware geographic coordinate generator over paired `(lat, lon)` columns.
     Geo,
+    /// Element-wise transformation over a 1D array/list column (`LogicalType::List`).
+    ArrayMap,
 }
 
 impl ColumnAction {
@@ -3005,6 +3007,7 @@ impl ColumnAction {
         Self::Continuous,
         Self::EventTimestamps,
         Self::Geo,
+        Self::ArrayMap,
     ];
 
     /// Canonical snake_case wire representation.
@@ -3040,6 +3043,7 @@ impl ColumnAction {
             Self::Continuous => "continuous",
             Self::EventTimestamps => "event_timestamps",
             Self::Geo => "geo",
+            Self::ArrayMap => "array_map",
         }
     }
 }
@@ -3190,6 +3194,20 @@ pub struct CsvDefaultRuleParam {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_name: Option<String>,
     /// Optional typed transform parameters for the leaf `action`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform_params: Option<Box<TransformParams>>,
+}
+
+/// Inner element transformation rule for [`ColumnAction::ArrayMap`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ArrayElementRuleParam {
+    /// Element-wise transformation action (nested `array_map` and cross-element/two-pass actions are forbidden).
+    pub action: ColumnAction,
+    /// Optional logical key reference name for keyed element actions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_name: Option<String>,
+    /// Optional typed transform parameters for the element `action`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transform_params: Option<Box<TransformParams>>,
 }
@@ -3417,6 +3435,15 @@ pub struct TransformParams {
     /// Exclusive upper bound ISO 8601 date, time, or timestamp literal for `random_timestamp`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_timestamp: Option<String>,
+    /// Inner element transformation rule for `array_map`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub element_rule: Option<Box<ArrayElementRuleParam>>,
+    /// Preserve `NULL` elements inside arrays as `NULL` for `array_map` (default: `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserve_null_elements: Option<bool>,
+    /// Fallback behavior when an element fails parsing or transformation in `array_map` (default: `null`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_element_error: Option<ParseErrorFallback>,
 }
 
 impl TransformParams {
@@ -3486,6 +3513,9 @@ impl TransformParams {
             && self.min_cell_count.is_none()
             && self.start_timestamp.is_none()
             && self.end_timestamp.is_none()
+            && self.element_rule.is_none()
+            && self.preserve_null_elements.is_none()
+            && self.on_element_error.is_none()
     }
 }
 
@@ -9744,6 +9774,7 @@ mod tests {
                 ColumnAction::Continuous => 27,
                 ColumnAction::EventTimestamps => 28,
                 ColumnAction::Geo => 29,
+                ColumnAction::ArrayMap => 30,
             }
         }
 

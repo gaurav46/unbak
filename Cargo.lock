@@ -3073,6 +3073,7 @@ name = "source-postgres"
 version = "0.1.0"
 dependencies = [
  "arrow-array",
+ "arrow-buffer",
  "arrow-schema",
  "arrow-select",
  "async-trait",
@@ -3585,6 +3586,7 @@ name = "unbak-deid"
 version = "0.1.0"
 dependencies = [
  "arrow-array",
+ "arrow-buffer",
  "arrow-cast",
  "arrow-schema",
  "arrow-select",
@@ -3658,6 +3660,7 @@ dependencies = [
  "anyhow",
  "argon2",
  "arrow-array",
+ "arrow-buffer",
  "arrow-schema",
  "async-trait",
  "aws-lc-rs",

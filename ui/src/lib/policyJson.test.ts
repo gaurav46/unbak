@@ -984,6 +984,100 @@ describe('parsePolicyImportJson', () => {
     }
   });
 
+  it('round-trips array_map rules and rejects nested or out-of-scope element actions', () => {
+    const valid = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [
+          {
+            schema_name: 'public',
+            table_name: 'patient_profiles',
+            columns: [
+              {
+                column: 'contact_tags',
+                action: 'array_map',
+                transform_params: {
+                  element_rule: {
+                    action: 'character_scramble',
+                    key_name: 'patient-token-key',
+                    transform_params: {
+                      preserve_case: true,
+                      consistent: true,
+                    },
+                  },
+                  preserve_null_elements: true,
+                  on_element_error: 'null',
+                },
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    expect(valid.ok).toBe(true);
+    if (valid.ok) {
+      expect(valid.definition.tables[0]?.columns[0]?.action).toBe('array_map');
+      expect(valid.definition.tables[0]?.columns[0]?.transform_params).toEqual({
+        element_rule: {
+          action: 'character_scramble',
+          key_name: 'patient-token-key',
+          transform_params: {
+            preserve_case: true,
+            consistent: true,
+          },
+        },
+        preserve_null_elements: true,
+        on_element_error: 'null',
+      });
+    }
+
+    const nested = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [
+          {
+            schema_name: 'public',
+            table_name: 'patient_profiles',
+            columns: [
+              {
+                column: 'contact_tags',
+                action: 'array_map',
+                transform_params: {
+                  element_rule: {
+                    action: 'array_map',
+                    transform_params: {
+                      element_rule: { action: 'redact' },
+                    },
+                  },
+                },
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    expect(nested.ok).toBe(false);
+
+    const outOfScope = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [
+          {
+            schema_name: 'public',
+            table_name: 'patient_profiles',
+            columns: [
+              {
+                column: 'contact_tags',
+                action: 'array_map',
+                transform_params: {
+                  element_rule: { action: 'geo' },
+                },
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    expect(outOfScope.ok).toBe(false);
+  });
+
   it('preserves geo transform_params on export/import round-trip and rejects invalid geo values', () => {
     const geoDefinition: PolicyDefinition = {
       tables: [
@@ -1498,6 +1592,16 @@ describe('parsePolicyImportJson', () => {
               classification: 'public',
               transform_params: {
                 percent_true: 75,
+              },
+            },
+            {
+              column: 'array_map_col',
+              action: 'array_map',
+              classification: 'pii',
+              transform_params: {
+                element_rule: { action: 'redact' },
+                preserve_null_elements: true,
+                on_element_error: 'null',
               },
             },
           ],

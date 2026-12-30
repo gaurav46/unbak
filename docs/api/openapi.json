@@ -374,6 +374,34 @@
         ],
         "type": "object"
       },
+      "ArrayElementRuleParam": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/ColumnAction"
+          },
+          "key_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "transform_params": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TransformParams"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
       "AuditEntry": {
         "properties": {
           "action": {
@@ -1378,7 +1406,8 @@
           "cross_table_sum",
           "continuous",
           "event_timestamps",
-          "geo"
+          "geo",
+          "array_map"
         ],
         "type": "string"
       },
@@ -11384,6 +11413,16 @@
               "null"
             ]
           },
+          "element_rule": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ArrayElementRuleParam"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "email_domain": {
             "maxLength": 253,
             "minLength": 1,
@@ -11585,6 +11624,16 @@
               }
             ]
           },
+          "on_element_error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ParseErrorFallback"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "on_empty_group": {
             "oneOf": [
               {
@@ -11678,6 +11727,12 @@
             ]
           },
           "preserve_case": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "preserve_null_elements": {
             "type": [
               "boolean",
               "null"
