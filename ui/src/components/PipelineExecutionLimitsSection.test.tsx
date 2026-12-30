@@ -150,12 +150,10 @@ function ExecutionLimitsHarness({
   idPrefix = 'test-limits',
   workerMemory = createWorkerMemory(),
   initialDraft = createExecutionLimitsDraft(null),
-  errorSummaryId,
 }: {
   idPrefix?: string;
   workerMemory?: OnlineWorkerMemorySummary;
   initialDraft?: ExecutionLimitsDraft;
-  errorSummaryId?: string;
 }) {
   const [draft, setDraft] = useState<ExecutionLimitsDraft>(initialDraft);
   const validation = validateExecutionLimitsDraft(draft, null);
@@ -165,7 +163,6 @@ function ExecutionLimitsHarness({
       draft={draft}
       validation={validation}
       workerMemory={workerMemory}
-      errorSummaryId={errorSummaryId}
       onChange={(patch) => setDraft((prev) => ({ ...prev, ...patch }))}
     />
   );
@@ -225,9 +222,7 @@ describe('PipelineExecutionLimitsSection accessibility', () => {
 
   it('keeps the clamp status region empty when memory budget is invalid or telemetry is not ready', async () => {
     const user = userEvent.setup();
-    const { rerender } = render(
-      <ExecutionLimitsHarness errorSummaryId="test-limits-error-summary" />,
-    );
+    const { rerender } = render(<ExecutionLimitsHarness />);
 
     const memoryInput = screen.getByLabelText(/memory budget \(mib\)/i);
     const statusNode = screen.getByTestId('test-limits-memory-clamp-status');
@@ -236,9 +231,16 @@ describe('PipelineExecutionLimitsSection accessibility', () => {
     expect(screen.getByTestId('test-limits-memory-clamp-status')).toBe(statusNode);
     expect(statusNode).toBeEmptyDOMElement();
     expect(screen.queryByTestId('test-limits-memory-clamp-warning')).not.toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(memoryInput).toHaveAttribute('aria-invalid', 'true');
     expect(memoryInput).toHaveAttribute(
       'aria-describedby',
-      'test-limits-memory-budget-hint test-limits-error-summary',
+      'test-limits-memory-budget-hint test-limits-memory-budget-mib-error',
+    );
+    const memoryErrorEl = document.getElementById('test-limits-memory-budget-mib-error');
+    expect(memoryErrorEl).toHaveAttribute('aria-live', 'polite');
+    expect(memoryErrorEl).toHaveTextContent(
+      'Memory budget must be an integer between 1 and 4095 MiB.',
     );
 
     await user.clear(memoryInput);
@@ -247,7 +249,6 @@ describe('PipelineExecutionLimitsSection accessibility', () => {
 
     rerender(
       <ExecutionLimitsHarness
-        errorSummaryId="test-limits-error-summary"
         workerMemory={createWorkerMemory({
           lowestCeilingBytes: 128 * 1024 * 1024,
           lowestCeilingMib: 128,
@@ -260,7 +261,6 @@ describe('PipelineExecutionLimitsSection accessibility', () => {
 
     rerender(
       <ExecutionLimitsHarness
-        errorSummaryId="test-limits-error-summary"
         workerMemory={createWorkerMemory({
           telemetryStatus: 'error',
           lowestCeilingBytes: null,
@@ -273,6 +273,60 @@ describe('PipelineExecutionLimitsSection accessibility', () => {
     expect(statusNode).toBeEmptyDOMElement();
     expect(screen.queryByTestId('test-limits-memory-clamp-warning')).not.toBeInTheDocument();
     expect(memoryInput).toHaveAttribute('aria-describedby', 'test-limits-memory-budget-hint');
+  });
+
+  it('links each invalid input to its own polite inline error when multiple limits fail simultaneously', async () => {
+    const user = userEvent.setup();
+    render(<ExecutionLimitsHarness />);
+
+    const maxConcurrentInput = screen.getByLabelText(/max concurrent partitions/i);
+    const runTimeoutInput = screen.getByLabelText(/run timeout \(min\)/i);
+    const partitionTimeoutInput = screen.getByLabelText(/partition timeout \(sec\)/i);
+
+    await user.type(maxConcurrentInput, '0');
+    await user.type(runTimeoutInput, '0');
+    await user.type(partitionTimeoutInput, '10');
+
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    expect(maxConcurrentInput).toHaveAttribute('aria-invalid', 'true');
+    expect(maxConcurrentInput).toHaveAttribute(
+      'aria-describedby',
+      'test-limits-max-concurrent-error',
+    );
+    expect(document.getElementById('test-limits-max-concurrent-error')).toHaveAttribute(
+      'aria-live',
+      'polite',
+    );
+    expect(document.getElementById('test-limits-max-concurrent-error')).toHaveTextContent(
+      'Max concurrent partitions must be an integer between 1 and 1000.',
+    );
+
+    expect(runTimeoutInput).toHaveAttribute('aria-invalid', 'true');
+    expect(runTimeoutInput).toHaveAttribute(
+      'aria-describedby',
+      'test-limits-run-timeout-mins-error',
+    );
+    expect(document.getElementById('test-limits-run-timeout-mins-error')).toHaveAttribute(
+      'aria-live',
+      'polite',
+    );
+    expect(document.getElementById('test-limits-run-timeout-mins-error')).toHaveTextContent(
+      'Run timeout must be between 1 and 10080 minutes (7 days).',
+    );
+
+    expect(partitionTimeoutInput).toHaveAttribute('aria-invalid', 'true');
+    expect(partitionTimeoutInput).toHaveAttribute(
+      'aria-describedby',
+      'test-limits-partition-timeout-secs-error',
+    );
+    expect(document.getElementById('test-limits-partition-timeout-secs-error')).toHaveAttribute(
+      'aria-live',
+      'polite',
+    );
+    expect(document.getElementById('test-limits-partition-timeout-secs-error')).toHaveTextContent(
+      'Partition timeout must be between 30 and 86400 seconds (24 hours).',
+    );
   });
 
   it('keeps a single persistent role="status" node across telemetry loading, error, and ready states with Retry outside role="status"', async () => {

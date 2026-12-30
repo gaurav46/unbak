@@ -7,7 +7,7 @@ import {
   getMemoryBudgetClampState,
   type OnlineWorkerMemorySummary,
 } from '../lib/workerMemory';
-import { OutlinedButton, TextInput } from './FormControls';
+import { FormField, OutlinedButton, TextInput, mergeDescribedBy } from './FormControls';
 import { LiveStatusRegion } from './LiveStatusRegion';
 
 export interface ExecutionLimitsDraft {
@@ -27,6 +27,10 @@ export interface ExecutionLimitsValidation {
   memoryBudgetInvalid: boolean;
   runTimeoutInvalid: boolean;
   partitionTimeoutInvalid: boolean;
+  maxConcurrentError: string | null;
+  memoryBudgetError: string | null;
+  runTimeoutError: string | null;
+  partitionTimeoutError: string | null;
   error: string | null;
   preview: string;
 }
@@ -192,18 +196,22 @@ export function validateExecutionLimitsDraft(
     parsedPartitionTimeoutSecs > parsedRunTimeoutSecs;
   const partitionTimeoutInvalid = partitionTimeoutRangeInvalid || partitionExceedsRunTimeout;
 
-  let error: string | null = null;
-  if (maxConcurrentInvalid) {
-    error = 'Max concurrent partitions must be an integer between 1 and 1000.';
-  } else if (memoryBudgetInvalid) {
-    error = `Memory budget must be an integer between 1 and ${MAX_MEMORY_BUDGET_MIB} MiB.`;
-  } else if (runTimeoutInvalid) {
-    error = 'Run timeout must be between 1 and 10080 minutes (7 days).';
-  } else if (partitionTimeoutRangeInvalid) {
-    error = 'Partition timeout must be between 30 and 86400 seconds (24 hours).';
-  } else if (partitionExceedsRunTimeout) {
-    error = 'Partition timeout must not exceed run timeout.';
-  }
+  const maxConcurrentError = maxConcurrentInvalid
+    ? 'Max concurrent partitions must be an integer between 1 and 1000.'
+    : null;
+  const memoryBudgetError = memoryBudgetInvalid
+    ? `Memory budget must be an integer between 1 and ${MAX_MEMORY_BUDGET_MIB} MiB.`
+    : null;
+  const runTimeoutError = runTimeoutInvalid
+    ? 'Run timeout must be between 1 and 10080 minutes (7 days).'
+    : null;
+  const partitionTimeoutError = partitionTimeoutRangeInvalid
+    ? 'Partition timeout must be between 30 and 86400 seconds (24 hours).'
+    : partitionExceedsRunTimeout
+      ? 'Partition timeout must not exceed run timeout.'
+      : null;
+
+  const error = maxConcurrentError ?? memoryBudgetError ?? runTimeoutError ?? partitionTimeoutError;
 
   const preview = formatExecutionLimitsPreview(
     maxConcurrentInvalid ? null : parsedMaxConcurrent,
@@ -222,6 +230,10 @@ export function validateExecutionLimitsDraft(
     memoryBudgetInvalid,
     runTimeoutInvalid,
     partitionTimeoutInvalid,
+    maxConcurrentError,
+    memoryBudgetError,
+    runTimeoutError,
+    partitionTimeoutError,
     error,
     preview,
   };
@@ -236,7 +248,6 @@ export interface PipelineExecutionLimitsSectionProps {
   workerMemory: OnlineWorkerMemorySummary;
   onRetryWorkerMemory?: () => void;
   isRetryingWorkerMemory?: boolean;
-  errorSummaryId?: string;
   disabled?: boolean;
   onChange: (patch: Partial<ExecutionLimitsDraft>) => void;
 }
@@ -250,7 +261,6 @@ export function PipelineExecutionLimitsSection({
   workerMemory,
   onRetryWorkerMemory,
   isRetryingWorkerMemory = false,
-  errorSummaryId,
   disabled = false,
   onChange,
 }: PipelineExecutionLimitsSectionProps) {
@@ -273,13 +283,10 @@ export function PipelineExecutionLimitsSection({
   const clampWarningMessage = showClampWarning
     ? `Exceeds active worker ceiling (${clampState.ceilingMib} MiB). Workers will clamp runs to ${clampState.ceilingMib} MiB until restarted with --max-memory-limit-bytes.`
     : null;
-  const memoryDescribedBy = [
+  const memoryExtraDescribedBy = mergeDescribedBy(
     memoryBudgetHintId,
-    showClampWarning ? memoryClampWarnId : null,
-    validation.memoryBudgetInvalid && errorSummaryId ? errorSummaryId : null,
-  ]
-    .filter((id): id is string => id !== null)
-    .join(' ');
+    showClampWarning && memoryClampWarnId,
+  );
 
   return (
     <div
@@ -302,45 +309,56 @@ export function PipelineExecutionLimitsSection({
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-          <label className="flex flex-col justify-start gap-1">
-            <span className="text-slate-600 font-medium">Max concurrent partitions</span>
-            <TextInput
-              id={maxConcurrentId}
-              type="number"
-              min={1}
-              max={1000}
-              placeholder="Unlimited"
-              disabled={disabled}
-              invalid={validation.maxConcurrentInvalid}
-              aria-describedby={
-                validation.maxConcurrentInvalid && errorSummaryId ? errorSummaryId : undefined
-              }
-              value={draft.maxConcurrentInput}
-              onChange={(e) => onChange({ maxConcurrentInput: e.target.value })}
-              className="w-full rounded-md px-2.5 py-1.5 text-xs tabular-nums"
-            />
-          </label>
+          <FormField
+            id={maxConcurrentId}
+            label="Max concurrent partitions"
+            labelClassName="mb-1 text-slate-600 font-medium"
+            error={validation.maxConcurrentError}
+            errorLive="polite"
+            errorCompact
+          >
+            {(fieldProps) => (
+              <TextInput
+                {...fieldProps}
+                type="number"
+                min={1}
+                max={1000}
+                placeholder="Unlimited"
+                disabled={disabled}
+                value={draft.maxConcurrentInput}
+                onChange={(e) => onChange({ maxConcurrentInput: e.target.value })}
+                className="w-full rounded-md px-2.5 py-1.5 text-xs tabular-nums"
+              />
+            )}
+          </FormField>
 
-          <label className="flex flex-col justify-start gap-1" htmlFor={memoryBudgetMibId}>
-            <span className="text-slate-600 font-medium">Memory budget (MiB)</span>
-            <TextInput
-              id={memoryBudgetMibId}
-              type="number"
-              min={1}
-              max={MAX_MEMORY_BUDGET_MIB}
-              placeholder="Worker default"
-              disabled={disabled}
-              invalid={validation.memoryBudgetInvalid}
-              aria-describedby={memoryDescribedBy}
-              value={draft.memoryBudgetMibInput}
-              onChange={(e) => onChange({ memoryBudgetMibInput: e.target.value })}
-              className={`w-full rounded-md px-2.5 py-1.5 text-xs tabular-nums ${
-                showClampWarning
-                  ? 'border-2! border-amber-400! focus:border-amber-500! focus:ring-amber-500!'
-                  : ''
-              }`}
-            />
-          </label>
+          <FormField
+            id={memoryBudgetMibId}
+            label="Memory budget (MiB)"
+            labelClassName="mb-1 text-slate-600 font-medium"
+            error={validation.memoryBudgetError}
+            errorLive="polite"
+            errorCompact
+            extraDescribedBy={memoryExtraDescribedBy}
+          >
+            {(fieldProps) => (
+              <TextInput
+                {...fieldProps}
+                type="number"
+                min={1}
+                max={MAX_MEMORY_BUDGET_MIB}
+                placeholder="Worker default"
+                disabled={disabled}
+                value={draft.memoryBudgetMibInput}
+                onChange={(e) => onChange({ memoryBudgetMibInput: e.target.value })}
+                className={`w-full rounded-md px-2.5 py-1.5 text-xs tabular-nums ${
+                  showClampWarning
+                    ? 'border-2! border-amber-400! focus:border-amber-500! focus:ring-amber-500!'
+                    : ''
+                }`}
+              />
+            )}
+          </FormField>
 
           <div className="sm:col-span-2 space-y-1.5">
             <LiveStatusRegion
@@ -425,43 +443,51 @@ export function PipelineExecutionLimitsSection({
             />
           </div>
 
-          <label className="flex flex-col justify-between gap-1">
-            <span className="text-slate-600 font-medium">Run timeout (min)</span>
-            <TextInput
-              id={runTimeoutMinsId}
-              type="number"
-              min={1}
-              max={10080}
-              placeholder="Unlimited"
-              disabled={disabled}
-              invalid={validation.runTimeoutInvalid}
-              aria-describedby={
-                validation.runTimeoutInvalid && errorSummaryId ? errorSummaryId : undefined
-              }
-              value={draft.runTimeoutMinsInput}
-              onChange={(e) => onChange({ runTimeoutMinsInput: e.target.value })}
-              className="w-full rounded-md px-2.5 py-1.5 text-xs tabular-nums"
-            />
-          </label>
+          <FormField
+            id={runTimeoutMinsId}
+            label="Run timeout (min)"
+            labelClassName="mb-1 text-slate-600 font-medium"
+            error={validation.runTimeoutError}
+            errorLive="polite"
+            errorCompact
+          >
+            {(fieldProps) => (
+              <TextInput
+                {...fieldProps}
+                type="number"
+                min={1}
+                max={10080}
+                placeholder="Unlimited"
+                disabled={disabled}
+                value={draft.runTimeoutMinsInput}
+                onChange={(e) => onChange({ runTimeoutMinsInput: e.target.value })}
+                className="w-full rounded-md px-2.5 py-1.5 text-xs tabular-nums"
+              />
+            )}
+          </FormField>
 
-          <label className="flex flex-col justify-between gap-1">
-            <span className="text-slate-600 font-medium">Partition timeout (sec)</span>
-            <TextInput
-              id={partitionTimeoutSecsId}
-              type="number"
-              min={30}
-              max={86400}
-              placeholder="Unlimited"
-              disabled={disabled}
-              invalid={validation.partitionTimeoutInvalid}
-              aria-describedby={
-                validation.partitionTimeoutInvalid && errorSummaryId ? errorSummaryId : undefined
-              }
-              value={draft.partitionTimeoutSecsInput}
-              onChange={(e) => onChange({ partitionTimeoutSecsInput: e.target.value })}
-              className="w-full rounded-md px-2.5 py-1.5 text-xs tabular-nums"
-            />
-          </label>
+          <FormField
+            id={partitionTimeoutSecsId}
+            label="Partition timeout (sec)"
+            labelClassName="mb-1 text-slate-600 font-medium"
+            error={validation.partitionTimeoutError}
+            errorLive="polite"
+            errorCompact
+          >
+            {(fieldProps) => (
+              <TextInput
+                {...fieldProps}
+                type="number"
+                min={30}
+                max={86400}
+                placeholder="Unlimited"
+                disabled={disabled}
+                value={draft.partitionTimeoutSecsInput}
+                onChange={(e) => onChange({ partitionTimeoutSecsInput: e.target.value })}
+                className="w-full rounded-md px-2.5 py-1.5 text-xs tabular-nums"
+              />
+            )}
+          </FormField>
         </div>
       </div>
 

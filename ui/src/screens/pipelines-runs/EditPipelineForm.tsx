@@ -162,6 +162,7 @@ export function EditPipelineForm({
     currentSerializedSchedules,
     rowEvaluations,
     firstInvalidRow,
+    scheduleCountError,
     activeConfigurationCount,
     isScheduleInvalid,
     hasAnyScheduledRow,
@@ -635,7 +636,6 @@ export function EditPipelineForm({
             workerMemory={workerMemory}
             onRetryWorkerMemory={onRetryWorkerMemory}
             isRetryingWorkerMemory={isRetryingWorkerMemory}
-            errorSummaryId={editFormErrorSummaryId}
             disabled={update.isPending}
             onChange={(patch) => {
               setExecutionLimits((prev) => ({ ...prev, ...patch }));
@@ -739,10 +739,7 @@ export function EditPipelineForm({
         />
       )}
 
-      <FormErrorSummary
-        id={editFormErrorSummaryId}
-        error={executionLimitsValidation.error ?? error}
-      />
+      <FormErrorSummary id={editFormErrorSummaryId} error={error ?? scheduleCountError} />
 
       <div className="flex items-center justify-end gap-2">
         <OutlinedButton disabled={update.isPending} onClick={discardChanges}>

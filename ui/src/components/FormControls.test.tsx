@@ -1006,6 +1006,28 @@ describe('FormControls', () => {
     expect(alert).toHaveAttribute('id', 'backup-uri-error');
     expect(alert).toHaveTextContent('Backup URI must use a supported scheme.');
     expect(alert.querySelector('svg')).toHaveAttribute('aria-hidden', 'true');
+
+    rerender(
+      <FormField
+        id="compact-limit"
+        label="Max attempts"
+        error="Max attempts must be an integer between 1 and 20."
+        errorLive="polite"
+        errorCompact
+      >
+        {(fieldProps) => <TextInput {...fieldProps} />}
+      </FormField>,
+    );
+
+    const compactInput = screen.getByLabelText('Max attempts');
+    expect(compactInput).toHaveAttribute('aria-invalid', 'true');
+    expect(compactInput).toHaveAttribute('aria-describedby', 'compact-limit-error');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    const politeErr = document.getElementById('compact-limit-error');
+    expect(politeErr).toHaveAttribute('aria-live', 'polite');
+    expect(politeErr).toHaveAttribute('aria-atomic', 'true');
+    expect(politeErr).toHaveClass('text-[10px]', 'leading-tight');
+    expect(politeErr).toHaveTextContent('Max attempts must be an integer between 1 and 20.');
   });
 
   it('merges and deduplicates aria-describedby tokens with mergeDescribedBy', () => {

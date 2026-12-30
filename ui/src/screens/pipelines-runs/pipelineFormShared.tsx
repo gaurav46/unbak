@@ -9,6 +9,7 @@ import type {
   TargetMode,
 } from '../../api/types';
 import {
+  FieldError,
   FormField,
   OutlinedButton,
   Select,
@@ -596,6 +597,7 @@ interface EvaluatedScheduleRow {
 export function evaluateScheduleRows(rows: readonly ScheduleRowDraft[]): {
   rowEvaluations: EvaluatedScheduleRow[];
   firstInvalidRow: EvaluatedScheduleRow | undefined;
+  scheduleCountError: string | null;
   scheduleListError: string | null;
   hasInvalidCron: boolean;
   activeConfigurationCount: number;
@@ -626,10 +628,14 @@ export function evaluateScheduleRows(rows: readonly ScheduleRowDraft[]): {
   const firstInvalidRow = rowEvaluations.find(
     (entry) => entry.check.isCronInvalid || entry.isDuplicate,
   );
-  const scheduleListError =
+  const scheduleCountError =
     rows.length > MAX_PIPELINE_SCHEDULES
       ? `Pipelines support at most ${MAX_PIPELINE_SCHEDULES} schedule configurations.`
-      : (rowEvaluations.find((entry) => entry.duplicateError)?.duplicateError ?? null);
+      : null;
+  const scheduleListError =
+    scheduleCountError ??
+    rowEvaluations.find((entry) => entry.duplicateError)?.duplicateError ??
+    null;
   const hasInvalidCron = rowEvaluations.some((entry) => entry.check.isCronInvalid);
   const activeConfigurationCount = rowEvaluations.filter(
     (entry) => entry.row.mode !== 'manual' && entry.check.trimmedCron !== '',
@@ -637,6 +643,7 @@ export function evaluateScheduleRows(rows: readonly ScheduleRowDraft[]): {
   return {
     rowEvaluations,
     firstInvalidRow,
+    scheduleCountError,
     scheduleListError,
     hasInvalidCron,
     activeConfigurationCount,
@@ -956,34 +963,33 @@ export function MultiScheduleListEditor({
                   </div>
                 </div>
 
-                <ScheduleEditorFields
-                  cronFieldId={rowCronFieldId}
-                  presetFieldId={rowPresetFieldId}
-                  mode={row.mode}
-                  cron={row.cron}
-                  timezone={row.timezone}
-                  duplicateError={duplicateError}
-                  duplicateErrorId={rowDuplicateErrorId}
-                  onModeChange={(nextMode) =>
-                    onUpdateRow(row.key, (prev) => ({ ...prev, mode: nextMode }))
-                  }
-                  onCronChange={(nextCron) =>
-                    onUpdateRow(row.key, (prev) => ({ ...prev, cron: nextCron }))
-                  }
-                  onTimezoneChange={(nextTimezone) =>
-                    onUpdateRow(row.key, (prev) => ({ ...prev, timezone: nextTimezone }))
-                  }
-                />
+                <div>
+                  <ScheduleEditorFields
+                    cronFieldId={rowCronFieldId}
+                    presetFieldId={rowPresetFieldId}
+                    mode={row.mode}
+                    cron={row.cron}
+                    timezone={row.timezone}
+                    duplicateError={duplicateError}
+                    duplicateErrorId={rowDuplicateErrorId}
+                    onModeChange={(nextMode) =>
+                      onUpdateRow(row.key, (prev) => ({ ...prev, mode: nextMode }))
+                    }
+                    onCronChange={(nextCron) =>
+                      onUpdateRow(row.key, (prev) => ({ ...prev, cron: nextCron }))
+                    }
+                    onTimezoneChange={(nextTimezone) =>
+                      onUpdateRow(row.key, (prev) => ({ ...prev, timezone: nextTimezone }))
+                    }
+                  />
 
-                {duplicateError && (
-                  <p
+                  <FieldError
                     id={rowDuplicateErrorId}
-                    role="alert"
-                    className="rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] font-medium text-rose-700"
-                  >
-                    {duplicateError}
-                  </p>
-                )}
+                    error={duplicateError}
+                    live="polite"
+                    className="rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px]"
+                  />
+                </div>
               </div>
             );
           })}
@@ -1062,6 +1068,7 @@ export function useScheduleRowDrafts({
   const {
     rowEvaluations,
     firstInvalidRow,
+    scheduleCountError,
     scheduleListError,
     hasInvalidCron,
     activeConfigurationCount,
@@ -1127,6 +1134,7 @@ export function useScheduleRowDrafts({
     currentSerializedSchedules,
     rowEvaluations,
     firstInvalidRow,
+    scheduleCountError,
     scheduleListError,
     hasInvalidCron,
     activeConfigurationCount,

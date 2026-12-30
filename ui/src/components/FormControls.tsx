@@ -295,6 +295,8 @@ export interface FormFieldProps {
   error?: string | null;
   /** Live-region politeness for `FieldError` (`'alert'` for submit-time, `'polite'` for keystroke-time). */
   errorLive?: 'alert' | 'polite';
+  /** Compact density for `FieldError` in tight multi-column grids (`text-[10px] leading-tight`). */
+  errorCompact?: boolean;
   /** Additional external element ID(s) to merge into `aria-describedby`. */
   extraDescribedBy?: string;
   className?: string;
@@ -320,6 +322,7 @@ export function FormField({
   hintTrailingClassName,
   error,
   errorLive = 'alert',
+  errorCompact = false,
   extraDescribedBy,
   className,
   children,
@@ -423,7 +426,7 @@ export function FormField({
           {controlElement}
         </>
       )}
-      <FieldError id={errorId} error={error} live={errorLive} />
+      <FieldError id={errorId} error={error} live={errorLive} compact={errorCompact} />
       {hintElement}
     </div>
   );
