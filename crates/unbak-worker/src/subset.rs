@@ -234,6 +234,7 @@ struct IndexedSpillView<'a> {
     file: &'a PositionalFile,
     count: u64,
     fence_index: Option<&'a [KeyDigest]>,
+    #[cfg(test)]
     page_reads: &'a AtomicU64,
 }
 
@@ -286,6 +287,7 @@ fn read_and_search_page(
         )
     })?;
     view.file.read_exact_at(byte_offset, page_slice)?;
+    #[cfg(test)]
     view.page_reads.fetch_add(1, Ordering::Relaxed);
 
     let mut newly_matched = 0usize;
@@ -391,6 +393,7 @@ struct SpillChunk {
     max_digest: Option<KeyDigest>,
     fence_index: Option<FenceIndex>,
     fence_permit: Option<BudgetPermit>,
+    #[cfg(test)]
     page_reads: Arc<AtomicU64>,
 }
 
@@ -401,6 +404,7 @@ struct SpillChunkSnapshot {
     min_digest: Option<KeyDigest>,
     max_digest: Option<KeyDigest>,
     fence_index: Option<FenceIndex>,
+    #[cfg(test)]
     page_reads: Arc<AtomicU64>,
 }
 
@@ -449,6 +453,7 @@ impl SpillChunk {
                 max_digest,
                 fence_index: None,
                 fence_permit: None,
+                #[cfg(test)]
                 page_reads: Arc::new(AtomicU64::new(0)),
             },
             fence_keys,
@@ -462,6 +467,7 @@ impl SpillChunk {
             min_digest: self.min_digest,
             max_digest: self.max_digest,
             fence_index: self.fence_index.clone(),
+            #[cfg(test)]
             page_reads: Arc::clone(&self.page_reads),
         }
     }
@@ -473,6 +479,7 @@ struct SealedSpilledFile {
     file: Arc<PositionalFile>,
     count: u64,
     fence_index: Option<FenceIndex>,
+    #[cfg(test)]
     page_reads: AtomicU64,
 }
 
@@ -499,6 +506,7 @@ impl SealedSpilledFile {
             file: &self.file,
             count: self.count,
             fence_index: self.fence_index.as_deref().map(Vec::as_slice),
+            #[cfg(test)]
             page_reads: &self.page_reads,
         };
         let _ = lookup_sorted_unique_digests(&view, &unique_digests, &mut unique_matched)?;
@@ -788,6 +796,7 @@ fn build_fence_index(
 }
 
 struct KeptKeyStoreInner {
+    #[cfg(any(test, feature = "test-support"))]
     spill_count: u64,
     active_spills: usize,
     buckets: BTreeMap<KeySetId, BucketState>,
@@ -832,12 +841,14 @@ pub struct KeptKeyStore {
 
 impl fmt::Debug for KeptKeyStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("KeptKeyStore")
+        let mut debug = f.debug_struct("KeptKeyStore");
+        debug
             .field("base_mac", &"<redacted>")
             .field("spill_dir", &self.spill_dir)
-            .field("budget", &self.budget)
-            .field("spill_count", &self.spill_count())
-            .finish()
+            .field("budget", &self.budget);
+        #[cfg(any(test, feature = "test-support"))]
+        debug.field("spill_count", &self.spill_count());
+        debug.finish()
     }
 }
 
@@ -897,6 +908,7 @@ impl KeptKeyStore {
             budget,
             spill_seq: AtomicU64::new(0),
             inner: Mutex::new(KeptKeyStoreInner {
+                #[cfg(any(test, feature = "test-support"))]
                 spill_count: 0,
                 active_spills: 0,
                 buckets: BTreeMap::new(),
@@ -1169,7 +1181,10 @@ impl KeptKeyStore {
                     chunk.fence_permit = fence_permit;
                     bucket.spilled.push(chunk);
                 }
-                guard.spill_count = guard.spill_count.saturating_add(1);
+                #[cfg(any(test, feature = "test-support"))]
+                {
+                    guard.spill_count = guard.spill_count.saturating_add(1);
+                }
                 drop(removed_arc);
                 drop(detached);
                 drop(remaining_permit);
@@ -1268,13 +1283,17 @@ impl KeptKeyStore {
                         file: chunk.file,
                         count: chunk.count,
                         fence_index,
+                        #[cfg(test)]
                         page_reads: AtomicU64::new(0),
                     }));
                     old_sealed = Some(std::mem::replace(sealed, replacement));
                     *permit = fence_permit;
                     *spilling = false;
                 }
-                guard.spill_count = guard.spill_count.saturating_add(1);
+                #[cfg(any(test, feature = "test-support"))]
+                {
+                    guard.spill_count = guard.spill_count.saturating_add(1);
+                }
                 drop(old_sealed);
                 drop(sealed_ref);
                 drop(old_permit);
@@ -1440,6 +1459,7 @@ impl KeptKeyStore {
                         file,
                         count,
                         fence_index,
+                        #[cfg(test)]
                         page_reads: AtomicU64::new(0),
                     })),
                     permit: index_permit,
@@ -1566,6 +1586,7 @@ impl KeptKeyStore {
                     file: read_file,
                     count: total_count,
                     fence_index,
+                    #[cfg(test)]
                     page_reads: AtomicU64::new(0),
                 })),
                 permit: index_permit,
@@ -1695,6 +1716,7 @@ impl KeptKeyStore {
                         file: &chunk.file,
                         count: chunk.count,
                         fence_index: chunk.fence_index.as_deref().map(Vec::as_slice),
+                        #[cfg(test)]
                         page_reads: &chunk.page_reads,
                     };
                     let newly_matched = lookup_sorted_unique_digests(
@@ -1724,6 +1746,7 @@ impl KeptKeyStore {
     }
 
     /// Number of disk spill chunks written so far (useful for observability and testing).
+    #[cfg(any(test, feature = "test-support"))]
     pub fn spill_count(&self) -> u64 {
         self.inner.lock().map(|g| g.spill_count).unwrap_or(0)
     }
@@ -1884,6 +1907,7 @@ fn detach_spill_victim(
                     file: Arc::clone(&spilled.file),
                     count: spilled.count,
                     fence_index: None,
+                    #[cfg(test)]
                     page_reads: AtomicU64::new(spilled.page_reads.load(Ordering::Relaxed)),
                 }));
                 let _ = permit.take();
@@ -2982,6 +3006,7 @@ pub struct MultiTableExecutionReport {
     /// Ordered topological waves as executed.
     pub wave_order: Vec<Vec<TableId>>,
     /// Number of kept-key disk spills performed during the run.
+    #[cfg(any(test, feature = "test-support"))]
     pub kept_key_spills: u64,
     /// Post-commit SQL script execution summary (empty when no scripts were configured).
     pub post_job: PostJobExecutionSummary,
@@ -3051,12 +3076,39 @@ struct WavePartitionTask {
     partition: Partition,
 }
 
+/// Maximum number of rows cached in [`DestinationMetadataTransform`]'s reusable constant metadata
+/// arrays.
+///
+/// Arrow's [`RecordBatch::get_array_memory_size`] reports the full backing buffer size of a sliced
+/// array, so capping the cached high-water mark prevents a single oversized batch from inflating
+/// `ByteBudget` permits for subsequent small batches.
+const DESTINATION_METADATA_CACHE_MAX_ROWS: usize = 65_536;
+
+type CachedMetadataSchema = (SchemaRef, SchemaRef);
+type CachedMetadataArrays = (Arc<dyn Array>, Arc<dyn Array>);
+
 /// Appends opt-in provenance metadata columns (`_unbak_run_id` and `_unbak_extracted_at`)
 /// to every Arrow [`RecordBatch`] emitted for a table.
-#[derive(Debug, Clone)]
 pub struct DestinationMetadataTransform {
     run_id: String,
     extracted_at_micros: i64,
+    schema_cache: RwLock<Option<CachedMetadataSchema>>,
+    array_cache: RwLock<Option<CachedMetadataArrays>>,
+}
+
+impl fmt::Debug for DestinationMetadataTransform {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DestinationMetadataTransform")
+            .field("run_id", &self.run_id)
+            .field("extracted_at_micros", &self.extracted_at_micros)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Clone for DestinationMetadataTransform {
+    fn clone(&self) -> Self {
+        Self::new(self.run_id.clone(), self.extracted_at_micros)
+    }
 }
 
 impl DestinationMetadataTransform {
@@ -3067,22 +3119,34 @@ impl DestinationMetadataTransform {
         Self {
             run_id: run_id.into(),
             extracted_at_micros,
+            schema_cache: RwLock::new(None),
+            array_cache: RwLock::new(None),
         }
     }
-}
 
-impl Transform for DestinationMetadataTransform {
-    fn name(&self) -> &'static str {
-        "destination_metadata"
-    }
+    fn constant_metadata_arrays(
+        &self,
+        num_rows: usize,
+    ) -> unbak_core::Result<CachedMetadataArrays> {
+        {
+            let guard = self
+                .array_cache
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((cached_run_id, cached_extracted_at)) = guard.as_ref() {
+                let cached_len = cached_run_id.len();
+                if cached_len == num_rows {
+                    return Ok((Arc::clone(cached_run_id), Arc::clone(cached_extracted_at)));
+                }
+                if cached_len > num_rows {
+                    return Ok((
+                        cached_run_id.slice(0, num_rows),
+                        cached_extracted_at.slice(0, num_rows),
+                    ));
+                }
+            }
+        }
 
-    fn output_schema(&self, input: &SchemaRef) -> unbak_core::Result<SchemaRef> {
-        append_destination_metadata_fields(input)
-    }
-
-    fn apply(&self, batch: RecordBatch) -> unbak_core::Result<RecordBatch> {
-        let output_schema = self.output_schema(&batch.schema())?;
-        let num_rows = batch.num_rows();
         let run_id_bytes = num_rows
             .checked_mul(self.run_id.len())
             .ok_or_else(|| Error::data("destination_metadata", "run_id byte length overflow"))?;
@@ -3095,6 +3159,54 @@ impl Transform for DestinationMetadataTransform {
             self.extracted_at_micros,
             num_rows,
         ));
+
+        if num_rows <= DESTINATION_METADATA_CACHE_MAX_ROWS {
+            let mut guard = self
+                .array_cache
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard
+                .as_ref()
+                .is_none_or(|(cached_run_id, _)| cached_run_id.len() < num_rows)
+            {
+                *guard = Some((Arc::clone(&run_id_array), Arc::clone(&extracted_at_array)));
+            }
+        }
+
+        Ok((run_id_array, extracted_at_array))
+    }
+}
+
+impl Transform for DestinationMetadataTransform {
+    fn name(&self) -> &'static str {
+        "destination_metadata"
+    }
+
+    fn output_schema(&self, input: &SchemaRef) -> unbak_core::Result<SchemaRef> {
+        {
+            let guard = self
+                .schema_cache
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((cached_input, cached_output)) = guard.as_ref()
+                && (Arc::ptr_eq(cached_input, input) || cached_input.as_ref() == input.as_ref())
+            {
+                return Ok(Arc::clone(cached_output));
+            }
+        }
+
+        let output = append_destination_metadata_fields(input)?;
+        let mut guard = self
+            .schema_cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some((Arc::clone(input), Arc::clone(&output)));
+        Ok(output)
+    }
+
+    fn apply(&self, batch: RecordBatch) -> unbak_core::Result<RecordBatch> {
+        let output_schema = self.output_schema(batch.schema_ref())?;
+        let (run_id_array, extracted_at_array) = self.constant_metadata_arrays(batch.num_rows())?;
 
         let mut columns = Vec::with_capacity(batch.num_columns().saturating_add(2));
         columns.extend_from_slice(batch.columns());
@@ -4326,6 +4438,7 @@ impl WorkerRunner {
             wave_order.push(wave_tables);
         }
 
+        #[cfg(any(test, feature = "test-support"))]
         let kept_key_spills = key_store.spill_count();
         let commit_id = table_reports
             .values()
@@ -4345,6 +4458,7 @@ impl WorkerRunner {
         Ok(MultiTableExecutionReport {
             table_reports,
             wave_order,
+            #[cfg(any(test, feature = "test-support"))]
             kept_key_spills,
             post_job,
         })
@@ -7789,6 +7903,271 @@ mod tests {
         assert_eq!(out_empty.num_columns(), 4);
         assert_eq!(out_empty.schema().field(2).name(), "_unbak_run_id");
         assert_eq!(out_empty.schema().field(3).name(), "_unbak_extracted_at");
+    }
+
+    fn make_metadata_test_batch(schema: &SchemaRef, num_rows: usize) -> RecordBatch {
+        let ids: Vec<i64> = (0..num_rows)
+            .map(|i| i64::try_from(i).expect("row index fits i64"))
+            .collect();
+        let labels: Vec<Option<String>> = (0..num_rows).map(|i| Some(format!("row-{i}"))).collect();
+        RecordBatch::try_new(
+            Arc::clone(schema),
+            vec![
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(StringArray::from(labels)),
+            ],
+        )
+        .expect("input batch")
+    }
+
+    fn assert_metadata_columns(batch: &RecordBatch, expected_run_id: &str, expected_ts: i64) {
+        let n = batch.num_rows();
+        let col_count = batch.num_columns();
+        assert!(col_count >= 2);
+        let run_ids = batch
+            .column(col_count - 2)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("_unbak_run_id StringArray");
+        let timestamps = batch
+            .column(col_count - 1)
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .expect("_unbak_extracted_at TimestampMicrosecondArray");
+        assert_eq!(run_ids.len(), n);
+        assert_eq!(timestamps.len(), n);
+        for row in 0..n {
+            assert_eq!(run_ids.value(row), expected_run_id);
+            assert_eq!(timestamps.value(row), expected_ts);
+        }
+    }
+
+    #[test]
+    fn destination_metadata_transform_reuses_cached_schema_and_arrays() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("label", DataType::Utf8, true),
+        ]));
+        let equal_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("label", DataType::Utf8, true),
+        ]));
+        let extracted_at_us: i64 = 1_766_956_800_123_456;
+        let transform = DestinationMetadataTransform::new("run-cache-1", extracted_at_us);
+
+        let first = transform
+            .apply(make_metadata_test_batch(&schema, 16))
+            .expect("first batch");
+        let second = transform
+            .apply(make_metadata_test_batch(&schema, 16))
+            .expect("second batch");
+        let third = transform
+            .apply(make_metadata_test_batch(&equal_schema, 4))
+            .expect("third batch with equal schema and fewer rows");
+
+        assert!(Arc::ptr_eq(first.schema_ref(), second.schema_ref()));
+        assert!(Arc::ptr_eq(first.schema_ref(), third.schema_ref()));
+        assert!(Arc::ptr_eq(first.column(2), second.column(2)));
+        assert!(Arc::ptr_eq(first.column(3), second.column(3)));
+
+        // Shrinking batch should zero-copy slice the cached backing buffers.
+        assert_eq!(
+            first.column(2).to_data().buffers()[0].as_ptr(),
+            third.column(2).to_data().buffers()[0].as_ptr()
+        );
+        assert_eq!(
+            first.column(3).to_data().buffers()[0].as_ptr(),
+            third.column(3).to_data().buffers()[0].as_ptr()
+        );
+        assert_metadata_columns(&first, "run-cache-1", extracted_at_us);
+        assert_metadata_columns(&second, "run-cache-1", extracted_at_us);
+        assert_metadata_columns(&third, "run-cache-1", extracted_at_us);
+    }
+
+    #[test]
+    fn destination_metadata_transform_handles_growing_shrinking_and_zero_row_batches() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("label", DataType::Utf8, true),
+        ]));
+        let extracted_at_us: i64 = 1_766_956_800_999_000;
+        let transform = DestinationMetadataTransform::new("run-sizes", extracted_at_us);
+
+        for row_count in [0, 0, 3, 16, 5, 0, 1, 32, 0] {
+            let input = if row_count == 0 {
+                RecordBatch::new_empty(Arc::clone(&schema))
+            } else {
+                make_metadata_test_batch(&schema, row_count)
+            };
+            let out = transform.apply(input).expect("apply batch");
+            assert_eq!(out.num_rows(), row_count);
+            assert_metadata_columns(&out, "run-sizes", extracted_at_us);
+        }
+    }
+
+    #[test]
+    fn destination_metadata_transform_caps_cached_array_length_for_oversized_batches() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("label", DataType::Utf8, true),
+        ]));
+        let extracted_at_us: i64 = 1_766_956_800_000_001;
+        let transform = DestinationMetadataTransform::new("run-cap", extracted_at_us);
+
+        let small_before = transform
+            .apply(make_metadata_test_batch(&schema, 4))
+            .expect("small batch before");
+        let oversized_rows = DESTINATION_METADATA_CACHE_MAX_ROWS + 1;
+        let oversized_ids: Vec<i64> = vec![1; oversized_rows];
+        let oversized_labels: Vec<&str> = vec!["x"; oversized_rows];
+        let oversized_batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(oversized_ids)),
+                Arc::new(StringArray::from(oversized_labels)),
+            ],
+        )
+        .expect("oversized batch");
+        let oversized_out = transform.apply(oversized_batch).expect("oversized apply");
+        assert_eq!(oversized_out.num_rows(), oversized_rows);
+        let run_ids = oversized_out
+            .column(2)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("_unbak_run_id");
+        assert_eq!(run_ids.value(0), "run-cap");
+        assert_eq!(run_ids.value(oversized_rows - 1), "run-cap");
+
+        let small_after = transform
+            .apply(make_metadata_test_batch(&schema, 4))
+            .expect("small batch after");
+        assert!(Arc::ptr_eq(small_before.column(2), small_after.column(2)));
+        assert!(Arc::ptr_eq(small_before.column(3), small_after.column(3)));
+        assert_eq!(
+            small_before.get_array_memory_size(),
+            small_after.get_array_memory_size()
+        );
+    }
+
+    #[test]
+    fn destination_metadata_transform_preserves_reserved_column_collision_errors() {
+        let valid_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let colliding_run_id = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("_unbak_run_id", DataType::Utf8, false),
+        ]));
+        let colliding_ts = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("_unbak_extracted_at", DataType::Int64, false),
+        ]));
+        let transform = DestinationMetadataTransform::new("run-collide", 42);
+
+        let valid_out = transform
+            .output_schema(&valid_schema)
+            .expect("valid schema");
+        assert!(transform.output_schema(&colliding_run_id).is_err());
+        assert!(
+            transform
+                .apply(RecordBatch::new_empty(colliding_ts))
+                .is_err()
+        );
+
+        let valid_out_again = transform
+            .output_schema(&valid_schema)
+            .expect("valid schema still works");
+        assert!(Arc::ptr_eq(&valid_out, &valid_out_again));
+    }
+
+    #[test]
+    fn destination_metadata_transform_handles_different_schemas_and_clone() {
+        fn assert_send_sync_clone_debug<T: Send + Sync + Clone + fmt::Debug>() {}
+        assert_send_sync_clone_debug::<DestinationMetadataTransform>();
+
+        let schema_a = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+        let schema_b = Arc::new(Schema::new(vec![
+            Field::new("b1", DataType::Utf8, true),
+            Field::new("b2", DataType::Int64, false),
+        ]));
+        let transform = DestinationMetadataTransform::new("run-multi-schema", 77);
+
+        let out_a = transform
+            .apply(
+                RecordBatch::try_new(
+                    Arc::clone(&schema_a),
+                    vec![Arc::new(Int64Array::from(vec![1]))],
+                )
+                .expect("batch a"),
+            )
+            .expect("apply a");
+        assert_eq!(out_a.num_columns(), 3);
+        assert_eq!(out_a.schema().field(0).name(), "a");
+        assert_metadata_columns(&out_a, "run-multi-schema", 77);
+
+        let out_b = transform
+            .apply(
+                RecordBatch::try_new(
+                    Arc::clone(&schema_b),
+                    vec![
+                        Arc::new(StringArray::from(vec![Some("v")])),
+                        Arc::new(Int64Array::from(vec![2])),
+                    ],
+                )
+                .expect("batch b"),
+            )
+            .expect("apply b");
+        assert_eq!(out_b.num_columns(), 4);
+        assert_eq!(out_b.schema().field(0).name(), "b1");
+        assert_metadata_columns(&out_b, "run-multi-schema", 77);
+
+        let cloned = transform.clone();
+        let cloned_schema_b = cloned
+            .output_schema(&schema_b)
+            .expect("cloned output schema");
+        assert_eq!(cloned_schema_b.as_ref(), out_b.schema_ref().as_ref());
+        assert!(!Arc::ptr_eq(&cloned_schema_b, out_b.schema_ref()));
+        assert!(format!("{cloned:?}").contains("DestinationMetadataTransform"));
+    }
+
+    #[test]
+    fn destination_metadata_transform_is_safe_under_concurrent_threads() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("label", DataType::Utf8, true),
+        ]));
+        let extracted_at_us: i64 = 1_766_956_800_555_666;
+        let transform = Arc::new(DestinationMetadataTransform::new(
+            "run-concurrent",
+            extracted_at_us,
+        ));
+        let thread_count = 4;
+        let barrier = Arc::new(std::sync::Barrier::new(thread_count));
+        let sizes = [0usize, 7, 128, 1_024, 64, 512, 16, 0];
+
+        let handles: Vec<_> = (0..thread_count)
+            .map(|tid| {
+                let schema = Arc::clone(&schema);
+                let transform = Arc::clone(&transform);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for round in 0..8 {
+                        let row_count = sizes[(tid + round) % sizes.len()];
+                        let batch = if row_count == 0 {
+                            RecordBatch::new_empty(Arc::clone(&schema))
+                        } else {
+                            make_metadata_test_batch(&schema, row_count)
+                        };
+                        let out = transform.apply(batch).expect("concurrent apply");
+                        assert_eq!(out.num_rows(), row_count);
+                        assert_metadata_columns(&out, "run-concurrent", extracted_at_us);
+                    }
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            handle.join().expect("worker thread panicked");
+        }
     }
 
     fn make_simple_compiled_plan(
