@@ -12,14 +12,17 @@ Streams governed, projected, filtered snapshots from PostgreSQL using `COPY (SEL
   `unbak_types::TypeMapper` (`kind() == "postgres"`), mapping PostgreSQL native types (`bool`,
   `int2`, `int4`, `int8`, `float4`, `float8`, `numeric(p, s)`,
   `text`/`varchar`/`bpchar`/`char`/`json`/`jsonb`/`xml` as `LogicalType::Utf8`,
-  `bytea`, `uuid`, `date`, `time`, `timestamp`, `timestamptz`) into `unbak_types::LogicalType`.
+  `bytea`, `uuid`, `date`, `time`, `timestamp`, `timestamptz`) and 1D PostgreSQL arrays (`[]`
+  suffix and `_` internal prefix forms, rejecting multidimensional arrays) into
+  `unbak_types::LogicalType` (including `LogicalType::List`).
 - **Clean-room `PGCOPY` binary wire codec** (`copy_binary`): parses PostgreSQL's
   `PGCOPY\n\xff\r\n\0` binary wire format by default, including PostgreSQL's base-10000 `numeric`
-  wire layout, PostgreSQL 2000-01-01 date/timestamp epoch conversion, RFC 4122 16-byte UUIDs,
-  `NULL` handling, and an incremental chunk-boundary-agnostic decoder (`PgCopyStreamDecoder`) that
-  streams Arrow `RecordBatch`es as wire chunks arrive without buffering full partitions. The wire
-  encoders (`encode_copy_binary`, `encode_copy_binary_batch`, and `encode_pg_numeric`) require
-  `features = ["test-support"]` (or crate unit tests).
+  wire layout, PostgreSQL 2000-01-01 date/timestamp epoch conversion, RFC 4122 16-byte UUIDs, 1D
+  binary array payloads decoded into Arrow `ListArray`s, `NULL` handling, and an incremental
+  chunk-boundary-agnostic decoder (`PgCopyStreamDecoder`) that streams Arrow `RecordBatch`es as
+  wire chunks arrive without buffering full partitions. The wire encoders (`encode_copy_binary`,
+  `encode_copy_binary_batch`, and `encode_pg_numeric`) require `features = ["test-support"]` (or
+  crate unit tests).
 - **Injection-safe SQL query generator** (`query`): builds `COPY (SELECT <projected> FROM
   "schema"."table" WHERE <key_range> AND <predicate>) TO STDOUT (FORMAT binary)` with strict
   PostgreSQL identifier quoting (`"..."` doubling internal quotes), AST-validated predicate

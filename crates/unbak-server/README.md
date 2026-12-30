@@ -20,8 +20,9 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   `notifications:manage`, `system:settings_manage`).
   Five built-in roles
   (`viewer`, `data_steward`, `approver`, `operator`, `admin`) preserve separation-of-duties defaults,
-  while `/api/users`, `/api/roles`, and `/api/permissions` support custom roles and per-user
-  `grant`/`deny` overrides (`deny` always wins). Custom classification rule packs are managed via
+  while `/api/users`, `/api/roles`, `/api/groups`, and `/api/permissions` support custom roles,
+  native user groups with RBAC role inheritance (`resolve_effective_permissions_with_groups`), and
+  per-user `grant`/`deny` overrides (`deny` always wins). Custom classification rule packs are managed via
   `/api/classification-rules` (`GET`, `POST`, `PATCH /{id}`, `DELETE /{id}`), validated with
   `unbak-classify`'s bounded regex compiler (`RulePack::compile`), audited, and dispatched to
   workers on `POST /api/worker/discovery/lease`.
@@ -80,6 +81,8 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     `schema_drift_breaking`, `schema_drift_non_breaking`, `policy_updated`, `policy_archived`,
     `policy_restored`, `pipeline_updated`,
     `pipeline_deleted`, `classification_rule_pack_{created,updated,deleted}`,
+    `group_created`, `group_updated`, `group_deleted` (gated on `users:manage`, `roles:manage`, or
+    `audit:read`),
     `notification_channel_{created,updated,deleted}`, `notification_delivery_recorded` gated on
     `notifications:manage`, and `worker_fleet_updated` broadcast to all authenticated users, carrying typed
     `route_context` deep-link metadata and routing `key_created` / `key_updated` / `key_deleted` /
@@ -159,6 +162,16 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     `auto_disabled_at`, and `auto_disable_reason`, governed by configurable thresholds
     `failure_warning_count`, `failure_warning_window_hours` (default `96` / 4 days),
     `failure_auto_disable_count`, and `failure_auto_disable_window_hours` (default `168` / 7 days).
+  - **Dead-letter capture (`DeadLetterPolicy`) & worker-zone routing (`worker_zone`):** pipelines
+    accept an opt-in `DeadLetterPolicy` (`mode`: `fail_partition` default or `quarantine_continue`,
+    `max_rejected_rows_per_partition` in `1..=1_000_000`, `uri_prefix`, required
+    `encryption_key_id` for `quarantine_continue` per ADR 0008, and deny-by-default
+    `allowed_columns`) and record value-free `rows_rejected`, `rejection_reasons`, and
+    `DeadLetterArtifact` metadata on runs, partitions, and compliance reports
+    (`migrations/0035_pipeline_dead_letter_policy.up.sql`). Connections, sinks, pipelines, runs,
+    discovery jobs, and probe jobs also accept an optional `worker_zone` tag
+    (`normalize_optional_worker_zone`, `migrations/0033_worker_zones.up.sql`) to route leased work
+    to matching worker pools.
 - **End-to-end NIST Post-Quantum Cryptography:**
   - `GET /api/crypto/pqc-keys` publishes active `ML-KEM-768` and `ML-DSA-65` public keys (plus
     retired verifying keys); `POST /api/crypto/pqc-keys/rotate` (`keys:manage`) rotates keys cleanly
@@ -290,6 +303,42 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     - Startup defaults can be configured with `--signup-enabled` (`UNBAK_SIGNUP_ENABLED`),
       repeatable `--signup-allowed-domain` (`UNBAK_SIGNUP_ALLOWED_EMAIL_DOMAINS`, comma-separated),
       and `--signup-default-role` (`UNBAK_SIGNUP_DEFAULT_ROLE`, defaulting to `viewer`).
+  - **Workspace OAuth2 applications (`POST /api/auth/oauth/token`, `/api/auth/applications*`):**
+    - Public `POST /api/auth/oauth/token` exchanges `client_credentials` (accepting RFC 6749
+      `application/x-www-form-urlencoded` or `application/json`, sharing `LOGIN_MAX_BODY_BYTES` and
+      `DEFAULT_LOGIN_REQUEST_TIMEOUT`) for short-lived `ML-DSA-65`-signed machine bearer tokens
+      linked via `api_tokens.oauth_application_id` (`migrations/0036_oauth_applications.up.sql`).
+    - Interactive administrators holding `users:manage` manage workspace applications via
+      `GET`/`POST /api/auth/applications`, `PATCH`/`DELETE /api/auth/applications/{id}`, and
+      `POST /api/auth/applications/{id}/rotate-secret` (all enforcing
+      `AuthUser::require_interactive_session`).
+    - Because OAuth2 applications are non-human machine principals,
+      `is_oauth_application_allowed_permission` (`crates/unbak-server/src/auth.rs`) unconditionally
+      forbids granting `users:manage`, `roles:manage`, or `samples:unmask` to any application.
+  - **Native user groups (`/api/groups*`):**
+    - `GET`/`POST /api/groups`, `GET`/`PATCH`/`DELETE /api/groups/{id}`,
+      `POST /api/groups/{id}/members`, `DELETE /api/groups/{id}/members/{user_id}`, and
+      `PUT /api/groups/{id}/roles` (`migrations/0037_user_groups.up.sql`) manage native user groups
+      with optional OIDC `external_claim` bindings and RBAC role inheritance
+      (`resolve_effective_permissions_with_groups` unions direct and group-inherited roles before
+      applying per-user overrides). Reading groups requires `users:manage` or `roles:manage`;
+      creating/updating metadata or memberships requires `users:manage`, while binding or updating
+      group roles requires `roles:manage`. Group mutations broadcast `group_created`,
+      `group_updated`, and `group_deleted` realtime events (gated on `users:manage`,
+      `roles:manage`, or `audit:read`).
+  - **SCIM 2.0 directory provisioning (`/api/scim/*`, `/scim/v2/*`):**
+    - Admin management routes (`migrations/0038_scim_provisioning.up.sql`):
+      `GET /api/scim/tokens` (`users:manage`), `POST /api/scim/tokens` and
+      `DELETE /api/scim/tokens/{id}` (`users:manage` + `roles:manage`), `GET /api/scim/groups` and
+      `PUT /api/scim/groups/{id}/mapping` (`users:manage`), and `GET /api/scim/activity`
+      (`users:manage`).
+    - RFC 7643 / RFC 7644 protocol routes mounted by `scim::build_scim_router()`
+      (`crates/unbak-server/src/scim.rs`): `GET /scim/v2/ServiceProviderConfig`,
+      `GET /scim/v2/ResourceTypes`, `GET /scim/v2/Schemas`, `GET`/`POST /scim/v2/Users`,
+      `GET`/`PUT`/`PATCH`/`DELETE /scim/v2/Users/{id}`, `GET`/`POST /scim/v2/Groups`, and
+      `GET`/`PUT`/`PATCH`/`DELETE /scim/v2/Groups/{id}`.
+    - Accounts provisioned via SCIM 2.0 are tracked with `ProvisioningSource::Scim` (`local`,
+      `oidc`, or `scim` in `crates/unbak-server/src/models.rs`) and `scim_external_id`.
 - **Bounded Argon2id concurrency, login load shedding & HTTP timeouts:**
   - Simultaneous Argon2id hashing and verification tasks are bounded per server instance via
     `Argon2Limiter` (default cap `min(available_parallelism, 4).max(1)`), keeping `OwnedSemaphorePermit`
@@ -401,9 +450,11 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   (`percent_true`, `preserve_nulls`, `consistent`, `consistent_with`), `event_timestamps`
   (`sequence_group`, `sequence_order`, `preserve_nulls`, `consistent`, `consistent_with`),
   `template` (`template`, `preserve_nulls`, `on_null_reference`), `algebraic` (`expression`,
-  `algebraic_on_null`, `on_divide_by_zero`), and `cross_table_sum` (`child_table`, `child_column`,
-  `child_key_columns`, `parent_key_columns`, `foreign_key_name`, `on_empty_group`). Workspace
-  transform presets reject table-scoped
+  `algebraic_on_null`, `on_divide_by_zero`), `cross_table_sum` (`child_table`, `child_column`,
+  `child_key_columns`, `parent_key_columns`, `foreign_key_name`, `on_empty_group`), and `array_map`
+  (`ColumnAction::ArrayMap` — the 31st action in `ColumnAction::ALL`, applying an inner element
+  transform with `preserve_nulls` and element-error fallback over 1D `LogicalType::List` columns).
+  Workspace transform presets reject table-scoped
   `consistent_with` bindings (`validate_custom_transform_preset`).
 - **Schema-change summary & draft preview (`GET /api/schema-changes/summary`, `POST /api/schema-changes/preview-draft`):**
   `GET /api/schema-changes/summary` (`catalog:read`, with optional `connection_id` filter) returns
@@ -420,6 +471,12 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   unique index defined in `migrations/0004_lineage_edges_unique_index.up.sql`.
 - **Immutable policy versions:** once approved, policy versions cannot be mutated.
   - `GET /api/policies/{id}` (`catalog:read`) fetches a single policy by ID.
+  - **Parent-child policy inheritance (`migrations/0034_policy_inheritance.up.sql`):**
+    `GET /api/policies/{id}/inheritance` (`catalog:read`) reports parent-child inheritance status
+    and drift; `POST /api/policies/{id}/sync-parent` (`policies:author`, HTTP `201`) creates a new
+    child draft synced against the latest approved parent version (emitting
+    `policy_version_created`); and `POST /api/policies/{id}/detach` (`policies:author`) detaches a
+    child policy into a standalone policy (emitting `policy_updated`).
   - `GET /api/policies/{id}/versions` (`catalog:read`) lists versions for a policy ordered by
     `version DESC` as `PolicyVersionSummary` records, with an optional `state` filter (`draft`,
     `in_review`, `approved`, `retired`, `rejected`) and `include_definition=false` (default `true`)
@@ -566,8 +623,10 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   `POST /api/worker/discovery/lease` remains available as a fallback endpoint for rolling
   upgrades. Active-job deduplication prevents concurrent scans for the same connection,
   queued/retained jobs enforce documented caps (`MAX_ACTIVE_DISCOVERY_JOBS`, `MAX_DISCOVERY_JOBS`),
-  completion atomically verifies lease ownership and persists the snapshot, catalog, masked-only
-  suggestions, and audit event (with idempotent retries), and error details are sanitized and
+  completion atomically verifies lease ownership and persists the snapshot, catalog, bounded
+  `json_schemas` (`Vec<JsonColumnSchemaDto>`, capped via `bound_discovery_json_schemas`),
+  masked-only suggestions, and audit event (with idempotent retries), and error details are
+  sanitized and
   bounded via [`store::sanitize_error_detail`] (`MAX_ERROR_DETAIL_CHARS` = `512`, scrubbing
   control characters, URI userinfo, `Bearer`/`Basic` tokens, `unbak_tok_`/`unbak_pqt_` tokens,
   and credential key-value pairs).
