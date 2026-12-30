@@ -500,6 +500,7 @@ export function DataUsageScreen({
   const [filterAnnounceSeq, setFilterAnnounceSeq] = useState(0);
   const pendingFilterAnnounceRef = useRef<FilterAnnounceMode | null>(null);
   const [windowAnchorMs, setWindowAnchorMs] = useState(() => Date.now());
+  const [lastLoadedAnchorMs, setLastLoadedAnchorMs] = useState<number | null>(null);
   const downloadButtonRef = useRef<HTMLButtonElement>(null);
   const pipelineSelectRef = useRef<HTMLSelectElement>(null);
   const customRangeErrorId = useId();
@@ -830,6 +831,16 @@ export function DataUsageScreen({
     setRetryingUsageError(null);
   }
 
+  const isFreshUsageSuccess =
+    !customRangeInvalid &&
+    usageQuery.isSuccess &&
+    !usageQuery.isPlaceholderData &&
+    !usageQuery.isFetching;
+
+  if (isFreshUsageSuccess && lastLoadedAnchorMs !== windowAnchorMs) {
+    setLastLoadedAnchorMs(windowAnchorMs);
+  }
+
   useEffect(() => {
     if (!canReadCatalog) {
       return;
@@ -926,7 +937,7 @@ export function DataUsageScreen({
     usageQuery.error ?? (usageQuery.isFetching ? activeRetryingUsageError : null);
   const hasUsageError = !customRangeInvalid && (usageQuery.isError || usageBannerError !== null);
   const isUsageLoading = !customRangeInvalid && usageQuery.isLoading && !hasUsageError;
-  const isMetricsUnavailable = customRangeInvalid || !summary;
+  const isMetricsUnavailable = customRangeInvalid || hasUsageError || !summary;
 
   const breakdownState: BreakdownViewState = customRangeInvalid
     ? { kind: 'invalid_range' }
@@ -1040,13 +1051,15 @@ export function DataUsageScreen({
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <span
-              className="text-xs font-medium text-slate-600"
-              title={formatTimestamp(new Date(windowAnchorMs).toISOString())}
-              data-testid="usage-window-anchor-label"
-            >
-              Updated {formatAnchorTime(windowAnchorMs)}
-            </span>
+            {lastLoadedAnchorMs !== null && (
+              <span
+                className="text-xs font-medium text-slate-600"
+                title={formatTimestamp(new Date(lastLoadedAnchorMs).toISOString())}
+                data-testid="usage-window-anchor-label"
+              >
+                Updated {formatAnchorTime(lastLoadedAnchorMs)}
+              </span>
+            )}
             <ActionButton
               tone="outlined"
               pending={usageQuery.isFetching}

@@ -825,6 +825,191 @@ describe('DataUsageScreen', () => {
     );
   });
 
+  it('shows muted -- KPI placeholders and preserves last successful Updated timestamp on failed Refresh and Retry until recovery', async () => {
+    const user = userEvent.setup();
+
+    let currentNowMs = Date.parse('2026-12-28T10:00:00.000Z');
+    vi.spyOn(Date, 'now').mockImplementation(() => currentNowMs);
+
+    let failSummary = false;
+    server.use(
+      http.get(`${API_BASE}/usage/summary`, () => {
+        if (failSummary) {
+          return HttpResponse.json({ message: 'Usage backend offline' }, { status: 503 });
+        }
+        return HttpResponse.json(SAMPLE_SUMMARY);
+      }),
+    );
+
+    renderStandaloneUsage({});
+
+    await waitFor(() => {
+      expect(screen.getByTestId('usage-metric-rows-in')).toHaveTextContent('12,450,000');
+    });
+    expect(screen.getByTestId('usage-window-anchor-label')).toHaveAttribute(
+      'title',
+      '2026-12-28 10:00:00 UTC',
+    );
+
+    // Same-key refetch failure (cached summary stays in React Query) must still switch all four KPI cards to muted --.
+    failSummary = true;
+    await user.click(screen.getByTestId('usage-refresh-btn'));
+
+    const errorBanner = await screen.findByTestId('usage-query-error', {}, { timeout: 5000 });
+    expect(screen.getByTestId('usage-breakdown-error')).toBeVisible();
+    for (const testId of [
+      'usage-metric-rows-in',
+      'usage-metric-rows-out',
+      'usage-metric-bytes-written',
+      'usage-metric-total-runs',
+    ]) {
+      const metric = screen.getByTestId(testId);
+      expect(metric).toHaveTextContent('--');
+      expect(metric).toHaveClass('text-slate-400');
+      expect(metric).not.toHaveClass('text-slate-900');
+    }
+    expect(screen.getByTestId('usage-window-anchor-label')).toHaveAttribute(
+      'title',
+      '2026-12-28 10:00:00 UTC',
+    );
+
+    // Failed Refresh at a later clock time must not advance the Updated timestamp.
+    currentNowMs = Date.parse('2026-12-28T10:15:00.000Z');
+    await user.click(screen.getByTestId('usage-refresh-btn'));
+    await waitFor(() => {
+      expect(screen.getByTestId('usage-query-error')).toBeVisible();
+      expect(screen.getByTestId('usage-refresh-btn')).not.toHaveAttribute('aria-busy', 'true');
+    });
+    expect(screen.getByTestId('usage-window-anchor-label')).toHaveAttribute(
+      'title',
+      '2026-12-28 10:00:00 UTC',
+    );
+
+    // Failed Retry at a later clock time also keeps KPI placeholders at -- and preserves the last successful Updated timestamp.
+    currentNowMs = Date.parse('2026-12-28T10:25:00.000Z');
+    await user.click(within(errorBanner).getByRole('button', { name: /retry/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId('usage-query-error')).toBeVisible();
+      expect(screen.getByTestId('usage-refresh-btn')).not.toHaveAttribute('aria-busy', 'true');
+    });
+    expect(screen.getByTestId('usage-metric-rows-in')).toHaveTextContent('--');
+    expect(screen.getByTestId('usage-window-anchor-label')).toHaveAttribute(
+      'title',
+      '2026-12-28 10:00:00 UTC',
+    );
+
+    // Subsequent successful Retry restores KPI values and advances the Updated timestamp.
+    failSummary = false;
+    currentNowMs = Date.parse('2026-12-28T10:35:00.000Z');
+    await user.click(
+      within(screen.getByTestId('usage-query-error')).getByRole('button', { name: /retry/i }),
+    );
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('usage-query-error')).not.toBeInTheDocument();
+      expect(screen.getByTestId('usage-metric-rows-in')).toHaveTextContent('12,450,000');
+    });
+    expect(screen.getByTestId('usage-metric-rows-in')).toHaveClass('text-slate-900');
+    expect(screen.getByTestId('usage-metric-rows-out')).toHaveTextContent('12,100,000');
+    expect(screen.getByTestId('usage-metric-bytes-written')).toHaveTextContent('4.5 GB');
+    expect(screen.getByTestId('usage-metric-total-runs')).toHaveTextContent('15');
+    expect(screen.getByTestId('usage-window-anchor-label')).toHaveAttribute(
+      'title',
+      '2026-12-28 10:35:00 UTC',
+    );
+  });
+
+  it('preserves cached KPI values during non-error Refresh and advances Updated only after the response resolves', async () => {
+    const user = userEvent.setup();
+
+    let currentNowMs = Date.parse('2026-12-28T10:00:00.000Z');
+    vi.spyOn(Date, 'now').mockImplementation(() => currentNowMs);
+
+    let requestCount = 0;
+    let resolveSecondRequest: (() => void) | null = null;
+    server.use(
+      http.get(`${API_BASE}/usage/summary`, async () => {
+        requestCount += 1;
+        if (requestCount === 2) {
+          await new Promise<void>((resolve) => {
+            resolveSecondRequest = resolve;
+          });
+        }
+        return HttpResponse.json(SAMPLE_SUMMARY);
+      }),
+    );
+
+    renderStandaloneUsage({});
+
+    await waitFor(() => {
+      expect(screen.getByTestId('usage-metric-total-runs')).toHaveTextContent('15');
+    });
+    expect(screen.getByTestId('usage-window-anchor-label')).toHaveAttribute(
+      'title',
+      '2026-12-28 10:00:00 UTC',
+    );
+
+    // Start a Refresh at 10:15:00; while in flight, cached KPIs stay visible and Updated remains at 10:00:00.
+    currentNowMs = Date.parse('2026-12-28T10:15:00.000Z');
+    await user.click(screen.getByTestId('usage-refresh-btn'));
+
+    await waitFor(() => {
+      expect(resolveSecondRequest).not.toBeNull();
+    });
+    expect(screen.getByTestId('usage-metric-rows-in')).toHaveTextContent('12,450,000');
+    expect(screen.getByTestId('usage-metric-total-runs')).toHaveTextContent('15');
+    expect(screen.getByTestId('usage-window-anchor-label')).toHaveAttribute(
+      'title',
+      '2026-12-28 10:00:00 UTC',
+    );
+
+    // Once the Refresh resolves, Updated advances to 10:15:00.
+    resolveSecondRequest!();
+    await waitFor(() => {
+      expect(screen.getByTestId('usage-window-anchor-label')).toHaveAttribute(
+        'title',
+        '2026-12-28 10:15:00 UTC',
+      );
+    });
+  });
+
+  it('omits Updated label on initial load failure and populates it when switching presets to a successful load', async () => {
+    const user = userEvent.setup();
+
+    let currentNowMs = Date.parse('2026-12-28T10:00:00.000Z');
+    vi.spyOn(Date, 'now').mockImplementation(() => currentNowMs);
+
+    let failSummary = true;
+    server.use(
+      http.get(`${API_BASE}/usage/summary`, () => {
+        if (failSummary) {
+          return HttpResponse.json({ message: 'Initial load failed' }, { status: 500 });
+        }
+        return HttpResponse.json(SAMPLE_SUMMARY);
+      }),
+    );
+
+    renderStandaloneUsage({});
+
+    await screen.findByTestId('usage-query-error', {}, { timeout: 5000 });
+    expect(screen.queryByTestId('usage-window-anchor-label')).not.toBeInTheDocument();
+    expect(screen.getByTestId('usage-metric-rows-in')).toHaveTextContent('--');
+
+    // Switching presets from an error state to a successful load sets Updated to the new preset anchor.
+    failSummary = false;
+    currentNowMs = Date.parse('2026-12-28T10:12:00.000Z');
+    await user.click(screen.getByTestId('usage-range-7d'));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('usage-query-error')).not.toBeInTheDocument();
+      expect(screen.getByTestId('usage-metric-total-runs')).toHaveTextContent('15');
+    });
+    expect(screen.getByTestId('usage-window-anchor-label')).toHaveAttribute(
+      'title',
+      '2026-12-28 10:12:00 UTC',
+    );
+  });
+
   it('mounts persistent live status regions before export and links custom date inputs via aria-invalid and aria-describedby', async () => {
     const user = userEvent.setup();
     const downloadSpy = vi.spyOn(exportLib, 'triggerBlobDownload').mockImplementation(() => {});
