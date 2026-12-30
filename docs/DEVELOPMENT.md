@@ -591,6 +591,7 @@ cargo bench -p unbak-server --bench notification_burst_isolation
 cargo bench -p unbak-server --bench notification_routing_contention
 cargo bench -p unbak-server --bench openapi_latency
 cargo bench -p unbak-server --bench pipeline_mutation_contention
+cargo bench -p unbak-server --bench policy_inheritance_scaling
 cargo bench -p unbak-server --bench policy_mutation_contention
 cargo bench -p unbak-server --bench privacy_similarity_scaling
 cargo bench -p unbak-server --bench retry_failed_partitions_latency
