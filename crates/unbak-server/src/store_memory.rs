@@ -31563,6 +31563,7 @@ impl MetadataStore for InMemoryStore {
         revoke_api_tokens: bool,
         argon2_limiter: &Argon2Limiter,
     ) -> Result<PasswordChangeRevocations> {
+        actor.require_interactive_session()?;
         validate_password_strength(&new_password)?;
 
         let stored_hash = {
