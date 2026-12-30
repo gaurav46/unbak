@@ -18,7 +18,8 @@ propose* a change read [CONTRIBUTING.md](../CONTRIBUTING.md).
 | Node.js | 26 (with npm; CI and the compose `ui` service use 26, and 22 LTS also works) | `ui/` (`npm run format:check`, `lint`, `check:unused`, `typecheck`, `test`, `build`, `test:e2e`) |
 | Playwright Chromium | installed via `cd ui && npx playwright install --with-deps chromium` | Running the CI-enforced Playwright E2E suite (`npm run test:e2e`) locally |
 | Docker | recent, with Compose v2 | Local Postgres/ClickHouse/object store, the backup factory and `smoke_*` integration tests |
-| Python | 3.10 or newer (standard library for factory/deck; PyYAML / `python3-yaml` for Helm & workflow checks) | The backup factory (`testdata/factory/generate.py`), deck build, `deploy/helm/verify_render.py`, and `.github/scripts/` |
+| Python | 3.10 or newer (standard library for factory/deck; PyYAML / `python3-yaml` for Helm & workflow checks; `pytest`, `pytest-asyncio`, and `ruff` for `python/`) | The backup factory (`testdata/factory/generate.py`), deck build, `deploy/helm/verify_render.py`, `.github/scripts/`, and `python/` SDK & orchestrator checks (`pytest -v`, `ruff check .`) |
+| Go | 1.25.0 (declared in `terraform-provider-unbak/go.mod`) | `terraform-provider-unbak/` (`go vet ./...`, `go test -v -count=1 ./...`, and `TestAcc` acceptance tests) |
 | Helm | 3.x (`v3.17.2` in CI) | Chart lint and render contract checks (`python3 deploy/helm/verify_render.py`) |
 | `lychee` | 0.24.x (installed by `.agents/install.sh`) | Required for offline Markdown link checks (`lychee --offline --no-progress`, enforced by `.githooks/pre-commit` on staged `.md` files and by CI) |
 | `curl`, `jq`, `openssl` | any | The local run examples below (health checks, login, generating dev secrets) |
@@ -100,17 +101,17 @@ for benchmarks or realistic throughput.
 
 ## 5. Run
 
-### 5.1 The CLI (Standalone Demo Mode)
+### 5.1 The CLI (Local Demo and Remote Workflows)
 
-The CLI (`unbak-cli`) runs offline without any services, server authentication, or personal API
-tokens. Every command accepts `--json` for the stable machine-readable envelope
-(`schema_version = "1"`).
+The CLI (`unbak-cli`, installed as the `unbak` binary) supports both **offline local commands**
+(synthetic `--demo` simulations and local utilities) and **live remote control-plane commands**
+against a running `unbak-server`. Every command accepts `--json` for the stable machine-readable
+envelope (`schema_version = "1"`).
 
-Standalone `catalog`, `plan`, and `run` execute local synthetic simulations (no real source files
-are read and no sink files are written) and require `--demo` with a supported connector kind
-(`mssql-bak` or `postgres`). Local utility commands (`verify`, `openapi`, and `lake views`) perform
-real local operations without `--demo`. To authenticate against `unbak-server`, use `unbak-worker`
-or an HTTP REST API client with a personal API token from **Account Settings** (`/account`).
+**Local offline commands:** `catalog`, `plan`, and `run` execute local synthetic simulations (no
+real source files are read and no sink files are written) and require `--demo` with a supported
+connector kind (`mssql-bak` or `postgres`). Local utility commands (`verify`, `openapi`, and
+`lake views`) perform real local operations without `--demo`.
 
 ```bash
 cargo run -p unbak-cli -- --help
@@ -128,8 +129,41 @@ cargo run -p unbak-cli -- --json run --demo --workers 2 --partitions 4
 cargo run -p unbak-cli -- openapi --output /tmp/openapi.json
 ```
 
-Other subcommands: `catalog --demo`, `verify --policy-file <file>` / `verify --audit-file <file>`,
-and `lake views`. Run any of them with `--help` for its options.
+Other local subcommands: `catalog --demo`, `verify --policy-file <file>` /
+`verify --audit-file <file>`, and `lake views`. Run any of them with `--help` for its options.
+
+**Live remote control-plane commands:** `unbak` talks directly to `unbak-server` across 8 remote
+subcommands — `auth` (`login`, `status`, `logout`, `token create`, `token list`, `token revoke`),
+`connections`, `sinks`, `policies`, `pipelines`, `runs`, `keys`, and `system`. Remote commands
+never print raw passwords, `unbak_pqt_` tokens, or secret material to stdout or stderr.
+
+- **Global remote flags**: `--server <URL>` (override server base URL), `--profile <NAME>` (select
+  a named CLI profile), `--config <PATH>` (profile config path; defaults to
+  `~/.config/unbak/config.json`), and `--allow-insecure-http` (permit plain `http://` to
+  non-loopback hosts for isolated dev/test environments).
+- **Environment variables**: `UNBAK_SERVER_URL`, `UNBAK_TOKEN`, `UNBAK_PROFILE`, `UNBAK_CONFIG`,
+  and `UNBAK_ALLOW_INSECURE_HTTP`.
+
+Authenticate against a local server started in [5.2](#52-the-control-plane-server) and mint a
+personal API token written to a `0600` file (never printed to stdout):
+
+```bash
+cargo run -p unbak-cli -- auth login \
+  --server http://127.0.0.1:8080 \
+  --username admin \
+  --password-file .dev-secrets/admin-password
+```
+
+```bash
+cargo run -p unbak-cli -- --json auth token create \
+  --name local-dev \
+  --output-file .dev-secrets/admin.pat
+```
+
+```bash
+UNBAK_SERVER_URL=http://127.0.0.1:8080 UNBAK_TOKEN="$(tr -d '\r\n' < .dev-secrets/admin.pat)" \
+  cargo run -p unbak-cli -- --json system status
+```
 
 ### 5.2 The control-plane server
 

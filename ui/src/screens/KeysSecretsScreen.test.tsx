@@ -554,8 +554,10 @@ describe('KeysSecretsScreen', () => {
       );
       expect(alert).toHaveTextContent(/copy it manually or try again/i);
       expect(screen.getByTestId('keys-status-region')).toHaveTextContent('');
-      // Banner Copy ID action stays available so the operator can retry.
-      const retryCopyBtn = within(alert).getByRole('button', { name: /^copy id$/i });
+      // Banner Copy ID action stays available outside role="alert" so the operator can retry.
+      const alertBanner = alert.closest('div.w-full') as HTMLElement;
+      expect(within(alert).queryByRole('button', { name: /^copy id$/i })).not.toBeInTheDocument();
+      const retryCopyBtn = within(alertBanner).getByRole('button', { name: /^copy id$/i });
 
       await user.click(retryCopyBtn);
       await waitFor(() => {
@@ -653,8 +655,10 @@ describe('KeysSecretsScreen', () => {
       );
       expect(alert).toHaveTextContent(/copy it manually or try again/i);
       expect(copyRowBtn).toHaveTextContent(/^copy id$/i);
-      // Creation banner Copy ID action remains intact.
-      expect(within(alert).getByRole('button', { name: /^copy id$/i })).toBeInTheDocument();
+      // Creation banner Copy ID action remains intact outside role="alert".
+      const alertBanner = alert.closest('div.w-full') as HTMLElement;
+      expect(within(alert).queryByRole('button', { name: /^copy id$/i })).not.toBeInTheDocument();
+      expect(within(alertBanner).getByRole('button', { name: /^copy id$/i })).toBeInTheDocument();
 
       // A subsequent create resets statusTone back to success (role="status").
       await user.click(screen.getByRole('button', { name: /new key \/ secret/i }));

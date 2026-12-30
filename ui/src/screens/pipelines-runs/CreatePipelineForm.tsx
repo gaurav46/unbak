@@ -226,10 +226,8 @@ export function CreatePipelineForm({
     !approvedVersionsQuery.error &&
     approvedVersions.length === 0;
 
-  const { rowEvaluations, firstInvalidRow, scheduleListError, hasInvalidCron } = useMemo(
-    () => evaluateScheduleRows(scheduleRows),
-    [scheduleRows],
-  );
+  const { rowEvaluations, firstInvalidRow, scheduleCountError, scheduleListError, hasInvalidCron } =
+    useMemo(() => evaluateScheduleRows(scheduleRows), [scheduleRows]);
   const currentSerializedSchedules = useMemo(
     () => serializeScheduleRows(rowEvaluations),
     [rowEvaluations],
@@ -532,6 +530,7 @@ export function CreatePipelineForm({
           <span className="font-medium text-slate-700">Schema-drift gate</span>
           <Select
             value={driftPolicy}
+            aria-describedby="create-pipeline-drift-policy-help"
             onChange={(e) => setDriftPolicy(e.target.value as DriftPolicy | '')}
             className="mt-1 w-full rounded-md px-2 py-1"
           >
@@ -543,7 +542,7 @@ export function CreatePipelineForm({
             ))}
           </Select>
         </label>
-        <p className="mt-1 text-[11px] text-slate-500">
+        <p id="create-pipeline-drift-policy-help" className="mt-1 text-[11px] text-slate-500">
           Controls whether unresolved schema drift warns or blocks future runs.
         </p>
       </div>
@@ -604,7 +603,6 @@ export function CreatePipelineForm({
           workerMemory={workerMemory}
           onRetryWorkerMemory={onRetryWorkerMemory}
           isRetryingWorkerMemory={isRetryingWorkerMemory}
-          errorSummaryId={createFormErrorSummaryId}
           disabled={create.isPending}
           onChange={(patch) => {
             setExecutionLimits((prev) => ({ ...prev, ...patch }));
@@ -776,7 +774,7 @@ export function CreatePipelineForm({
       </p>
       <FormErrorSummary
         id={createFormErrorSummaryId}
-        error={executionLimitsValidation.error ?? error}
+        error={error ?? scheduleCountError}
         className="sm:col-span-2"
       />
       <div className="sm:col-span-2">

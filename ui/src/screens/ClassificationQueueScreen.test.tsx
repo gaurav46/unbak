@@ -1582,8 +1582,12 @@ describe('ClassificationQueueScreen', () => {
     await user.click(within(ssnCard).getByRole('button', { name: /^override /i }));
 
     const alert = await screen.findByRole('alert');
+    const alertBanner = alert.closest('div.w-full') as HTMLElement;
     expect(alert).toHaveTextContent(/1 review failed: request timed out on dbo\.Patients\.ssn/i);
-    expect(within(alert).getByRole('button', { name: /retry failed \(1\)/i })).toBeEnabled();
+    expect(
+      within(alert).queryByRole('button', { name: /retry failed \(1\)/i }),
+    ).not.toBeInTheDocument();
+    expect(within(alertBanner).getByRole('button', { name: /retry failed \(1\)/i })).toBeEnabled();
     expect(within(ssnCard).getByText(/review failed: request timed out/i)).toBeInTheDocument();
     expect(
       within(ssnCard).getByRole('button', { name: /^retry review for dbo\.Patients\.ssn$/i }),

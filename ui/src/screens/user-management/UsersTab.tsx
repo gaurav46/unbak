@@ -52,6 +52,7 @@ import type {
 import { AsyncSection } from '../../components/AsyncSection';
 import { DetailPopover } from '../../components/DetailPopover';
 import { EmptyState } from '../../components/EmptyState';
+import { SsoBadge, SsoIssuerNote } from '../../components/SsoIdentity';
 import {
   ActionButton,
   Checkbox,
@@ -969,7 +970,7 @@ export function UsersTab({
                           type="button"
                           tone="primary"
                           disabled={requireSsoAuth}
-                          title={
+                          disabledReason={
                             requireSsoAuth
                               ? 'Local user invitations are disabled because SSO authentication is required.'
                               : undefined
@@ -1246,27 +1247,18 @@ export function UsersTab({
                             >
                               {u.active ? 'Active' : 'Inactive'}
                             </span>
-                            {u.auth_source === 'oidc' && (
-                              <span
-                                title={
-                                  u.sso_issuer ? `SSO (${u.sso_issuer})` : 'SSO-managed account'
-                                }
-                                className="rounded-full bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-xs font-semibold text-indigo-800"
-                              >
-                                SSO
-                              </span>
-                            )}
+                            {u.auth_source === 'oidc' && <SsoBadge />}
                             {u.provisioning_source === 'scim' && (
                               <span
                                 data-testid="user-scim-badge"
-                                title={
-                                  u.scim_external_id
-                                    ? `Provisioned via SCIM 2.0 (externalId: ${u.scim_external_id})`
-                                    : 'Provisioned via SCIM 2.0 directory sync'
-                                }
                                 className="inline-flex items-center gap-1 rounded-full border border-sky-200 bg-sky-50 px-2 py-0.5 text-xs font-semibold text-sky-800"
                               >
                                 SCIM
+                                <span className="sr-only">
+                                  {u.scim_external_id
+                                    ? ` (Provisioned via SCIM 2.0, externalId: ${u.scim_external_id})`
+                                    : ' (Provisioned via SCIM 2.0 directory sync)'}
+                                </span>
                               </span>
                             )}
                             {isSelf && (
@@ -1342,6 +1334,9 @@ export function UsersTab({
                             {u.permissions.length} effective permissions · {u.active_sessions}{' '}
                             active session(s) · Created {formatTimestamp(u.created_at)}
                           </div>
+                          {u.auth_source === 'oidc' && (
+                            <SsoIssuerNote issuer={u.sso_issuer} variant="card" />
+                          )}
                         </div>
 
                         {rowPendingAction ? (

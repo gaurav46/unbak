@@ -162,6 +162,7 @@ export function EditPipelineForm({
     currentSerializedSchedules,
     rowEvaluations,
     firstInvalidRow,
+    scheduleCountError,
     activeConfigurationCount,
     isScheduleInvalid,
     hasAnyScheduledRow,
@@ -550,6 +551,7 @@ export function EditPipelineForm({
             <span className="font-medium text-slate-700">Schema-drift gate</span>
             <Select
               value={driftPolicy}
+              aria-describedby={`edit-pipeline-${pipeline.id}-drift-policy-help`}
               onChange={(e) => setDriftPolicy(e.target.value as DriftPolicy)}
               className="mt-1 w-full rounded-md px-2 py-1"
             >
@@ -560,7 +562,12 @@ export function EditPipelineForm({
               ))}
             </Select>
           </label>
-          <p className="mt-1 text-[11px] text-slate-500">Applies to future runs.</p>
+          <p
+            id={`edit-pipeline-${pipeline.id}-drift-policy-help`}
+            className="mt-1 text-[11px] text-slate-500"
+          >
+            Applies to future runs.
+          </p>
         </div>
         <div className="sm:col-span-2 space-y-2.5">
           <MultiScheduleListEditor
@@ -629,7 +636,6 @@ export function EditPipelineForm({
             workerMemory={workerMemory}
             onRetryWorkerMemory={onRetryWorkerMemory}
             isRetryingWorkerMemory={isRetryingWorkerMemory}
-            errorSummaryId={editFormErrorSummaryId}
             disabled={update.isPending}
             onChange={(patch) => {
               setExecutionLimits((prev) => ({ ...prev, ...patch }));
@@ -733,10 +739,7 @@ export function EditPipelineForm({
         />
       )}
 
-      <FormErrorSummary
-        id={editFormErrorSummaryId}
-        error={executionLimitsValidation.error ?? error}
-      />
+      <FormErrorSummary id={editFormErrorSummaryId} error={error ?? scheduleCountError} />
 
       <div className="flex items-center justify-end gap-2">
         <OutlinedButton disabled={update.isPending} onClick={discardChanges}>

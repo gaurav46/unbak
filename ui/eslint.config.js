@@ -285,6 +285,13 @@ const NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES = ACTION_BUTTON_PENDING_
   }),
 );
 
+const NO_DISABLED_TITLE_WITHOUT_REASON_RULE = {
+  selector:
+    'JSXOpeningElement[name.name=/^(ActionButton|OutlinedButton|SoftDisabledButton|Switch)$/]:has(> JSXAttribute[name.name="disabled"]):has(> JSXAttribute[name.name="title"]):not(:has(> JSXAttribute[name.name="disabledReason"]))',
+  message:
+    'Pass `disabledReason` instead of `title` alongside `disabled` on ActionButton, OutlinedButton, SoftDisabledButton, and Switch so disabled controls remain keyboard-focusable with aria-disabled="true" and an accessible aria-describedby tooltip (WCAG 2.2 SC 2.1.1, SC 1.3.1, SC 4.1.2).',
+};
+
 const RAW_PRIMARY_BUTTON_CLASSNAME_SELECTOR =
   'JSXOpeningElement[name.name="button"]:not(:has(JSXAttribute[name.name=/^(aria-pressed|aria-current)$/])):not(:has(JSXAttribute[name.name="role"][value.value=/^(tab|switch|option|menuitem|radio)$/])) > JSXAttribute[name.name="className"]';
 
@@ -325,6 +332,21 @@ const NO_CONDITIONAL_ROLE_STATUS_RULES = [
   },
 ];
 
+const NO_CONDITIONAL_LOADING_STATUS_RULES = [
+  {
+    selector:
+      'LogicalExpression[operator="&&"] > JSXElement > JSXOpeningElement[name.name="LoadingStatus"]:not(JSXAttribute[name.name="fallback"] *)',
+    message:
+      'Do not conditionally mount <LoadingStatus> with `&&`; keep <LoadingStatus active={...}> persistently mounted at a fixed tree position so screen readers announce loading transitions (WCAG 2.2 SC 4.1.3 / ARIA22 / F103).',
+  },
+  {
+    selector:
+      'ConditionalExpression > JSXElement > JSXOpeningElement[name.name="LoadingStatus"]:not(JSXAttribute[name.name="fallback"] *)',
+    message:
+      'Do not conditionally mount <LoadingStatus> in a ternary; keep <LoadingStatus active={...}> persistently mounted at a fixed tree position so screen readers announce loading transitions (WCAG 2.2 SC 4.1.3 / ARIA22 / F103).',
+  },
+];
+
 const NO_BUTTON_INSIDE_ROLE_STATUS_RULE = {
   selector:
     'JSXElement:has(> JSXOpeningElement:has(> JSXAttribute[name.name="role"][value.value="status"])) JSXOpeningElement[name.name=/^(button|OutlinedButton|ActionButton)$/]',
@@ -338,6 +360,17 @@ const NO_LOADING_STATUS_WITHOUT_ACTIVE_RULE = {
   message:
     'Pass `active={...}` to <LoadingStatus> so the role="status" container stays persistently mounted as an empty sr-only live region while idle (WCAG 2.2 SC 4.1.3 / ARIA22). Omit `active` only inside Suspense fallback boundaries.',
 };
+
+const NO_BADGE_SPAN_TITLE_MESSAGE =
+  'Do not hide metadata in a hover-only `title` attribute on a non-focusable `rounded-full` badge <span>; render the text inline or use an accessible disclosure/popover so keyboard, screen reader, and touch users can read it (WCAG 2.2 SC 2.1.1 & 1.3.1).';
+
+const NO_BADGE_SPAN_TITLE_RULES = [
+  {
+    selector:
+      'JSXOpeningElement[name.name="span"]:has(> JSXAttribute[name.name="className"]:has(Literal[value=/\\brounded-full\\b/], TemplateElement[value.raw=/\\brounded-full\\b/])):not(:has(> JSXAttribute[name.name="className"]:has(Literal[value=/\\btruncate\\b/], TemplateElement[value.raw=/\\btruncate\\b/]))):not(:has(> JSXAttribute[name.name="role"][value.value=/^(img|group)$/])) > JSXAttribute[name.name="title"]',
+    message: NO_BADGE_SPAN_TITLE_MESSAGE,
+  },
+];
 
 export default defineConfig(
   globalIgnores([
@@ -409,9 +442,12 @@ export default defineConfig(
         ...NO_LEGACY_TAILWIND_V3_UTILITY_RULES,
         ...NO_BUTTON_PRIMITIVE_STYLE_OVERRIDE_RULES,
         ...NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES,
+        NO_DISABLED_TITLE_WITHOUT_REASON_RULE,
         ...NO_RAW_PRIMARY_BUTTON_RULES,
         ...NO_STATIC_PENDING_ARIA_LABEL_RULES,
         ...NO_CONDITIONAL_ROLE_STATUS_RULES,
+        ...NO_BADGE_SPAN_TITLE_RULES,
+        ...NO_CONDITIONAL_LOADING_STATUS_RULES,
         NO_BUTTON_INSIDE_ROLE_STATUS_RULE,
         NO_LOADING_STATUS_WITHOUT_ACTIVE_RULE,
         NO_LABEL_ARIA_LABEL_RULE,
@@ -434,8 +470,11 @@ export default defineConfig(
         ...NO_LEGACY_TAILWIND_V3_UTILITY_RULES,
         ...NO_BUTTON_PRIMITIVE_STYLE_OVERRIDE_RULES,
         ...NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES,
+        NO_DISABLED_TITLE_WITHOUT_REASON_RULE,
         ...NO_STATIC_PENDING_ARIA_LABEL_RULES,
         ...NO_CONDITIONAL_ROLE_STATUS_RULES,
+        ...NO_BADGE_SPAN_TITLE_RULES,
+        ...NO_CONDITIONAL_LOADING_STATUS_RULES,
         NO_BUTTON_INSIDE_ROLE_STATUS_RULE,
         NO_LOADING_STATUS_WITHOUT_ACTIVE_RULE,
         NO_LABEL_ARIA_LABEL_RULE,
@@ -457,9 +496,12 @@ export default defineConfig(
         ...NO_LEGACY_TAILWIND_V3_UTILITY_RULES,
         ...NO_BUTTON_PRIMITIVE_STYLE_OVERRIDE_RULES,
         ...NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES,
+        NO_DISABLED_TITLE_WITHOUT_REASON_RULE,
         ...NO_RAW_PRIMARY_BUTTON_RULES,
         ...NO_STATIC_PENDING_ARIA_LABEL_RULES,
         ...NO_CONDITIONAL_ROLE_STATUS_RULES,
+        ...NO_BADGE_SPAN_TITLE_RULES,
+        ...NO_CONDITIONAL_LOADING_STATUS_RULES,
         NO_BUTTON_INSIDE_ROLE_STATUS_RULE,
         NO_LOADING_STATUS_WITHOUT_ACTIVE_RULE,
         NO_LABEL_ARIA_LABEL_RULE,
@@ -482,9 +524,12 @@ export default defineConfig(
         ...NO_LEGACY_TAILWIND_V3_UTILITY_RULES,
         ...NO_BUTTON_PRIMITIVE_STYLE_OVERRIDE_RULES,
         ...NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES,
+        NO_DISABLED_TITLE_WITHOUT_REASON_RULE,
         ...NO_RAW_PRIMARY_BUTTON_RULES,
         ...NO_STATIC_PENDING_ARIA_LABEL_RULES,
         ...NO_CONDITIONAL_ROLE_STATUS_RULES,
+        ...NO_BADGE_SPAN_TITLE_RULES,
+        ...NO_CONDITIONAL_LOADING_STATUS_RULES,
         NO_BUTTON_INSIDE_ROLE_STATUS_RULE,
         NO_LOADING_STATUS_WITHOUT_ACTIVE_RULE,
         NO_LABEL_ARIA_LABEL_RULE,
@@ -506,9 +551,12 @@ export default defineConfig(
         ...NO_LEGACY_TAILWIND_V3_UTILITY_RULES,
         ...NO_BUTTON_PRIMITIVE_STYLE_OVERRIDE_RULES,
         ...NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES,
+        NO_DISABLED_TITLE_WITHOUT_REASON_RULE,
         ...NO_RAW_PRIMARY_BUTTON_RULES,
         ...NO_STATIC_PENDING_ARIA_LABEL_RULES,
         ...NO_CONDITIONAL_ROLE_STATUS_RULES,
+        ...NO_BADGE_SPAN_TITLE_RULES,
+        ...NO_CONDITIONAL_LOADING_STATUS_RULES,
         NO_LOADING_STATUS_WITHOUT_ACTIVE_RULE,
         NO_LABEL_ARIA_LABEL_RULE,
         NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
@@ -534,9 +582,11 @@ export default defineConfig(
         ...NO_LEGACY_TAILWIND_V3_UTILITY_RULES,
         ...NO_BUTTON_PRIMITIVE_STYLE_OVERRIDE_RULES,
         ...NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES,
+        NO_DISABLED_TITLE_WITHOUT_REASON_RULE,
         ...NO_RAW_PRIMARY_BUTTON_RULES,
         ...NO_STATIC_PENDING_ARIA_LABEL_RULES,
         ...NO_CONDITIONAL_ROLE_STATUS_RULES,
+        ...NO_BADGE_SPAN_TITLE_RULES,
         NO_BUTTON_INSIDE_ROLE_STATUS_RULE,
         NO_LABEL_ARIA_LABEL_RULE,
         NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,

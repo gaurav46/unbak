@@ -86,8 +86,9 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
   `complete_sealed_spill`, coordinating concurrent spills with `spill_done` (`Condvar`) and
   `active_spills`. The `test-support` Cargo feature (`crates/unbak-worker/Cargo.toml`) gates public
   visibility of `AggregateStore::insert_sorted_entries`, `AggregateStore::spill_count`,
-  `AggregateStore::spilled_page_reads`, `KeptKeyStore::spill_count`, and
-  `MultiTableExecutionReport::kept_key_spills`.
+  `AggregateStore::spilled_page_reads`, `KeptKeyStore::spill_count`,
+  `MultiTableExecutionReport::kept_key_spills`, and `execute_probe_job` (re-exported from
+  `probes::execute_probe_job`).
 - **Post-commit SQL script execution (`post_job.rs`):** `execute_post_job_scripts`
   (`post_job.rs`) runs enabled `PostJobScriptSpec` scripts sequentially immediately after
   `Sink::commit` succeeds, observing `ctx.cancel()` and each script's `timeout`, and sanitizing SQL
@@ -176,11 +177,13 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
   URI authority) via `unbak_server::store::is_valid_azure_account_name` and
   `resolve_azure_account_name` when no custom endpoint is set. When a PostgreSQL connection
   includes WAL configuration (`replication_slot` and `publication_name`), PostgreSQL `Read Access`
-  probes invoke `probe_postgres_wal_prerequisites` to validate `replication_slot` and
-  `publication_name` identifiers, verify `SHOW wal_level` equals `logical`, confirm the role has
-  `REPLICATION` privilege (or superuser), and delegate to `probe_postgres_publication` to verify
-  `pg_publication` existence, detect lowercase case-folded `pg_publication` matches when a
-  mixed-case publication name is configured, and quote publication names in remediation SQL
+  probes validate `replication_slot` and `publication_name` identifiers via
+  `validate_pg_wal_identifiers`, execute a single bounded query built by `build_postgres_probe_sql`
+  (combining schema visibility, `current_setting('wal_level')`, `pg_roles` `REPLICATION`/superuser
+  privilege checks, and exact plus lowercase case-folded `pg_publication` lookups), and evaluate the
+  returned row via `evaluate_postgres_wal_probe_row` — verifying `wal_level = logical`, confirming
+  `REPLICATION` privilege (or superuser), detecting lowercase case-folded `pg_publication` matches
+  when a mixed-case publication name is configured, and quoting publication names in remediation SQL
   (`CREATE PUBLICATION "<name>" FOR TABLE ...`).
 - **Connection credential secret formats (`connection_credential`):** `ProbeCredentials::from_secret_bytes`
   accepts either a structured JSON object (produced automatically by the UI's `ConnectionCredentialFields`

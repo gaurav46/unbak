@@ -1496,6 +1496,7 @@ const PolicyTableSidebarRow = memo(function PolicyTableSidebarRow({
           atRiskCount === 0 && (
             <span
               data-testid={`table-zero-row-protected-badge-${key}`}
+              // eslint-disable-next-line no-restricted-syntax -- pre-existing non-SSO badge title pending migration
               title="No source rows are emitted"
               className="inline-flex items-center gap-1 shrink-0 whitespace-nowrap rounded-full border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800"
             >
@@ -1506,6 +1507,7 @@ const PolicyTableSidebarRow = memo(function PolicyTableSidebarRow({
         {atRiskCount > 0 && (
           <span
             data-testid={`table-at-risk-badge-${key}`}
+            // eslint-disable-next-line no-restricted-syntax -- pre-existing non-SSO badge title pending migration
             title={`${atRiskCount} at-risk sensitive ${atRiskCount === 1 ? 'column' : 'columns'}`}
             className="shrink-0 rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[10px] font-semibold text-rose-800 tabular-nums"
           >
@@ -1515,6 +1517,7 @@ const PolicyTableSidebarRow = memo(function PolicyTableSidebarRow({
         {driftCount > 0 && (
           <span
             data-testid={`table-drift-badge-${key}`}
+            // eslint-disable-next-line no-restricted-syntax -- pre-existing non-SSO badge title pending migration
             title={`${driftCount} ${driftSuffix}`}
             className={`inline-flex items-center gap-1 shrink-0 whitespace-nowrap tabular-nums rounded-full border px-1.5 py-0.5 text-[10px] font-bold ${
               hasBreakingDrift

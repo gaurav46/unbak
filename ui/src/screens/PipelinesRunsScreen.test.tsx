@@ -2558,12 +2558,15 @@ describe('PipelinesRunsScreen', () => {
     expect(warnInput).toHaveValue(20);
     expect(pauseInput).toHaveValue(30);
 
-    // Invalid threshold (warn >= auto-pause) disables Save Schedule and shows validation alert.
+    // Invalid threshold (warn >= auto-pause) disables Save Schedule and shows polite inline validation error.
     await user.clear(warnInput);
     await user.type(warnInput, '30');
-    expect(within(form).getByRole('alert')).toHaveTextContent(
-      /warning failure count must be strictly less than auto-pause failure count/i,
-    );
+    expect(within(form).queryByRole('alert')).not.toBeInTheDocument();
+    expect(
+      within(form).getByText(
+        /warning failure count must be strictly less than auto-pause failure count/i,
+      ),
+    ).toBeInTheDocument();
     expect(within(form).getByRole('button', { name: /save schedule/i })).toBeDisabled();
 
     // Lower limits to 5 warnings and 10 auto-pause and save.
@@ -6299,7 +6302,7 @@ describe('PipelinesRunsScreen', () => {
     expect(ordersToggle).toHaveAttribute('aria-expanded', 'false');
     expect(ordersToggle).not.toHaveAttribute('aria-controls');
 
-    // Expanded billing.invoices shows shortened partition ID with full ID title tooltip and duration.
+    // Expanded billing.invoices shows shortened partition ID via DetailPopover (no native title) and duration.
     const billingPartitionsTable = within(detail).getByRole('table', {
       name: 'Partitions for billing.invoices',
     });
@@ -6308,8 +6311,16 @@ describe('PipelinesRunsScreen', () => {
     const billingDetailsRow = document.getElementById(billingDetailsRowId!);
     expect(billingDetailsRow).toBeInTheDocument();
     expect(billingDetailsRow).toContainElement(billingPartitionsTable);
-    const shortIdNode = within(billingPartitionsTable).getByTitle(fullHexId);
-    expect(shortIdNode).toHaveTextContent('a19f4c2b8e01…1234');
+    const shortIdTrigger = within(billingPartitionsTable).getByRole('button', {
+      name: 'a19f4c2b8e01…1234',
+    });
+    expect(shortIdTrigger).not.toHaveAttribute('title');
+    await user.click(shortIdTrigger);
+    const fullIdDialog = screen.getByRole('dialog', {
+      name: 'Full partition ID for billing.invoices (a19f4c2b8e01…1234)',
+    });
+    expect(fullIdDialog).toHaveTextContent(fullHexId);
+    await user.keyboard('{Escape}');
     expect(within(billingPartitionsTable).getByText('24.2s')).toBeInTheDocument();
     expect(within(billingPartitionsTable).getByText('1m 30s')).toBeInTheDocument();
 
@@ -6332,8 +6343,203 @@ describe('PipelinesRunsScreen', () => {
     const ordersDetailsRow = document.getElementById(ordersDetailsRowId!);
     expect(ordersDetailsRow).toBeInTheDocument();
     expect(ordersDetailsRow).toContainElement(ordersPartitionsTable);
-    expect(within(ordersPartitionsTable).getByTitle(orderHexId)).toBeInTheDocument();
+    const orderIdTrigger = within(ordersPartitionsTable).getByRole('button', {
+      name: 'b48d1e7a9c12…9012',
+    });
+    expect(orderIdTrigger).not.toHaveAttribute('title');
+    await user.click(orderIdTrigger);
+    expect(
+      screen.getByRole('dialog', {
+        name: 'Full partition ID for public.orders (b48d1e7a9c12…9012)',
+      }),
+    ).toHaveTextContent(orderHexId);
+    await user.keyboard('{Escape}');
     expect(within(ordersPartitionsTable).getByText('1m')).toBeInTheDocument();
+  });
+
+  it('exposes truncated partition IDs via keyboard-accessible DetailPopover while keeping short and empty IDs as plain text (WCAG 2.1.1, 1.3.1)', async () => {
+    const runId = '9f4a21c8-0000-4000-800c-0000000007a9';
+    const truncatedPartitionId = 'a19f4c2b8e0199887766554433221100deadbeef1234';
+    const shortPartitionId = 'dbo.Patients#0';
+    const exact16PartitionId = 'dbo.Patients#012';
+    const run: Run = {
+      id: runId,
+      pipeline_id: PIPELINE_CLINICAL,
+      pipeline_name: 'clinical-lowerenv-to-clickhouse',
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      snapshot_id: null,
+      status: 'committed',
+      read_mode: 'selective',
+      partitions_total: 4,
+      partitions_completed: 4,
+      data_committed: true,
+      post_job_results: [],
+      destination_targets: [],
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000000791',
+          run_id: runId,
+          partition_id: truncatedPartitionId,
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: {},
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: 'worker-01',
+          lease_expires_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          started_at: '2026-12-23T10:00:00Z',
+          finished_at: '2026-12-23T10:00:10Z',
+          write_manifest: null,
+        },
+        {
+          id: '00000000-0000-4000-800d-000000000792',
+          run_id: runId,
+          partition_id: shortPartitionId,
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: {},
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: 'worker-02',
+          lease_expires_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          started_at: '2026-12-23T10:00:00Z',
+          finished_at: '2026-12-23T10:00:10Z',
+          write_manifest: null,
+        },
+        {
+          id: '00000000-0000-4000-800d-000000000793',
+          run_id: runId,
+          partition_id: exact16PartitionId,
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: {},
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: 'worker-03',
+          lease_expires_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          started_at: '2026-12-23T10:00:00Z',
+          finished_at: '2026-12-23T10:00:10Z',
+          write_manifest: null,
+        },
+        {
+          id: '00000000-0000-4000-800d-000000000794',
+          run_id: runId,
+          partition_id: '',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: {},
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: 'worker-04',
+          lease_expires_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          started_at: '2026-12-23T10:00:00Z',
+          finished_at: '2026-12-23T10:00:10Z',
+          write_manifest: null,
+        },
+      ],
+      rows_in: 400,
+      rows_out: 400,
+      bytes_written: 4096,
+      key_versions: {},
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-23T10:00:00Z',
+      finished_at: '2026-12-23T10:00:10Z',
+      commit_id: 'commit-0791',
+    };
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([run]))),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(run)),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    const detail = await screen.findByRole('article', { name: `Run ${runId}` });
+    await user.click(within(detail).getByRole('button', { name: 'Expand dbo.Patients' }));
+
+    const partsTable = within(detail).getByRole('table', { name: 'Partitions for dbo.Patients' });
+
+    // Truncated partition ID (> 16 chars) uses DetailPopover without a native title attribute.
+    const truncatedTrigger = within(partsTable).getByRole('button', {
+      name: 'a19f4c2b8e01…1234',
+    });
+    expect(truncatedTrigger).not.toHaveAttribute('title');
+    expect(truncatedTrigger).toHaveClass('focus-ring-visible');
+    expect(truncatedTrigger).toHaveAttribute('aria-expanded', 'false');
+
+    // Opening with Enter exposes the full partition_id in a monospace dialog, and Escape restores focus.
+    truncatedTrigger.focus();
+    await user.keyboard('{Enter}');
+    const enterDialog = screen.getByRole('dialog', {
+      name: 'Full partition ID for dbo.Patients (a19f4c2b8e01…1234)',
+    });
+    expect(enterDialog).toHaveTextContent('Partition ID');
+    const fullIdText = within(enterDialog).getByText(truncatedPartitionId);
+    expect(fullIdText).toHaveClass('font-mono');
+    expect(truncatedTrigger).toHaveAttribute('aria-expanded', 'true');
+    expect(truncatedTrigger).toHaveAttribute('aria-controls', enterDialog.id);
+    expect(truncatedTrigger).toHaveAttribute('aria-describedby', enterDialog.id);
+
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('dialog', {
+        name: 'Full partition ID for dbo.Patients (a19f4c2b8e01…1234)',
+      }),
+    ).not.toBeInTheDocument();
+    expect(truncatedTrigger).toHaveFocus();
+
+    // Opening with Space also exposes the full partition_id and Escape dismisses + restores focus.
+    await user.keyboard(' ');
+    const spaceDialog = screen.getByRole('dialog', {
+      name: 'Full partition ID for dbo.Patients (a19f4c2b8e01…1234)',
+    });
+    expect(spaceDialog).toHaveTextContent(truncatedPartitionId);
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('dialog', {
+        name: 'Full partition ID for dbo.Patients (a19f4c2b8e01…1234)',
+      }),
+    ).not.toBeInTheDocument();
+    expect(truncatedTrigger).toHaveFocus();
+
+    // Short (<= 16 chars) and empty partition IDs stay plain text with no button trigger or title.
+    const shortIdNode = within(partsTable).getByText(shortPartitionId);
+    expect(shortIdNode.tagName).toBe('DIV');
+    expect(shortIdNode).not.toHaveAttribute('title');
+    expect(
+      within(partsTable).queryByRole('button', { name: shortPartitionId }),
+    ).not.toBeInTheDocument();
+
+    const exact16Node = within(partsTable).getByText(exact16PartitionId);
+    expect(exact16Node.tagName).toBe('DIV');
+    expect(exact16Node).not.toHaveAttribute('title');
+    expect(
+      within(partsTable).queryByRole('button', { name: exact16PartitionId }),
+    ).not.toBeInTheDocument();
+
+    const emptyRow = partsTable.querySelector('tr[data-partition-id=""]');
+    expect(emptyRow).not.toBeNull();
+    const emptyFirstCell = emptyRow!.querySelector('td');
+    expect(emptyFirstCell).not.toBeNull();
+    expect(within(emptyFirstCell as HTMLElement).getByText('—')).not.toHaveAttribute('title');
+    expect(within(emptyFirstCell as HTMLElement).queryByRole('button')).not.toBeInTheDocument();
   });
 
   it('renders plain dashes for missing partition durations and zero-elapsed throughput on historical runs', async () => {
@@ -11827,7 +12033,9 @@ describe('PipelinesRunsScreen', () => {
     }
     expect(within(form).getByText('Schedule Configurations (10)')).toBeInTheDocument();
     expect(within(form).getByText(/max 10 reached/i)).toBeInTheDocument();
-    expect(addBtn).toBeDisabled();
+    expect(addBtn).not.toHaveAttribute('disabled');
+    expect(addBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(addBtn).toHaveAccessibleDescription('Maximum of 10 schedule configurations reached');
   });
 
   it('preserves keyboard focus across row additions, Edit/Collapse toggles, and removals in InlineScheduleEditor', async () => {
@@ -11876,11 +12084,13 @@ describe('PipelinesRunsScreen', () => {
     expect(addBtn).toHaveFocus();
     expect(within(form).getByText(/no recurring schedules configured/i)).toBeInTheDocument();
 
-    // Adding up to the 10th schedule disables Add Configuration and focuses the 10th row's label input.
+    // Adding up to the 10th schedule soft-disables Add Configuration and focuses the 10th row's label input.
     for (let i = 0; i < 10; i++) {
       await user.click(addBtn);
     }
-    expect(addBtn).toBeDisabled();
+    expect(addBtn).not.toHaveAttribute('disabled');
+    expect(addBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(addBtn).toHaveAccessibleDescription('Maximum of 10 schedule configurations reached');
     expect(within(form).getByLabelText(/configuration label for schedule 10/i)).toHaveFocus();
   });
 
@@ -11895,36 +12105,87 @@ describe('PipelinesRunsScreen', () => {
       name: /edit schedule for claims-to-iceberg-lake/i,
     });
 
-    const summaryId = `inline-schedule-error-summary-${PIPELINE_CLAIMS}`;
-    const warnCountInput = within(form).getByLabelText(/warn after failures/i);
-    const autoPauseCheckbox = within(form).getByLabelText(/auto-pause enabled/i);
-    const pauseCountInput = within(form).getByLabelText(/auto-pause after failures/i);
-    const maxAttemptsInput = within(form).getByLabelText(/max attempts/i);
-    const initialDelayInput = within(form).getByLabelText(/initial delay \(sec\)/i);
-    const maxBackoffInput = within(form).getByLabelText(/max backoff \(sec\)/i);
+    // Failure Guardrails and Retry Policy render as native <fieldset> groups with <legend> names.
+    const guardrailsGroup = within(form).getByRole('group', { name: 'Failure Guardrails' });
+    const retryGroup = within(form).getByRole('group', { name: 'Retry Policy' });
+    expect(guardrailsGroup.tagName).toBe('FIELDSET');
+    expect(guardrailsGroup.querySelector('legend')).toHaveTextContent('Failure Guardrails');
+    expect(retryGroup.tagName).toBe('FIELDSET');
+    expect(retryGroup.querySelector('legend')).toHaveTextContent('Retry Policy');
 
-    // Single-field guardrail error links to FormErrorSummary and focuses on submit.
+    const warnCountInput = within(guardrailsGroup).getByLabelText(/warn after failures/i);
+    const warnDaysInput = within(guardrailsGroup).getByLabelText(/within days \(warning\)/i);
+    const autoPauseCheckbox = within(guardrailsGroup).getByLabelText(/auto-pause enabled/i);
+    const pauseCountInput = within(guardrailsGroup).getByLabelText(/auto-pause after failures/i);
+    const maxAttemptsInput = within(retryGroup).getByLabelText(/max attempts/i);
+    const initialDelayInput = within(retryGroup).getByLabelText(/initial delay \(sec\)/i);
+    const maxBackoffInput = within(retryGroup).getByLabelText(/max backoff \(sec\)/i);
+    const maxConcurrentInput = within(form).getByLabelText(/max concurrent partitions/i);
+
+    const warnCountErrorId = `inline-schedule-warn-count-${PIPELINE_CLAIMS}-error`;
+    const warnDaysErrorId = `inline-schedule-warn-days-${PIPELINE_CLAIMS}-error`;
+    const maxAttemptsErrorId = `inline-schedule-retry-max-attempts-${PIPELINE_CLAIMS}-error`;
+    const maxBackoffErrorId = `inline-schedule-retry-max-delay-${PIPELINE_CLAIMS}-error`;
+    const maxConcurrentErrorId = `inline-schedule-${PIPELINE_CLAIMS}-max-concurrent-error`;
+
+    // Single-field guardrail error uses polite inline FormField error with zero role="alert" and focuses on submit.
     await user.clear(warnCountInput);
     await user.paste('0');
+    expect(within(form).queryByRole('alert')).not.toBeInTheDocument();
     expect(warnCountInput).toHaveAttribute('aria-invalid', 'true');
-    expect(warnCountInput).toHaveAttribute('aria-describedby', summaryId);
-    expect(document.getElementById(summaryId)).toHaveTextContent(
+    expect(warnCountInput).toHaveAttribute('aria-describedby', warnCountErrorId);
+    expect(document.getElementById(warnCountErrorId)).toHaveAttribute('aria-live', 'polite');
+    expect(document.getElementById(warnCountErrorId)).toHaveTextContent(
       /warning failure count must be at least 1/i,
     );
     fireEvent.submit(form);
     expect(warnCountInput).toHaveFocus();
 
-    // Cross-field guardrail error marks both inputs invalid and clears when Auto-pause is unchecked.
+    // Simultaneous invalid fields within the same group and across different groups each reference their own exact error.
+    await user.clear(warnDaysInput);
+    await user.paste('0');
+    await user.clear(maxAttemptsInput);
+    await user.paste('25');
+    await user.clear(maxConcurrentInput);
+    await user.paste('0');
+    expect(within(form).queryByRole('alert')).not.toBeInTheDocument();
+    expect(warnDaysInput).toHaveAttribute('aria-invalid', 'true');
+    expect(warnDaysInput).toHaveAttribute('aria-describedby', warnDaysErrorId);
+    expect(document.getElementById(warnDaysErrorId)).toHaveTextContent(
+      /warning window must be at least 1 day/i,
+    );
+    expect(maxAttemptsInput).toHaveAttribute('aria-invalid', 'true');
+    expect(maxAttemptsInput).toHaveAttribute('aria-describedby', maxAttemptsErrorId);
+    expect(document.getElementById(maxAttemptsErrorId)).toHaveTextContent(
+      /max attempts must be an integer between 1 and 20/i,
+    );
+    expect(maxConcurrentInput).toHaveAttribute('aria-invalid', 'true');
+    expect(maxConcurrentInput).toHaveAttribute('aria-describedby', maxConcurrentErrorId);
+    expect(document.getElementById(maxConcurrentErrorId)).toHaveTextContent(
+      /max concurrent partitions must be an integer between 1 and 1000/i,
+    );
+
+    await user.clear(warnDaysInput);
+    await user.paste('4');
+    await user.clear(maxAttemptsInput);
+    await user.paste('5');
+    await user.clear(maxConcurrentInput);
+
+    // Cross-field guardrail error marks both inputs invalid with their own polite errors and clears when Auto-pause is unchecked.
     if (!(autoPauseCheckbox as HTMLInputElement).checked) {
       await user.click(autoPauseCheckbox);
     }
     expect(autoPauseCheckbox).toBeChecked();
     await user.clear(warnCountInput);
     await user.paste('30');
+    expect(within(form).queryByRole('alert')).not.toBeInTheDocument();
     expect(warnCountInput).toHaveAttribute('aria-invalid', 'true');
-    expect(warnCountInput).toHaveAttribute('aria-describedby', summaryId);
+    expect(warnCountInput).toHaveAttribute('aria-describedby', warnCountErrorId);
+    expect(document.getElementById(warnCountErrorId)).toHaveTextContent(
+      /warning failure count must be strictly less than auto-pause failure count/i,
+    );
     expect(pauseCountInput).toHaveAttribute('aria-invalid', 'true');
-    expect(pauseCountInput).toHaveAttribute('aria-describedby', summaryId);
+    expect(pauseCountInput).toHaveAttribute('aria-describedby', warnCountErrorId);
     fireEvent.submit(form);
     expect(warnCountInput).toHaveFocus();
 
@@ -11934,43 +12195,51 @@ describe('PipelinesRunsScreen', () => {
     expect(pauseCountInput).not.toHaveAttribute('aria-invalid', 'true');
     expect(pauseCountInput).not.toHaveAttribute('aria-describedby');
 
-    // Single-field retry policy error links to FormErrorSummary and focuses on submit.
+    // Single-field retry policy error uses polite FormField error and focuses on submit.
     await user.clear(maxAttemptsInput);
     await user.paste('25');
+    expect(within(form).queryByRole('alert')).not.toBeInTheDocument();
     expect(maxAttemptsInput).toHaveAttribute('aria-invalid', 'true');
-    expect(maxAttemptsInput).toHaveAttribute('aria-describedby', summaryId);
+    expect(maxAttemptsInput).toHaveAttribute('aria-describedby', maxAttemptsErrorId);
     fireEvent.submit(form);
     expect(maxAttemptsInput).toHaveFocus();
 
     await user.clear(maxAttemptsInput);
     await user.paste('5');
 
-    // Cross-field retry delay error marks both Initial delay and Max backoff invalid.
+    // Cross-field retry delay error marks both Initial delay and Max backoff invalid with polite errors.
     await user.clear(initialDelayInput);
     await user.paste('500');
+    expect(within(form).queryByRole('alert')).not.toBeInTheDocument();
     expect(initialDelayInput).toHaveAttribute('aria-invalid', 'true');
-    expect(initialDelayInput).toHaveAttribute('aria-describedby', summaryId);
+    expect(initialDelayInput).toHaveAttribute('aria-describedby', maxBackoffErrorId);
     expect(maxBackoffInput).toHaveAttribute('aria-invalid', 'true');
-    expect(maxBackoffInput).toHaveAttribute('aria-describedby', summaryId);
+    expect(maxBackoffInput).toHaveAttribute('aria-describedby', maxBackoffErrorId);
+    expect(document.getElementById(maxBackoffErrorId)).toHaveTextContent(
+      /max backoff must be at least the initial delay and at most 86400 seconds/i,
+    );
     fireEvent.submit(form);
     expect(maxBackoffInput).toHaveFocus();
 
     await user.clear(initialDelayInput);
     await user.paste('10');
 
-    // Duplicate schedule in Scheduled mode marks preset and timezone selects invalid and focuses preset on submit.
+    // Duplicate schedule in Scheduled mode renders a polite FieldError (no role="alert"), links selects, and focuses preset on submit.
     await user.click(within(form).getByRole('button', { name: /add configuration/i }));
     const row1 = within(form).getByTestId('schedule-config-row-1');
     const row1PresetSelect = within(row1).getByLabelText(/^interval preset$/i);
     const row1TzSelect = within(row1).getByLabelText(/time zone/i);
     await user.selectOptions(row1PresetSelect, '0 2 * * *');
 
-    const row1DupAlert = within(row1).getByRole('alert');
-    expect(row1DupAlert.id).toMatch(/^inline-schedule-duplicate-error-/);
+    expect(within(form).queryByRole('alert')).not.toBeInTheDocument();
+    const row1DupErrorId = row1PresetSelect.getAttribute('aria-describedby');
+    expect(row1DupErrorId).toMatch(/^inline-schedule-duplicate-error-/);
+    const row1DupErrorEl = document.getElementById(row1DupErrorId!);
+    expect(row1DupErrorEl).toHaveAttribute('aria-live', 'polite');
+    expect(row1DupErrorEl).toHaveTextContent(/duplicate schedule for 0 2 \* \* \* \(UTC\)/i);
     expect(row1PresetSelect).toHaveAttribute('aria-invalid', 'true');
-    expect(row1PresetSelect).toHaveAttribute('aria-describedby', row1DupAlert.id);
     expect(row1TzSelect).toHaveAttribute('aria-invalid', 'true');
-    expect(row1TzSelect).toHaveAttribute('aria-describedby', row1DupAlert.id);
+    expect(row1TzSelect).toHaveAttribute('aria-describedby', row1DupErrorId);
 
     // Collapsing row 1 and submitting expands the first duplicate row (row 0, scheduled mode) and focuses its preset select.
     await user.click(within(row1).getByRole('button', { name: /^collapse schedule 2$/i }));
@@ -11978,17 +12247,83 @@ describe('PipelinesRunsScreen', () => {
     const row0Expanded = within(form).getByTestId('schedule-config-row-0');
     expect(within(row0Expanded).getByLabelText(/^interval preset$/i)).toHaveFocus();
 
-    // Switching row 0 to Cron mode links cron input and timezone select to the duplicate alert and focuses cron on submit.
+    // Switching row 0 to Cron mode links cron input and timezone select to the polite duplicate error and focuses cron on submit.
     await user.click(within(row0Expanded).getByRole('tab', { name: /^cron$/i }));
-    const row0DupAlert = within(row0Expanded).getByRole('alert');
+    expect(within(form).queryByRole('alert')).not.toBeInTheDocument();
     const row0CronInput = within(row0Expanded).getByLabelText(/cron expression/i);
     const row0TzSelect = within(row0Expanded).getByLabelText(/time zone/i);
+    const row0DupErrorId = row0CronInput.getAttribute('aria-describedby');
+    expect(row0DupErrorId).toMatch(/^inline-schedule-duplicate-error-/);
+    expect(document.getElementById(row0DupErrorId!)).toHaveAttribute('aria-live', 'polite');
     expect(row0CronInput).toHaveAttribute('aria-invalid', 'true');
-    expect(row0CronInput).toHaveAttribute('aria-describedby', row0DupAlert.id);
     expect(row0TzSelect).toHaveAttribute('aria-invalid', 'true');
-    expect(row0TzSelect).toHaveAttribute('aria-describedby', row0DupAlert.id);
+    expect(row0TzSelect).toHaveAttribute('aria-describedby', row0DupErrorId);
     fireEvent.submit(form);
     expect(row0CronInput).toHaveFocus();
+  });
+
+  it('mounts zero role="alert" nodes while typing execution limits in CreatePipelineForm and EditPipelineForm, and renders role="alert" FormErrorSummary on submit API failure', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    // 1. CreatePipelineForm: keystroke validation uses polite inline errors with zero role="alert".
+    const newPipelineBtn = await screen.findByRole('button', { name: /new pipeline/i });
+    await user.click(newPipelineBtn);
+    const createForm = await screen.findByRole('form', { name: /create pipeline/i });
+    const createMaxConcurrent = within(createForm).getByLabelText(/max concurrent partitions/i);
+    await user.type(createMaxConcurrent, '0');
+    expect(within(createForm).queryByRole('alert')).not.toBeInTheDocument();
+    expect(createMaxConcurrent).toHaveAttribute('aria-invalid', 'true');
+    expect(createMaxConcurrent).toHaveAttribute(
+      'aria-describedby',
+      'create-pipeline-max-concurrent-error',
+    );
+    expect(document.getElementById('create-pipeline-max-concurrent-error')).toHaveAttribute(
+      'aria-live',
+      'polite',
+    );
+    await user.click(newPipelineBtn);
+
+    // 2. EditPipelineForm: keystroke validation uses polite inline errors with zero role="alert".
+    await user.click(await screen.findByRole('button', { name: /edit claims-to-iceberg-lake/i }));
+    const editForm = await screen.findByRole('form', {
+      name: /edit pipeline claims-to-iceberg-lake/i,
+    });
+    const editRunTimeout = within(editForm).getByLabelText(/run timeout \(min\)/i);
+    await user.clear(editRunTimeout);
+    await user.type(editRunTimeout, '0');
+    expect(within(editForm).queryByRole('alert')).not.toBeInTheDocument();
+    expect(editRunTimeout).toHaveAttribute('aria-invalid', 'true');
+    expect(editRunTimeout).toHaveAttribute(
+      'aria-describedby',
+      `edit-pipeline-${PIPELINE_CLAIMS}-run-timeout-mins-error`,
+    );
+    expect(
+      document.getElementById(`edit-pipeline-${PIPELINE_CLAIMS}-run-timeout-mins-error`),
+    ).toHaveAttribute('aria-live', 'polite');
+    await user.click(within(editForm).getByRole('button', { name: /^cancel$/i }));
+
+    // 3. InlineScheduleEditor: submit-time API failure mounts FormErrorSummary with role="alert".
+    server.use(
+      http.patch(`${API_BASE}/pipelines/${PIPELINE_CLAIMS}/schedule`, () =>
+        HttpResponse.json(
+          { error: { code: 'service_unavailable', message: 'Schedule service unavailable' } },
+          { status: 503 },
+        ),
+      ),
+    );
+
+    await user.click(
+      await screen.findByRole('button', { name: /edit schedule for claims-to-iceberg-lake/i }),
+    );
+    const scheduleForm = await screen.findByRole('form', {
+      name: /edit schedule for claims-to-iceberg-lake/i,
+    });
+    await user.click(within(scheduleForm).getByRole('button', { name: /save schedule/i }));
+
+    const alert = await within(scheduleForm).findByRole('alert');
+    expect(alert).toHaveAttribute('id', `inline-schedule-error-summary-${PIPELINE_CLAIMS}`);
+    expect(alert).toHaveTextContent('Schedule service unavailable');
   });
 
   it('gives each schedule switch a unique accessible name and announces schedule changes in InlineScheduleEditor', async () => {
@@ -13405,7 +13740,8 @@ describe('PipelinesRunsScreen', () => {
     await user.type(cron2, '0 9 * * 1-5');
     await user.selectOptions(within(row2).getByLabelText(/time zone/i), 'America/New_York');
 
-    expect(within(row2).getByRole('alert')).toHaveTextContent(/duplicate schedule/i);
+    expect(within(row2).queryByRole('alert')).not.toBeInTheDocument();
+    expect(within(row2).getByText(/duplicate schedule/i)).toBeInTheDocument();
     expect(within(form).getByRole('button', { name: /create pipeline/i })).toBeDisabled();
 
     // Fix second schedule to distinct cron and timezone (UTC).
@@ -17027,5 +17363,198 @@ describe('PipelinesRunsScreen', () => {
     expect(
       screen.queryByRole('dialog', { name: /unsaved schedule changes/i }),
     ).not.toBeInTheDocument();
+  });
+
+  it('scopes ClearSchedulesConfirmation alert text, groups PreRunFreshnessFields in fieldset/legend, and links helper text via aria-describedby across pipeline forms', async () => {
+    const user = userEvent.setup();
+    const multiSchedulePipe: Pipeline = {
+      id: PIPELINE_CLAIMS,
+      name: 'claims-to-iceberg-lake',
+      connection_id: '00000000-0000-4000-8002-000000000002',
+      policy_id: POLICY_CLINICAL,
+      policy_version: 2,
+      sink_id: '00000000-0000-4000-8003-000000000002',
+      target_mode: 'lake',
+      drift_policy: 'block_breaking',
+      destination_namespace_mode: 'source_defined',
+      pre_run_freshness_check_enabled: true,
+      pre_run_freshness_limit_secs: 900,
+      pending_freshness_discovery_job_id: null,
+      pending_freshness_scheduled_for: null,
+      pending_freshness_snapshot_at: null,
+      schedule_cron: '0 2 * * *',
+      schedule_timezone: 'UTC',
+      schedule_enabled: true,
+      schedules: [
+        {
+          id: 'sched-nightly',
+          label: 'Nightly sync',
+          cron: '0 2 * * *',
+          timezone: 'UTC',
+          enabled: true,
+          next_run_at: '2026-12-23T02:00:00Z',
+          last_scheduled_at: null,
+        },
+        {
+          id: 'sched-hourly',
+          label: 'Hourly sync',
+          cron: '0 * * * *',
+          timezone: 'UTC',
+          enabled: true,
+          next_run_at: '2026-12-23T03:00:00Z',
+          last_scheduled_at: null,
+        },
+      ],
+      next_run_at: '2026-12-23T02:00:00Z',
+      last_scheduled_at: null,
+      consecutive_failures: 0,
+      first_failure_at: null,
+      failure_warning_sent_at: null,
+      auto_disabled_at: null,
+      auto_disable_reason: null,
+      failure_warning_count: 20,
+      failure_warning_window_hours: 96,
+      failure_auto_disable_count: 30,
+      failure_auto_disable_window_hours: 168,
+      post_job_scripts: [],
+      retry_max_attempts: 5,
+      retry_initial_delay_secs: 10,
+      retry_max_delay_secs: 300,
+      retry_backoff_multiplier: 2,
+      tags: [],
+      created_by: '00000000-0000-4000-8001-000000000002',
+      created_at: '2026-11-19T09:00:00Z',
+    };
+    server.use(http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([multiSchedulePipe])));
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
+
+    // 1. CreatePipelineForm: Schema-drift gate aria-describedby & PreRunFreshnessFields fieldset/legend + aria-describedby.
+    await user.click(screen.getByRole('button', { name: /new pipeline/i }));
+    const createForm = await screen.findByRole('form', { name: /create pipeline/i });
+    const createDriftSelect = within(createForm).getByLabelText(/schema-drift gate/i);
+    const createDriftHelpId = createDriftSelect.getAttribute('aria-describedby');
+    expect(createDriftHelpId).toBe('create-pipeline-drift-policy-help');
+    expect(document.getElementById(createDriftHelpId ?? '')).toHaveTextContent(
+      /controls whether unresolved schema drift warns or blocks future runs\./i,
+    );
+
+    const createScheduleTabs = within(createForm).getByRole('tablist', { name: /schedule type/i });
+    await user.click(within(createScheduleTabs).getByRole('tab', { name: /^scheduled$/i }));
+    const createFreshnessGroup = within(createForm).getByRole('group', {
+      name: 'Pre-run schema check',
+    });
+    expect(createFreshnessGroup.tagName).toBe('FIELDSET');
+    expect(createFreshnessGroup).toHaveAttribute(
+      'data-testid',
+      'create-pipeline-pre-run-freshness',
+    );
+    expect(createFreshnessGroup.querySelector('legend')).toHaveTextContent('Pre-run schema check');
+
+    const createSwitch = within(createFreshnessGroup).getByRole('switch', {
+      name: /pre-run schema check/i,
+    });
+    const createSwitchHelpId = createSwitch.getAttribute('aria-describedby');
+    expect(createSwitchHelpId).toBe('create-pipeline-pre-run-freshness-help');
+    expect(document.getElementById(createSwitchHelpId ?? '')).toHaveTextContent(
+      /verify schema freshness before scheduled runs/i,
+    );
+
+    const createLimitSelect = within(createFreshnessGroup).getByLabelText(/freshness limit/i);
+    const createLimitHelpId = createLimitSelect.getAttribute('aria-describedby');
+    expect(createLimitHelpId).toBe('create-pipeline-freshness-limit-help');
+    expect(document.getElementById(createLimitHelpId ?? '')).toHaveTextContent(
+      /queues a source scan before starting/i,
+    );
+
+    // 2. EditPipelineForm: Schema-drift gate aria-describedby, PreRunFreshnessFields fieldset/legend, and ClearSchedulesConfirmation alert scoping.
+    const claimsCard = screen.getByTestId(`pipeline-card-${PIPELINE_CLAIMS}`);
+    await user.click(
+      within(claimsCard).getByRole('button', { name: 'Edit claims-to-iceberg-lake' }),
+    );
+    const editForm = await within(claimsCard).findByRole('form', {
+      name: /edit pipeline claims-to-iceberg-lake/i,
+    });
+
+    const editDriftSelect = within(editForm).getByLabelText(/schema-drift gate/i);
+    const editDriftHelpId = editDriftSelect.getAttribute('aria-describedby');
+    expect(editDriftHelpId).toBe(`edit-pipeline-${PIPELINE_CLAIMS}-drift-policy-help`);
+    expect(document.getElementById(editDriftHelpId ?? '')).toHaveTextContent(
+      /applies to future runs\./i,
+    );
+
+    const editFreshnessGroup = within(editForm).getByRole('group', {
+      name: 'Pre-run schema check',
+    });
+    expect(editFreshnessGroup.tagName).toBe('FIELDSET');
+    expect(editFreshnessGroup.querySelector('legend')).toHaveTextContent('Pre-run schema check');
+    const editSwitch = within(editFreshnessGroup).getByRole('switch', {
+      name: /pre-run schema check/i,
+    });
+    expect(editSwitch).toHaveAttribute(
+      'aria-describedby',
+      `edit-pipeline-${PIPELINE_CLAIMS}-pre-run-freshness-help`,
+    );
+    const editLimitSelect = within(editFreshnessGroup).getByLabelText(/freshness limit/i);
+    expect(editLimitSelect).toHaveAttribute(
+      'aria-describedby',
+      `edit-pipeline-${PIPELINE_CLAIMS}-freshness-limit-help`,
+    );
+
+    await user.click(within(editForm).getByRole('button', { name: /remove hourly sync/i }));
+    await user.click(within(editForm).getByRole('button', { name: /remove nightly sync/i }));
+    const editClearWarning = within(editForm).getByTestId('edit-pipeline-clear-schedules-warning');
+    expect(editClearWarning).not.toHaveAttribute('role', 'alert');
+    const editClearAlert = within(editClearWarning).getByRole('alert');
+    expect(editClearAlert).toHaveTextContent(/switching to manual only will delete/i);
+    expect(within(editClearAlert).queryByRole('checkbox')).not.toBeInTheDocument();
+    expect(
+      within(editClearWarning).getByRole('checkbox', { name: /confirm deleting all 2 schedules/i }),
+    ).toBeInTheDocument();
+    await user.click(within(editForm).getByRole('button', { name: /cancel/i }));
+
+    // 3. InlineScheduleEditor: ClearSchedulesConfirmation alert scoping.
+    await user.click(
+      within(claimsCard).getByRole('button', {
+        name: /^(add|edit) schedule for claims-to-iceberg-lake$/i,
+      }),
+    );
+    const inlineForm = await within(claimsCard).findByRole('form', {
+      name: /edit schedule for claims-to-iceberg-lake/i,
+    });
+    await user.click(within(inlineForm).getByRole('button', { name: /remove hourly sync/i }));
+    await user.click(within(inlineForm).getByRole('button', { name: /remove nightly sync/i }));
+    const inlineClearWarning = within(inlineForm).getByTestId(
+      'inline-schedule-clear-schedules-warning',
+    );
+    expect(inlineClearWarning).not.toHaveAttribute('role', 'alert');
+    const inlineClearAlert = within(inlineClearWarning).getByRole('alert');
+    expect(inlineClearAlert).toHaveTextContent(/switching to manual only will delete/i);
+    expect(within(inlineClearAlert).queryByRole('checkbox')).not.toBeInTheDocument();
+    expect(
+      within(inlineClearWarning).getByRole('checkbox', {
+        name: /confirm deleting all 2 schedules/i,
+      }),
+    ).toBeInTheDocument();
+    await user.click(within(inlineForm).getByRole('button', { name: /cancel/i }));
+
+    // 4. ClonePipelineModal: PreRunFreshnessFields fieldset/legend + aria-describedby.
+    await user.click(
+      within(claimsCard).getByRole('button', { name: 'Clone claims-to-iceberg-lake' }),
+    );
+    const cloneDialog = await screen.findByRole('dialog', { name: /clone pipeline/i });
+    const cloneFreshnessGroup = await within(cloneDialog).findByRole('group', {
+      name: 'Pre-run schema check',
+    });
+    expect(cloneFreshnessGroup.tagName).toBe('FIELDSET');
+    expect(cloneFreshnessGroup.querySelector('legend')).toHaveTextContent('Pre-run schema check');
+    expect(
+      within(cloneFreshnessGroup).getByRole('switch', { name: /pre-run schema check/i }),
+    ).toHaveAttribute('aria-describedby', 'clone-pipeline-pre-run-freshness-help');
+    expect(within(cloneFreshnessGroup).getByLabelText(/freshness limit/i)).toHaveAttribute(
+      'aria-describedby',
+      'clone-pipeline-freshness-limit-help',
+    );
   });
 });

@@ -230,6 +230,61 @@ describe('ESLint button primitive guardrails', () => {
 
     expect(allowedInFormControls).toEqual([]);
   });
+
+  it('rejects passing disabled and title without disabledReason on ActionButton, OutlinedButton, SoftDisabledButton, and Switch', async () => {
+    const violations = await lintSnippet(
+      `
+      import { ActionButton, OutlinedButton, SoftDisabledButton, Switch } from './FormControls';
+
+      export function BadDisabledTitleControls({ blocked }: { blocked: boolean }) {
+        return (
+          <div>
+            <ActionButton disabled={blocked} title="Blocked by policy">Invite</ActionButton>
+            <OutlinedButton disabled={blocked} title="Blocked by policy">Resend</OutlinedButton>
+            <SoftDisabledButton disabled={blocked} title="Blocked by policy">Reset</SoftDisabledButton>
+            <Switch checked={false} disabled={blocked} title="Blocked by policy" aria-label="Toggle" />
+          </div>
+        );
+      }
+    `,
+      'src/components/RealtimeNotifications.tsx',
+    );
+
+    expect(violations).toHaveLength(4);
+    for (const v of violations) {
+      expect(v.message).toContain('disabledReason');
+    }
+  });
+
+  it('allows disabledReason (with or without title), disabled alone, and title alone on button and switch primitives', async () => {
+    const violations = await lintSnippet(
+      `
+      import { ActionButton, OutlinedButton, SoftDisabledButton, Switch } from './FormControls';
+
+      export function GoodDisabledReasonControls({ blocked }: { blocked: boolean }) {
+        return (
+          <div>
+            <ActionButton disabled={blocked} disabledReason={blocked ? 'SSO required' : undefined}>
+              Invite
+            </ActionButton>
+            <OutlinedButton
+              disabled={blocked}
+              disabledReason={blocked ? 'SSO required' : undefined}
+              title="Custom hover tooltip"
+            >
+              Resend
+            </OutlinedButton>
+            <SoftDisabledButton disabled={blocked}>Busy</SoftDisabledButton>
+            <Switch checked={true} title="Enable feature" aria-label="Enable feature" />
+          </div>
+        );
+      }
+    `,
+      'src/components/RealtimeNotifications.tsx',
+    );
+
+    expect(violations).toEqual([]);
+  });
 });
 
 describe('ESLint legacy Lucide icon alias guardrails', () => {
@@ -398,13 +453,43 @@ describe('ESLint live status and LoadingStatus guardrails', () => {
     const violations = await lintLiveRegionRules(`
       import { LoadingStatus } from './LiveStatusRegion';
 
-      export function BadLoading({ loading }: { loading: boolean }) {
-        return <div>{loading && <LoadingStatus>Loading…</LoadingStatus>}</div>;
+      export function BadLoading() {
+        return <div><LoadingStatus>Loading…</LoadingStatus></div>;
       }
     `);
 
     expect(violations).toHaveLength(1);
     expect(violations[0]?.message).toContain('active={...}');
+  });
+
+  it('rejects conditionally mounted <LoadingStatus> inside && or ternary branches outside Suspense fallbacks', async () => {
+    const violations = await lintLiveRegionRules(`
+      import { LoadingStatus } from './LiveStatusRegion';
+
+      export function BadConditionalLoading({
+        loading,
+        hasError,
+      }: {
+        loading: boolean;
+        hasError: boolean;
+      }) {
+        return (
+          <div>
+            {loading && <LoadingStatus active={loading}>Loading…</LoadingStatus>}
+            {hasError ? (
+              <LoadingStatus active={false}>Loading…</LoadingStatus>
+            ) : (
+              <LoadingStatus active={loading}>Loading…</LoadingStatus>
+            )}
+          </div>
+        );
+      }
+    `);
+
+    expect(violations).toHaveLength(3);
+    for (const v of violations) {
+      expect(v.message).toContain('Do not conditionally mount <LoadingStatus>');
+    }
   });
 
   it('allows persistent role="status", actionSlot siblings, <LoadingStatus active={...}>, Suspense fallbacks, and approved fallback files', async () => {
@@ -522,6 +607,67 @@ describe('ESLint disclosure aria-controls guardrails', () => {
     `,
       'src/components/ModalDialog.tsx',
     );
+
+    expect(violations).toEqual([]);
+  });
+});
+
+describe('ESLint hover-only badge span title guardrails', () => {
+  async function lintBadgeTitles(code: string, relativePath = 'src/components/SsoIdentity.tsx') {
+    const results = await sharedEslint.lintText(code, {
+      filePath: resolve(UI_ROOT, relativePath),
+    });
+    return results.flatMap((result) =>
+      result.messages.filter((msg) => msg.ruleId === 'no-restricted-syntax'),
+    );
+  }
+
+  it('rejects hover-only title attributes on non-focusable rounded-full badge spans', async () => {
+    const violations = await lintBadgeTitles(`
+      export function BadBadges({ issuer, active }: { issuer: string; active: boolean }) {
+        return (
+          <div>
+            <span title={\`SSO (\${issuer})\`} className="rounded-full bg-indigo-50 px-2 py-0.5 text-xs">
+              SSO
+            </span>
+            <span
+              title="Dynamic pill badge"
+              className={\`inline-flex items-center rounded-full px-2 py-0.5 \${active ? 'bg-emerald-50' : 'bg-slate-100'}\`}
+            >
+              Active
+            </span>
+          </div>
+        );
+      }
+    `);
+
+    expect(violations).toHaveLength(2);
+    for (const v of violations) {
+      expect(v.message).toContain('rounded-full');
+      expect(v.message).toContain('WCAG 2.2 SC 2.1.1');
+    }
+  });
+
+  it('allows rounded-full badges without title, truncated pills/spans, and role=img/group status indicators', async () => {
+    const violations = await lintBadgeTitles(`
+      export function GoodElements({ label }: { label: string }) {
+        return (
+          <div>
+            <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-xs">SSO</span>
+            <span title={label} className="max-w-[180px] truncate rounded-full px-2 py-0.5 text-xs">
+              {label}
+            </span>
+            <span title={label} className="font-mono text-xs truncate">
+              {label}
+            </span>
+            <span role="img" aria-label="Healthy" title="Healthy" className="h-2 w-2 rounded-full" />
+            <span role="group" aria-label="Live" title="Live" className="rounded-full px-2 py-0.5">
+              Live
+            </span>
+          </div>
+        );
+      }
+    `);
 
     expect(violations).toEqual([]);
   });

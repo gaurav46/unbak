@@ -1247,7 +1247,7 @@ export const ChannelEditorForm = memo(function ChannelEditorForm({
           {/* Kind segmented control */}
           <fieldset className="space-y-1.5">
             <legend className="text-xs font-semibold text-slate-700">Target type</legend>
-            <div className="grid grid-cols-3 gap-1 rounded-xl bg-slate-100 p-1">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-1 rounded-xl bg-slate-100 p-1">
               <SoftDisabledButton
                 type="button"
                 disabled={isWebhookEndpointLocked}
@@ -1261,14 +1261,14 @@ export const ChannelEditorForm = memo(function ChannelEditorForm({
                   setKind('slack_webhook');
                   setFieldErrors((prev) => ({ ...prev, recipients: undefined }));
                 }}
-                className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-semibold transition-colors ${
+                className={`inline-flex min-w-0 items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-semibold transition-colors ${
                   kind === 'slack_webhook'
                     ? 'bg-white text-slate-900 shadow-xs'
                     : 'text-slate-600 hover:text-slate-900 disabled:hover:text-slate-600 aria-disabled:hover:text-slate-600'
                 }`}
               >
                 <MessageSquare className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span className="truncate">Slack webhook</span>
+                <span className="min-w-0 leading-snug text-center">Slack webhook</span>
               </SoftDisabledButton>
               <SoftDisabledButton
                 type="button"
@@ -1283,14 +1283,14 @@ export const ChannelEditorForm = memo(function ChannelEditorForm({
                   setKind('generic_webhook');
                   setFieldErrors((prev) => ({ ...prev, recipients: undefined }));
                 }}
-                className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-semibold transition-colors ${
+                className={`inline-flex min-w-0 items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-semibold transition-colors ${
                   kind === 'generic_webhook'
                     ? 'bg-white text-slate-900 shadow-xs'
                     : 'text-slate-600 hover:text-slate-900 disabled:hover:text-slate-600 aria-disabled:hover:text-slate-600'
                 }`}
               >
                 <Globe className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span className="truncate">Generic HTTPS</span>
+                <span className="min-w-0 leading-snug text-center">Generic HTTPS</span>
               </SoftDisabledButton>
               <SoftDisabledButton
                 type="button"
@@ -1305,14 +1305,14 @@ export const ChannelEditorForm = memo(function ChannelEditorForm({
                   setKind('email');
                   setFieldErrors((prev) => ({ ...prev, url: undefined }));
                 }}
-                className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-semibold transition-colors ${
+                className={`inline-flex min-w-0 items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-semibold transition-colors ${
                   kind === 'email'
                     ? 'bg-white text-slate-900 shadow-xs'
                     : 'text-slate-600 hover:text-slate-900 disabled:hover:text-slate-600 aria-disabled:hover:text-slate-600'
                 }`}
               >
                 <Mail className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span className="truncate">Email</span>
+                <span className="min-w-0 leading-snug text-center">Email</span>
               </SoftDisabledButton>
             </div>
             {isWebhookEndpointLocked && (
@@ -1400,11 +1400,16 @@ export const ChannelEditorForm = memo(function ChannelEditorForm({
                             </label>
                             <OutlinedButton
                               disabled={!canManageKeys}
+                              disabledReason={
+                                !canManageKeys
+                                  ? 'Creating secrets requires keys:manage (Admin role)'
+                                  : undefined
+                              }
                               onClick={() => setCreateSecretTarget('webhook')}
                               title={
                                 canManageKeys
                                   ? 'Create a new envelope-encrypted webhook signing secret'
-                                  : 'Creating secrets requires keys:manage (Admin role)'
+                                  : undefined
                               }
                               className="shrink-0 whitespace-nowrap"
                             >

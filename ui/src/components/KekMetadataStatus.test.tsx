@@ -269,4 +269,130 @@ describe('KekMetadataStatus', () => {
     await user.keyboard('{Enter}');
     expect(document.activeElement).toBe(document.getElementById('main-content'));
   });
+
+  it('forwards id to role="status" in loading/loaded states and moves it to the error paragraph on error without duplicate IDs', () => {
+    const { container, rerender } = render(
+      <KekMetadataStatus
+        id="secret-kek-id-hint"
+        variant="create"
+        activeKekId=""
+        isLoading
+        isError={false}
+        isFetching
+        error={null}
+        onRetry={vi.fn()}
+      />,
+    );
+
+    const statusRegion = within(container).getByRole('status');
+    expect(statusRegion).toHaveAttribute('id', 'secret-kek-id-hint');
+    expect(statusRegion).toHaveTextContent(/loading server active kek/i);
+    expect(container.querySelectorAll('#secret-kek-id-hint')).toHaveLength(1);
+
+    rerender(
+      <KekMetadataStatus
+        id="secret-kek-id-hint"
+        variant="create"
+        activeKekId=""
+        isLoading={false}
+        isError
+        isFetching={false}
+        error={new Error('KMS unreachable')}
+        onRetry={vi.fn()}
+      />,
+    );
+
+    expect(within(container).getByRole('status')).toBe(statusRegion);
+    expect(statusRegion).toBeEmptyDOMElement();
+    expect(statusRegion).not.toHaveAttribute('id');
+
+    const alert = within(container).getByRole('alert');
+    const errorParagraph = alert.querySelector('p');
+    expect(errorParagraph).toHaveAttribute('id', 'secret-kek-id-hint');
+    expect(errorParagraph).toHaveTextContent(/kms unreachable/i);
+    expect(container.querySelectorAll('#secret-kek-id-hint')).toHaveLength(1);
+
+    rerender(
+      <KekMetadataStatus
+        id="secret-kek-id-hint"
+        variant="create"
+        activeKekId="kek-2026-prod"
+        isLoading={false}
+        isError={false}
+        isFetching={false}
+        error={null}
+        onRetry={vi.fn()}
+      />,
+    );
+
+    expect(within(container).getByRole('status')).toBe(statusRegion);
+    expect(within(container).queryByRole('alert')).not.toBeInTheDocument();
+    expect(statusRegion).toHaveAttribute('id', 'secret-kek-id-hint');
+    expect(statusRegion).toHaveTextContent(/server active kek: kek-2026-prod/i);
+    expect(container.querySelectorAll('#secret-kek-id-hint')).toHaveLength(1);
+
+    const rotateRender = render(
+      <KekMetadataStatus
+        id="rotate-kek-id-hint"
+        variant="rotate"
+        currentKekId="kek-2025-q4"
+        activeKekId=""
+        isLoading
+        isError={false}
+        isFetching
+        error={null}
+        showUseActiveKek={false}
+        onRetry={vi.fn()}
+        onUseActiveKek={vi.fn()}
+      />,
+    );
+
+    const rotateStatus = within(rotateRender.container).getByRole('status');
+    expect(rotateStatus).toHaveAttribute('id', 'rotate-kek-id-hint');
+    expect(rotateRender.container.querySelectorAll('#rotate-kek-id-hint')).toHaveLength(1);
+
+    rotateRender.rerender(
+      <KekMetadataStatus
+        id="rotate-kek-id-hint"
+        variant="rotate"
+        currentKekId="kek-2025-q4"
+        activeKekId=""
+        isLoading={false}
+        isError
+        isFetching={false}
+        error={new Error('Store timeout')}
+        showUseActiveKek={false}
+        onRetry={vi.fn()}
+        onUseActiveKek={vi.fn()}
+      />,
+    );
+
+    expect(within(rotateRender.container).getByRole('status')).toBe(rotateStatus);
+    expect(rotateStatus).toBeEmptyDOMElement();
+    expect(rotateStatus).not.toHaveAttribute('id');
+
+    const rotateAlert = within(rotateRender.container).getByRole('alert');
+    expect(rotateAlert.querySelector('p')).toHaveAttribute('id', 'rotate-kek-id-hint');
+    expect(rotateRender.container.querySelectorAll('#rotate-kek-id-hint')).toHaveLength(1);
+
+    rotateRender.rerender(
+      <KekMetadataStatus
+        id="rotate-kek-id-hint"
+        variant="rotate"
+        currentKekId="kek-2025-q4"
+        activeKekId="kek-2026-q2"
+        isLoading={false}
+        isError={false}
+        isFetching={false}
+        error={null}
+        showUseActiveKek
+        onRetry={vi.fn()}
+        onUseActiveKek={vi.fn()}
+      />,
+    );
+
+    expect(within(rotateRender.container).getByRole('status')).toBe(rotateStatus);
+    expect(rotateStatus).toHaveAttribute('id', 'rotate-kek-id-hint');
+    expect(rotateRender.container.querySelectorAll('#rotate-kek-id-hint')).toHaveLength(1);
+  });
 });

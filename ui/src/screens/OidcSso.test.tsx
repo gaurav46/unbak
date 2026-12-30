@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -11,6 +11,7 @@ import { parsePublicAuthRoute } from '../lib/router';
 import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
 import { OidcCallbackScreen } from './OidcCallbackScreen';
+import { PendingInvitationsCard } from './user-management/InvitationsSection';
 
 const OIDC_STATUS_URL = `${API_BASE}/auth/oidc/status`;
 const OIDC_EXCHANGE_URL = `${API_BASE}/auth/oidc/exchange`;
@@ -348,10 +349,11 @@ describe('OIDC SSO frontend flows', () => {
     expect(ssoRegion).toHaveTextContent(/kubernetes secrets/i);
   });
 
-  it('shows SSO-only notice in UsersTab, disables invite creation and resend, and keeps revoke and manual creation enabled', async () => {
+  it('shows SSO-only notice in UsersTab, soft-disables invite creation and resend with accessible tooltips, and keeps revoke and manual creation enabled', async () => {
     const user = userEvent.setup();
     const adminSession = issueMockSession('casey.admin');
     let revokedId: string | null = null;
+    let resendCalls = 0;
     const pendingInvite = {
       id: 'inv-legacy-1',
       email: 'legacy.user@acme.io',
@@ -388,6 +390,10 @@ describe('OIDC SSO frontend flows', () => {
           default_expiry_hours: 72,
         }),
       ),
+      http.post(`${INVITATIONS_URL}/:id/resend`, () => {
+        resendCalls += 1;
+        return HttpResponse.json({ invitation: pendingInvite });
+      }),
       http.post(`${INVITATIONS_URL}/:id/revoke`, ({ params }) => {
         revokedId = String(params.id);
         return HttpResponse.json({
@@ -408,19 +414,67 @@ describe('OIDC SSO frontend flows', () => {
     );
     expect(ssoNotice).toHaveTextContent(/okta/i);
 
+    const inviteReason =
+      'Local user invitations are disabled because SSO authentication is required.';
     const inviteButton = screen.getByRole('button', { name: /^invite user$/i });
-    expect(inviteButton).toBeDisabled();
-    expect(screen.queryByRole('form', { name: /invite user by email/i })).not.toBeInTheDocument();
+    expect(inviteButton).not.toHaveAttribute('disabled');
+    expect(inviteButton).toHaveAttribute('aria-disabled', 'true');
+    expect(inviteButton).toHaveAttribute('aria-describedby');
+    expect(inviteButton).toHaveAccessibleDescription(inviteReason);
+
+    // Focusing Invite user opens its accessible tooltip; Escape dismisses it.
+    act(() => {
+      inviteButton.focus();
+    });
+    expect(inviteButton).toHaveFocus();
+    const inviteTooltip = await screen.findByRole('tooltip');
+    expect(inviteTooltip).toHaveTextContent(inviteReason);
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+
+    // Activating the soft-disabled Invite user button by click, Enter, or Space does not open the invite form.
+    await user.click(inviteButton);
+    await user.keyboard('{Enter}');
+    await user.keyboard(' ');
+    expect(screen.queryByRole('form', { name: /invite user/i })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('heading', { name: /invite user by email/i }),
+    ).not.toBeInTheDocument();
+    await user.unhover(inviteButton);
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
 
     // Manual user creation remains available under SSO-only mode.
     const createManuallyButton = screen.getByRole('button', { name: /create manually/i });
     expect(createManuallyButton).toBeEnabled();
 
+    const resendReason = 'Invitation resends are disabled because SSO authentication is required.';
     const invitationsSection = await screen.findByRole('region', { name: /^invitations$/i });
     const resendButton = within(invitationsSection).getByRole('button', {
       name: /resend.*legacy\.user@acme\.io/i,
     });
-    expect(resendButton).toBeDisabled();
+    expect(resendButton).not.toHaveAttribute('disabled');
+    expect(resendButton).toHaveAttribute('aria-disabled', 'true');
+    expect(resendButton).toHaveAttribute('aria-describedby');
+    expect(resendButton).toHaveAccessibleDescription(resendReason);
+
+    // Focusing Resend opens its accessible tooltip; Escape dismisses it.
+    act(() => {
+      resendButton.focus();
+    });
+    expect(resendButton).toHaveFocus();
+    const resendTooltip = await screen.findByRole('tooltip');
+    expect(resendTooltip).toHaveTextContent(resendReason);
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+
+    // Activating the soft-disabled Resend button by click, Enter, or Space does not invoke resend.
+    await user.click(resendButton);
+    await user.keyboard('{Enter}');
+    await user.keyboard(' ');
+    expect(resendCalls).toBe(0);
+    await user.unhover(resendButton);
+    await user.keyboard('{Escape}');
 
     // Revoking legacy pending invitations still succeeds.
     const revokeButton = within(invitationsSection).getByRole('button', {
@@ -437,6 +491,51 @@ describe('OIDC SSO frontend flows', () => {
     await waitFor(() => {
       expect(revokedId).toBe('inv-legacy-1');
     });
+  });
+
+  it('uses native disabled without an SSO tooltip on Resend when requireSsoAuth is false and isRevoking is true', () => {
+    const pendingInvite = {
+      id: 'inv-revoking-1',
+      email: 'revoking.user@acme.io',
+      display_name: 'Revoking User',
+      username: 'revoking.user',
+      roles: ['viewer'],
+      permission_overrides: [],
+      status: 'pending' as const,
+      delivery_status: 'email_sent' as const,
+      delivery_error: null,
+      invited_by_user_id: 'user-casey',
+      invited_by_username: 'casey.admin',
+      created_at: new Date(Date.now() - 3600 * 1000).toISOString(),
+      expires_at: new Date(Date.now() + 71 * 3600 * 1000).toISOString(),
+      last_sent_at: new Date(Date.now() - 3600 * 1000).toISOString(),
+      redeemed_at: null,
+      revoked_at: null,
+    };
+
+    render(
+      <PendingInvitationsCard
+        invitations={[pendingInvite]}
+        smtpConfigured={true}
+        requireSsoAuth={false}
+        freshLinksById={{}}
+        latestFreshLink={null}
+        onDismissFreshLink={() => {}}
+        resendingIds={new Set()}
+        revokingIds={new Set([pendingInvite.id])}
+        onResend={async () => {}}
+        onRevoke={async () => {}}
+      />,
+    );
+
+    const resendButton = screen.getByRole('button', {
+      name: /resend.*revoking\.user@acme\.io/i,
+    });
+    expect(resendButton).toBeDisabled();
+    expect(resendButton).not.toHaveAttribute('aria-disabled');
+    expect(resendButton).not.toHaveAttribute('aria-describedby');
+    expect(resendButton).not.toHaveAttribute('title');
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
   });
 
   it('keeps invite creation and resend enabled in UsersTab when require_sso_auth is false', async () => {
