@@ -40,6 +40,9 @@ const NODE_ACCUM_BASE_BYTES: usize = 128;
 /// Maximum number of raw object keys cached per column for key sanitization.
 const MAX_KEY_SANITIZATION_CACHE_ENTRIES: usize = MAX_JSON_SCHEMA_PATHS_PER_COLUMN * 4;
 
+/// Overhead estimate in bytes for a single [`SanitizedKeyCache`] entry in the in-memory `HashMap`.
+const KEY_CACHE_ENTRY_OVERHEAD_BYTES: usize = 64;
+
 /// Per-column cache mapping raw object key to `(sanitized_override, sensitivity_hint)`.
 /// `None` for the first element means the sanitized key equals the raw key.
 type SanitizedKeyCache = HashMap<String, (Option<String>, Option<&'static str>)>;
@@ -260,6 +263,7 @@ fn extract_column_json_schema(
         sample_documents,
     };
 
+    drop(key_cache);
     drop(col_permits);
     bound_json_column_schema(schema, max_column_bytes)
 }
@@ -412,8 +416,14 @@ fn visit_json_value(
                     *truncated = true;
                     break;
                 }
-                let (safe_key, child_key_hint) =
-                    sanitize_json_object_key_cached(raw_child_key, column_label, masker, key_cache);
+                let (safe_key, child_key_hint) = sanitize_json_object_key_cached(
+                    raw_child_key,
+                    column_label,
+                    masker,
+                    budget,
+                    col_permits,
+                    key_cache,
+                );
                 let child_path = format_child_field_path(path, &safe_key);
                 if child_path.len() > MAX_JSON_SCHEMA_PATH_BYTES {
                     *truncated = true;
@@ -579,6 +589,8 @@ fn sanitize_json_object_key_cached<'a>(
     raw_key: &'a str,
     column_label: Option<ClassificationLabel>,
     masker: &SampleMasker,
+    budget: &ByteBudget,
+    col_permits: &mut Vec<BudgetPermit>,
     key_cache: &mut SanitizedKeyCache,
 ) -> (Cow<'a, str>, Option<&'static str>) {
     if let Some((cached_safe, cached_hint)) = key_cache.get(raw_key) {
@@ -590,15 +602,30 @@ fn sanitize_json_object_key_cached<'a>(
     }
 
     let (safe_key, hint) = sanitize_json_object_key(raw_key, column_label, masker);
-    if key_cache.len() < MAX_KEY_SANITIZATION_CACHE_ENTRIES
+    if hint != Some("secret")
+        && key_cache.len() < MAX_KEY_SANITIZATION_CACHE_ENTRIES
         && raw_key.len() <= MAX_JSON_SCHEMA_PATH_BYTES
     {
-        let cached_safe = if safe_key == raw_key {
-            None
+        let cached_safe_bytes = if safe_key == raw_key {
+            0
         } else {
-            Some(safe_key.clone())
+            safe_key.len()
         };
-        key_cache.insert(raw_key.to_owned(), (cached_safe, hint));
+        let est_bytes = raw_key
+            .len()
+            .saturating_add(cached_safe_bytes)
+            .saturating_add(KEY_CACHE_ENTRY_OVERHEAD_BYTES);
+        // Best-effort cache insertion: on budget miss, fall back to uncached sanitization without
+        // setting `budget_exhausted` or truncating schema extraction.
+        if let Ok(Some(permit)) = budget.try_acquire(est_bytes) {
+            col_permits.push(permit);
+            let cached_safe = if safe_key == raw_key {
+                None
+            } else {
+                Some(safe_key.clone())
+            };
+            key_cache.insert(raw_key.to_owned(), (cached_safe, hint));
+        }
     }
     (Cow::Owned(safe_key), hint)
 }
@@ -1273,5 +1300,102 @@ mod tests {
                 "raw PHI-shaped key leaked after key cache cap was reached"
             );
         }
+    }
+
+    #[test]
+    fn key_cache_accounts_permits_in_byte_budget_and_falls_back_on_budget_miss() {
+        let masker = SampleMasker::new();
+        let budget = ByteBudget::new(160).expect("small budget");
+        let mut permits = Vec::new();
+        let mut cache = SanitizedKeyCache::new();
+
+        // First key fits within budget and acquires a permit.
+        let (k1, h1) = sanitize_json_object_key_cached(
+            "patient_status",
+            None,
+            &masker,
+            &budget,
+            &mut permits,
+            &mut cache,
+        );
+        assert_eq!(k1, "patient_status");
+        assert_eq!(h1, None);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(permits.len(), 1);
+        let used_after_first = budget.stats().in_use;
+        assert!(used_after_first >= "patient_status".len() + KEY_CACHE_ENTRY_OVERHEAD_BYTES);
+
+        // Cache hit does not acquire additional permits.
+        let (k1_hit, h1_hit) = sanitize_json_object_key_cached(
+            "patient_status",
+            None,
+            &masker,
+            &budget,
+            &mut permits,
+            &mut cache,
+        );
+        assert_eq!(k1_hit, "patient_status");
+        assert_eq!(h1_hit, None);
+        assert_eq!(permits.len(), 1);
+        assert_eq!(budget.stats().in_use, used_after_first);
+
+        // Second key exceeds remaining budget: falls back to uncached sanitization without
+        // inserting into the cache or leaking raw PHI.
+        let (k2, h2) = sanitize_json_object_key_cached(
+            "900-12-6789",
+            None,
+            &masker,
+            &budget,
+            &mut permits,
+            &mut cache,
+        );
+        assert_ne!(k2, "900-12-6789");
+        assert_eq!(h2, Some("phi.direct"));
+        assert_eq!(cache.len(), 1, "budget miss must not insert into key_cache");
+        assert_eq!(permits.len(), 1);
+
+        drop(cache);
+        drop(permits);
+        assert_eq!(budget.stats().in_use, 0, "all key cache permits released");
+    }
+
+    #[test]
+    fn key_cache_skips_secret_hinted_keys() {
+        let masker = SampleMasker::new();
+        let budget = test_budget();
+        let mut permits = Vec::new();
+        let mut cache = SanitizedKeyCache::new();
+
+        // Synthetic JWT-shaped key (header.payload.signature) and secret-named key.
+        let synthetic_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMifQ.dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        let (masked_jwt, jwt_hint) = sanitize_json_object_key_cached(
+            synthetic_jwt,
+            None,
+            &masker,
+            &budget,
+            &mut permits,
+            &mut cache,
+        );
+        assert_eq!(jwt_hint, Some("secret"));
+        assert_ne!(masked_jwt, synthetic_jwt);
+        assert!(cache.is_empty(), "JWT-shaped secret key must not be cached");
+        assert!(permits.is_empty());
+
+        let (api_key_name, api_key_hint) = sanitize_json_object_key_cached(
+            "api_key",
+            None,
+            &masker,
+            &budget,
+            &mut permits,
+            &mut cache,
+        );
+        assert_eq!(api_key_name, "api_key");
+        assert_eq!(api_key_hint, Some("secret"));
+        assert!(
+            cache.is_empty(),
+            "keys with secret sensitivity hint must not be cached"
+        );
+        assert!(permits.is_empty());
+        assert_eq!(budget.stats().in_use, 0);
     }
 }
