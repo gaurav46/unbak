@@ -21,7 +21,11 @@ describe('ScrollableRegion', () => {
     const region = screen.getByRole('region', { name: 'Run history table' });
     expect(region).toBe(screen.getByTestId('run-history'));
     expect(region).toHaveAttribute('tabindex', '0');
-    expect(region).toHaveClass('overflow-x-auto', 'focus-visible:outline-offset-[-2px]');
+    expect(region).toHaveClass(
+      'relative',
+      'overflow-x-auto',
+      'focus-visible:outline-offset-[-2px]',
+    );
   });
 
   it('supports ariaLabelledBy for naming via an external heading', () => {
@@ -41,6 +45,21 @@ describe('ScrollableRegion', () => {
 
   it('applies axis overflow classes for x, y, and both while merging custom className', () => {
     const { rerender } = render(
+      <ScrollableRegion ariaLabel="Wide table" axis="x" className="rounded-xl">
+        <div>Table</div>
+      </ScrollableRegion>,
+    );
+
+    const xRegion = screen.getByRole('region', { name: 'Wide table' });
+    expect(xRegion).toHaveClass(
+      'relative',
+      'overflow-x-auto',
+      'focus-visible:outline-offset-[-2px]',
+      'rounded-xl',
+    );
+    expect(xRegion).not.toHaveClass('overflow-y-auto');
+
+    rerender(
       <ScrollableRegion ariaLabel="Activity feed" axis="y" className="divide-y divide-slate-100">
         <div>Item</div>
       </ScrollableRegion>,
@@ -48,6 +67,7 @@ describe('ScrollableRegion', () => {
 
     const yRegion = screen.getByRole('region', { name: 'Activity feed' });
     expect(yRegion).toHaveClass(
+      'relative',
       'overflow-y-auto',
       'focus-visible:outline-offset-[-2px]',
       'divide-y',
@@ -63,6 +83,7 @@ describe('ScrollableRegion', () => {
 
     const bothRegion = screen.getByRole('region', { name: 'Catalog grid' });
     expect(bothRegion).toHaveClass(
+      'relative',
       'overflow-auto',
       'focus-visible:outline-offset-[-2px]',
       'h-[460px]',

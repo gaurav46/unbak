@@ -292,6 +292,30 @@ const NO_DISABLED_TITLE_WITHOUT_REASON_RULE = {
     'Pass `disabledReason` instead of `title` alongside `disabled` on ActionButton, OutlinedButton, SoftDisabledButton, and Switch so disabled controls remain keyboard-focusable with aria-disabled="true" and an accessible aria-describedby tooltip (WCAG 2.2 SC 2.1.1, SC 1.3.1, SC 4.1.2).',
 };
 
+const NO_RAW_BUTTON_DISABLED_TITLE_RULE = {
+  selector:
+    'JSXOpeningElement[name.name="button"]:has(> JSXAttribute[name.name="disabled"]):has(> JSXAttribute[name.name="title"])',
+  message:
+    'Do not combine native `disabled` with a hover-only `title` on a raw `<button>`; use OutlinedButton, ActionButton, or SoftDisabledButton with `disabledReason` so disabled controls remain keyboard-focusable with aria-disabled="true" and a dismissible tooltip (WCAG 2.2 SC 2.1.1 & 1.4.13).',
+};
+
+const FORM_CONTROL_WITHOUT_INVALID_CLASSNAME_SELECTOR =
+  'JSXOpeningElement[name.name=/^(TextInput|Select|TextArea)$/]:not(:has(> JSXAttribute[name.name="invalid"])):not(:has(> JSXAttribute[name.name="aria-invalid"])):not(:has(> JSXSpreadAttribute)) > JSXAttribute[name.name="className"]';
+
+const NO_MANUAL_ERROR_BORDER_ON_FORM_CONTROLS_MESSAGE =
+  'Do not style validation errors on TextInput, Select, or TextArea with manual `border-rose-600` without `invalid` or `aria-invalid`; wrap the control in `FormField` (spreading `controlProps`) or pass `invalid` / `aria-invalid` so error state is programmatically exposed (WCAG 2.2 SC 1.4.1 & 3.3.1).';
+
+const NO_MANUAL_ERROR_BORDER_ON_FORM_CONTROLS_RULES = [
+  {
+    selector: `${FORM_CONTROL_WITHOUT_INVALID_CLASSNAME_SELECTOR} Literal[value=/\\bborder-rose-600\\b/]`,
+    message: NO_MANUAL_ERROR_BORDER_ON_FORM_CONTROLS_MESSAGE,
+  },
+  {
+    selector: `${FORM_CONTROL_WITHOUT_INVALID_CLASSNAME_SELECTOR} TemplateElement[value.raw=/\\bborder-rose-600\\b/]`,
+    message: NO_MANUAL_ERROR_BORDER_ON_FORM_CONTROLS_MESSAGE,
+  },
+];
+
 const RAW_PRIMARY_BUTTON_CLASSNAME_SELECTOR =
   'JSXOpeningElement[name.name="button"]:not(:has(JSXAttribute[name.name=/^(aria-pressed|aria-current)$/])):not(:has(JSXAttribute[name.name="role"][value.value=/^(tab|switch|option|menuitem|radio)$/])) > JSXAttribute[name.name="className"]';
 
@@ -421,6 +445,7 @@ const LEGACY_CLIPBOARD_WRITE_EXEMPTIONS = [
 function buildRestrictedSyntaxRules({
   includeRawOverflowXAuto = true,
   includeRawPrimaryButton = true,
+  includeRawButtonDisabledTitle = true,
   includeUnconditionalAriaControls = true,
   includeAriaExpandedWithoutControls = true,
   includeConditionalLoadingStatus = true,
@@ -438,6 +463,8 @@ function buildRestrictedSyntaxRules({
     ...NO_BUTTON_PRIMITIVE_STYLE_OVERRIDE_RULES,
     ...NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES,
     NO_DISABLED_TITLE_WITHOUT_REASON_RULE,
+    ...(includeRawButtonDisabledTitle ? [NO_RAW_BUTTON_DISABLED_TITLE_RULE] : []),
+    ...NO_MANUAL_ERROR_BORDER_ON_FORM_CONTROLS_RULES,
     ...(includeRawPrimaryButton ? NO_RAW_PRIMARY_BUTTON_RULES : []),
     ...NO_STATIC_PENDING_ARIA_LABEL_RULES,
     ...NO_CONDITIONAL_ROLE_STATUS_RULES,
@@ -536,6 +563,9 @@ export default defineConfig(
       'src/components/Skeleton.tsx',
       'src/components/LazyModalLoadingFallback.tsx',
       'src/screens/OidcCallbackScreen.tsx',
+      'src/components/IncrementalTableModeConfig.tsx',
+      'src/components/RealtimeNotifications.tsx',
+      'src/components/SubsettingPanelBody.tsx',
       ...LEGACY_NON_INTERACTIVE_TITLE_EXEMPTIONS,
       ...LEGACY_CLIPBOARD_WRITE_EXEMPTIONS,
     ],
@@ -548,6 +578,7 @@ export default defineConfig(
   },
   {
     files: LEGACY_NON_INTERACTIVE_TITLE_EXEMPTIONS,
+    ignores: ['src/screens/PolicyColumnGrid.tsx'],
     rules: {
       'no-restricted-syntax': buildRestrictedSyntaxRules({
         broadenNonInteractiveTitle: false,
@@ -569,6 +600,7 @@ export default defineConfig(
     rules: {
       'no-restricted-syntax': buildRestrictedSyntaxRules({
         includeRawPrimaryButton: false,
+        includeRawButtonDisabledTitle: false,
         broadenNonInteractiveTitle: true,
         forbidDirectClipboardWrite: true,
       }),
@@ -638,6 +670,32 @@ export default defineConfig(
         includeConditionalLoadingStatus: false,
         includeLoadingStatusWithoutActive: false,
         includeAriaExpandedWithoutControls: false,
+      }),
+    },
+  },
+  {
+    // Temporarily exempt legacy raw <button disabled title=...> call sites until migrated to OutlinedButton/SoftDisabledButton.
+    files: [
+      'src/components/IncrementalTableModeConfig.tsx',
+      'src/components/RealtimeNotifications.tsx',
+      'src/components/SubsettingPanelBody.tsx',
+    ],
+    rules: {
+      'no-restricted-syntax': buildRestrictedSyntaxRules({
+        includeRawButtonDisabledTitle: false,
+        broadenNonInteractiveTitle: true,
+        forbidDirectClipboardWrite: true,
+      }),
+    },
+  },
+  {
+    // Temporarily exempt PolicyColumnGrid.tsx from both legacy raw <button disabled title=...> and broadened non-interactive title rules.
+    files: ['src/screens/PolicyColumnGrid.tsx'],
+    rules: {
+      'no-restricted-syntax': buildRestrictedSyntaxRules({
+        includeRawButtonDisabledTitle: false,
+        broadenNonInteractiveTitle: false,
+        forbidDirectClipboardWrite: true,
       }),
     },
   },

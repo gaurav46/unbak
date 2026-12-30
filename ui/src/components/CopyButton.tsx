@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useState, type Ref } from 'react';
 import { Check, Copy } from 'lucide-react';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
@@ -48,6 +48,8 @@ export interface CopyButtonProps {
   testId?: string;
   /** Disables the copy button when true. */
   disabled?: boolean;
+  /** Optional ref forwarded to the underlying button element. */
+  ref?: Ref<HTMLButtonElement>;
 }
 
 /**
@@ -76,6 +78,7 @@ export function CopyButton({
   className,
   testId,
   disabled,
+  ref,
 }: CopyButtonProps) {
   const announce = useLiveAnnounce();
   const [alertError, setAlertError] = useState<string | null>(null);
@@ -137,6 +140,7 @@ export function CopyButton({
     <>
       {variant === 'primary' ? (
         <ActionButton
+          ref={ref}
           type="button"
           tone="primary"
           size={size}
@@ -151,6 +155,7 @@ export function CopyButton({
         </ActionButton>
       ) : (
         <OutlinedButton
+          ref={ref}
           type="button"
           size={size}
           aria-label={accessibleName}

@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useId, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   CircleCheck,
   KeyRound,
@@ -23,15 +23,19 @@ import { EmptyState } from '../../components/EmptyState';
 import {
   ActionButton,
   Checkbox,
+  CheckboxGroup,
+  focusFirstCheckbox,
   FormField,
   OutlinedButton,
   Select,
   TextInput,
 } from '../../components/FormControls';
 import { LiveStatusRegion, LoadingStatus } from '../../components/LiveStatusRegion';
+import { ModalDialog } from '../../components/ModalDialog';
 import { QueryErrorBanner } from '../../components/QueryErrorBanner';
 import { ScrollableRegion } from '../../components/ScrollableRegion';
 import { formatRelativeTime, formatRowActionLabel, formatTimestamp } from '../../lib/format';
+import { useDismissFocusRestore } from '../../lib/useDismissFocusRestore';
 import { useFilteredResultAnnouncement } from '../../lib/useFilteredResultAnnouncement';
 import { groupPermissions, InlineErrorAlert, type FeedbackMessage } from './shared';
 
@@ -91,6 +95,11 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
   const [formDescription, setFormDescription] = useState('');
   const [formScopes, setFormScopes] = useState<Permission[]>([]);
   const [formTtl, setFormTtl] = useState<string>(String(DEFAULT_TTL_MINUTES));
+  const [fieldErrors, setFieldErrors] = useState<{
+    name?: string;
+    ttl?: string;
+    scopes?: string;
+  }>({});
   const [formError, setFormError] = useState<string | null>(null);
 
   // Rotate secret modal state
@@ -102,13 +111,27 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
   const [revokingApp, setRevokingApp] = useState<OAuthApplicationSummary | null>(null);
   const [revokeError, setRevokeError] = useState<string | null>(null);
 
+  const createButtonRef = useRef<HTMLButtonElement>(null);
   const nameInputRef = useRef<HTMLInputElement>(null);
   const tableScrollRef = useRef<HTMLDivElement | null>(null);
+  const ttlInputRef = useRef<HTMLInputElement>(null);
+  const scopesGroupRef = useRef<HTMLFieldSetElement>(null);
+  const rotateOverlapSelectRef = useRef<HTMLSelectElement>(null);
+  const revokeCancelButtonRef = useRef<HTMLButtonElement>(null);
+  const revokeRestoreFocusRef = useRef(true);
   const editorTitleId = useId();
   const rotateTitleId = useId();
   const revokeTitleId = useId();
   const searchInputId = useId();
   const tablePopoverResetKey = `${search}|${statusFilter}`;
+  const scopesErrorId = useId();
+
+  const armBannerDismissFocus = useDismissFocusRestore({
+    isVisible: Boolean(revealed),
+    returnFocusRef: createButtonRef,
+  });
+
+  const isEditorPending = createApp.isPending || updateApp.isPending;
 
   const callerPermSet = useMemo(() => new Set<Permission>(callerPermissions), [callerPermissions]);
 
@@ -151,31 +174,25 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
     isError: appsQuery.isError,
   });
 
-  useEffect(() => {
-    if (editorMode) {
-      nameInputRef.current?.focus();
-    }
-  }, [editorMode]);
+  const closeEditorModal = () => {
+    if (isEditorPending) return;
+    setEditorMode(null);
+    setEditingApp(null);
+    setFieldErrors({});
+    setFormError(null);
+  };
 
-  useEffect(() => {
-    if (!editorMode && !rotatingApp && !revokingApp) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
-      if (editorMode) {
-        setEditorMode(null);
-        setEditingApp(null);
-        setFormError(null);
-      } else if (rotatingApp) {
-        setRotatingApp(null);
-        setRotateError(null);
-      } else if (revokingApp) {
-        setRevokingApp(null);
-        setRevokeError(null);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [editorMode, rotatingApp, revokingApp]);
+  const closeRotateModal = () => {
+    if (rotateSecret.isPending) return;
+    setRotatingApp(null);
+    setRotateError(null);
+  };
+
+  const closeRevokeModal = () => {
+    if (revokeApp.isPending) return;
+    setRevokingApp(null);
+    setRevokeError(null);
+  };
 
   const openCreateModal = () => {
     setEditorMode('create');
@@ -184,6 +201,7 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
     setFormDescription('');
     setFormScopes([]);
     setFormTtl(String(DEFAULT_TTL_MINUTES));
+    setFieldErrors({});
     setFormError(null);
   };
 
@@ -194,10 +212,12 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
     setFormDescription(app.description ?? '');
     setFormScopes([...app.scopes]);
     setFormTtl(String(app.token_ttl_minutes));
+    setFieldErrors({});
     setFormError(null);
   };
 
   const toggleScope = (perm: Permission) => {
+    setFieldErrors((prev) => (prev.scopes ? { ...prev, scopes: undefined } : prev));
     setFormScopes((prev) =>
       prev.includes(perm) ? prev.filter((item) => item !== perm) : [...prev, perm],
     );
@@ -205,25 +225,40 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
 
   const handleSubmitEditor = async (event: FormEvent) => {
     event.preventDefault();
+    if (isEditorPending) return;
     setFormError(null);
+
+    const nextFieldErrors: { name?: string; ttl?: string; scopes?: string } = {};
     const trimmedName = formName.trim();
     if (!trimmedName) {
-      setFormError('Application name is required.');
-      return;
+      nextFieldErrors.name = 'Application name is required.';
+    } else if (trimmedName.length > 80) {
+      nextFieldErrors.name = 'Application name must be at most 80 characters.';
     }
-    if (trimmedName.length > 80) {
-      setFormError('Application name must be at most 80 characters.');
-      return;
-    }
-    if (formScopes.length === 0) {
-      setFormError('Select at least one permission scope.');
-      return;
-    }
-    const parsedTtl = Number.parseInt(formTtl, 10);
+
+    const trimmedTtl = formTtl.trim();
+    const parsedTtl = /^\d+$/.test(trimmedTtl) ? Number.parseInt(trimmedTtl, 10) : Number.NaN;
     if (Number.isNaN(parsedTtl) || parsedTtl < MIN_TTL_MINUTES || parsedTtl > MAX_TTL_MINUTES) {
-      setFormError(`Token TTL must be between ${MIN_TTL_MINUTES} and ${MAX_TTL_MINUTES} minutes.`);
+      nextFieldErrors.ttl = `Token TTL must be between ${MIN_TTL_MINUTES} and ${MAX_TTL_MINUTES} minutes.`;
+    }
+
+    if (formScopes.length === 0) {
+      nextFieldErrors.scopes = 'Select at least one permission scope.';
+    }
+
+    if (Object.keys(nextFieldErrors).length > 0) {
+      setFieldErrors(nextFieldErrors);
+      if (nextFieldErrors.name) {
+        nameInputRef.current?.focus();
+      } else if (nextFieldErrors.ttl) {
+        ttlInputRef.current?.focus();
+      } else if (nextFieldErrors.scopes) {
+        focusFirstCheckbox(scopesGroupRef.current);
+      }
       return;
     }
+
+    setFieldErrors({});
 
     try {
       if (editorMode === 'create') {
@@ -262,6 +297,7 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
       }
       setEditorMode(null);
       setEditingApp(null);
+      setFieldErrors({});
     } catch (err) {
       setFormError(errorMessage(err, 'Could not save OAuth2 application.'));
     }
@@ -269,7 +305,7 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
 
   const handleConfirmRotate = async (event: FormEvent) => {
     event.preventDefault();
-    if (!rotatingApp) return;
+    if (!rotatingApp || rotateSecret.isPending) return;
     setRotateError(null);
     try {
       const res = await rotateSecret.mutateAsync({
@@ -298,10 +334,11 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
   };
 
   const handleConfirmRevoke = async () => {
-    if (!revokingApp) return;
+    if (!revokingApp || revokeApp.isPending) return;
     setRevokeError(null);
     try {
       const res = await revokeApp.mutateAsync(revokingApp.id);
+      revokeRestoreFocusRef.current = false;
       if (revealed && revealed.clientId === res.client_id) {
         setRevealed(null);
       }
@@ -310,6 +347,7 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
         text: `Revoked OAuth2 application ${res.name}. All active tokens were invalidated.`,
       });
       setRevokingApp(null);
+      createButtonRef.current?.focus();
     } catch (err) {
       setRevokeError(errorMessage(err, 'Could not revoke OAuth2 application.'));
     }
@@ -364,7 +402,13 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
           </Select>
         </div>
 
-        <ActionButton type="button" size="sm" onClick={openCreateModal} className="shrink-0">
+        <ActionButton
+          ref={createButtonRef}
+          type="button"
+          size="sm"
+          onClick={openCreateModal}
+          className="shrink-0"
+        >
           <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
             <Plus className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             <span>Create Application</span>
@@ -390,7 +434,10 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
             <button
               type="button"
               aria-label="Dismiss credential banner"
-              onClick={() => setRevealed(null)}
+              onClick={() => {
+                armBannerDismissFocus();
+                setRevealed(null);
+              }}
               className="rounded px-1.5 py-0.5 text-emerald-700 transition-colors hover:bg-emerald-100 hover:text-emerald-900"
             >
               <X className="h-4 w-4" aria-hidden="true" />
@@ -647,286 +694,316 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
       )}
 
       {/* Create / Edit Modal */}
-      {editorMode && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4">
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby={editorTitleId}
-            className="max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-xl border border-slate-200 bg-white p-5 shadow-xl"
-          >
-            <div className="flex items-start justify-between gap-3 border-b border-slate-200 pb-3">
-              <div>
-                <h3 id={editorTitleId} className="text-base font-semibold text-slate-900">
-                  {editorMode === 'create'
-                    ? 'Create OAuth2 Application'
-                    : `Edit ${editingApp?.name ?? 'Application'}`}
-                </h3>
-                <p className="mt-0.5 text-xs text-slate-500">
-                  Machine principals are deny-by-default and cannot hold{' '}
-                  <code className="font-mono">users:manage</code>,{' '}
-                  <code className="font-mono">roles:manage</code>, or{' '}
-                  <code className="font-mono">samples:unmask</code>.
-                </p>
-              </div>
-              <button
-                type="button"
-                aria-label="Close application form"
-                onClick={() => {
-                  setEditorMode(null);
-                  setEditingApp(null);
-                  setFormError(null);
-                }}
-                className="rounded p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
-              >
-                <X className="h-4 w-4" aria-hidden="true" />
-              </button>
+      <ModalDialog
+        open={editorMode !== null}
+        onClose={closeEditorModal}
+        labelledBy={editorTitleId}
+        initialFocusRef={nameInputRef}
+        preventClose={isEditorPending}
+        className="w-full max-w-xl rounded-xl border border-slate-200 bg-white shadow-xl"
+        header={
+          <div className="flex items-start justify-between gap-3 border-b border-slate-200 px-5 py-4">
+            <div>
+              <h3 id={editorTitleId} className="text-base font-semibold text-slate-900">
+                {editorMode === 'create'
+                  ? 'Create OAuth2 Application'
+                  : `Edit ${editingApp?.name ?? 'Application'}`}
+              </h3>
+              <p className="mt-0.5 text-xs text-slate-500">
+                Machine principals are deny-by-default and cannot hold{' '}
+                <code className="font-mono">users:manage</code>,{' '}
+                <code className="font-mono">roles:manage</code>, or{' '}
+                <code className="font-mono">samples:unmask</code>.
+              </p>
             </div>
-
-            <form onSubmit={(e) => void handleSubmitEditor(e)} className="mt-4 space-y-4">
-              {formError && <InlineErrorAlert error={formError} />}
-
-              <FormField label="Application name" id="oauth-app-name">
-                {(controlProps) => (
-                  <TextInput
-                    {...controlProps}
-                    ref={nameInputRef}
-                    value={formName}
-                    onChange={(e) => setFormName(e.target.value)}
-                    placeholder="e.g. github-actions-deploy"
-                    maxLength={80}
-                    required
-                  />
-                )}
-              </FormField>
-
-              <FormField
-                label="Description"
-                id="oauth-app-description"
-                hint="Optional note explaining which service or CI job uses this application."
-              >
-                {(controlProps) => (
-                  <TextInput
-                    {...controlProps}
-                    value={formDescription}
-                    onChange={(e) => setFormDescription(e.target.value)}
-                    placeholder="Automated deployment workflow"
-                    maxLength={240}
-                  />
-                )}
-              </FormField>
-
-              <FormField
-                label="Access token TTL (minutes)"
-                id="oauth-app-ttl"
-                hint="Short-lived ML-DSA-65 bearer tokens minted by /oauth/token (5–60 minutes)."
-              >
-                {(controlProps) => (
-                  <TextInput
-                    {...controlProps}
-                    type="number"
-                    min={MIN_TTL_MINUTES}
-                    max={MAX_TTL_MINUTES}
-                    value={formTtl}
-                    onChange={(e) => setFormTtl(e.target.value)}
-                    className="w-32"
-                    required
-                  />
-                )}
-              </FormField>
-
-              <fieldset className="space-y-3 rounded-lg border border-slate-200 p-3">
-                <legend className="px-1 text-xs font-semibold text-slate-800">
-                  Permission scopes ({formScopes.length} selected)
-                </legend>
-                <div className="max-h-56 space-y-3 overflow-y-auto pr-1">
-                  {groupedDelegablePermissions.map(([groupName, groupPerms]) => (
-                    <div key={groupName} className="space-y-1.5">
-                      <div className="text-[11px] font-semibold tracking-wider text-slate-500 uppercase">
-                        {groupName}
-                      </div>
-                      <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-                        {groupPerms.map((info) => {
-                          const checkboxId = `oauth-scope-${info.permission.replace(/[^a-z0-9]/gi, '-')}`;
-                          return (
-                            <div
-                              key={info.permission}
-                              className="flex items-start gap-2 rounded-md border border-slate-200 px-2.5 py-1.5 text-xs hover:bg-slate-50"
-                            >
-                              <Checkbox
-                                id={checkboxId}
-                                checked={formScopes.includes(info.permission)}
-                                onChange={() => toggleScope(info.permission)}
-                              />
-                              <label htmlFor={checkboxId} className="min-w-0 flex-1 cursor-pointer">
-                                <span className="block font-mono text-[11px] font-medium text-slate-900">
-                                  {info.permission}
-                                </span>
-                                <span className="block text-[11px] text-slate-500">
-                                  {info.description}
-                                </span>
-                              </label>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </fieldset>
-
-              <div className="flex items-center justify-end gap-2 border-t border-slate-200 pt-3">
-                <OutlinedButton
-                  type="button"
-                  onClick={() => {
-                    setEditorMode(null);
-                    setEditingApp(null);
-                    setFormError(null);
-                  }}
-                >
-                  Cancel
-                </OutlinedButton>
-                <ActionButton
-                  type="submit"
-                  pending={createApp.isPending || updateApp.isPending}
-                  pendingAriaLabel={
-                    editorMode === 'create'
-                      ? 'Creating OAuth2 application…'
-                      : 'Saving OAuth2 application…'
-                  }
-                >
-                  {editorMode === 'create' ? 'Create Application' : 'Save Changes'}
-                </ActionButton>
-              </div>
-            </form>
+            <button
+              type="button"
+              aria-label="Close application form"
+              disabled={isEditorPending}
+              onClick={closeEditorModal}
+              className="rounded p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
           </div>
-        </div>
-      )}
+        }
+        formProps={{
+          noValidate: true,
+          onSubmit: (e) => void handleSubmitEditor(e),
+        }}
+        bodyClassName="space-y-4 px-5 py-4"
+        footer={
+          <div className="flex items-center justify-end gap-2 border-t border-slate-200 px-5 py-3.5">
+            <OutlinedButton type="button" disabled={isEditorPending} onClick={closeEditorModal}>
+              Cancel
+            </OutlinedButton>
+            <ActionButton
+              type="submit"
+              pending={isEditorPending}
+              pendingAriaLabel={
+                editorMode === 'create'
+                  ? 'Creating OAuth2 application…'
+                  : 'Saving OAuth2 application…'
+              }
+            >
+              {editorMode === 'create' ? 'Create Application' : 'Save Changes'}
+            </ActionButton>
+          </div>
+        }
+      >
+        {formError && <InlineErrorAlert error={formError} />}
+
+        <FormField label="Application name" id="oauth-app-name" error={fieldErrors.name}>
+          {(controlProps) => (
+            <TextInput
+              {...controlProps}
+              ref={nameInputRef}
+              value={formName}
+              onChange={(e) => {
+                setFormName(e.target.value);
+                if (fieldErrors.name) {
+                  setFieldErrors((prev) => ({ ...prev, name: undefined }));
+                }
+              }}
+              placeholder="e.g. github-actions-deploy"
+              maxLength={80}
+              required
+            />
+          )}
+        </FormField>
+
+        <FormField
+          label="Description"
+          id="oauth-app-description"
+          hint="Optional note explaining which service or CI job uses this application."
+        >
+          {(controlProps) => (
+            <TextInput
+              {...controlProps}
+              value={formDescription}
+              onChange={(e) => setFormDescription(e.target.value)}
+              placeholder="Automated deployment workflow"
+              maxLength={240}
+            />
+          )}
+        </FormField>
+
+        <FormField
+          label="Access token TTL (minutes)"
+          id="oauth-app-ttl"
+          hint="Short-lived ML-DSA-65 bearer tokens minted by /oauth/token (5–60 minutes)."
+          error={fieldErrors.ttl}
+        >
+          {(controlProps) => (
+            <TextInput
+              {...controlProps}
+              ref={ttlInputRef}
+              type="number"
+              min={MIN_TTL_MINUTES}
+              max={MAX_TTL_MINUTES}
+              value={formTtl}
+              onChange={(e) => {
+                setFormTtl(e.target.value);
+                if (fieldErrors.ttl) {
+                  setFieldErrors((prev) => ({ ...prev, ttl: undefined }));
+                }
+              }}
+              className="w-32"
+              required
+            />
+          )}
+        </FormField>
+
+        <CheckboxGroup
+          ref={scopesGroupRef}
+          legend={`Permission scopes (${formScopes.length} selected)`}
+          legendClassName="px-1 text-xs font-semibold text-slate-800"
+          error={fieldErrors.scopes}
+          errorId={scopesErrorId}
+          className={`space-y-3 rounded-lg border p-3 ${
+            fieldErrors.scopes ? 'border-rose-600' : 'border-slate-200'
+          }`}
+        >
+          <ScrollableRegion
+            axis="y"
+            ariaLabel="Permission scopes"
+            className="max-h-56 space-y-3 pr-1"
+          >
+            {groupedDelegablePermissions.map(([groupName, groupPerms]) => (
+              <div key={groupName} className="space-y-1.5">
+                <div className="text-[11px] font-semibold tracking-wider text-slate-500 uppercase">
+                  {groupName}
+                </div>
+                <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                  {groupPerms.map((info) => {
+                    const checkboxId = `oauth-scope-${info.permission.replace(/[^a-z0-9]/gi, '-')}`;
+                    return (
+                      <div
+                        key={info.permission}
+                        className="flex items-start gap-2 rounded-md border border-slate-200 px-2.5 py-1.5 text-xs hover:bg-slate-50"
+                      >
+                        <Checkbox
+                          id={checkboxId}
+                          checked={formScopes.includes(info.permission)}
+                          onChange={() => toggleScope(info.permission)}
+                        />
+                        <label htmlFor={checkboxId} className="min-w-0 flex-1 cursor-pointer">
+                          <span className="block font-mono text-[11px] font-medium text-slate-900">
+                            {info.permission}
+                          </span>
+                          <span className="block text-[11px] text-slate-500">
+                            {info.description}
+                          </span>
+                        </label>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+          </ScrollableRegion>
+        </CheckboxGroup>
+      </ModalDialog>
 
       {/* Rotate Secret Modal */}
-      {rotatingApp && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4">
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby={rotateTitleId}
-            className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-5 shadow-xl"
-          >
-            <div className="flex items-start justify-between gap-3 border-b border-slate-200 pb-3">
-              <div className="flex items-center gap-2">
-                <RefreshCw className="h-4 w-4 text-slate-700" aria-hidden="true" />
-                <h3 id={rotateTitleId} className="text-base font-semibold text-slate-900">
-                  Rotate client secret
-                </h3>
-              </div>
-              <button
-                type="button"
-                aria-label="Close rotate secret dialog"
-                onClick={() => setRotatingApp(null)}
-                className="rounded p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
-              >
-                <X className="h-4 w-4" aria-hidden="true" />
-              </button>
+      <ModalDialog
+        open={rotatingApp !== null}
+        onClose={closeRotateModal}
+        labelledBy={rotateTitleId}
+        initialFocusRef={rotateOverlapSelectRef}
+        preventClose={rotateSecret.isPending}
+        className="w-full max-w-md rounded-xl border border-slate-200 bg-white shadow-xl"
+        header={
+          <div className="flex items-start justify-between gap-3 border-b border-slate-200 px-5 py-4">
+            <div className="flex items-center gap-2">
+              <RefreshCw className="h-4 w-4 text-slate-700" aria-hidden="true" />
+              <h3 id={rotateTitleId} className="text-base font-semibold text-slate-900">
+                Rotate client secret
+              </h3>
             </div>
-
-            <form onSubmit={(e) => void handleConfirmRotate(e)} className="mt-4 space-y-4">
-              {rotateError && <InlineErrorAlert error={rotateError} />}
-
-              <p className="text-xs text-slate-600">
-                Generate a new client secret for{' '}
-                <span className="font-mono font-semibold text-slate-900">{rotatingApp.name}</span>.
-                Choose an overlap window for zero-downtime secret rollouts, or select{' '}
-                <span className="font-semibold">0 minutes</span> to invalidate the current secret
-                immediately.
-              </p>
-
-              <FormField label="Overlap window" id="oauth-rotate-overlap">
-                {(controlProps) => (
-                  <Select
-                    {...controlProps}
-                    value={String(overlapMinutes)}
-                    onChange={(e) => setOverlapMinutes(Number.parseInt(e.target.value, 10))}
-                  >
-                    {OVERLAP_PRESETS.map((mins) => (
-                      <option key={mins} value={String(mins)}>
-                        {mins === 0 ? '0 minutes (invalidate immediately)' : `${mins} minutes`}
-                      </option>
-                    ))}
-                  </Select>
-                )}
-              </FormField>
-
-              <div className="flex items-center justify-end gap-2 border-t border-slate-200 pt-3">
-                <OutlinedButton type="button" onClick={() => setRotatingApp(null)}>
-                  Cancel
-                </OutlinedButton>
-                <ActionButton
-                  type="submit"
-                  pending={rotateSecret.isPending}
-                  pendingAriaLabel="Rotating client secret…"
-                >
-                  Rotate secret
-                </ActionButton>
-              </div>
-            </form>
+            <button
+              type="button"
+              aria-label="Close rotate secret dialog"
+              disabled={rotateSecret.isPending}
+              onClick={closeRotateModal}
+              className="rounded p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
           </div>
-        </div>
-      )}
+        }
+        formProps={{
+          onSubmit: (e) => void handleConfirmRotate(e),
+        }}
+        bodyClassName="space-y-4 px-5 py-4"
+        footer={
+          <div className="flex items-center justify-end gap-2 border-t border-slate-200 px-5 py-3.5">
+            <OutlinedButton
+              type="button"
+              disabled={rotateSecret.isPending}
+              onClick={closeRotateModal}
+            >
+              Cancel
+            </OutlinedButton>
+            <ActionButton
+              type="submit"
+              pending={rotateSecret.isPending}
+              pendingAriaLabel="Rotating client secret…"
+            >
+              Rotate secret
+            </ActionButton>
+          </div>
+        }
+      >
+        {rotateError && <InlineErrorAlert error={rotateError} />}
+
+        <p className="text-xs text-slate-600">
+          Generate a new client secret for{' '}
+          <span className="font-mono font-semibold text-slate-900">{rotatingApp?.name}</span>.
+          Choose an overlap window for zero-downtime secret rollouts, or select{' '}
+          <span className="font-semibold">0 minutes</span> to invalidate the current secret
+          immediately.
+        </p>
+
+        <FormField label="Overlap window" id="oauth-rotate-overlap">
+          {(controlProps) => (
+            <Select
+              {...controlProps}
+              ref={rotateOverlapSelectRef}
+              value={String(overlapMinutes)}
+              onChange={(e) => setOverlapMinutes(Number.parseInt(e.target.value, 10))}
+            >
+              {OVERLAP_PRESETS.map((mins) => (
+                <option key={mins} value={String(mins)}>
+                  {mins === 0 ? '0 minutes (invalidate immediately)' : `${mins} minutes`}
+                </option>
+              ))}
+            </Select>
+          )}
+        </FormField>
+      </ModalDialog>
 
       {/* Revoke Confirmation Modal */}
-      {revokingApp && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4">
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby={revokeTitleId}
-            className="w-full max-w-md rounded-xl border border-rose-200 bg-white p-5 shadow-xl"
-          >
-            <div className="flex items-start justify-between gap-3 border-b border-slate-200 pb-3">
-              <div className="flex items-center gap-2 text-rose-800">
-                <ShieldExclamationPoint className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <h3 id={revokeTitleId} className="text-base font-semibold">
-                  Revoke OAuth2 application
-                </h3>
-              </div>
-              <button
-                type="button"
-                aria-label="Close revoke dialog"
-                onClick={() => setRevokingApp(null)}
-                className="rounded p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
-              >
-                <X className="h-4 w-4" aria-hidden="true" />
-              </button>
+      <ModalDialog
+        open={revokingApp !== null}
+        onClose={closeRevokeModal}
+        labelledBy={revokeTitleId}
+        initialFocusRef={revokeCancelButtonRef}
+        returnFocusRef={createButtonRef}
+        restoreFocusRef={revokeRestoreFocusRef}
+        preventClose={revokeApp.isPending}
+        className="w-full max-w-md rounded-xl border border-rose-200 bg-white shadow-xl"
+        header={
+          <div className="flex items-start justify-between gap-3 border-b border-slate-200 px-5 py-4">
+            <div className="flex items-center gap-2 text-rose-800">
+              <ShieldExclamationPoint className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <h3 id={revokeTitleId} className="text-base font-semibold">
+                Revoke OAuth2 application
+              </h3>
             </div>
-
-            <div className="mt-4 space-y-4">
-              {revokeError && <InlineErrorAlert error={revokeError} />}
-              <p className="text-xs text-slate-600">
-                Revoking{' '}
-                <span className="font-mono font-semibold text-slate-900">{revokingApp.name}</span> (
-                <span className="font-mono">{revokingApp.client_id}</span>) will immediately
-                invalidate its client credentials and revoke all active bearer tokens minted by this
-                application. This action cannot be undone.
-              </p>
-
-              <div className="flex items-center justify-end gap-2 border-t border-slate-200 pt-3">
-                <OutlinedButton type="button" onClick={() => setRevokingApp(null)}>
-                  Cancel
-                </OutlinedButton>
-                <ActionButton
-                  type="button"
-                  onClick={() => void handleConfirmRevoke()}
-                  pending={revokeApp.isPending}
-                  pendingAriaLabel="Revoking OAuth2 application…"
-                  className="bg-rose-700 text-white hover:bg-rose-800"
-                >
-                  Revoke application
-                </ActionButton>
-              </div>
-            </div>
+            <button
+              type="button"
+              aria-label="Close revoke dialog"
+              disabled={revokeApp.isPending}
+              onClick={closeRevokeModal}
+              className="rounded p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
           </div>
-        </div>
-      )}
+        }
+        bodyClassName="space-y-4 px-5 py-4"
+        footer={
+          <div className="flex items-center justify-end gap-2 border-t border-slate-200 px-5 py-3.5">
+            <OutlinedButton
+              ref={revokeCancelButtonRef}
+              type="button"
+              disabled={revokeApp.isPending}
+              onClick={closeRevokeModal}
+            >
+              Cancel
+            </OutlinedButton>
+            <ActionButton
+              type="button"
+              onClick={() => void handleConfirmRevoke()}
+              pending={revokeApp.isPending}
+              pendingAriaLabel="Revoking OAuth2 application…"
+              className="bg-rose-700 text-white hover:bg-rose-800"
+            >
+              Revoke application
+            </ActionButton>
+          </div>
+        }
+      >
+        {revokeError && <InlineErrorAlert error={revokeError} />}
+        <p className="text-xs text-slate-600">
+          Revoking{' '}
+          <span className="font-mono font-semibold text-slate-900">{revokingApp?.name}</span> (
+          <span className="font-mono">{revokingApp?.client_id}</span>) will immediately invalidate
+          its client credentials and revoke all active bearer tokens minted by this application.
+          This action cannot be undone.
+        </p>
+      </ModalDialog>
     </div>
   );
 }

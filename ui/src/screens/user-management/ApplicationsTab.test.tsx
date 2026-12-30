@@ -1,6 +1,8 @@
-import { screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { http, HttpResponse } from 'msw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { server } from '../../mocks/server';
 import { renderAppAs } from '../../test/renderApp';
 
 async function openApplicationsTab(user: ReturnType<typeof userEvent.setup>) {
@@ -102,7 +104,8 @@ describe('ApplicationsTab in Users & Access', () => {
 
     await openApplicationsTab(user);
 
-    await user.click(screen.getByRole('button', { name: /create application/i }));
+    const createButton = screen.getByRole('button', { name: /create application/i });
+    await user.click(createButton);
     const dialog = await screen.findByRole('dialog', { name: /create oauth2 application/i });
 
     // Privileged identity scopes must never be offered.
@@ -148,11 +151,14 @@ describe('ApplicationsTab in Users & Access', () => {
       expect(screen.getByRole('alert')).toHaveTextContent(/failed to copy client id/i);
     });
 
-    // Dismissing hides the one-time secret banner.
+    // Dismissing hides the one-time secret banner and restores focus to Create Application.
     await user.click(within(banner).getByRole('button', { name: /dismiss credential banner/i }));
     expect(
       screen.queryByRole('region', { name: /one-time client secret reveal/i }),
     ).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(createButton).toHaveFocus();
+    });
   });
 
   it('rotates secret with overlap window, edits application, and revokes application', async () => {
@@ -182,7 +188,8 @@ describe('ApplicationsTab in Users & Access', () => {
       expect(screen.getByText('30 min')).toBeInTheDocument();
     });
 
-    // Revoke application
+    // Revoke application (while its credential reveal banner is visible)
+    const createButton = screen.getByRole('button', { name: /create application/i });
     await user.click(screen.getByRole('button', { name: /revoke.*airflow-nightly-sync/i }));
     const revokeDialog = await screen.findByRole('dialog', {
       name: /revoke oauth2 application/i,
@@ -194,5 +201,211 @@ describe('ApplicationsTab in Users & Access', () => {
         screen.queryByRole('button', { name: /rotate secret.*airflow-nightly-sync/i }),
       ).not.toBeInTheDocument();
     });
+    expect(
+      screen.queryByRole('region', { name: /one-time client secret reveal/i }),
+    ).not.toBeInTheDocument();
+    expect(createButton).toHaveFocus();
+  });
+
+  it('sets initial focus, traps Tab cycling, and restores focus on Escape across all three modals', async () => {
+    const user = userEvent.setup();
+    await openApplicationsTab(user);
+
+    // 1. Create / Edit modal
+    const createButton = screen.getByRole('button', { name: /create application/i });
+    createButton.focus();
+    await user.click(createButton);
+    const createDialog = await screen.findByRole('dialog', { name: /create oauth2 application/i });
+    expect(within(createDialog).getByLabelText(/application name/i)).toHaveFocus();
+
+    // ScrollableRegion exists for both modal body and permission scopes list.
+    const modalBodyRegion = within(createDialog).getByRole('region', {
+      name: /create oauth2 application/i,
+    });
+    expect(modalBodyRegion).toHaveAttribute('tabindex', '0');
+    const scopesRegion = within(createDialog).getByRole('region', {
+      name: /permission scopes/i,
+    });
+    expect(scopesRegion).toHaveAttribute('tabindex', '0');
+
+    // Escape closes Create modal and restores focus to Create Application button.
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('dialog', { name: /create oauth2 application/i }),
+    ).not.toBeInTheDocument();
+    expect(createButton).toHaveFocus();
+
+    // 2. Rotate Secret modal
+    const rotateTrigger = screen.getByRole('button', {
+      name: /rotate secret.*github-actions-deploy/i,
+    });
+    rotateTrigger.focus();
+    await user.click(rotateTrigger);
+    const rotateDialog = await screen.findByRole('dialog', { name: /rotate client secret/i });
+    expect(within(rotateDialog).getByLabelText(/overlap window/i)).toHaveFocus();
+
+    // Tab trap cycles within Rotate Secret modal without escaping to the background page.
+    const closeBtn = within(rotateDialog).getByRole('button', {
+      name: /close rotate secret dialog/i,
+    });
+    const submitBtn = within(rotateDialog).getByRole('button', { name: /^rotate secret$/i });
+    submitBtn.focus();
+    await user.tab();
+    expect(closeBtn).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(submitBtn).toHaveFocus();
+
+    // Escape closes Rotate modal and restores focus to the row's Rotate secret trigger.
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog', { name: /rotate client secret/i })).not.toBeInTheDocument();
+    expect(rotateTrigger).toHaveFocus();
+
+    // 3. Revoke Confirmation modal
+    const revokeTrigger = screen.getByRole('button', {
+      name: /revoke.*github-actions-deploy/i,
+    });
+    revokeTrigger.focus();
+    await user.click(revokeTrigger);
+    const revokeDialog = await screen.findByRole('dialog', {
+      name: /revoke oauth2 application/i,
+    });
+    expect(within(revokeDialog).getByRole('button', { name: /^cancel$/i })).toHaveFocus();
+
+    // Escape closes Revoke modal and restores focus to the row's Revoke trigger.
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('dialog', { name: /revoke oauth2 application/i }),
+    ).not.toBeInTheDocument();
+    expect(revokeTrigger).toHaveFocus();
+  });
+
+  it('prevents Escape, backdrop click, close button, and Cancel while a mutation is pending', async () => {
+    let resolveRotate!: () => void;
+    const pendingRotate = new Promise<void>((resolve) => {
+      resolveRotate = resolve;
+    });
+
+    server.use(
+      http.post('*/api/auth/applications/:id/rotate-secret', async () => {
+        await pendingRotate;
+        return HttpResponse.json({
+          application: {
+            id: 'app-1',
+            name: 'github-actions-deploy',
+            description: 'CI/CD runner',
+            client_id: 'unbak_app_9f4a2b7c1e8d',
+            scopes: ['pipelines:read', 'runs:execute'],
+            token_ttl_minutes: 15,
+            status: 'active',
+            created_at: '2026-03-01T10:00:00Z',
+            updated_at: '2026-03-01T10:00:00Z',
+            last_used_at: null,
+            previous_secret_expires_at: '2026-04-01T10:15:00Z',
+          },
+          client_secret: 'unbak_sec_test_pending_lock',
+          previous_secret_expires_at: '2026-04-01T10:15:00Z',
+        });
+      }),
+    );
+
+    const user = userEvent.setup();
+    await openApplicationsTab(user);
+
+    await user.click(screen.getByRole('button', { name: /rotate secret.*github-actions-deploy/i }));
+    const rotateDialog = await screen.findByRole('dialog', { name: /rotate client secret/i });
+    await user.click(within(rotateDialog).getByRole('button', { name: /^rotate secret$/i }));
+
+    // While pending, close X and Cancel are disabled, and Escape / backdrop click do not close.
+    await waitFor(() => {
+      expect(
+        within(rotateDialog).getByRole('button', { name: /close rotate secret dialog/i }),
+      ).toBeDisabled();
+      expect(within(rotateDialog).getByRole('button', { name: /^cancel$/i })).toBeDisabled();
+    });
+
+    await user.keyboard('{Escape}');
+    const backdrop = rotateDialog.parentElement;
+    expect(backdrop).not.toBeNull();
+    fireEvent.mouseDown(backdrop!);
+    expect(screen.getByRole('dialog', { name: /rotate client secret/i })).toBeInTheDocument();
+
+    resolveRotate();
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('dialog', { name: /rotate client secret/i }),
+      ).not.toBeInTheDocument();
+    });
+  });
+
+  it('links per-field validation errors via aria-invalid and aria-describedby and focuses the first invalid control', async () => {
+    const user = userEvent.setup();
+    await openApplicationsTab(user);
+
+    await user.click(screen.getByRole('button', { name: /create application/i }));
+    const dialog = await screen.findByRole('dialog', { name: /create oauth2 application/i });
+
+    const nameInput = within(dialog).getByLabelText(/application name/i);
+    const ttlInput = within(dialog).getByLabelText(/access token ttl/i);
+    const scopesFieldset = within(dialog).getByRole('group', { name: /permission scopes/i });
+    const [firstScopeCheckbox] = within(scopesFieldset).getAllByRole('checkbox');
+    if (!firstScopeCheckbox) {
+      throw new Error('Expected at least one scope checkbox');
+    }
+    const submitBtn = within(dialog).getByRole('button', { name: /^create application$/i });
+
+    // Set invalid TTL and leave name & scopes empty, then submit.
+    await user.clear(ttlInput);
+    await user.type(ttlInput, '2');
+    await user.click(submitBtn);
+
+    // Name error is linked and name input receives focus first.
+    expect(nameInput).toHaveFocus();
+    expect(nameInput).toHaveAttribute('aria-invalid', 'true');
+    const nameError = within(dialog).getByText(/application name is required\./i);
+    expect(nameError.closest('[role="alert"]')).toHaveAttribute('id', 'oauth-app-name-error');
+    expect(nameInput).toHaveAttribute('aria-describedby', 'oauth-app-name-error');
+
+    // TTL error is linked alongside its hint in aria-describedby.
+    expect(ttlInput).toHaveAttribute('aria-invalid', 'true');
+    const ttlError = within(dialog).getByText(/token ttl must be between 5 and 60 minutes\./i);
+    expect(ttlError.closest('[role="alert"]')).toHaveAttribute('id', 'oauth-app-ttl-error');
+    expect(ttlInput.getAttribute('aria-describedby')).toContain('oauth-app-ttl-error');
+    expect(ttlInput.getAttribute('aria-describedby')).toContain('oauth-app-ttl-hint');
+
+    // Scopes error is linked on the fieldset and propagated to enabled checkboxes.
+    const scopesError = within(dialog).getByText(/select at least one permission scope\./i);
+    const scopesAlert = scopesError.closest('[role="alert"]');
+    expect(scopesAlert).not.toBeNull();
+    const scopesErrorId = scopesAlert!.getAttribute('id');
+    expect(scopesErrorId).toBeTruthy();
+    expect(scopesFieldset).toHaveAttribute('aria-describedby', scopesErrorId);
+    expect(firstScopeCheckbox).toHaveAttribute('aria-invalid', 'true');
+    expect(firstScopeCheckbox.getAttribute('aria-describedby')).toContain(scopesErrorId!);
+
+    // Editing name clears the name error; resubmitting focuses TTL next.
+    await user.type(nameInput, 'valid-app');
+    expect(nameInput).not.toHaveAttribute('aria-invalid');
+    expect(within(dialog).queryByText(/application name is required\./i)).not.toBeInTheDocument();
+
+    await user.click(submitBtn);
+    expect(ttlInput).toHaveFocus();
+
+    // Fixing TTL clears the TTL error; resubmitting focuses the first scope checkbox.
+    await user.clear(ttlInput);
+    await user.type(ttlInput, '15');
+    expect(ttlInput).not.toHaveAttribute('aria-invalid');
+    expect(
+      within(dialog).queryByText(/token ttl must be between 5 and 60 minutes\./i),
+    ).not.toBeInTheDocument();
+
+    await user.click(submitBtn);
+    expect(firstScopeCheckbox).toHaveFocus();
+
+    // Selecting a scope clears the scopes error.
+    await user.click(firstScopeCheckbox);
+    expect(firstScopeCheckbox).not.toHaveAttribute('aria-invalid');
+    expect(
+      within(dialog).queryByText(/select at least one permission scope\./i),
+    ).not.toBeInTheDocument();
   });
 });

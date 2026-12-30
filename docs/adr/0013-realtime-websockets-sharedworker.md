@@ -26,7 +26,7 @@ Without real-time server push:
   - `pqc_keys_rotated` / `worker_fleet_updated`: all authenticated users (so every client refreshes its `ML-KEM-768` / `ML-DSA-65` public key cache and worker fleet liveness status immediately, matching `/api/system/status`).
   - `sample_unmasked`: only holders of `audit:read` or `samples:unmask`.
   - `key_created` / `key_updated` / `key_deleted` / `key_rotated`: only holders of `keys:read`, `keys:manage`, or `audit:read`.
-  - `user_*` / `role_*`: only holders of `users:manage`, `roles:manage`, or `audit:read`.
+  - `user_*` / `role_*` / `group_*` (`group_created`, `group_updated`, `group_deleted`): only holders of `users:manage`, `roles:manage`, or `audit:read`.
   - `notification_*` (`notification_channel_created` / `notification_channel_updated` / `notification_channel_deleted` / `notification_delivery_recorded`): only holders of `notifications:manage`.
   - Governance & catalog events: holders of `catalog:read`.
 - **Live profile expansion, expiry enforcement & instant session revocation:** Subscribers re-validate their bearer token and effective permissions against `MetadataStore` whenever (a) an auth-affecting event targets the subscriber (`affected_user_ids` matches or is a role-wide broadcast), (b) the subscriber lags (`RecvError::Lagged`, before emitting `Resync`), (c) a client sends `Ping` (before emitting `Pong`), or (d) the periodic `DEFAULT_WS_AUTH_RECHECK_INTERVAL` (`60 s`) timer ticks:

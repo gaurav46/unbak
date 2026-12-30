@@ -5,15 +5,18 @@ ClickHouse destination connector for unbak implementing [`unbak_core::Sink`] and
 
 ## Purpose
 
-- **`ClickHouseTypeMapper` (`type_mapper.rs`):** maps all 19 canonical `LogicalType` variants into
+- **`ClickHouseTypeMapper` (`type_mapper.rs`):** maps all 20 canonical `LogicalType` variants into
   ClickHouse DDL types (`Bool`, `Int8..64`, `UInt8`, `Float32/64`, `Decimal(P, S)`, `String`,
-  `FixedString(N)`, `Date32`, `DateTime64(6/9, 'UTC')`, `UUID`, and `Nullable(...)`), validates and
-  backtick-quotes SQL identifiers, and generates `MergeTree()` (`WriteMode::Raw`) and
-  `ReplacingMergeTree(_version)` (with nullable non-PK columns and `_version UInt64 DEFAULT 0` for
-  both `WriteMode::Lake` and `WriteMode::Incremental`) table DDL.
+  `FixedString(N)`, `Date32`, `DateTime64(6/9, 'UTC')`, `UUID`, `Nullable(...)`, and
+  `Array(Nullable(...))` for 1D `LogicalType::List` without an outer `Nullable(...)` wrapper, since
+  ClickHouse forbids `Nullable(Array(...))`), validates and backtick-quotes SQL identifiers, and
+  generates `MergeTree()` (`WriteMode::Raw`) and `ReplacingMergeTree(_version)` (with nullable
+  non-PK columns and `_version UInt64 DEFAULT 0` for both `WriteMode::Lake` and
+  `WriteMode::Incremental`) table DDL.
 - **Native Binary Encoder (`native.rs`):** pure-Rust encoder from Arrow `RecordBatch` to ClickHouse
   `FORMAT Native` wire blocks, including LEB128 varints, exact ClickHouse `Decimal32/64/128` byte
-  widths, and ClickHouse two-half little-endian `UUID` layout.
+  widths, ClickHouse two-half little-endian `UUID` layout, and Arrow `ListArray` encoding for 1D
+  `Array(Nullable(...))` columns.
 - **Stage-and-Swap / Incremental Sink (`sink.rs`):** `ClickHouseSink` stages writes into
   `<db>.__unbak_stage_<run_id>_<table>`, offloads Native block preparation and encoding onto
   `tokio::task::spawn_blocking` while caching validated per-schema column metadata across batches

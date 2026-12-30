@@ -285,6 +285,85 @@ describe('ESLint button primitive guardrails', () => {
 
     expect(violations).toEqual([]);
   });
+
+  it('rejects raw <button> elements pairing disabled with title outside FormControls.tsx and exempt legacy files', async () => {
+    const violations = await lintSnippet(
+      `
+      export function BadRawDisabledTitleButton({ blocked }: { blocked: boolean }) {
+        return (
+          <button type="button" disabled={blocked} title={blocked ? 'Limit reached' : undefined}>
+            Manual path
+          </button>
+        );
+      }
+    `,
+      'src/components/JsonDocumentViewModal.tsx',
+    );
+
+    expect(violations).toHaveLength(1);
+    expect(violations[0]?.message).toContain('disabledReason');
+
+    const allowedInFormControls = await lintSnippet(
+      `
+      export function PrimitiveSoftDisabledButton({ disabled, title }: { disabled: boolean; title?: string }) {
+        return (
+          <button type="button" disabled={disabled} title={title}>
+            Action
+          </button>
+        );
+      }
+    `,
+      'src/components/FormControls.tsx',
+    );
+
+    expect(allowedInFormControls).toEqual([]);
+  });
+
+  it('rejects manual border-rose-600 on TextInput, Select, and TextArea without invalid, aria-invalid, or spread props', async () => {
+    const violations = await lintSnippet(
+      `
+      import { Select, TextArea, TextInput } from './FormControls';
+
+      export function BadManualErrorBorders({ ok }: { ok: boolean }) {
+        return (
+          <div>
+            <TextInput className={\`w-full \${ok ? '' : 'border-rose-600'}\`} />
+            <Select className="w-full border-rose-600" />
+            <TextArea className={\`w-full border-rose-600 \${ok ? '' : 'font-mono'}\`} />
+          </div>
+        );
+      }
+    `,
+      'src/components/WorkerZoneSelector.tsx',
+    );
+
+    expect(violations).toHaveLength(3);
+    for (const v of violations) {
+      expect(v.message).toContain('border-rose-600');
+      expect(v.message).toContain('FormField');
+    }
+
+    const allowedViolations = await lintSnippet(
+      `
+      import { FormField, Select, TextArea, TextInput } from './FormControls';
+
+      export function GoodFormControls({ ok }: { ok: boolean }) {
+        return (
+          <div>
+            <FormField label="Zone" error={ok ? null : 'Invalid'}>
+              {(controlProps) => <TextInput {...controlProps} className="w-full border-rose-600" />}
+            </FormField>
+            <Select aria-invalid={!ok} className={ok ? '' : 'border-rose-600'} />
+            <TextArea invalid={!ok} className={ok ? '' : 'border-rose-600'} />
+          </div>
+        );
+      }
+    `,
+      'src/components/WorkerZoneSelector.tsx',
+    );
+
+    expect(allowedViolations).toEqual([]);
+  });
 });
 
 describe('ESLint legacy Lucide icon alias guardrails', () => {

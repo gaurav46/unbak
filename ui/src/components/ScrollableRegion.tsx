@@ -49,8 +49,9 @@ export type ScrollableRegionProps = ScrollableRegionBaseProps &
  * SC 2.4.7 (Focus Visible / C45, G195), SC 2.4.11 (Focus Not Obscured (Minimum) / C43), and
  * SC 1.4.10 (Reflow) for two-dimensional data tables and vertical feeds.
  *
- * Centralizes `tabIndex={0}`, `role="region"`, required accessible naming, optional CSS
- * `scroll-padding` offsets for sticky headers and columns, and the inset
+ * Centralizes `tabIndex={0}`, `role="region"`, required accessible naming, `relative` positioning
+ * (so `sr-only` and other absolutely positioned descendants stay contained inside the scroll
+ * container), optional CSS `scroll-padding` offsets for sticky headers and columns, and the inset
  * `focus-visible:outline-offset-[-2px]` ring so keyboard users can Tab into any overflowing
  * container and scroll with native browser arrow keys.
  */
@@ -83,7 +84,12 @@ export function ScrollableRegion({
       aria-label={ariaLabel}
       aria-labelledby={ariaLabelledBy}
       tabIndex={props.inert ? undefined : 0}
-      className={cx(AXIS_CLASSES[axis], 'focus-visible:outline-offset-[-2px]', className)}
+      className={cx(
+        'relative',
+        AXIS_CLASSES[axis],
+        'focus-visible:outline-offset-[-2px]',
+        className,
+      )}
       style={mergedStyle}
     >
       {children}

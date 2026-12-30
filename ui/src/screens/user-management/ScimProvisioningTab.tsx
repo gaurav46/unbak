@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { KeyRound, LinkHorizontal, Plus, RefreshCw, ShieldCheck, Trash, Users } from 'lucide-react';
 import { errorMessage } from '../../api/client';
 import {
@@ -20,10 +20,18 @@ import {
   Select,
   TextInput,
 } from '../../components/FormControls';
+import { InlineConfirmAction } from '../../components/InlineConfirmAction';
+import { InlineDisclosure } from '../../components/InlineDisclosure';
 import { LiveStatusRegion, LoadingStatus } from '../../components/LiveStatusRegion';
 import { QueryErrorBanner } from '../../components/QueryErrorBanner';
 import { ScrollableRegion } from '../../components/ScrollableRegion';
 import { formatRoleLabel } from '../../context/SessionContext';
+import { formatRowActionLabel } from '../../lib/format';
+
+interface SectionFeedback {
+  tone: 'success' | 'error';
+  text: string;
+}
 
 function formatShortTimestamp(iso: string | null | undefined): string {
   if (!iso) return 'Never';
@@ -58,10 +66,18 @@ export function ScimProvisioningTab() {
   const [tokenName, setTokenName] = useState('');
   const [tokenNameError, setTokenNameError] = useState<string | null>(null);
   const [revealedToken, setRevealedToken] = useState<CreateScimTokenResponse | null>(null);
-  const [copyError, setCopyError] = useState<string | null>(null);
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
-  const [mappingError, setMappingError] = useState<string | null>(null);
+  const [revokingTokenId, setRevokingTokenId] = useState<string | null>(null);
+  const [endpointFeedback, setEndpointFeedback] = useState<SectionFeedback | null>(null);
+  const [tokenFeedback, setTokenFeedback] = useState<SectionFeedback | null>(null);
+  const [mappingFeedback, setMappingFeedback] = useState<SectionFeedback | null>(null);
   const [updatingGroupId, setUpdatingGroupId] = useState<string | null>(null);
+
+  const endpointHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const copyBaseUrlBtnRef = useRef<HTMLButtonElement | null>(null);
+  const tokensHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const tokenStatusRef = useRef<HTMLDivElement | null>(null);
+  const groupsHeadingRef = useRef<HTMLHeadingElement | null>(null);
 
   const baseUrl = getScimBaseUrl();
   const tokens: ScimTokenSummary[] = tokensQuery.data ?? [];
@@ -70,6 +86,13 @@ export function ScimProvisioningTab() {
   const activity = activityQuery.data ?? [];
   const activeTokenCount = tokens.filter((t) => t.active).length;
 
+  const handleCreateFormOpenChange = (nextOpen: boolean) => {
+    setShowCreateForm(nextOpen);
+    setTokenNameError(null);
+    if (!nextOpen) {
+      setTokenName('');
+    }
+  };
   const handleCreateToken = (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = tokenName.trim();
@@ -93,22 +116,48 @@ export function ScimProvisioningTab() {
     );
   };
 
-  const handleRevokeToken = (tokenId: string) => {
-    revokeToken.mutate(tokenId, {
-      onSuccess: () => {
-        setConfirmRevokeId(null);
-      },
-    });
+  const handleRevokeToken = async (tok: ScimTokenSummary) => {
+    setTokenFeedback(null);
+    setRevokingTokenId(tok.id);
+    try {
+      await revokeToken.mutateAsync(tok.id);
+      setTokenFeedback({
+        tone: 'success',
+        text: `Revoked SCIM token "${tok.name}".`,
+      });
+      setConfirmRevokeId((prev) => (prev === tok.id ? null : prev));
+    } catch (err) {
+      setTokenFeedback({
+        tone: 'error',
+        text: errorMessage(err),
+      });
+      throw err;
+    } finally {
+      setRevokingTokenId((prev) => (prev === tok.id ? null : prev));
+    }
   };
 
-  const handleGroupMappingChange = (groupId: string, nextRole: string) => {
-    setMappingError(null);
-    setUpdatingGroupId(groupId);
+  const handleGroupMappingChange = (group: ScimGroupSummary, nextRole: string) => {
+    if (updatingGroupId === group.id) return;
+    setMappingFeedback(null);
+    setUpdatingGroupId(group.id);
     updateMapping.mutate(
-      { groupId, mapped_role: nextRole === '' ? null : nextRole },
+      { groupId: group.id, mapped_role: nextRole === '' ? null : nextRole },
       {
+        onSuccess: () => {
+          setMappingFeedback({
+            tone: 'success',
+            text:
+              nextRole === ''
+                ? `Cleared role mapping for "${group.display_name}" (defaults to Viewer).`
+                : `Mapped "${group.display_name}" to ${formatRoleLabel(nextRole)}.`,
+          });
+        },
         onError: (err) => {
-          setMappingError(errorMessage(err));
+          setMappingFeedback({
+            tone: 'error',
+            text: errorMessage(err),
+          });
         },
         onSettled: () => {
           setUpdatingGroupId(null);
@@ -119,7 +168,6 @@ export function ScimProvisioningTab() {
 
   return (
     <div className="space-y-6" data-testid="scim-provisioning-tab">
-      <LiveStatusRegion message={copyError} tone="error" className="sr-only" />
       {/* 1. SCIM 2.0 Endpoint */}
       <section
         aria-label="SCIM 2.0 Endpoint"
@@ -131,7 +179,14 @@ export function ScimProvisioningTab() {
               <LinkHorizontal className="h-4 w-4" aria-hidden="true" />
             </div>
             <div className="space-y-0.5">
-              <Heading level="section">SCIM 2.0 Endpoint</Heading>
+              <Heading
+                level="section"
+                ref={endpointHeadingRef}
+                tabIndex={-1}
+                className="focus-ring-visible"
+              >
+                SCIM 2.0 Endpoint
+              </Heading>
               <p className="text-xs text-slate-600">
                 Configure Okta, Microsoft Entra ID, or any RFC 7643/7644 identity provider with this
                 base URL and a SCIM bearer token below.
@@ -161,17 +216,29 @@ export function ScimProvisioningTab() {
             />
           </div>
           <CopyButton
+            ref={copyBaseUrlBtnRef}
             value={baseUrl}
             itemLabel="SCIM base URL"
             variant="outlined"
             size="sm"
             showIcon
             resetMs={2000}
-            onCopySuccess={() => setCopyError(null)}
-            onCopyError={setCopyError}
+            onCopySuccess={(message) => setEndpointFeedback({ tone: 'success', text: message })}
+            onCopyError={(message) => setEndpointFeedback({ tone: 'error', text: message })}
             className="shrink-0 h-9"
           />
         </div>
+
+        <LiveStatusRegion
+          message={endpointFeedback?.text ?? null}
+          tone={endpointFeedback?.tone ?? 'success'}
+          variant="compact"
+          onDismiss={() => setEndpointFeedback(null)}
+          returnFocusRef={copyBaseUrlBtnRef}
+          fallbackRef={endpointHeadingRef}
+          testId="scim-endpoint-status"
+          alertTestId="scim-endpoint-alert"
+        />
 
         <p className="text-xs text-slate-500">
           SCIM bearer tokens are hashed with SHA-256, strictly isolated to{' '}
@@ -187,129 +254,146 @@ export function ScimProvisioningTab() {
         aria-label="SCIM Bearer Tokens"
         className="rounded-xl border border-slate-200 bg-white p-5 space-y-4"
       >
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="flex items-start gap-3">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-indigo-50 text-indigo-700">
-              <KeyRound className="h-4 w-4" aria-hidden="true" />
-            </div>
-            <div className="space-y-0.5">
-              <Heading level="section">Bearer Tokens</Heading>
-              <p className="text-xs text-slate-600">
-                Keep two active tokens simultaneously for zero-downtime IdP credential rotation (
-                {activeTokenCount} active).
-              </p>
-            </div>
-          </div>
+        <InlineDisclosure
+          open={showCreateForm}
+          onOpenChange={handleCreateFormOpenChange}
+          fallbackFocusRef={tokensHeadingRef}
+        >
+          {({ open, triggerRef, triggerProps, panelProps, toggle }) => (
+            <>
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="flex items-start gap-3">
+                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-indigo-50 text-indigo-700">
+                    <KeyRound className="h-4 w-4" aria-hidden="true" />
+                  </div>
+                  <div className="space-y-0.5">
+                    <Heading
+                      level="section"
+                      ref={tokensHeadingRef}
+                      tabIndex={-1}
+                      className="focus-ring-visible"
+                    >
+                      Bearer Tokens
+                    </Heading>
+                    <p className="text-xs text-slate-600">
+                      Keep two active tokens simultaneously for zero-downtime IdP credential
+                      rotation ({activeTokenCount} active).
+                    </p>
+                  </div>
+                </div>
 
-          {!showCreateForm && (
-            <ActionButton
-              type="button"
-              tone="primary"
-              size="sm"
-              icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
-              onClick={() => {
-                setShowCreateForm(true);
-                setTokenNameError(null);
-              }}
-            >
-              Generate Token
-            </ActionButton>
-          )}
-        </div>
-
-        {showCreateForm && (
-          <form
-            onSubmit={handleCreateToken}
-            className="rounded-lg border border-indigo-200 bg-indigo-50/40 p-4 space-y-3"
-          >
-            <FormField
-              id="scim-token-name"
-              label="Token name"
-              hint="Choose a label identifying your IdP integration (e.g., Okta Production or Entra Rotation)."
-              error={tokenNameError ?? undefined}
-            >
-              {(controlProps) => (
-                <TextInput
-                  {...controlProps}
-                  type="text"
-                  maxLength={120}
-                  placeholder="e.g. IdP Production"
-                  value={tokenName}
-                  onChange={(e) => {
-                    setTokenName(e.target.value);
-                    if (tokenNameError) setTokenNameError(null);
+                <ActionButton
+                  {...triggerProps}
+                  type="button"
+                  tone="primary"
+                  size="sm"
+                  icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
+                  onClick={() => {
+                    toggle();
+                    setTokenNameError(null);
                   }}
-                  className="mt-1 w-full rounded-lg px-3 py-1.5 text-sm"
-                />
-              )}
-            </FormField>
-            <div className="flex items-center gap-2">
-              <ActionButton
-                type="submit"
-                tone="primary"
-                size="sm"
-                pending={createToken.isPending}
-                pendingLabel="Generating…"
-              >
-                Create SCIM Token
-              </ActionButton>
-              <OutlinedButton
-                type="button"
-                size="sm"
-                onClick={() => {
-                  setShowCreateForm(false);
-                  setTokenName('');
-                  setTokenNameError(null);
-                }}
-              >
-                Cancel
-              </OutlinedButton>
-            </div>
-          </form>
-        )}
+                >
+                  {open ? 'Close token form' : 'Generate Token'}
+                </ActionButton>
+              </div>
 
-        <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
-          {revealedToken
-            ? `SCIM token "${revealedToken.token.name}" generated. Copy it now; it will not be shown again.`
-            : null}
-        </div>
-        {revealedToken && (
-          <div
-            data-testid="scim-revealed-token-banner"
-            className="rounded-xl border border-emerald-300 bg-emerald-50 p-4 space-y-2.5"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <p className="text-xs font-semibold text-emerald-950">
-                SCIM token &ldquo;{revealedToken.token.name}&rdquo; generated — copy it now. It will
-                not be shown again.
-              </p>
-              <OutlinedButton
-                type="button"
-                size="sm"
-                onClick={() => setRevealedToken(null)}
-                className="text-xs"
+              {open && (
+                <div {...panelProps}>
+                  <form
+                    onSubmit={handleCreateToken}
+                    className="rounded-lg border border-indigo-200 bg-indigo-50/40 p-4 space-y-3"
+                  >
+                    <FormField
+                      id="scim-token-name"
+                      label="Token name"
+                      hint="Choose a label identifying your IdP integration (e.g., Okta Production or Entra Rotation)."
+                      error={tokenNameError ?? undefined}
+                    >
+                      {(controlProps) => (
+                        <TextInput
+                          {...controlProps}
+                          type="text"
+                          maxLength={120}
+                          placeholder="e.g. IdP Production"
+                          value={tokenName}
+                          onChange={(e) => {
+                            setTokenName(e.target.value);
+                            if (tokenNameError) setTokenNameError(null);
+                          }}
+                          className="mt-1 w-full rounded-lg px-3 py-1.5 text-sm"
+                        />
+                      )}
+                    </FormField>
+                    <div className="flex items-center gap-2">
+                      <ActionButton
+                        type="submit"
+                        tone="primary"
+                        size="sm"
+                        pending={createToken.isPending}
+                        pendingLabel="Generating…"
+                      >
+                        Create SCIM Token
+                      </ActionButton>
+                      <OutlinedButton
+                        type="button"
+                        size="sm"
+                        onClick={() => handleCreateFormOpenChange(false)}
+                      >
+                        Cancel
+                      </OutlinedButton>
+                    </div>
+                  </form>
+                </div>
+              )}
+
+              <LiveStatusRegion
+                message={
+                  revealedToken
+                    ? `SCIM token "${revealedToken.token.name}" generated — copy it now. It will not be shown again.`
+                    : null
+                }
+                tone="success"
+                bannerTestId="scim-revealed-token-banner"
+                onDismiss={() => setRevealedToken(null)}
+                returnFocusRef={triggerRef}
+                fallbackRef={tokensHeadingRef}
+                className="border-emerald-300"
               >
-                Dismiss
-              </OutlinedButton>
-            </div>
-            <div className="flex flex-col sm:flex-row sm:items-center gap-2">
-              <code className="flex-1 rounded-lg border border-emerald-200 bg-white px-3 py-2 font-mono text-xs text-slate-900 break-all">
-                {revealedToken.bearer_token}
-              </code>
-              <CopyButton
-                value={revealedToken.bearer_token}
-                itemLabel="SCIM bearer token"
-                variant="primary"
-                size="sm"
-                showIcon
-                resetMs={2000}
-                onCopySuccess={() => setCopyError(null)}
-                onCopyError={setCopyError}
-                className="shrink-0"
+                {revealedToken && (
+                  <div className="mt-2 flex flex-col sm:flex-row sm:items-center gap-2">
+                    <code className="flex-1 rounded-lg border border-emerald-200 bg-white px-3 py-2 font-mono text-xs text-slate-900 break-all">
+                      {revealedToken.bearer_token}
+                    </code>
+                    <CopyButton
+                      value={revealedToken.bearer_token}
+                      itemLabel="SCIM bearer token"
+                      variant="primary"
+                      size="sm"
+                      showIcon
+                      resetMs={2000}
+                      onCopySuccess={(message) =>
+                        setTokenFeedback({ tone: 'success', text: message })
+                      }
+                      onCopyError={(message) => setTokenFeedback({ tone: 'error', text: message })}
+                      className="shrink-0 whitespace-nowrap"
+                    />
+                  </div>
+                )}
+              </LiveStatusRegion>
+
+              <LiveStatusRegion
+                message={tokenFeedback?.text ?? null}
+                tone={tokenFeedback?.tone ?? 'success'}
+                onDismiss={() => setTokenFeedback(null)}
+                returnFocusRef={triggerRef}
+                fallbackRef={tokensHeadingRef}
+                statusRef={tokenStatusRef}
+                testId="scim-tokens-status"
+                alertTestId="scim-tokens-alert"
               />
-            </div>
-          </div>
-        )}
+            </>
+          )}
+        </InlineDisclosure>
 
         <LoadingStatus active={tokensQuery.isLoading} as="p" className="text-xs text-slate-600">
           Loading SCIM bearer tokens…
@@ -376,36 +460,27 @@ export function ScimProvisioningTab() {
                     </td>
                     <td className="px-3 py-2.5 text-right">
                       {tok.active ? (
-                        confirmRevokeId === tok.id ? (
-                          <div className="inline-flex items-center gap-1.5">
-                            <ActionButton
-                              type="button"
-                              tone="danger"
-                              size="sm"
-                              pending={revokeToken.isPending}
-                              onClick={() => handleRevokeToken(tok.id)}
-                            >
-                              Confirm revoke
-                            </ActionButton>
-                            <OutlinedButton
-                              type="button"
-                              size="sm"
-                              onClick={() => setConfirmRevokeId(null)}
-                            >
-                              Cancel
-                            </OutlinedButton>
-                          </div>
-                        ) : (
-                          <OutlinedButton
-                            type="button"
-                            size="sm"
-                            onClick={() => setConfirmRevokeId(tok.id)}
-                            className="inline-flex items-center gap-1 text-rose-700 hover:bg-rose-50"
-                          >
-                            <Trash className="h-3.5 w-3.5" aria-hidden="true" />
-                            Revoke
-                          </OutlinedButton>
-                        )
+                        <InlineConfirmAction
+                          confirming={confirmRevokeId === tok.id}
+                          onConfirmingChange={(next) =>
+                            setConfirmRevokeId((prev) =>
+                              next ? tok.id : prev === tok.id ? null : prev,
+                            )
+                          }
+                          triggerLabel="Revoke"
+                          triggerAriaLabel={formatRowActionLabel('Revoke', tok.name)}
+                          triggerIcon={<Trash className="h-3.5 w-3.5" aria-hidden="true" />}
+                          triggerDisabled={revokingTokenId !== null && revokingTokenId !== tok.id}
+                          confirmLabel="Confirm revoke"
+                          confirmAriaLabel={formatRowActionLabel('Confirm revoke', tok.name)}
+                          confirmPendingLabel="Revoking…"
+                          confirmPendingAriaLabel={formatRowActionLabel('Revoking…', tok.name)}
+                          cancelLabel="Cancel"
+                          confirmGroupLabel={`Confirm revoke token ${tok.name}`}
+                          pending={revokingTokenId === tok.id}
+                          onConfirm={() => handleRevokeToken(tok)}
+                          fallbackFocusRef={tokenStatusRef}
+                        />
                       ) : (
                         <span className="text-slate-400">
                           {tok.revoked_at ? `Revoked ${formatShortTimestamp(tok.revoked_at)}` : '—'}
@@ -431,7 +506,14 @@ export function ScimProvisioningTab() {
               <Users className="h-4 w-4" aria-hidden="true" />
             </div>
             <div className="space-y-0.5">
-              <Heading level="section">Synced IdP Groups</Heading>
+              <Heading
+                level="section"
+                ref={groupsHeadingRef}
+                tabIndex={-1}
+                className="focus-ring-visible"
+              >
+                Synced IdP Groups
+              </Heading>
               <p className="text-xs text-slate-600">
                 Map SCIM groups to unbak RBAC roles. Changes synchronize live to all group members
                 while preserving explicit per-user deny overrides.
@@ -443,14 +525,14 @@ export function ScimProvisioningTab() {
           </span>
         </div>
 
-        {mappingError && (
-          <div
-            role="alert"
-            className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-800"
-          >
-            {mappingError}
-          </div>
-        )}
+        <LiveStatusRegion
+          message={mappingFeedback?.text ?? null}
+          tone={mappingFeedback?.tone ?? 'success'}
+          onDismiss={() => setMappingFeedback(null)}
+          fallbackRef={groupsHeadingRef}
+          testId="scim-groups-status"
+          alertTestId="scim-groups-alert"
+        />
 
         <LoadingStatus active={groupsQuery.isLoading} as="p" className="text-xs text-slate-600">
           Loading synced SCIM groups…
@@ -490,38 +572,51 @@ export function ScimProvisioningTab() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 bg-white">
-                {groups.map((grp) => (
-                  <tr key={grp.id} className="hover:bg-slate-50/60">
-                    <td className="px-3 py-2.5">
-                      <div className="font-medium text-slate-900">{grp.display_name}</div>
-                      {grp.external_id && (
-                        <div className="font-mono text-[11px] text-slate-500">
-                          {grp.external_id}
-                        </div>
-                      )}
-                    </td>
-                    <td className="px-3 py-2.5 tabular-nums text-slate-700">{grp.member_count}</td>
-                    <td className="px-3 py-2.5">
-                      <Select
-                        aria-label={`Mapped unbak role for ${grp.display_name}`}
-                        value={grp.mapped_role ?? ''}
-                        disabled={updatingGroupId === grp.id}
-                        onChange={(e) => handleGroupMappingChange(grp.id, e.target.value)}
-                        className="rounded-lg px-2.5 py-1.5 text-xs min-w-44"
-                      >
-                        <option value="">Unmapped (viewer default)</option>
-                        {roles.map((r) => (
-                          <option key={r.name} value={r.name}>
-                            {formatRoleLabel(r.name)}
-                          </option>
-                        ))}
-                      </Select>
-                    </td>
-                    <td className="px-3 py-2.5 text-slate-600">
-                      {formatShortTimestamp(grp.updated_at)}
-                    </td>
-                  </tr>
-                ))}
+                {groups.map((grp) => {
+                  const isUpdatingGroup = updatingGroupId === grp.id;
+                  return (
+                    <tr key={grp.id} className="hover:bg-slate-50/60">
+                      <td className="px-3 py-2.5">
+                        <div className="font-medium text-slate-900">{grp.display_name}</div>
+                        {grp.external_id && (
+                          <div className="font-mono text-[11px] text-slate-500">
+                            {grp.external_id}
+                          </div>
+                        )}
+                      </td>
+                      <td className="px-3 py-2.5 tabular-nums text-slate-700">
+                        {grp.member_count}
+                      </td>
+                      <td className="px-3 py-2.5">
+                        <Select
+                          aria-label={`Mapped unbak role for ${grp.display_name}`}
+                          value={grp.mapped_role ?? ''}
+                          aria-disabled={isUpdatingGroup || undefined}
+                          aria-busy={isUpdatingGroup || undefined}
+                          onChange={(e) => {
+                            if (isUpdatingGroup) return;
+                            handleGroupMappingChange(grp, e.target.value);
+                          }}
+                          className={`rounded-lg px-2.5 py-1.5 text-xs min-w-44 ${
+                            isUpdatingGroup
+                              ? 'cursor-not-allowed bg-slate-100 text-slate-500 opacity-60'
+                              : ''
+                          }`}
+                        >
+                          <option value="">Unmapped (viewer default)</option>
+                          {roles.map((r) => (
+                            <option key={r.name} value={r.name}>
+                              {formatRoleLabel(r.name)}
+                            </option>
+                          ))}
+                        </Select>
+                      </td>
+                      <td className="px-3 py-2.5 text-slate-600">
+                        {formatShortTimestamp(grp.updated_at)}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </ScrollableRegion>
@@ -545,7 +640,7 @@ export function ScimProvisioningTab() {
             type="button"
             size="sm"
             onClick={() => void activityQuery.refetch()}
-            disabled={activityQuery.isFetching}
+            pending={activityQuery.isFetching}
             className="inline-flex items-center gap-1.5"
           >
             <RefreshCw
