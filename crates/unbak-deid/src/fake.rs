@@ -254,7 +254,7 @@ fn luhn_check_digit(digits: &[u8; 15]) -> u8 {
     for (idx, &d) in digits.iter().enumerate() {
         let mut val = u32::from(d);
         // For a 16-digit number (check digit at index 15), even indices (0, 2, ..., 14) are doubled.
-        if idx % 2 == 0 {
+        if idx.is_multiple_of(2) {
             val *= 2;
             if val > 9 {
                 val -= 9;

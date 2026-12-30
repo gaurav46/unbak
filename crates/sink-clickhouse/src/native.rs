@@ -3250,8 +3250,8 @@ mod tests {
         let patterns: [NullPattern; 5] = [
             ("zero_null", |_| false),
             ("all_null", |_| true),
-            ("sparse_null", |i| i % 29 == 0),
-            ("alternating_null", |i| i % 2 == 0),
+            ("sparse_null", |i| i.is_multiple_of(29)),
+            ("alternating_null", |i| i.is_multiple_of(2)),
             ("mixed_word_runs", |i| {
                 // Exercises all-zero 64-bit chunks, all-one 64-bit chunks, and mixed chunks.
                 if (64..128).contains(&i) {
@@ -3297,7 +3297,7 @@ mod tests {
         let base_len = 260usize;
         let base_vals: Vec<Option<i64>> = (0..base_len)
             .map(|i| {
-                let is_null = (64..132).contains(&i) || (i % 11 == 0) || (i % 17 == 5);
+                let is_null = (64..132).contains(&i) || i.is_multiple_of(11) || (i % 17 == 5);
                 if is_null {
                     None
                 } else {
@@ -3514,9 +3514,9 @@ mod tests {
             ("non_null", false, |_| false),
             ("nullable_zero_null", true, |_| false),
             ("nullable_all_null", true, |_| true),
-            ("nullable_sparse", true, |i| i % 11 == 0),
+            ("nullable_sparse", true, |i| i.is_multiple_of(11)),
             ("nullable_word_runs", true, |i| {
-                (64..128).contains(&i) || i % 3 == 0
+                (64..128).contains(&i) || i.is_multiple_of(3)
             }),
         ];
 
@@ -3560,7 +3560,7 @@ mod tests {
     fn bool_uuid_and_narrowed_decimal_match_scalar_reference_across_sliced_bit_offsets() {
         let base_non_null = build_bool_uuid_narrowed_decimal_batch(260, false, |_| false);
         let base_nullable = build_bool_uuid_narrowed_decimal_batch(260, true, |i| {
-            (64..132).contains(&i) || (i % 11 == 0) || (i % 17 == 5)
+            (64..132).contains(&i) || i.is_multiple_of(11) || (i % 17 == 5)
         });
         let base_all_null = build_bool_uuid_narrowed_decimal_batch(260, true, |_| true);
 

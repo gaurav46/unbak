@@ -334,7 +334,7 @@ fn make_utf8_batch(schema: &Arc<Schema>, batch_idx: usize, rows: usize) -> Recor
         .collect();
     let payloads: Vec<Option<String>> = (0..rows)
         .map(|i| {
-            if i % 11 == 0 {
+            if i.is_multiple_of(11) {
                 None
             } else {
                 let repeat = (i % 6) + 1;
@@ -500,7 +500,7 @@ fn make_native_bool_uuid_decimal_batch(rows: usize, nullable: bool) -> RecordBat
         BooleanArray::from(
             (0..rows)
                 .map(|i| {
-                    if i % 10 == 0 {
+                    if i.is_multiple_of(10) {
                         None
                     } else {
                         Some((i.wrapping_mul(37) ^ (i >> 3)) & 1 == 0)
@@ -530,7 +530,7 @@ fn make_native_bool_uuid_decimal_batch(rows: usize, nullable: bool) -> RecordBat
     let uuid_arr = if nullable {
         FixedSizeBinaryArray::try_from_sparse_iter_with_size(
             uuid_bytes.iter().enumerate().map(|(i, b)| {
-                if i % 10 == 0 {
+                if i.is_multiple_of(10) {
                     None
                 } else {
                     Some(b.as_slice())
@@ -547,7 +547,7 @@ fn make_native_bool_uuid_decimal_batch(rows: usize, nullable: bool) -> RecordBat
         Decimal128Array::from(
             (0..rows)
                 .map(|i| {
-                    if i % 10 == 0 {
+                    if i.is_multiple_of(10) {
                         None
                     } else {
                         Some(i128::from(
@@ -571,7 +571,7 @@ fn make_native_bool_uuid_decimal_batch(rows: usize, nullable: bool) -> RecordBat
         Decimal128Array::from(
             (0..rows)
                 .map(|i| {
-                    if i % 10 == 0 {
+                    if i.is_multiple_of(10) {
                         None
                     } else {
                         Some(i128::from(

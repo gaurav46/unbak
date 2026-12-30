@@ -6380,7 +6380,7 @@ mod tests {
                 1 => s1.push(digest),
                 _ => s2.push(digest),
             }
-            if idx % 11 == 0 {
+            if idx.is_multiple_of(11) {
                 s0.push(digest);
                 s2.push(digest);
             }
@@ -7019,7 +7019,7 @@ mod tests {
         let ids: Vec<i64> = (0..row_count as i64).collect();
         let tenants: Vec<String> = (0..row_count).map(|i| format!("t-{}", i % 7)).collect();
         let alt_keys: Vec<Option<String>> = (0..row_count)
-            .map(|i| (i % 5 != 0).then(|| format!("ALT-{i:04}")))
+            .map(|i| (!i.is_multiple_of(5)).then(|| format!("ALT-{i:04}")))
             .collect();
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
