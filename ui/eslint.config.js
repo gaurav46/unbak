@@ -332,6 +332,21 @@ const NO_CONDITIONAL_ROLE_STATUS_RULES = [
   },
 ];
 
+const NO_CONDITIONAL_LOADING_STATUS_RULES = [
+  {
+    selector:
+      'LogicalExpression[operator="&&"] > JSXElement > JSXOpeningElement[name.name="LoadingStatus"]:not(JSXAttribute[name.name="fallback"] *)',
+    message:
+      'Do not conditionally mount <LoadingStatus> with `&&`; keep <LoadingStatus active={...}> persistently mounted at a fixed tree position so screen readers announce loading transitions (WCAG 2.2 SC 4.1.3 / ARIA22 / F103).',
+  },
+  {
+    selector:
+      'ConditionalExpression > JSXElement > JSXOpeningElement[name.name="LoadingStatus"]:not(JSXAttribute[name.name="fallback"] *)',
+    message:
+      'Do not conditionally mount <LoadingStatus> in a ternary; keep <LoadingStatus active={...}> persistently mounted at a fixed tree position so screen readers announce loading transitions (WCAG 2.2 SC 4.1.3 / ARIA22 / F103).',
+  },
+];
+
 const NO_BUTTON_INSIDE_ROLE_STATUS_RULE = {
   selector:
     'JSXElement:has(> JSXOpeningElement:has(> JSXAttribute[name.name="role"][value.value="status"])) JSXOpeningElement[name.name=/^(button|OutlinedButton|ActionButton)$/]',
@@ -432,6 +447,7 @@ export default defineConfig(
         ...NO_STATIC_PENDING_ARIA_LABEL_RULES,
         ...NO_CONDITIONAL_ROLE_STATUS_RULES,
         ...NO_BADGE_SPAN_TITLE_RULES,
+        ...NO_CONDITIONAL_LOADING_STATUS_RULES,
         NO_BUTTON_INSIDE_ROLE_STATUS_RULE,
         NO_LOADING_STATUS_WITHOUT_ACTIVE_RULE,
         NO_LABEL_ARIA_LABEL_RULE,
@@ -458,6 +474,7 @@ export default defineConfig(
         ...NO_STATIC_PENDING_ARIA_LABEL_RULES,
         ...NO_CONDITIONAL_ROLE_STATUS_RULES,
         ...NO_BADGE_SPAN_TITLE_RULES,
+        ...NO_CONDITIONAL_LOADING_STATUS_RULES,
         NO_BUTTON_INSIDE_ROLE_STATUS_RULE,
         NO_LOADING_STATUS_WITHOUT_ACTIVE_RULE,
         NO_LABEL_ARIA_LABEL_RULE,
@@ -484,6 +501,7 @@ export default defineConfig(
         ...NO_STATIC_PENDING_ARIA_LABEL_RULES,
         ...NO_CONDITIONAL_ROLE_STATUS_RULES,
         ...NO_BADGE_SPAN_TITLE_RULES,
+        ...NO_CONDITIONAL_LOADING_STATUS_RULES,
         NO_BUTTON_INSIDE_ROLE_STATUS_RULE,
         NO_LOADING_STATUS_WITHOUT_ACTIVE_RULE,
         NO_LABEL_ARIA_LABEL_RULE,
@@ -511,6 +529,7 @@ export default defineConfig(
         ...NO_STATIC_PENDING_ARIA_LABEL_RULES,
         ...NO_CONDITIONAL_ROLE_STATUS_RULES,
         ...NO_BADGE_SPAN_TITLE_RULES,
+        ...NO_CONDITIONAL_LOADING_STATUS_RULES,
         NO_BUTTON_INSIDE_ROLE_STATUS_RULE,
         NO_LOADING_STATUS_WITHOUT_ACTIVE_RULE,
         NO_LABEL_ARIA_LABEL_RULE,
@@ -537,6 +556,7 @@ export default defineConfig(
         ...NO_STATIC_PENDING_ARIA_LABEL_RULES,
         ...NO_CONDITIONAL_ROLE_STATUS_RULES,
         ...NO_BADGE_SPAN_TITLE_RULES,
+        ...NO_CONDITIONAL_LOADING_STATUS_RULES,
         NO_LOADING_STATUS_WITHOUT_ACTIVE_RULE,
         NO_LABEL_ARIA_LABEL_RULE,
         NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,

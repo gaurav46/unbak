@@ -591,8 +591,8 @@ describe('Privacy Hub Summary & Recommended Rules Drawer', () => {
       renderAppAs('alex.steward', 'policies');
       await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
 
-      const strip = await screen.findByTestId('privacy-hub-strip');
-      const csvBtn = await within(strip).findByTestId('privacy-hub-export-csv');
+      const csvBtn = await screen.findByTestId('privacy-hub-export-csv');
+      const strip = screen.getByTestId('privacy-hub-strip');
       const jsonBtn = within(strip).getByTestId('privacy-hub-export-json');
       const reviewBtn = within(strip).getByTestId('privacy-hub-review-apply-btn');
       const syncStatus = within(strip).getByTestId('privacy-hub-sync-status');
@@ -734,8 +734,8 @@ describe('Privacy Hub Summary & Recommended Rules Drawer', () => {
       renderAppAs('pat.viewer', 'policies');
       await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
 
-      const strip = await screen.findByTestId('privacy-hub-strip');
-      const csvBtn = await within(strip).findByTestId('privacy-hub-export-csv');
+      const csvBtn = await screen.findByTestId('privacy-hub-export-csv');
+      const strip = screen.getByTestId('privacy-hub-strip');
       const jsonBtn = within(strip).getByTestId('privacy-hub-export-json');
       await waitFor(() => {
         expect(csvBtn).toBeEnabled();
@@ -853,8 +853,8 @@ describe('Privacy Hub Summary & Recommended Rules Drawer', () => {
       renderAppAs('alex.steward', 'policies');
       await screen.findByRole('heading', { name: 'Fresh Unversioned Policy' });
 
-      const strip = await screen.findByTestId('privacy-hub-strip');
-      const csvBtn = await within(strip).findByTestId('privacy-hub-export-csv');
+      const csvBtn = await screen.findByTestId('privacy-hub-export-csv');
+      const strip = screen.getByTestId('privacy-hub-strip');
       const jsonBtn = within(strip).getByTestId('privacy-hub-export-json');
       await waitFor(() => {
         expect(csvBtn).toBeEnabled();
@@ -895,8 +895,8 @@ describe('Privacy Hub Summary & Recommended Rules Drawer', () => {
 
     await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
 
-    const strip = await screen.findByTestId('privacy-hub-strip');
-    const atRiskMetric = await within(strip).findByTestId('privacy-hub-at-risk-metric');
+    const atRiskMetric = await screen.findByTestId('privacy-hub-at-risk-metric');
+    const strip = screen.getByTestId('privacy-hub-strip');
     const protectedMetric = within(strip).getByTestId('privacy-hub-protected-metric');
 
     const initialAtRisk = Number(atRiskMetric.textContent?.match(/(\d+) At-Risk/)?.[1] ?? 0);
@@ -1130,8 +1130,8 @@ describe('Privacy Hub Summary & Recommended Rules Drawer', () => {
       renderAppAs('alex.steward', 'policies');
       await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
 
-      const strip = await screen.findByTestId('privacy-hub-strip');
-      const csvBtn = await within(strip).findByTestId('privacy-hub-export-csv');
+      const csvBtn = await screen.findByTestId('privacy-hub-export-csv');
+      const strip = screen.getByTestId('privacy-hub-strip');
       const jsonBtn = within(strip).getByTestId('privacy-hub-export-json');
       const syncStatus = within(strip).getByTestId('privacy-hub-sync-status');
 

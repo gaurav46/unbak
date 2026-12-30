@@ -250,35 +250,11 @@ export function QueryBackedSelect({
 
   const isErrorWithFallback = !isLoading && Boolean(error) && fallbackContent !== undefined;
   const isEmptyWithContent = !isLoading && !error && Boolean(isEmpty) && emptyContent !== undefined;
+  const showSelect = !isErrorWithFallback && !isEmptyWithContent;
   const errorBannerId =
     !isLoading && Boolean(error) ? (errorId ?? `${generatedId}-error`) : undefined;
 
-  if (isErrorWithFallback || isEmptyWithContent) {
-    return (
-      <PickerQueryState
-        isLoading={false}
-        error={error}
-        isFetching={isFetching}
-        onRetry={onRetry}
-        isEmpty={isEmpty}
-        loadingLabel={resolvedLoadingLabel}
-        errorTitle={errorTitle}
-        errorFallback={errorFallback}
-        errorId={errorBannerId}
-        emptyContent={emptyContent}
-        fallbackContent={fallbackContent}
-        className={stateClassName}
-        loadingClassName={loadingClassName}
-        errorTestId={errorTestId}
-        loadingTestId={loadingTestId}
-        returnFocusRef={internalSelectRef}
-      >
-        {null}
-      </PickerQueryState>
-    );
-  }
-
-  const isDisabledError = !isLoading && Boolean(error);
+  const isDisabledError = showSelect && !isLoading && Boolean(error);
   const effectiveDescribedBy = isDisabledError
     ? mergeDescribedBy(ariaDescribedBy, errorBannerId)
     : mergeDescribedBy(ariaDescribedBy);
@@ -289,40 +265,47 @@ export function QueryBackedSelect({
   return (
     <div
       className={
-        `${isLoading || isDisabledError ? 'space-y-1.5 ' : ''}${stateClassName ?? ''}`.trim() ||
+        `${showSelect && (isLoading || isDisabledError) ? 'space-y-1.5 ' : ''}${stateClassName ?? ''}`.trim() ||
         undefined
       }
     >
-      <Select
-        {...placeholderSelectProps}
-        ref={setSelectRef}
-        disabled={isPlaceholder ? true : disabled}
-        aria-busy={isLoading ? 'true' : ariaBusy}
-        aria-describedby={effectiveDescribedBy}
-        value={isPlaceholder ? (value !== undefined ? '' : undefined) : value}
-        defaultValue={
-          isPlaceholder ? (value === undefined ? defaultValue : undefined) : defaultValue
-        }
-        onChange={isPlaceholder ? (value !== undefined ? (onChange ?? NOOP) : undefined) : onChange}
-        className={selectClassName}
-      >
-        {isLoading ? (
-          <option value="">{resolvedLoadingLabel}</option>
-        ) : isDisabledError ? (
-          <option value="">Unavailable</option>
-        ) : (
-          children
-        )}
-      </Select>
+      {showSelect ? (
+        <Select
+          {...placeholderSelectProps}
+          ref={setSelectRef}
+          disabled={isPlaceholder ? true : disabled}
+          aria-busy={isLoading ? 'true' : ariaBusy}
+          aria-describedby={effectiveDescribedBy}
+          value={isPlaceholder ? (value !== undefined ? '' : undefined) : value}
+          defaultValue={
+            isPlaceholder ? (value === undefined ? defaultValue : undefined) : defaultValue
+          }
+          onChange={
+            isPlaceholder ? (value !== undefined ? (onChange ?? NOOP) : undefined) : onChange
+          }
+          className={selectClassName}
+        >
+          {isLoading ? (
+            <option value="">{resolvedLoadingLabel}</option>
+          ) : isDisabledError ? (
+            <option value="">Unavailable</option>
+          ) : (
+            children
+          )}
+        </Select>
+      ) : null}
       <PickerQueryState
         isLoading={isLoading}
         error={error}
         isFetching={isFetching}
         onRetry={onRetry}
+        isEmpty={isEmpty}
         loadingLabel={resolvedLoadingLabel}
         errorTitle={errorTitle}
         errorFallback={errorFallback}
         errorId={errorBannerId}
+        emptyContent={emptyContent}
+        fallbackContent={fallbackContent}
         loadingClassName={loadingClassName}
         errorTestId={errorTestId}
         loadingTestId={loadingTestId}
