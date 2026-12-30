@@ -377,24 +377,24 @@ interface PolicyColumnGridProps {
 const GRID_LAYOUTS = {
   single: {
     preview: {
-      minWidthClass: 'min-w-[1022px]',
-      gridColsClass: 'grid-cols-[36px_48px_minmax(130px,1fr)_168px_48px_136px_220px_148px_64px]',
+      minWidthClass: 'min-w-[1072px]',
+      gridColsClass: 'grid-cols-[36px_48px_minmax(180px,1fr)_168px_48px_136px_220px_148px_64px]',
     },
     plain: {
-      minWidthClass: 'min-w-[958px]',
-      gridColsClass: 'grid-cols-[36px_48px_minmax(130px,1fr)_168px_48px_136px_220px_148px]',
+      minWidthClass: 'min-w-[1008px]',
+      gridColsClass: 'grid-cols-[36px_48px_minmax(180px,1fr)_168px_48px_136px_220px_148px]',
     },
   },
   crossTable: {
     preview: {
-      minWidthClass: 'min-w-[1220px]',
+      minWidthClass: 'min-w-[1284px]',
       gridColsClass:
-        'grid-cols-[36px_48px_148px_minmax(116px,1fr)_156px_48px_128px_204px_128px_120px_64px]',
+        'grid-cols-[36px_48px_148px_minmax(180px,1fr)_156px_48px_128px_204px_128px_120px_64px]',
     },
     plain: {
-      minWidthClass: 'min-w-[1156px]',
+      minWidthClass: 'min-w-[1220px]',
       gridColsClass:
-        'grid-cols-[36px_48px_148px_minmax(116px,1fr)_156px_48px_128px_204px_128px_120px]',
+        'grid-cols-[36px_48px_148px_minmax(180px,1fr)_156px_48px_128px_204px_128px_120px]',
     },
   },
 } as const;
@@ -813,12 +813,18 @@ export function PolicyColumnGrid({
   const rowHeightDependency =
     rowHeightDataKey !== undefined ? rowHeightDataKey : (getRowRule ?? getRow);
 
-  const visibleDuplicateOutputNames = useMemo(() => {
+  const { visibleDuplicateOutputNames, rowKeys } = useMemo(() => {
     const counts = new Map<string, number>();
     const rowResolved = new Map<string, string>();
+    const keys: Array<string | number> = new Array<string | number>(rowCount);
     for (let i = 0; i < rowCount; i += 1) {
       const row = getRow(i);
-      if (!row || !row.rule || row.rule.action === 'drop') continue;
+      if (!row) {
+        keys[i] = i;
+        continue;
+      }
+      keys[i] = row.rowKey;
+      if (!row.rule || row.rule.action === 'drop') continue;
       const trimmed = row.rule.output_name?.trim();
       const resolved = trimmed && trimmed.length > 0 ? trimmed : row.name;
       const key = `${row.tableKey}\0${resolved.toLowerCase()}`;
@@ -835,46 +841,13 @@ export function PolicyColumnGrid({
         conflicts.set(row.rowKey, `Duplicate output name "${resolved}"`);
       }
     }
-    return conflicts;
+    return { visibleDuplicateOutputNames: conflicts, rowKeys: keys };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- intentionally keyed on rowHeightDependency so unrelated parent renders with fresh inline getRow closures do not rescan all rows.
   }, [rowCount, rowHeightDependency]);
 
-  const getRowHeight = useCallback(
-    (index: number): number => {
-      const row = getRowRule ? undefined : getRow(index);
-      const col = getRowRule ? getRowRule(index) : row?.rule;
-      const fkInheritance = getRowFkInheritance ? getRowFkInheritance(index) : row?.fkInheritance;
-      const hasFormatError = Boolean(
-        col &&
-        col.action !== 'drop' &&
-        col.output_name &&
-        validateOutputColumnNameFormat(col.output_name.trim()),
-      );
-      const hasConflict = Boolean(
-        hasFormatError ||
-        row?.outputNameConflict ||
-        (row && visibleDuplicateOutputNames.has(row.rowKey)),
-      );
-      return computePolicyColumnRowHeight(
-        estimateRowHeight,
-        environment,
-        col,
-        fkInheritance,
-        hasConflict,
-      );
-    },
-    [
-      environment,
-      estimateRowHeight,
-      getRow,
-      getRowFkInheritance,
-      getRowRule,
-      visibleDuplicateOutputNames,
-    ],
-  );
-
-  const rowHeightSignature = useMemo(() => {
+  const { estimatedRowHeights, rowHeightSignature } = useMemo(() => {
     const baseSignature = `${environment}:${estimateRowHeight}:${rowCount}`;
+    const heights: number[] = new Array<number>(rowCount).fill(estimateRowHeight);
     const parts: string[] = [];
     for (let i = 0; i < rowCount; i += 1) {
       const row = getRowRule ? undefined : getRow(i);
@@ -899,13 +872,22 @@ export function PolicyColumnGrid({
         fkInheritance,
         hasConflict,
       );
+      heights[i] = height;
       if (fkStatus || hasConflict || height !== estimateRowHeight) {
         parts.push(`${i}:${fkStatus ?? ''}:${hasConflict ? '1' : '0'}:${height}`);
       }
     }
-    return `${baseSignature}:${parts.join(',')}`;
+    return {
+      estimatedRowHeights: heights,
+      rowHeightSignature: `${baseSignature}:${parts.join(',')}`,
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- intentionally keyed on rowHeightDataKey when provided so unrelated parent renders with fresh inline getRow/getRowRule closures do not rescan all rows.
   }, [environment, estimateRowHeight, rowCount, rowHeightDependency, visibleDuplicateOutputNames]);
+
+  const getRowHeight = useCallback(
+    (index: number): number => estimatedRowHeights[index] ?? estimateRowHeight,
+    [estimatedRowHeights, estimateRowHeight],
+  );
 
   // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative accessors; React Compiler is not enabled.
   const rowVirtualizer = useVirtualizer({
@@ -914,11 +896,24 @@ export function PolicyColumnGrid({
     estimateSize: getRowHeight,
     overscan,
     initialRect,
+    getItemKey: (index) => rowKeys[index] ?? index,
+    measureElement: (element) => {
+      const height = element.getBoundingClientRect().height;
+      if (height > 0) return height;
+      const rawIndex = element.getAttribute('data-index');
+      const index = rawIndex !== null ? Number(rawIndex) : Number.NaN;
+      return Number.isInteger(index) ? getRowHeight(index) : estimateRowHeight;
+    },
     observeElementRect: observeElementRectWithFallback,
   });
 
   useEffect(() => {
     rowVirtualizer.measure();
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    for (const el of container.querySelectorAll<HTMLElement>('[role="row"][data-index]')) {
+      rowVirtualizer.measureElement(el);
+    }
   }, [rowVirtualizer, rowHeightSignature]);
 
   const virtualRows = rowVirtualizer.getVirtualItems();
@@ -1115,9 +1110,17 @@ export function PolicyColumnGrid({
                   col && isCurrentActionForbidden
                     ? getLowerEnvForbiddenActionReason(col.action, col.classification)
                     : null;
+                const hasColumnBadges = Boolean(
+                  keyRole?.isPrimaryKey ||
+                  keyRole?.isVirtualFk ||
+                  keyRole?.isPhysicalFk ||
+                  (similarity && similarity.similarColumns.length > 0) ||
+                  drift,
+                );
                 return (
                   <div
                     key={rowKey}
+                    ref={rowVirtualizer.measureElement}
                     role="row"
                     aria-rowindex={virtualRow.index + 2}
                     data-index={virtualRow.index}
@@ -1127,10 +1130,10 @@ export function PolicyColumnGrid({
                       top: 0,
                       left: 0,
                       width: '100%',
-                      height: `${virtualRow.size}px`,
+                      minHeight: `${getRowHeight(virtualRow.index)}px`,
                       transform: `translateY(${virtualRow.start}px)`,
                     }}
-                    className={`grid ${gridColsClass} items-center border-b border-slate-100 px-3 ${
+                    className={`grid ${gridColsClass} items-center border-b border-slate-100 px-3 py-1.5 ${
                       isCurrentActionForbidden
                         ? 'bg-rose-50/80 hover:bg-rose-50'
                         : selected || isPreviewing || isConfiguring
@@ -1204,7 +1207,7 @@ export function PolicyColumnGrid({
                     <div
                       role="cell"
                       aria-colindex={columnColIndex}
-                      className={`pr-2 min-w-0 flex flex-col justify-center gap-0.5 ${
+                      className={`pr-2 min-w-0 flex flex-col justify-center gap-1 ${
                         isPreviewing || isConfiguring
                           ? 'font-semibold text-indigo-900'
                           : isRowPreserved
@@ -1212,56 +1215,58 @@ export function PolicyColumnGrid({
                             : ''
                       }`}
                     >
-                      <div className="min-w-0 flex items-center gap-1.5">
-                        <span className="font-mono truncate" title={name}>
-                          {name}
-                        </span>
-                        {keyRole?.isPrimaryKey && (
-                          <span
-                            title="Primary key column"
-                            className="inline-flex shrink-0 items-center rounded border border-indigo-200 bg-indigo-50 px-1 py-0.5 text-[10px] font-semibold leading-none text-indigo-800"
-                          >
-                            PK
-                          </span>
-                        )}
-                        {keyRole?.isVirtualFk ? (
-                          <span
-                            title={
-                              keyRole.virtualFkName
-                                ? `Virtual foreign key (${keyRole.virtualFkName})`
-                                : 'Virtual foreign key column'
-                            }
-                            className="inline-flex shrink-0 items-center rounded border border-emerald-200 bg-emerald-50 px-1 py-0.5 text-[10px] font-semibold leading-none text-emerald-800"
-                          >
-                            Virtual FK
-                          </span>
-                        ) : keyRole?.isPhysicalFk ? (
-                          <span
-                            title={
-                              keyRole.physicalFkTarget
-                                ? `Foreign key referencing ${keyRole.physicalFkTarget}`
-                                : 'Foreign key column'
-                            }
-                            className="inline-flex shrink-0 items-center rounded border border-slate-200 bg-slate-100 px-1 py-0.5 text-[10px] font-semibold leading-none text-slate-700"
-                          >
-                            FK
-                          </span>
-                        ) : null}
-                        {similarity && similarity.similarColumns.length > 0 ? (
-                          <SimilarColumnsPopover
-                            similarity={similarity}
-                            ariaLabelName={ariaLabelName}
-                            onFilterSimilarColumns={onFilterSimilarColumns}
-                            scrollContainerRef={scrollContainerRef}
-                          />
-                        ) : null}
-                        {drift ? (
-                          <SchemaDriftInlineBadge
-                            change={drift}
-                            scrollContainerRef={scrollContainerRef}
-                          />
-                        ) : null}
-                      </div>
+                      <span className="min-w-0 max-w-full font-mono wrap-break-word" title={name}>
+                        {name}
+                      </span>
+                      {hasColumnBadges && (
+                        <div className="flex flex-wrap items-center gap-1">
+                          {keyRole?.isPrimaryKey && (
+                            <span
+                              title="Primary key column"
+                              className="inline-flex shrink-0 items-center rounded border border-indigo-200 bg-indigo-50 px-1 py-0.5 text-[10px] font-semibold leading-none text-indigo-800"
+                            >
+                              PK
+                            </span>
+                          )}
+                          {keyRole?.isVirtualFk ? (
+                            <span
+                              title={
+                                keyRole.virtualFkName
+                                  ? `Virtual foreign key (${keyRole.virtualFkName})`
+                                  : 'Virtual foreign key column'
+                              }
+                              className="inline-flex shrink-0 items-center rounded border border-emerald-200 bg-emerald-50 px-1 py-0.5 text-[10px] font-semibold leading-none text-emerald-800"
+                            >
+                              Virtual FK
+                            </span>
+                          ) : keyRole?.isPhysicalFk ? (
+                            <span
+                              title={
+                                keyRole.physicalFkTarget
+                                  ? `Foreign key referencing ${keyRole.physicalFkTarget}`
+                                  : 'Foreign key column'
+                              }
+                              className="inline-flex shrink-0 items-center rounded border border-slate-200 bg-slate-100 px-1 py-0.5 text-[10px] font-semibold leading-none text-slate-700"
+                            >
+                              FK
+                            </span>
+                          ) : null}
+                          {similarity && similarity.similarColumns.length > 0 ? (
+                            <SimilarColumnsPopover
+                              similarity={similarity}
+                              ariaLabelName={ariaLabelName}
+                              onFilterSimilarColumns={onFilterSimilarColumns}
+                              scrollContainerRef={scrollContainerRef}
+                            />
+                          ) : null}
+                          {drift ? (
+                            <SchemaDriftInlineBadge
+                              change={drift}
+                              scrollContainerRef={scrollContainerRef}
+                            />
+                          ) : null}
+                        </div>
+                      )}
                       {isFkInherited && fkInheritance && (
                         <div className="min-w-0 flex items-center">
                           <span
@@ -1493,7 +1498,6 @@ export function PolicyColumnGrid({
                                 }
                                 forbiddenReason={forbiddenReason}
                                 blockedHint={blockedHint}
-                                truncateNotice
                                 containerClassName="flex flex-col gap-1"
                                 controlRowClassName="flex items-center gap-1.5 min-w-0"
                                 selectClassName="min-w-0 flex-1 rounded-md px-2 py-1 text-xs"

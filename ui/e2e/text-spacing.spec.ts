@@ -161,4 +161,78 @@ test.describe('WCAG 2.2 SC 1.4.12 text spacing regression', () => {
     await expect(trigger).toHaveAttribute('aria-expanded', 'false');
     await expect(trigger).toBeFocused();
   });
+
+  test('wraps column names, badges, and lower-env notices without clipping or row overlap on /policies', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto('/policies');
+    await expect(page.getByRole('heading', { name: /sign in to unbak/i })).toBeVisible();
+    await page.getByLabel('Username').fill('casey.admin');
+    await page.getByLabel('Password').fill(PASSWORD);
+    await page.getByRole('button', { name: /^sign in$/i }).click();
+    await expect(page.getByRole('region', { name: /signed-in user/i })).toContainText(
+      'casey.admin',
+    );
+    await expect(page).toHaveURL(/\/policies(\?|$)/);
+
+    const grid = page.getByTestId('policy-column-grid');
+    await expect(grid).toBeVisible();
+    await expect(grid.locator('span.font-mono', { hasText: /^patient_id$/ })).toBeVisible();
+    await expect(grid.locator('span.font-mono', { hasText: /^zip_code$/ })).toBeVisible();
+
+    await applyTextSpacingOverrides(page);
+
+    // Column names must stay readable (not squeezed to 14px / 0px) with zero clipping.
+    for (const colName of ['patient_id', 'mrn', 'zip_code']) {
+      const nameSpan = grid.locator('span.font-mono', { hasText: new RegExp(`^${colName}$`) });
+      await expectNoClipping(nameSpan, `Column name ${colName}`);
+      const box = await nameSpan.boundingBox();
+      expect(box, `Column name ${colName} should have a bounding box`).not.toBeNull();
+      expect(
+        box!.width,
+        `Column name ${colName} width should not collapse (${box!.width}px)`,
+      ).toBeGreaterThanOrEqual(24);
+    }
+
+    // Metadata badges and lower-env guardrail notice remain visible without clipping.
+    await expectNoClipping(
+      grid.getByTestId('similar-columns-badge-dbo.Patients.patient_id'),
+      'patient_id similar badge',
+    );
+    await expectNoClipping(
+      grid.getByRole('button', { name: 'Type changed' }),
+      'zip_code Type changed badge',
+    );
+    await expectNoClipping(
+      grid.getByText(/Blocked in lower-env:/i).first(),
+      'lower-env guardrail notice',
+    );
+
+    // Dynamic virtualizer measurement must prevent vertical overlap between adjacent rows.
+    await expect
+      .poll(async () => {
+        return grid.evaluate((container) => {
+          const rows = Array.from(
+            container.querySelectorAll<HTMLElement>('[role="row"][data-index]'),
+          )
+            .map((el) => ({
+              index: Number(el.getAttribute('data-index')),
+              rect: el.getBoundingClientRect(),
+            }))
+            .sort((a, b) => a.index - b.index);
+          if (rows.length < 2) return 'insufficient-rows';
+          for (let i = 1; i < rows.length; i += 1) {
+            const prev = rows[i - 1]!;
+            const curr = rows[i]!;
+            if (curr.index !== prev.index + 1) continue;
+            if (prev.rect.bottom > curr.rect.top + 1) {
+              return `overlap:${prev.index}(bottom=${prev.rect.bottom.toFixed(1)})>${curr.index}(top=${curr.rect.top.toFixed(1)})`;
+            }
+          }
+          return 'ok';
+        });
+      })
+      .toBe('ok');
+  });
 });
