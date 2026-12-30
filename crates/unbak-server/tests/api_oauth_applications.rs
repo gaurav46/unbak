@@ -17,22 +17,26 @@
 #![forbid(unsafe_code)]
 #![expect(clippy::expect_used)]
 
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
+use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
 use unbak_server::models::{
-    AuditListResponse, AuditVerifyResponse, CreateOAuthApplicationResponse, OAuthApplicationStatus,
-    OAuthApplicationSummary, OAuthTokenResponse, Permission, RevokeOAuthApplicationResponse, Role,
-    RotateOAuthApplicationSecretResponse,
+    AuditListResponse, AuditVerifyResponse, CreateOAuthApplicationRequest,
+    CreateOAuthApplicationResponse, OAuthApplicationStatus, OAuthApplicationSummary,
+    OAuthTokenResponse, Permission, RevokeOAuthApplicationResponse, Role,
+    RotateOAuthApplicationSecretRequest, RotateOAuthApplicationSecretResponse,
+    UpdateOAuthApplicationRequest,
 };
 use unbak_server::{
-    AppState, Argon2Limiter, InMemoryStore, MetadataStore, NewUser, PQC_TOKEN_PREFIX, build_router,
-    hash_password, secret_string,
+    AppState, Argon2Limiter, AuthUser, InMemoryStore, MetadataStore, NewUser, PQC_TOKEN_PREFIX,
+    build_router, hash_password, secret_string,
 };
 use uuid::Uuid;
 
@@ -40,13 +44,14 @@ fn runtime_test_password() -> String {
     format!("OAuth!{}", Uuid::new_v4())
 }
 
-async fn send_request(
+async fn send_request_with_peer(
     app: &Router,
     method: Method,
     uri: &str,
     token: Option<&str>,
     content_type: Option<&str>,
     body: Option<String>,
+    peer_ip: Option<Ipv4Addr>,
 ) -> (StatusCode, HeaderMap, Value) {
     let mut builder = Request::builder().method(method).uri(uri);
     if let Some(tok) = token {
@@ -55,10 +60,14 @@ async fn send_request(
     if let Some(ct) = content_type {
         builder = builder.header(header::CONTENT_TYPE, ct);
     }
-    let req = match body {
+    let mut req = match body {
         Some(text) => builder.body(Body::from(text)).expect("request"),
         None => builder.body(Body::empty()).expect("request"),
     };
+    if let Some(ip) = peer_ip {
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(IpAddr::V4(ip), 44321)));
+    }
     let resp = app.clone().oneshot(req).await.expect("oneshot");
     let status = resp.status();
     let headers = resp.headers().clone();
@@ -72,6 +81,17 @@ async fn send_request(
             .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()))
     };
     (status, headers, json_val)
+}
+
+async fn send_request(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+    content_type: Option<&str>,
+    body: Option<String>,
+) -> (StatusCode, HeaderMap, Value) {
+    send_request_with_peer(app, method, uri, token, content_type, body, None).await
 }
 
 async fn send_json(
@@ -235,12 +255,13 @@ async fn rbac_gates_management_endpoints_and_validates_inputs() {
         assert_eq!(st, StatusCode::FORBIDDEN);
     }
 
-    // Reject empty name, empty scopes, privileged scopes, and out-of-range TTL.
+    // Reject empty name, empty scopes, privileged/human-only scopes, and out-of-range TTL.
     for payload in [
         json!({ "name": "   ", "scopes": ["catalog:read"] }),
         json!({ "name": "no-scopes", "scopes": [] }),
         json!({ "name": "esc-users", "scopes": ["users:manage"] }),
         json!({ "name": "esc-roles", "scopes": ["roles:manage"] }),
+        json!({ "name": "esc-unmask", "scopes": ["samples:unmask"] }),
         json!({ "name": "ttl-low", "scopes": ["catalog:read"], "token_ttl_minutes": 4 }),
         json!({ "name": "ttl-high", "scopes": ["catalog:read"], "token_ttl_minutes": 61 }),
     ] {
@@ -872,5 +893,341 @@ async fn token_exchange_enforces_per_client_rate_limit_and_argon2_load_shed() {
     assert!(
         shed_count >= 1,
         "expected Argon2Limiter to shed at least one concurrent request"
+    );
+}
+
+#[tokio::test]
+async fn pat_rejected_on_application_endpoints_and_malformed_json_sanitized() {
+    let fx = setup_fixture().await;
+    let admin_tok = login(&fx.app, "admin.oauth", &fx.admin_password).await;
+    let created = create_app(
+        &fx.app,
+        &admin_tok,
+        "interactive-only-check",
+        &[Permission::CatalogRead],
+        None,
+    )
+    .await;
+
+    // Mint a personal API token with `users:manage`.
+    let (st, pat_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/auth/tokens",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "admin-pat",
+            "expires_in_days": 30,
+            "scopes": ["users:manage", "catalog:read"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create PAT failed: {pat_body}");
+    let pat = pat_body["access_token"].as_str().expect("pat").to_owned();
+
+    let id = created.application.id;
+    for (method, path, payload) in [
+        (Method::GET, "/api/auth/applications".to_owned(), None),
+        (
+            Method::POST,
+            "/api/auth/applications".to_owned(),
+            Some(json!({ "name": "pat-minted", "scopes": ["catalog:read"] })),
+        ),
+        (
+            Method::PATCH,
+            format!("/api/auth/applications/{id}"),
+            Some(json!({ "name": "pat-updated" })),
+        ),
+        (
+            Method::POST,
+            format!("/api/auth/applications/{id}/rotate-secret"),
+            Some(json!({ "overlap_minutes": 0 })),
+        ),
+        (Method::DELETE, format!("/api/auth/applications/{id}"), None),
+    ] {
+        let (st, _) = send_json(&fx.app, method, &path, Some(&pat), payload).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "PAT must be forbidden on {path}");
+    }
+
+    // Malformed JSON on /api/auth/oauth/token returns 422 without echoing raw serde internals.
+    let (st, _, err_body) = send_request(
+        &fx.app,
+        Method::POST,
+        "/api/auth/oauth/token",
+        None,
+        Some("application/json"),
+        Some("{invalid_json".to_owned()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    let msg = err_body["error"]["message"].as_str().unwrap_or("");
+    assert!(!msg.contains("line 1"), "raw serde error leaked: {msg}");
+    assert!(!msg.contains("column"), "raw serde error leaked: {msg}");
+}
+
+#[tokio::test]
+async fn rate_limiter_prevents_victim_dos_fake_client_rotation_and_audit_flooding() {
+    let store = Arc::new(InMemoryStore::new());
+    let admin_password = runtime_test_password();
+    store
+        .create_user(NewUser {
+            username: "admin.hardening".to_owned(),
+            display_name: "Admin Hardening".to_owned(),
+            password_hash: hash_password(&secret_string(&admin_password)).expect("hash"),
+            roles: vec![Role::Admin],
+        })
+        .await
+        .expect("create admin");
+    let store_dyn: Arc<dyn MetadataStore> = store;
+    let app = build_router(
+        AppState::new(store_dyn).with_oauth_token_rate_limit(2, Duration::from_secs(60)),
+    );
+    let admin_tok = login(&app, "admin.hardening", &admin_password).await;
+    let created = create_app(
+        &app,
+        &admin_tok,
+        "victim-app",
+        &[Permission::CatalogRead],
+        None,
+    )
+    .await;
+
+    let attacker_ip = Ipv4Addr::new(198, 51, 100, 10);
+    let victim_ip = Ipv4Addr::new(203, 0, 113, 25);
+
+    // 1. Attacker exhausts (attacker_ip, victim_client_id) limit with wrong secrets.
+    for _ in 0..2 {
+        let (st, _, _) = send_request_with_peer(
+            &app,
+            Method::POST,
+            "/api/auth/oauth/token",
+            None,
+            Some("application/json"),
+            Some(
+                json!({
+                    "grant_type": "client_credentials",
+                    "client_id": created.application.client_id,
+                    "client_secret": "unbak_sec_wrong",
+                })
+                .to_string(),
+            ),
+            Some(attacker_ip),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+    }
+    let (st, _, _) = send_request_with_peer(
+        &app,
+        Method::POST,
+        "/api/auth/oauth/token",
+        None,
+        Some("application/json"),
+        Some(
+            json!({
+                "grant_type": "client_credentials",
+                "client_id": created.application.client_id,
+                "client_secret": "unbak_sec_wrong",
+            })
+            .to_string(),
+        ),
+        Some(attacker_ip),
+    )
+    .await;
+    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+
+    // 2. Victim from a different peer IP is NOT locked out!
+    let (st, _, _) = send_request_with_peer(
+        &app,
+        Method::POST,
+        "/api/auth/oauth/token",
+        None,
+        Some("application/json"),
+        Some(
+            json!({
+                "grant_type": "client_credentials",
+                "client_id": created.application.client_id,
+                "client_secret": created.client_secret,
+            })
+            .to_string(),
+        ),
+        Some(victim_ip),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "legitimate peer must not be locked out");
+
+    // 3. Attacker rotating fake client_ids hits per-peer ceiling (2 * 2 = 4 total; 2 already used).
+    let mut hit_peer_limit = false;
+    for idx in 0..6 {
+        let (st, _, _) = send_request_with_peer(
+            &app,
+            Method::POST,
+            "/api/auth/oauth/token",
+            None,
+            Some("application/json"),
+            Some(
+                json!({
+                    "grant_type": "password",
+                    "client_id": format!("fake_client_{idx}"),
+                    "client_secret": "fake",
+                })
+                .to_string(),
+            ),
+            Some(attacker_ip),
+        )
+        .await;
+        if st == StatusCode::TOO_MANY_REQUESTS {
+            hit_peer_limit = true;
+            break;
+        }
+    }
+    assert!(
+        hit_peer_limit,
+        "rotating fake client_ids from one peer must hit per-peer 429 limit"
+    );
+
+    // 4. Unauthenticated error audits are capped even across distinct peers.
+    for idx in 0..10u8 {
+        let peer = Ipv4Addr::new(192, 0, 2, 10 + idx);
+        for _ in 0..2 {
+            let _ = send_request_with_peer(
+                &app,
+                Method::POST,
+                "/api/auth/oauth/token",
+                None,
+                Some("application/json"),
+                Some(
+                    json!({
+                        "grant_type": "password",
+                        "client_id": format!("spam_{idx}"),
+                        "client_secret": "x",
+                    })
+                    .to_string(),
+                ),
+                Some(peer),
+            )
+            .await;
+        }
+    }
+    let (st, audit_body) = send_json(
+        &app,
+        Method::GET,
+        "/api/audit?limit=100",
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let audit: AuditListResponse = serde_json::from_value(audit_body).expect("audit");
+    let failed_count = audit
+        .entries
+        .iter()
+        .filter(|e| e.action == "auth.oauth.token_failed")
+        .count();
+    assert!(
+        failed_count <= 22,
+        "unauthenticated failure audits must be capped, got {failed_count}"
+    );
+}
+
+#[tokio::test]
+async fn store_oauth_mutations_recheck_live_actor_effective_state() {
+    let store = Arc::new(InMemoryStore::new());
+    let admin = store
+        .create_user(NewUser {
+            username: "admin.live".to_owned(),
+            display_name: "Admin Live".to_owned(),
+            password_hash: hash_password(&secret_string(runtime_test_password())).expect("hash"),
+            roles: vec![Role::Admin],
+        })
+        .await
+        .expect("create admin");
+    let peer = store
+        .create_user(NewUser {
+            username: "admin.peer.live".to_owned(),
+            display_name: "Peer Admin Live".to_owned(),
+            password_hash: hash_password(&secret_string(runtime_test_password())).expect("hash"),
+            roles: vec![Role::Admin],
+        })
+        .await
+        .expect("create peer");
+
+    let stale_actor = AuthUser::interactive(admin.clone());
+    let peer_actor = AuthUser::interactive(peer);
+
+    // Create an app while admin is still active.
+    let created = store
+        .create_oauth_application(
+            &stale_actor,
+            CreateOAuthApplicationRequest {
+                name: "live-check-app".to_owned(),
+                description: None,
+                scopes: vec![Permission::CatalogRead],
+                token_ttl_minutes: Some(15),
+            },
+        )
+        .await
+        .expect("initial create");
+
+    // Peer admin deactivates `admin`. `stale_actor` still holds its old AuthUser snapshot.
+    store
+        .update_user(
+            &peer_actor,
+            admin.id,
+            unbak_server::models::UpdateUserRequest {
+                display_name: None,
+                email: None,
+                roles: None,
+                permission_overrides: None,
+                active: Some(false),
+            },
+        )
+        .await
+        .expect("deactivate admin");
+
+    // All 4 OAuth2 mutations must fail closed against live store state.
+    assert!(
+        store
+            .create_oauth_application(
+                &stale_actor,
+                CreateOAuthApplicationRequest {
+                    name: "should-fail".to_owned(),
+                    description: None,
+                    scopes: vec![Permission::CatalogRead],
+                    token_ttl_minutes: Some(15),
+                },
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .update_oauth_application(
+                &stale_actor,
+                created.application.id,
+                UpdateOAuthApplicationRequest {
+                    name: Some("should-fail".to_owned()),
+                    description: None,
+                    scopes: None,
+                    token_ttl_minutes: None,
+                },
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .rotate_oauth_application_secret(
+                &stale_actor,
+                created.application.id,
+                RotateOAuthApplicationSecretRequest { overlap_minutes: 0 },
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .revoke_oauth_application(&stale_actor, created.application.id)
+            .await
+            .is_err()
     );
 }

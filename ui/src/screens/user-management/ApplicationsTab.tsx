@@ -33,7 +33,11 @@ import { formatRelativeTime, formatRowActionLabel, formatTimestamp } from '../..
 import { useCopyFeedback } from '../../lib/useCopyFeedback';
 import { groupPermissions, InlineErrorAlert, type FeedbackMessage } from './shared';
 
-const FORBIDDEN_OAUTH_SCOPES = new Set<Permission>(['users:manage', 'roles:manage']);
+const FORBIDDEN_OAUTH_SCOPES = new Set<Permission>([
+  'users:manage',
+  'roles:manage',
+  'samples:unmask',
+]);
 const MIN_TTL_MINUTES = 5;
 const MAX_TTL_MINUTES = 60;
 const DEFAULT_TTL_MINUTES = 15;
@@ -631,8 +635,9 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
                 </h3>
                 <p className="mt-0.5 text-xs text-slate-500">
                   Machine principals are deny-by-default and cannot hold{' '}
-                  <code className="font-mono">users:manage</code> or{' '}
-                  <code className="font-mono">roles:manage</code>.
+                  <code className="font-mono">users:manage</code>,{' '}
+                  <code className="font-mono">roles:manage</code>, or{' '}
+                  <code className="font-mono">samples:unmask</code>.
                 </p>
               </div>
               <button

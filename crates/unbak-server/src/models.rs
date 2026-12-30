@@ -704,7 +704,7 @@ impl SystemStatusResponse {
 }
 
 /// Public user profile (never contains password hash or bearer token).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UserProfile {
     /// Unique user identifier.
     pub id: Uuid,

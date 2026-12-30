@@ -62,9 +62,13 @@ pub fn resolve_effective_permissions(
 /// Returns `true` if `perm` may be granted to a workspace OAuth2 application.
 ///
 /// Workspace OAuth2 applications are non-human machine principals and are unconditionally
-/// prohibited from managing users, roles, or other OAuth2 applications.
+/// prohibited from managing users, roles, or other OAuth2 applications, as well as unmasking
+/// raw sensitive data samples (`samples:unmask`).
 pub const fn is_oauth_application_allowed_permission(perm: Permission) -> bool {
-    !matches!(perm, Permission::UsersManage | Permission::RolesManage)
+    !matches!(
+        perm,
+        Permission::UsersManage | Permission::RolesManage | Permission::SamplesUnmask
+    )
 }
 
 /// Authenticated token metadata returned by [`crate::store::MetadataStore::authenticate_token`].
@@ -143,12 +147,12 @@ impl AuthUser {
     pub fn require_interactive_session(&self) -> Result<()> {
         if self.oauth_application_id.is_some() {
             Err(ServerError::Forbidden(
-                "OAuth2 application tokens cannot access interactive session or personal token endpoints; use an interactive login session"
+                "OAuth2 application tokens cannot access interactive session, personal token, or OAuth2 application management endpoints; use an interactive login session"
                     .to_owned(),
             ))
         } else if self.personal_token_id.is_some() {
             Err(ServerError::Forbidden(
-                "personal API tokens cannot manage interactive sessions or personal API tokens; use an interactive login session"
+                "personal API tokens cannot manage interactive sessions, personal API tokens, or OAuth2 applications; use an interactive login session"
                     .to_owned(),
             ))
         } else {
@@ -664,6 +668,23 @@ pub fn hash_bearer_token(token: &ZeroizingSecret) -> [u8; 32] {
 /// Constant-time comparison of two 32-byte token digests.
 pub fn token_hashes_equal(a: &[u8; 32], b: &[u8; 32]) -> bool {
     bool::from(a.ct_eq(b))
+}
+
+/// Derive a domain-separated SHA-256 selection tag for a high-entropy (192-bit CSPRNG) OAuth2
+/// `client_secret` bound to `app_id`.
+///
+/// Used solely to pick whether to verify against the primary or previous Argon2id hash during a
+/// rotation overlap window so every exchange performs exactly one Argon2id verification (no
+/// 1x vs 2x timing oracle). Never used as a substitute for Argon2id verification.
+pub(crate) fn oauth_secret_tag(app_id: Uuid, secret: &ZeroizingSecret) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"unbak:oauth_secret_tag:v1\0");
+    hasher.update(app_id.as_bytes());
+    hasher.update(secret.expose_secret().as_bytes());
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
 }
 
 #[cfg(test)]

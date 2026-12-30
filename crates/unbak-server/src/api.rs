@@ -134,48 +134,224 @@ const SESSION_TTL_HOURS: i64 = 12;
 const PLAINTEXT_TRANSPORT_LABEL: &str = "plaintext-over-tls";
 const DEFAULT_OAUTH_TOKEN_RATE_LIMIT_MAX_REQUESTS: u32 = 30;
 const DEFAULT_OAUTH_TOKEN_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
-const MAX_TRACKED_OAUTH_RATE_LIMIT_CLIENTS: usize = 4096;
+const MAX_TRACKED_OAUTH_RATE_LIMIT_BUCKETS: usize = 4096;
+const OAUTH_UNAUTH_AUDIT_WINDOW: Duration = Duration::from_secs(60);
+const OAUTH_UNAUTH_AUDIT_MAX_PER_KEY: u32 = 3;
+const OAUTH_UNAUTH_AUDIT_MAX_GLOBAL: u32 = 20;
+const MAX_TRACKED_OAUTH_AUDIT_KEYS: usize = 1024;
+
+#[derive(Debug, Default)]
+struct OAuthRateLimitBuckets {
+    peer_buckets: HashMap<String, (Instant, u32)>,
+    client_peer_buckets: HashMap<(String, String), (Instant, u32)>,
+}
+
+fn evict_expired_or_oldest<K: Eq + std::hash::Hash + Clone>(
+    map: &mut HashMap<K, (Instant, u32)>,
+    key: &K,
+    now: Instant,
+    window: Duration,
+    max_entries: usize,
+) {
+    if map.len() >= max_entries && !map.contains_key(key) {
+        map.retain(|_, (started, _)| now.duration_since(*started) < window);
+        if map.len() >= max_entries
+            && let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, (started, _))| *started)
+                .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest_key);
+        }
+    }
+}
+
+fn bucket_would_allow<K: Eq + std::hash::Hash>(
+    map: &HashMap<K, (Instant, u32)>,
+    key: &K,
+    now: Instant,
+    window: Duration,
+    max_requests: u32,
+) -> bool {
+    match map.get(key) {
+        None => true,
+        Some((started, count)) => now.duration_since(*started) >= window || *count < max_requests,
+    }
+}
+
+fn record_bucket<K: Eq + std::hash::Hash + Clone>(
+    map: &mut HashMap<K, (Instant, u32)>,
+    key: K,
+    now: Instant,
+    window: Duration,
+    max_entries: usize,
+) {
+    evict_expired_or_oldest(map, &key, now, window, max_entries);
+    let entry = map.entry(key).or_insert((now, 0));
+    if now.duration_since(entry.0) >= window {
+        *entry = (now, 1);
+    } else {
+        entry.1 = entry.1.saturating_add(1);
+    }
+}
 
 #[derive(Clone, Debug)]
 struct OAuthClientRateLimiter {
-    max_requests: u32,
+    max_requests_per_client_peer: u32,
+    max_requests_per_peer: u32,
     window: Duration,
-    buckets: Arc<StdMutex<HashMap<String, (Instant, u32)>>>,
+    max_entries: usize,
+    buckets: Arc<StdMutex<OAuthRateLimitBuckets>>,
 }
 
 impl OAuthClientRateLimiter {
     fn new(max_requests: u32, window: Duration) -> Self {
+        let per_client_peer = max_requests.max(1);
+        let per_peer = per_client_peer.saturating_mul(2);
         Self {
-            max_requests: max_requests.max(1),
+            max_requests_per_client_peer: per_client_peer,
+            max_requests_per_peer: per_peer,
             window: if window.is_zero() {
                 Duration::from_secs(1)
             } else {
                 window
             },
-            buckets: Arc::new(StdMutex::new(HashMap::new())),
+            max_entries: MAX_TRACKED_OAUTH_RATE_LIMIT_BUCKETS,
+            buckets: Arc::new(StdMutex::new(OAuthRateLimitBuckets::default())),
         }
     }
 
-    fn check_and_record(&self, key: &str) -> bool {
+    fn check_and_record(&self, peer_key: &str, client_key: &str) -> bool {
         let now = Instant::now();
+        // Fail closed if the mutex was ever poisoned rather than disabling rate limiting.
         let Ok(mut guard) = self.buckets.lock() else {
-            return true;
+            return false;
         };
-        if guard.len() >= MAX_TRACKED_OAUTH_RATE_LIMIT_CLIENTS && !guard.contains_key(key) {
-            guard.retain(|_, (started, _)| now.duration_since(*started) < self.window);
-            if guard.len() >= MAX_TRACKED_OAUTH_RATE_LIMIT_CLIENTS {
-                guard.clear();
+        let peer_owned = peer_key.to_owned();
+        let composite_key = (peer_owned.clone(), client_key.to_owned());
+
+        if !bucket_would_allow(
+            &guard.peer_buckets,
+            &peer_owned,
+            now,
+            self.window,
+            self.max_requests_per_peer,
+        ) || !bucket_would_allow(
+            &guard.client_peer_buckets,
+            &composite_key,
+            now,
+            self.window,
+            self.max_requests_per_client_peer,
+        ) {
+            return false;
+        }
+
+        record_bucket(
+            &mut guard.peer_buckets,
+            peer_owned,
+            now,
+            self.window,
+            self.max_entries,
+        );
+        record_bucket(
+            &mut guard.client_peer_buckets,
+            composite_key,
+            now,
+            self.window,
+            self.max_entries,
+        );
+        true
+    }
+}
+
+#[derive(Debug)]
+struct OAuthAuditCapState {
+    global_window_start: Instant,
+    global_emitted: u32,
+    global_suppressed: u64,
+    per_key: HashMap<(String, &'static str), (Instant, u32, u64)>,
+}
+
+impl Default for OAuthAuditCapState {
+    fn default() -> Self {
+        Self {
+            global_window_start: Instant::now(),
+            global_emitted: 0,
+            global_suppressed: 0,
+            per_key: HashMap::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct OAuthUnauthAuditCap {
+    window: Duration,
+    max_per_key: u32,
+    max_global: u32,
+    state: Arc<StdMutex<OAuthAuditCapState>>,
+}
+
+impl OAuthUnauthAuditCap {
+    fn new() -> Self {
+        Self {
+            window: OAUTH_UNAUTH_AUDIT_WINDOW,
+            max_per_key: OAUTH_UNAUTH_AUDIT_MAX_PER_KEY,
+            max_global: OAUTH_UNAUTH_AUDIT_MAX_GLOBAL,
+            state: Arc::new(StdMutex::new(OAuthAuditCapState::default())),
+        }
+    }
+
+    /// Returns `Some(suppressed_prior)` when a signed audit event should be emitted, or `None`
+    /// when the unauthenticated error audit budget is exhausted and the event should be aggregated.
+    fn try_claim_audit_slot(&self, peer_key: &str, reason: &'static str) -> Option<u64> {
+        let now = Instant::now();
+        let Ok(mut guard) = self.state.lock() else {
+            return None;
+        };
+        if now.duration_since(guard.global_window_start) >= self.window {
+            guard.global_window_start = now;
+            guard.global_emitted = 0;
+        }
+        let map_key = (peer_key.to_owned(), reason);
+        if guard.per_key.len() >= MAX_TRACKED_OAUTH_AUDIT_KEYS
+            && !guard.per_key.contains_key(&map_key)
+        {
+            guard
+                .per_key
+                .retain(|_, (started, _, _)| now.duration_since(*started) < self.window);
+            if guard.per_key.len() >= MAX_TRACKED_OAUTH_AUDIT_KEYS
+                && let Some(oldest) = guard
+                    .per_key
+                    .iter()
+                    .min_by_key(|(_, (started, _, _))| *started)
+                    .map(|(k, _)| k.clone())
+            {
+                guard.per_key.remove(&oldest);
             }
         }
-        let entry = guard.entry(key.to_owned()).or_insert((now, 0));
-        if now.duration_since(entry.0) >= self.window {
-            *entry = (now, 1);
-            true
-        } else if entry.1 < self.max_requests {
-            entry.1 = entry.1.saturating_add(1);
-            true
+        let global_available = guard.global_emitted < self.max_global;
+        let (emitted, suppressed_prior) = {
+            let entry = guard.per_key.entry(map_key).or_insert((now, 0, 0));
+            if now.duration_since(entry.0) >= self.window {
+                entry.0 = now;
+                entry.1 = 0;
+            }
+            if entry.1 < self.max_per_key && global_available {
+                entry.1 = entry.1.saturating_add(1);
+                let prior = std::mem::take(&mut entry.2);
+                (true, prior)
+            } else {
+                entry.2 = entry.2.saturating_add(1);
+                (false, 0)
+            }
+        };
+        if emitted {
+            guard.global_emitted = guard.global_emitted.saturating_add(1);
+            let global_prior = std::mem::take(&mut guard.global_suppressed);
+            Some(suppressed_prior.saturating_add(global_prior))
         } else {
-            false
+            guard.global_suppressed = guard.global_suppressed.saturating_add(1);
+            None
         }
     }
 }
@@ -277,6 +453,7 @@ pub struct AppState {
     /// Per-instance Argon2id concurrency limiter for authenticated password hashing.
     pub argon2_limiter: Argon2Limiter,
     oauth_token_rate_limiter: OAuthClientRateLimiter,
+    oauth_unauth_audit_cap: OAuthUnauthAuditCap,
     signup_semaphore: Arc<Semaphore>,
     /// Network SSRF policy enforced by connection/sink test probes.
     pub probe_policy: ProbePolicy,
@@ -337,6 +514,7 @@ impl AppState {
                 DEFAULT_OAUTH_TOKEN_RATE_LIMIT_MAX_REQUESTS,
                 DEFAULT_OAUTH_TOKEN_RATE_LIMIT_WINDOW,
             ),
+            oauth_unauth_audit_cap: OAuthUnauthAuditCap::new(),
             signup_semaphore: Arc::new(Semaphore::new(login_concurrency_limit)),
             probe_policy: ProbePolicy::strict(),
             notification_config: NotificationDispatcherConfig::production(ProbePolicy::strict()),
@@ -2365,6 +2543,7 @@ async fn list_oauth_applications(
     user: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<OAuthApplicationSummary>>> {
+    user.require_interactive_session()?;
     user.require_permission(Permission::UsersManage)?;
     Ok(Json(state.store.list_oauth_applications().await?))
 }
@@ -2374,6 +2553,7 @@ async fn create_oauth_application(
     State(state): State<AppState>,
     ApiJson(req): ApiJson<CreateOAuthApplicationRequest>,
 ) -> Result<(StatusCode, Json<CreateOAuthApplicationResponse>)> {
+    user.require_interactive_session()?;
     user.require_permission(Permission::UsersManage)?;
     let created = state.store.create_oauth_application(&user, req).await?;
     Ok((StatusCode::CREATED, Json(created)))
@@ -2385,6 +2565,7 @@ async fn update_oauth_application(
     ApiPath(app_id): ApiPath<Uuid>,
     ApiJson(req): ApiJson<UpdateOAuthApplicationRequest>,
 ) -> Result<Json<OAuthApplicationSummary>> {
+    user.require_interactive_session()?;
     user.require_permission(Permission::UsersManage)?;
     let updated = state
         .store
@@ -2399,6 +2580,7 @@ async fn rotate_oauth_application_secret(
     ApiPath(app_id): ApiPath<Uuid>,
     OptionalApiJson(req): OptionalApiJson<RotateOAuthApplicationSecretRequest>,
 ) -> Result<Json<RotateOAuthApplicationSecretResponse>> {
+    user.require_interactive_session()?;
     user.require_permission(Permission::UsersManage)?;
     let rotated = state
         .store
@@ -2412,110 +2594,167 @@ async fn revoke_oauth_application(
     State(state): State<AppState>,
     ApiPath(app_id): ApiPath<Uuid>,
 ) -> Result<Json<RevokeOAuthApplicationResponse>> {
+    user.require_interactive_session()?;
     user.require_permission(Permission::UsersManage)?;
     let revoked = state.store.revoke_oauth_application(&user, app_id).await?;
     Ok(Json(revoked))
 }
 
-fn parse_oauth_token_request(headers: &HeaderMap, body: &Bytes) -> Result<OAuthTokenRequest> {
-    let content_type = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if content_type.starts_with("application/x-www-form-urlencoded") {
-        let raw = std::str::from_utf8(body)
-            .map_err(|_| ServerError::Validation("form body must be valid UTF-8".to_owned()))?;
-        let mut url = reqwest::Url::parse("https://placeholder.invalid")
-            .map_err(|_| ServerError::Internal("failed to initialize form parser".to_owned()))?;
-        url.set_query(Some(raw));
-        let mut grant_type = None;
-        let mut client_id = None;
-        let mut client_secret = None;
-        let mut scope = None;
-        for (k, v) in url.query_pairs() {
-            match k.as_ref() {
-                "grant_type" => grant_type = Some(v.into_owned()),
-                "client_id" => client_id = Some(v.into_owned()),
-                "client_secret" => client_secret = Some(v.into_owned()),
-                "scope" => scope = Some(v.into_owned()),
-                _ => {}
+/// Extractor for `POST /api/auth/oauth/token` accepting RFC 6749
+/// `application/x-www-form-urlencoded` or `application/json` payloads with sanitized errors.
+struct OAuthTokenPayload(OAuthTokenRequest);
+
+impl<S: Send + Sync> axum::extract::FromRequest<S> for OAuthTokenPayload {
+    type Rejection = Response;
+
+    async fn from_request(
+        mut req: axum::extract::Request,
+        state: &S,
+    ) -> std::result::Result<Self, Self::Rejection> {
+        let content_type = req
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if content_type.starts_with("application/x-www-form-urlencoded") {
+            let body = Bytes::from_request(req, state).await.map_err(|_| {
+                ServerError::Validation("failed to read OAuth2 form request body".to_owned())
+                    .into_response()
+            })?;
+            if body.len() > LOGIN_MAX_BODY_BYTES {
+                return Err(ServerError::Validation(
+                    "OAuth2 token request body exceeds maximum allowed size".to_owned(),
+                )
+                .into_response());
             }
+            let raw = std::str::from_utf8(&body).map_err(|_| {
+                ServerError::Validation("form body must be valid UTF-8".to_owned()).into_response()
+            })?;
+            let mut url = reqwest::Url::parse("https://placeholder.invalid").map_err(|_| {
+                ServerError::Internal("failed to initialize form parser".to_owned()).into_response()
+            })?;
+            url.set_query(Some(raw));
+            let mut grant_type = None;
+            let mut client_id = None;
+            let mut client_secret = None;
+            let mut scope = None;
+            for (k, v) in url.query_pairs() {
+                match k.as_ref() {
+                    "grant_type" => grant_type = Some(v.into_owned()),
+                    "client_id" => client_id = Some(v.into_owned()),
+                    "client_secret" => client_secret = Some(v.into_owned()),
+                    "scope" => scope = Some(v.into_owned()),
+                    _ => {}
+                }
+            }
+            Ok(Self(OAuthTokenRequest {
+                grant_type: grant_type.unwrap_or_default(),
+                client_id: client_id.unwrap_or_default(),
+                client_secret: client_secret.unwrap_or_default(),
+                scope,
+            }))
+        } else if content_type.is_empty() || content_type.starts_with("application/json") {
+            if content_type.is_empty() {
+                req.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                );
+            }
+            let ApiJson(parsed) = ApiJson::<OAuthTokenRequest>::from_request(req, state).await?;
+            Ok(Self(parsed))
+        } else {
+            Err(ServerError::Validation(
+                "Content-Type must be application/x-www-form-urlencoded or application/json"
+                    .to_owned(),
+            )
+            .into_response())
         }
-        Ok(OAuthTokenRequest {
-            grant_type: grant_type.unwrap_or_default(),
-            client_id: client_id.unwrap_or_default(),
-            client_secret: client_secret.unwrap_or_default(),
-            scope,
-        })
-    } else if content_type.is_empty() || content_type.starts_with("application/json") {
-        serde_json::from_slice::<OAuthTokenRequest>(body)
-            .map_err(|e| ServerError::Validation(format!("invalid OAuth2 token request body: {e}")))
-    } else {
-        Err(ServerError::Validation(
-            "Content-Type must be application/x-www-form-urlencoded or application/json".to_owned(),
-        ))
     }
 }
 
 async fn oauth_token_exchange(
     State(state): State<AppState>,
-    headers: HeaderMap,
-    body: Bytes,
+    OptionalConnectInfo(connect_info): OptionalConnectInfo,
+    OAuthTokenPayload(req): OAuthTokenPayload,
 ) -> Result<Response> {
-    let req = parse_oauth_token_request(&headers, &body)?;
+    let peer_key = connect_info.map_or_else(|| "unknown-peer".to_owned(), |a| a.ip().to_string());
     let client_id = req.client_id.trim();
-    let rate_limit_key = if client_id.is_empty() {
+    let client_key = if client_id.is_empty() {
         "anonymous".to_owned()
     } else {
         client_id.chars().take(80).collect()
     };
     if !state
         .oauth_token_rate_limiter
-        .check_and_record(&rate_limit_key)
+        .check_and_record(&peer_key, &client_key)
     {
         return Err(ServerError::TooManyRequests(
-            "OAuth2 token exchange rate limit exceeded for client; retry shortly".to_owned(),
+            "OAuth2 token exchange rate limit exceeded; retry shortly".to_owned(),
         ));
     }
     if req.grant_type.trim() != "client_credentials" {
-        let _ = state
-            .store
-            .append_audit(AuditEvent {
-                actor_id: None,
-                actor_role: "anonymous".to_owned(),
-                action: "auth.oauth.token_failed".to_owned(),
-                resource_kind: "oauth_application".to_owned(),
-                resource_id: rate_limit_key.clone(),
-                metadata: json!({
-                    "client_id": rate_limit_key,
-                    "reason": "unsupported_grant_type",
-                }),
-                status: crate::models::AuditStatus::Failed,
-                error_message: Some("unsupported_grant_type".to_owned()),
-            })
-            .await;
+        if let Some(suppressed_prior) = state
+            .oauth_unauth_audit_cap
+            .try_claim_audit_slot(&peer_key, "unsupported_grant_type")
+        {
+            let _ = state
+                .store
+                .append_audit(AuditEvent {
+                    actor_id: None,
+                    actor_role: "anonymous".to_owned(),
+                    action: "auth.oauth.token_failed".to_owned(),
+                    resource_kind: "oauth_application".to_owned(),
+                    resource_id: client_key.clone(),
+                    metadata: json!({
+                        "client_id": client_key,
+                        "reason": "unsupported_grant_type",
+                        "suppressed_prior": suppressed_prior,
+                    }),
+                    status: crate::models::AuditStatus::Failed,
+                    error_message: Some("unsupported_grant_type".to_owned()),
+                })
+                .await;
+        } else {
+            tracing::warn!(
+                peer = %peer_key,
+                reason = "unsupported_grant_type",
+                "suppressed repeated unauthenticated OAuth2 token failure audit entry"
+            );
+        }
         return Err(ServerError::Validation(
             "unsupported_grant_type: grant_type must be `client_credentials`".to_owned(),
         ));
     }
     if client_id.is_empty() || req.client_secret.is_empty() {
-        let _ = state
-            .store
-            .append_audit(AuditEvent {
-                actor_id: None,
-                actor_role: "anonymous".to_owned(),
-                action: "auth.oauth.token_failed".to_owned(),
-                resource_kind: "oauth_application".to_owned(),
-                resource_id: rate_limit_key.clone(),
-                metadata: json!({
-                    "client_id": rate_limit_key,
-                    "reason": "missing_credentials",
-                }),
-                status: crate::models::AuditStatus::Failed,
-                error_message: Some("missing_credentials".to_owned()),
-            })
-            .await;
+        if let Some(suppressed_prior) = state
+            .oauth_unauth_audit_cap
+            .try_claim_audit_slot(&peer_key, "missing_credentials")
+        {
+            let _ = state
+                .store
+                .append_audit(AuditEvent {
+                    actor_id: None,
+                    actor_role: "anonymous".to_owned(),
+                    action: "auth.oauth.token_failed".to_owned(),
+                    resource_kind: "oauth_application".to_owned(),
+                    resource_id: client_key.clone(),
+                    metadata: json!({
+                        "client_id": client_key,
+                        "reason": "missing_credentials",
+                        "suppressed_prior": suppressed_prior,
+                    }),
+                    status: crate::models::AuditStatus::Failed,
+                    error_message: Some("missing_credentials".to_owned()),
+                })
+                .await;
+        } else {
+            tracing::warn!(
+                peer = %peer_key,
+                reason = "missing_credentials",
+                "suppressed repeated unauthenticated OAuth2 token failure audit entry"
+            );
+        }
         return Err(ServerError::Unauthorized(
             "client_id and client_secret are required".to_owned(),
         ));

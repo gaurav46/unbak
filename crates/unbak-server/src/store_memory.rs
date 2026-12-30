@@ -13,9 +13,7 @@ use std::path::PathBuf;
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::Duration;
-#[cfg(any(test, feature = "test-support"))]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -48,8 +46,8 @@ use crate::audit::{
 use crate::auth::{
     Argon2Limiter, AuthUser, AuthenticatedToken, ZeroizingSecret, dummy_password_hash_async,
     enforce_four_eyes, hash_bearer_token, is_oauth_application_allowed_permission,
-    mint_pqc_bearer_token, resolve_effective_permissions, secret_string, token_hashes_equal,
-    verify_pqc_bearer_token_decoded,
+    mint_pqc_bearer_token, oauth_secret_tag, resolve_effective_permissions, secret_string,
+    token_hashes_equal, verify_pqc_bearer_token_decoded,
 };
 use crate::cron::{CronSchedule, parse_timezone};
 use crate::error::{Result, ServerError};
@@ -2725,7 +2723,9 @@ struct StoredOAuthApplication {
     description: Option<String>,
     client_id: String,
     client_secret_hash: ZeroizingSecret,
+    client_secret_tag: [u8; 32],
     previous_secret_hash: Option<ZeroizingSecret>,
+    previous_secret_tag: Option<[u8; 32]>,
     previous_secret_expires_at: Option<Timestamp>,
     scopes: Vec<Permission>,
     token_ttl_minutes: u16,
@@ -2786,14 +2786,90 @@ impl StoredOAuthApplication {
             id: self.id,
             username: format!("app:{}", self.client_id),
             display_name: self.name.clone(),
-            email: None,
             roles: vec!["oauth_application".to_owned()],
             permissions,
-            permission_overrides: Vec::new(),
             active: self.revoked_at.is_none(),
-            active_sessions: 0,
             created_at: self.created_at,
+            ..UserProfile::default()
         }
+    }
+}
+
+const OAUTH_FAILURE_AUDIT_WINDOW: Duration = Duration::from_secs(60);
+const OAUTH_FAILURE_AUDIT_MAX_PER_KEY: u32 = 3;
+const OAUTH_FAILURE_AUDIT_MAX_GLOBAL: u32 = 20;
+const MAX_TRACKED_OAUTH_FAILURE_AUDIT_KEYS: usize = 1024;
+
+#[derive(Debug)]
+struct OAuthFailureAuditState {
+    global_window_start: Instant,
+    global_emitted: u32,
+    global_suppressed: u64,
+    per_key: HashMap<(String, &'static str), (Instant, u32, u64)>,
+}
+
+impl Default for OAuthFailureAuditState {
+    fn default() -> Self {
+        Self {
+            global_window_start: Instant::now(),
+            global_emitted: 0,
+            global_suppressed: 0,
+            per_key: HashMap::new(),
+        }
+    }
+}
+
+fn claim_oauth_failure_audit_slot(
+    limiter: &Arc<StdMutex<OAuthFailureAuditState>>,
+    key: (String, &'static str),
+) -> Option<u64> {
+    let now = Instant::now();
+    let Ok(mut guard) = limiter.lock() else {
+        return None;
+    };
+    if now.duration_since(guard.global_window_start) >= OAUTH_FAILURE_AUDIT_WINDOW {
+        guard.global_window_start = now;
+        guard.global_emitted = 0;
+    }
+    if guard.per_key.len() >= MAX_TRACKED_OAUTH_FAILURE_AUDIT_KEYS
+        && !guard.per_key.contains_key(&key)
+    {
+        guard
+            .per_key
+            .retain(|_, (started, _, _)| now.duration_since(*started) < OAUTH_FAILURE_AUDIT_WINDOW);
+        if guard.per_key.len() >= MAX_TRACKED_OAUTH_FAILURE_AUDIT_KEYS
+            && let Some(oldest) = guard
+                .per_key
+                .iter()
+                .min_by_key(|(_, (started, _, _))| *started)
+                .map(|(k, _)| k.clone())
+        {
+            guard.per_key.remove(&oldest);
+        }
+    }
+    let global_available = guard.global_emitted < OAUTH_FAILURE_AUDIT_MAX_GLOBAL;
+    let (emitted, suppressed_prior) = {
+        let entry = guard.per_key.entry(key).or_insert((now, 0, 0));
+        if now.duration_since(entry.0) >= OAUTH_FAILURE_AUDIT_WINDOW {
+            entry.0 = now;
+            entry.1 = 0;
+        }
+        if entry.1 < OAUTH_FAILURE_AUDIT_MAX_PER_KEY && global_available {
+            entry.1 = entry.1.saturating_add(1);
+            let prior = std::mem::take(&mut entry.2);
+            (true, prior)
+        } else {
+            entry.2 = entry.2.saturating_add(1);
+            (false, 0)
+        }
+    };
+    if emitted {
+        guard.global_emitted = guard.global_emitted.saturating_add(1);
+        let global_prior = std::mem::take(&mut guard.global_suppressed);
+        Some(suppressed_prior.saturating_add(global_prior))
+    } else {
+        guard.global_suppressed = guard.global_suppressed.saturating_add(1);
+        None
     }
 }
 
@@ -10639,6 +10715,7 @@ pub struct InMemoryStore {
     audit_verify_semaphore: Arc<Semaphore>,
     audit_verify_timeout: Duration,
     argon2_limiter: Argon2Limiter,
+    oauth_failure_audit_limiter: Arc<StdMutex<OAuthFailureAuditState>>,
     #[cfg(any(test, feature = "test-support"))]
     pqc_verify_count: Arc<AtomicUsize>,
     #[cfg(any(test, feature = "test-support"))]
@@ -10903,6 +10980,7 @@ impl InMemoryStore {
             audit_verify_semaphore: Arc::new(Semaphore::new(max_concurrent)),
             audit_verify_timeout: timeout,
             argon2_limiter,
+            oauth_failure_audit_limiter: Arc::new(StdMutex::new(OAuthFailureAuditState::default())),
             #[cfg(any(test, feature = "test-support"))]
             pqc_verify_count: Arc::new(AtomicUsize::new(0)),
             #[cfg(any(test, feature = "test-support"))]
@@ -11251,6 +11329,20 @@ impl InMemoryStore {
             },
             |id| id.to_string(),
         );
+        let bucket_key = (
+            app_id.map_or_else(|| "unknown_client".to_owned(), |id| id.to_string()),
+            reason,
+        );
+        let Some(suppressed_prior) =
+            claim_oauth_failure_audit_slot(&self.oauth_failure_audit_limiter, bucket_key)
+        else {
+            tracing::warn!(
+                reason,
+                known_app = app_id.is_some(),
+                "suppressed repeated OAuth2 token exchange failure audit entry"
+            );
+            return;
+        };
         let _ = self
             .append_audit(AuditEvent {
                 actor_id: None,
@@ -11262,6 +11354,7 @@ impl InMemoryStore {
                     "application_id": app_id,
                     "client_id": client_id.chars().take(80).collect::<String>(),
                     "reason": reason,
+                    "suppressed_prior": suppressed_prior,
                 }),
                 status: AuditStatus::Failed,
                 error_message: Some(reason.to_owned()),
@@ -11271,34 +11364,28 @@ impl InMemoryStore {
 
     async fn verify_oauth_secret_with_overlap(
         &self,
+        app_id: Uuid,
         client_secret: ZeroizingSecret,
         primary_hash: ZeroizingSecret,
-        prev_hash: Option<ZeroizingSecret>,
+        prev: Option<(ZeroizingSecret, [u8; 32])>,
     ) -> Result<bool> {
+        let candidate_tag = oauth_secret_tag(app_id, &client_secret);
+        let selected_hash = match prev {
+            Some((fallback_hash, fallback_tag))
+                if token_hashes_equal(&candidate_tag, &fallback_tag) =>
+            {
+                fallback_hash
+            }
+            _ => primary_hash,
+        };
         match self
             .argon2_limiter
-            .try_verify_password_async(
-                secret_string(client_secret.expose_secret().as_str()),
-                primary_hash,
-            )
+            .try_verify_password_async(client_secret, selected_hash)
             .await
         {
             Ok(()) => Ok(true),
             Err(ServerError::TooManyRequests(msg)) => Err(ServerError::TooManyRequests(msg)),
-            Err(_) => match prev_hash {
-                Some(fallback_hash) => match self
-                    .argon2_limiter
-                    .try_verify_password_async(client_secret, fallback_hash)
-                    .await
-                {
-                    Ok(()) => Ok(true),
-                    Err(ServerError::TooManyRequests(msg)) => {
-                        Err(ServerError::TooManyRequests(msg))
-                    }
-                    Err(_) => Ok(false),
-                },
-                None => Ok(false),
-            },
+            Err(_) => Ok(false),
         }
     }
 
@@ -30739,11 +30826,12 @@ impl MetadataStore for InMemoryStore {
         actor: &AuthUser,
         req: CreateOAuthApplicationRequest,
     ) -> Result<CreateOAuthApplicationResponse> {
+        actor.require_interactive_session()?;
         actor.require_permission(Permission::UsersManage)?;
         let name = validate_oauth_application_name(&req.name)?;
         let description = validate_oauth_application_description(req.description.as_deref())?;
         let token_ttl_minutes = validate_oauth_application_ttl_minutes(req.token_ttl_minutes)?;
-        let scopes = validate_oauth_application_scopes(&req.scopes, &actor.profile.permissions)?;
+        let _ = validate_oauth_application_scopes(&req.scopes, &actor.profile.permissions)?;
 
         let client_id = generate_oauth_client_id()?;
         let client_secret = generate_oauth_client_secret()?;
@@ -30752,11 +30840,17 @@ impl MetadataStore for InMemoryStore {
             .hash_password_async(secret_string(client_secret.expose_secret().as_str()))
             .await?;
         let app_id = Uuid::new_v4();
+        let secret_tag = oauth_secret_tag(app_id, &client_secret);
         let created_by = actor.id();
         let created_by_username = actor.profile.username.clone();
+        let requested_scopes = req.scopes;
 
         let summary = self
             .audited_write(|guard| {
+                let (_, live_actor_perms) =
+                    guard.actor_effective_state(actor, Permission::UsersManage)?;
+                let scopes =
+                    validate_oauth_application_scopes(&requested_scopes, &live_actor_perms)?;
                 let now = Timestamp::now();
                 let active_count = guard
                     .oauth_applications
@@ -30782,9 +30876,11 @@ impl MetadataStore for InMemoryStore {
                     description: description.clone(),
                     client_id: client_id.clone(),
                     client_secret_hash: secret_string(secret_hash.clone()),
+                    client_secret_tag: secret_tag,
                     previous_secret_hash: None,
+                    previous_secret_tag: None,
                     previous_secret_expires_at: None,
-                    scopes: scopes.clone(),
+                    scopes,
                     token_ttl_minutes,
                     created_by,
                     created_by_username: created_by_username.clone(),
@@ -30831,6 +30927,7 @@ impl MetadataStore for InMemoryStore {
         app_id: Uuid,
         req: UpdateOAuthApplicationRequest,
     ) -> Result<OAuthApplicationSummary> {
+        actor.require_interactive_session()?;
         actor.require_permission(Permission::UsersManage)?;
         let next_name = req
             .name
@@ -30841,17 +30938,19 @@ impl MetadataStore for InMemoryStore {
             Some(raw) => Some(validate_oauth_application_description(Some(raw))?),
             None => None,
         };
-        let next_scopes = req
-            .scopes
-            .as_deref()
-            .map(|s| validate_oauth_application_scopes(s, &actor.profile.permissions))
-            .transpose()?;
+        let requested_scopes = req.scopes;
         let next_ttl = req
             .token_ttl_minutes
             .map(|ttl| validate_oauth_application_ttl_minutes(Some(ttl)))
             .transpose()?;
 
         self.audited_write(|guard| {
+            let (_, live_actor_perms) =
+                guard.actor_effective_state(actor, Permission::UsersManage)?;
+            let next_scopes = requested_scopes
+                .as_deref()
+                .map(|s| validate_oauth_application_scopes(s, &live_actor_perms))
+                .transpose()?;
             let now = Timestamp::now();
             let existing_revoked = guard
                 .oauth_applications
@@ -30894,7 +30993,7 @@ impl MetadataStore for InMemoryStore {
                 app.description = desc;
             }
             let mut scopes_reduced = false;
-            if let Some(scopes) = next_scopes.clone() {
+            if let Some(scopes) = next_scopes {
                 scopes_reduced = app.scopes.iter().any(|existing| !scopes.contains(existing));
                 app.scopes = scopes;
             }
@@ -30932,12 +31031,14 @@ impl MetadataStore for InMemoryStore {
         app_id: Uuid,
         req: RotateOAuthApplicationSecretRequest,
     ) -> Result<RotateOAuthApplicationSecretResponse> {
+        actor.require_interactive_session()?;
         actor.require_permission(Permission::UsersManage)?;
         let overlap_minutes = validate_oauth_rotation_overlap_minutes(req.overlap_minutes)?;
 
         // Fail fast before running Argon2id if the application is missing or already revoked.
         {
             let guard = self.read()?;
+            let _ = guard.actor_effective_state(actor, Permission::UsersManage)?;
             let app =
                 guard
                     .oauth_applications
@@ -30954,6 +31055,7 @@ impl MetadataStore for InMemoryStore {
         }
 
         let new_secret = generate_oauth_client_secret()?;
+        let new_tag = oauth_secret_tag(app_id, &new_secret);
         let new_hash = self
             .argon2_limiter
             .hash_password_async(secret_string(new_secret.expose_secret().as_str()))
@@ -30961,6 +31063,7 @@ impl MetadataStore for InMemoryStore {
 
         let (summary, previous_secret_expires_at) = self
             .audited_write(|guard| {
+                let _ = guard.actor_effective_state(actor, Permission::UsersManage)?;
                 let now = Timestamp::now();
                 let app = guard.oauth_applications.get_mut(&app_id).ok_or_else(|| {
                     ServerError::NotFound {
@@ -30975,13 +31078,16 @@ impl MetadataStore for InMemoryStore {
                 }
                 let old_hash =
                     std::mem::replace(&mut app.client_secret_hash, secret_string(new_hash.clone()));
+                let old_tag = std::mem::replace(&mut app.client_secret_tag, new_tag);
                 let prev_exp = if overlap_minutes > 0 {
                     let exp = now + SignedDuration::from_mins(i64::from(overlap_minutes));
                     app.previous_secret_hash = Some(old_hash);
+                    app.previous_secret_tag = Some(old_tag);
                     app.previous_secret_expires_at = Some(exp);
                     Some(exp)
                 } else {
                     app.previous_secret_hash = None;
+                    app.previous_secret_tag = None;
                     app.previous_secret_expires_at = None;
                     None
                 };
@@ -31020,8 +31126,10 @@ impl MetadataStore for InMemoryStore {
         actor: &AuthUser,
         app_id: Uuid,
     ) -> Result<RevokeOAuthApplicationResponse> {
+        actor.require_interactive_session()?;
         actor.require_permission(Permission::UsersManage)?;
         self.audited_write_optional(|guard| {
+            let _ = guard.actor_effective_state(actor, Permission::UsersManage)?;
             let now = Timestamp::now();
             let (name, client_id, existing_revoked) =
                 {
@@ -31052,6 +31160,7 @@ impl MetadataStore for InMemoryStore {
                 app.revoked_by = Some(actor.id());
                 app.updated_at = now;
                 app.previous_secret_hash = None;
+                app.previous_secret_tag = None;
                 app.previous_secret_expires_at = None;
             }
             let response = RevokeOAuthApplicationResponse {
@@ -31096,27 +31205,28 @@ impl MetadataStore for InMemoryStore {
                 .get(trimmed_id)
                 .and_then(|id| guard.oauth_applications.get(id))
                 .map(|app| {
-                    let prev_hash = app
+                    let prev = app
                         .previous_secret_expires_at
                         .filter(|exp| *exp > now)
                         .and_then(|_| {
                             app.previous_secret_hash
                                 .as_ref()
-                                .map(|h| secret_string(h.expose_secret().as_str()))
+                                .zip(app.previous_secret_tag)
+                                .map(|(h, tag)| (secret_string(h.expose_secret().as_str()), tag))
                         });
                     (
                         app.id,
                         app.name.clone(),
                         app.revoked_at.is_some(),
                         secret_string(app.client_secret_hash.expose_secret().as_str()),
-                        prev_hash,
+                        prev,
                         app.scopes.clone(),
                         app.token_ttl_minutes,
                     )
                 })
         };
 
-        let Some((app_id, app_name, is_revoked, primary_hash, prev_hash, app_scopes, ttl_minutes)) =
+        let Some((app_id, app_name, is_revoked, primary_hash, prev, app_scopes, ttl_minutes)) =
             lookup
         else {
             let dummy = dummy_password_hash_async().await?;
@@ -31151,7 +31261,7 @@ impl MetadataStore for InMemoryStore {
         }
 
         if !self
-            .verify_oauth_secret_with_overlap(client_secret, primary_hash, prev_hash)
+            .verify_oauth_secret_with_overlap(app_id, client_secret, primary_hash, prev)
             .await?
         {
             self.record_oauth_exchange_failure(Some(app_id), trimmed_id, "invalid_secret")

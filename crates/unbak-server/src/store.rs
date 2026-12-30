@@ -2257,13 +2257,13 @@ pub fn validate_oauth_rotation_overlap_minutes(overlap_minutes: u16) -> Result<u
 ///
 /// Enforces deny-by-default least privilege:
 /// - Must contain at least one permission.
-/// - Cannot include `users:manage` or `roles:manage` (applications cannot manage users, roles, or
-///   other applications).
+/// - Cannot include `users:manage`, `roles:manage`, or `samples:unmask` (applications cannot
+///   manage users, roles, or other applications, nor unmask raw PII samples).
 /// - Every requested permission must be within `caller_effective` to prevent privilege escalation.
 ///
 /// # Errors
 /// Returns [`ServerError::Validation`] if scopes are empty, contain disallowed administrative
-/// permissions, or exceed `caller_effective`.
+/// or human-only permissions, or exceed `caller_effective`.
 pub fn validate_oauth_application_scopes(
     requested: &[Permission],
     caller_effective: &[Permission],
@@ -2295,7 +2295,7 @@ pub fn validate_oauth_application_scopes(
     if !disallowed.is_empty() {
         let names: Vec<&'static str> = disallowed.iter().map(|p| p.as_str()).collect();
         return Err(ServerError::Validation(format!(
-            "OAuth2 applications cannot be granted user, role, or application management permissions: {}",
+            "OAuth2 applications cannot be granted user/role/application management or raw-sample unmasking permissions: {}",
             names.join(", ")
         )));
     }

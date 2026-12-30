@@ -592,21 +592,24 @@ fn build_paths() -> Value {
     add(
         "/api/auth/oauth/token",
         json!({
-            "post": op(
-                "exchangeOAuthToken",
-                "auth",
-                "Exchange workspace OAuth2 client_credentials (application/x-www-form-urlencoded or application/json) for a short-lived ML-DSA-65 signed unbak_pqt_ bearer token",
-                false,
-                json!([]),
-                Some(json!({
-                    "required": true,
-                    "content": {
-                        "application/x-www-form-urlencoded": { "schema": ref_schema("OAuthTokenRequest") },
-                        "application/json": { "schema": ref_schema("OAuthTokenRequest") }
-                    }
-                })),
-                "200",
-                ref_schema("OAuthTokenResponse"),
+            "post": with_429_response(
+                op(
+                    "exchangeOAuthToken",
+                    "auth",
+                    "Exchange workspace OAuth2 client_credentials (application/x-www-form-urlencoded or application/json) for a short-lived ML-DSA-65 signed unbak_pqt_ bearer token",
+                    false,
+                    json!([]),
+                    Some(json!({
+                        "required": true,
+                        "content": {
+                            "application/x-www-form-urlencoded": { "schema": ref_schema("OAuthTokenRequest") },
+                            "application/json": { "schema": ref_schema("OAuthTokenRequest") }
+                        }
+                    })),
+                    "200",
+                    ref_schema("OAuthTokenResponse"),
+                ),
+                "OAuth2 token exchange rate limit or Argon2id verification concurrency limit reached; retry shortly",
             )
         }),
     );
