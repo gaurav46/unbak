@@ -615,15 +615,17 @@ impl DeidTransform {
 
     /// Returns `true` when at least one column in the compiled plan uses two-pass
     /// [`ColumnRule::Geo`] spatial density profiling.
+    #[cfg(test)]
     #[must_use]
-    pub fn needs_geo_profiling(&self) -> bool {
+    fn needs_geo_profiling(&self) -> bool {
         !self.geo_profilers.is_empty()
     }
 
     /// Borrow finalized [`GeoProfile`]s keyed by `geo_group` (populated after
     /// [`Self::finalize_categorical_profiles`]).
+    #[cfg(test)]
     #[must_use]
-    pub fn geo_profiles(&self) -> &BTreeMap<String, GeoProfile> {
+    fn geo_profiles(&self) -> &BTreeMap<String, GeoProfile> {
         &self.geo_profiles
     }
 
