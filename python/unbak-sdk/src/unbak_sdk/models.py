@@ -231,6 +231,10 @@ class Run(_ResponseModel):
     diagnostic_reason: str | None = None
     diagnostic_expires_at: datetime | None = None
     failure_reason: str | None = None
+    worker_zone: str | None = None
+    dead_letter_policy: Any | None = None
+    rows_rejected: int = Field(default=0, ge=0)
+    rejection_reasons: dict[str, int] = Field(default_factory=dict)
     partitions: list[RunPartition] = Field(default_factory=list)
 
     def summary_metadata(self) -> dict[str, Any]:
@@ -319,6 +323,10 @@ class Pipeline(_ResponseModel):
     pending_freshness_discovery_job_id: UUID | None = None
     pending_freshness_scheduled_for: datetime | None = None
     pending_freshness_snapshot_at: datetime | None = None
+    worker_zone: str | None = None
+    dead_letter_policy: Any | None = None
+    parent_pipeline_id: UUID | None = None
+    parent_policy_update_available: bool = False
     tags: list[PipelineTag] = Field(default_factory=list)
     created_by: UUID
     created_at: datetime
@@ -346,6 +354,9 @@ class ComplianceReport(_ResponseModel):
     fuzzy_pages_measured: int = Field(ge=0)
     rows_in: int = Field(ge=0)
     rows_out: int = Field(ge=0)
+    rows_rejected: int = Field(default=0, ge=0)
+    rejection_reasons: dict[str, int] = Field(default_factory=dict)
+    dead_letter_artifacts: list[dict[str, Any]] = Field(default_factory=list)
     report_hash: str
     created_at: datetime
 

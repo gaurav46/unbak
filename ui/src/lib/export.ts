@@ -39,6 +39,20 @@ export function formatComplianceReportCsv(report: ComplianceReport): string {
   const rowRuleHits = Object.entries(report.row_rule_hits)
     .map(([rule, hits]) => `${rule}:${hits}`)
     .join('; ');
+  const rejectionReasons = Object.entries(report.rejection_reasons ?? {})
+    .map(([reason, count]) => `${reason}:${count}`)
+    .join('; ');
+  const deadLetterArtifacts = (report.dead_letter_artifacts ?? [])
+    .map((artifact) =>
+      artifact.key_id
+        ? `${artifact.uri} (${artifact.row_count} rows, ${artifact.key_id}${
+            artifact.key_version !== null && artifact.key_version !== undefined
+              ? ` v${artifact.key_version}`
+              : ''
+          })`
+        : `${artifact.uri} (${artifact.row_count} rows)`,
+    )
+    .join('; ');
   const approverIds = report.approver_ids.join('; ');
 
   const headers = [
@@ -52,6 +66,9 @@ export function formatComplianceReportCsv(report: ComplianceReport): string {
     'fuzzy_pages_measured',
     'rows_in',
     'rows_out',
+    'rows_rejected',
+    'rejection_reasons',
+    'dead_letter_artifacts',
     'approver_ids',
     'key_versions',
     'row_rule_hits',
@@ -72,6 +89,9 @@ export function formatComplianceReportCsv(report: ComplianceReport): string {
     report.fuzzy_pages_measured,
     report.rows_in,
     report.rows_out,
+    report.rows_rejected ?? 0,
+    rejectionReasons,
+    deadLetterArtifacts,
     approverIds,
     keyVersions,
     rowRuleHits,

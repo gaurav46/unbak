@@ -4451,6 +4451,7 @@ mod tests {
                 created_at: now,
                 started_at: Some(now),
                 finished_at: None,
+                worker_zone: None,
             },
             target: ProbeJobTargetSpec {
                 target_kind: ProbeJobTargetKind::Connection,
@@ -4460,6 +4461,7 @@ mod tests {
                 object_store_url: None,
                 secret_id: Some(Uuid::new_v4()),
                 ssh_tunnel_secret_id: None,
+                worker_zone: None,
             },
             wrapped_secret: Some(wrapped),
             wrapped_ssh_tunnel_secret: None,
@@ -4850,6 +4852,7 @@ mod tests {
             created_at: now,
             started_at: Some(now),
             finished_at: None,
+            worker_zone: None,
         }
     }
 
@@ -4919,6 +4922,7 @@ mod tests {
                 object_store_url: None,
                 secret_id: None,
                 ssh_tunnel_secret_id: None,
+                worker_zone: None,
             },
             wrapped_secret: None,
             wrapped_ssh_tunnel_secret: None,
@@ -5613,6 +5617,7 @@ mod tests {
                 object_store_url: None,
                 secret_id: None,
                 ssh_tunnel_secret_id: None,
+                worker_zone: None,
             },
             wrapped_secret: None,
             wrapped_ssh_tunnel_secret: None,

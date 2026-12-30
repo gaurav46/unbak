@@ -16,6 +16,7 @@ export type WorkerPathValidation =
   { ok: true; value: string | null } | { ok: false; error: string };
 
 export interface WorkerSnippetOptions {
+  zone?: string | null;
   kekFile?: string | null;
   allowedBackupDir?: string | null;
 }
@@ -157,15 +158,19 @@ export function escapePosixSingleQuoted(value: string): string {
 
 export function buildWorkerRemediationCommand(options?: WorkerRemediationCommandOptions): string {
   const serverUrl = resolveDefaultServerUrl(options);
-  const args = [
-    'unbak-worker',
+  const args = ['unbak-worker'];
+  const zone = options?.zone?.trim();
+  if (zone) {
+    args.push('--zone', escapePosixSingleQuoted(zone));
+  }
+  args.push(
     '--server-url',
     escapePosixSingleQuoted(serverUrl),
     '--worker-id',
     'worker-prod-1',
     '--token-file',
     '/path/to/worker-token',
-  ];
+  );
   const rawKekFile =
     options?.kekFile === undefined ? DEFAULT_REMEDIATION_KEK_FILE : options.kekFile;
   const kekFile = rawKekFile?.trim();

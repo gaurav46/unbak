@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type {
+  JsonColumnSchema,
   PolicyColumnRule,
   PolicyDefinition,
   PolicyExport,
@@ -37,6 +38,7 @@ import {
   LEAF_COLUMN_ACTIONS,
   MAX_CSV_FIELD_INDEX,
   MAX_CSV_INDEX_RULES,
+  pickPriorityDiscoveredJsonPath,
   sanitizeTransformParamsForAction,
   seedTransformParamsForAction,
   stripConsistentWithFromParams,
@@ -2921,6 +2923,80 @@ describe('policyJson and policyDiff with transform_params', () => {
         'dbo.Patients.name',
       ),
     ).toMatch(/email_domain/i);
+  });
+
+  it('seeds json_mask path rules from the highest-priority discovered JSON leaf path', () => {
+    const schema: JsonColumnSchema = {
+      table_ref: 'dbo.Patients',
+      column_name: 'intake_notes',
+      sampled_rows: 10,
+      parse_error_rows: 0,
+      truncated: false,
+      nodes: [
+        {
+          path: '$',
+          parent_path: null,
+          key: '$',
+          depth: 0,
+          value_types: ['object'],
+          present_count: 10,
+          frequency: 1,
+          is_leaf: false,
+          masked_samples: [],
+          sensitivity_hint: null,
+        },
+        {
+          path: '$.meta.source',
+          parent_path: '$',
+          key: 'source',
+          depth: 2,
+          value_types: ['string'],
+          present_count: 10,
+          frequency: 1,
+          is_leaf: true,
+          masked_samples: ['E**'],
+          sensitivity_hint: null,
+        },
+        {
+          path: '$.member.email',
+          parent_path: '$',
+          key: 'email',
+          depth: 2,
+          value_types: ['string'],
+          present_count: 9,
+          frequency: 0.9,
+          is_leaf: true,
+          masked_samples: ['a***@e***.org'],
+          sensitivity_hint: 'phi.direct',
+        },
+        {
+          path: '$.member.dob',
+          parent_path: '$',
+          key: 'dob',
+          depth: 2,
+          value_types: ['string'],
+          present_count: 8,
+          frequency: 0.8,
+          is_leaf: true,
+          masked_samples: ['19**-**-**'],
+          sensitivity_hint: 'phi.quasi',
+        },
+      ],
+      sample_documents: [],
+    };
+
+    expect(pickPriorityDiscoveredJsonPath(schema)).toBe('$.member.email');
+    expect(pickPriorityDiscoveredJsonPath(schema, new Set(['$.member.email']))).toBe(
+      '$.member.dob',
+    );
+    expect(defaultPathRulesForAction('json_mask', undefined, schema)[0]!.path).toBe(
+      '$.member.email',
+    );
+    expect(defaultPathRuleForAction('json_mask', undefined, undefined, schema).path).toBe(
+      '$.member.email',
+    );
+    // Falls back cleanly when no discovered schema is available.
+    expect(defaultPathRulesForAction('json_mask', undefined, null)[0]!.path).toBe('$.patient.ssn');
   });
 
   it('supports random_boolean labels, seeding, sanitizing, summarizing, diff formatting, and validation', () => {

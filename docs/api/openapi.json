@@ -374,6 +374,34 @@
         ],
         "type": "object"
       },
+      "ArrayElementRuleParam": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/ColumnAction"
+          },
+          "key_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "transform_params": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TransformParams"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
       "AuditEntry": {
         "properties": {
           "action": {
@@ -718,6 +746,12 @@
       },
       "CatalogResponse": {
         "properties": {
+          "json_schemas": {
+            "items": {
+              "$ref": "#/components/schemas/JsonColumnSchemaDto"
+            },
+            "type": "array"
+          },
           "snapshot": {
             "$ref": "#/components/schemas/SourceSnapshot"
           },
@@ -1204,6 +1238,16 @@
             "format": "uuid",
             "type": "string"
           },
+          "dead_letter_policy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeadLetterPolicy"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "destination_namespace_format": {
             "type": [
               "string",
@@ -1223,6 +1267,9 @@
             "$ref": "#/components/schemas/DriftPolicy"
           },
           "include_destination_metadata_columns": {
+            "type": "boolean"
+          },
+          "link_to_parent": {
             "type": "boolean"
           },
           "name": {
@@ -1308,6 +1355,9 @@
               }
             ]
           },
+          "inheritance_mode": {
+            "$ref": "#/components/schemas/PolicyInheritanceMode"
+          },
           "name": {
             "type": "string"
           },
@@ -1372,7 +1422,8 @@
           "cross_table_sum",
           "continuous",
           "event_timestamps",
-          "geo"
+          "geo",
+          "array_map"
         ],
         "type": "string"
       },
@@ -1737,6 +1788,12 @@
               "null"
             ]
           },
+          "json_schemas": {
+            "items": {
+              "$ref": "#/components/schemas/JsonColumnSchemaDto"
+            },
+            "type": "array"
+          },
           "snapshot_key": {
             "type": "string"
           },
@@ -1886,6 +1943,12 @@
             "format": "date-time",
             "type": "string"
           },
+          "dead_letter_artifacts": {
+            "items": {
+              "$ref": "#/components/schemas/DeadLetterArtifact"
+            },
+            "type": "array"
+          },
           "fuzzy_pages_measured": {
             "minimum": 0,
             "type": "integer"
@@ -1907,6 +1970,13 @@
             "format": "uuid",
             "type": "string"
           },
+          "rejection_reasons": {
+            "additionalProperties": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "object"
+          },
           "report_hash": {
             "type": "string"
           },
@@ -1921,6 +1991,10 @@
             "type": "integer"
           },
           "rows_out": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rows_rejected": {
             "minimum": 0,
             "type": "integer"
           },
@@ -2036,6 +2110,13 @@
           },
           "ssh_tunnel_secret_id": {
             "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "worker_zone": {
+            "maxLength": 63,
             "type": [
               "string",
               "null"
@@ -2310,6 +2391,13 @@
               "string",
               "null"
             ]
+          },
+          "worker_zone": {
+            "maxLength": 63,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -2400,6 +2488,16 @@
           "connection_id": {
             "format": "uuid",
             "type": "string"
+          },
+          "dead_letter_policy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeadLetterPolicy"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "destination_namespace_format": {
             "type": [
@@ -2532,6 +2630,14 @@
           },
           "target_mode": {
             "$ref": "#/components/schemas/TargetMode"
+          },
+          "worker_zone": {
+            "description": "Optional normalized worker zone tag restricting execution to workers serving this exact zone; null targets unzoned default workers.",
+            "maxLength": 63,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -2598,6 +2704,16 @@
         "properties": {
           "definition": {
             "$ref": "#/components/schemas/PolicyDefinition"
+          },
+          "override_patch": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PolicyOverridePatch"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -2706,6 +2822,13 @@
           },
           "ssh_tunnel_secret_id": {
             "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "worker_zone": {
+            "maxLength": 63,
             "type": [
               "string",
               "null"
@@ -2949,6 +3072,98 @@
         },
         "required": [
           "value"
+        ],
+        "type": "object"
+      },
+      "DeadLetterArtifact": {
+        "properties": {
+          "byte_size": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "key_id": {
+            "maxLength": 128,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key_version": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "row_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "uri": {
+            "maxLength": 512,
+            "type": "string"
+          }
+        },
+        "required": [
+          "uri",
+          "row_count",
+          "byte_size"
+        ],
+        "type": "object"
+      },
+      "DeadLetterMode": {
+        "enum": [
+          "fail_partition",
+          "quarantine_continue"
+        ],
+        "type": "string"
+      },
+      "DeadLetterPolicy": {
+        "properties": {
+          "allowed_columns": {
+            "items": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 128,
+            "type": "array"
+          },
+          "encryption_key_id": {
+            "maxLength": 128,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "encryption_key_version": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "max_rejected_rows_per_partition": {
+            "maximum": 1000000,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "mode": {
+            "$ref": "#/components/schemas/DeadLetterMode"
+          },
+          "uri_prefix": {
+            "maxLength": 512,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "mode"
         ],
         "type": "object"
       },
@@ -3235,6 +3450,13 @@
           },
           "trigger_source": {
             "$ref": "#/components/schemas/DiscoveryJobTrigger"
+          },
+          "worker_zone": {
+            "maxLength": 63,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -3596,6 +3818,12 @@
       },
       "FailPartitionRequest": {
         "properties": {
+          "dead_letter_artifacts": {
+            "items": {
+              "$ref": "#/components/schemas/DeadLetterArtifact"
+            },
+            "type": "array"
+          },
           "error_category": {
             "type": [
               "string",
@@ -3620,8 +3848,19 @@
             },
             "type": "array"
           },
+          "rejection_reasons": {
+            "additionalProperties": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "object"
+          },
           "retryable": {
             "type": "boolean"
+          },
+          "rows_rejected": {
+            "minimum": 0,
+            "type": "integer"
           },
           "worker_id": {
             "type": "string"
@@ -4102,6 +4341,117 @@
         ],
         "type": "string"
       },
+      "JsonColumnSchemaDto": {
+        "properties": {
+          "column_name": {
+            "type": "string"
+          },
+          "nodes": {
+            "items": {
+              "$ref": "#/components/schemas/JsonSchemaNodeDto"
+            },
+            "type": "array"
+          },
+          "parse_error_rows": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sample_documents": {
+            "items": {},
+            "type": "array"
+          },
+          "sampled_rows": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "table_ref": {
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "table_ref",
+          "column_name",
+          "sampled_rows",
+          "parse_error_rows",
+          "truncated",
+          "nodes"
+        ],
+        "type": "object"
+      },
+      "JsonSchemaNodeDto": {
+        "properties": {
+          "depth": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "frequency": {
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "is_leaf": {
+            "type": "boolean"
+          },
+          "key": {
+            "type": "string"
+          },
+          "masked_samples": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "parent_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "type": "string"
+          },
+          "present_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sensitivity_hint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "value_types": {
+            "items": {
+              "$ref": "#/components/schemas/JsonValueKind"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "path",
+          "key",
+          "depth",
+          "value_types",
+          "present_count",
+          "frequency",
+          "is_leaf"
+        ],
+        "type": "object"
+      },
+      "JsonValueKind": {
+        "enum": [
+          "object",
+          "array",
+          "string",
+          "number",
+          "boolean",
+          "null"
+        ],
+        "type": "string"
+      },
       "KeyMetadataResponse": {
         "properties": {
           "active_kek_id": {
@@ -4132,6 +4482,13 @@
           },
           "worker_id": {
             "type": "string"
+          },
+          "zone": {
+            "maxLength": 63,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -4190,6 +4547,13 @@
           },
           "worker_id": {
             "type": "string"
+          },
+          "zone": {
+            "maxLength": 63,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -4227,6 +4591,13 @@
           },
           "worker_id": {
             "type": "string"
+          },
+          "zone": {
+            "maxLength": 63,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -4282,6 +4653,13 @@
           },
           "worker_id": {
             "type": "string"
+          },
+          "zone": {
+            "maxLength": 63,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -5057,14 +5435,31 @@
             "minimum": 0,
             "type": "integer"
           },
+          "dead_letter_artifacts": {
+            "items": {
+              "$ref": "#/components/schemas/DeadLetterArtifact"
+            },
+            "type": "array"
+          },
           "partition_id": {
             "type": "string"
+          },
+          "rejection_reasons": {
+            "additionalProperties": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "object"
           },
           "rows_in": {
             "minimum": 0,
             "type": "integer"
           },
           "rows_out": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rows_rejected": {
             "minimum": 0,
             "type": "integer"
           }
@@ -5231,6 +5626,16 @@
             "format": "uuid",
             "type": "string"
           },
+          "dead_letter_policy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeadLetterPolicy"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "destination_namespace_format": {
             "type": [
               "string",
@@ -5322,6 +5727,19 @@
             "format": "date-time",
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "parent_pipeline_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parent_policy_update_available": {
+            "type": [
+              "boolean",
               "null"
             ]
           },
@@ -5438,6 +5856,14 @@
           },
           "target_mode": {
             "$ref": "#/components/schemas/TargetMode"
+          },
+          "worker_zone": {
+            "description": "Optional normalized worker zone tag restricting execution to workers serving this exact zone; null targets unzoned default workers.",
+            "maxLength": 63,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -5495,6 +5921,16 @@
           "connection_id": {
             "format": "uuid",
             "type": "string"
+          },
+          "dead_letter_policy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeadLetterPolicy"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "destination_namespace_format": {
             "type": [
@@ -5655,6 +6091,14 @@
           },
           "target_mode": {
             "$ref": "#/components/schemas/TargetMode"
+          },
+          "worker_zone": {
+            "description": "Optional normalized worker zone tag restricting execution to workers serving this exact zone; null targets unzoned default workers.",
+            "maxLength": 63,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -6362,6 +6806,13 @@
             "format": "uuid",
             "type": "string"
           },
+          "inherited_parent_version": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "latest_approved_version": {
             "anyOf": [
               {
@@ -6390,6 +6841,32 @@
           "name": {
             "type": "string"
           },
+          "parent_latest_approved_version": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "parent_policy_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parent_policy_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parent_update_available": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "sink_id": {
             "format": "uuid",
             "type": "string"
@@ -6409,6 +6886,85 @@
           "created_by",
           "created_at",
           "latest_version"
+        ],
+        "type": "object"
+      },
+      "PolicyColumnOrigin": {
+        "properties": {
+          "column": {
+            "type": "string"
+          },
+          "introduced_in_parent_version": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "origin": {
+            "$ref": "#/components/schemas/PolicyColumnOriginKind"
+          },
+          "parent_rule": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PolicyColumnRule"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "schema_name": {
+            "type": "string"
+          },
+          "table_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema_name",
+          "table_name",
+          "column",
+          "origin"
+        ],
+        "type": "object"
+      },
+      "PolicyColumnOriginKind": {
+        "enum": [
+          "inherited",
+          "inherited_new",
+          "overridden",
+          "locked_by_parent",
+          "child_only"
+        ],
+        "type": "string"
+      },
+      "PolicyColumnOverride": {
+        "properties": {
+          "column": {
+            "type": "string"
+          },
+          "rule": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PolicyColumnRule"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "schema_name": {
+            "type": "string"
+          },
+          "table_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema_name",
+          "table_name",
+          "column"
         ],
         "type": "object"
       },
@@ -6451,6 +7007,9 @@
               "string",
               "null"
             ]
+          },
+          "locked_for_children": {
+            "type": "boolean"
           },
           "output_name": {
             "maxLength": 128,
@@ -6629,6 +7188,177 @@
           },
           "write_strategy": {
             "$ref": "#/components/schemas/IncrementalWriteStrategy"
+          }
+        },
+        "type": "object"
+      },
+      "PolicyInheritanceConflict": {
+        "properties": {
+          "column": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/PolicyInheritanceConflictKind"
+          },
+          "message": {
+            "type": "string"
+          },
+          "schema_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "table_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind",
+          "message"
+        ],
+        "type": "object"
+      },
+      "PolicyInheritanceConflictKind": {
+        "enum": [
+          "locked_by_parent",
+          "parent_removed_table",
+          "parent_removed_column",
+          "parent_modified_overridden_column",
+          "lower_env_guardrail_adjusted"
+        ],
+        "type": "string"
+      },
+      "PolicyInheritanceMode": {
+        "enum": [
+          "detached",
+          "linked_child"
+        ],
+        "type": "string"
+      },
+      "PolicyInheritanceStatusResponse": {
+        "properties": {
+          "column_origins": {
+            "items": {
+              "$ref": "#/components/schemas/PolicyColumnOrigin"
+            },
+            "type": "array"
+          },
+          "inherited_parent_version": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "local_override_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "parent_definition": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PolicyDefinition"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "parent_latest_approved_version": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "parent_policy_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parent_policy_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parent_update_available": {
+            "type": "boolean"
+          },
+          "pending_new_parent_rules": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pending_updated_parent_rules": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "policy_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "policy_id",
+          "parent_update_available",
+          "pending_new_parent_rules",
+          "pending_updated_parent_rules",
+          "local_override_count",
+          "column_origins"
+        ],
+        "type": "object"
+      },
+      "PolicyOverridePatch": {
+        "properties": {
+          "column_overrides": {
+            "items": {
+              "$ref": "#/components/schemas/PolicyColumnOverride"
+            },
+            "type": "array"
+          },
+          "row_overrides": {
+            "items": {
+              "$ref": "#/components/schemas/PolicyRowOverride"
+            },
+            "type": "array"
+          },
+          "subsetting_override": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PolicySubsettingOverride"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "table_overrides": {
+            "items": {
+              "$ref": "#/components/schemas/PolicyTableOverride"
+            },
+            "type": "array"
+          },
+          "virtual_foreign_keys_override": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/PolicyVirtualForeignKey"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object"
@@ -6865,6 +7595,28 @@
           "recommendation_groups",
           "total_recommendations",
           "similar_column_groups"
+        ],
+        "type": "object"
+      },
+      "PolicyRowOverride": {
+        "properties": {
+          "rows": {
+            "items": {
+              "$ref": "#/components/schemas/PolicyRowRule"
+            },
+            "type": "array"
+          },
+          "schema_name": {
+            "type": "string"
+          },
+          "table_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema_name",
+          "table_name",
+          "rows"
         ],
         "type": "object"
       },
@@ -7105,6 +7857,71 @@
         ],
         "type": "object"
       },
+      "PolicySubsettingOverride": {
+        "properties": {
+          "config": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PolicySubsettingConfig"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "PolicyTableOverride": {
+        "properties": {
+          "entity_key_column": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "entity_type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "excluded": {
+            "type": "boolean"
+          },
+          "incremental": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PolicyIncrementalConfig"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "mode": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TableMode"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "schema_name": {
+            "type": "string"
+          },
+          "table_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema_name",
+          "table_name"
+        ],
+        "type": "object"
+      },
       "PolicyTableRef": {
         "properties": {
           "schema_name": {
@@ -7212,6 +8029,23 @@
             "format": "uuid",
             "type": "string"
           },
+          "inherited_parent_version": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "override_patch": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PolicyOverridePatch"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "policy_id": {
             "format": "uuid",
             "type": "string"
@@ -7291,6 +8125,23 @@
           "id": {
             "format": "uuid",
             "type": "string"
+          },
+          "inherited_parent_version": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "override_patch": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PolicyOverridePatch"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "policy_id": {
             "format": "uuid",
@@ -7871,6 +8722,13 @@
           },
           "target_kind": {
             "$ref": "#/components/schemas/ProbeJobTargetKind"
+          },
+          "worker_zone": {
+            "maxLength": 63,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -7937,6 +8795,13 @@
           },
           "target_kind": {
             "$ref": "#/components/schemas/ProbeJobTargetKind"
+          },
+          "worker_zone": {
+            "maxLength": 63,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -9109,6 +9974,16 @@
           "data_committed": {
             "type": "boolean"
           },
+          "dead_letter_policy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeadLetterPolicy"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "destination_namespace_format": {
             "type": [
               "string",
@@ -9240,11 +10115,22 @@
           "read_mode": {
             "$ref": "#/components/schemas/PlannedReadMode"
           },
+          "rejection_reasons": {
+            "additionalProperties": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "object"
+          },
           "rows_in": {
             "minimum": 0,
             "type": "integer"
           },
           "rows_out": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rows_rejected": {
             "minimum": 0,
             "type": "integer"
           },
@@ -9296,6 +10182,13 @@
               "type": "array"
             },
             "type": "array"
+          },
+          "worker_zone": {
+            "maxLength": 63,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -9535,6 +10428,22 @@
             "type": "integer"
           },
           "checkpoint": {},
+          "dead_letter_artifacts": {
+            "items": {
+              "$ref": "#/components/schemas/DeadLetterArtifact"
+            },
+            "type": "array"
+          },
+          "dead_letter_policy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeadLetterPolicy"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "error_category": {
             "type": [
               "string",
@@ -9604,6 +10513,17 @@
           },
           "partition_id": {
             "type": "string"
+          },
+          "rejection_reasons": {
+            "additionalProperties": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "object"
+          },
+          "rows_rejected": {
+            "minimum": 0,
+            "type": "integer"
           },
           "run_id": {
             "format": "uuid",
@@ -10369,6 +11289,13 @@
               "string",
               "null"
             ]
+          },
+          "worker_zone": {
+            "maxLength": 63,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -10521,6 +11448,67 @@
           "overridden"
         ],
         "type": "string"
+      },
+      "SyncPolicyWithParentRequest": {
+        "properties": {
+          "parent_version": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "SyncPolicyWithParentResponse": {
+        "properties": {
+          "added_parent_rules": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "conflicts": {
+            "items": {
+              "$ref": "#/components/schemas/PolicyInheritanceConflict"
+            },
+            "type": "array"
+          },
+          "from_parent_version": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "kept_overrides": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "policy": {
+            "$ref": "#/components/schemas/Policy"
+          },
+          "to_parent_version": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "updated_parent_rules": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "version": {
+            "$ref": "#/components/schemas/PolicyVersion"
+          }
+        },
+        "required": [
+          "policy",
+          "version",
+          "to_parent_version",
+          "added_parent_rules",
+          "updated_parent_rules",
+          "kept_overrides",
+          "conflicts"
+        ],
+        "type": "object"
       },
       "SystemStatusResponse": {
         "properties": {
@@ -10905,6 +11893,13 @@
               "string",
               "null"
             ]
+          },
+          "worker_zone": {
+            "maxLength": 63,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -11058,6 +12053,13 @@
           },
           "ssh_tunnel_secret_id": {
             "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "worker_zone": {
+            "maxLength": 63,
             "type": [
               "string",
               "null"
@@ -11261,6 +12263,16 @@
               "null"
             ]
           },
+          "element_rule": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ArrayElementRuleParam"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "email_domain": {
             "maxLength": 253,
             "minLength": 1,
@@ -11462,6 +12474,16 @@
               }
             ]
           },
+          "on_element_error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ParseErrorFallback"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "on_empty_group": {
             "oneOf": [
               {
@@ -11555,6 +12577,12 @@
             ]
           },
           "preserve_case": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "preserve_null_elements": {
             "type": [
               "boolean",
               "null"
@@ -12016,6 +13044,13 @@
               "string",
               "null"
             ]
+          },
+          "worker_zone": {
+            "maxLength": 63,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -12125,6 +13160,16 @@
           "connection_id": {
             "format": "uuid",
             "type": "string"
+          },
+          "dead_letter_policy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeadLetterPolicy"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "destination_namespace_format": {
             "type": [
@@ -12257,6 +13302,14 @@
           },
           "target_mode": {
             "$ref": "#/components/schemas/TargetMode"
+          },
+          "worker_zone": {
+            "description": "Optional normalized worker zone tag restricting execution to workers serving this exact zone; null targets unzoned default workers.",
+            "maxLength": 63,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -12358,6 +13411,14 @@
             },
             "maxItems": 10,
             "type": "array"
+          },
+          "worker_zone": {
+            "description": "Optional normalized worker zone tag restricting execution to workers serving this exact zone; null targets unzoned default workers.",
+            "maxLength": 63,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -12541,6 +13602,13 @@
           },
           "ssh_tunnel_secret_id": {
             "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "worker_zone": {
+            "maxLength": 63,
             "type": [
               "string",
               "null"
@@ -13201,6 +14269,13 @@
           },
           "worker_id": {
             "type": "string"
+          },
+          "zone": {
+            "maxLength": 63,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -23391,7 +24466,97 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Atomically clone a policy and optionally copy rules as draft v1 (policies:author)",
+        "summary": "Atomically clone a policy and optionally copy rules as draft v1 or link as a child policy (policies:author)",
+        "tags": [
+          "policies"
+        ]
+      }
+    },
+    "/api/policies/{id}/detach": {
+      "post": {
+        "operationId": "detachPolicy",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Policy"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Detach a linked child policy into a standalone policy while retaining its resolved definition and version history (policies:author)",
         "tags": [
           "policies"
         ]
@@ -23492,6 +24657,96 @@
           }
         ],
         "summary": "Export policy and version metadata for backup or environment promotion",
+        "tags": [
+          "policies"
+        ]
+      }
+    },
+    "/api/policies/{id}/inheritance": {
+      "get": {
+        "operationId": "getPolicyInheritance",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PolicyInheritanceStatusResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Get parent-child inheritance status, column origins, and pending parent updates for a policy",
         "tags": [
           "policies"
         ]
@@ -23891,6 +25146,106 @@
           }
         ],
         "summary": "Compute stateless server-side subset row and byte volume estimates for a policy draft or version (catalog:read)",
+        "tags": [
+          "policies"
+        ]
+      }
+    },
+    "/api/policies/{id}/sync-parent": {
+      "post": {
+        "operationId": "syncPolicyWithParent",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SyncPolicyWithParentRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyncPolicyWithParentResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Sync a linked child policy with a newer approved parent version by staging a new child draft version (policies:author)",
         "tags": [
           "policies"
         ]

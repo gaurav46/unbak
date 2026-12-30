@@ -86,8 +86,8 @@ use crate::models::{
     HeartbeatDiscoveryJobRequest, HeartbeatRequest, ImportPipelineRequest,
     ImportTransformPresetItemResult, ImportTransformPresetStatus, ImportTransformPresetsRequest,
     ImportTransformPresetsResponse, InvitationDeliveryStatus, InvitationStatus,
-    LeaseDiscoveryJobRequest, LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest,
-    LeasedDiscoveryJob, LeasedProbeJob, LeasedWork, LineageEdge, LoginResponse,
+    JsonColumnSchemaDto, LeaseDiscoveryJobRequest, LeasePartitionRequest, LeaseProbeJobRequest,
+    LeaseWorkRequest, LeasedDiscoveryJob, LeasedProbeJob, LeasedWork, LineageEdge, LoginResponse,
     LogoutOtherSessionsResponse, LogoutResponse, MAX_INVITATION_EXPIRY_HOURS,
     MAX_PARTITION_ATTEMPT_HISTORY, MAX_PIPELINE_SCHEDULES, MAX_PIPELINE_TAG_NAME_LEN,
     MAX_POST_JOB_SCRIPT_SQL_BYTES, MAX_POST_JOB_SCRIPT_TIMEOUT_SECS,
@@ -105,25 +105,27 @@ use crate::models::{
     PipelineTableFreshness, PipelineTag, PipelineTimelineCategory, PipelineTimelineItem,
     PipelineTimelineResponse, PipelineUsageRollup, PlannedReadMode, Policy, PolicyColumnRule,
     PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport, PolicyExportSummary,
-    PolicyRowRule, PolicyTableRef, PolicyTableRule, PolicyVersion, PolicyVersionState,
-    PolicyVersionSummary, PostJobFailurePolicy, PostJobScript, PostJobScriptExecution,
-    PostJobScriptInput, PostJobScriptStatus, PqcChallengeResponse, PqcEncryptedEnvelope,
-    PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, PresetImportConflictMode,
-    PreviewSchemaChangesForDraftRequest, PreviewSchemaChangesForDraftResponse, ProbeJob,
-    ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus,
-    PropagatePolicyDraftOutcome, PropagatePolicyDraftResult, PropagateTransformPresetRequest,
-    PropagateTransformPresetResponse, PushPartitionLogItem, PushPartitionLogsRequest,
-    PushPartitionLogsResponse, RecordPostJobResultRequest, ReportProbeProgressRequest,
-    ReportedLineageEdge, ResetTableWatermarkResponse, ResolveSchemaChangeRequest,
-    RetryFailedPartitionsRequest, ReviewClassificationRequest, ReviewDecision,
-    RevokeApiTokenResponse, RevokeSessionResponse, RevokeSessionsResponse, Role, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, RowColumnOverride, RulePack, Run,
-    RunDestinationTarget, RunListResponse, RunLogEntry, RunLogLevel, RunLogMode, RunLogsResponse,
-    RunPartition, RunStatus, RuntimeEnvironmentSettingOverride, ScheduledTickOutcome, SchemaChange,
-    SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary, SecretRef,
-    SecretUsageRef, SeedSampleDatasetResponse, SetTableWatermarkRequest, SinkPolicyTablesEntry,
-    SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TableMode,
-    TableSyncStatus, TableUsageRollup, TableWatermark, TableWatermarkListResponse, TargetMode,
+    PolicyInheritanceMode, PolicyInheritanceStatusResponse, PolicyOverridePatch, PolicyRowRule,
+    PolicyTableRef, PolicyTableRule, PolicyVersion, PolicyVersionState, PolicyVersionSummary,
+    PostJobFailurePolicy, PostJobScript, PostJobScriptExecution, PostJobScriptInput,
+    PostJobScriptStatus, PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
+    PqcPublicKeysResponse, PresetImportConflictMode, PreviewSchemaChangesForDraftRequest,
+    PreviewSchemaChangesForDraftResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind,
+    ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus, PropagatePolicyDraftOutcome,
+    PropagatePolicyDraftResult, PropagateTransformPresetRequest, PropagateTransformPresetResponse,
+    PushPartitionLogItem, PushPartitionLogsRequest, PushPartitionLogsResponse,
+    RecordPostJobResultRequest, ReportProbeProgressRequest, ReportedLineageEdge,
+    ResetTableWatermarkResponse, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
+    ReviewClassificationRequest, ReviewDecision, RevokeApiTokenResponse, RevokeSessionResponse,
+    RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest,
+    RowColumnOverride, RulePack, Run, RunDestinationTarget, RunListResponse, RunLogEntry,
+    RunLogLevel, RunLogMode, RunLogsResponse, RunPartition, RunStatus,
+    RuntimeEnvironmentSettingOverride, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
+    SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary, SecretRef, SecretUsageRef,
+    SeedSampleDatasetResponse, SetTableWatermarkRequest, SinkPolicyTablesEntry, SinkRecord,
+    SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus,
+    SyncPolicyWithParentRequest, SyncPolicyWithParentResponse, TableMode, TableSyncStatus,
+    TableUsageRollup, TableWatermark, TableWatermarkListResponse, TargetMode,
     TimeoutWatchdogOutcome, TransformParams, TransformPresetExportBundle,
     TransformPresetOccurrence, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest,
     UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
@@ -136,9 +138,13 @@ use crate::models::{
     ValidateInvitationResponse, ValidatePasswordResetResponse, WorkerActivityKind,
     WorkerFleetStatus, WorkerFleetSummary, WorkerFleetTransition, WorkerHealthStatus,
     WorkerMemoryTelemetry, WorkerStatus, WorkspacePipelineHealthSummaryResponse,
-    WorkspaceSignupSettings, WorkspaceSmtpSettings,
+    WorkspaceSignupSettings, WorkspaceSmtpSettings, normalize_optional_worker_zone,
 };
 use crate::notifications::ResolvedEventScope;
+use crate::policy_inheritance::{
+    compute_column_origins, compute_override_patch, compute_override_patch_lenient,
+    count_parent_rule_deltas, resolve_child_definition,
+};
 use crate::privacy::{is_sensitive_label, resolve_recommended_action};
 use crate::sample_dataset::{
     SAMPLE_CONNECTION_ID, SAMPLE_CONNECTION_NAME, SAMPLE_DISCOVERY_JOB_ID, SAMPLE_SINK_ID,
@@ -3354,6 +3360,35 @@ impl PqcKeyState {
     }
 }
 
+fn reconcile_run_rejection_stats(
+    run: &mut Run,
+    prev_rejected: u64,
+    prev_reasons: &BTreeMap<String, u64>,
+    new_rejected: u64,
+    new_reasons: &BTreeMap<String, u64>,
+) {
+    run.rows_rejected = run
+        .rows_rejected
+        .saturating_sub(prev_rejected)
+        .saturating_add(new_rejected);
+    for (reason, count) in prev_reasons {
+        if let Some(entry) = run.rejection_reasons.get_mut(reason) {
+            *entry = entry.saturating_sub(*count);
+            if *entry == 0 {
+                run.rejection_reasons.remove(reason);
+            }
+        }
+    }
+    for (reason, count) in new_reasons {
+        if *count == 0 {
+            continue;
+        }
+        let entry = run.rejection_reasons.entry(reason.clone()).or_insert(0);
+        *entry = entry.saturating_add(*count);
+    }
+    run.rejection_reasons = crate::store::sanitize_rejection_reasons(&run.rejection_reasons);
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct LineageEdgeKey {
     source_table: String,
@@ -3956,6 +3991,7 @@ impl PolicyTargetIndex {
 struct CatalogHydrationSnapshot {
     snapshot: SourceSnapshot,
     tables_arc: Option<Arc<Vec<CatalogTableDto>>>,
+    json_schemas_arc: Option<Arc<Vec<JsonColumnSchemaDto>>>,
     table_doc_overrides: Vec<(usize, String)>,
     col_doc_overrides: Vec<(usize, usize, String)>,
     col_classification_overrides: Vec<(usize, usize, ClassificationLabel)>,
@@ -3977,9 +4013,14 @@ impl CatalogHydrationSnapshot {
             tables[table_idx].columns[col_idx].classification_label =
                 Some(label.as_str().to_owned());
         }
+        let json_schemas = self
+            .json_schemas_arc
+            .map(|schemas_arc| (*schemas_arc).clone())
+            .unwrap_or_default();
         CatalogResponse {
             snapshot: self.snapshot,
             tables,
+            json_schemas,
         }
     }
 }
@@ -4161,6 +4202,7 @@ struct StoreInner {
     probe_lease_expiries: BTreeSet<(Timestamp, Uuid)>,
     terminal_probe_jobs: BTreeSet<(Timestamp, Uuid)>,
     catalog_tables: BTreeMap<Uuid, Arc<Vec<CatalogTableDto>>>,
+    snapshot_json_schemas: BTreeMap<Uuid, Arc<Vec<JsonColumnSchemaDto>>>,
     schema_changes: BTreeMap<Uuid, SchemaChange>,
     unresolved_schema_changes_by_connection: BTreeMap<Uuid, BTreeSet<Uuid>>,
     unresolved_breaking_schema_changes_by_connection: BTreeMap<Uuid, BTreeSet<Uuid>>,
@@ -4649,6 +4691,7 @@ impl StoreInner {
             probe_lease_expiries: BTreeSet::new(),
             terminal_probe_jobs: BTreeSet::new(),
             catalog_tables: BTreeMap::new(),
+            snapshot_json_schemas: BTreeMap::new(),
             schema_changes: BTreeMap::new(),
             unresolved_schema_changes_by_connection: BTreeMap::new(),
             unresolved_breaking_schema_changes_by_connection: BTreeMap::new(),
@@ -5133,6 +5176,55 @@ impl StoreInner {
         enriched
     }
 
+    fn enrich_policy(&self, policy: &Policy) -> Policy {
+        let mut enriched = policy.clone();
+        enriched.latest_approved_version = self
+            .policy_versions
+            .range((policy.id, 0)..=(policy.id, u32::MAX))
+            .rev()
+            .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
+            .map(|((_, v), _)| *v);
+        if let Some(parent_id) = policy.parent_policy_id {
+            if let Some(parent) = self.policies.get(&parent_id) {
+                let parent_latest_approved = self
+                    .policy_versions
+                    .range((parent_id, 0)..=(parent_id, u32::MAX))
+                    .rev()
+                    .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
+                    .map(|((_, v), _)| *v);
+                enriched.parent_policy_name = Some(parent.name.clone());
+                enriched.parent_latest_approved_version = parent_latest_approved;
+                let update_available =
+                    match (parent_latest_approved, policy.inherited_parent_version) {
+                        (Some(parent_ver), Some(inherited_ver)) => parent_ver > inherited_ver,
+                        (Some(_), None) => true,
+                        (None, _) => false,
+                    };
+                enriched.parent_update_available = Some(update_available);
+            }
+        } else {
+            enriched.parent_policy_name = None;
+            enriched.parent_latest_approved_version = None;
+            enriched.parent_update_available = None;
+        }
+        enriched
+    }
+
+    fn enrich_pipeline(&self, pipeline: &Pipeline) -> Pipeline {
+        let mut enriched = pipeline.clone();
+        if let Some(policy) = self.policies.get(&pipeline.policy_id) {
+            if policy.parent_policy_id.is_some() {
+                let enriched_policy = self.enrich_policy(policy);
+                enriched.parent_policy_update_available = enriched_policy.parent_update_available;
+            } else {
+                enriched.parent_policy_update_available = None;
+            }
+        } else {
+            enriched.parent_policy_update_available = None;
+        }
+        enriched
+    }
+
     fn enrich_policy_version_with_definition(
         &self,
         pv: &PolicyVersion,
@@ -5149,6 +5241,8 @@ impl StoreInner {
             author_username,
             definition,
             definition_hash: pv.definition_hash.clone(),
+            inherited_parent_version: pv.inherited_parent_version,
+            override_patch: pv.override_patch.clone(),
             created_at: pv.created_at,
             submitted_at: pv.submitted_at,
             finalized_at: pv.finalized_at,
@@ -5171,6 +5265,8 @@ impl StoreInner {
             author_username,
             definition: include_definition.then(|| pv.definition.clone()),
             definition_hash: pv.definition_hash.clone(),
+            inherited_parent_version: pv.inherited_parent_version,
+            override_patch: pv.override_patch.clone(),
             created_at: pv.created_at,
             submitted_at: pv.submitted_at,
             finalized_at: pv.finalized_at,
@@ -5978,7 +6074,8 @@ impl StoreInner {
         self.sync_policy_preset_index(policy_id);
     }
 
-    fn commit_draft_policy_version(
+    #[expect(clippy::too_many_arguments)]
+    fn commit_draft_policy_version_with_inheritance(
         &mut self,
         policy_id: Uuid,
         author_id: Uuid,
@@ -5986,6 +6083,8 @@ impl StoreInner {
         response_definition: PolicyDefinition,
         definition_hash: String,
         target_index: PolicyTargetIndex,
+        inherited_parent_version: Option<u32>,
+        override_patch: Option<PolicyOverridePatch>,
     ) -> Result<PolicyVersion> {
         let policy = self
             .policies
@@ -6011,6 +6110,8 @@ impl StoreInner {
             author_username: None,
             definition,
             definition_hash,
+            inherited_parent_version,
+            override_patch,
             created_at: Timestamp::now(),
             submitted_at: None,
             finalized_at: None,
@@ -6704,6 +6805,10 @@ impl StoreInner {
             wave_index,
             attempt_history: Vec::new(),
             memory_limit_bytes: None,
+            dead_letter_policy: None,
+            rows_rejected: 0,
+            rejection_reasons: BTreeMap::new(),
+            dead_letter_artifacts: Vec::new(),
         };
         self.partitions.insert(part.id, part.clone());
         self.partitions_by_run
@@ -6891,6 +6996,8 @@ impl StoreInner {
             key_versions: planned.key_versions,
             rows_in: 0,
             rows_out: 0,
+            rows_rejected: 0,
+            rejection_reasons: BTreeMap::new(),
             bytes_written: 0,
             triggered_by: actor.id(),
             started_at: Timestamp::now(),
@@ -6907,6 +7014,7 @@ impl StoreInner {
             destination_namespace_format: pipeline.destination_namespace_format.clone(),
             destination_table_prefix: pipeline.destination_table_prefix.clone(),
             include_destination_metadata_columns: pipeline.include_destination_metadata_columns,
+            dead_letter_policy: pipeline.dead_letter_policy.clone(),
             destination_targets: destination_targets.clone(),
             selected_tables: selected_tables.clone(),
             policy_tables_total: Some(policy_tables_total),
@@ -6915,6 +7023,7 @@ impl StoreInner {
             diagnostic_logging: false,
             diagnostic_expires_at: None,
             diagnostic_reason: None,
+            worker_zone: pipeline.worker_zone.clone(),
             partitions: Vec::new(),
         };
         self.insert_run(run.clone());
@@ -7164,6 +7273,8 @@ impl StoreInner {
             key_versions: planned.key_versions,
             rows_in: 0,
             rows_out: 0,
+            rows_rejected: 0,
+            rejection_reasons: BTreeMap::new(),
             bytes_written: 0,
             triggered_by: pipeline_snapshot.created_by,
             started_at: now,
@@ -7181,6 +7292,7 @@ impl StoreInner {
             destination_table_prefix: pipeline_snapshot.destination_table_prefix.clone(),
             include_destination_metadata_columns: pipeline_snapshot
                 .include_destination_metadata_columns,
+            dead_letter_policy: pipeline_snapshot.dead_letter_policy.clone(),
             destination_targets,
             selected_tables: None,
             policy_tables_total: Some(policy_tables_total),
@@ -7189,6 +7301,7 @@ impl StoreInner {
             diagnostic_logging: false,
             diagnostic_expires_at: None,
             diagnostic_reason: None,
+            worker_zone: pipeline_snapshot.worker_zone.clone(),
             partitions: Vec::new(),
         };
         self.insert_run(run.clone());
@@ -7712,6 +7825,10 @@ impl StoreInner {
                         audit_permit,
                     )
                 } else {
+                    let connection_worker_zone = self
+                        .connections
+                        .get(&pipeline_snapshot.connection_id)
+                        .and_then(|c| c.worker_zone.clone());
                     let job = DiscoveryJob {
                         id: Uuid::new_v4(),
                         connection_id: pipeline_snapshot.connection_id,
@@ -7727,6 +7844,7 @@ impl StoreInner {
                         created_at: now,
                         started_at: None,
                         finished_at: None,
+                        worker_zone: connection_worker_zone,
                     };
                     self.insert_pending_discovery_job(job.clone());
                     self.defer_scheduled_pipeline_for_discovery(
@@ -8056,37 +8174,76 @@ impl StoreInner {
         deactivated
     }
 
-    fn has_leaseable_probe_job(&self, now: Timestamp) -> bool {
-        !self.pending_probe_jobs.is_empty()
-            || self
-                .probe_lease_expiries
-                .first()
-                .is_some_and(|&(exp, _)| exp <= now)
+    fn run_worker_zone(&self, run_id: Uuid) -> Option<&str> {
+        self.runs
+            .get(&run_id)
+            .and_then(|run| run.worker_zone.as_deref())
     }
 
-    fn has_leaseable_discovery_job(&self, now: Timestamp) -> bool {
-        !self.pending_discovery_jobs.is_empty()
-            || self
+    fn has_leaseable_probe_job(&self, worker_zone: Option<&str>, now: Timestamp) -> bool {
+        self.pending_probe_jobs.iter().any(|&(_, id)| {
+            self.probe_jobs
+                .get(&id)
+                .is_some_and(|entry| entry.job.worker_zone.as_deref() == worker_zone)
+        }) || (self
+            .probe_lease_expiries
+            .first()
+            .is_some_and(|&(exp, _)| exp <= now)
+            && self
+                .probe_lease_expiries
+                .range(..=(now, Uuid::max()))
+                .any(|&(_, id)| {
+                    self.probe_jobs.get(&id).is_some_and(|entry| {
+                        entry.job.status == ProbeJobStatus::Leased
+                            && entry.job.lease_expires_at.is_some_and(|exp| exp <= now)
+                            && entry.job.worker_zone.as_deref() == worker_zone
+                    })
+                }))
+    }
+
+    fn has_leaseable_discovery_job(&self, worker_zone: Option<&str>, now: Timestamp) -> bool {
+        self.pending_discovery_jobs.iter().any(|&(_, id)| {
+            self.discovery_jobs
+                .get(&id)
+                .is_some_and(|job| job.worker_zone.as_deref() == worker_zone)
+        }) || (self
+            .discovery_lease_expiries
+            .first()
+            .is_some_and(|&(exp, _)| exp <= now)
+            && self
                 .discovery_lease_expiries
-                .first()
-                .is_some_and(|&(exp, _)| exp <= now)
+                .range(..=(now, Uuid::max()))
+                .any(|&(_, id)| {
+                    self.discovery_jobs.get(&id).is_some_and(|job| {
+                        job.status == DiscoveryJobStatus::Leased
+                            && job.lease_expires_at.is_some_and(|exp| exp <= now)
+                            && job.worker_zone.as_deref() == worker_zone
+                    })
+                }))
     }
 
     fn lease_next_probe_job_locked(
         &mut self,
         worker_id: &str,
+        worker_zone: Option<&str>,
         lease_ttl_secs: Option<i64>,
         now: Timestamp,
     ) -> Result<Option<LeasedProbeJob>> {
         let ttl_secs = clamp_probe_lease_ttl(lease_ttl_secs);
         self.reap_expired_pending_probe_jobs(now);
-        let mut best: Option<(Timestamp, Uuid)> = self.pending_probe_jobs.first().copied();
+        let mut best: Option<(Timestamp, Uuid)> =
+            self.pending_probe_jobs.iter().copied().find(|&(_, id)| {
+                self.probe_jobs
+                    .get(&id)
+                    .is_some_and(|entry| entry.job.worker_zone.as_deref() == worker_zone)
+            });
         for &(_, candidate_id) in self.probe_lease_expiries.range(..=(now, Uuid::max())) {
             let Some(entry) = self.probe_jobs.get(&candidate_id) else {
                 continue;
             };
             if entry.job.status != ProbeJobStatus::Leased
                 || !entry.job.lease_expires_at.is_some_and(|exp| exp <= now)
+                || entry.job.worker_zone.as_deref() != worker_zone
             {
                 continue;
             }
@@ -8247,19 +8404,29 @@ impl StoreInner {
     fn lease_next_discovery_job_locked(
         &mut self,
         worker_id: &str,
+        worker_zone: Option<&str>,
         lease_ttl_secs: Option<i64>,
         now: Timestamp,
     ) -> Result<Option<LeasedDiscoveryJob>> {
         let ttl_secs = clamp_lease_ttl(lease_ttl_secs);
         let _ = self.reap_expired_pending_discovery_jobs(now);
 
-        let mut best: Option<(Timestamp, Uuid)> = self.pending_discovery_jobs.first().copied();
+        let mut best: Option<(Timestamp, Uuid)> =
+            self.pending_discovery_jobs
+                .iter()
+                .copied()
+                .find(|&(_, id)| {
+                    self.discovery_jobs
+                        .get(&id)
+                        .is_some_and(|job| job.worker_zone.as_deref() == worker_zone)
+                });
         for &(_, candidate_id) in self.discovery_lease_expiries.range(..=(now, Uuid::max())) {
             let Some(job) = self.discovery_jobs.get(&candidate_id) else {
                 continue;
             };
             if job.status != DiscoveryJobStatus::Leased
                 || !job.lease_expires_at.is_some_and(|exp| exp <= now)
+                || job.worker_zone.as_deref() != worker_zone
             {
                 continue;
             }
@@ -8397,16 +8564,19 @@ impl StoreInner {
         &mut self,
         worker_id: &str,
         run_id: Option<Uuid>,
+        worker_zone: Option<&str>,
         lease_ttl_secs: Option<i64>,
         now: Timestamp,
     ) -> Result<Option<RunPartition>> {
         let ttl_secs = clamp_lease_ttl(lease_ttl_secs);
 
         // Pick deterministic earliest leaseable partition (pending OR expired lease) for active run,
-        // skipping pipelines whose unexpired active lease count meets or exceeds max_concurrent_partitions.
+        // enforcing strict worker zone equality and skipping pipelines whose unexpired active lease
+        // count meets or exceeds max_concurrent_partitions.
         let mut cap_cache: HashMap<Uuid, bool> = HashMap::new();
         if let Some(rid) = run_id
             && (!self.is_run_active(rid)
+                || self.run_worker_zone(rid) != worker_zone
                 || !self.is_run_under_pipeline_concurrency_cap(rid, now, &mut cap_cache))
         {
             return Ok(None);
@@ -8424,6 +8594,7 @@ impl StoreInner {
                         continue;
                     };
                     if !self.is_run_active(rid)
+                        || self.run_worker_zone(rid) != worker_zone
                         || !self.is_run_under_pipeline_concurrency_cap(rid, now, &mut cap_cache)
                     {
                         continue;
@@ -8444,6 +8615,7 @@ impl StoreInner {
                 continue;
             }
             if !self.is_run_active(part.run_id)
+                || self.run_worker_zone(part.run_id) != worker_zone
                 || part.status != PartitionStatus::Pending
                 || !part.next_attempt_at.is_some_and(|next_at| next_at <= now)
                 || part.attempts >= part.max_attempts
@@ -8467,6 +8639,7 @@ impl StoreInner {
                 continue;
             }
             if !self.is_run_active(part.run_id)
+                || self.run_worker_zone(part.run_id) != worker_zone
                 || part.status != PartitionStatus::Leased
                 || !part.lease_expires_at.is_some_and(|exp| exp <= now)
                 || part.attempts >= part.max_attempts
@@ -8591,15 +8764,25 @@ impl StoreInner {
             .and_then(|run| run.pipeline_id)
             .and_then(|pid| self.pipelines.get(&pid))
             .and_then(|pipeline| pipeline.memory_limit_bytes);
+        leased.dead_letter_policy = self
+            .runs
+            .get(&leased.run_id)
+            .and_then(|run| run.dead_letter_policy.clone());
 
         Ok(Some(leased))
     }
 
-    fn has_leaseable_partition(&self, run_id: Option<Uuid>, now: Timestamp) -> bool {
+    fn has_leaseable_partition(
+        &self,
+        run_id: Option<Uuid>,
+        worker_zone: Option<&str>,
+        now: Timestamp,
+    ) -> bool {
         let mut cap_cache: HashMap<Uuid, bool> = HashMap::new();
         match run_id {
             Some(rid) => {
                 if !self.is_run_active(rid)
+                    || self.run_worker_zone(rid) != worker_zone
                     || !self.is_run_under_pipeline_concurrency_cap(rid, now, &mut cap_cache)
                 {
                     return false;
@@ -8653,6 +8836,7 @@ impl StoreInner {
                 if self.pending_by_run.iter().any(|(&rid, run_pending)| {
                     !run_pending.is_empty()
                         && self.is_run_active(rid)
+                        && self.run_worker_zone(rid) == worker_zone
                         && self.is_run_under_pipeline_concurrency_cap(rid, now, &mut cap_cache)
                 }) {
                     return true;
@@ -8667,6 +8851,7 @@ impl StoreInner {
                         .any(|&(_, part_row_id)| {
                             self.partitions.get(&part_row_id).is_some_and(|part| {
                                 self.is_run_active(part.run_id)
+                                    && self.run_worker_zone(part.run_id) == worker_zone
                                     && part.status == PartitionStatus::Pending
                                     && part.next_attempt_at.is_some_and(|t| t <= now)
                                     && part.attempts < part.max_attempts
@@ -8689,6 +8874,7 @@ impl StoreInner {
                         .any(|&(_, part_row_id)| {
                             self.partitions.get(&part_row_id).is_some_and(|part| {
                                 self.is_run_active(part.run_id)
+                                    && self.run_worker_zone(part.run_id) == worker_zone
                                     && part.status == PartitionStatus::Leased
                                     && part.lease_expires_at.is_some_and(|exp| exp <= now)
                                     && part.attempts < part.max_attempts
@@ -8839,6 +9025,7 @@ impl StoreInner {
                 id: snapshot_id.to_string(),
             })?;
         let tables_arc = self.catalog_tables.get(&snapshot_id).map(Arc::clone);
+        let json_schemas_arc = self.snapshot_json_schemas.get(&snapshot_id).map(Arc::clone);
         let mut table_doc_overrides = Vec::new();
         let mut col_doc_overrides = Vec::new();
         let mut col_classification_overrides = Vec::new();
@@ -8880,6 +9067,7 @@ impl StoreInner {
         Ok(CatalogHydrationSnapshot {
             snapshot,
             tables_arc,
+            json_schemas_arc,
             table_doc_overrides,
             col_doc_overrides,
             col_classification_overrides,
@@ -10193,6 +10381,7 @@ const MAX_TRACKED_WORKER_ID_CHARS: usize = 128;
 #[derive(Debug, Clone)]
 struct TrackedWorker {
     worker_id: String,
+    zone: Option<String>,
     first_seen_at: Timestamp,
     last_seen_at: Timestamp,
     activity_kind: WorkerActivityKind,
@@ -10239,6 +10428,7 @@ impl WorkerRegistry {
         activity_kind: WorkerActivityKind,
         active_job_id: Option<String>,
         memory_telemetry: WorkerMemoryTelemetry,
+        reported_zone: Option<Option<String>>,
         now: Timestamp,
     ) -> Option<WorkerFleetTransition> {
         let trimmed = raw_worker_id.trim();
@@ -10273,6 +10463,9 @@ impl WorkerRegistry {
                     existing.effective_memory_ceiling_bytes = Some(val);
                 }
             }
+            if let Some(zone) = reported_zone {
+                existing.zone = zone;
+            }
             existing.last_seen_at = now;
             existing.activity_kind = activity_kind;
             existing.active_job_id = active_job_id;
@@ -10298,6 +10491,7 @@ impl WorkerRegistry {
             worker_id.clone(),
             TrackedWorker {
                 worker_id: worker_id.clone(),
+                zone: reported_zone.flatten(),
                 first_seen_at: now,
                 last_seen_at: now,
                 activity_kind,
@@ -10399,6 +10593,7 @@ impl WorkerRegistry {
                     };
                 WorkerStatus {
                     worker_id: w.worker_id.clone(),
+                    zone: w.zone.clone(),
                     status,
                     first_seen_at: w.first_seen_at,
                     last_seen_at: w.last_seen_at,
@@ -11598,6 +11793,7 @@ impl InMemoryStore {
                     created_at: now,
                     latest_snapshot_id: None,
                     is_sample: false,
+                    worker_zone: None,
                 },
             );
         }
@@ -11614,6 +11810,7 @@ impl InMemoryStore {
                 created_by: Some(actor_id),
                 created_at: now,
                 is_sample: false,
+                worker_zone: None,
             },
         );
 
@@ -11637,6 +11834,7 @@ impl InMemoryStore {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 }],
                 rows: vec![],
             }],
@@ -11677,6 +11875,11 @@ impl InMemoryStore {
                     created_at: now,
                     archived_at: None,
                     archived_by: None,
+                    parent_policy_id: None,
+                    inherited_parent_version: None,
+                    parent_policy_name: None,
+                    parent_latest_approved_version: None,
+                    parent_update_available: None,
                 },
             );
 
@@ -11698,6 +11901,8 @@ impl InMemoryStore {
                     created_at: now,
                     submitted_at: (v == last_version).then_some(now),
                     finalized_at: (v == last_version).then_some(now),
+                    inherited_parent_version: None,
+                    override_patch: None,
                 };
                 if i == num_pipelines - 1 && v == last_version {
                     target_pv = Some(pv.clone());
@@ -11743,13 +11948,17 @@ impl InMemoryStore {
                 run_timeout_secs: None,
                 partition_timeout_secs: None,
                 memory_limit_bytes: None,
+                worker_zone: None,
                 destination_namespace_mode: DestinationNamespaceMode::DestinationDefined,
                 destination_namespace_format: None,
                 destination_table_prefix: None,
                 include_destination_metadata_columns: false,
+                dead_letter_policy: None,
                 tags: Vec::new(),
                 created_by: actor_id,
                 created_at: now,
+                parent_pipeline_id: None,
+                parent_policy_update_available: None,
             };
             guard.index_pipeline(&pipeline);
             guard.pipelines.insert(pipeline.id, pipeline.clone());
@@ -11791,6 +12000,8 @@ impl InMemoryStore {
             key_versions: planned.key_versions,
             rows_in: 0,
             rows_out: 0,
+            rows_rejected: 0,
+            rejection_reasons: BTreeMap::new(),
             bytes_written: 0,
             triggered_by: actor_id,
             started_at: now,
@@ -11807,6 +12018,7 @@ impl InMemoryStore {
             destination_namespace_format: None,
             destination_table_prefix: None,
             include_destination_metadata_columns: false,
+            dead_letter_policy: None,
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
@@ -11815,6 +12027,7 @@ impl InMemoryStore {
             diagnostic_logging: false,
             diagnostic_expires_at: None,
             diagnostic_reason: None,
+            worker_zone: None,
             partitions: Vec::new(),
         });
 
@@ -13313,6 +13526,9 @@ struct TargetPolicyFingerprint {
     environment: PolicyEnvironment,
     latest_version: u32,
     latest_pv: Option<LatestPolicyVersionFingerprint>,
+    parent_policy_id: Option<Uuid>,
+    parent_version: Option<u32>,
+    parent_definition_hash: Option<String>,
 }
 
 struct ExistingPolicyVersionSnapshot {
@@ -13322,6 +13538,8 @@ struct ExistingPolicyVersionSnapshot {
     created_at: Timestamp,
     submitted_at: Option<Timestamp>,
     finalized_at: Option<Timestamp>,
+    inherited_parent_version: Option<u32>,
+    override_patch: Option<PolicyOverridePatch>,
     definition: PolicyDefinition,
 }
 
@@ -13332,6 +13550,7 @@ struct TargetPolicySnapshot {
     environment: PolicyEnvironment,
     latest_version: u32,
     latest_pv: Option<ExistingPolicyVersionSnapshot>,
+    parent_ref: Option<(u32, PolicyDefinition)>,
 }
 
 struct PresetPropagationSnapshot {
@@ -13446,6 +13665,8 @@ fn capture_preset_propagation_snapshot(
                 created_at: latest_pv.created_at,
                 submitted_at: latest_pv.submitted_at,
                 finalized_at: latest_pv.finalized_at,
+                inherited_parent_version: latest_pv.inherited_parent_version,
+                override_patch: latest_pv.override_patch.clone(),
                 definition: latest_pv.definition.clone(),
             };
             let fp = LatestPolicyVersionFingerprint {
@@ -13457,6 +13678,27 @@ fn capture_preset_propagation_snapshot(
             (Some(snap), Some(fp))
         };
 
+        let (parent_ref, parent_version, parent_definition_hash) =
+            if let Some(parent_id) = policy.parent_policy_id {
+                let effective_parent_ver = latest_pv_snap
+                    .as_ref()
+                    .and_then(|pv| pv.inherited_parent_version)
+                    .or(policy.inherited_parent_version);
+                if let Some(parent_ver) = effective_parent_ver
+                    && let Some(parent_pv) = guard.policy_versions.get(&(parent_id, parent_ver))
+                {
+                    (
+                        Some((parent_ver, parent_pv.definition.clone())),
+                        Some(parent_ver),
+                        Some(parent_pv.definition_hash.clone()),
+                    )
+                } else {
+                    (None, effective_parent_ver, None)
+                }
+            } else {
+                (None, None, None)
+            };
+
         target_fingerprints.push(TargetPolicyFingerprint {
             policy_id,
             policy_name: policy.name.clone(),
@@ -13464,6 +13706,9 @@ fn capture_preset_propagation_snapshot(
             environment: policy.environment,
             latest_version: policy.latest_version,
             latest_pv: latest_pv_fp,
+            parent_policy_id: policy.parent_policy_id,
+            parent_version,
+            parent_definition_hash,
         });
         targets.push(TargetPolicySnapshot {
             policy_id,
@@ -13472,6 +13717,7 @@ fn capture_preset_propagation_snapshot(
             environment: policy.environment,
             latest_version: policy.latest_version,
             latest_pv: latest_pv_snap,
+            parent_ref,
         });
     }
 
@@ -13490,6 +13736,7 @@ fn rewrite_definition_for_preset_propagation(
     preset: &TransformPresetRecord,
     previous_configs: &[TransformPresetConfigSnapshot],
     include_overrides: bool,
+    locked_columns: &BTreeSet<(String, String, String)>,
 ) -> usize {
     let is_baseline_for_propagation =
         |action: ColumnAction, key_name: Option<&str>, params: Option<&TransformParams>| -> bool {
@@ -13560,7 +13807,16 @@ fn rewrite_definition_for_preset_propagation(
         };
 
     for table in &mut definition.tables {
+        let schema_lc = table.schema_name.to_ascii_lowercase();
+        let table_lc = table.table_name.to_ascii_lowercase();
         for col in &mut table.columns {
+            if locked_columns.contains(&(
+                schema_lc.clone(),
+                table_lc.clone(),
+                col.column.to_ascii_lowercase(),
+            )) {
+                continue;
+            }
             maybe_rewrite_rule(
                 col.preset_id,
                 &mut col.action,
@@ -13569,7 +13825,14 @@ fn rewrite_definition_for_preset_propagation(
             );
         }
         for row_rule in &mut table.rows {
-            for override_val in row_rule.column_overrides.values_mut() {
+            for (col_name, override_val) in &mut row_rule.column_overrides {
+                if locked_columns.contains(&(
+                    schema_lc.clone(),
+                    table_lc.clone(),
+                    col_name.to_ascii_lowercase(),
+                )) {
+                    continue;
+                }
                 let RowColumnOverride::Detailed(spec) = override_val else {
                     continue;
                 };
@@ -13606,12 +13869,32 @@ fn precompute_preset_propagation(
             continue;
         };
 
+        let locked_columns: BTreeSet<(String, String, String)> = target
+            .parent_ref
+            .as_ref()
+            .map(|(_, parent_def)| {
+                parent_def
+                    .tables
+                    .iter()
+                    .flat_map(|t| {
+                        let s = t.schema_name.to_ascii_lowercase();
+                        let tbl = t.table_name.to_ascii_lowercase();
+                        t.columns
+                            .iter()
+                            .filter(|c| c.locked_for_children)
+                            .map(move |c| (s.clone(), tbl.clone(), c.column.to_ascii_lowercase()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let mut next_def = latest_pv.definition;
         let updated_columns = rewrite_definition_for_preset_propagation(
             &mut next_def,
             &snapshot.preset,
             &snapshot.previous_configs,
             include_overrides,
+            &locked_columns,
         );
 
         if updated_columns == 0 {
@@ -13642,6 +13925,22 @@ fn precompute_preset_propagation(
         )?;
         normalize_policy_definition_output_names(&mut next_def);
 
+        let (inherited_parent_version, override_patch) = match target.parent_ref {
+            Some((parent_ver, ref parent_def)) => {
+                let recomputed_patch =
+                    compute_override_patch(parent_def, &next_def).map_err(|errs| {
+                        let msg = errs
+                            .into_iter()
+                            .map(|e| e.message)
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        ServerError::Validation(msg)
+                    })?;
+                (Some(parent_ver), Some(recomputed_patch))
+            }
+            None => (latest_pv.inherited_parent_version, latest_pv.override_patch),
+        };
+
         let definition_hash = hash_policy_definition(&next_def)?;
         let target_index = PolicyTargetIndex::from_definition(&next_def);
         let update_existing_draft = latest_pv.state == PolicyVersionState::Draft;
@@ -13665,6 +13964,8 @@ fn precompute_preset_propagation(
                 author_username: None,
                 definition: next_def,
                 definition_hash,
+                inherited_parent_version,
+                override_patch,
                 created_at: latest_pv.created_at,
                 submitted_at: latest_pv.submitted_at,
                 finalized_at: latest_pv.finalized_at,
@@ -13680,6 +13981,8 @@ fn precompute_preset_propagation(
                 author_username: None,
                 definition: next_def,
                 definition_hash,
+                inherited_parent_version,
+                override_patch,
                 created_at: Timestamp::now(),
                 submitted_at: None,
                 finalized_at: None,
@@ -13740,8 +14043,20 @@ fn preset_propagation_snapshot_is_fresh(
             || policy.connection_id != target.connection_id
             || policy.environment != target.environment
             || policy.latest_version != target.latest_version
+            || policy.parent_policy_id != target.parent_policy_id
         {
             return false;
+        }
+        if let (Some(parent_id), Some(parent_ver)) =
+            (target.parent_policy_id, target.parent_version)
+        {
+            let current_hash = guard
+                .policy_versions
+                .get(&(parent_id, parent_ver))
+                .map(|pv| pv.definition_hash.as_str());
+            if current_hash != target.parent_definition_hash.as_deref() {
+                return false;
+            }
         }
         match (&target.latest_pv, policy.latest_version) {
             (None, 0) => {}
@@ -13878,6 +14193,17 @@ impl InMemoryStore {
         let column_ids = Arc::new(column_ids_map);
         let tables_discovered = u32::try_from(new_tables.len()).unwrap_or(u32::MAX);
 
+        let valid_json_schemas: Vec<crate::models::JsonColumnSchemaDto> = req
+            .json_schemas
+            .into_iter()
+            .filter(|schema| {
+                column_ids.contains_key(&(schema.table_ref.clone(), schema.column_name.clone()))
+            })
+            .collect();
+        let bounded_json_schemas = Arc::new(crate::models::bound_discovery_json_schemas(
+            valid_json_schemas,
+            crate::models::MAX_DISCOVERY_JSON_SCHEMAS_BYTES,
+        ));
         let mut raw_samples_vec = Vec::new();
         let mut sample_column_ids = Vec::new();
         let per_table_bounded: Vec<crate::models::ReportedTableSampleRows> = req
@@ -14160,6 +14486,11 @@ impl InMemoryStore {
                     guard
                         .catalog_tables
                         .insert(snapshot.id, Arc::clone(&new_tables));
+                    if !bounded_json_schemas.is_empty() {
+                        guard
+                            .snapshot_json_schemas
+                            .insert(snapshot.id, Arc::clone(&bounded_json_schemas));
+                    }
 
                     let mut schema_changes_detected = 0u32;
                     let mut breaking_changes_detected = 0u32;
@@ -14504,6 +14835,8 @@ impl InMemoryStore {
             environment: PolicyEnvironment,
             latest_version: u32,
             latest_approved_version: Option<u32>,
+            parent_policy_id: Option<Uuid>,
+            inherited_parent_version: Option<u32>,
         }
 
         struct PrecomputedCreatePolicyVersion {
@@ -14511,8 +14844,11 @@ impl InMemoryStore {
             response_definition: PolicyDefinition,
             definition_hash: String,
             target_index: PolicyTargetIndex,
+            inherited_parent_version: Option<u32>,
+            override_patch: Option<PolicyOverridePatch>,
         }
 
+        #[expect(clippy::too_many_arguments)]
         fn commit_create_policy_version(
             guard: &mut StoreInner,
             actor: &AuthUser,
@@ -14521,14 +14857,18 @@ impl InMemoryStore {
             response_definition: PolicyDefinition,
             definition_hash: String,
             target_index: PolicyTargetIndex,
+            inherited_parent_version: Option<u32>,
+            override_patch: Option<PolicyOverridePatch>,
         ) -> Result<(PolicyVersion, AuditEvent)> {
-            let enriched_pv = guard.commit_draft_policy_version(
+            let enriched_pv = guard.commit_draft_policy_version_with_inheritance(
                 policy_id,
                 actor.id(),
                 definition,
                 response_definition,
                 definition_hash,
                 target_index,
+                inherited_parent_version,
+                override_patch,
             )?;
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
@@ -14540,6 +14880,7 @@ impl InMemoryStore {
                     "policy_id": policy_id,
                     "version": enriched_pv.version,
                     "definition_hash": enriched_pv.definition_hash,
+                    "inherited_parent_version": enriched_pv.inherited_parent_version,
                 }),
                 ..Default::default()
             };
@@ -14547,6 +14888,7 @@ impl InMemoryStore {
         }
 
         let definition_slot = StdMutex::new(Some(req.definition));
+        let explicit_patch = req.override_patch;
 
         self.run_offloaded_optimistic_mutation(
             MAX_POLICY_MUTATION_PRECOMPUTE_RETRIES,
@@ -14584,11 +14926,41 @@ impl InMemoryStore {
                         policy.name
                     )));
                 }
+                let parent_ref_def = if let Some(parent_id) = policy.parent_policy_id {
+                    let draft_parent_ver = if policy.latest_version > 0 {
+                        guard
+                            .policy_versions
+                            .get(&(policy_id, policy.latest_version))
+                            .filter(|pv| pv.state == PolicyVersionState::Draft)
+                            .and_then(|pv| pv.inherited_parent_version)
+                    } else {
+                        None
+                    };
+                    let parent_ver = draft_parent_ver
+                        .or(policy.inherited_parent_version)
+                        .ok_or_else(|| {
+                            ServerError::Validation(
+                                "linked child policy is missing inherited_parent_version"
+                                    .to_owned(),
+                            )
+                        })?;
+                    let parent_pv = guard.policy_versions.get(&(parent_id, parent_ver)).ok_or(
+                        ServerError::NotFound {
+                            resource: "policy_version",
+                            id: format!("{parent_id}:v{parent_ver}"),
+                        },
+                    )?;
+                    Some((parent_ver, parent_pv.definition.clone()))
+                } else {
+                    None
+                };
                 let fp = CreatePolicyVersionFingerprint {
                     connection_id: policy.connection_id,
                     environment: policy.environment,
                     latest_version: policy.latest_version,
                     latest_approved_version: policy.latest_approved_version,
+                    parent_policy_id: policy.parent_policy_id,
+                    inherited_parent_version: policy.inherited_parent_version,
                 };
                 let lower_env = capture_lower_env_classifications_for_definition(
                     guard,
@@ -14599,6 +14971,7 @@ impl InMemoryStore {
                 let lower_env_for_blocking = lower_env.clone();
                 let connection_id = fp.connection_id;
                 let environment = fp.environment;
+                let patch_for_blocking = explicit_patch.clone();
                 Ok((
                     (fp, lower_env),
                     (
@@ -14606,12 +14979,54 @@ impl InMemoryStore {
                         connection_id,
                         environment,
                         lower_env_for_blocking,
+                        parent_ref_def,
+                        patch_for_blocking,
                     ),
                 ))
             },
-            |(mut definition, connection_id, environment, lower_env_for_blocking)| {
-                // Phase 2: Run validation, normalization, SHA-256 JSON hashing, and
-                // PolicyTargetIndex construction off-lock.
+            |(
+                mut definition,
+                connection_id,
+                environment,
+                lower_env_for_blocking,
+                parent_ref_def,
+                patch_for_blocking,
+            )| {
+                // Phase 2: Resolve/validate child overrides against parent locked rules, then
+                // run validation, normalization, SHA-256 JSON hashing, and PolicyTargetIndex
+                // construction off-lock.
+                let (inherited_parent_version, override_patch) = match parent_ref_def {
+                    Some((parent_ver, parent_def)) => {
+                        if let Some(patch) = patch_for_blocking {
+                            let merged =
+                                resolve_child_definition(&parent_def, &patch, None, environment);
+                            if let Some(locked_conflict) = merged.conflicts.iter().find(|c| {
+                                c.kind
+                                    == crate::models::PolicyInheritanceConflictKind::LockedByParent
+                            }) {
+                                return Err(ServerError::Validation(
+                                    locked_conflict.message.clone(),
+                                ));
+                            }
+                            definition = merged.definition;
+                            (Some(parent_ver), Some(merged.cleaned_patch))
+                        } else {
+                            let patch = compute_override_patch(&parent_def, &definition).map_err(
+                                |errs| {
+                                    let msg = errs
+                                        .into_iter()
+                                        .map(|e| e.message)
+                                        .collect::<Vec<_>>()
+                                        .join("; ");
+                                    ServerError::Validation(msg)
+                                },
+                            )?;
+                            (Some(parent_ver), Some(patch))
+                        }
+                    }
+                    None => (None, None),
+                };
+
                 validate_policy_definition_with_lookup(
                     environment,
                     &definition,
@@ -14634,6 +15049,8 @@ impl InMemoryStore {
                     response_definition,
                     definition_hash,
                     target_index,
+                    inherited_parent_version,
+                    override_patch,
                 })
             },
             |guard, (fingerprint, lower_env_classifications), ready, can_retry| {
@@ -14645,6 +15062,9 @@ impl InMemoryStore {
                             && policy.environment == fingerprint.environment
                             && policy.latest_version == fingerprint.latest_version
                             && policy.latest_approved_version == fingerprint.latest_approved_version
+                            && policy.parent_policy_id == fingerprint.parent_policy_id
+                            && policy.inherited_parent_version
+                                == fingerprint.inherited_parent_version
                     }) && lower_env_classifications_are_fresh(guard, &lower_env_classifications);
 
                 if !is_fresh {
@@ -14688,6 +15108,8 @@ impl InMemoryStore {
                         ready.response_definition,
                         fresh_hash,
                         fresh_target_index,
+                        ready.inherited_parent_version,
+                        ready.override_patch,
                     )?;
                     return Ok((
                         OptimisticCommitOutcome::Committed(enriched_pv),
@@ -14703,6 +15125,8 @@ impl InMemoryStore {
                     ready.response_definition,
                     ready.definition_hash,
                     ready.target_index,
+                    ready.inherited_parent_version,
+                    ready.override_patch,
                 )?;
                 Ok((
                     OptimisticCommitOutcome::Committed(enriched_pv),
@@ -14745,6 +15169,9 @@ impl InMemoryStore {
             environment: PolicyEnvironment,
             latest_version: u32,
             latest_approved_version: Option<u32>,
+            parent_policy_id: Option<Uuid>,
+            parent_version: Option<u32>,
+            parent_definition_hash: Option<String>,
             base_pv: LatestPolicyVersionFingerprint,
             schema_changes: Vec<SchemaChangeFingerprint>,
         }
@@ -14758,6 +15185,7 @@ impl InMemoryStore {
             environment: PolicyEnvironment,
             base_ver: u32,
             base_definition: PolicyDefinition,
+            parent_ref_def: Option<(u32, PolicyDefinition)>,
             changes: Vec<SchemaChange>,
             catalog_tables: HashMap<(Uuid, String, String), CatalogTableDto>,
             drift_column_labels: DriftColumnLabelSnapshot,
@@ -14772,6 +15200,8 @@ impl InMemoryStore {
             response_definition: PolicyDefinition,
             definition_hash: String,
             target_index: PolicyTargetIndex,
+            inherited_parent_version: Option<u32>,
+            override_patch: Option<PolicyOverridePatch>,
         }
 
         fn capture_apply_schema_changes_snapshot(
@@ -14816,6 +15246,35 @@ impl InMemoryStore {
                 definition_hash: base_pv.definition_hash.clone(),
             };
             let base_definition = base_pv.definition.clone();
+            let parent_policy_id = policy.parent_policy_id;
+            let (parent_ref_def, parent_version, parent_definition_hash) =
+                if let Some(parent_id) = parent_policy_id {
+                    let effective_parent_ver = if base_pv.state == PolicyVersionState::Draft {
+                        base_pv
+                            .inherited_parent_version
+                            .or(policy.inherited_parent_version)
+                    } else {
+                        policy.inherited_parent_version
+                    };
+                    let parent_ver = effective_parent_ver.ok_or_else(|| {
+                        ServerError::Validation(
+                            "linked child policy is missing inherited_parent_version".to_owned(),
+                        )
+                    })?;
+                    let parent_pv = guard.policy_versions.get(&(parent_id, parent_ver)).ok_or(
+                        ServerError::NotFound {
+                            resource: "policy_version",
+                            id: format!("{parent_id}:v{parent_ver}"),
+                        },
+                    )?;
+                    (
+                        Some((parent_ver, parent_pv.definition.clone())),
+                        Some(parent_ver),
+                        Some(parent_pv.definition_hash.clone()),
+                    )
+                } else {
+                    (None, None, None)
+                };
 
             let changes = guard.load_validated_draft_schema_changes(
                 deduped_ids,
@@ -14956,6 +15415,9 @@ impl InMemoryStore {
                 environment,
                 latest_version,
                 latest_approved_version,
+                parent_policy_id,
+                parent_version,
+                parent_definition_hash,
                 base_pv: base_pv_fp,
                 schema_changes: schema_change_fps,
             };
@@ -14966,6 +15428,7 @@ impl InMemoryStore {
                 environment,
                 base_ver,
                 base_definition,
+                parent_ref_def,
                 changes,
                 catalog_tables,
                 drift_column_labels,
@@ -15019,6 +15482,7 @@ impl InMemoryStore {
                         comment: None,
 
                         fk_override: false,
+                        locked_for_children: false,
                     }
                 } else {
                     let action = resolve_added_column_default_action(
@@ -15043,6 +15507,7 @@ impl InMemoryStore {
                         comment: None,
 
                         fk_override: false,
+                        locked_for_children: false,
                     }
                 }
             };
@@ -15361,6 +15826,22 @@ impl InMemoryStore {
             )?;
             normalize_policy_definition_output_names(&mut definition);
 
+            let (inherited_parent_version, override_patch) = match snapshot.parent_ref_def {
+                Some((parent_ver, ref parent_def)) => {
+                    let patch =
+                        compute_override_patch(parent_def, &definition).map_err(|errs| {
+                            let msg = errs
+                                .into_iter()
+                                .map(|e| e.message)
+                                .collect::<Vec<_>>()
+                                .join("; ");
+                            ServerError::Validation(msg)
+                        })?;
+                    (Some(parent_ver), Some(patch))
+                }
+                None => (None, None),
+            };
+
             let definition_hash = hash_policy_definition(&definition)?;
             let target_index = PolicyTargetIndex::from_definition(&definition);
             let response_definition = definition.clone();
@@ -15371,6 +15852,8 @@ impl InMemoryStore {
                 response_definition,
                 definition_hash,
                 target_index,
+                inherited_parent_version,
+                override_patch,
             })
         }
 
@@ -15389,8 +15872,18 @@ impl InMemoryStore {
                 || policy.environment != fp.environment
                 || policy.latest_version != fp.latest_version
                 || policy.latest_approved_version != fp.latest_approved_version
+                || policy.parent_policy_id != fp.parent_policy_id
             {
                 return false;
+            }
+            if let (Some(parent_id), Some(parent_ver)) = (fp.parent_policy_id, fp.parent_version) {
+                let current_hash = guard
+                    .policy_versions
+                    .get(&(parent_id, parent_ver))
+                    .map(|pv| pv.definition_hash.as_str());
+                if current_hash != fp.parent_definition_hash.as_deref() {
+                    return false;
+                }
             }
             let Some(base_pv) = guard
                 .policy_versions
@@ -15445,13 +15938,15 @@ impl InMemoryStore {
             deduped_ids: Vec<Uuid>,
             ready: PrecomputedApplySchemaChanges,
         ) -> Result<(ApplySchemaChangesToDraftResponse, AuditEvent)> {
-            let enriched_pv = guard.commit_draft_policy_version(
+            let enriched_pv = guard.commit_draft_policy_version_with_inheritance(
                 policy_id,
                 actor.id(),
                 ready.definition,
                 ready.response_definition,
                 ready.definition_hash,
                 ready.target_index,
+                ready.inherited_parent_version,
+                ready.override_patch,
             )?;
 
             let audit_event = AuditEvent {
@@ -15669,7 +16164,69 @@ impl InMemoryStore {
                 .clone()
                 .unwrap_or_else(|| source.description.clone());
 
-            let (source_definition, source_pv_fp, lower_env_classifications) = if req.copy_rules {
+            let is_linked_child = req.inheritance_mode == PolicyInheritanceMode::LinkedChild;
+            if is_linked_child {
+                if source.archived_at.is_some() {
+                    return Err(ServerError::Conflict(format!(
+                        "archived policy `{}` cannot be used as an inheritance parent",
+                        source.name
+                    )));
+                }
+                if source.parent_policy_id.is_some() {
+                    return Err(ServerError::Validation(format!(
+                        "policy `{}` is already a linked child policy; inheritance depth is limited to one level (parent to child)",
+                        source.name
+                    )));
+                }
+            }
+
+            let (source_definition, source_pv_fp, lower_env_classifications) = if is_linked_child {
+                let target_ver = match req.source_version {
+                    Some(v) => v,
+                    None => guard
+                        .policy_versions
+                        .range((source_policy_id, 0)..=(source_policy_id, u32::MAX))
+                        .rev()
+                        .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
+                        .map(|((_, v), _)| *v)
+                        .ok_or_else(|| {
+                            ServerError::Validation(format!(
+                                "policy `{}` must have an approved version before creating a linked child policy",
+                                source.name
+                            ))
+                        })?,
+                };
+                let pv = guard
+                    .policy_versions
+                    .get(&(source_policy_id, target_ver))
+                    .ok_or(ServerError::NotFound {
+                        resource: "policy_version",
+                        id: format!("{source_policy_id}:v{target_ver}"),
+                    })?;
+                if pv.state != PolicyVersionState::Approved {
+                    return Err(ServerError::Validation(format!(
+                        "linked child policies must inherit from an approved parent version (v{target_ver} is {:?})",
+                        pv.state
+                    )));
+                }
+                let lower_env = capture_lower_env_classifications_for_definition(
+                    guard,
+                    source.connection_id,
+                    target_environment,
+                    &pv.definition,
+                );
+                let pv_fp = LatestPolicyVersionFingerprint {
+                    id: pv.id,
+                    version: pv.version,
+                    state: pv.state,
+                    definition_hash: pv.definition_hash.clone(),
+                };
+                (
+                    Some((target_ver, pv.definition.clone())),
+                    Some(pv_fp),
+                    lower_env,
+                )
+            } else if req.copy_rules {
                 let target_ver = match req.source_version {
                     Some(v) => Some(v),
                     None if source.latest_version > 0 => Some(source.latest_version),
@@ -15813,6 +16370,7 @@ impl InMemoryStore {
         ) -> (Policy, AuditEvent) {
             let now = Timestamp::now();
             let new_policy_id = Uuid::new_v4();
+            let is_linked_child = req.inheritance_mode == PolicyInheritanceMode::LinkedChild;
             let (latest_version, latest_version_state, copied_from_version) =
                 if let Some((source_ver, definition, definition_hash, target_index)) =
                     ready.copied_source
@@ -15827,6 +16385,8 @@ impl InMemoryStore {
                         author_username: None,
                         definition,
                         definition_hash,
+                        inherited_parent_version: is_linked_child.then_some(source_ver),
+                        override_patch: is_linked_child.then(PolicyOverridePatch::default),
                         created_at: now,
                         submitted_at: None,
                         finalized_at: None,
@@ -15852,9 +16412,19 @@ impl InMemoryStore {
                 latest_approved_version: None,
                 archived_at: None,
                 archived_by: None,
+                parent_policy_id: is_linked_child.then_some(source_policy_id),
+                inherited_parent_version: if is_linked_child {
+                    copied_from_version
+                } else {
+                    None
+                },
+                parent_policy_name: None,
+                parent_latest_approved_version: None,
+                parent_update_available: None,
             };
             guard.policies.insert(cloned.id, cloned.clone());
             guard.sync_policy_preset_index(cloned.id);
+            let enriched_cloned = guard.enrich_policy(&cloned);
 
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
@@ -15868,10 +16438,11 @@ impl InMemoryStore {
                     "source_policy_id": source_policy_id,
                     "source_version": copied_from_version,
                     "copy_rules": req.copy_rules,
+                    "inheritance_mode": req.inheritance_mode,
                 }),
                 ..Default::default()
             };
-            (cloned, audit_event)
+            (enriched_cloned, audit_event)
         }
 
         self.run_offloaded_optimistic_mutation(
@@ -16023,6 +16594,11 @@ impl InMemoryStore {
                 if let Some(policy) = guard.policies.get_mut(&policy_id) {
                     policy.latest_version_state = latest_state;
                     policy.latest_approved_version = Some(version);
+                    if policy.parent_policy_id.is_some()
+                        && let Some(approved_parent_ver) = enriched_version.inherited_parent_version
+                    {
+                        policy.inherited_parent_version = Some(approved_parent_ver);
+                    }
                 }
             }
 
@@ -17235,6 +17811,8 @@ impl MetadataStore for InMemoryStore {
         }
         reject_credential_keys_in_config(&req.config)?;
         validate_connection_config(&req.kind, &req.config, self.allowed_backup_dir.as_deref())?;
+        let worker_zone = normalize_optional_worker_zone(req.worker_zone.as_deref())
+            .map_err(ServerError::Validation)?;
         self.audited_write(|guard| {
             if guard.connections.values().any(|c| c.name == req.name) {
                 return Err(ServerError::Conflict(format!(
@@ -17279,6 +17857,7 @@ impl MetadataStore for InMemoryStore {
                 config: req.config,
                 secret_id: req.secret_id,
                 ssh_tunnel_secret_id: req.ssh_tunnel_secret_id,
+                worker_zone,
                 created_by: Some(actor.id()),
                 created_at: Timestamp::now(),
                 latest_snapshot_id: None,
@@ -17322,6 +17901,12 @@ impl MetadataStore for InMemoryStore {
         if let Some(ref config) = req.config {
             reject_credential_keys_in_config(config)?;
         }
+        let next_worker_zone_patch = match req.worker_zone {
+            Some(opt) => Some(
+                normalize_optional_worker_zone(opt.as_deref()).map_err(ServerError::Validation)?,
+            ),
+            None => None,
+        };
         self.audited_write(|guard| {
             let existing = guard
                 .connections
@@ -17403,6 +17988,10 @@ impl MetadataStore for InMemoryStore {
                 config: next_config,
                 secret_id: next_secret_id,
                 ssh_tunnel_secret_id: next_ssh_tunnel_secret_id,
+                worker_zone: match next_worker_zone_patch {
+                    Some(zone) => zone,
+                    None => existing.worker_zone.clone(),
+                },
                 created_by: existing.created_by,
                 created_at: existing.created_at,
                 latest_snapshot_id: None,
@@ -17559,6 +18148,8 @@ impl MetadataStore for InMemoryStore {
         }
         reject_credential_keys_in_config(&req.config)?;
         validate_sink_object_store_url(&req.kind, req.object_store_url.as_deref())?;
+        let worker_zone = normalize_optional_worker_zone(req.worker_zone.as_deref())
+            .map_err(ServerError::Validation)?;
         self.audited_write(|guard| {
             if guard.sinks.values().any(|s| s.name == req.name) {
                 return Err(ServerError::Conflict(format!(
@@ -17593,6 +18184,7 @@ impl MetadataStore for InMemoryStore {
                 config: req.config,
                 secret_id: req.secret_id,
                 ssh_tunnel_secret_id: req.ssh_tunnel_secret_id,
+                worker_zone,
                 created_by: Some(actor.id()),
                 created_at: Timestamp::now(),
                 is_sample: false,
@@ -17638,6 +18230,12 @@ impl MetadataStore for InMemoryStore {
         if let Some(Some(ref url)) = req.object_store_url {
             validate_object_store_url(url)?;
         }
+        let next_worker_zone_patch = match req.worker_zone {
+            Some(opt) => Some(
+                normalize_optional_worker_zone(opt.as_deref()).map_err(ServerError::Validation)?,
+            ),
+            None => None,
+        };
         self.audited_write(|guard| {
             let existing =
                 guard
@@ -17710,6 +18308,10 @@ impl MetadataStore for InMemoryStore {
                 config: next_config,
                 secret_id: next_secret_id,
                 ssh_tunnel_secret_id: next_ssh_tunnel_secret_id,
+                worker_zone: match next_worker_zone_patch {
+                    Some(zone) => zone,
+                    None => existing.worker_zone.clone(),
+                },
                 created_by: existing.created_by,
                 created_at: existing.created_at,
                 is_sample: existing.is_sample,
@@ -19142,6 +19744,7 @@ impl MetadataStore for InMemoryStore {
                 ));
             }
             let connection_name = conn.name.clone();
+            let connection_worker_zone = conn.worker_zone.clone();
 
             let now = Timestamp::now();
             let _ = guard.reap_expired_pending_discovery_jobs(now);
@@ -19188,6 +19791,7 @@ impl MetadataStore for InMemoryStore {
                 created_at: Timestamp::now(),
                 started_at: None,
                 finished_at: None,
+                worker_zone: connection_worker_zone,
             };
             guard.insert_pending_discovery_job(job.clone());
             let audit_event = AuditEvent {
@@ -19769,6 +20373,26 @@ impl MetadataStore for InMemoryStore {
         memory_telemetry: WorkerMemoryTelemetry,
         now: Timestamp,
     ) -> Result<Option<WorkerFleetTransition>> {
+        self.record_worker_activity_with_telemetry_and_zone(
+            worker_id,
+            activity_kind,
+            active_job_id,
+            memory_telemetry,
+            None,
+            now,
+        )
+        .await
+    }
+
+    async fn record_worker_activity_with_telemetry_and_zone(
+        &self,
+        worker_id: &str,
+        activity_kind: WorkerActivityKind,
+        active_job_id: Option<String>,
+        memory_telemetry: WorkerMemoryTelemetry,
+        reported_zone: Option<Option<String>>,
+        now: Timestamp,
+    ) -> Result<Option<WorkerFleetTransition>> {
         let mut guard = self
             .worker_registry
             .write()
@@ -19778,6 +20402,7 @@ impl MetadataStore for InMemoryStore {
             activity_kind,
             active_job_id,
             memory_telemetry,
+            reported_zone,
             now,
         ))
     }
@@ -19816,18 +20441,25 @@ impl MetadataStore for InMemoryStore {
                 "worker_id must be non-empty".to_owned(),
             ));
         }
+        let worker_zone =
+            normalize_optional_worker_zone(req.zone.as_deref()).map_err(ServerError::Validation)?;
 
         // Shared read-lock fast path for idle worker polls: avoid write-lock acquisition
         // when no pending jobs exist and no active lease has expired.
         {
             let guard = self.read()?;
-            if !guard.has_leaseable_discovery_job(now) {
+            if !guard.has_leaseable_discovery_job(worker_zone.as_deref(), now) {
                 return Ok(None);
             }
         }
 
         let mut guard = self.write()?;
-        guard.lease_next_discovery_job_locked(&req.worker_id, req.lease_ttl_secs, now)
+        guard.lease_next_discovery_job_locked(
+            &req.worker_id,
+            worker_zone.as_deref(),
+            req.lease_ttl_secs,
+            now,
+        )
     }
 
     async fn heartbeat_discovery_job(
@@ -19974,6 +20606,7 @@ impl MetadataStore for InMemoryStore {
             created_at: now,
             started_at: None,
             finished_at: None,
+            worker_zone: target.worker_zone.clone(),
         };
         guard.probe_jobs.insert(
             job_id,
@@ -20004,16 +20637,23 @@ impl MetadataStore for InMemoryStore {
         now: Timestamp,
     ) -> Result<Option<LeasedProbeJob>> {
         let worker_id = validate_probe_worker_id(&req.worker_id)?;
+        let worker_zone =
+            normalize_optional_worker_zone(req.zone.as_deref()).map_err(ServerError::Validation)?;
 
         {
             let guard = self.read()?;
-            if !guard.has_leaseable_probe_job(now) {
+            if !guard.has_leaseable_probe_job(worker_zone.as_deref(), now) {
                 return Ok(None);
             }
         }
 
         let mut guard = self.write()?;
-        guard.lease_next_probe_job_locked(worker_id, req.lease_ttl_secs, now)
+        guard.lease_next_probe_job_locked(
+            worker_id,
+            worker_zone.as_deref(),
+            req.lease_ttl_secs,
+            now,
+        )
     }
 
     async fn report_probe_progress(
@@ -21890,16 +22530,7 @@ impl MetadataStore for InMemoryStore {
             .policies
             .values()
             .filter(|p| include_archived || p.archived_at.is_none())
-            .cloned()
-            .map(|mut policy| {
-                policy.latest_approved_version = guard
-                    .policy_versions
-                    .range((policy.id, 0)..=(policy.id, u32::MAX))
-                    .rev()
-                    .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
-                    .map(|((_, v), _)| *v);
-                policy
-            })
+            .map(|policy| guard.enrich_policy(policy))
             .collect())
     }
 
@@ -21968,6 +22599,11 @@ impl MetadataStore for InMemoryStore {
                 latest_approved_version: None,
                 archived_at: None,
                 archived_by: None,
+                parent_policy_id: None,
+                inherited_parent_version: None,
+                parent_policy_name: None,
+                parent_latest_approved_version: None,
+                parent_update_available: None,
             };
             guard.policies.insert(policy.id, policy.clone());
             let audit_event = AuditEvent {
@@ -22126,6 +22762,16 @@ impl MetadataStore for InMemoryStore {
                     existing.name
                 )));
             }
+            if let Some(child) = guard
+                .policies
+                .values()
+                .find(|p| p.archived_at.is_none() && p.parent_policy_id == Some(policy_id))
+            {
+                return Err(ServerError::Conflict(format!(
+                    "policy `{}` cannot be archived while active linked child policy `{}` depends on it; detach or archive child policies first",
+                    existing.name, child.name
+                )));
+            }
             if let Some(pipeline) = guard
                 .pipelines
                 .values()
@@ -22203,6 +22849,16 @@ impl MetadataStore for InMemoryStore {
                     )));
                 }
 
+                if let Some(parent_id) = existing.parent_policy_id
+                    && let Some(parent) = guard.policies.get(&parent_id)
+                    && parent.archived_at.is_some()
+                {
+                    return Err(ServerError::Conflict(format!(
+                        "cannot restore linked child policy `{}` while parent policy `{}` is archived; restore parent first",
+                        existing.name, parent.name
+                    )));
+                }
+
                 let restored = Policy {
                     archived_at: None,
                     archived_by: None,
@@ -22210,6 +22866,7 @@ impl MetadataStore for InMemoryStore {
                 };
                 guard.policies.insert(policy_id, restored.clone());
                 guard.sync_policy_preset_index(policy_id);
+                let enriched_restored = guard.enrich_policy(&restored);
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
@@ -22219,8 +22876,365 @@ impl MetadataStore for InMemoryStore {
                     metadata: json!({"name": restored.name}),
                     ..Default::default()
                 };
-                Ok((restored, audit_event))
-}).await
+                Ok((enriched_restored, audit_event))
+        }).await
+    }
+
+    async fn get_policy_inheritance(
+        &self,
+        policy_id: Uuid,
+    ) -> Result<PolicyInheritanceStatusResponse> {
+        let guard = self.read()?;
+        let policy = guard
+            .policies
+            .get(&policy_id)
+            .ok_or(ServerError::NotFound {
+                resource: "policy",
+                id: policy_id.to_string(),
+            })?;
+        let Some(parent_id) = policy.parent_policy_id else {
+            return Ok(PolicyInheritanceStatusResponse {
+                policy_id,
+                parent_policy_id: None,
+                parent_policy_name: None,
+                inherited_parent_version: None,
+                parent_latest_approved_version: None,
+                parent_update_available: false,
+                pending_new_parent_rules: 0,
+                pending_updated_parent_rules: 0,
+                local_override_count: 0,
+                parent_definition: None,
+                column_origins: Vec::new(),
+            });
+        };
+        let parent = guard
+            .policies
+            .get(&parent_id)
+            .ok_or(ServerError::NotFound {
+                resource: "policy",
+                id: parent_id.to_string(),
+            })?;
+        let parent_latest_approved_version = guard
+            .policy_versions
+            .range((parent_id, 0)..=(parent_id, u32::MAX))
+            .rev()
+            .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
+            .map(|((_, v), _)| *v);
+        let inherited_parent_version = policy.inherited_parent_version;
+        let parent_update_available =
+            match (parent_latest_approved_version, inherited_parent_version) {
+                (Some(latest), Some(inherited)) => latest > inherited,
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+
+        let inherited_parent_def = inherited_parent_version
+            .and_then(|v| guard.policy_versions.get(&(parent_id, v)))
+            .map(|pv| pv.definition.clone());
+        let latest_parent_def = parent_latest_approved_version
+            .and_then(|v| guard.policy_versions.get(&(parent_id, v)))
+            .map(|pv| &pv.definition);
+
+        let (pending_new_parent_rules, pending_updated_parent_rules) =
+            match (&inherited_parent_def, latest_parent_def) {
+                (Some(from_def), Some(to_def)) if parent_update_available => {
+                    count_parent_rule_deltas(from_def, to_def)
+                }
+                _ => (0, 0),
+            };
+
+        let latest_child_pv = if policy.latest_version > 0 {
+            guard
+                .policy_versions
+                .get(&(policy_id, policy.latest_version))
+        } else {
+            None
+        };
+        let effective_parent_version = latest_child_pv
+            .and_then(|pv| pv.inherited_parent_version)
+            .or(inherited_parent_version);
+        let effective_parent_def = effective_parent_version
+            .and_then(|v| guard.policy_versions.get(&(parent_id, v)))
+            .map(|pv| &pv.definition);
+        let prev_parent_def = if effective_parent_version != inherited_parent_version {
+            inherited_parent_def.as_ref()
+        } else if policy.latest_version > 1 {
+            guard
+                .policy_versions
+                .get(&(policy_id, policy.latest_version - 1))
+                .and_then(|prev_child| prev_child.inherited_parent_version)
+                .filter(|prev_ver| Some(*prev_ver) != effective_parent_version)
+                .and_then(|prev_ver| guard.policy_versions.get(&(parent_id, prev_ver)))
+                .map(|pv| &pv.definition)
+        } else {
+            None
+        };
+
+        let column_origins = match (effective_parent_def, latest_child_pv) {
+            (Some(p_def), Some(c_pv)) => compute_column_origins(
+                p_def,
+                &c_pv.definition,
+                prev_parent_def,
+                effective_parent_version,
+            ),
+            _ => Vec::new(),
+        };
+        let local_override_count = column_origins
+            .iter()
+            .filter(|o| {
+                matches!(
+                    o.origin,
+                    crate::models::PolicyColumnOriginKind::Overridden
+                        | crate::models::PolicyColumnOriginKind::ChildOnly
+                )
+            })
+            .count();
+
+        Ok(PolicyInheritanceStatusResponse {
+            policy_id,
+            parent_policy_id: Some(parent_id),
+            parent_policy_name: Some(parent.name.clone()),
+            inherited_parent_version,
+            parent_latest_approved_version,
+            parent_update_available,
+            pending_new_parent_rules,
+            pending_updated_parent_rules,
+            local_override_count,
+            parent_definition: inherited_parent_def,
+            column_origins,
+        })
+    }
+
+    async fn sync_policy_with_parent(
+        &self,
+        actor: &AuthUser,
+        policy_id: Uuid,
+        req: SyncPolicyWithParentRequest,
+    ) -> Result<SyncPolicyWithParentResponse> {
+        self.audited_write(|guard| {
+            let child = guard
+                .policies
+                .get(&policy_id)
+                .cloned()
+                .ok_or(ServerError::NotFound {
+                    resource: "policy",
+                    id: policy_id.to_string(),
+                })?;
+            if child.archived_at.is_some() {
+                return Err(ServerError::Conflict(format!(
+                    "archived policy `{}` cannot be synced with parent",
+                    child.name
+                )));
+            }
+            let parent_id = child.parent_policy_id.ok_or_else(|| {
+                ServerError::Validation(format!(
+                    "policy `{}` is not linked to a parent policy",
+                    child.name
+                ))
+            })?;
+            let parent = guard
+                .policies
+                .get(&parent_id)
+                .cloned()
+                .ok_or(ServerError::NotFound {
+                    resource: "policy",
+                    id: parent_id.to_string(),
+                })?;
+
+            let target_parent_ver = match req.parent_version {
+                Some(v) => v,
+                None => guard
+                    .policy_versions
+                    .range((parent_id, 0)..=(parent_id, u32::MAX))
+                    .rev()
+                    .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
+                    .map(|((_, v), _)| *v)
+                    .ok_or_else(|| {
+                        ServerError::Validation(format!(
+                            "parent policy `{}` has no approved version to sync",
+                            parent.name
+                        ))
+                    })?,
+            };
+            let target_parent_pv = guard
+                .policy_versions
+                .get(&(parent_id, target_parent_ver))
+                .cloned()
+                .ok_or(ServerError::NotFound {
+                    resource: "policy_version",
+                    id: format!("{parent_id}:v{target_parent_ver}"),
+                })?;
+            if target_parent_pv.state != PolicyVersionState::Approved {
+                return Err(ServerError::Validation(format!(
+                    "can only sync with an approved parent version (v{target_parent_ver} is {:?})",
+                    target_parent_pv.state
+                )));
+            }
+
+            let from_parent_version = child.inherited_parent_version;
+            let prev_parent_def = from_parent_version
+                .and_then(|v| guard.policy_versions.get(&(parent_id, v)))
+                .map(|pv| pv.definition.clone());
+
+            let (current_patch, pre_conflicts) = if child.latest_version > 0 {
+                let latest_child_pv = guard
+                    .policy_versions
+                    .get(&(policy_id, child.latest_version))
+                    .cloned();
+                match latest_child_pv {
+                    Some(pv) if pv.override_patch.is_some() => {
+                        (pv.override_patch.unwrap_or_default(), Vec::new())
+                    }
+                    Some(pv) => {
+                        let patch_base_def = pv
+                            .inherited_parent_version
+                            .and_then(|v| guard.policy_versions.get(&(parent_id, v)))
+                            .map(|p| &p.definition)
+                            .or(prev_parent_def.as_ref());
+                        match patch_base_def {
+                            Some(base_def) => {
+                                compute_override_patch_lenient(base_def, &pv.definition)
+                            }
+                            None => (PolicyOverridePatch::default(), Vec::new()),
+                        }
+                    }
+                    None => (PolicyOverridePatch::default(), Vec::new()),
+                }
+            } else {
+                (PolicyOverridePatch::default(), Vec::new())
+            };
+
+            let mut merged = resolve_child_definition(
+                &target_parent_pv.definition,
+                &current_patch,
+                prev_parent_def.as_ref(),
+                child.environment,
+            );
+            if !pre_conflicts.is_empty() {
+                let mut combined_conflicts = pre_conflicts;
+                combined_conflicts.append(&mut merged.conflicts);
+                merged.conflicts = combined_conflicts;
+            }
+
+            // Enforce all policy and lower-env guardrails on the effective merged child definition.
+            guard.validate_policy_definition(
+                child.connection_id,
+                child.environment,
+                &merged.definition,
+            )?;
+            normalize_policy_definition_output_names(&mut merged.definition);
+            let definition_hash = hash_policy_definition(&merged.definition)?;
+            let target_index = PolicyTargetIndex::from_definition(&merged.definition);
+            let response_definition = merged.definition.clone();
+
+            let enriched_pv = guard.commit_draft_policy_version_with_inheritance(
+                policy_id,
+                actor.id(),
+                merged.definition,
+                response_definition,
+                definition_hash,
+                target_index,
+                Some(target_parent_ver),
+                Some(merged.cleaned_patch),
+            )?;
+
+            guard.sync_policy_preset_index(policy_id);
+            let updated_policy = guard
+                .policies
+                .get(&policy_id)
+                .map(|p| guard.enrich_policy(p))
+                .ok_or(ServerError::NotFound {
+                    resource: "policy",
+                    id: policy_id.to_string(),
+                })?;
+
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "policy.sync_parent".to_owned(),
+                resource_kind: "policy".to_owned(),
+                resource_id: policy_id.to_string(),
+                metadata: json!({
+                    "name": updated_policy.name,
+                    "parent_policy_id": parent_id,
+                    "from_parent_version": from_parent_version,
+                    "to_parent_version": target_parent_ver,
+                    "new_child_version": enriched_pv.version,
+                    "added_parent_rules": merged.added_parent_rules,
+                    "updated_parent_rules": merged.updated_parent_rules,
+                    "kept_overrides": merged.kept_overrides,
+                    "conflict_count": merged.conflicts.len(),
+                }),
+                ..Default::default()
+            };
+
+            Ok((
+                SyncPolicyWithParentResponse {
+                    policy: updated_policy,
+                    version: enriched_pv,
+                    from_parent_version,
+                    to_parent_version: target_parent_ver,
+                    added_parent_rules: merged.added_parent_rules,
+                    updated_parent_rules: merged.updated_parent_rules,
+                    kept_overrides: merged.kept_overrides,
+                    conflicts: merged.conflicts,
+                },
+                audit_event,
+            ))
+        })
+        .await
+    }
+
+    async fn detach_policy(&self, actor: &AuthUser, policy_id: Uuid) -> Result<Policy> {
+        self.audited_write(|guard| {
+            let existing =
+                guard
+                    .policies
+                    .get(&policy_id)
+                    .cloned()
+                    .ok_or(ServerError::NotFound {
+                        resource: "policy",
+                        id: policy_id.to_string(),
+                    })?;
+            if existing.archived_at.is_some() {
+                return Err(ServerError::Conflict(format!(
+                    "archived policy `{}` cannot be detached",
+                    existing.name
+                )));
+            }
+            let previous_parent_id = existing.parent_policy_id.ok_or_else(|| {
+                ServerError::Conflict(format!(
+                    "policy `{}` is already standalone (not linked to a parent policy)",
+                    existing.name
+                ))
+            })?;
+            let previous_inherited_version = existing.inherited_parent_version;
+            let detached = Policy {
+                parent_policy_id: None,
+                inherited_parent_version: None,
+                parent_policy_name: None,
+                parent_latest_approved_version: None,
+                parent_update_available: None,
+                ..existing
+            };
+            guard.policies.insert(policy_id, detached.clone());
+            let enriched = guard.enrich_policy(&detached);
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "policy.detach".to_owned(),
+                resource_kind: "policy".to_owned(),
+                resource_id: policy_id.to_string(),
+                metadata: json!({
+                    "name": detached.name,
+                    "previous_parent_policy_id": previous_parent_id,
+                    "previous_inherited_parent_version": previous_inherited_version,
+                }),
+                ..Default::default()
+            };
+            Ok((enriched, audit_event))
+        })
+        .await
     }
 
     async fn create_policy_version(
@@ -23112,7 +24126,7 @@ impl MetadataStore for InMemoryStore {
                 }
                 true
             })
-            .cloned()
+            .map(|p| guard.enrich_pipeline(p))
             .collect())
     }
 
@@ -23235,6 +24249,9 @@ impl MetadataStore for InMemoryStore {
             Some(req.memory_limit_bytes),
             None,
         )?;
+        let pipeline_worker_zone = normalize_optional_worker_zone(req.worker_zone.as_deref())
+            .map_err(ServerError::Validation)?;
+        let pipeline_worker_zone_ref = &pipeline_worker_zone;
         let now = Timestamp::now();
         let incoming_schedules = req.schedules;
         let incoming_cron = req.schedule_cron;
@@ -23296,6 +24313,9 @@ impl MetadataStore for InMemoryStore {
         let req_destination_namespace_format = &req.destination_namespace_format;
         let req_destination_table_prefix = &req.destination_table_prefix;
         let req_include_destination_metadata_columns = req.include_destination_metadata_columns;
+        let req_dead_letter_policy =
+            crate::store::validate_dead_letter_policy(req.dead_letter_policy)?;
+        let req_dead_letter_policy_ref = &req_dead_letter_policy;
         let req_tag_ids = &req.tag_ids;
         let post_job_scripts_ref = &post_job_scripts_input;
         let schedules_ref = &schedules;
@@ -23454,13 +24474,17 @@ impl MetadataStore for InMemoryStore {
                             run_timeout_secs: execution_limits.run_timeout_secs,
                             partition_timeout_secs: execution_limits.partition_timeout_secs,
                             memory_limit_bytes: execution_limits.memory_limit_bytes,
+                            worker_zone: pipeline_worker_zone_ref.clone(),
                             destination_namespace_mode: naming.namespace_mode,
                             destination_namespace_format: naming.namespace_format,
                             destination_table_prefix: naming.table_prefix,
                             include_destination_metadata_columns:
                                 req_include_destination_metadata_columns,
+                            dead_letter_policy: req_dead_letter_policy_ref.clone(),
                             post_job_scripts,
                             tags: resolved_tags,
+                            parent_pipeline_id: None,
+                            parent_policy_update_available: None,
                             created_by: actor.id(),
                             created_at: now,
                         };
@@ -23582,6 +24606,7 @@ impl MetadataStore for InMemoryStore {
         let req_destination_table_prefix = &req.destination_table_prefix;
         let req_include_destination_metadata_columns = req.include_destination_metadata_columns;
         let req_tag_ids = &req.tag_ids;
+        let req_link_to_parent = req.link_to_parent;
 
         self.run_pipeline_mutation_with_precompute(
             "clone_pipeline validation task failed",
@@ -23596,6 +24621,12 @@ impl MetadataStore for InMemoryStore {
                             resource: "pipeline",
                             id: source_pipeline_id.to_string(),
                         })?;
+                if req_link_to_parent && source.parent_pipeline_id.is_some() {
+                    return Err(ServerError::Validation(format!(
+                        "pipeline `{}` is already a linked child pipeline; inheritance depth is limited to one level",
+                        source.name
+                    )));
+                }
                 let connection_id = req_connection_id.unwrap_or(source.connection_id);
                 let sink_id = req_sink_id.unwrap_or(source.sink_id);
                 let policy_id = req_policy_id.unwrap_or(source.policy_id);
@@ -23856,13 +24887,17 @@ impl MetadataStore for InMemoryStore {
                         run_timeout_secs: source.run_timeout_secs,
                         partition_timeout_secs: source.partition_timeout_secs,
                         memory_limit_bytes: source.memory_limit_bytes,
+                        worker_zone: source.worker_zone.clone(),
                         destination_namespace_mode: naming.namespace_mode,
                         destination_namespace_format: naming.namespace_format,
                         destination_table_prefix: naming.table_prefix,
                         include_destination_metadata_columns:
                             req_include_destination_metadata_columns
                                 .unwrap_or(source.include_destination_metadata_columns),
+                        dead_letter_policy: source.dead_letter_policy.clone(),
                         tags: resolved_tags,
+                        parent_pipeline_id: req_link_to_parent.then_some(source_pipeline_id),
+                        parent_policy_update_available: None,
                         created_by: actor.id(),
                         created_at: now,
                     };
@@ -23945,10 +24980,22 @@ impl MetadataStore for InMemoryStore {
         let req_run_timeout_secs = req.run_timeout_secs;
         let req_partition_timeout_secs = req.partition_timeout_secs;
         let req_memory_limit_bytes = req.memory_limit_bytes;
+        let next_worker_zone_patch = match req.worker_zone {
+            Some(opt) => Some(
+                normalize_optional_worker_zone(opt.as_deref()).map_err(ServerError::Validation)?,
+            ),
+            None => None,
+        };
+        let next_worker_zone_patch_ref = &next_worker_zone_patch;
         let req_destination_namespace_mode = req.destination_namespace_mode;
         let req_destination_namespace_format = req.destination_namespace_format;
         let req_destination_table_prefix = req.destination_table_prefix;
         let req_include_destination_metadata_columns = req.include_destination_metadata_columns;
+        let req_dead_letter_policy = match req.dead_letter_policy {
+            Some(inner) => Some(crate::store::validate_dead_letter_policy(inner)?),
+            None => None,
+        };
+        let req_dead_letter_policy_ref = &req_dead_letter_policy;
         let req_tag_ids = req.tag_ids;
 
         let now = Timestamp::now();
@@ -24407,14 +25454,24 @@ impl MetadataStore for InMemoryStore {
                             run_timeout_secs: execution_limits.run_timeout_secs,
                             partition_timeout_secs: execution_limits.partition_timeout_secs,
                             memory_limit_bytes: execution_limits.memory_limit_bytes,
+                            worker_zone: match next_worker_zone_patch_ref {
+                                Some(zone) => zone.clone(),
+                                None => existing.worker_zone.clone(),
+                            },
                             destination_namespace_mode: ready.naming.namespace_mode,
                             destination_namespace_format: ready.naming.namespace_format,
                             destination_table_prefix: ready.naming.table_prefix,
                             include_destination_metadata_columns:
                                 req_include_destination_metadata_columns
                                     .unwrap_or(existing.include_destination_metadata_columns),
+                            dead_letter_policy: match req_dead_letter_policy_ref {
+                                Some(next) => next.clone(),
+                                None => existing.dead_letter_policy.clone(),
+                            },
                             post_job_scripts: next_post_job_scripts,
                             tags: next_tags,
+                            parent_pipeline_id: existing.parent_pipeline_id,
+                            parent_policy_update_available: None,
                             created_by: existing.created_by,
                             created_at: existing.created_at,
                         };
@@ -24555,6 +25612,7 @@ impl MetadataStore for InMemoryStore {
                 run_timeout_secs: pipeline.run_timeout_secs,
                 partition_timeout_secs: pipeline.partition_timeout_secs,
                 memory_limit_bytes: pipeline.memory_limit_bytes,
+                worker_zone: pipeline.worker_zone.clone(),
                 destination_namespace_mode: pipeline.destination_namespace_mode,
                 destination_namespace_format: pipeline.destination_namespace_format.clone(),
                 destination_table_prefix: pipeline.destination_table_prefix.clone(),
@@ -24665,6 +25723,8 @@ impl MetadataStore for InMemoryStore {
             Some(cfg.memory_limit_bytes),
             None,
         )?;
+        let next_worker_zone = normalize_optional_worker_zone(cfg.worker_zone.as_deref())
+            .map_err(ServerError::Validation)?;
         let now = Timestamp::now();
         let activate_schedule = req.activate_schedule;
         let cfg_schedules = cfg.schedules;
@@ -24757,6 +25817,7 @@ impl MetadataStore for InMemoryStore {
         let next_name_ref = &next_name;
         let next_tag_ids_ref = &next_tag_ids;
         let resolved_schedules_ref = &resolved_schedules;
+        let next_worker_zone_ref = &next_worker_zone;
 
         let max_audit_events = match import_mode {
             PipelineImportMode::Create => {
@@ -25012,12 +26073,16 @@ impl MetadataStore for InMemoryStore {
                                     run_timeout_secs: execution_limits.run_timeout_secs,
                                     partition_timeout_secs: execution_limits.partition_timeout_secs,
                                     memory_limit_bytes: execution_limits.memory_limit_bytes,
+                                    worker_zone: next_worker_zone_ref.clone(),
                                     destination_namespace_mode: naming.namespace_mode,
                                     destination_namespace_format: naming.namespace_format,
                                     destination_table_prefix: naming.table_prefix,
                                     include_destination_metadata_columns:
                                         cfg_include_destination_metadata_columns,
+                                    dead_letter_policy: prev.dead_letter_policy.clone(),
                                     tags: resolved_tags,
+                                    parent_pipeline_id: prev.parent_pipeline_id,
+                                    parent_policy_update_available: None,
                                     created_by: prev.created_by,
                                     created_at: prev.created_at,
                                 };
@@ -25074,12 +26139,16 @@ impl MetadataStore for InMemoryStore {
                                     run_timeout_secs: execution_limits.run_timeout_secs,
                                     partition_timeout_secs: execution_limits.partition_timeout_secs,
                                     memory_limit_bytes: execution_limits.memory_limit_bytes,
+                                    worker_zone: next_worker_zone_ref.clone(),
                                     destination_namespace_mode: naming.namespace_mode,
                                     destination_namespace_format: naming.namespace_format,
                                     destination_table_prefix: naming.table_prefix,
                                     include_destination_metadata_columns:
                                         cfg_include_destination_metadata_columns,
+                                    dead_letter_policy: None,
                                     tags: resolved_tags,
+                                    parent_pipeline_id: None,
+                                    parent_policy_update_available: None,
                                     created_by: actor.id(),
                                     created_at: now,
                                 };
@@ -27471,8 +28540,10 @@ impl MetadataStore for InMemoryStore {
                                 ctx.pipeline.destination_namespace_format.clone(),
                                 ctx.pipeline.destination_table_prefix.clone(),
                                 ctx.pipeline.include_destination_metadata_columns,
+                                ctx.pipeline.dead_letter_policy.clone(),
                                 destination_targets,
                                 policy_tables_total,
+                                ctx.pipeline.worker_zone.clone(),
                             ))
                         }
                     };
@@ -27488,8 +28559,10 @@ impl MetadataStore for InMemoryStore {
                         destination_namespace_format,
                         destination_table_prefix,
                         include_destination_metadata_columns,
+                        dead_letter_policy,
                         destination_targets,
                         policy_tables_total,
+                        worker_zone,
                     )) = commit_meta
                     else {
                         if attempt < MAX_RUN_PLANNING_RETRIES {
@@ -27550,6 +28623,8 @@ impl MetadataStore for InMemoryStore {
                         key_versions: planned.key_versions,
                         rows_in: 0,
                         rows_out: 0,
+                        rows_rejected: 0,
+                        rejection_reasons: BTreeMap::new(),
                         bytes_written: 0,
                         triggered_by: actor.id(),
                         started_at,
@@ -27566,6 +28641,7 @@ impl MetadataStore for InMemoryStore {
                         destination_namespace_format: destination_namespace_format.clone(),
                         destination_table_prefix: destination_table_prefix.clone(),
                         include_destination_metadata_columns,
+                        dead_letter_policy: dead_letter_policy.clone(),
                         destination_targets: destination_targets.clone(),
                         selected_tables: validated_selected_tables.clone(),
                         policy_tables_total: Some(policy_tables_total),
@@ -27574,6 +28650,7 @@ impl MetadataStore for InMemoryStore {
                         diagnostic_logging,
                         diagnostic_expires_at,
                         diagnostic_reason: diagnostic_reason.clone(),
+                        worker_zone,
                         partitions: Vec::new(),
                     };
                     guard.insert_run(run.clone());
@@ -28128,12 +29205,72 @@ impl MetadataStore for InMemoryStore {
                     }
                 }
 
+                let mut rows_rejected_total = 0u64;
+                let mut rejection_reasons_total: BTreeMap<String, u64> = BTreeMap::new();
+                let mut dead_letter_artifacts_total: Vec<crate::models::DeadLetterArtifact> =
+                    Vec::new();
+                if let Some(part_ids) = inner.partitions_by_run.get(&run_id) {
+                    for (_, part_row_id) in part_ids {
+                        if let Some(part) = inner.partitions.get(part_row_id) {
+                            let part_rejected = part
+                                .write_manifest
+                                .as_ref()
+                                .map_or(part.rows_rejected, |m| m.rows_rejected);
+                            rows_rejected_total = rows_rejected_total.saturating_add(part_rejected);
+                            let part_reasons = part
+                                .write_manifest
+                                .as_ref()
+                                .map_or(&part.rejection_reasons, |m| &m.rejection_reasons);
+                            for (reason, count) in part_reasons {
+                                let entry =
+                                    rejection_reasons_total.entry(reason.clone()).or_insert(0);
+                                *entry = entry.saturating_add(*count);
+                            }
+                            let part_artifacts = part
+                                .write_manifest
+                                .as_ref()
+                                .map_or(&part.dead_letter_artifacts, |m| &m.dead_letter_artifacts);
+                            dead_letter_artifacts_total.extend(part_artifacts.iter().cloned());
+                        }
+                    }
+                }
+
+                let rejection_reasons_total =
+                    crate::store::sanitize_rejection_reasons(&rejection_reasons_total);
+
                 let mut report_hasher = Sha256::new();
                 report_hasher.update(run_id.as_bytes());
                 report_hasher.update(snapshot_hash.as_bytes());
                 report_hasher.update(policy_version_id.as_bytes());
                 report_hasher.update(rows_in.to_be_bytes());
                 report_hasher.update(rows_out.to_be_bytes());
+                report_hasher.update(rows_rejected_total.to_be_bytes());
+                report_hasher.update((rejection_reasons_total.len() as u64).to_be_bytes());
+                for (reason, count) in &rejection_reasons_total {
+                    report_hasher.update((reason.len() as u64).to_be_bytes());
+                    report_hasher.update(reason.as_bytes());
+                    report_hasher.update(count.to_be_bytes());
+                }
+                report_hasher.update((dead_letter_artifacts_total.len() as u64).to_be_bytes());
+                for artifact in &dead_letter_artifacts_total {
+                    report_hasher.update((artifact.uri.len() as u64).to_be_bytes());
+                    report_hasher.update(artifact.uri.as_bytes());
+                    report_hasher.update(artifact.row_count.to_be_bytes());
+                    report_hasher.update(artifact.byte_size.to_be_bytes());
+                    if let Some(ref key_id) = artifact.key_id {
+                        report_hasher.update([1u8]);
+                        report_hasher.update((key_id.len() as u64).to_be_bytes());
+                        report_hasher.update(key_id.as_bytes());
+                    } else {
+                        report_hasher.update([0u8]);
+                    }
+                    if let Some(ver) = artifact.key_version {
+                        report_hasher.update([1u8]);
+                        report_hasher.update(ver.to_be_bytes());
+                    } else {
+                        report_hasher.update([0u8]);
+                    }
+                }
                 let report_hash = hex::encode(report_hasher.finalize());
 
                 let report = ComplianceReport {
@@ -28149,6 +29286,9 @@ impl MetadataStore for InMemoryStore {
                     fuzzy_pages_measured: req.fuzzy_pages_measured,
                     rows_in,
                     rows_out,
+                    rows_rejected: rows_rejected_total,
+                    rejection_reasons: rejection_reasons_total,
+                    dead_letter_artifacts: dead_letter_artifacts_total,
                     report_hash,
                     created_at: Timestamp::now(),
                 };
@@ -28919,45 +30059,61 @@ impl MetadataStore for InMemoryStore {
                 "worker_id must be non-empty".to_owned(),
             ));
         }
+        let worker_zone =
+            normalize_optional_worker_zone(req.zone.as_deref()).map_err(ServerError::Validation)?;
 
         // Shared read-lock fast path for idle worker polls: avoid write-lock acquisition
         // when no pending partitions exist and no active lease has expired.
         {
             let guard = self.read()?;
-            if !guard.has_leaseable_partition(req.run_id, now) {
+            if !guard.has_leaseable_partition(req.run_id, worker_zone.as_deref(), now) {
                 return Ok(None);
             }
         }
 
         let mut guard = self.write()?;
-        guard.lease_next_partition_locked(&req.worker_id, req.run_id, req.lease_ttl_secs, now)
+        guard.lease_next_partition_locked(
+            &req.worker_id,
+            req.run_id,
+            worker_zone.as_deref(),
+            req.lease_ttl_secs,
+            now,
+        )
     }
 
     async fn lease_next_work(&self, req: LeaseWorkRequest, now: Timestamp) -> Result<LeasedWork> {
         let probe_worker_id = validate_probe_worker_id(&req.worker_id)?;
+        let worker_zone =
+            normalize_optional_worker_zone(req.zone.as_deref()).map_err(ServerError::Validation)?;
 
         // Shared read-lock fast path: idle unified claims return `none` without taking the write lock.
         {
             let guard = self.read()?;
-            if !guard.has_leaseable_probe_job(now)
-                && !guard.has_leaseable_discovery_job(now)
-                && !guard.has_leaseable_partition(req.run_id, now)
+            if !guard.has_leaseable_probe_job(worker_zone.as_deref(), now)
+                && !guard.has_leaseable_discovery_job(worker_zone.as_deref(), now)
+                && !guard.has_leaseable_partition(req.run_id, worker_zone.as_deref(), now)
             {
                 return Ok(LeasedWork::None);
             }
         }
 
         let mut guard = self.write()?;
-        if let Some(lease) =
-            guard.lease_next_probe_job_locked(probe_worker_id, req.lease_ttl_secs, now)?
-        {
+        if let Some(lease) = guard.lease_next_probe_job_locked(
+            probe_worker_id,
+            worker_zone.as_deref(),
+            req.lease_ttl_secs,
+            now,
+        )? {
             return Ok(LeasedWork::Probe {
                 lease: Box::new(lease),
             });
         }
-        if let Some(lease) =
-            guard.lease_next_discovery_job_locked(probe_worker_id, req.lease_ttl_secs, now)?
-        {
+        if let Some(lease) = guard.lease_next_discovery_job_locked(
+            probe_worker_id,
+            worker_zone.as_deref(),
+            req.lease_ttl_secs,
+            now,
+        )? {
             return Ok(LeasedWork::Discovery {
                 lease: Box::new(lease),
             });
@@ -28965,6 +30121,7 @@ impl MetadataStore for InMemoryStore {
         if let Some(partition) = guard.lease_next_partition_locked(
             probe_worker_id,
             req.run_id,
+            worker_zone.as_deref(),
             req.lease_ttl_secs,
             now,
         )? {
@@ -29105,6 +30262,11 @@ impl MetadataStore for InMemoryStore {
                 terminal_failure,
                 finished_at,
                 safe_error_kind,
+                updated_dlq,
+                prev_rejected,
+                prev_reasons,
+                new_rejected,
+                new_reasons,
                 updated,
             ) = {
                 let part =
@@ -29181,12 +30343,26 @@ impl MetadataStore for InMemoryStore {
                                 | "timeout"
                         )
                     });
+                let sanitized_fail_reasons =
+                    crate::store::sanitize_rejection_reasons(&req.rejection_reasons);
+                let sanitized_fail_artifacts =
+                    crate::store::sanitize_dead_letter_artifacts(&req.dead_letter_artifacts);
+                let prev_rejected = part.rows_rejected;
+                let prev_reasons = part.rejection_reasons.clone();
+                let updated_dlq = req.rows_rejected > 0 || !sanitized_fail_artifacts.is_empty();
+                if updated_dlq {
+                    part.rows_rejected = req.rows_rejected;
+                    part.rejection_reasons = sanitized_fail_reasons;
+                    part.dead_letter_artifacts = sanitized_fail_artifacts;
+                }
                 let finished_at = if !can_retry {
                     part.next_attempt_at = None;
                     Some(*part.finished_at.get_or_insert(now))
                 } else {
                     None
                 };
+                let new_rejected = part.rows_rejected;
+                let new_reasons = part.rejection_reasons.clone();
                 (
                     part.run_id,
                     old_exp,
@@ -29196,9 +30372,24 @@ impl MetadataStore for InMemoryStore {
                     !can_retry,
                     finished_at,
                     safe_kind,
+                    updated_dlq,
+                    prev_rejected,
+                    prev_reasons,
+                    new_rejected,
+                    new_reasons,
                     part.clone(),
                 )
             };
+
+            if updated_dlq && let Some(run) = guard.runs.get_mut(&run_id) {
+                reconcile_run_rejection_stats(
+                    run,
+                    prev_rejected,
+                    &prev_reasons,
+                    new_rejected,
+                    &new_reasons,
+                );
+            }
 
             guard.record_partition_status_transition(
                 run_id,
@@ -33920,7 +35111,15 @@ impl InMemoryStore {
             (part.run_id, false)
         };
 
-        let (old_exp, old_attempt_started, finished_at, had_write_manifest, completed) = {
+        let (
+            old_exp,
+            old_attempt_started,
+            finished_at,
+            had_write_manifest,
+            prev_rejected,
+            prev_reasons,
+            completed,
+        ) = {
             let part =
                 guard
                     .partitions
@@ -33932,8 +35131,19 @@ impl InMemoryStore {
             let old_exp = part.lease_expires_at;
             let old_attempt_started = current_attempt_started_at(part);
             let had_write_manifest = part.write_manifest.is_some();
+            let prev_rejected = part.rows_rejected;
+            let prev_reasons = part.rejection_reasons.clone();
+            let mut sanitized_manifest = req.write_manifest.clone();
+            sanitized_manifest.rejection_reasons =
+                crate::store::sanitize_rejection_reasons(&sanitized_manifest.rejection_reasons);
+            sanitized_manifest.dead_letter_artifacts = crate::store::sanitize_dead_letter_artifacts(
+                &sanitized_manifest.dead_letter_artifacts,
+            );
             part.status = PartitionStatus::Completed;
-            part.write_manifest = Some(req.write_manifest.clone());
+            part.rows_rejected = sanitized_manifest.rows_rejected;
+            part.rejection_reasons = sanitized_manifest.rejection_reasons.clone();
+            part.dead_letter_artifacts = sanitized_manifest.dead_letter_artifacts.clone();
+            part.write_manifest = Some(sanitized_manifest);
             part.lease_owner = None;
             part.lease_expires_at = None;
             let finished_at = *part.finished_at.get_or_insert(now);
@@ -33948,6 +35158,8 @@ impl InMemoryStore {
                 old_attempt_started,
                 finished_at,
                 had_write_manifest,
+                prev_rejected,
+                prev_reasons,
                 part.clone(),
             )
         };
@@ -33969,6 +35181,13 @@ impl InMemoryStore {
             let policy_version_id = if let Some(run) = guard.runs.get_mut(&run_id) {
                 run.rows_in = run.rows_in.saturating_add(req.write_manifest.rows_in);
                 run.rows_out = run.rows_out.saturating_add(req.write_manifest.rows_out);
+                reconcile_run_rejection_stats(
+                    run,
+                    prev_rejected,
+                    &prev_reasons,
+                    completed.rows_rejected,
+                    &completed.rejection_reasons,
+                );
                 run.bytes_written = run
                     .bytes_written
                     .saturating_add(req.write_manifest.bytes_written);
@@ -34306,6 +35525,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -34320,6 +35540,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -34366,6 +35587,7 @@ mod tests {
                                     preset_id: None,
                                     comment: None,
                                     fk_override: false,
+                                    locked_for_children: false,
                                 },
                                 PolicyColumnRule {
                                     column: "status".to_owned(),
@@ -34378,12 +35600,14 @@ mod tests {
                                     preset_id: None,
                                     comment: None,
                                     fk_override: false,
+                                    locked_for_children: false,
                                 },
                             ],
                             rows: vec![],
                         }],
                         virtual_foreign_keys: Vec::new(),
                     },
+                    override_patch: None,
                 },
             )
             .await
@@ -34430,11 +35654,13 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -34465,6 +35691,7 @@ mod tests {
                     lease_ttl_secs: Some(10),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -34483,6 +35710,7 @@ mod tests {
                     lease_ttl_secs: Some(10),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0 + SignedDuration::from_secs(5),
             )
@@ -34499,6 +35727,7 @@ mod tests {
                     lease_ttl_secs: Some(30),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0 + SignedDuration::from_secs(11),
             )
@@ -34516,6 +35745,9 @@ mod tests {
             rows_out: 100,
             bytes_written: 4096,
             artifact_ids: vec!["block-1".to_owned()],
+            rows_rejected: 0,
+            rejection_reasons: Default::default(),
+            dead_letter_artifacts: Vec::new(),
         };
         store
             .complete_partition(
@@ -34561,6 +35793,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -34715,6 +35948,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             ));
             let waker = std::task::Waker::noop();
@@ -36730,6 +37964,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -36743,6 +37978,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -36757,6 +37993,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -36771,6 +38008,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -36815,11 +38053,13 @@ mod tests {
                                 preset_id: None,
                                 comment: None,
                                 fk_override: false,
+                                locked_for_children: false,
                             }],
                             rows: vec![],
                         }],
                         virtual_foreign_keys: Vec::new(),
                     },
+                    override_patch: None,
                 },
             )
             .await
@@ -36865,11 +38105,13 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -36951,11 +38193,13 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -37026,6 +38270,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     }],
                     rows: vec![],
                 })
@@ -37051,6 +38296,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -37065,6 +38311,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -37098,6 +38345,7 @@ mod tests {
                 policy.id,
                 CreatePolicyVersionRequest {
                     definition: mk_table_policy_def(&[("dbo", "draft_only_tbl")]),
+                    override_patch: None,
                 },
             )
             .await
@@ -37155,6 +38403,7 @@ mod tests {
                 policy.id,
                 CreatePolicyVersionRequest {
                     definition: mk_table_policy_def(&[("dbo", "v1_approved_tbl")]),
+                    override_patch: None,
                 },
             )
             .await
@@ -37182,6 +38431,7 @@ mod tests {
                 policy.id,
                 CreatePolicyVersionRequest {
                     definition: mk_table_policy_def(&[("dbo", "v2_unapproved_tbl")]),
+                    override_patch: None,
                 },
             )
             .await
@@ -37228,6 +38478,7 @@ mod tests {
                 policy.id,
                 CreatePolicyVersionRequest {
                     definition: mk_table_policy_def(&[("dbo", "v1_old_tbl")]),
+                    override_patch: None,
                 },
             )
             .await
@@ -37254,6 +38505,7 @@ mod tests {
                 policy.id,
                 CreatePolicyVersionRequest {
                     definition: mk_table_policy_def(&[("dbo", "v2_current_tbl")]),
+                    override_patch: None,
                 },
             )
             .await
@@ -38001,6 +39253,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -38015,6 +39268,7 @@ mod tests {
                     secret_id: None,
                     object_store_url: Some("s3://bucket/lineage-test".to_owned()),
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -38043,6 +39297,7 @@ mod tests {
                         subsetting: None,
                         virtual_foreign_keys: Vec::new(),
                     },
+                    override_patch: None,
                 },
             )
             .await
@@ -38087,11 +39342,13 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -38114,6 +39371,7 @@ mod tests {
                 preset_id: None,
                 comment: None,
                 fk_override: false,
+                locked_for_children: false,
             })
             .collect();
         let (op, pipeline) = setup_lineage_test_pipeline(
@@ -38167,6 +39425,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -38184,6 +39443,9 @@ mod tests {
                         rows_out: 10,
                         bytes_written: 128,
                         artifact_ids: vec![],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                     lineage_edges: reverse_edges.clone(),
                     log_entries: Vec::new(),
@@ -38224,6 +39486,7 @@ mod tests {
                         lease_ttl_secs: Some(60),
                         default_memory_limit_bytes: None,
                         effective_memory_ceiling_bytes: None,
+                        zone: None,
                     },
                     t0,
                 )
@@ -38246,6 +39509,9 @@ mod tests {
                             rows_out: 10,
                             bytes_written: 128,
                             artifact_ids: vec![],
+                            rows_rejected: 0,
+                            rejection_reasons: Default::default(),
+                            dead_letter_artifacts: Vec::new(),
                         },
                         lineage_edges: edges_for_partition,
                         log_entries: Vec::new(),
@@ -38318,6 +39584,7 @@ mod tests {
                             preset_id: None,
                             comment: None,
                             fk_override: false,
+                            locked_for_children: false,
                         },
                         PolicyColumnRule {
                             column: "raw_notes".to_owned(),
@@ -38330,6 +39597,7 @@ mod tests {
                             preset_id: None,
                             comment: None,
                             fk_override: false,
+                            locked_for_children: false,
                         },
                         PolicyColumnRule {
                             column: "id".to_owned(),
@@ -38342,6 +39610,7 @@ mod tests {
                             preset_id: None,
                             comment: None,
                             fk_override: false,
+                            locked_for_children: false,
                         },
                     ],
                     rows: vec![],
@@ -38364,6 +39633,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     }],
                     rows: vec![],
                 },
@@ -38396,6 +39666,7 @@ mod tests {
                         lease_ttl_secs: Some(60),
                         default_memory_limit_bytes: None,
                         effective_memory_ceiling_bytes: None,
+                        zone: None,
                     },
                     t0,
                 )
@@ -38413,6 +39684,9 @@ mod tests {
                             rows_out: 5,
                             bytes_written: 64,
                             artifact_ids: vec![],
+                            rows_rejected: 0,
+                            rejection_reasons: Default::default(),
+                            dead_letter_artifacts: Vec::new(),
                         },
                         lineage_edges: vec![],
                         log_entries: Vec::new(),
@@ -38558,6 +39832,7 @@ mod tests {
                 preset_id: None,
                 comment: None,
                 fk_override: false,
+                locked_for_children: false,
             }],
             rows: vec![],
         }]
@@ -38625,6 +39900,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -38645,6 +39921,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t0,
             )
@@ -38667,6 +39946,7 @@ mod tests {
                         lease_ttl_secs: Some(60),
                         default_memory_limit_bytes: None,
                         effective_memory_ceiling_bytes: None,
+                        zone: None,
                     },
                     t_due,
                 )
@@ -38685,6 +39965,7 @@ mod tests {
                         lease_ttl_secs: Some(60),
                         default_memory_limit_bytes: None,
                         effective_memory_ceiling_bytes: None,
+                        zone: None,
                     },
                     t_due,
                 )
@@ -38739,6 +40020,7 @@ mod tests {
                     lease_ttl_secs: Some(10),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -38753,6 +40035,7 @@ mod tests {
                     lease_ttl_secs: Some(10),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -38771,6 +40054,7 @@ mod tests {
                     lease_ttl_secs: Some(10),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t1,
             )
@@ -38807,6 +40091,7 @@ mod tests {
                     lease_ttl_secs: Some(10),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t1,
             )
@@ -38830,6 +40115,9 @@ mod tests {
                         rows_out: 10,
                         bytes_written: 64,
                         artifact_ids: vec![],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                     lineage_edges: vec![],
                     log_entries: Vec::new(),
@@ -38851,6 +40139,7 @@ mod tests {
                         lease_ttl_secs: Some(10),
                         default_memory_limit_bytes: None,
                         effective_memory_ceiling_bytes: None,
+                        zone: None,
                     },
                     t_reclaim,
                 )
@@ -38914,6 +40203,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t3,
             )
@@ -38953,6 +40243,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -38967,6 +40258,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -38986,6 +40278,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t0,
             )
@@ -39007,6 +40302,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 next_attempt_at,
             )
@@ -39029,6 +40325,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
             )
             .await
@@ -39075,6 +40374,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
             )
             .await
@@ -39094,6 +40396,7 @@ mod tests {
                         lease_ttl_secs: Some(60),
                         default_memory_limit_bytes: None,
                         effective_memory_ceiling_bytes: None,
+                        zone: None,
                     },
                     t0 + SignedDuration::from_secs(120),
                 )
@@ -39126,6 +40429,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -39143,6 +40447,9 @@ mod tests {
                         rows_out: 1,
                         bytes_written: 16,
                         artifact_ids: vec![],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                     lineage_edges: vec![],
                     log_entries: Vec::new(),
@@ -39158,6 +40465,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -39206,6 +40514,7 @@ mod tests {
                         lease_ttl_secs: Some(60),
                         default_memory_limit_bytes: None,
                         effective_memory_ceiling_bytes: None,
+                        zone: None,
                     },
                     t0 + SignedDuration::from_secs(120),
                 )
@@ -39245,6 +40554,7 @@ mod tests {
                         lease_ttl_secs: Some(60),
                         default_memory_limit_bytes: None,
                         effective_memory_ceiling_bytes: None,
+                        zone: None,
                     },
                     t0,
                 )
@@ -39262,6 +40572,9 @@ mod tests {
                             rows_out: 1,
                             bytes_written: 16,
                             artifact_ids: vec![],
+                            rows_rejected: 0,
+                            rejection_reasons: Default::default(),
+                            dead_letter_artifacts: Vec::new(),
                         },
                         lineage_edges: vec![],
                         log_entries: Vec::new(),
@@ -39322,6 +40635,10 @@ mod tests {
                             wave_index: None,
                             attempt_history: Vec::new(),
                             memory_limit_bytes: None,
+                            rows_rejected: 0,
+                            rejection_reasons: std::collections::BTreeMap::new(),
+                            dead_letter_artifacts: Vec::new(),
+                            dead_letter_policy: None,
                         },
                     );
                 }
@@ -39342,6 +40659,8 @@ mod tests {
                     key_versions: BTreeMap::new(),
                     rows_in: 1024,
                     rows_out: 1024,
+                    rows_rejected: 0,
+                    rejection_reasons: std::collections::BTreeMap::new(),
                     bytes_written: 16_384,
                     triggered_by: op.id(),
                     started_at: t0,
@@ -39359,6 +40678,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -39367,6 +40687,7 @@ mod tests {
                     diagnostic_logging: false,
                     diagnostic_expires_at: None,
                     diagnostic_reason: None,
+                    worker_zone: None,
                 });
             }
             assert!(guard.partitions.len() >= 10_244);
@@ -39393,6 +40714,7 @@ mod tests {
                         lease_ttl_secs: Some(60),
                         default_memory_limit_bytes: None,
                         effective_memory_ceiling_bytes: None,
+                        zone: None,
                     },
                     t0,
                 )
@@ -39476,6 +40798,7 @@ mod tests {
                     config: json!({"bucket": "synthetic-bucket"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -39711,6 +41034,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "worker-disc".to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -39744,6 +41068,7 @@ mod tests {
                         masked_samples: Vec::new(),
                     }],
                     table_samples: Vec::new(),
+                    json_schemas: Vec::new(),
                 },
             )
             .await
@@ -39786,6 +41111,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 }],
                 rows: Vec::new(),
             }],
@@ -39808,6 +41134,7 @@ mod tests {
                     config: json!({"bucket": "synthetic-bucket"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -39822,6 +41149,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -39869,6 +41197,7 @@ mod tests {
                 prod_policy.id,
                 CreatePolicyVersionRequest {
                     definition: prod_def,
+                    override_patch: None,
                 },
             )
             .await
@@ -39921,6 +41250,7 @@ mod tests {
                 lower_policy.id,
                 CreatePolicyVersionRequest {
                     definition: conflicting_def,
+                    override_patch: None,
                 },
             )
             .await
@@ -39937,6 +41267,7 @@ mod tests {
                 lower_policy.id,
                 CreatePolicyVersionRequest {
                     definition: city_keep_def,
+                    override_patch: None,
                 },
             )
             .await
@@ -39996,6 +41327,7 @@ mod tests {
                 lower_policy.id,
                 CreatePolicyVersionRequest {
                     definition: safe_def,
+                    override_patch: None,
                 },
             )
             .await
@@ -40041,6 +41373,7 @@ mod tests {
                     config: json!({"bucket": "synthetic-bucket"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -40055,6 +41388,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -40161,6 +41495,7 @@ mod tests {
                     lower_policy.id,
                     CreatePolicyVersionRequest {
                         definition: safe_lower_def.clone(),
+                        override_patch: None,
                     },
                 )
                 .await
@@ -40187,6 +41522,7 @@ mod tests {
                     prod_policy.id,
                     CreatePolicyVersionRequest {
                         definition: prod_def.clone(),
+                        override_patch: None,
                     },
                 )
                 .await
@@ -40241,6 +41577,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -40253,6 +41590,9 @@ mod tests {
             rows_out: 95,
             bytes_written: 2_048,
             artifact_ids: vec!["art-1".to_owned()],
+            rows_rejected: 0,
+            rejection_reasons: Default::default(),
+            dead_letter_artifacts: Vec::new(),
         };
         let complete_req = CompletePartitionRequest {
             worker_id: "worker-counts".to_owned(),
@@ -40338,6 +41678,8 @@ mod tests {
             key_versions: BTreeMap::new(),
             rows_in: 100,
             rows_out: 100,
+            rows_rejected: 0,
+            rejection_reasons: std::collections::BTreeMap::new(),
             bytes_written: 1024,
             triggered_by: op.id(),
             started_at: base_ts + jiff::SignedDuration::from_secs(offset_secs),
@@ -40355,6 +41697,7 @@ mod tests {
             destination_namespace_format: None,
             destination_table_prefix: None,
             include_destination_metadata_columns: false,
+            dead_letter_policy: None,
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
@@ -40363,6 +41706,7 @@ mod tests {
             diagnostic_logging: false,
             diagnostic_expires_at: None,
             diagnostic_reason: None,
+            worker_zone: None,
         };
 
         store
@@ -40558,6 +41902,7 @@ mod tests {
                         lease_ttl_secs: Some(60),
                         default_memory_limit_bytes: None,
                         effective_memory_ceiling_bytes: None,
+                        zone: None,
                     },
                     t0,
                 )
@@ -40575,6 +41920,9 @@ mod tests {
                             rows_out: 10,
                             bytes_written: 64,
                             artifact_ids: vec![],
+                            rows_rejected: 0,
+                            rejection_reasons: Default::default(),
+                            dead_letter_artifacts: Vec::new(),
                         },
                         lineage_edges: vec![],
                         log_entries: Vec::new(),
@@ -40709,6 +42057,10 @@ mod tests {
                     wave_index: None,
                     attempt_history: Vec::new(),
                     memory_limit_bytes: None,
+                    rows_rejected: 0,
+                    rejection_reasons: std::collections::BTreeMap::new(),
+                    dead_letter_artifacts: Vec::new(),
+                    dead_letter_policy: None,
                 };
                 guard.partitions.insert(part_id, part.clone());
                 guard
@@ -40734,6 +42086,8 @@ mod tests {
                     key_versions: BTreeMap::new(),
                     rows_in: 1,
                     rows_out: 1,
+                    rows_rejected: 0,
+                    rejection_reasons: std::collections::BTreeMap::new(),
                     bytes_written: 16,
                     triggered_by: op.id(),
                     started_at: ts,
@@ -40751,6 +42105,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -40759,6 +42114,7 @@ mod tests {
                     diagnostic_logging: false,
                     diagnostic_expires_at: None,
                     diagnostic_reason: None,
+                    worker_zone: None,
                 });
             }
             assert!(
@@ -40926,6 +42282,10 @@ mod tests {
                         wave_index: None,
                         attempt_history: Vec::new(),
                         memory_limit_bytes: None,
+                        rows_rejected: 0,
+                        rejection_reasons: std::collections::BTreeMap::new(),
+                        dead_letter_artifacts: Vec::new(),
+                        dead_letter_policy: None,
                     };
                     by_run.insert((partition_id, part_id));
                     guard.partitions.insert(part_id, part.clone());
@@ -40949,6 +42309,8 @@ mod tests {
                     key_versions: BTreeMap::new(),
                     rows_in: 1_024,
                     rows_out: 1_024,
+                    rows_rejected: 0,
+                    rejection_reasons: std::collections::BTreeMap::new(),
                     bytes_written: 16_384,
                     triggered_by: op.id(),
                     started_at: ts,
@@ -40966,6 +42328,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -40974,6 +42337,7 @@ mod tests {
                     diagnostic_logging: false,
                     diagnostic_expires_at: None,
                     diagnostic_reason: None,
+                    worker_zone: None,
                 });
                 expected_newest_first.push(hist_run_id);
             }
@@ -41054,6 +42418,8 @@ mod tests {
                     key_versions: BTreeMap::new(),
                     rows_in: 10,
                     rows_out: 10,
+                    rows_rejected: 0,
+                    rejection_reasons: std::collections::BTreeMap::new(),
                     bytes_written: 64,
                     triggered_by: op.id(),
                     started_at: ts,
@@ -41071,6 +42437,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -41079,6 +42446,7 @@ mod tests {
                     diagnostic_logging: false,
                     diagnostic_expires_at: None,
                     diagnostic_reason: None,
+                    worker_zone: None,
                 });
                 expected_all_newest_first.push(run_id);
                 if pipe_id == pipeline.id {
@@ -41211,6 +42579,8 @@ mod tests {
                     key_versions: BTreeMap::new(),
                     rows_in: 1,
                     rows_out: 1,
+                    rows_rejected: 0,
+                    rejection_reasons: std::collections::BTreeMap::new(),
                     bytes_written: 16,
                     triggered_by: op.id(),
                     started_at: ts,
@@ -41228,6 +42598,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -41236,6 +42607,7 @@ mod tests {
                     diagnostic_logging: false,
                     diagnostic_expires_at: None,
                     diagnostic_reason: None,
+                    worker_zone: None,
                 });
             }
         }
@@ -41581,6 +42953,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -41664,6 +43037,7 @@ mod tests {
                     created_at,
                     started_at: None,
                     finished_at: None,
+                    worker_zone: None,
                 });
             }
             // Add an older terminal job on conn_a to verify list_discovery_jobs descending order.
@@ -41685,6 +43059,7 @@ mod tests {
                     created_at: old_ts,
                     started_at: Some(old_ts),
                     finished_at: Some(old_ts),
+                    worker_zone: None,
                 },
             );
             guard
@@ -41705,6 +43080,7 @@ mod tests {
                     LeaseDiscoveryJobRequest {
                         worker_id: format!("worker-{idx}"),
                         lease_ttl_secs: Some(60),
+                        zone: None,
                     },
                     t0 + SignedDuration::from_secs(2),
                 )
@@ -41749,6 +43125,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "worker-1".to_owned(),
                     lease_ttl_secs: Some(10),
+                    zone: None,
                 },
                 t0,
             )
@@ -41772,6 +43149,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "worker-2".to_owned(),
                     lease_ttl_secs: Some(10),
+                    zone: None,
                 },
                 t1,
             )
@@ -41821,6 +43199,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "worker-3".to_owned(),
                     lease_ttl_secs: Some(30),
+                    zone: None,
                 },
                 t1 + SignedDuration::from_secs(15),
             )
@@ -41839,6 +43218,7 @@ mod tests {
             tables: vec![],
             suggestions: vec![],
             table_samples: Vec::new(),
+            json_schemas: Vec::new(),
         };
         let completed_first = store
             .complete_discovery_job(&op, j1.id, complete_req.clone())
@@ -41898,6 +43278,7 @@ mod tests {
                     created_at: t0 + SignedDuration::from_secs(idx as i64),
                     started_at: None,
                     finished_at: None,
+                    worker_zone: None,
                 });
             }
         }
@@ -41951,6 +43332,7 @@ mod tests {
                         created_at,
                         started_at: Some(created_at),
                         finished_at: Some(created_at),
+                        worker_zone: None,
                     },
                 );
                 guard.terminal_discovery_jobs.insert((created_at, job_id));
@@ -41987,6 +43369,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "w-clean".to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 newly_enqueued.created_at + SignedDuration::from_secs(1),
             )
@@ -42068,6 +43451,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "w-stale".to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 second.created_at + SignedDuration::from_secs(1),
             )
@@ -42110,6 +43494,7 @@ mod tests {
                     tables: vec![],
                     suggestions: vec![],
                     table_samples: Vec::new(),
+                    json_schemas: Vec::new(),
                 },
             )
             .await
@@ -42182,6 +43567,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "w-late".to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 fresh.created_at + SignedDuration::from_secs(DISCOVERY_JOB_PENDING_TTL_SECS),
             )
@@ -42246,6 +43632,7 @@ mod tests {
                     LeaseDiscoveryJobRequest {
                         worker_id: "idle-worker".to_owned(),
                         lease_ttl_secs: Some(60),
+                        zone: None,
                     },
                     now,
                 )
@@ -42270,6 +43657,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "worker-1".to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 t0,
             )
@@ -42290,6 +43678,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "worker-2".to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 t0 + SignedDuration::from_secs(60),
             )
@@ -42333,6 +43722,7 @@ mod tests {
                         lease_ttl_secs: Some(60),
                         default_memory_limit_bytes: None,
                         effective_memory_ceiling_bytes: None,
+                        zone: None,
                     },
                     now,
                 )
@@ -42371,6 +43761,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -42406,6 +43797,7 @@ mod tests {
                     lease_ttl_secs: Some(120),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -42427,6 +43819,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t1,
             )
@@ -42464,6 +43857,7 @@ mod tests {
                         lease_ttl_secs: Some(60),
                         default_memory_limit_bytes: None,
                         effective_memory_ceiling_bytes: None,
+                        zone: None,
                     },
                     t_cur,
                 )
@@ -42529,6 +43923,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -42542,6 +43937,7 @@ mod tests {
                     config: json!({"host": "localhost", "port": 5432, "database": "synth"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -42555,6 +43951,7 @@ mod tests {
                     config: json!({"host": "localhost", "port": 5432, "database": "synth"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -42687,6 +44084,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 }],
                 rows: Vec::new(),
             },
@@ -42730,6 +44128,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "idx-worker".to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -42748,6 +44147,7 @@ mod tests {
                     tables: vec![],
                     suggestions: vec![],
                     table_samples: Vec::new(),
+                    json_schemas: Vec::new(),
                 },
             )
             .await
@@ -42781,6 +44181,7 @@ mod tests {
                         masked_samples: vec!["a***@example.test".to_owned()],
                     }],
                     table_samples: Vec::new(),
+                    json_schemas: Vec::new(),
                 },
             )
             .await
@@ -42856,6 +44257,7 @@ mod tests {
                     config: json!({"host": "localhost", "port": 5432, "database": "synth"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -42970,6 +44372,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -42985,6 +44388,7 @@ mod tests {
                     config: json!({"host": "localhost", "port": 5432, "database": "synth"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -43076,6 +44480,7 @@ mod tests {
                         config: json!({"host": "localhost", "port": 5432, "database": "synth"}),
                         secret_id: None,
                         ssh_tunnel_secret_id: None,
+                        worker_zone: None,
                     },
                 )
                 .await
@@ -43152,6 +44557,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 }],
                 rows: Vec::new(),
             },
@@ -43183,6 +44589,7 @@ mod tests {
                     LeaseDiscoveryJobRequest {
                         worker_id: "bench-worker".to_owned(),
                         lease_ttl_secs: Some(60),
+                        zone: None,
                     },
                     Timestamp::now(),
                 )
@@ -43202,6 +44609,7 @@ mod tests {
                         tables: vec![target_table.clone()],
                         suggestions: vec![],
                         table_samples: Vec::new(),
+                        json_schemas: Vec::new(),
                     },
                 )
                 .await
@@ -43257,6 +44665,7 @@ mod tests {
                     config: json!({"host": "localhost", "port": 5432, "database": "synth"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -43494,6 +44903,7 @@ mod tests {
                     config: json!({"host": "localhost", "port": 5432, "database": "synth"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -43653,6 +45063,7 @@ mod tests {
                     config: json!({"host": "localhost", "port": 5432, "database": "synth"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -43752,6 +45163,7 @@ mod tests {
                     config: json!({"host": "pg-synth.local", "database": "synth"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -43766,6 +45178,7 @@ mod tests {
                     config: json!({"host": "ch-synth.local", "database": "synth"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -43796,6 +45209,7 @@ mod tests {
                         Some(ClassificationLabel::Public),
                         ColumnAction::Keep,
                     ),
+                    override_patch: None,
                 },
             )
             .await
@@ -43840,11 +45254,13 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -43887,6 +45303,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -43899,6 +45316,9 @@ mod tests {
             rows_out: 115,
             bytes_written: 4096,
             artifact_ids: vec!["block-p0".to_owned()],
+            rows_rejected: 0,
+            rejection_reasons: Default::default(),
+            dead_letter_artifacts: Vec::new(),
         };
         store
             .complete_partition(
@@ -43928,6 +45348,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -43958,6 +45379,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
             )
             .await
@@ -43976,6 +45400,7 @@ mod tests {
                         lease_ttl_secs: Some(60),
                         default_memory_limit_bytes: None,
                         effective_memory_ceiling_bytes: None,
+                        zone: None,
                     },
                     t0,
                 )
@@ -44035,6 +45460,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -44054,6 +45480,9 @@ mod tests {
                             rows_out: 100,
                             bytes_written: 2048,
                             artifact_ids: vec![format!("block-{}", part.partition_id)],
+                            rows_rejected: 0,
+                            rejection_reasons: Default::default(),
+                            dead_letter_artifacts: Vec::new(),
                         },
                         lineage_edges: vec![],
                         log_entries: Vec::new(),
@@ -44164,6 +45593,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -44188,6 +45618,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
             )
             .await
@@ -44249,6 +45682,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -44266,6 +45700,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
             )
             .await
@@ -44283,6 +45720,7 @@ mod tests {
                         Some(ClassificationLabel::Public),
                         ColumnAction::Keep,
                     ),
+                    override_patch: None,
                 },
             )
             .await
@@ -44360,6 +45798,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -44374,6 +45813,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -44393,6 +45833,9 @@ mod tests {
                         failure_origin: None,
                         error_category: None,
                         log_entries: Vec::new(),
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                 )
                 .await
@@ -44424,6 +45867,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -44443,6 +45887,9 @@ mod tests {
                         rows_out: 120,
                         bytes_written: 1024,
                         artifact_ids: vec!["blk-p0".to_owned()],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                     lineage_edges: vec![],
                     log_entries: Vec::new(),
@@ -44492,6 +45939,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -44511,6 +45959,9 @@ mod tests {
                         rows_out: 80,
                         bytes_written: 512,
                         artifact_ids: vec!["blk-p1".to_owned()],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                     lineage_edges: vec![],
                     log_entries: Vec::new(),
@@ -44646,6 +46097,7 @@ mod tests {
                     lease_ttl_secs: Some(30),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -44662,6 +46114,7 @@ mod tests {
                     lease_ttl_secs: Some(300),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -44676,6 +46129,7 @@ mod tests {
                     lease_ttl_secs: Some(300),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -44708,6 +46162,7 @@ mod tests {
                     lease_ttl_secs: Some(300),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0 + SignedDuration::from_secs(60),
             )
@@ -44729,6 +46184,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t0 + SignedDuration::from_secs(65),
             )
@@ -44748,6 +46206,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t0 + SignedDuration::from_secs(70),
             )
@@ -44766,6 +46227,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t0 + SignedDuration::from_secs(71),
             )
@@ -44804,6 +46268,7 @@ mod tests {
                     lease_ttl_secs: Some(300),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0 + SignedDuration::from_secs(80),
             )
@@ -44823,6 +46288,9 @@ mod tests {
                 rows_out: 50,
                 bytes_written: 256,
                 artifact_ids: vec!["blk-cnt-0".to_owned()],
+                rows_rejected: 0,
+                rejection_reasons: Default::default(),
+                dead_letter_artifacts: Vec::new(),
             },
             lineage_edges: vec![],
             log_entries: Vec::new(),
@@ -44848,6 +46316,7 @@ mod tests {
                     lease_ttl_secs: Some(300),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0 + SignedDuration::from_secs(85),
             )
@@ -44934,6 +46403,7 @@ mod tests {
                     lease_ttl_secs: Some(30),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -44950,7 +46420,7 @@ mod tests {
                 "final-attempt lease must remain excluded from lease_expiries"
             );
             assert_eq!(guard.count_active_leases_for_pipeline(pipe_id, t0), 1);
-            assert!(!guard.has_leaseable_partition(None, t0));
+            assert!(!guard.has_leaseable_partition(None, None, t0));
         }
 
         // Second poll must be blocked by max_concurrent_partitions = 1.
@@ -44962,6 +46432,7 @@ mod tests {
                     lease_ttl_secs: Some(30),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0 + SignedDuration::from_secs(10),
             )
@@ -45001,7 +46472,7 @@ mod tests {
                 guard.count_active_leases_for_pipeline(pipe_id, t_after_orig),
                 1
             );
-            assert!(!guard.has_leaseable_partition(Some(run.id), t_after_orig));
+            assert!(!guard.has_leaseable_partition(Some(run.id), None, t_after_orig));
         }
     }
 
@@ -45042,6 +46513,7 @@ mod tests {
                     lease_ttl_secs: Some(30),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -45055,7 +46527,7 @@ mod tests {
         {
             let guard = store.read().expect("read lock");
             assert_eq!(guard.count_active_leases_for_pipeline(pipe_id, t_before), 1);
-            assert!(!guard.has_leaseable_partition(None, t_before));
+            assert!(!guard.has_leaseable_partition(None, None, t_before));
         }
 
         // At exact expiry boundary (exp == now, so exp > now is false) with NO prior write:
@@ -45067,7 +46539,7 @@ mod tests {
                 guard.count_active_leases_for_pipeline(pipe_id, t_at_expiry),
                 0
             );
-            assert!(guard.has_leaseable_partition(None, t_at_expiry));
+            assert!(guard.has_leaseable_partition(None, None, t_at_expiry));
         }
 
         let p1 = store
@@ -45078,6 +46550,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t_at_expiry,
             )
@@ -45159,6 +46632,7 @@ mod tests {
                     lease_ttl_secs: Some(300),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -45186,6 +46660,7 @@ mod tests {
                         lease_ttl_secs: Some(300),
                         default_memory_limit_bytes: None,
                         effective_memory_ceiling_bytes: None,
+                        zone: None,
                     },
                     t0,
                 )
@@ -45207,6 +46682,7 @@ mod tests {
                     lease_ttl_secs: Some(300),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -45251,6 +46727,7 @@ mod tests {
                         lease_ttl_secs: Some(if idx == 3 { 15 } else { 300 }),
                         default_memory_limit_bytes: None,
                         effective_memory_ceiling_bytes: None,
+                        zone: None,
                     },
                     t0,
                 )
@@ -45274,6 +46751,9 @@ mod tests {
                         rows_out: 10,
                         bytes_written: 64,
                         artifact_ids: vec!["a0".to_owned()],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                     lineage_edges: vec![],
                     log_entries: Vec::new(),
@@ -45297,6 +46777,9 @@ mod tests {
                         rows_out: 10,
                         bytes_written: 64,
                         artifact_ids: vec!["a1".to_owned()],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                     lineage_edges: vec![],
                     log_entries: Vec::new(),
@@ -45316,6 +46799,7 @@ mod tests {
                     lease_ttl_secs: Some(300),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0 + SignedDuration::from_secs(20),
             )
@@ -45338,6 +46822,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t_fail_max,
             )
@@ -45369,6 +46856,7 @@ mod tests {
                     lease_ttl_secs: Some(300),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0 + SignedDuration::from_secs(35),
             )
@@ -45387,6 +46875,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t0 + SignedDuration::from_secs(8),
             )
@@ -45417,6 +46908,7 @@ mod tests {
                     lease_ttl_secs: Some(300),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0 + SignedDuration::from_secs(40),
             )
@@ -45434,6 +46926,9 @@ mod tests {
                         rows_out: 10,
                         bytes_written: 64,
                         artifact_ids: vec!["a2".to_owned()],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                     lineage_edges: vec![],
                     log_entries: Vec::new(),
@@ -45453,6 +46948,9 @@ mod tests {
                         rows_out: 10,
                         bytes_written: 64,
                         artifact_ids: vec!["a3".to_owned()],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                     lineage_edges: vec![],
                     log_entries: Vec::new(),
@@ -45508,6 +47006,7 @@ mod tests {
                         lease_ttl_secs: Some(300),
                         default_memory_limit_bytes: None,
                         effective_memory_ceiling_bytes: None,
+                        zone: None,
                     },
                     t0,
                 )
@@ -45525,6 +47024,9 @@ mod tests {
                             rows_out: 100,
                             bytes_written: 512,
                             artifact_ids: vec![format!("art-{idx}")],
+                            rows_rejected: 0,
+                            rejection_reasons: Default::default(),
+                            dead_letter_artifacts: Vec::new(),
                         },
                         lineage_edges: vec![],
                         log_entries: Vec::new(),
@@ -45645,6 +47147,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -45659,6 +47162,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -45678,6 +47182,9 @@ mod tests {
                         failure_origin: None,
                         error_category: None,
                         log_entries: Vec::new(),
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                 )
                 .await
@@ -45705,6 +47212,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -45766,6 +47274,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -45786,6 +47295,9 @@ mod tests {
                             rows_out: 50,
                             bytes_written: 512,
                             artifact_ids: vec![format!("blk-{}", part.partition_id)],
+                            rows_rejected: 0,
+                            rejection_reasons: Default::default(),
+                            dead_letter_artifacts: Vec::new(),
                         },
                         lineage_edges: vec![],
                         log_entries: Vec::new(),
@@ -45861,6 +47373,7 @@ mod tests {
                         lease_ttl_secs: Some(60),
                         default_memory_limit_bytes: None,
                         effective_memory_ceiling_bytes: None,
+                        zone: None,
                     },
                     t0,
                 )
@@ -45881,6 +47394,9 @@ mod tests {
                         failure_origin: None,
                         error_category: None,
                         log_entries: Vec::new(),
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                 )
                 .await
@@ -45902,6 +47418,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -45919,6 +47436,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
             )
             .await
@@ -46103,6 +47623,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 now,
             )
@@ -46145,6 +47666,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 now,
             )
@@ -46174,6 +47696,9 @@ mod tests {
                     error_detail: "boom".to_owned(),
                     retryable: false,
                     log_entries: vec![],
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
 
                     failure_origin: None,
                     error_category: None,
@@ -46190,6 +47715,9 @@ mod tests {
                     error_detail: "boom".to_owned(),
                     retryable: false,
                     log_entries: vec![],
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
 
                     failure_origin: None,
                     error_category: None,
@@ -46277,6 +47805,7 @@ mod tests {
                     config: json!({"bucket": "synthetic-bucket"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -46291,6 +47820,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -46326,6 +47856,7 @@ mod tests {
                 policy.id,
                 CreatePolicyVersionRequest {
                     definition: def.clone(),
+                    override_patch: None,
                 },
             )
             .await
@@ -46367,6 +47898,7 @@ mod tests {
                 policy.id,
                 CreatePolicyVersionRequest {
                     definition: def.clone(),
+                    override_patch: None,
                 },
             )
             .await
@@ -46392,7 +47924,10 @@ mod tests {
             .create_policy_version(
                 &author,
                 policy.id,
-                CreatePolicyVersionRequest { definition: def },
+                CreatePolicyVersionRequest {
+                    definition: def,
+                    override_patch: None,
+                },
             )
             .await
             .expect("create v3");
@@ -46504,6 +48039,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: worker_id.to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -46523,6 +48059,7 @@ mod tests {
                     tables,
                     suggestions: Vec::new(),
                     table_samples: Vec::new(),
+                    json_schemas: Vec::new(),
                 },
             )
             .await
@@ -46549,6 +48086,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -46609,6 +48147,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                     PolicyColumnRule {
                         column: "email".to_owned(),
@@ -46621,6 +48160,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                 ],
                 rows: Vec::new(),
@@ -46631,7 +48171,10 @@ mod tests {
             .create_policy_version(
                 &author,
                 policy.id,
-                CreatePolicyVersionRequest { definition: v1_def },
+                CreatePolicyVersionRequest {
+                    definition: v1_def,
+                    override_patch: None,
+                },
             )
             .await
             .expect("create v1");
@@ -46681,6 +48224,7 @@ mod tests {
                     tables: tables_a2,
                     suggestions: Vec::new(),
                     table_samples: Vec::new(),
+                    json_schemas: Vec::new(),
                 },
             )
             .await
@@ -46735,7 +48279,10 @@ mod tests {
             .create_policy_version(
                 &author,
                 policy.id,
-                CreatePolicyVersionRequest { definition: v2_def },
+                CreatePolicyVersionRequest {
+                    definition: v2_def,
+                    override_patch: None,
+                },
             )
             .await
             .expect("create v2");
@@ -46946,6 +48493,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -46989,6 +48537,7 @@ mod tests {
                         Some(ClassificationLabel::PhiDirect),
                         ColumnAction::Tokenize,
                     ),
+                    override_patch: None,
                 },
             )
             .await
@@ -47008,6 +48557,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "w1".to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -47035,6 +48585,7 @@ mod tests {
                     tables: tables_v2,
                     suggestions: Vec::new(),
                     table_samples: Vec::new(),
+                    json_schemas: Vec::new(),
                 },
                 || async {
                     store
@@ -47091,6 +48642,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "w1".to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -47111,6 +48663,7 @@ mod tests {
             )],
             suggestions: Vec::new(),
             table_samples: Vec::new(),
+            json_schemas: Vec::new(),
         };
 
         let mut audit_count_after_first = 0usize;
@@ -47164,6 +48717,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "w1".to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -47183,6 +48737,7 @@ mod tests {
                     tables: Vec::new(),
                     suggestions: Vec::new(),
                     table_samples: Vec::new(),
+                    json_schemas: Vec::new(),
                 },
                 || async {
                     store
@@ -47208,6 +48763,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "w2".to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -47227,6 +48783,7 @@ mod tests {
                     tables: Vec::new(),
                     suggestions: Vec::new(),
                     table_samples: Vec::new(),
+                    json_schemas: Vec::new(),
                 },
                 || async {
                     store
@@ -47273,6 +48830,7 @@ mod tests {
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
                     object_store_url: Some("s3://bucket/offload-test".to_owned()),
+                    worker_zone: None,
                 },
             )
             .await
@@ -47315,12 +48873,14 @@ mod tests {
                                 preset_id: None,
                                 comment: None,
                                 fk_override: false,
+                                locked_for_children: false,
                             }],
                             rows: vec![],
                         }],
                         subsetting: None,
                         virtual_foreign_keys: Vec::new(),
                     },
+                    override_patch: None,
                 },
             )
             .await
@@ -47365,11 +48925,13 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -47396,6 +48958,7 @@ mod tests {
                     lease_ttl_secs: Some(3600),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -47428,6 +48991,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "disc-w1".to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -47481,6 +49045,7 @@ mod tests {
                                 Some("900-00-1234".to_owned()),
                             ]],
                         }],
+                        json_schemas: Vec::new(),
                     },
                 )
                 .await
@@ -47553,6 +49118,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "w-init".to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -47597,6 +49163,7 @@ mod tests {
                         },
                     ],
                     table_samples: Vec::new(),
+                    json_schemas: Vec::new(),
                 },
             )
             .await
@@ -47655,6 +49222,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "w-v2".to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -47689,6 +49257,7 @@ mod tests {
                             Some("synth-public-42".to_owned()),
                         ]],
                     }],
+                    json_schemas: Vec::new(),
                 },
                 || async {
                     // Flip both classifications during the unlocked window:
@@ -48450,6 +50019,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -48558,6 +50128,7 @@ mod tests {
                         None,
                         ColumnAction::Keep,
                     ),
+                    override_patch: None,
                 },
             )
             .await
@@ -48603,11 +50174,13 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -48675,6 +50248,7 @@ mod tests {
                         None,
                         ColumnAction::Keep,
                     ),
+                    override_patch: None,
                 },
             )
             .await
@@ -49289,6 +50863,7 @@ mod tests {
                     object_store_url: None,
                     secret_id: Some(created.id),
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
                 vec![],
             )
@@ -49343,6 +50918,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     }],
                     rows: vec![],
                 }],
@@ -49353,6 +50929,8 @@ mod tests {
             created_at: Timestamp::now(),
             submitted_at: None,
             finalized_at: None,
+            inherited_parent_version: None,
+            override_patch: None,
         };
         {
             let mut guard = store.write().expect("write lock");
@@ -49373,6 +50951,11 @@ mod tests {
                     latest_approved_version: Some(1),
                     archived_at: None,
                     archived_by: None,
+                    parent_policy_id: None,
+                    inherited_parent_version: None,
+                    parent_policy_name: None,
+                    parent_latest_approved_version: None,
+                    parent_update_available: None,
                 },
             );
             guard.insert_policy_version(pv);
@@ -49441,6 +51024,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 }],
                 rows: vec![],
             }],
@@ -49467,6 +51051,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -49650,6 +51235,7 @@ mod tests {
                     config: json!({"host": "pg.example.com", "port": 5432, "database": "claims"}),
                     secret_id: Some(conn_secret.id),
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -49666,6 +51252,7 @@ mod tests {
                     object_store_url: None,
                     secret_id: Some(sink_secret.id),
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -49704,6 +51291,7 @@ mod tests {
                     object_store_url: None,
                     secret_id: Some(conn_secret.id),
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
                 vec![],
             )
@@ -49721,6 +51309,7 @@ mod tests {
                     object_store_url: None,
                     secret_id: Some(conn_secret.id),
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
                 vec![],
             )
@@ -49738,6 +51327,7 @@ mod tests {
                     object_store_url: None,
                     secret_id: Some(conn_secret.id),
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
                 vec![],
             )
@@ -49796,6 +51386,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                     PolicyColumnRule {
                         column: "mrn".to_owned(),
@@ -49808,6 +51399,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                 ],
                 rows: Vec::new(),
@@ -49820,6 +51412,7 @@ mod tests {
                 policy_a.id,
                 CreatePolicyVersionRequest {
                     definition: make_def(Some(&tok_secret.name)),
+                    override_patch: None,
                 },
             )
             .await
@@ -49830,6 +51423,7 @@ mod tests {
                 policy_a.id,
                 CreatePolicyVersionRequest {
                     definition: make_def(Some(&tok_secret.name)),
+                    override_patch: None,
                 },
             )
             .await
@@ -49856,6 +51450,7 @@ mod tests {
                 policy_b.id,
                 CreatePolicyVersionRequest {
                     definition: make_def(None),
+                    override_patch: None,
                 },
             )
             .await
@@ -49866,6 +51461,7 @@ mod tests {
                 policy_b.id,
                 CreatePolicyVersionRequest {
                     definition: make_def(Some(&tok_secret.name)),
+                    override_patch: None,
                 },
             )
             .await
@@ -49888,6 +51484,8 @@ mod tests {
                 created_at: Timestamp::now(),
                 submitted_at: None,
                 finalized_at: None,
+                inherited_parent_version: None,
+                override_patch: None,
             });
         }
 
@@ -50064,6 +51662,7 @@ mod tests {
                         created_at: Timestamp::now(),
                         latest_snapshot_id: None,
                         is_sample: false,
+                        worker_zone: None,
                     },
                 );
             }
@@ -50086,6 +51685,11 @@ mod tests {
                         latest_approved_version: Some(10),
                         archived_at: None,
                         archived_by: None,
+                        parent_policy_id: None,
+                        inherited_parent_version: None,
+                        parent_policy_name: None,
+                        parent_latest_approved_version: None,
+                        parent_update_available: None,
                     },
                 );
                 for version in 1..=10u32 {
@@ -50105,6 +51709,7 @@ mod tests {
                                         preset_id: None,
                                         comment: None,
                                         fk_override: false,
+                                        locked_for_children: false,
                                     }
                                 })
                                 .collect();
@@ -50137,6 +51742,8 @@ mod tests {
                         created_at: Timestamp::now(),
                         submitted_at: Some(Timestamp::now()),
                         finalized_at: Some(Timestamp::now()),
+                        inherited_parent_version: None,
+                        override_patch: None,
                     });
                 }
             }
@@ -50253,6 +51860,7 @@ mod tests {
                             preset_id: None,
                             comment: None,
                             fk_override: false,
+                            locked_for_children: false,
                         })
                         .collect(),
                     rows: Vec::new(),
@@ -50263,6 +51871,8 @@ mod tests {
             created_at: Timestamp::now(),
             submitted_at: Some(Timestamp::now()),
             finalized_at: Some(Timestamp::now()),
+            inherited_parent_version: None,
+            override_patch: None,
         };
 
         let policy_id = Uuid::new_v4();
@@ -50285,6 +51895,11 @@ mod tests {
                     latest_approved_version: Some(2),
                     archived_at: None,
                     archived_by: None,
+                    parent_policy_id: None,
+                    inherited_parent_version: None,
+                    parent_policy_name: None,
+                    parent_latest_approved_version: None,
+                    parent_update_available: None,
                 },
             );
             // v1 references key-alpha across three columns -> deduplicated to count 1.
@@ -50485,6 +52100,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -50499,6 +52115,7 @@ mod tests {
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
                     object_store_url: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -50604,6 +52221,7 @@ mod tests {
                                 preset_id: Some(preset_a.id),
                                 comment: None,
                                 fk_override: false,
+                                locked_for_children: false,
                             }],
                             rows: vec![PolicyRowRule {
                                 exclude_when: None,
@@ -50613,6 +52231,7 @@ mod tests {
                         }],
                         virtual_foreign_keys: Vec::new(),
                     },
+                    override_patch: None,
                 },
             )
             .await
@@ -50663,11 +52282,13 @@ mod tests {
                                 preset_id: Some(preset_a.id),
                                 comment: None,
                                 fk_override: false,
+                                locked_for_children: false,
                             }],
                             rows: Vec::new(),
                         }],
                         virtual_foreign_keys: Vec::new(),
                     },
+                    override_patch: None,
                 },
             )
             .await
@@ -50742,6 +52363,7 @@ mod tests {
                     target_mode: None,
                     source_version: None,
                     copy_rules: true,
+                    inheritance_mode: Default::default(),
                 },
             )
             .await
@@ -50856,11 +52478,13 @@ mod tests {
                                 preset_id: Some(preset_b.id),
                                 comment: None,
                                 fk_override: false,
+                                locked_for_children: false,
                             }],
                             rows: Vec::new(),
                         }],
                         virtual_foreign_keys: Vec::new(),
                     },
+                    override_patch: None,
                 },
             )
             .await
@@ -50907,6 +52531,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -50921,6 +52546,7 @@ mod tests {
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
                     object_store_url: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -51055,6 +52681,7 @@ mod tests {
                                     comment: None,
 
                                     fk_override: false,
+                                    locked_for_children: false,
                                 },
                                 PolicyColumnRule {
                                     column: "bare_action_col".to_owned(),
@@ -51068,6 +52695,7 @@ mod tests {
                                     comment: None,
 
                                     fk_override: false,
+                                    locked_for_children: false,
                                 },
                                 PolicyColumnRule {
                                     column: "other_preset_col".to_owned(),
@@ -51081,6 +52709,7 @@ mod tests {
                                     comment: None,
 
                                     fk_override: false,
+                                    locked_for_children: false,
                                 },
                                 PolicyColumnRule {
                                     column: "discharge_date".to_owned(),
@@ -51094,6 +52723,7 @@ mod tests {
                                     comment: None,
 
                                     fk_override: false,
+                                    locked_for_children: false,
                                 },
                                 PolicyColumnRule {
                                     column: "col_entity_id".to_owned(),
@@ -51107,6 +52737,7 @@ mod tests {
                                     comment: None,
 
                                     fk_override: false,
+                                    locked_for_children: false,
                                 },
                                 PolicyColumnRule {
                                     column: "row_entity_id".to_owned(),
@@ -51120,6 +52751,7 @@ mod tests {
                                     comment: None,
 
                                     fk_override: false,
+                                    locked_for_children: false,
                                 },
                                 PolicyColumnRule {
                                     column: "discharge_entity_id".to_owned(),
@@ -51133,6 +52765,7 @@ mod tests {
                                     comment: None,
 
                                     fk_override: false,
+                                    locked_for_children: false,
                                 },
                             ],
                             rows: vec![PolicyRowRule {
@@ -51144,6 +52777,7 @@ mod tests {
 
                         virtual_foreign_keys: Vec::new(),
                     },
+                    override_patch: None,
                 },
             )
             .await
@@ -51480,6 +53114,11 @@ mod tests {
                         latest_approved_version: Some(10),
                         archived_at: None,
                         archived_by: None,
+                        parent_policy_id: None,
+                        inherited_parent_version: None,
+                        parent_policy_name: None,
+                        parent_latest_approved_version: None,
+                        parent_update_available: None,
                     },
                 );
                 for version in 1..=10u32 {
@@ -51499,6 +53138,7 @@ mod tests {
                                         preset_id: None,
                                         comment: None,
                                         fk_override: false,
+                                        locked_for_children: false,
                                     }
                                 })
                                 .collect();
@@ -51531,6 +53171,8 @@ mod tests {
                         created_at: Timestamp::now(),
                         submitted_at: Some(Timestamp::now()),
                         finalized_at: Some(Timestamp::now()),
+                        inherited_parent_version: None,
+                        override_patch: None,
                     });
                 }
             }
@@ -51628,6 +53270,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 }],
                 rows: vec![],
             }],
@@ -51657,6 +53300,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 now,
             )
@@ -51709,6 +53353,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 now,
             )
@@ -51879,6 +53524,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 }],
                 rows: vec![],
             }],
@@ -51909,6 +53555,7 @@ mod tests {
                     lease_ttl_secs: Some(3600),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -51923,6 +53570,7 @@ mod tests {
                     lease_ttl_secs: Some(3600),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -52149,6 +53797,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 }],
                 rows: vec![],
             }],
@@ -52417,6 +54066,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 now,
             )
@@ -52431,6 +54081,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 now,
             )
@@ -52640,6 +54291,7 @@ mod tests {
             object_store_url: None,
             secret_id: None,
             ssh_tunnel_secret_id: None,
+            worker_zone: None,
         }
     }
 
@@ -52658,6 +54310,7 @@ mod tests {
                 LeaseProbeJobRequest {
                     worker_id: "  worker-a  ".to_owned(),
                     lease_ttl_secs: Some(30),
+                    zone: None,
                 },
                 now,
             )
@@ -52802,6 +54455,7 @@ mod tests {
                 LeaseProbeJobRequest {
                     worker_id: "worker-a".to_owned(),
                     lease_ttl_secs: Some(30),
+                    zone: None,
                 },
                 now,
             )
@@ -52909,6 +54563,7 @@ mod tests {
                 LeaseProbeJobRequest {
                     worker_id: "worker-a".to_owned(),
                     lease_ttl_secs: Some(30),
+                    zone: None,
                 },
                 now + SignedDuration::from_secs(1),
             )
@@ -52954,6 +54609,7 @@ mod tests {
                     LeaseProbeJobRequest {
                         worker_id: "   ".to_owned(),
                         lease_ttl_secs: None,
+                        zone: None,
                     },
                     now,
                 )
@@ -53120,6 +54776,7 @@ mod tests {
                 LeaseProbeJobRequest {
                     worker_id: "worker-a".to_owned(),
                     lease_ttl_secs: Some(30),
+                    zone: None,
                 },
                 now,
             )
@@ -53205,6 +54862,7 @@ mod tests {
                             created_at,
                             started_at: Some(created_at),
                             finished_at: Some(created_at),
+                            worker_zone: None,
                         },
                         target: test_probe_target_spec(),
                     },
@@ -53225,6 +54883,7 @@ mod tests {
                 LeaseProbeJobRequest {
                     worker_id: "worker-evict".to_owned(),
                     lease_ttl_secs: Some(30),
+                    zone: None,
                 },
                 now,
             )
@@ -53261,6 +54920,7 @@ mod tests {
                 LeaseProbeJobRequest {
                     worker_id: "worker-evict".to_owned(),
                     lease_ttl_secs: Some(30),
+                    zone: None,
                 },
                 now + SignedDuration::from_secs(1),
             )
@@ -53311,6 +54971,7 @@ mod tests {
                         created_at: expired_created_at,
                         started_at: None,
                         finished_at: None,
+                        worker_zone: None,
                     },
                     target: test_probe_target_spec(),
                 },
@@ -53380,6 +55041,7 @@ mod tests {
                     config: json!({"url": "https://127.0.0.1:8443", "database": "default"}),
                     secret_id: Some(ch_secret.id),
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -53398,6 +55060,7 @@ mod tests {
                     }),
                     secret_id: Some(pg_secret.id),
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -53414,6 +55077,7 @@ mod tests {
                     config: json!({"url": "http://127.0.0.1:9999", "database": "default"}),
                     secret_id: Some(ch_secret.id),
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -53432,6 +55096,7 @@ mod tests {
                     config: Some(json!({"url": "http://127.0.0.1:8443", "database": "default"})),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -53455,6 +55120,7 @@ mod tests {
                         config: Some(bad_cfg.clone()),
                         secret_id: None,
                         ssh_tunnel_secret_id: None,
+                        worker_zone: None,
                     },
                 )
                 .await
@@ -53481,6 +55147,7 @@ mod tests {
                     })),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -53504,6 +55171,7 @@ mod tests {
                     })),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -53664,6 +55332,7 @@ mod tests {
                     config: pg_cfg_a.clone(),
                     secret_id: None,
                     ssh_tunnel_secret_id: Some(ssh_secret.id),
+                    worker_zone: None,
                 },
             )
             .await
@@ -53727,6 +55396,7 @@ mod tests {
                         config: Some(bad_cfg.clone()),
                         secret_id: None,
                         ssh_tunnel_secret_id: None,
+                        worker_zone: None,
                     },
                 )
                 .await
@@ -53761,6 +55431,7 @@ mod tests {
                     })),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -53789,6 +55460,7 @@ mod tests {
                     config: pg_cfg_b.clone(),
                     secret_id: None,
                     ssh_tunnel_secret_id: Some(ssh_secret.id),
+                    worker_zone: None,
                 },
             )
             .await
@@ -53817,6 +55489,7 @@ mod tests {
                     config: pg_cfg_b.clone(),
                     secret_id: None,
                     ssh_tunnel_secret_id: Some(ssh_secret.id),
+                    worker_zone: None,
                 },
             )
             .await
@@ -53848,6 +55521,7 @@ mod tests {
                     config: ch_cfg_a,
                     secret_id: None,
                     ssh_tunnel_secret_id: Some(ch_ssh_secret.id),
+                    worker_zone: None,
                 },
             )
             .await
@@ -53869,6 +55543,7 @@ mod tests {
                     config: pg_cfg_a,
                     secret_id: None,
                     ssh_tunnel_secret_id: Some(ch_ssh_secret.id),
+                    worker_zone: None,
                 },
             )
             .await
@@ -53892,6 +55567,7 @@ mod tests {
                     config: Some(pg_cfg_b.clone()),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -53927,6 +55603,7 @@ mod tests {
                     }),
                     secret_id: None,
                     ssh_tunnel_secret_id: Some(ssh_secret.id),
+                    worker_zone: None,
                 },
             )
             .await
@@ -53972,6 +55649,7 @@ mod tests {
                         latest_snapshot_id: None,
                         ssh_tunnel_secret_id: None,
                         is_sample: false,
+                        worker_zone: None,
                     },
                 );
             }
@@ -54009,6 +55687,7 @@ mod tests {
                         created_at,
                         started_at: Some(created_at),
                         finished_at: Some(created_at),
+                        worker_zone: None,
                     },
                 );
                 guard
@@ -54096,6 +55775,8 @@ mod tests {
             key_versions: BTreeMap::new(),
             rows_in: 0,
             rows_out: 0,
+            rows_rejected: 0,
+            rejection_reasons: std::collections::BTreeMap::new(),
             bytes_written: 0,
             triggered_by: actor_id,
             started_at,
@@ -54113,6 +55794,7 @@ mod tests {
             destination_namespace_format: None,
             destination_table_prefix: None,
             include_destination_metadata_columns: false,
+            dead_letter_policy: None,
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
@@ -54121,6 +55803,7 @@ mod tests {
             diagnostic_logging: false,
             diagnostic_expires_at: None,
             diagnostic_reason: None,
+            worker_zone: None,
         };
 
         // Insert active Planned run on (pipe_a, pv_a, t1).
@@ -54223,6 +55906,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -54256,6 +55940,9 @@ mod tests {
                         rows_out: 10,
                         bytes_written: 128,
                         artifact_ids: vec!["block-p1".to_owned()],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                     lineage_edges: vec![],
                     log_entries: Vec::new(),
@@ -54338,6 +56025,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -54355,6 +56043,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t0 + SignedDuration::from_secs(1),
             )
@@ -54410,6 +56101,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -54427,6 +56119,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t0 + SignedDuration::from_secs(1),
             )
@@ -54476,6 +56171,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0 + SignedDuration::from_secs(10),
             )
@@ -54493,6 +56189,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t0 + SignedDuration::from_secs(11),
             )
@@ -54580,6 +56279,7 @@ mod tests {
                         Some(ClassificationLabel::Public),
                         ColumnAction::Keep,
                     ),
+                    override_patch: None,
                 },
             )
             .await
@@ -54623,6 +56323,8 @@ mod tests {
             key_versions: BTreeMap::new(),
             rows_in: 0,
             rows_out: 0,
+            rows_rejected: 0,
+            rejection_reasons: std::collections::BTreeMap::new(),
             bytes_written: 0,
             triggered_by: op.id(),
             started_at: t0,
@@ -54640,6 +56342,7 @@ mod tests {
             destination_namespace_format: None,
             destination_table_prefix: None,
             include_destination_metadata_columns: false,
+            dead_letter_policy: None,
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
@@ -54648,6 +56351,7 @@ mod tests {
             diagnostic_logging: false,
             diagnostic_expires_at: None,
             diagnostic_reason: None,
+            worker_zone: None,
         };
 
         // Seed terminal runs with even smaller UUIDs to confirm they are ignored.
@@ -54901,6 +56605,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t_lease_0,
             )
@@ -54917,6 +56622,9 @@ mod tests {
             rows_out: 1_000,
             bytes_written: 64_000,
             artifact_ids: vec!["blk-0".to_owned()],
+            rows_rejected: 0,
+            rejection_reasons: Default::default(),
+            dead_letter_artifacts: Vec::new(),
         };
         let complete_req_0 = CompletePartitionRequest {
             worker_id: "w-1".to_owned(),
@@ -54946,6 +56654,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t_lease_1,
             )
@@ -54966,6 +56675,9 @@ mod tests {
                     error_kind: "transient".to_owned(),
                     error_detail: "temporary io timeout".to_owned(),
                     log_entries: vec![],
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t_retryable_fail_1,
             )
@@ -54985,6 +56697,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t_re_lease_1,
             )
@@ -55005,6 +56718,9 @@ mod tests {
                     error_kind: "data".to_owned(),
                     error_detail: "sink write timeout".to_owned(),
                     log_entries: vec![],
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t_terminal_fail_1,
             )
@@ -55046,6 +56762,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t_retry_lease_1,
             )
@@ -55066,6 +56783,9 @@ mod tests {
                         rows_out: 500,
                         bytes_written: 32_000,
                         artifact_ids: vec!["blk-1".to_owned()],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                     lineage_edges: vec![],
                     log_entries: vec![],
@@ -55112,6 +56832,7 @@ mod tests {
                     config: json!({ "host": "localhost", "port": 5432 }),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -55126,6 +56847,7 @@ mod tests {
                     config: json!({ "endpoint": "http://localhost:8123", "database": "analytics" }),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -55156,6 +56878,7 @@ mod tests {
                         Some(ClassificationLabel::Public),
                         ColumnAction::Keep,
                     ),
+                    override_patch: None,
                 },
             )
             .await
@@ -55219,11 +56942,13 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -55265,11 +56990,13 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: None,
+                    dead_letter_policy: None,
                     tag_ids: None,
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -55300,6 +57027,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -55317,6 +57045,9 @@ mod tests {
                         rows_out: 10,
                         bytes_written: 128,
                         artifact_ids: vec!["part-0".to_owned()],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                     lineage_edges: Vec::new(),
                     log_entries: Vec::new(),
@@ -55365,11 +57096,13 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: None,
+                    dead_letter_policy: None,
                     tag_ids: None,
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await;
@@ -55477,6 +57210,7 @@ mod tests {
                     config: json!({ "host": "localhost", "port": 5432 }),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -55491,6 +57225,7 @@ mod tests {
                     config: json!({ "endpoint": "http://localhost:8123", "database": "analytics" }),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -55521,6 +57256,7 @@ mod tests {
                         Some(ClassificationLabel::Public),
                         ColumnAction::Keep,
                     ),
+                    override_patch: None,
                 },
             )
             .await
@@ -55577,6 +57313,7 @@ mod tests {
                         destination_namespace_format: None,
                         destination_table_prefix: None,
                         include_destination_metadata_columns: false,
+                        dead_letter_policy: None,
                         post_job_scripts: vec![PostJobScriptInput {
                             id: None,
                             name: "Bad Script".to_owned(),
@@ -55590,6 +57327,7 @@ mod tests {
                         run_timeout_secs: None,
                         partition_timeout_secs: None,
                         memory_limit_bytes: None,
+                        worker_zone: None,
                     },
                 )
                 .await
@@ -55629,12 +57367,14 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     post_job_scripts: Vec::new(),
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -55735,6 +57475,7 @@ mod tests {
                         lease_ttl_secs: Some(60),
                         default_memory_limit_bytes: None,
                         effective_memory_ceiling_bytes: None,
+                        zone: None,
                     },
                     now,
                 )
@@ -55801,6 +57542,7 @@ mod tests {
                         lease_ttl_secs: Some(60),
                         default_memory_limit_bytes: None,
                         effective_memory_ceiling_bytes: None,
+                        zone: None,
                     },
                     now,
                 )
@@ -55821,6 +57563,9 @@ mod tests {
                         error_category: None,
                         retryable: true,
                         log_entries: Vec::new(),
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                     now,
                 )
@@ -55869,6 +57614,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 now,
             )
@@ -55888,6 +57634,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 now,
             )
@@ -55981,6 +57730,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -55998,6 +57748,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t0,
             )
@@ -56030,6 +57783,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -56107,6 +57861,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     })
                     .collect(),
                 rows: Vec::new(),
@@ -56208,6 +57963,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     }],
                     rows: Vec::new(),
                 },
@@ -56230,6 +57986,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     }],
                     rows: Vec::new(),
                 },
@@ -56273,6 +58030,8 @@ mod tests {
             created_at: Timestamp::now(),
             submitted_at: None,
             finalized_at: None,
+            inherited_parent_version: None,
+            override_patch: None,
         };
         let inner = StoreInner::new();
 
@@ -56419,6 +58178,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -56433,6 +58193,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -56460,6 +58221,7 @@ mod tests {
                 policy.id,
                 CreatePolicyVersionRequest {
                     definition: build_multi_table_policy_def(5, 4),
+                    override_patch: None,
                 },
             )
             .await
@@ -56595,11 +58357,13 @@ mod tests {
                         destination_namespace_format: None,
                         destination_table_prefix: None,
                         include_destination_metadata_columns: false,
+                        dead_letter_policy: None,
                         tag_ids: Vec::new(),
                         max_concurrent_partitions: None,
                         run_timeout_secs: None,
                         partition_timeout_secs: None,
                         memory_limit_bytes: None,
+                        worker_zone: None,
                     },
                 )
                 .await
@@ -56643,6 +58407,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -56657,6 +58422,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -56681,6 +58447,7 @@ mod tests {
                 policy.id,
                 CreatePolicyVersionRequest {
                     definition: build_multi_table_policy_def(500, 10),
+                    override_patch: None,
                 },
             )
             .await
@@ -56725,11 +58492,13 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -56823,6 +58592,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -56837,6 +58607,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -56863,6 +58634,7 @@ mod tests {
                 small_pol.id,
                 CreatePolicyVersionRequest {
                     definition: build_multi_table_policy_def(10, 10),
+                    override_patch: None,
                 },
             )
             .await
@@ -56903,6 +58675,7 @@ mod tests {
                 large_pol.id,
                 CreatePolicyVersionRequest {
                     definition: build_multi_table_policy_def(500, 10),
+                    override_patch: None,
                 },
             )
             .await
@@ -56948,11 +58721,13 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -56982,11 +58757,13 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -57071,6 +58848,7 @@ mod tests {
             created_by: None,
             created_at: Timestamp::now(),
             is_sample: false,
+            worker_zone: None,
         };
         let disallowed = [
             ".shell touch /tmp/pwn\nSELECT 1;",
@@ -57238,6 +59016,7 @@ mod tests {
                     created_at: Timestamp::now(),
                     latest_snapshot_id: None,
                     is_sample: false,
+                    worker_zone: None,
                 },
             );
 
@@ -57265,6 +59044,11 @@ mod tests {
                         latest_approved_version: Some(if is_target { 9 } else { 10 }),
                         archived_at: None,
                         archived_by: None,
+                        parent_policy_id: None,
+                        inherited_parent_version: None,
+                        parent_policy_name: None,
+                        parent_latest_approved_version: None,
+                        parent_update_available: None,
                     },
                 );
                 for version in 1..=10u32 {
@@ -57299,6 +59083,7 @@ mod tests {
                                     preset_id: None,
                                     comment: None,
                                     fk_override: false,
+                                    locked_for_children: false,
                                 })
                                 .collect(),
                             rows: Vec::new(),
@@ -57329,6 +59114,8 @@ mod tests {
                         created_at: Timestamp::now(),
                         submitted_at: Some(Timestamp::now()),
                         finalized_at: (state != PolicyVersionState::InReview).then(Timestamp::now),
+                        inherited_parent_version: None,
+                        override_patch: None,
                     });
                 }
             }
@@ -57442,6 +59229,8 @@ mod tests {
                     data_committed: false,
                     rows_in: 10,
                     rows_out: 10,
+                    rows_rejected: 0,
+                    rejection_reasons: std::collections::BTreeMap::new(),
                     bytes_written: 128,
                     started_at: Timestamp::now(),
                     finished_at: None,
@@ -57476,12 +59265,17 @@ mod tests {
                         wave_index: None,
                         attempt_history: Vec::new(),
                         memory_limit_bytes: None,
+                        rows_rejected: 0,
+                        rejection_reasons: std::collections::BTreeMap::new(),
+                        dead_letter_artifacts: Vec::new(),
+                        dead_letter_policy: None,
                     }],
                     post_job_results: Vec::new(),
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -57492,6 +59286,7 @@ mod tests {
                     diagnostic_logging: false,
                     diagnostic_expires_at: None,
                     diagnostic_reason: None,
+                    worker_zone: None,
                 })
                 .expect("seed commit run");
             let committed = store
@@ -57530,6 +59325,8 @@ mod tests {
                     data_committed: false,
                     rows_in: 0,
                     rows_out: 0,
+                    rows_rejected: 0,
+                    rejection_reasons: std::collections::BTreeMap::new(),
                     bytes_written: 0,
                     started_at: Timestamp::now(),
                     finished_at: Some(Timestamp::now()),
@@ -57564,12 +59361,17 @@ mod tests {
                         wave_index: None,
                         attempt_history: Vec::new(),
                         memory_limit_bytes: None,
+                        rows_rejected: 0,
+                        rejection_reasons: std::collections::BTreeMap::new(),
+                        dead_letter_artifacts: Vec::new(),
+                        dead_letter_policy: None,
                     }],
                     post_job_results: Vec::new(),
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -57580,6 +59382,7 @@ mod tests {
                     diagnostic_logging: false,
                     diagnostic_expires_at: None,
                     diagnostic_reason: None,
+                    worker_zone: None,
                 })
                 .expect("seed retry run");
             let retried = store
@@ -57646,6 +59449,8 @@ mod tests {
             created_at: Timestamp::now(),
             submitted_at: None,
             finalized_at: None,
+            inherited_parent_version: None,
+            override_patch: None,
         };
 
         let mut guard = store.write().expect("write lock");
@@ -57737,6 +59542,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 }],
                 rows: Vec::new(),
             }],
@@ -57758,6 +59564,7 @@ mod tests {
                     created_at: Timestamp::now(),
                     latest_snapshot_id: None,
                     is_sample: false,
+                    worker_zone: None,
                 },
             );
             for (pid, name, latest_ver, latest_state, latest_approved) in [
@@ -57800,6 +59607,11 @@ mod tests {
                         latest_approved_version: latest_approved,
                         archived_at: None,
                         archived_by: None,
+                        parent_policy_id: None,
+                        inherited_parent_version: None,
+                        parent_policy_name: None,
+                        parent_latest_approved_version: None,
+                        parent_update_available: None,
                     },
                 );
             }
@@ -57817,6 +59629,8 @@ mod tests {
                 created_at: Timestamp::now(),
                 submitted_at: (state != PolicyVersionState::Draft).then(Timestamp::now),
                 finalized_at: (state == PolicyVersionState::Approved).then(Timestamp::now),
+                inherited_parent_version: None,
+                override_patch: None,
             };
             guard.insert_policy_version(mk_pv(pol_a, 1, PolicyVersionState::Approved));
             guard.insert_policy_version(mk_pv(pol_a, 2, PolicyVersionState::InReview));
@@ -57870,6 +59684,8 @@ mod tests {
                 created_at: Timestamp::now(),
                 submitted_at: None,
                 finalized_at: None,
+                inherited_parent_version: None,
+                override_patch: None,
             });
             let p = guard.policies.get_mut(&pol_a).expect("policy A");
             p.latest_version = 3;
@@ -57934,6 +59750,11 @@ mod tests {
                 latest_approved_version: None,
                 archived_at: archived.then(Timestamp::now),
                 archived_by: archived.then(|| author.id()),
+                parent_policy_id: None,
+                inherited_parent_version: None,
+                parent_policy_name: None,
+                parent_latest_approved_version: None,
+                parent_update_available: None,
             };
             guard
                 .policies
@@ -57987,6 +59808,8 @@ mod tests {
                     created_at: Timestamp::now(),
                     submitted_at: (state != PolicyVersionState::Draft).then(Timestamp::now),
                     finalized_at: (state == PolicyVersionState::Approved).then(Timestamp::now),
+                    inherited_parent_version: None,
+                    override_patch: None,
                 }
             };
             guard.insert_policy_version(mk_pv(
@@ -58163,6 +59986,11 @@ mod tests {
                     latest_approved_version: Some(1),
                     archived_at: None,
                     archived_by: None,
+                    parent_policy_id: None,
+                    inherited_parent_version: None,
+                    parent_policy_name: None,
+                    parent_latest_approved_version: None,
+                    parent_update_available: None,
                 },
             );
             guard.insert_policy_version(PolicyVersion {
@@ -58194,6 +60022,7 @@ mod tests {
                                 preset_id: None,
                                 comment: None,
                                 fk_override: false,
+                                locked_for_children: false,
                             },
                             PolicyColumnRule {
                                 column: "raw_note".to_owned(),
@@ -58206,6 +60035,7 @@ mod tests {
                                 preset_id: None,
                                 comment: None,
                                 fk_override: false,
+                                locked_for_children: false,
                             },
                         ],
                         rows: Vec::new(),
@@ -58216,6 +60046,8 @@ mod tests {
                 created_at: Timestamp::now(),
                 submitted_at: Some(Timestamp::now()),
                 finalized_at: Some(Timestamp::now()),
+                inherited_parent_version: None,
+                override_patch: None,
             });
         }
 
@@ -58234,6 +60066,8 @@ mod tests {
             data_committed: false,
             rows_in: 10,
             rows_out: 10,
+            rows_rejected: 0,
+            rejection_reasons: std::collections::BTreeMap::new(),
             bytes_written: 64,
             started_at: Timestamp::now(),
             finished_at: None,
@@ -58269,12 +60103,17 @@ mod tests {
                 wave_index: None,
                 attempt_history: Vec::new(),
                 memory_limit_bytes: None,
+                rows_rejected: 0,
+                rejection_reasons: std::collections::BTreeMap::new(),
+                dead_letter_artifacts: Vec::new(),
+                dead_letter_policy: None,
             }],
             post_job_results: Vec::new(),
             destination_namespace_mode: None,
             destination_namespace_format: None,
             destination_table_prefix: None,
             include_destination_metadata_columns: false,
+            dead_letter_policy: None,
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
@@ -58285,6 +60124,7 @@ mod tests {
             diagnostic_logging: false,
             diagnostic_expires_at: None,
             diagnostic_reason: None,
+            worker_zone: None,
         };
 
         // 1. commit_run succeeds via indexed lookup without cloning PolicyVersion.
@@ -58527,6 +60367,8 @@ mod tests {
             key_versions: BTreeMap::new(),
             rows_in: 0,
             rows_out: 0,
+            rows_rejected: 0,
+            rejection_reasons: std::collections::BTreeMap::new(),
             bytes_written: 0,
             triggered_by: actor_id,
             started_at,
@@ -58543,6 +60385,7 @@ mod tests {
             destination_namespace_format: None,
             destination_table_prefix: None,
             include_destination_metadata_columns: false,
+            dead_letter_policy: None,
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
@@ -58552,6 +60395,7 @@ mod tests {
             diagnostic_logging: false,
             diagnostic_expires_at: None,
             diagnostic_reason: None,
+            worker_zone: None,
         };
 
         // Non-eligible run is not indexed.
@@ -58619,6 +60463,7 @@ mod tests {
                     config: json!({"path": "synthetic-calib-a.bak"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -58632,6 +60477,7 @@ mod tests {
                     config: json!({"path": "synthetic-calib-b.bak"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -58646,6 +60492,7 @@ mod tests {
                     config: json!({"endpoint": "http://localhost:8123", "database": "analytics"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -58723,6 +60570,7 @@ mod tests {
                 policy.id,
                 CreatePolicyVersionRequest {
                     definition: mk_def(10.0),
+                    override_patch: None,
                 },
             )
             .await
@@ -58733,6 +60581,7 @@ mod tests {
                 policy.id,
                 CreatePolicyVersionRequest {
                     definition: mk_def(25.0),
+                    override_patch: None,
                 },
             )
             .await
@@ -58743,6 +60592,7 @@ mod tests {
                 policy.id,
                 CreatePolicyVersionRequest {
                     definition: mk_def(50.0),
+                    override_patch: None,
                 },
             )
             .await
@@ -58824,6 +60674,8 @@ mod tests {
                 key_versions: BTreeMap::new(),
                 rows_in,
                 rows_out: rows_in / 2,
+                rows_rejected: 0,
+                rejection_reasons: std::collections::BTreeMap::new(),
                 bytes_written: rows_in.saturating_mul(64),
                 triggered_by: operator.id(),
                 started_at,
@@ -58840,6 +60692,7 @@ mod tests {
                 destination_namespace_format: None,
                 destination_table_prefix: None,
                 include_destination_metadata_columns: false,
+                dead_letter_policy: None,
                 destination_targets: Vec::new(),
                 selected_tables: None,
                 policy_tables_total: None,
@@ -58849,6 +60702,7 @@ mod tests {
                 diagnostic_logging: false,
                 diagnostic_expires_at: None,
                 diagnostic_reason: None,
+                worker_zone: None,
             });
             guard.partitions.insert(
                 part_id,
@@ -58872,6 +60726,9 @@ mod tests {
                         rows_out: rows_in / 2,
                         bytes_written: rows_in.saturating_mul(64),
                         artifact_ids: vec!["a-0".to_owned()],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     }),
                     error_kind: None,
                     error_detail: None,
@@ -58882,6 +60739,10 @@ mod tests {
                     wave_index: None,
                     attempt_history: Vec::new(),
                     memory_limit_bytes: None,
+                    rows_rejected: 0,
+                    rejection_reasons: BTreeMap::new(),
+                    dead_letter_artifacts: Vec::new(),
+                    dead_letter_policy: None,
                 },
             );
             guard
@@ -58983,6 +60844,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     post_job_scripts: vec![PostJobScriptInput {
                         id: None,
                         name: "Post-job check".to_owned(),
@@ -58996,6 +60858,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -59031,6 +60894,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -59048,6 +60912,9 @@ mod tests {
                         rows_out: 150,
                         bytes_written: 4096,
                         artifact_ids: vec!["p-a".to_owned()],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                     lineage_edges: Vec::new(),
                     log_entries: Vec::new(),
@@ -59138,6 +61005,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -59155,6 +61023,9 @@ mod tests {
                         rows_out: 225,
                         bytes_written: 8192,
                         artifact_ids: vec!["p-b".to_owned()],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                     lineage_edges: Vec::new(),
                     log_entries: Vec::new(),
@@ -59228,6 +61099,7 @@ mod tests {
                     config: json!({"path": "synthetic-dry.bak"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -59242,6 +61114,7 @@ mod tests {
                     config: json!({"endpoint": "http://localhost:8123", "database": "analytics"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -59301,7 +61174,10 @@ mod tests {
             .create_policy_version(
                 &author,
                 policy.id,
-                CreatePolicyVersionRequest { definition: def },
+                CreatePolicyVersionRequest {
+                    definition: def,
+                    override_patch: None,
+                },
             )
             .await
             .expect("create pv");
@@ -59344,12 +61220,14 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     post_job_scripts: Vec::new(),
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -59386,6 +61264,7 @@ mod tests {
                     config: json!({"path": "synthetic-concurrent.bak"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -59422,6 +61301,7 @@ mod tests {
                     config: json!({"path": "synthetic-start-offlock.bak"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -59436,6 +61316,7 @@ mod tests {
                     config: json!({"endpoint": "http://localhost:8123", "database": "analytics"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -59481,7 +61362,10 @@ mod tests {
             .create_policy_version(
                 &author,
                 policy.id,
-                CreatePolicyVersionRequest { definition: def },
+                CreatePolicyVersionRequest {
+                    definition: def,
+                    override_patch: None,
+                },
             )
             .await
             .expect("create policy version");
@@ -59525,11 +61409,13 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -59587,6 +61473,7 @@ mod tests {
                     config: json!({"path": "synthetic-concurrent.bak"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -59627,6 +61514,7 @@ mod tests {
                     config: json!({"path": "synthetic-sched-offlock.bak"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -59641,6 +61529,7 @@ mod tests {
                     config: json!({"endpoint": "http://localhost:8123", "database": "analytics"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -59686,7 +61575,10 @@ mod tests {
             .create_policy_version(
                 &author,
                 policy.id,
-                CreatePolicyVersionRequest { definition: def },
+                CreatePolicyVersionRequest {
+                    definition: def,
+                    override_patch: None,
+                },
             )
             .await
             .expect("create policy version");
@@ -59730,11 +61622,13 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -59775,6 +61669,7 @@ mod tests {
                     config: json!({"path": "synthetic-concurrent.bak"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -59816,6 +61711,7 @@ mod tests {
                     config: json!({"path": "synthetic-def-offlock.bak"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -59830,6 +61726,7 @@ mod tests {
                     config: json!({"endpoint": "http://localhost:8123", "database": "analytics"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -59859,7 +61756,10 @@ mod tests {
             .create_policy_version(
                 &author,
                 policy.id,
-                CreatePolicyVersionRequest { definition: def },
+                CreatePolicyVersionRequest {
+                    definition: def,
+                    override_patch: None,
+                },
             )
             .await
             .expect("create policy version");
@@ -59903,11 +61803,13 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -59928,6 +61830,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "def-offlock-worker".to_owned(),
                     lease_ttl_secs: Some(300),
+                    zone: None,
                 },
                 tick_now,
             )
@@ -59952,6 +61855,7 @@ mod tests {
                     tables: vec![orders_table],
                     table_samples: Vec::new(),
                     suggestions: Vec::new(),
+                    json_schemas: Vec::new(),
                 },
             )
             .await
@@ -59993,6 +61897,7 @@ mod tests {
                     config: json!({"path": "synthetic-concurrent.bak"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -60035,6 +61940,7 @@ mod tests {
                     config: json!({"path": "synthetic-replan.bak"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -60049,6 +61955,7 @@ mod tests {
                     config: json!({"endpoint": "http://localhost:8123", "database": "analytics"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -60094,7 +62001,10 @@ mod tests {
             .create_policy_version(
                 &author,
                 policy.id,
-                CreatePolicyVersionRequest { definition: def_v1 },
+                CreatePolicyVersionRequest {
+                    definition: def_v1,
+                    override_patch: None,
+                },
             )
             .await
             .expect("create v1");
@@ -60139,11 +62049,13 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -60170,6 +62082,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     }],
                     rows: Vec::new(),
                 },
@@ -60191,6 +62104,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     }],
                     rows: Vec::new(),
                 },
@@ -60201,7 +62115,10 @@ mod tests {
             .create_policy_version(
                 &author,
                 policy.id,
-                CreatePolicyVersionRequest { definition: def_v2 },
+                CreatePolicyVersionRequest {
+                    definition: def_v2,
+                    override_patch: None,
+                },
             )
             .await
             .expect("create v2");
@@ -60321,6 +62238,7 @@ mod tests {
                     config: json!({"path": "synthetic-sched-replan.bak"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -60335,6 +62253,7 @@ mod tests {
                     config: json!({"endpoint": "http://localhost:8123", "database": "analytics"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -60380,7 +62299,10 @@ mod tests {
             .create_policy_version(
                 &author,
                 policy.id,
-                CreatePolicyVersionRequest { definition: def },
+                CreatePolicyVersionRequest {
+                    definition: def,
+                    override_patch: None,
+                },
             )
             .await
             .expect("create pv");
@@ -60425,11 +62347,13 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -60510,6 +62434,7 @@ mod tests {
                     config: json!({"path": "synthetic-bench-cal.bak"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -60524,6 +62449,7 @@ mod tests {
                     config: json!({"endpoint": "http://localhost:8123", "database": "analytics"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -60572,6 +62498,7 @@ mod tests {
                                 Some(ClassificationLabel::Public),
                                 ColumnAction::Keep,
                             ),
+                            override_patch: None,
                         },
                     )
                     .await
@@ -60587,6 +62514,7 @@ mod tests {
                 target_policy.id,
                 CreatePolicyVersionRequest {
                     definition: target_pv1.definition.clone(),
+                    override_patch: None,
                 },
             )
             .await
@@ -60619,6 +62547,8 @@ mod tests {
                 key_versions: BTreeMap::new(),
                 rows_in: 1_000,
                 rows_out: 250,
+                rows_rejected: 0,
+                rejection_reasons: std::collections::BTreeMap::new(),
                 bytes_written: 16_384,
                 triggered_by: operator.id(),
                 started_at: base_ts,
@@ -60635,6 +62565,7 @@ mod tests {
                 destination_namespace_format: None,
                 destination_table_prefix: None,
                 include_destination_metadata_columns: false,
+                dead_letter_policy: None,
                 destination_targets: Vec::new(),
                 selected_tables: None,
                 policy_tables_total: None,
@@ -60644,6 +62575,7 @@ mod tests {
                 diagnostic_logging: false,
                 diagnostic_expires_at: None,
                 diagnostic_reason: None,
+                worker_zone: None,
             });
             guard.partitions.insert(
                 target_part_id,
@@ -60667,6 +62599,9 @@ mod tests {
                         rows_out: 250,
                         bytes_written: 16_384,
                         artifact_ids: vec!["target-0".to_owned()],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     }),
                     error_kind: None,
                     error_detail: None,
@@ -60677,6 +62612,10 @@ mod tests {
                     wave_index: None,
                     attempt_history: Vec::new(),
                     memory_limit_bytes: None,
+                    rows_rejected: 0,
+                    rejection_reasons: BTreeMap::new(),
+                    dead_letter_artifacts: Vec::new(),
+                    dead_letter_policy: None,
                 },
             );
             guard
@@ -60704,6 +62643,8 @@ mod tests {
                     key_versions: BTreeMap::new(),
                     rows_in: 100,
                     rows_out: 50,
+                    rows_rejected: 0,
+                    rejection_reasons: std::collections::BTreeMap::new(),
                     bytes_written: 1024,
                     triggered_by: operator.id(),
                     started_at: ts,
@@ -60720,6 +62661,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -60729,6 +62671,7 @@ mod tests {
                     diagnostic_logging: false,
                     diagnostic_expires_at: None,
                     diagnostic_reason: None,
+                    worker_zone: None,
                 });
             }
         }
@@ -61059,7 +63002,11 @@ mod tests {
                     }
                 }
             }
-            Ok(CatalogResponse { snapshot, tables })
+            Ok(CatalogResponse {
+                snapshot,
+                tables,
+                json_schemas: Vec::new(),
+            })
         }
 
         // Populate sparse docs and classifications (~1% of columns, 10% of tables).
@@ -61236,6 +63183,8 @@ mod tests {
             key_versions: BTreeMap::new(),
             rows_in: 0,
             rows_out: 0,
+            rows_rejected: 0,
+            rejection_reasons: std::collections::BTreeMap::new(),
             bytes_written: 0,
             triggered_by: actor_id,
             started_at,
@@ -61253,6 +63202,7 @@ mod tests {
             destination_namespace_format: None,
             destination_table_prefix: None,
             include_destination_metadata_columns: false,
+            dead_letter_policy: None,
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
@@ -61261,6 +63211,7 @@ mod tests {
             diagnostic_logging: false,
             diagnostic_expires_at: None,
             diagnostic_reason: None,
+            worker_zone: None,
         }
     }
 
@@ -61797,11 +63748,13 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -61864,11 +63817,13 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: None,
+                    dead_letter_policy: None,
                     tag_ids: None,
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -62026,6 +63981,7 @@ mod tests {
                     run_id: Some(started_run_id),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 now,
             )
@@ -62043,6 +63999,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
             )
             .await
@@ -62122,11 +64081,13 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: Some(60),
                     partition_timeout_secs: Some(30),
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -62251,6 +64212,7 @@ mod tests {
                     created_at: t_earlier,
                     started_at: Some(t_earlier),
                     finished_at: Some(now),
+                    worker_zone: None,
                 },
             );
             guard.discovery_jobs.insert(
@@ -62270,6 +64232,7 @@ mod tests {
                     created_at: t_same,
                     started_at: None,
                     finished_at: None,
+                    worker_zone: None,
                 },
             );
 
@@ -62376,11 +64339,13 @@ mod tests {
             destination_namespace_format: None,
             destination_table_prefix: None,
             include_destination_metadata_columns: false,
+            dead_letter_policy: None,
             tag_ids: Vec::new(),
             max_concurrent_partitions: None,
             run_timeout_secs: None,
             partition_timeout_secs: None,
             memory_limit_bytes: None,
+            worker_zone: None,
         };
 
         let first = store
@@ -62569,6 +64534,7 @@ mod tests {
                 created_at: past,
                 started_at: Some(past),
                 finished_at: Some(now),
+                worker_zone: None,
             };
             guard.discovery_jobs.insert(completed_job.id, completed_job);
 
@@ -62656,6 +64622,9 @@ mod tests {
                     rows_out,
                     bytes_written,
                     artifact_ids: vec![format!("artifact-{partition_id}")],
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 })
             } else {
                 None
@@ -62669,6 +64638,10 @@ mod tests {
             wave_index: None,
             attempt_history: Vec::new(),
             memory_limit_bytes: None,
+            rows_rejected: 0,
+            rejection_reasons: BTreeMap::new(),
+            dead_letter_artifacts: Vec::new(),
+            dead_letter_policy: None,
         };
 
         let make_run = |id: Uuid,
@@ -62697,6 +64670,8 @@ mod tests {
             key_versions: BTreeMap::new(),
             rows_in: 0,
             rows_out: 0,
+            rows_rejected: 0,
+            rejection_reasons: std::collections::BTreeMap::new(),
             bytes_written: 0,
             triggered_by: op.id(),
             started_at,
@@ -62714,6 +64689,7 @@ mod tests {
             destination_namespace_format: None,
             destination_table_prefix: None,
             include_destination_metadata_columns: false,
+            dead_letter_policy: None,
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
@@ -62722,6 +64698,7 @@ mod tests {
             diagnostic_logging: false,
             diagnostic_expires_at: None,
             diagnostic_reason: None,
+            worker_zone: None,
         };
 
         {
@@ -63079,6 +65056,9 @@ mod tests {
                                             format!("s3://bucket/runs/{run_id}/{partition_id}/part-000.parquet"),
                                             format!("s3://bucket/runs/{run_id}/{partition_id}/part-001.parquet"),
                                         ],
+                                        rows_rejected: 0,
+                                        rejection_reasons: BTreeMap::new(),
+                                        dead_letter_artifacts: Vec::new(),
                                     })
                                 },
                                 error_kind: if is_failed {
@@ -63098,6 +65078,10 @@ mod tests {
                                 wave_index: None,
                                 attempt_history: Vec::new(),
                                 memory_limit_bytes: None,
+                                rows_rejected: 0,
+                                rejection_reasons: BTreeMap::new(),
+                                dead_letter_artifacts: Vec::new(),
+                                dead_letter_policy: None,
                             },
                         );
                     }
@@ -63129,6 +65113,8 @@ mod tests {
                     key_versions: BTreeMap::new(),
                     rows_in: (parts_per_run as u64) * 50_000,
                     rows_out: (parts_per_run as u64) * 50_000,
+                    rows_rejected: 0,
+                    rejection_reasons: std::collections::BTreeMap::new(),
                     bytes_written: (parts_per_run as u64) * 4_194_304,
                     triggered_by: op.id(),
                     started_at,
@@ -63151,6 +65137,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -63159,6 +65146,7 @@ mod tests {
                     diagnostic_logging: false,
                     diagnostic_expires_at: None,
                     diagnostic_reason: None,
+                    worker_zone: None,
                 });
             }
         }
@@ -63235,6 +65223,10 @@ mod tests {
                     wave_index: None,
                     attempt_history: Vec::new(),
                     memory_limit_bytes: None,
+                    rows_rejected: 0,
+                    rejection_reasons: std::collections::BTreeMap::new(),
+                    dead_letter_artifacts: Vec::new(),
+                    dead_letter_policy: None,
                 },
             );
             guard.partitions.insert(
@@ -63263,6 +65255,10 @@ mod tests {
                     wave_index: None,
                     attempt_history: Vec::new(),
                     memory_limit_bytes: None,
+                    rows_rejected: 0,
+                    rejection_reasons: std::collections::BTreeMap::new(),
+                    dead_letter_artifacts: Vec::new(),
+                    dead_letter_policy: None,
                 },
             );
             let mut by_run = BTreeSet::new();
@@ -63292,6 +65288,8 @@ mod tests {
                     key_versions: BTreeMap::new(),
                     rows_in: 0,
                     rows_out: 0,
+                    rows_rejected: 0,
+                    rejection_reasons: std::collections::BTreeMap::new(),
                     bytes_written: 0,
                     triggered_by: op.id(),
                     started_at: now,
@@ -63309,6 +65307,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -63317,6 +65316,7 @@ mod tests {
                     diagnostic_logging: false,
                     diagnostic_expires_at: None,
                     diagnostic_reason: None,
+                    worker_zone: None,
                 });
             }
 
@@ -63476,6 +65476,7 @@ mod tests {
                     config: json!({ "bucket": "synthetic-bucket" }),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -63571,6 +65572,7 @@ mod tests {
                     config: json!({"path": "bounds.bak"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -63585,6 +65587,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "worker-bounds".to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -63643,6 +65646,7 @@ mod tests {
                         columns: cols.clone(),
                         masked_rows: oversized_rows,
                     }],
+                    json_schemas: Vec::new(),
                 },
             )
             .await
@@ -63691,6 +65695,7 @@ mod tests {
                     config: json!({"path": "arc.bak"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -63705,6 +65710,7 @@ mod tests {
                     object_store_url: Some("file:///tmp/warehouse".to_owned()),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -63839,6 +65845,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                     PolicyColumnRule {
                         column: "ssn".to_owned(),
@@ -63851,6 +65858,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                 ],
                 rows: Vec::new(),
@@ -64520,6 +66528,7 @@ mod tests {
                     config: json!({"host": "localhost", "port": 5432, "database": "app"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -64535,6 +66544,7 @@ mod tests {
                     config: json!({"url": "http://localhost:8123", "database": "analytics"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -64654,6 +66664,7 @@ mod tests {
                                     preset_id: None,
                                     comment: None,
                                     fk_override: false,
+                                    locked_for_children: false,
                                 }],
                                 rows: Vec::new(),
                                 mode: TableMode::DeIdentify,
@@ -64676,6 +66687,7 @@ mod tests {
                                         preset_id: None,
                                         comment: None,
                                         fk_override: false,
+                                        locked_for_children: false,
                                     },
                                     PolicyColumnRule {
                                         column: "customer_id".to_owned(),
@@ -64688,6 +66700,7 @@ mod tests {
                                         preset_id: None,
                                         comment: None,
                                         fk_override: false,
+                                        locked_for_children: false,
                                     },
                                 ],
                                 rows: Vec::new(),
@@ -64710,6 +66723,7 @@ mod tests {
                         }),
                         virtual_foreign_keys: Vec::new(),
                     },
+                    override_patch: None,
                 },
             )
             .await
@@ -64756,11 +66770,13 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -64808,6 +66824,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -64834,6 +66851,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t1,
             )
@@ -64862,6 +66882,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t2,
             )
@@ -64879,6 +66900,9 @@ mod tests {
                             rows_out: 500,
                             bytes_written: 4096,
                             artifact_ids: vec!["art-1".to_owned()],
+                            rows_rejected: 0,
+                            rejection_reasons: Default::default(),
+                            dead_letter_artifacts: Vec::new(),
                         },
                         lineage_edges: Vec::new(),
                         log_entries: Vec::new(),
@@ -65298,6 +67322,7 @@ mod tests {
                                 preset_id: None,
                                 comment: None,
                                 fk_override: false,
+                                locked_for_children: false,
                             },
                             PolicyColumnRule {
                                 column: "ssn".to_owned(),
@@ -65310,6 +67335,7 @@ mod tests {
                                 preset_id: None,
                                 comment: None,
                                 fk_override: false,
+                                locked_for_children: false,
                             },
                             PolicyColumnRule {
                                 column: "ssn_alt".to_owned(),
@@ -65322,6 +67348,7 @@ mod tests {
                                 preset_id: None,
                                 comment: None,
                                 fk_override: false,
+                                locked_for_children: false,
                             },
                             PolicyColumnRule {
                                 column: "ext_id".to_owned(),
@@ -65334,6 +67361,7 @@ mod tests {
                                 preset_id: None,
                                 comment: None,
                                 fk_override: false,
+                                locked_for_children: false,
                             },
                         ],
                         rows: vec![],
@@ -65356,6 +67384,7 @@ mod tests {
                             preset_id: None,
                             comment: None,
                             fk_override: false,
+                            locked_for_children: false,
                         }],
                         rows: vec![],
                     },
@@ -65370,6 +67399,8 @@ mod tests {
             created_at: Timestamp::now(),
             submitted_at: Some(Timestamp::now()),
             finalized_at: Some(Timestamp::now()),
+            inherited_parent_version: None,
+            override_patch: None,
         };
 
         let mut selected = HashSet::new();
@@ -65431,6 +67462,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -65445,6 +67477,7 @@ mod tests {
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
                     object_store_url: Some("s3://bucket/reg-secret-index".to_owned()),
+                    worker_zone: None,
                 },
             )
             .await
@@ -65478,6 +67511,7 @@ mod tests {
                 preset_id: None,
                 comment: None,
                 fk_override: false,
+                locked_for_children: false,
             });
             for c in 0..COLS_PER_TABLE {
                 let key_name = if t == 0 && c == 0 {
@@ -65496,6 +67530,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 });
             }
             tables.push(PolicyTableRule {
@@ -65520,6 +67555,7 @@ mod tests {
                         subsetting: None,
                         virtual_foreign_keys: Vec::new(),
                     },
+                    override_patch: None,
                 },
             )
             .await
@@ -65564,11 +67600,13 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -65966,6 +68004,8 @@ mod tests {
             key_versions: BTreeMap::new(),
             rows_in: rows_out,
             rows_out,
+            rows_rejected: 0,
+            rejection_reasons: BTreeMap::new(),
             bytes_written: rows_out * 16,
             triggered_by: op.id(),
             started_at,
@@ -65983,6 +68023,7 @@ mod tests {
             destination_namespace_format: None,
             destination_table_prefix: None,
             include_destination_metadata_columns: false,
+            dead_letter_policy: None,
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
@@ -65991,6 +68032,7 @@ mod tests {
             diagnostic_logging: false,
             diagnostic_expires_at: None,
             diagnostic_reason: None,
+            worker_zone: None,
         };
 
         let make_part = |run_id: Uuid,
@@ -66021,6 +68063,10 @@ mod tests {
             wave_index: None,
             attempt_history: Vec::new(),
             memory_limit_bytes: None,
+            rows_rejected: 0,
+            rejection_reasons: std::collections::BTreeMap::new(),
+            dead_letter_artifacts: Vec::new(),
+            dead_letter_policy: None,
         };
 
         let run_committed_id = Uuid::new_v4();
@@ -66500,6 +68546,10 @@ mod tests {
                         wave_index: None,
                         attempt_history: Vec::new(),
                         memory_limit_bytes: None,
+                        rows_rejected: 0,
+                        rejection_reasons: std::collections::BTreeMap::new(),
+                        dead_letter_artifacts: Vec::new(),
+                        dead_letter_policy: None,
                     };
                     by_run.insert((part.partition_id.clone(), part.id));
                     guard.partitions.insert(part.id, part);
@@ -66521,6 +68571,8 @@ mod tests {
                     key_versions: BTreeMap::new(),
                     rows_in: 1_000,
                     rows_out: 1_000,
+                    rows_rejected: 0,
+                    rejection_reasons: std::collections::BTreeMap::new(),
                     bytes_written: 16_000,
                     triggered_by: op.id(),
                     started_at,
@@ -66538,6 +68590,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -66546,6 +68599,7 @@ mod tests {
                     diagnostic_logging: false,
                     diagnostic_expires_at: None,
                     diagnostic_reason: None,
+                    worker_zone: None,
                 });
             }
         }
@@ -66703,11 +68757,13 @@ mod tests {
                 destination_namespace_format: None,
                 destination_table_prefix: None,
                 include_destination_metadata_columns: false,
+                dead_letter_policy: None,
                 tag_ids: Vec::new(),
                 max_concurrent_partitions: None,
                 run_timeout_secs: None,
                 partition_timeout_secs: None,
                 memory_limit_bytes: None,
+                worker_zone: None,
             }
         };
 
@@ -66858,11 +68914,13 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -67571,6 +69629,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 }],
                 rows: vec![],
             }],
@@ -67692,6 +69751,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 }],
                 rows: vec![],
             }],
@@ -67884,6 +69944,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -68006,6 +70067,7 @@ mod tests {
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
                     object_store_url: Some("s3://bucket/prop-offload".to_owned()),
+                    worker_zone: None,
                 },
             )
             .await
@@ -68063,6 +70125,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                     PolicyColumnRule {
                         column: "ssn".to_owned(),
@@ -68075,6 +70138,7 @@ mod tests {
                         preset_id,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                 ],
                 rows: vec![],
@@ -68104,6 +70168,7 @@ mod tests {
                 policy_approved.id,
                 CreatePolicyVersionRequest {
                     definition: mk_def(Some(preset.id)),
+                    override_patch: None,
                 },
             )
             .await
@@ -68145,6 +70210,7 @@ mod tests {
                 policy_draft.id,
                 CreatePolicyVersionRequest {
                     definition: mk_def(Some(preset.id)),
+                    override_patch: None,
                 },
             )
             .await
@@ -68171,6 +70237,7 @@ mod tests {
                 policy_skipped.id,
                 CreatePolicyVersionRequest {
                     definition: mk_def(None),
+                    override_patch: None,
                 },
             )
             .await
@@ -68202,11 +70269,13 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -68233,6 +70302,7 @@ mod tests {
                     lease_ttl_secs: Some(3600),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -68381,6 +70451,7 @@ mod tests {
                 policy.id,
                 CreatePolicyVersionRequest {
                     definition: v1_def.clone(),
+                    override_patch: None,
                 },
             )
             .await
@@ -68391,6 +70462,7 @@ mod tests {
                 policy.id,
                 CreatePolicyVersionRequest {
                     definition: v2_def.clone(),
+                    override_patch: None,
                 },
             )
             .await
@@ -68472,6 +70544,7 @@ mod tests {
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
                     object_store_url: Some("s3://bucket/prop-mut".to_owned()),
+                    worker_zone: None,
                 },
             )
             .await
@@ -68488,6 +70561,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "w-prop-mut".to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -68529,6 +70603,7 @@ mod tests {
                         },
                     ],
                     table_samples: Vec::new(),
+                    json_schemas: Vec::new(),
                 },
             )
             .await
@@ -68601,6 +70676,7 @@ mod tests {
                         preset_id: Some(preset_id),
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                     PolicyColumnRule {
                         column: "col_b".to_owned(),
@@ -68613,6 +70689,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                 ],
                 rows: vec![],
@@ -68641,6 +70718,7 @@ mod tests {
                 policy_a.id,
                 CreatePolicyVersionRequest {
                     definition: mk_policy_def(preset.id, ColumnAction::Keep),
+                    override_patch: None,
                 },
             )
             .await
@@ -68666,6 +70744,7 @@ mod tests {
                 policy_b.id,
                 CreatePolicyVersionRequest {
                     definition: mk_policy_def(preset.id, ColumnAction::Keep),
+                    override_patch: None,
                 },
             )
             .await
@@ -68703,6 +70782,7 @@ mod tests {
                             policy_a.id,
                             CreatePolicyVersionRequest {
                                 definition: mk_policy_def(preset.id, ColumnAction::Null),
+                                override_patch: None,
                             },
                         )
                         .await
@@ -68899,11 +70979,13 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -69270,6 +71352,7 @@ mod tests {
                     latest_snapshot_id: None,
                     ssh_tunnel_secret_id: None,
                     is_sample: false,
+                    worker_zone: None,
                 },
             );
 
@@ -69307,6 +71390,7 @@ mod tests {
                         created_at,
                         started_at: Some(created_at),
                         finished_at: Some(created_at),
+                        worker_zone: None,
                     },
                 );
                 guard
@@ -69339,6 +71423,7 @@ mod tests {
                     created_at: expired_created_at,
                     started_at: None,
                     finished_at: None,
+                    worker_zone: None,
                 },
             );
             guard
@@ -69799,6 +71884,7 @@ mod tests {
                         subsetting: None,
                         virtual_foreign_keys: Vec::new(),
                     },
+                    override_patch: None,
                 },
             )
             .await
@@ -69845,11 +71931,13 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -69947,6 +72035,7 @@ mod tests {
                         subsetting: None,
                         virtual_foreign_keys: Vec::new(),
                     },
+                    override_patch: None,
                 },
             )
             .await
@@ -70008,7 +72097,9 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: vec![tag.id],
+                    worker_zone: None,
                 },
             )
             .await
@@ -70037,6 +72128,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -70054,6 +72146,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t0 + SignedDuration::from_secs(1),
             )
@@ -70219,6 +72314,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -70233,6 +72329,7 @@ mod tests {
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
                     object_store_url: Some("s3://bucket/batch-sched".to_owned()),
+                    worker_zone: None,
                 },
             )
             .await
@@ -70256,6 +72353,7 @@ mod tests {
                 preset_id: None,
                 comment: None,
                 fk_override: false,
+                locked_for_children: false,
             }],
             rows: vec![],
         }];
@@ -70284,6 +72382,7 @@ mod tests {
                         subsetting: None,
                         virtual_foreign_keys: Vec::new(),
                     },
+                    override_patch: None,
                 },
             )
             .await
@@ -70328,6 +72427,7 @@ mod tests {
                         subsetting: None,
                         virtual_foreign_keys: Vec::new(),
                     },
+                    override_patch: None,
                 },
             )
             .await
@@ -70372,11 +72472,13 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 }
             };
 
@@ -70613,6 +72715,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -70627,6 +72730,7 @@ mod tests {
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
                     object_store_url: Some("s3://bucket/batch-def".to_owned()),
+                    worker_zone: None,
                 },
             )
             .await
@@ -70669,12 +72773,14 @@ mod tests {
                                 preset_id: None,
                                 comment: None,
                                 fk_override: false,
+                                locked_for_children: false,
                             }],
                             rows: vec![],
                         }],
                         subsetting: None,
                         virtual_foreign_keys: Vec::new(),
                     },
+                    override_patch: None,
                 },
             )
             .await
@@ -70723,11 +72829,13 @@ mod tests {
                         destination_namespace_format: None,
                         destination_table_prefix: None,
                         include_destination_metadata_columns: false,
+                        dead_letter_policy: None,
                         tag_ids: Vec::new(),
                         max_concurrent_partitions: None,
                         run_timeout_secs: None,
                         partition_timeout_secs: None,
                         memory_limit_bytes: None,
+                        worker_zone: None,
                     },
                 )
                 .await
@@ -70751,6 +72859,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "batch-def-worker".to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 tick_now,
             )
@@ -70771,6 +72880,7 @@ mod tests {
                     tables: Vec::new(),
                     suggestions: Vec::new(),
                     table_samples: Vec::new(),
+                    json_schemas: Vec::new(),
                 },
             )
             .await
@@ -70875,6 +72985,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -70889,6 +73000,7 @@ mod tests {
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
                     object_store_url: Some("s3://bucket/burst".to_owned()),
+                    worker_zone: None,
                 },
             )
             .await
@@ -70931,12 +73043,14 @@ mod tests {
                                 preset_id: None,
                                 comment: None,
                                 fk_override: false,
+                                locked_for_children: false,
                             }],
                             rows: vec![],
                         }],
                         subsetting: None,
                         virtual_foreign_keys: Vec::new(),
                     },
+                    override_patch: None,
                 },
             )
             .await
@@ -70986,11 +73100,13 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -71080,6 +73196,7 @@ mod tests {
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
                     object_store_url: Some(format!("s3://bucket/{prefix}")),
+                    worker_zone: None,
                 },
             )
             .await
@@ -71106,6 +73223,7 @@ mod tests {
                 policy.id,
                 CreatePolicyVersionRequest {
                     definition: mk_table_policy_def(&[("dbo", "patients")]),
+                    override_patch: None,
                 },
             )
             .await
@@ -71155,7 +73273,9 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
+                    worker_zone: None,
                 },
             )
             .await
@@ -71182,6 +73302,7 @@ mod tests {
                     run_id: Some(run.id),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -71233,6 +73354,7 @@ mod tests {
                     lease_ttl_secs: Some(3600),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -71267,6 +73389,7 @@ mod tests {
                     policy_id,
                     CreatePolicyVersionRequest {
                         definition: mk_table_policy_def(&[("dbo", "patients"), ("dbo", "orders")]),
+                        override_patch: None,
                     },
                 )
                 .await
@@ -71325,6 +73448,7 @@ mod tests {
                         LeaseDiscoveryJobRequest {
                             worker_id: "apply-offload-disc".to_owned(),
                             lease_ttl_secs: Some(60),
+                            zone: None,
                         },
                         Timestamp::now(),
                     )
@@ -71369,6 +73493,7 @@ mod tests {
                             tables: vec![table],
                             suggestions: Vec::new(),
                             table_samples: Vec::new(),
+                            json_schemas: Vec::new(),
                         },
                     )
                     .await
@@ -71482,6 +73607,7 @@ mod tests {
                         target_mode: None,
                         copy_rules: true,
                         source_version: None,
+                        inheritance_mode: Default::default(),
                     },
                 )
                 .await
@@ -71526,6 +73652,7 @@ mod tests {
                 policy.id,
                 CreatePolicyVersionRequest {
                     definition: mk_table_policy_def(&[("dbo", "patients"), ("dbo", "visits")]),
+                    override_patch: None,
                 },
             )
             .await
@@ -71611,6 +73738,7 @@ mod tests {
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
                     object_store_url: Some("s3://bucket/pm-conc".to_owned()),
+                    worker_zone: None,
                 },
             )
             .await
@@ -71627,6 +73755,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "pm-conc-w".to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -71657,6 +73786,7 @@ mod tests {
                         masked_samples: vec![],
                     }],
                     table_samples: Vec::new(),
+                    json_schemas: Vec::new(),
                 },
             )
             .await
@@ -71704,6 +73834,7 @@ mod tests {
                     comment: None,
 
                     fk_override: false,
+                    locked_for_children: false,
                 }],
                 rows: Vec::new(),
             }],
@@ -71735,6 +73866,7 @@ mod tests {
                 policy.id,
                 CreatePolicyVersionRequest {
                     definition: keep_col_a_def.clone(),
+                    override_patch: None,
                 },
                 || async {
                     store
@@ -71743,6 +73875,7 @@ mod tests {
                             policy.id,
                             CreatePolicyVersionRequest {
                                 definition: keep_col_a_def.clone(),
+                                override_patch: None,
                             },
                         )
                         .await
@@ -71775,6 +73908,7 @@ mod tests {
                 prod_policy.id,
                 CreatePolicyVersionRequest {
                     definition: keep_col_a_def.clone(),
+                    override_patch: None,
                 },
             )
             .await
@@ -71792,6 +73926,7 @@ mod tests {
                     target_mode: None,
                     copy_rules: true,
                     source_version: None,
+                    inheritance_mode: Default::default(),
                 },
                 || async {
                     store
@@ -71828,6 +73963,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "pm-conc-w".to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -71850,6 +73986,7 @@ mod tests {
                     )],
                     suggestions: Vec::new(),
                     table_samples: Vec::new(),
+                    json_schemas: Vec::new(),
                 },
             )
             .await
@@ -71951,6 +74088,7 @@ mod tests {
                 archivable.id,
                 CreatePolicyVersionRequest {
                     definition: keep_col_a_def.clone(),
+                    override_patch: None,
                 },
                 || async {
                     store
@@ -71985,6 +74123,7 @@ mod tests {
                     config: json!({ "host": "localhost", "port": 5432 }),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -71999,6 +74138,7 @@ mod tests {
                     config: json!({ "endpoint": "http://localhost:8123", "database": "analytics" }),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -72029,6 +74169,7 @@ mod tests {
                         Some(ClassificationLabel::Public),
                         ColumnAction::Keep,
                     ),
+                    override_patch: None,
                 },
             )
             .await
@@ -72108,6 +74249,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -72125,6 +74267,9 @@ mod tests {
                         rows_out: 100,
                         bytes_written: 1024,
                         artifact_ids: vec![format!("artifact-{}", run.id)],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                     lineage_edges: Vec::new(),
                     log_entries: Vec::new(),
@@ -72176,6 +74321,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     post_job_scripts: mk_post_job_script_inputs(
                         "create",
                         MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
@@ -72185,6 +74331,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -72232,6 +74379,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: None,
+                    dead_letter_policy: None,
                     post_job_scripts: Some(mk_post_job_script_inputs(
                         "replace",
                         MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
@@ -72241,6 +74389,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -72464,6 +74613,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     post_job_scripts: mk_post_job_script_inputs(
                         "init-a",
                         MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
@@ -72473,6 +74623,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -72501,12 +74652,14 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     post_job_scripts: Vec::new(),
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -72542,6 +74695,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: None,
+                    dead_letter_policy: None,
                     post_job_scripts: Some(mk_post_job_script_inputs(
                         "updated-a",
                         MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
@@ -72551,6 +74705,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             ),
             store.commit_run(
@@ -72655,6 +74810,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     post_job_scripts: mk_post_job_script_inputs(
                         "before-cancel",
                         MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
@@ -72664,6 +74820,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -72692,12 +74849,14 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     post_job_scripts: Vec::new(),
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -72756,6 +74915,7 @@ mod tests {
                         destination_namespace_format: None,
                         destination_table_prefix: None,
                         include_destination_metadata_columns: None,
+                        dead_letter_policy: None,
                         post_job_scripts: Some(mk_post_job_script_inputs(
                             "after-cancel",
                             MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
@@ -72765,6 +74925,7 @@ mod tests {
                         run_timeout_secs: None,
                         partition_timeout_secs: None,
                         memory_limit_bytes: None,
+                        worker_zone: None,
                     },
                 )
                 .await
@@ -72885,6 +75046,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     post_job_scripts: mk_post_job_script_inputs(
                         "bench-init",
                         MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
@@ -72894,6 +75056,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -72922,12 +75085,14 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     post_job_scripts: Vec::new(),
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -73002,6 +75167,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: None,
+                    dead_letter_policy: None,
                     post_job_scripts: Some(mk_post_job_script_inputs(
                         "bench-replaced",
                         MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
@@ -73011,6 +75177,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -73086,6 +75253,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -73104,6 +75272,7 @@ mod tests {
                     } else {
                         None
                     },
+                    worker_zone: None,
                 },
             )
             .await
@@ -73128,6 +75297,7 @@ mod tests {
                 policy.id,
                 CreatePolicyVersionRequest {
                     definition: mk_table_policy_def(&[("dbo", "patients"), ("dbo", "orders")]),
+                    override_patch: None,
                 },
             )
             .await
@@ -73177,7 +75347,9 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
+                    worker_zone: None,
                 },
             )
             .await
@@ -73212,7 +75384,9 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
+                    worker_zone: None,
                 },
             )
             .await
@@ -73240,6 +75414,7 @@ mod tests {
                     run_id: Some(run.id),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -73330,7 +75505,9 @@ mod tests {
                         destination_namespace_format: None,
                         destination_table_prefix: Some("v1_".to_owned()),
                         include_destination_metadata_columns: false,
+                        dead_letter_policy: None,
                         tag_ids: Vec::new(),
+                        worker_zone: None,
                     },
                 )
                 .await
@@ -73491,6 +75668,7 @@ mod tests {
                         post_job_scripts: Some(vec![mk_clickhouse_script_input("opt", "ch_alpha")]),
                         destination_table_prefix: Some(Some("up_".to_owned())),
                         include_destination_metadata_columns: None,
+                        dead_letter_policy: None,
                         ..Default::default()
                     },
                 )
@@ -73722,7 +75900,9 @@ mod tests {
                         destination_namespace_format: None,
                         destination_table_prefix: None,
                         include_destination_metadata_columns: false,
+                        dead_letter_policy: None,
                         tag_ids: Vec::new(),
+                        worker_zone: None,
                     },
                 )
                 .await
@@ -74099,6 +76279,7 @@ mod tests {
                 UpdatePipelineRequest {
                     destination_table_prefix: Some(Some("raced_".to_owned())),
                     include_destination_metadata_columns: None,
+                    dead_letter_policy: None,
                     ..Default::default()
                 },
             )
@@ -74134,6 +76315,7 @@ mod tests {
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
                     object_store_url: Some("s3://bucket/claims".to_owned()),
+                    worker_zone: None,
                 },
             )
             .await
@@ -74233,6 +76415,7 @@ mod tests {
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
                     object_store_url: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -74335,6 +76518,7 @@ mod tests {
             lease_ttl_secs: Some(ttl),
             default_memory_limit_bytes: None,
             effective_memory_ceiling_bytes: None,
+            zone: None,
         }
     }
 
@@ -74424,6 +76608,9 @@ mod tests {
                         rows_out: 10,
                         bytes_written: 64,
                         artifact_ids: vec!["d1".to_owned()],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                     lineage_edges: Vec::new(),
                     log_entries: Vec::new(),
@@ -74446,6 +76633,9 @@ mod tests {
                     error_category: None,
                     retryable: true,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t0 + SignedDuration::from_secs(37),
             )
@@ -74475,6 +76665,9 @@ mod tests {
                     error_category: None,
                     retryable: false,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t0 + SignedDuration::from_secs(39),
             )
@@ -75045,6 +77238,9 @@ mod tests {
                         rows_out: 5,
                         bytes_written: 32,
                         artifact_ids: vec!["a1".to_owned()],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                     lineage_edges: Vec::new(),
                     log_entries: Vec::new(),
@@ -75064,6 +77260,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t1 + SignedDuration::from_secs(2),
             )
@@ -75138,6 +77337,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t2 + SignedDuration::from_secs(1),
             )
@@ -75159,6 +77361,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t2 + SignedDuration::from_secs(20),
             )
@@ -75185,6 +77390,9 @@ mod tests {
                         rows_out: 1,
                         bytes_written: 8,
                         artifact_ids: vec!["a2".to_owned()],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                     lineage_edges: Vec::new(),
                     log_entries: Vec::new(),
@@ -75278,6 +77486,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t3 + SignedDuration::from_secs(1),
             )
@@ -75297,6 +77508,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t3 + SignedDuration::from_secs(2),
             )
@@ -75414,6 +77628,9 @@ mod tests {
                         rows_out: 10,
                         bytes_written: 64,
                         artifact_ids: vec!["a4".to_owned()],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                     lineage_edges: Vec::new(),
                     log_entries: Vec::new(),
@@ -75464,6 +77681,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t5 + SignedDuration::from_secs(1),
             )
@@ -75534,6 +77754,7 @@ mod tests {
                     config: json!({"host": "pg-synth.local", "database": "synth"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -75548,6 +77769,7 @@ mod tests {
                     config: json!({"host": "ch-synth.local", "database": "synth"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -75590,6 +77812,7 @@ mod tests {
                 preset_id: None,
                 comment: None,
                 fk_override: false,
+                locked_for_children: false,
             }],
             rows: Vec::new(),
         })
@@ -75604,6 +77827,7 @@ mod tests {
                         tables,
                         virtual_foreign_keys: Vec::new(),
                     },
+                    override_patch: None,
                 },
             )
             .await
@@ -75648,11 +77872,13 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -75681,6 +77907,9 @@ mod tests {
                 rows_out: idx * 90,
                 bytes_written: idx * 1024,
                 artifact_ids: vec![format!("art-{idx}")],
+                rows_rejected: 0,
+                rejection_reasons: Default::default(),
+                dead_letter_artifacts: Vec::new(),
             };
             store
                 .complete_partition_at(
@@ -76050,6 +78279,9 @@ mod tests {
                     rows_out: 95,
                     bytes_written: 4096,
                     artifact_ids: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 };
                 run_rows_in += manifest.rows_in;
                 run_rows_out += manifest.rows_out;
@@ -76082,6 +78314,10 @@ mod tests {
                         wave_index: None,
                         attempt_history: Vec::new(),
                         memory_limit_bytes: None,
+                        rows_rejected: 0,
+                        rejection_reasons: std::collections::BTreeMap::new(),
+                        dead_letter_artifacts: Vec::new(),
+                        dead_letter_policy: None,
                     },
                 );
             }
@@ -76102,6 +78338,8 @@ mod tests {
                 key_versions: BTreeMap::new(),
                 rows_in: run_rows_in,
                 rows_out: run_rows_out,
+                rows_rejected: 0,
+                rejection_reasons: std::collections::BTreeMap::new(),
                 bytes_written: run_bytes,
                 triggered_by: actor_id,
                 started_at,
@@ -76119,6 +78357,7 @@ mod tests {
                 destination_namespace_format: None,
                 destination_table_prefix: None,
                 include_destination_metadata_columns: false,
+                dead_letter_policy: None,
                 destination_targets: Vec::new(),
                 selected_tables: None,
                 policy_tables_total: None,
@@ -76127,6 +78366,7 @@ mod tests {
                 diagnostic_logging: false,
                 diagnostic_expires_at: None,
                 diagnostic_reason: None,
+                worker_zone: None,
             });
         }
     }
@@ -76262,6 +78502,8 @@ mod tests {
                     key_versions: BTreeMap::new(),
                     rows_in: 100,
                     rows_out: 100,
+                    rows_rejected: 0,
+                    rejection_reasons: std::collections::BTreeMap::new(),
                     bytes_written: 1024,
                     triggered_by: op.id(),
                     started_at,
@@ -76279,6 +78521,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -76287,6 +78530,7 @@ mod tests {
                     diagnostic_logging: false,
                     diagnostic_expires_at: None,
                     diagnostic_reason: None,
+                    worker_zone: None,
                 };
                 // Even runs have 3 distinct tables (3 export rows each); odd runs have 0 completed
                 // partitions (1 fallback export row each). Total = 4*3 + 4*1 = 16 rows.
@@ -76398,6 +78642,7 @@ mod tests {
                         object_store_url,
                         secret_id: None,
                         ssh_tunnel_secret_id: None,
+                        worker_zone: None,
                     },
                 )
                 .await
@@ -76419,6 +78664,7 @@ mod tests {
                     object_store_url: None,
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -76441,6 +78687,7 @@ mod tests {
                     object_store_url: None,
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -76457,6 +78704,7 @@ mod tests {
                     config: None,
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -76476,6 +78724,7 @@ mod tests {
                     object_store_url: Some("s3://synthetic-warehouse/iceberg/".to_owned()),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -76492,6 +78741,7 @@ mod tests {
                     config: None,
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -76512,6 +78762,7 @@ mod tests {
                     config: None,
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -76744,6 +78995,7 @@ mod tests {
                     }),
                     secret_id: Some(created.id),
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -76759,6 +79011,7 @@ mod tests {
                     object_store_url: None,
                     secret_id: conn.secret_id,
                     ssh_tunnel_secret_id: conn.ssh_tunnel_secret_id,
+                    worker_zone: None,
                 },
                 Vec::new(),
             )
@@ -76769,6 +79022,7 @@ mod tests {
                 LeaseProbeJobRequest {
                     worker_id: "worker-ext-1".to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -76833,6 +79087,10 @@ mod tests {
                     error_kind: None,
                 }],
                 memory_limit_bytes: None,
+                dead_letter_policy: None,
+                rows_rejected: 0,
+                rejection_reasons: BTreeMap::new(),
+                dead_letter_artifacts: Vec::new(),
             });
         }
 
@@ -76877,6 +79135,10 @@ mod tests {
             diagnostic_logging: false,
             diagnostic_expires_at: None,
             diagnostic_reason: None,
+            worker_zone: None,
+            dead_letter_policy: None,
+            rows_rejected: 0,
+            rejection_reasons: BTreeMap::new(),
         }
     }
 

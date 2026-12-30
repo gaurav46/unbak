@@ -1,4 +1,5 @@
 import type {
+  ArrayElementRuleParam,
   ClassificationLabel,
   ColumnAction,
   CsvDefaultRuleParam,
@@ -6,6 +7,8 @@ import type {
   CustomCategoryValue,
   FakeKind,
   GeneralizeMode,
+  JsonColumnSchema,
+  JsonSchemaNode,
   LogicalTypeParam,
   NoiseMode,
   NoMatchFallback,
@@ -23,6 +26,7 @@ import type {
 
 export const MAX_LINK_GROUP_LEN = 64;
 export const MAX_EMAIL_DOMAIN_LEN = 253;
+export const MAX_PATH_RULES = 64;
 export const DEFAULT_FAKE_EMAIL_DOMAIN = 'synthetic.invalid';
 
 const LINK_GROUP_PATTERN = /^[A-Za-z0-9_-]+$/;
@@ -344,6 +348,47 @@ export const LEAF_COLUMN_ACTIONS: readonly ColumnAction[] = [
 ];
 
 /**
+ * Single-pass element actions allowed inside `array_map.element_rule`.
+ * Excludes nested `array_map` and cross-element / two-pass generators.
+ */
+export const ARRAY_MAP_ELEMENT_ACTIONS: readonly ColumnAction[] = [
+  'character_scramble',
+  'json_mask',
+  'regex_mask',
+  'tokenize',
+  'fake',
+  'redact',
+  'keep',
+  'null',
+  'constant',
+  'find_and_replace',
+  'date_shift',
+  'generalize',
+  'cast',
+  'noise',
+  'custom_categorical',
+  'random_number',
+  'random_timestamp',
+  'xml_mask',
+  'html_mask',
+  'csv_mask',
+];
+
+export function defaultArrayMapParams(): TransformParams {
+  return {
+    element_rule: {
+      action: 'character_scramble',
+      transform_params: {
+        preserve_case: true,
+        consistent: true,
+      },
+    },
+    preserve_null_elements: true,
+    on_element_error: 'null',
+  };
+}
+
+/**
  * Format a `ColumnAction` identifier as a consistent human-readable label.
  */
 export function formatColumnActionLabel(action: ColumnAction): string {
@@ -408,6 +453,8 @@ export function formatColumnActionLabel(action: ColumnAction): string {
       return 'Event Timestamps';
     case 'geo':
       return 'Geo';
+    case 'array_map':
+      return 'Array map';
     default: {
       const _exhaustive: never = action;
       return _exhaustive;
@@ -512,19 +559,60 @@ export function allowedLowerEnvLeafActions(context?: PolicyColumnContext): Colum
   return LEAF_COLUMN_ACTIONS.filter((action) => !isLowerEnvLeafActionBlocked(action, context));
 }
 
+function sensitivityPriority(hint: string | null | undefined): number {
+  if (!hint) return 0;
+  if (hint === 'phi.direct' || hint === 'secret') return 3;
+  if (hint === 'pii' || hint === 'phi.quasi') return 2;
+  return 1;
+}
+
+/**
+ * Pick the highest-priority discovered leaf JSONPath for seeding a new `json_mask` rule.
+ *
+ * Prefers unassigned leaf paths, then higher sensitivity hints (`phi.direct`/`secret` >
+ * `phi.quasi`/`pii` > none), then higher row presence frequency, then lexicographic path order.
+ */
+export function pickPriorityDiscoveredJsonPath(
+  discoveredSchema: JsonColumnSchema | null | undefined,
+  existingPaths?: ReadonlySet<string>,
+): string | undefined {
+  if (!discoveredSchema || discoveredSchema.nodes.length === 0) return undefined;
+  const leafNodes = discoveredSchema.nodes.filter((n) => n.is_leaf && n.path !== '$');
+  if (leafNodes.length === 0) return undefined;
+
+  const unassigned = existingPaths
+    ? leafNodes.filter((n) => !existingPaths.has(n.path))
+    : leafNodes;
+  const candidates: readonly JsonSchemaNode[] = unassigned.length > 0 ? unassigned : leafNodes;
+
+  const sorted = [...candidates].sort((a, b) => {
+    const sensDiff =
+      sensitivityPriority(b.sensitivity_hint) - sensitivityPriority(a.sensitivity_hint);
+    if (sensDiff !== 0) return sensDiff;
+    const freqDiff = b.frequency - a.frequency;
+    if (Math.abs(freqDiff) > 1e-9) return freqDiff;
+    return a.path.localeCompare(b.path);
+  });
+  return sorted[0]?.path;
+}
+
 /**
  * Return a backend-compliant default path rule for `json_mask`, `xml_mask`, or `html_mask` given the
  * column's environment and classification (avoids `redact` on `lower-env` `secret` columns).
+ *
+ * When `discoveredSchema` is supplied for `json_mask` and no explicit `path` is passed, seeds the
+ * highest-priority discovered JSON path instead of the static `$.patient.ssn` fallback.
  */
 export function defaultPathRuleForAction(
   action: 'json_mask' | 'xml_mask' | 'html_mask',
   path?: string,
   context?: PolicyColumnContext,
+  discoveredSchema?: JsonColumnSchema | null,
 ): PathRuleParam {
   const resolvedPath =
     path ??
     (action === 'json_mask'
-      ? '$.patient.ssn'
+      ? (pickPriorityDiscoveredJsonPath(discoveredSchema) ?? '$.patient.ssn')
       : action === 'html_mask'
         ? '//span/@data-mrn'
         : '/record/patient/ssn');
@@ -545,8 +633,9 @@ export function defaultPathRuleForAction(
 export function defaultPathRulesForAction(
   action: 'json_mask' | 'xml_mask' | 'html_mask',
   context?: PolicyColumnContext,
+  discoveredSchema?: JsonColumnSchema | null,
 ): PathRuleParam[] {
-  return [defaultPathRuleForAction(action, undefined, context)];
+  return [defaultPathRuleForAction(action, undefined, context, discoveredSchema)];
 }
 
 /**
@@ -1928,6 +2017,33 @@ export function sanitizeTransformParamsForAction(
         clean.preserve_nulls = params.preserve_nulls;
       }
       break;
+    case 'array_map': {
+      if (params.element_rule) {
+        const innerAction = params.element_rule.action;
+        const innerClean = sanitizeTransformParamsForAction(
+          innerAction,
+          params.element_rule.transform_params,
+        );
+        const trimmedKey = params.element_rule.key_name?.trim();
+        const elem: ArrayElementRuleParam = {
+          action: innerAction,
+        };
+        if (trimmedKey && actionSupportsKeyName(innerAction, innerClean)) {
+          elem.key_name = trimmedKey;
+        }
+        if (innerClean) {
+          elem.transform_params = innerClean;
+        }
+        clean.element_rule = elem;
+      }
+      if (params.preserve_null_elements !== undefined && params.preserve_null_elements !== null) {
+        clean.preserve_null_elements = params.preserve_null_elements;
+      }
+      if (params.on_element_error !== undefined && params.on_element_error !== null) {
+        clean.on_element_error = params.on_element_error;
+      }
+      break;
+    }
     case 'keep':
     case 'drop':
     case 'null':
@@ -2000,6 +2116,10 @@ function findInNestedTransformParams<T>(
       }
     }
   }
+  if (params.element_rule) {
+    const nested = findInNestedTransformParams(params.element_rule.transform_params, visitor);
+    if (nested !== null) return nested;
+  }
   return null;
 }
 
@@ -2039,6 +2159,11 @@ function mapClonedNestedTransformParams(
   }
   if (cloned.default_rule) {
     cloned.default_rule = mapSubRuleTransformParams(cloned.default_rule, (nested) =>
+      mapClonedNestedTransformParams(nested, transform),
+    );
+  }
+  if (cloned.element_rule) {
+    cloned.element_rule = mapSubRuleTransformParams(cloned.element_rule, (nested) =>
       mapClonedNestedTransformParams(nested, transform),
     );
   }
@@ -2190,6 +2315,17 @@ export function seedTransformParamsForAction(
       regex_rules: defaultRegexRules(context),
       replace_all: sanitized?.replace_all ?? true,
       on_no_match: sanitized?.on_no_match ?? 'null',
+    };
+  }
+  if (action === 'array_map' && !sanitized?.element_rule) {
+    return {
+      ...defaultArrayMapParams(),
+      ...(sanitized?.preserve_null_elements !== undefined
+        ? { preserve_null_elements: sanitized.preserve_null_elements }
+        : {}),
+      ...(sanitized?.on_element_error !== undefined
+        ? { on_element_error: sanitized.on_element_error }
+        : {}),
     };
   }
   if (action === 'find_and_replace' && (sanitized?.find === undefined || sanitized.find === null)) {
@@ -2715,6 +2851,17 @@ export function summarizeColumnParams(
       }
       return parts.join(' · ');
     }
+    case 'array_map': {
+      const elem = params?.element_rule;
+      const parts: string[] = [elem ? formatColumnActionLabel(elem.action) : 'Configure element'];
+      if (params?.preserve_null_elements === false) {
+        parts.push('transform nulls');
+      }
+      if (params?.on_element_error && params.on_element_error !== 'null') {
+        parts.push(`on error: ${params.on_element_error}`);
+      }
+      return parts.join(' · ');
+    }
     case 'keep':
     case 'drop':
     case 'null':
@@ -2877,6 +3024,17 @@ const TRANSFORM_PARAM_DIFF_FORMATTERS: TransformParamDiffFormatterMap = {
   grid_size_km: (value) => `grid_size_km=${value}`,
   min_cell_count: (value) => `min_cell_count=${value}`,
   percent_true: (value) => `percent_true=${value}`,
+  element_rule: (value) => {
+    const details: string[] = [];
+    const trimmedKey = value.key_name?.trim();
+    if (trimmedKey) details.push(`key=${trimmedKey}`);
+    details.push(...formatTransformParamsForDiff(value.transform_params));
+    return details.length > 0
+      ? `element_rule=${value.action}(${details.join(', ')})`
+      : `element_rule=${value.action}`;
+  },
+  preserve_null_elements: (value) => `preserve_null_elements=${value}`,
+  on_element_error: (value) => `on_element_error=${value}`,
 };
 
 const TRANSFORM_PARAM_DIFF_FORMATTER_KEYS = Object.keys(TRANSFORM_PARAM_DIFF_FORMATTERS) as Array<

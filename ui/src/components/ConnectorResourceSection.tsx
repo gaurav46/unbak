@@ -41,6 +41,7 @@ export interface ConnectorResourceItem {
   config: unknown;
   secret_id?: string | null;
   ssh_tunnel_secret_id?: string | null;
+  worker_zone?: string | null;
   is_sample?: boolean;
 }
 
@@ -358,6 +359,21 @@ function ConnectorResourceRow<
                   SSH Tunnel Secret:{' '}
                   <span className="font-mono">
                     {formatSecretLabel(item.ssh_tunnel_secret_id, keysById)}
+                  </span>
+                </div>
+              )}
+              {item.worker_zone && (
+                <div
+                  data-testid={`${idPrefix}-item-zone-${item.id}`}
+                  className={`${
+                    item.secret_id || tlsClientSecretId || item.ssh_tunnel_secret_id
+                      ? 'mt-0.5'
+                      : 'mt-1'
+                  } text-xs text-slate-500`}
+                >
+                  Worker Zone:{' '}
+                  <span className="inline-flex items-center rounded border border-slate-200 bg-surface-container-low px-1.5 py-0.5 font-mono text-[11px] font-medium text-on-surface">
+                    {item.worker_zone}
                   </span>
                 </div>
               )}
