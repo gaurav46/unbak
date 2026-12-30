@@ -87,18 +87,26 @@ unbak {{ .Chart.AppVersion }} has been deployed to namespace "{{ .Release.Namesp
      only when unset, and fails closed at startup if configured and unreadable or invalid),
      UNBAK_PUBLIC_URL (fallback public console origin for transactional email links when
      --public-url is omitted; blank values are treated as unset and malformed values fail closed),
-     and UNBAK_METRICS_BIND (fallback socket address for the dedicated Prometheus /metrics listener
-     when --metrics-bind is omitted). On startup, unbak-server logs WARN messages for ephemeral
-     InMemoryStore and whenever DATABASE_URL or UNBAK_DB_MAX_CONNECTIONS is set and ignored.
-     unbak-worker reads RUST_LOG (defaults to unbak_worker=info,warn when unset), UNBAK_KEK_FILE
-     (fallback when --kek-file is omitted, used to unwrap KEK-protected credentials during worker-side
-     probes), UNBAK_WORKER_MAX_MEMORY_LIMIT_BYTES (fallback when --max-memory-limit-bytes is
-     omitted; blank values are treated as unset, while non-UTF-8, unparseable, or out-of-range
-     values fail closed at startup), and UNBAK_METRICS_BIND (fallback socket address for the
-     dedicated worker Prometheus /metrics listener when --metrics-bind is omitted). Every other
-     injected variable (DATABASE_URL, other UNBAK_* incl. UNBAK_METRICS_ENABLED, and
-     OTEL_EXPORTER_OTLP_ENDPOINT; UNBAK_WORKER_ID is only substituted by Kubernetes into
-     --worker-id) is ignored.
+     UNBAK_METRICS_BIND (fallback socket address for the dedicated Prometheus /metrics listener
+     when --metrics-bind is omitted), UNBAK_OIDC_* (OIDC SSO configuration, plus legacy
+     UNBAK_COOKIE_SECURE / UNBAK_SESSION_TTL_HOURS fallbacks), and UNBAK_SIGNUP_*
+     (UNBAK_SIGNUP_ENABLED, UNBAK_SIGNUP_ALLOWED_EMAIL_DOMAINS, and UNBAK_SIGNUP_DEFAULT_ROLE
+     fallbacks when --signup-* flags are omitted). On startup, unbak-server logs WARN messages for
+     ephemeral InMemoryStore and whenever DATABASE_URL or UNBAK_DB_MAX_CONNECTIONS is set and
+     ignored. unbak-worker reads RUST_LOG (defaults to unbak_worker=info,warn when unset),
+     UNBAK_KEK_FILE (fallback when --kek-file is omitted, used to unwrap KEK-protected credentials
+     during worker-side probes), UNBAK_WORKER_MAX_MEMORY_LIMIT_BYTES (fallback when
+     --max-memory-limit-bytes is omitted; blank values are treated as unset, while non-UTF-8,
+     unparseable, or out-of-range values fail closed at startup), and UNBAK_METRICS_BIND (fallback
+     socket address for the dedicated worker Prometheus /metrics listener when --metrics-bind is
+     omitted). Both unbak-server and unbak-worker also load optional external secret store backends
+     via ExternalSecretStoreRegistry::from_env() using UNBAK_AWS_SECRETS_*, UNBAK_GCP_SECRETS_*,
+     UNBAK_AZURE_KEYVAULT_*, and UNBAK_VAULT_*. The remaining injected variables (DATABASE_URL,
+     UNBAK_LISTEN_ADDR, UNBAK_SERVER_URL, UNBAK_WORKER_PASSWORD_FILE, UNBAK_WORKER_TOKEN_FILE,
+     UNBAK_BYTE_BUDGET_BYTES, UNBAK_DB_*, UNBAK_ICEBERG_*, UNBAK_RUN_MIGRATIONS,
+     UNBAK_SAMPLE_RETENTION_DAYS, UNBAK_METRICS_ENABLED, UNBAK_LOG_FORMAT, UNBAK_SCRATCH_DIR,
+     UNBAK_OBJECT_STORE_*, and OTEL_EXPORTER_OTLP_ENDPOINT; UNBAK_WORKER_ID is only substituted by
+     Kubernetes into --worker-id) are ignored.
    - Shutdown signals: unbak-server handles only SIGINT (ctrl_c()), so server pods wait until
      terminationGracePeriodSeconds before SIGKILL on Kubernetes SIGTERM. unbak-worker handles both
      SIGINT and Unix SIGTERM for graceful shutdown.
@@ -133,6 +141,6 @@ unbak {{ .Chart.AppVersion }} has been deployed to namespace "{{ .Release.Namesp
 {{- if not .Values.oidc.enabled }}
 
 6. Authentication: OIDC is disabled (`oidc.enabled=false`). Configure `oidc.*` with your identity provider
-   and group-to-role mappings before exposing unbak to production users (note: UNBAK_OIDC_* is ignored
-   until the OIDC milestone ships).
+   and group-to-role mappings before exposing unbak to production users (unbak-server reads `UNBAK_OIDC_*`
+   when `oidc.enabled` is true).
 {{- end }}
