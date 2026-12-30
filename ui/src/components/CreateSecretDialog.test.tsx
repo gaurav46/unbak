@@ -179,6 +179,89 @@ describe('CreateSecretDialog active KEK discovery and secret preservation', () =
     ).toBeInTheDocument();
   });
 
+  it('links #secret-kek-id to #secret-kek-id-hint via aria-describedby across loading, loaded, empty, and error states', async () => {
+    const user = userEvent.setup();
+    let resolveMetadata: ((response: Response) => void) | null = null;
+    let requestCount = 0;
+
+    server.use(
+      http.get(`${API_BASE}/keys/metadata`, () => {
+        requestCount += 1;
+        if (requestCount === 1) {
+          return new Promise<Response>((resolve) => {
+            resolveMetadata = resolve;
+          });
+        }
+        if (requestCount === 2) {
+          return HttpResponse.json({ active_kek_id: '' });
+        }
+        return HttpResponse.json(
+          { error: { code: 'kms_unavailable', message: 'KMS timeout' } },
+          { status: 503 },
+        );
+      }),
+    );
+
+    const firstRender = render(<CreateSecretHarness defaultPurpose="tokenization" />);
+    await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
+
+    const dialog = screen.getByRole('dialog');
+    const kekInput = within(dialog).getByLabelText(/kek id/i);
+    expect(kekInput).toHaveAttribute('id', 'secret-kek-id');
+    expect(kekInput).toHaveAttribute('aria-describedby', 'secret-kek-id-hint');
+
+    // Loading state
+    expect(dialog.querySelectorAll('#secret-kek-id-hint')).toHaveLength(1);
+    expect(dialog.querySelector('#secret-kek-id-hint')).toHaveTextContent(
+      /loading server active kek… leave blank to use the server active kek\./i,
+    );
+
+    // Loaded state with active KEK
+    act(() => {
+      resolveMetadata?.(HttpResponse.json({ active_kek_id: 'dev-kek-01' }));
+    });
+    await waitFor(() => {
+      expect(dialog.querySelector('#secret-kek-id-hint')).toHaveTextContent(
+        /server active kek: dev-kek-01\. leave blank to use the active kek\./i,
+      );
+    });
+    expect(dialog.querySelectorAll('#secret-kek-id-hint')).toHaveLength(1);
+    firstRender.unmount();
+
+    // Empty active KEK state
+    const emptyRender = render(<CreateSecretHarness defaultPurpose="tokenization" />);
+    await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
+    const emptyDialog = screen.getByRole('dialog');
+    expect(within(emptyDialog).getByLabelText(/kek id/i)).toHaveAttribute(
+      'aria-describedby',
+      'secret-kek-id-hint',
+    );
+    await waitFor(() => {
+      expect(emptyDialog.querySelector('#secret-kek-id-hint')).toHaveTextContent(
+        /^leave blank to use the server active kek\.$/i,
+      );
+    });
+    expect(emptyDialog.querySelectorAll('#secret-kek-id-hint')).toHaveLength(1);
+    emptyRender.unmount();
+
+    // Error state
+    render(<CreateSecretHarness defaultPurpose="tokenization" />);
+    await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
+    const errorDialog = screen.getByRole('dialog');
+    expect(within(errorDialog).getByLabelText(/kek id/i)).toHaveAttribute(
+      'aria-describedby',
+      'secret-kek-id-hint',
+    );
+    await waitFor(() => {
+      const hintEl = errorDialog.querySelector('#secret-kek-id-hint');
+      expect(hintEl).not.toBeNull();
+      expect(hintEl).toHaveTextContent(/could not load server active kek metadata/i);
+      expect(hintEl).toHaveTextContent(/kms timeout/i);
+    });
+    expect(errorDialog.querySelectorAll('#secret-kek-id-hint')).toHaveLength(1);
+    expect(within(errorDialog).getByRole('status')).not.toHaveAttribute('id');
+  });
+
   it('sends kek_id: null when KEK ID is cleared or metadata is unavailable', async () => {
     const user = userEvent.setup();
     const capturedBodies: Array<Record<string, unknown>> = [];

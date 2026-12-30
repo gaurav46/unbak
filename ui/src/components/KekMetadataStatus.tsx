@@ -6,6 +6,7 @@ import { LiveStatusRegion } from './LiveStatusRegion';
 import { useModalFocusContext } from './ModalDialog';
 
 interface KekMetadataStatusBaseProps {
+  id?: string;
   activeKekId: string;
   isLoading: boolean;
   isError: boolean;
@@ -28,11 +29,13 @@ interface CreateKekMetadataStatusProps extends KekMetadataStatusBaseProps {
 type KekMetadataStatusProps = RotateKekMetadataStatusProps | CreateKekMetadataStatusProps;
 
 function KekErrorAlert({
+  descriptionId,
   error,
   isFetching,
   onRetry,
   guidance,
 }: {
+  descriptionId?: string;
   error: unknown;
   isFetching: boolean;
   onRetry: () => void;
@@ -62,7 +65,7 @@ function KekErrorAlert({
           className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-700"
           aria-hidden="true"
         />
-        <p className="min-w-0 leading-relaxed">
+        <p id={descriptionId} className="min-w-0 leading-relaxed">
           Could not load server active KEK metadata
           {detail ? ` (${detail})` : ''}. {guidance}
         </p>
@@ -87,7 +90,7 @@ function KekErrorAlert({
  * manual KEK ID entry, keeping a persistent `LiveStatusRegion` mounted across state transitions.
  */
 export function KekMetadataStatus(props: KekMetadataStatusProps) {
-  const { activeKekId, isLoading, isError, isFetching, error, onRetry } = props;
+  const { id, activeKekId, isLoading, isError, isFetching, error, onRetry } = props;
 
   if (props.variant === 'create') {
     const createStatusMessage = isError
@@ -101,6 +104,7 @@ export function KekMetadataStatus(props: KekMetadataStatusProps) {
     return (
       <>
         <LiveStatusRegion
+          id={!isError ? id : undefined}
           message={createStatusMessage}
           tone="info"
           variant="inline"
@@ -110,6 +114,7 @@ export function KekMetadataStatus(props: KekMetadataStatusProps) {
         {isError && (
           <div className="mt-2">
             <KekErrorAlert
+              descriptionId={id}
               error={error}
               isFetching={isFetching}
               onRetry={onRetry}
@@ -135,6 +140,7 @@ export function KekMetadataStatus(props: KekMetadataStatusProps) {
   return (
     <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs">
       <LiveStatusRegion
+        id={!isError ? id : undefined}
         message={rotateStatusMessage}
         tone="info"
         variant="inline"
@@ -191,6 +197,7 @@ export function KekMetadataStatus(props: KekMetadataStatusProps) {
 
         {isError && (
           <KekErrorAlert
+            descriptionId={id}
             error={error}
             isFetching={isFetching}
             onRetry={onRetry}

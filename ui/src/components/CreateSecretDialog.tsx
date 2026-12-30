@@ -650,21 +650,23 @@ export function CreateSecretDialog({
         </div>
       ) : (
         <div>
-          <label htmlFor="secret-kek-id" className="block text-xs font-medium text-slate-700">
-            KEK ID
-          </label>
-          <TextInput
-            id="secret-kek-id"
-            type="text"
-            value={displayedKekId}
-            onChange={(e) => {
-              setKekIdTouched(true);
-              setKekId(e.target.value);
-            }}
-            placeholder={activeKekId || 'Server active KEK'}
-            className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-          />
+          <FormField id="secret-kek-id" label="KEK ID" extraDescribedBy="secret-kek-id-hint">
+            {(controlProps) => (
+              <TextInput
+                {...controlProps}
+                type="text"
+                value={displayedKekId}
+                onChange={(e) => {
+                  setKekIdTouched(true);
+                  setKekId(e.target.value);
+                }}
+                placeholder={activeKekId || 'Server active KEK'}
+                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+              />
+            )}
+          </FormField>
           <KekMetadataStatus
+            id="secret-kek-id-hint"
             variant="create"
             activeKekId={activeKekId}
             isLoading={keyMetadata.isLoading}
