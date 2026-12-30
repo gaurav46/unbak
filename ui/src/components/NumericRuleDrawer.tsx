@@ -12,18 +12,18 @@ import type {
   PolicyVirtualForeignKey,
 } from '../api/types';
 import { validateAlgebraicExpression, validateCrossTableSumConfig } from '../lib/algebraicParser';
-import { ActionButton, OutlinedButton, SoftDisabledButton } from './FormControls';
 import {
   buildNumericTransformParams,
   buildParentCatalogColumnsMap,
   discoverParentJoinOptions,
   formatNumericTableKey,
   getChildNumericColumns,
-  NumericRuleEditorSection,
   resolveEffectiveChildColumn,
   type NumericRuleDraftValues,
   type NumericRuleMode,
-} from './NumericRuleEditorSection';
+} from '../lib/numericRuleHelpers';
+import { ActionButton, OutlinedButton, SoftDisabledButton } from './FormControls';
+import { NumericRuleEditorSection } from './NumericRuleEditorSection';
 import { ScrollableRegion } from './ScrollableRegion';
 import { SlideOverDrawer } from './SlideOverDrawer';
 import { Tabs, type TabItem } from './Tabs';
