@@ -140,6 +140,8 @@ export function WorkerZoneSelector({
 
       <div
         role="status"
+        aria-live="polite"
+        aria-atomic="true"
         data-testid={showZeroOnlineWarning ? `${testIdPrefix}-zero-online-warning` : undefined}
         className={
           showZeroOnlineWarning
