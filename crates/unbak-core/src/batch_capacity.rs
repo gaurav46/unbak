@@ -15,7 +15,11 @@ pub const INITIAL_VARLEN_BYTES_PER_ROW: usize = 64;
 pub const fn is_varlen_logical(logical: &LogicalType) -> bool {
     matches!(
         logical,
-        LogicalType::Utf8 | LogicalType::LargeUtf8 | LogicalType::Binary | LogicalType::LargeBinary
+        LogicalType::Utf8
+            | LogicalType::LargeUtf8
+            | LogicalType::Binary
+            | LogicalType::LargeBinary
+            | LogicalType::List(_)
     )
 }
 
@@ -26,14 +30,15 @@ pub const fn is_varlen_logical(logical: &LogicalType) -> bool {
 /// non-positive length, this returns `0`.
 #[must_use]
 pub fn fixed_row_bytes(logical: &LogicalType) -> usize {
-    match *logical {
+    match logical {
         LogicalType::Boolean | LogicalType::Int8 | LogicalType::UInt8 => 1,
         LogicalType::Int16 => 2,
         LogicalType::Int32
         | LogicalType::Float32
         | LogicalType::Date32
         | LogicalType::Utf8
-        | LogicalType::Binary => 4,
+        | LogicalType::Binary
+        | LogicalType::List(_) => 4,
         LogicalType::Int64
         | LogicalType::Float64
         | LogicalType::Time64Nanosecond
@@ -42,7 +47,7 @@ pub fn fixed_row_bytes(logical: &LogicalType) -> usize {
         | LogicalType::LargeUtf8
         | LogicalType::LargeBinary => 8,
         LogicalType::Decimal { .. } | LogicalType::Uuid => 16,
-        LogicalType::FixedSizeBinary(len) => usize::try_from(len).unwrap_or(0),
+        LogicalType::FixedSizeBinary(len) => usize::try_from(*len).unwrap_or(0),
     }
 }
 

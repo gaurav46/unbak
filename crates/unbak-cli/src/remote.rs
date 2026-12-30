@@ -880,6 +880,7 @@ pub async fn run_connections(
                     config,
                     secret_id: c.secret_id,
                     ssh_tunnel_secret_id: c.ssh_tunnel_secret_id,
+                    worker_zone: None,
                 })
                 .await?;
             let human = format!("Created connection {} ({})", item.name, item.id);
@@ -904,6 +905,7 @@ pub async fn run_connections(
                         config,
                         secret_id: u.secret_id.map(Some),
                         ssh_tunnel_secret_id: None,
+                        worker_zone: None,
                     },
                 )
                 .await?;
@@ -958,6 +960,7 @@ pub async fn run_sinks(
                     config,
                     secret_id: c.secret_id,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 })
                 .await?;
             let human = format!("Created sink {} ({})", item.name, item.id);
@@ -983,6 +986,7 @@ pub async fn run_sinks(
                         config,
                         secret_id: None,
                         ssh_tunnel_secret_id: None,
+                        worker_zone: None,
                     },
                 )
                 .await?;
@@ -1089,7 +1093,13 @@ pub async fn run_policies(
                 })?;
                 let definition: PolicyDefinition = serde_json::from_str(&raw)?;
                 let item = client
-                    .create_policy_version(c.policy_id, &CreatePolicyVersionRequest { definition })
+                    .create_policy_version(
+                        c.policy_id,
+                        &CreatePolicyVersionRequest {
+                            definition,
+                            override_patch: None,
+                        },
+                    )
                     .await?;
                 let human = format!(
                     "Created draft policy version v{} for policy {} (state={:?})",
@@ -1176,6 +1186,8 @@ pub async fn run_pipelines(
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
+                    worker_zone: None,
+                    dead_letter_policy: None,
                 })
                 .await?;
             let human = format!("Created pipeline {} ({})", item.name, item.id);

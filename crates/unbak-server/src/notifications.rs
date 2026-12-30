@@ -4096,6 +4096,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -4110,6 +4111,7 @@ mod tests {
                     secret_id: None,
                     object_store_url: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -4153,11 +4155,13 @@ mod tests {
                                 preset_id: None,
                                 comment: None,
                                 fk_override: false,
+                                locked_for_children: false,
                             }],
                             rows: vec![],
                         }],
                         virtual_foreign_keys: Vec::new(),
                     },
+                    override_patch: None,
                 },
             )
             .await
@@ -4203,11 +4207,13 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -4237,11 +4243,13 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -4304,6 +4312,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 }],
                 rows: vec![],
             }],
@@ -4458,6 +4467,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -4471,6 +4481,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -4485,6 +4496,7 @@ mod tests {
                     secret_id: None,
                     object_store_url: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -4512,6 +4524,7 @@ mod tests {
                         policy.id,
                         CreatePolicyVersionRequest {
                             definition: minimal_policy_definition(),
+                            override_patch: None,
                         },
                     )
                     .await
@@ -4567,11 +4580,13 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -4639,6 +4654,7 @@ mod tests {
                     destination_table_prefix: None,
                     include_destination_metadata_columns: None,
                     tag_ids: None,
+                    link_to_parent: false,
                 },
             )
             .await

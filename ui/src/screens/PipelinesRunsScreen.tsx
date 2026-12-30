@@ -2501,6 +2501,22 @@ const PipelineCard = memo(function PipelineCard({
                       <h3 className="font-mono text-sm font-bold text-slate-900 break-all sm:break-normal">
                         {pipe.name}
                       </h3>
+                      {pipe.parent_policy_update_available && (
+                        <span
+                          data-testid={`pipeline-parent-policy-update-${pipe.id}`}
+                          className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800"
+                        >
+                          Parent policy update available
+                        </span>
+                      )}
+                      {pipe.parent_pipeline_id && !pipe.parent_policy_update_available && (
+                        <span
+                          data-testid={`pipeline-linked-badge-${pipe.id}`}
+                          className="inline-flex items-center rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700"
+                        >
+                          Linked to parent
+                        </span>
+                      )}
                       {pipe.pending_freshness_discovery_job_id && (
                         <span
                           data-testid={`pipeline-checking-schema-${pipe.id}`}

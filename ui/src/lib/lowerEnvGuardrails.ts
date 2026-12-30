@@ -233,6 +233,40 @@ export function isLowerEnvActionForbiddenWithParams(
     const minCellCount = transformParams?.min_cell_count ?? 15;
     return minCellCount < 15;
   }
+  if (action === 'array_map') {
+    const onErr = transformParams?.on_element_error ?? 'null';
+    if (isLowerEnvOnElementErrorForbidden(environment, label, onErr)) {
+      return true;
+    }
+    const elem = transformParams?.element_rule;
+    if (elem) {
+      return isLowerEnvActionForbiddenWithParams(
+        environment,
+        label,
+        elem.action,
+        elem.transform_params,
+      );
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns `true` when `on_element_error` is forbidden under `lower-env` guardrails for `label`.
+ */
+export function isLowerEnvOnElementErrorForbidden(
+  environment: PolicyEnvironment,
+  label: ClassificationLabel | null | undefined,
+  fallback: string | null | undefined,
+): boolean {
+  if (environment !== 'lower-env' || !label) return false;
+  const effective = fallback ?? 'null';
+  if (label === 'phi.direct') {
+    return effective === 'keep';
+  }
+  if (label === 'secret' || label === 'free_text_possible_phi') {
+    return effective === 'keep' || effective === 'redact';
+  }
   return false;
 }
 
