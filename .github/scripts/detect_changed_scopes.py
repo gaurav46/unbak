@@ -51,6 +51,7 @@ FULL_FALLBACK_PATHS: frozenset[str] = frozenset(
         ".github/workflows/ci.yml",
         ".github/workflows/codeql.yml",
         ".github/scripts/detect_changed_scopes.py",
+        ".github/scripts/detect_fuzz_targets.py",
     }
 )
 
@@ -69,7 +70,41 @@ _RUST_AND_FUZZ_PREFIXES: tuple[str, ...] = (
     "crates/source-mssql-bak/",
     "crates/source-postgres/",
     "crates/unbak-core/",
+    "crates/unbak-policy/",
     "crates/unbak-types/",
+)
+
+_DOCS_EXACT: frozenset[str] = frozenset(
+    {
+        ".github/CODEOWNERS",
+        ".github/scripts/check_doc_sync.py",
+        ".github/scripts/clap_flags.py",
+        ".github/workflows/ci.yml",
+        "ui/package.json",
+        "ui/src/App.tsx",
+        "ui/src/AuthenticatedWorkspace.tsx",
+        "ui/vite.config.ts",
+        "crates/unbak-core/src/classification.rs",
+        "crates/unbak-server/src/api.rs",
+        "crates/unbak-server/src/main.rs",
+        "crates/unbak-server/src/models.rs",
+        "crates/unbak-server/src/events.rs",
+        "crates/unbak-server/src/store.rs",
+        "crates/unbak-server/src/store_memory.rs",
+        "crates/unbak-worker/src/main.rs",
+        "Cargo.toml",
+        "deploy/docker-compose.yml",
+        "deploy/helm/unbak/values.yaml",
+        "deploy/helm/unbak/templates/NOTES.txt",
+        "rust-toolchain.toml",
+        "docs/api/openapi.json",
+    }
+)
+
+_DOCS_PREFIXES: tuple[str, ...] = (
+    "docs/",
+    "ui/src/screens/",
+    "migrations/",
 )
 
 _WORKFLOWS_EXACT: frozenset[str] = frozenset(
@@ -171,6 +206,8 @@ def classify_paths(
     Returns ``(scopes, is_full_fallback, fallback_path)``.
     """
     normalized = [p for raw in paths if (p := _normalize_path(raw))]
+    if not normalized:
+        return {name: bool(present.get(name, False)) for name in SCOPE_NAMES}, True, None
 
     for path in normalized:
         if path in FULL_FALLBACK_PATHS:
@@ -179,9 +216,12 @@ def classify_paths(
     matched: dict[str, bool] = {name: False for name in SCOPE_NAMES}
 
     for path in normalized:
+        path_matched = False
+
         # Rust and fuzz boundaries (mirroring .githooks/pre-push:L45-L56)
         if path.startswith("fuzz/"):
             matched["fuzz"] = True
+            path_matched = True
         elif (
             path in _RUST_AND_FUZZ_EXACT
             or fnmatch.fnmatchcase(path, "crates/*/Cargo.toml")
@@ -189,48 +229,62 @@ def classify_paths(
         ):
             matched["rust"] = True
             matched["fuzz"] = True
+            path_matched = True
         elif path.startswith(("crates/", "testdata/", "migrations/")) or path.endswith(".rs"):
             matched["rust"] = True
+            path_matched = True
 
         if path.startswith(".github/actions/run-fuzz-target/"):
             matched["fuzz"] = True
+            path_matched = True
 
         # UI boundary (.githooks/pre-push:L57-L61)
         if path.startswith("ui/"):
             matched["ui"] = True
+            path_matched = True
 
-        # Docs boundary
+        # Docs and doc-sync boundary (mirroring .githooks/pre-commit:56-85)
         if (
-            path.startswith("docs/")
+            path in _DOCS_EXACT
+            or path.startswith(_DOCS_PREFIXES)
             or path.endswith(".md")
-            or path == ".github/scripts/check_doc_sync.py"
-            or path.startswith("migrations/")
+            or fnmatch.fnmatchcase(path, "crates/*/Cargo.toml")
         ):
             matched["docs"] = True
+            path_matched = True
 
         # Helm boundary (.githooks/pre-push:L87-L91)
         if path.startswith("deploy/helm/") or path in _HELM_EXACT:
             matched["helm"] = True
+            path_matched = True
 
         # Workflows / policy / release-version / toolchain-sync boundary (.githooks/pre-push:L67-L81)
         if path in _WORKFLOWS_EXACT or path.startswith(_WORKFLOWS_PREFIXES):
             matched["workflows"] = True
+            path_matched = True
 
         # Compose boundary (.githooks/pre-push:L82-L86 + migrations round-trip)
         if path in _COMPOSE_EXACT or path.startswith("migrations/"):
             matched["compose"] = True
+            path_matched = True
 
         # Deploy scripts boundary
         if path.startswith("deploy/dev/"):
             matched["deploy_scripts"] = True
+            path_matched = True
 
         # Containers boundary (Dockerfile / .dockerignore / Rust workspace changes)
         if path in {"Dockerfile", ".dockerignore"}:
             matched["containers"] = True
+            path_matched = True
 
         # CodeQL Actions boundary
         if path.startswith((".github/workflows/", ".github/actions/")):
             matched["actions"] = True
+            path_matched = True
+
+        if not path_matched:
+            return {name: bool(present.get(name, False)) for name in SCOPE_NAMES}, True, path
 
     if matched["rust"]:
         matched["containers"] = True
@@ -249,6 +303,8 @@ def get_changed_paths_from_git(
     env: Mapping[str, str] | None = None,
 ) -> list[str]:
     """Run ``git diff --name-only "$BASE_SHA...$HEAD_SHA"`` with SHA-256 enabled."""
+    if base_sha.startswith("-") or head_sha.startswith("-"):
+        raise ValueError("base_sha and head_sha must not start with '-'")
     git_env = dict(os.environ if env is None else env)
     git_env.setdefault("GIT_DEFAULT_HASH", "sha256")
     proc = subprocess.run(
@@ -260,6 +316,7 @@ def get_changed_paths_from_git(
             "--name-only",
             "--no-renames",
             f"{base_sha}...{head_sha}",
+            "--",
         ],
         cwd=root,
         env=git_env,
@@ -305,10 +362,15 @@ def detect_scopes(
             mode="fallback",
             reason="Missing BASE_SHA or HEAD_SHA on pull_request; falling back to all present scopes.",
         )
+    if clean_base.startswith("-") or clean_head.startswith("-"):
+        return _all_present(
+            mode="fallback",
+            reason="Invalid BASE_SHA or HEAD_SHA starting with '-'; falling back to all present scopes.",
+        )
 
     try:
         changed_paths = get_changed_paths_from_git(root, clean_base, clean_head, env=env)
-    except (OSError, RuntimeError) as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         return _all_present(
             mode="fallback",
             reason=f"Unable to compute git diff ({exc}); falling back to all present scopes.",
@@ -316,14 +378,26 @@ def detect_scopes(
 
     scopes, is_fallback, fallback_path = classify_paths(changed_paths, present)
     if is_fallback:
+        if fallback_path in FULL_FALLBACK_PATHS:
+            reason = (
+                f"Shared workflow/classifier file '{fallback_path}' changed; "
+                "enabling all present scopes."
+            )
+        elif fallback_path is not None:
+            reason = (
+                f"Unmatched path '{fallback_path}' changed; "
+                "falling back conservatively to all present scopes."
+            )
+        else:
+            reason = (
+                "No changed paths returned by git diff; "
+                "falling back conservatively to all present scopes."
+            )
         return ScopeResult(
             scopes=scopes,
             fuzz_targets=discovered_fuzz_targets if scopes["fuzz"] else [],
             mode="fallback",
-            reason=(
-                f"Shared workflow/classifier file '{fallback_path}' changed; "
-                "enabling all present scopes."
-            ),
+            reason=reason,
         )
 
     return ScopeResult(

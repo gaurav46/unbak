@@ -30,6 +30,7 @@ jobs:
     outputs:
       actions: ${{ steps.d.outputs.actions }}
       rust: ${{ steps.d.outputs.rust }}
+      fuzz: ${{ steps.d.outputs.fuzz }}
       ui: ${{ steps.d.outputs.ui }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -67,7 +68,7 @@ jobs:
   rust:
     name: Analyze Rust
     needs: detect
-    if: needs.detect.outputs.rust == 'true'
+    if: needs.detect.outputs.rust == 'true' || needs.detect.outputs.fuzz == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:

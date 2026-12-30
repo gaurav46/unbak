@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -20,6 +21,7 @@ REPO_ROOT = SCRIPT_DIR.parents[1]
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import check_doc_sync  # noqa: E402
 import detect_changed_scopes  # noqa: E402
 
 
@@ -29,7 +31,7 @@ ALL_PRESENT: dict[str, bool] = {name: True for name in detect_changed_scopes.SCO
 class ClassifyPathsTest(unittest.TestCase):
     def test_ui_only_pr_enables_only_ui(self) -> None:
         scopes, is_fallback, fallback_path = detect_changed_scopes.classify_paths(
-            ["ui/src/App.tsx", "ui/src/components/Button.tsx", "ui/e2e/smoke.spec.ts"],
+            ["ui/src/components/Button.tsx", "ui/e2e/smoke.spec.ts"],
             ALL_PRESENT,
         )
         self.assertFalse(is_fallback)
@@ -39,7 +41,7 @@ class ClassifyPathsTest(unittest.TestCase):
             {"ui"},
         )
 
-    def test_ui_manifest_change_enables_ui_and_workflows(self) -> None:
+    def test_ui_manifest_change_enables_ui_docs_and_workflows(self) -> None:
         scopes, is_fallback, _ = detect_changed_scopes.classify_paths(
             ["ui/package.json", "ui/package-lock.json"],
             ALL_PRESENT,
@@ -47,7 +49,7 @@ class ClassifyPathsTest(unittest.TestCase):
         self.assertFalse(is_fallback)
         self.assertEqual(
             {k for k, v in scopes.items() if v},
-            {"ui", "workflows"},
+            {"ui", "docs", "workflows"},
         )
 
     def test_rust_only_pr_skips_ui_fuzz_docs_and_actions(self) -> None:
@@ -61,18 +63,71 @@ class ClassifyPathsTest(unittest.TestCase):
             {"rust", "containers"},
         )
 
-    def test_rust_fuzz_dependency_crate_enables_rust_fuzz_and_containers(self) -> None:
-        scopes, is_fallback, _ = detect_changed_scopes.classify_paths(
-            ["crates/source-mssql-bak/src/lib.rs"],
-            ALL_PRESENT,
-        )
-        self.assertFalse(is_fallback)
-        self.assertEqual(
-            {k for k, v in scopes.items() if v},
-            {"rust", "fuzz", "containers"},
+    def test_rust_fuzz_dependency_crates_enable_rust_fuzz_and_containers(self) -> None:
+        for path in (
+            "crates/source-mssql-bak/src/lib.rs",
+            "crates/source-postgres/src/lib.rs",
+            "crates/unbak-core/src/lib.rs",
+            "crates/unbak-policy/src/lib.rs",
+            "crates/unbak-types/src/lib.rs",
+        ):
+            with self.subTest(path=path):
+                scopes, is_fallback, _ = detect_changed_scopes.classify_paths(
+                    [path],
+                    ALL_PRESENT,
+                )
+                self.assertFalse(is_fallback)
+                self.assertEqual(
+                    {k for k, v in scopes.items() if v},
+                    {"rust", "fuzz", "containers"},
+                )
+
+    def test_fuzz_prefixes_cover_full_transitive_local_crate_closure(self) -> None:
+        workspace_toml = tomllib.loads((REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+        workspace_deps = workspace_toml.get("workspace", {}).get("dependencies", {})
+        local_crate_paths: dict[str, Path] = {}
+        for name, spec in workspace_deps.items():
+            if isinstance(spec, dict) and isinstance(spec.get("path"), str):
+                candidate = (REPO_ROOT / spec["path"]).resolve()
+                if candidate.is_dir():
+                    local_crate_paths[name] = candidate
+
+        fuzz_toml = tomllib.loads((REPO_ROOT / "fuzz" / "Cargo.toml").read_text(encoding="utf-8"))
+        queue: list[Path] = []
+        visited: set[Path] = set()
+        for spec in fuzz_toml.get("dependencies", {}).values():
+            if isinstance(spec, dict) and isinstance(spec.get("path"), str):
+                dep_dir = (REPO_ROOT / "fuzz" / spec["path"]).resolve()
+                if dep_dir.is_dir():
+                    queue.append(dep_dir)
+
+        while queue:
+            crate_dir = queue.pop()
+            if crate_dir in visited:
+                continue
+            visited.add(crate_dir)
+            manifest = tomllib.loads((crate_dir / "Cargo.toml").read_text(encoding="utf-8"))
+            for dep_name, spec in manifest.get("dependencies", {}).items():
+                if isinstance(spec, dict) and isinstance(spec.get("path"), str):
+                    dep_dir = (crate_dir / spec["path"]).resolve()
+                    if dep_dir.is_dir():
+                        queue.append(dep_dir)
+                elif dep_name in local_crate_paths:
+                    queue.append(local_crate_paths[dep_name])
+
+        expected_prefixes = {
+            f"{crate_dir.relative_to(REPO_ROOT).as_posix()}/" for crate_dir in visited
+        }
+        self.assertIn("crates/unbak-policy/", expected_prefixes)
+        self.assertTrue(
+            expected_prefixes.issubset(set(detect_changed_scopes._RUST_AND_FUZZ_PREFIXES)),
+            msg=(
+                f"_RUST_AND_FUZZ_PREFIXES is missing transitive fuzz deps: "
+                f"{sorted(expected_prefixes - set(detect_changed_scopes._RUST_AND_FUZZ_PREFIXES))}"
+            ),
         )
 
-    def test_server_main_enables_rust_containers_and_helm(self) -> None:
+    def test_server_main_enables_rust_containers_helm_and_docs(self) -> None:
         scopes, is_fallback, _ = detect_changed_scopes.classify_paths(
             ["crates/unbak-server/src/main.rs"],
             ALL_PRESENT,
@@ -80,8 +135,62 @@ class ClassifyPathsTest(unittest.TestCase):
         self.assertFalse(is_fallback)
         self.assertEqual(
             {k for k, v in scopes.items() if v},
-            {"rust", "containers", "helm"},
+            {"rust", "containers", "helm", "docs"},
         )
+
+    def test_doc_sync_non_markdown_watched_inputs_enable_docs(self) -> None:
+        watched_inputs = (
+            ".github/CODEOWNERS",
+            "ui/src/App.tsx",
+            "ui/src/AuthenticatedWorkspace.tsx",
+            "ui/src/screens/SecurityAuditScreen.tsx",
+            "ui/vite.config.ts",
+            "ui/package.json",
+            "Cargo.toml",
+            "crates/unbak-server/Cargo.toml",
+            "crates/unbak-core/src/classification.rs",
+            "crates/unbak-server/src/api.rs",
+            "crates/unbak-server/src/models.rs",
+            "crates/unbak-server/src/events.rs",
+            "crates/unbak-server/src/store.rs",
+            "crates/unbak-server/src/store_memory.rs",
+            "crates/unbak-worker/src/main.rs",
+            "deploy/docker-compose.yml",
+            "deploy/helm/unbak/values.yaml",
+            "deploy/helm/unbak/templates/NOTES.txt",
+            "rust-toolchain.toml",
+            "docs/api/openapi.json",
+        )
+        for path in watched_inputs:
+            with self.subTest(path=path):
+                scopes, is_fallback, _ = detect_changed_scopes.classify_paths([path], ALL_PRESENT)
+                self.assertFalse(is_fallback)
+                self.assertTrue(scopes["docs"], msg=f"expected docs=True for {path}")
+
+    def test_docs_scope_covers_every_input_discovered_by_check_doc_sync(self) -> None:
+        read_paths: set[str] = set()
+        orig_read_text = Path.read_text
+
+        def traced_read_text(path_obj: Path, *args: object, **kwargs: object) -> str:
+            try:
+                rel = path_obj.resolve().relative_to(REPO_ROOT).as_posix()
+                read_paths.add(rel)
+            except ValueError:
+                pass
+            return orig_read_text(path_obj, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", traced_read_text):
+            _, errors = check_doc_sync.check_repo(REPO_ROOT)
+
+        self.assertEqual(errors, [])
+        self.assertGreater(len(read_paths), 0)
+        for rel_path in sorted(read_paths):
+            with self.subTest(path=rel_path):
+                scopes, _, _ = detect_changed_scopes.classify_paths([rel_path], ALL_PRESENT)
+                self.assertTrue(
+                    scopes["docs"],
+                    msg=f"check_doc_sync.py reads {rel_path}, but classify_paths did not enable docs",
+                )
 
     def test_fuzz_only_pr_enables_only_fuzz(self) -> None:
         scopes, is_fallback, _ = detect_changed_scopes.classify_paths(
@@ -107,14 +216,21 @@ class ClassifyPathsTest(unittest.TestCase):
 
     def test_helm_compose_deploy_scripts_and_workflows_scopes(self) -> None:
         helm_scopes, _, _ = detect_changed_scopes.classify_paths(
-            ["deploy/helm/unbak/values.yaml"], ALL_PRESENT
+            ["deploy/helm/unbak/templates/deployment.yaml"], ALL_PRESENT
         )
         self.assertEqual({k for k, v in helm_scopes.items() if v}, {"helm"})
+
+        helm_values_scopes, _, _ = detect_changed_scopes.classify_paths(
+            ["deploy/helm/unbak/values.yaml"], ALL_PRESENT
+        )
+        self.assertEqual({k for k, v in helm_values_scopes.items() if v}, {"helm", "docs"})
 
         compose_scopes, _, _ = detect_changed_scopes.classify_paths(
             ["deploy/docker-compose.yml"], ALL_PRESENT
         )
-        self.assertEqual({k for k, v in compose_scopes.items() if v}, {"compose", "workflows"})
+        self.assertEqual(
+            {k for k, v in compose_scopes.items() if v}, {"compose", "docs", "workflows"}
+        )
 
         deploy_scopes, _, _ = detect_changed_scopes.classify_paths(
             ["deploy/dev/bootstrap.py"], ALL_PRESENT
@@ -131,14 +247,30 @@ class ClassifyPathsTest(unittest.TestCase):
             ".github/workflows/ci.yml",
             ".github/workflows/codeql.yml",
             ".github/scripts/detect_changed_scopes.py",
+            ".github/scripts/detect_fuzz_targets.py",
         ):
             with self.subTest(path=trigger_path):
                 scopes, is_fallback, fallback_path = detect_changed_scopes.classify_paths(
-                    ["ui/src/App.tsx", trigger_path],
+                    ["ui/src/components/Button.tsx", trigger_path],
                     ALL_PRESENT,
                 )
                 self.assertTrue(is_fallback)
                 self.assertEqual(fallback_path, trigger_path)
+                self.assertEqual(scopes, ALL_PRESENT)
+
+    def test_unmatched_or_empty_paths_fail_closed_to_all_present(self) -> None:
+        for paths, expected_trigger in (
+            ([".editorconfig"], ".editorconfig"),
+            (["ui/src/components/Button.tsx", "tools/new_tool.py"], "tools/new_tool.py"),
+            (["LICENSE"], "LICENSE"),
+            ([], None),
+        ):
+            with self.subTest(paths=paths):
+                scopes, is_fallback, fallback_path = detect_changed_scopes.classify_paths(
+                    paths, ALL_PRESENT
+                )
+                self.assertTrue(is_fallback)
+                self.assertEqual(fallback_path, expected_trigger)
                 self.assertEqual(scopes, ALL_PRESENT)
 
     def test_scopes_are_bounded_by_present_manifests(self) -> None:
@@ -190,6 +322,31 @@ class DetectScopesEventsAndFallbackTest(unittest.TestCase):
                 self.assertEqual(result.scopes, ALL_PRESENT)
                 self.assertGreater(len(result.fuzz_targets), 0)
 
+    def test_pr_leading_dash_sha_is_rejected_and_falls_back(self) -> None:
+        for base_sha, head_sha in (
+            ("--output=/tmp/x", "a" * 64),
+            ("a" * 64, "-M"),
+            ("-flag", "-other"),
+        ):
+            with self.subTest(base_sha=base_sha, head_sha=head_sha):
+                with mock.patch.object(subprocess, "run") as run_mock:
+                    with self.assertRaises(ValueError):
+                        detect_changed_scopes.get_changed_paths_from_git(
+                            REPO_ROOT, base_sha, head_sha
+                        )
+                    run_mock.assert_not_called()
+
+                    result = detect_changed_scopes.detect_scopes(
+                        REPO_ROOT,
+                        event_name="pull_request",
+                        base_sha=base_sha,
+                        head_sha=head_sha,
+                    )
+                    run_mock.assert_not_called()
+                self.assertEqual(result.mode, "fallback")
+                self.assertEqual(result.scopes, ALL_PRESENT)
+                self.assertGreater(len(result.fuzz_targets), 0)
+
     def test_pr_git_error_falls_back_to_all_present(self) -> None:
         with mock.patch.object(
             detect_changed_scopes,
@@ -232,14 +389,18 @@ class DetectScopesEventsAndFallbackTest(unittest.TestCase):
             (root / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
             (root / "ui").mkdir()
             (root / "ui" / "package.json").write_text('{"name":"ui"}\n', encoding="utf-8")
-            (root / "ui" / "src").mkdir()
-            (root / "ui" / "src" / "App.tsx").write_text("export const x = 1;\n", encoding="utf-8")
+            (root / "ui" / "src" / "components").mkdir(parents=True)
+            (root / "ui" / "src" / "components" / "Button.tsx").write_text(
+                "export const x = 1;\n", encoding="utf-8"
+            )
             run_git("add", ".")
             run_git("commit", "-m", "initial")
             base_sha = run_git("rev-parse", "HEAD")
             self.assertEqual(len(base_sha), 64)
 
-            (root / "ui" / "src" / "App.tsx").write_text("export const x = 2;\n", encoding="utf-8")
+            (root / "ui" / "src" / "components" / "Button.tsx").write_text(
+                "export const x = 2;\n", encoding="utf-8"
+            )
             run_git("add", ".")
             run_git("commit", "-m", "ui change")
             head_sha = run_git("rev-parse", "HEAD")
@@ -295,9 +456,17 @@ class WorkflowWiringContractTest(unittest.TestCase):
         self.assertIn('if [ "$RUST_ENABLED" != "true" ]', runner_step["run"])
         self.assertIn("python3 .github/scripts/select_runner.py", runner_step["run"])
 
-        # Worker job ID 'rust' stays intact for check_toolchain_sync.py and test_select_runner.py.
+        # Worker job ID 'rust' stays intact for check_toolchain_sync.py and test_select_runner.py,
+        # and runs check_ignored_tests.py so Rust-only PRs cannot bypass test/benchmark hygiene.
         self.assertEqual(jobs["rust"]["name"], "Rust · build and test")
         self.assertEqual(jobs["rust"]["if"], "needs.detect.outputs.rust == 'true'")
+        rust_runs = [
+            step.get("run", "") for step in jobs["rust"]["steps"] if isinstance(step, dict)
+        ]
+        self.assertTrue(
+            any("python3 .github/scripts/check_ignored_tests.py" in r for r in rust_runs),
+            msg="jobs.rust must run check_ignored_tests.py",
+        )
 
         # Required check pass-through aggregators.
         expected_gates = {
@@ -347,10 +516,14 @@ class WorkflowWiringContractTest(unittest.TestCase):
         self.assertIn("python3 .github/scripts/detect_changed_scopes.py", detect_step["run"])
         self.assertEqual(detect["outputs"]["actions"], "${{ steps.d.outputs.actions }}")
         self.assertEqual(detect["outputs"]["rust"], "${{ steps.d.outputs.rust }}")
+        self.assertEqual(detect["outputs"]["fuzz"], "${{ steps.d.outputs.fuzz }}")
         self.assertEqual(detect["outputs"]["ui"], "${{ steps.d.outputs.ui }}")
 
         self.assertEqual(jobs["actions"]["if"], "needs.detect.outputs.actions == 'true'")
-        self.assertEqual(jobs["rust"]["if"], "needs.detect.outputs.rust == 'true'")
+        self.assertEqual(
+            jobs["rust"]["if"],
+            "needs.detect.outputs.rust == 'true' || needs.detect.outputs.fuzz == 'true'",
+        )
         self.assertEqual(jobs["typescript"]["if"], "needs.detect.outputs.ui == 'true'")
 
 

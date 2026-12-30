@@ -126,6 +126,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo check --locked --bin unbak --bin unbak-server --bin unbak-worker
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Check ignored test and benchmark hygiene
+        run: python3 .github/scripts/check_ignored_tests.py
       - name: Check fuzz formatting
         if: needs.detect.outputs.fuzz == 'true'
         run: cargo fmt --manifest-path fuzz/Cargo.toml --all --check
