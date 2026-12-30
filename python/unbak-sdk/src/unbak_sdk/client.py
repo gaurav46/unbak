@@ -163,6 +163,7 @@ class UnbakClient:
             base_url=self.base_url,
             verify=verify,
             timeout=timeout,
+            follow_redirects=False,
             headers={
                 "Authorization": f"Bearer {self._api_token}",
                 "Accept": "application/json",
@@ -191,9 +192,12 @@ class UnbakClient:
         *,
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
+        retryable: bool | None = None,
     ) -> Any:
         safe_params = validate_query_params(params)
-        max_attempts = self.retry_config.max_retries + 1
+        can_retry = method.upper() == "GET" if retryable is None else retryable
+        max_retries = self.retry_config.max_retries if can_retry else 0
+        max_attempts = max_retries + 1
 
         for attempt in range(max_attempts):
             try:
@@ -204,7 +208,7 @@ class UnbakClient:
                     json=json_body,
                 )
             except httpx.HTTPError as exc:
-                if attempt < self.retry_config.max_retries:
+                if attempt < max_retries:
                     self._sleep(self.retry_config.delay_for_attempt(attempt))
                     continue
                 safe_msg = redact_secrets(str(exc), token=self._api_token)
@@ -219,7 +223,7 @@ class UnbakClient:
                 raise _build_api_error(response, method, path, self._api_token)
 
             if 500 <= response.status_code < 600:
-                if attempt < self.retry_config.max_retries:
+                if attempt < max_retries:
                     self._sleep(self.retry_config.delay_for_attempt(attempt))
                     continue
                 raise _build_api_error(response, method, path, self._api_token)
@@ -369,6 +373,7 @@ class AsyncUnbakClient:
             base_url=self.base_url,
             verify=verify,
             timeout=timeout,
+            follow_redirects=False,
             headers={
                 "Authorization": f"Bearer {self._api_token}",
                 "Accept": "application/json",
@@ -400,9 +405,12 @@ class AsyncUnbakClient:
         *,
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
+        retryable: bool | None = None,
     ) -> Any:
         safe_params = validate_query_params(params)
-        max_attempts = self.retry_config.max_retries + 1
+        can_retry = method.upper() == "GET" if retryable is None else retryable
+        max_retries = self.retry_config.max_retries if can_retry else 0
+        max_attempts = max_retries + 1
 
         for attempt in range(max_attempts):
             try:
@@ -413,7 +421,7 @@ class AsyncUnbakClient:
                     json=json_body,
                 )
             except httpx.HTTPError as exc:
-                if attempt < self.retry_config.max_retries:
+                if attempt < max_retries:
                     await self._sleep(self.retry_config.delay_for_attempt(attempt))
                     continue
                 safe_msg = redact_secrets(str(exc), token=self._api_token)
@@ -428,7 +436,7 @@ class AsyncUnbakClient:
                 raise _build_api_error(response, method, path, self._api_token)
 
             if 500 <= response.status_code < 600:
-                if attempt < self.retry_config.max_retries:
+                if attempt < max_retries:
                     await self._sleep(self.retry_config.delay_for_attempt(attempt))
                     continue
                 raise _build_api_error(response, method, path, self._api_token)

@@ -212,6 +212,48 @@ def test_exhausted_5xx_raises_server_error_and_transport_raises_transport_error(
         assert TEST_TOKEN not in str(exc_info.value)
 
 
+def test_start_run_not_retried_on_5xx_or_timeout() -> None:
+    calls_502 = 0
+
+    def handler_502(request: httpx.Request) -> httpx.Response:
+        nonlocal calls_502
+        calls_502 += 1
+        return httpx.Response(502, text="bad gateway")
+
+    with (
+        UnbakClient(
+            "https://unbak.example.com",
+            TEST_TOKEN,
+            retry_config=RetryConfig(max_retries=3, initial_delay=0.0, max_delay=0.0),
+            transport=httpx.MockTransport(handler_502),
+            sleep_fn=lambda _: None,
+        ) as client,
+        pytest.raises(UnbakServerError),
+    ):
+        client.start_run(PIPELINE_ID)
+    assert calls_502 == 1
+
+    calls_timeout = 0
+
+    def handler_timeout(request: httpx.Request) -> httpx.Response:
+        nonlocal calls_timeout
+        calls_timeout += 1
+        raise httpx.ReadTimeout("timed out after request sent")
+
+    with (
+        UnbakClient(
+            "https://unbak.example.com",
+            TEST_TOKEN,
+            retry_config=RetryConfig(max_retries=3, initial_delay=0.0, max_delay=0.0),
+            transport=httpx.MockTransport(handler_timeout),
+            sleep_fn=lambda _: None,
+        ) as client,
+        pytest.raises(UnbakTransportError),
+    ):
+        client.start_run(PIPELINE_ID)
+    assert calls_timeout == 1
+
+
 def test_wait_for_run_transitions_and_terminal_errors() -> None:
     statuses = iter(["planned", "running", "committing", "post_job", "committed"])
 

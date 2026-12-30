@@ -30,6 +30,7 @@ class UnbakRunSensor(BaseSensorOperator):
         unbak_conn_id: str = UnbakHook.default_conn_name,
         deferrable: bool = False,
         abort_on_timeout: bool = True,
+        abort_on_cancel: bool = False,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -37,6 +38,7 @@ class UnbakRunSensor(BaseSensorOperator):
         self.unbak_conn_id = unbak_conn_id
         self.deferrable = deferrable
         self.abort_on_timeout = abort_on_timeout
+        self.abort_on_cancel = abort_on_cancel
         self._active_run_id: str | None = None
 
     def _get_hook(self) -> UnbakHook:
@@ -88,6 +90,7 @@ class UnbakRunSensor(BaseSensorOperator):
                 poll_interval=float(self.poke_interval),
                 timeout=float(self.timeout) if self.timeout is not None else None,
                 abort_on_timeout=self.abort_on_timeout,
+                abort_on_cancel=self.abort_on_cancel,
             ),
             method_name="execute_complete",
         )
@@ -119,7 +122,10 @@ class UnbakRunSensor(BaseSensorOperator):
         raise AirflowException(str(message))
 
     def on_kill(self) -> None:
-        """Abort the active unbak run if Airflow cancels or kills this sensor."""
+        """Abort the active unbak run if configured with ``abort_on_cancel=True``."""
+        if not self.abort_on_cancel:
+            self._active_run_id = None
+            return
         run_id = self._active_run_id or str(self.run_id)
         if not run_id:
             return

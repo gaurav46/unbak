@@ -57,6 +57,9 @@ const TOKEN_REFRESH_MARGIN: Duration = Duration::from_mins(1);
 /// Conservative fallback TTL used when a provider omits token lifetime fields (effective 30s after margin).
 const DEFAULT_TOKEN_TTL: Duration = Duration::from_mins(1);
 
+/// Upper bound for cached provider token lifetimes (24 hours) to avoid Instant overflow and stale caches.
+const MAX_TOKEN_CACHE_TTL: Duration = Duration::from_hours(24);
+
 type HmacSha256 = Hmac<Sha256>;
 
 /// Storage backend where a secret's material lives.
@@ -562,19 +565,19 @@ impl AsyncTokenCache {
 
         let (token, raw_ttl) = fetch().await?;
         let effective_ttl = compute_cache_ttl(raw_ttl);
-        let refresh_at = Instant::now() + effective_ttl;
+        let refresh_at = Instant::now().checked_add(effective_ttl);
 
         let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
         guard.next_generation = guard.next_generation.wrapping_add(1);
         let generation = guard.next_generation;
-        if effective_ttl.is_zero() {
-            guard.entry = None;
-        } else {
+        if let Some(refresh_at) = refresh_at.filter(|_| !effective_ttl.is_zero()) {
             guard.entry = Some(CachedTokenEntry {
                 token: token.clone(),
                 refresh_at,
                 generation,
             });
+        } else {
+            guard.entry = None;
         }
         drop(guard);
 
@@ -719,7 +722,9 @@ impl StoreTokenCaches {
 }
 
 fn compute_cache_ttl(raw_ttl: Option<Duration>) -> Duration {
-    let ttl = raw_ttl.unwrap_or(DEFAULT_TOKEN_TTL);
+    let ttl = raw_ttl
+        .unwrap_or(DEFAULT_TOKEN_TTL)
+        .min(MAX_TOKEN_CACHE_TTL);
     if ttl.is_zero() {
         return Duration::ZERO;
     }
@@ -2033,6 +2038,7 @@ impl HashiCorpVaultStore {
         let status = resp.status();
         let raw_body = read_bounded_body(resp, backend).await?;
         if status.as_u16() == 400 || status.as_u16() == 403 {
+            self.token_caches.invalidate(jwt_lease.source);
             return Err(KeyError::ExternalAccessDenied {
                 backend,
                 hint: "Vault Kubernetes authentication failed; verify UNBAK_VAULT_K8S_ROLE and ServiceAccount binding.".to_owned(),

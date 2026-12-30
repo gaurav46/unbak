@@ -342,10 +342,25 @@ def test_sensor_poke_reschedule_deferrable_and_on_kill() -> None:
     ):
         defer_sensor.execute(context={})
 
-    # on_kill aborts active run
+    # Default abort_on_cancel=False does not abort an externally started run on kill
     with (
         patch.object(hook, "get_connection", return_value=_fake_connection()),
         patch.object(sensor, "_get_hook", return_value=hook),
     ):
         sensor.on_kill()
+    assert len(aborted) == 0
+
+    # Explicit abort_on_cancel=True aborts active run on kill
+    abort_sensor = UnbakRunSensor(
+        task_id="wait_abort",
+        run_id=RUN_ID,
+        mode="reschedule",
+        poke_interval=1.0,
+        abort_on_cancel=True,
+    )
+    with (
+        patch.object(hook, "get_connection", return_value=_fake_connection()),
+        patch.object(abort_sensor, "_get_hook", return_value=hook),
+    ):
+        abort_sensor.on_kill()
     assert len(aborted) == 1

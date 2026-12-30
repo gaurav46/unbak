@@ -35,18 +35,28 @@ def _build_base_url_from_connection(conn: Any) -> str:
         )
 
     if host.startswith(("http://", "https://")):
-        base_url = host
-        if port is not None and f":{port}" not in base_url:
-            # Only append port if host URL doesn't already specify one
-            from urllib.parse import urlsplit, urlunsplit
+        from urllib.parse import urlsplit, urlunsplit
 
-            parts = urlsplit(base_url)
-            if parts.port is None:
-                netloc = f"{parts.hostname}:{port}"
-                base_url = urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+        try:
+            validated_host = validate_base_url(host)
+        except UnbakError as exc:
+            raise AirflowException(f"Invalid unbak connection URL: {exc}") from None
+        base_url = validated_host
+        if port is not None:
+            parts = urlsplit(validated_host)
+            if parts.port is None and parts.hostname is not None:
+                hostname = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+                netloc = f"{hostname}:{port}"
+                base_url = urlunsplit(
+                    (parts.scheme, netloc, parts.path, parts.query, parts.fragment)
+                )
     else:
         scheme = schema.rstrip(":/") if schema else "https"
-        base_url = f"{scheme}://{host}:{port}" if port is not None else f"{scheme}://{host}"
+        if port is not None:
+            formatted_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+            base_url = f"{scheme}://{formatted_host}:{port}"
+        else:
+            base_url = f"{scheme}://{host}"
 
     try:
         return validate_base_url(base_url)
@@ -166,7 +176,15 @@ class UnbakHook(BaseHook):
                 pipelines = client.list_pipelines()
             return True, f"Connection succeeded ({len(pipelines)} pipeline(s) visible)."
         except Exception as exc:
-            return False, f"Connection failed: {exc}"
+            from unbak_sdk import redact_secrets
+
+            conn = None
+            try:
+                conn = self.get_connection(self.unbak_conn_id)
+            except Exception:
+                pass
+            token = getattr(conn, "password", None) or None
+            return False, f"Connection failed: {redact_secrets(str(exc), token=token)}"
 
     def list_pipelines(self, **kwargs: Any) -> list[Pipeline]:
         with self.get_conn() as client:

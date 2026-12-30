@@ -10,7 +10,7 @@ from typing import Any
 
 from airflow.providers.unbak._compat import BaseTrigger, TriggerEvent
 from airflow.providers.unbak.hooks.unbak import UnbakHook
-from unbak_sdk import RunStatus, UnbakError
+from unbak_sdk import RunStatus, UnbakError, redact_secrets
 
 
 class UnbakRunTrigger(BaseTrigger):
@@ -108,18 +108,21 @@ class UnbakRunTrigger(BaseTrigger):
                     await asyncio.sleep(sleep_for)
             except asyncio.CancelledError:
                 if self.abort_on_cancel:
-                    with contextlib.suppress(UnbakError):
-                        await client.abort_run(
-                            self.run_id,
-                            reason="Airflow deferrable trigger cancelled",
+                    with contextlib.suppress(UnbakError, Exception):
+                        await asyncio.shield(
+                            client.abort_run(
+                                self.run_id,
+                                reason="Airflow deferrable trigger cancelled",
+                            )
                         )
                 raise
             except Exception as exc:
+                return_msg = redact_secrets(str(exc), token=getattr(client, "_api_token", None))
                 yield TriggerEvent(
                     {
                         "status": "error",
                         "run_id": self.run_id,
-                        "message": str(exc),
+                        "message": return_msg,
                     }
                 )
                 return

@@ -332,7 +332,13 @@ pub(crate) fn random_boolean_array_with_ref(
             let bits = sampler.sample_u128(column, row, ENTITY_KEY_ABSENT_TAG, rng)?;
             builder.append_value(sample_bool_from_u128(bits, pct));
         } else {
-            let canonical: &[u8] = if bool_arr.value(row) { &[1] } else { &[0] };
+            // Prefix non-null booleans with a presence byte so `false` never collides with
+            // `ENTITY_KEY_ABSENT_TAG` (`&[0x00]`) in `SelfConsistent` mode.
+            let canonical: &[u8] = if bool_arr.value(row) {
+                &[0x01, 0x01]
+            } else {
+                &[0x01, 0x00]
+            };
             let bits = sampler.sample_u128(column, row, canonical, rng)?;
             builder.append_value(sample_bool_from_u128(bits, pct));
         }
@@ -508,5 +514,35 @@ mod tests {
         assert!(random_boolean_scalar("is_vip", b"false", 100.0, None, &mut rng).unwrap());
         assert!(random_boolean_scalar("is_vip", b"true", -1.0, None, &mut rng).is_err());
         assert!(random_boolean_scalar("is_vip", b"true", f64::NAN, None, &mut rng).is_err());
+    }
+
+    #[test]
+    fn self_consistent_null_and_false_do_not_collide_in_hmac() {
+        let key = test_key();
+        let input = BooleanArray::from(vec![None, Some(false), Some(true)]);
+        // Search across a few column names to confirm NULL and false are independent outputs.
+        let mut saw_difference = false;
+        for col_idx in 0..32 {
+            let col = format!("flag_{col_idx}");
+            let out = random_boolean_array(
+                &col,
+                &input,
+                FiniteF64::new(50.0).unwrap(),
+                false,
+                &EntityType::Patient,
+                Some(&key),
+                None,
+            )
+            .expect("random_boolean_array");
+            let bools = out.as_any().downcast_ref::<BooleanArray>().unwrap();
+            if bools.value(0) != bools.value(1) {
+                saw_difference = true;
+                break;
+            }
+        }
+        assert!(
+            saw_difference,
+            "NULL and false collided across all columns in SelfConsistent mode"
+        );
     }
 }
