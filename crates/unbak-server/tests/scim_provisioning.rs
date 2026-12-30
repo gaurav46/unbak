@@ -1528,7 +1528,6 @@ async fn scim_authenticate_token_does_not_block_while_read_guard_is_held() {
     );
 }
 
-
 async fn create_scim_user_helper(
     app: &Router,
     scim_token: &str,
@@ -1982,7 +1981,6 @@ async fn scim_deleted_user_cleans_up_group_membership_index() {
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 }
-
 
 #[tokio::test]
 async fn scim_indexed_filters_pagination_duplicate_emails_and_service_account_exclusion() {
