@@ -466,60 +466,85 @@ describe('ESLint live status and LoadingStatus guardrails', () => {
     );
   }
 
-  it('rejects conditionally mounted role="status" elements via && or ternary', async () => {
+  it('rejects conditionally mounted role="status" elements via &&, ternary, or .map()', async () => {
     const violations = await lintLiveRegionRules(`
-      export function BadConditionalStatus({ ready, msg }: { ready: boolean; msg: string | null }) {
+      export function BadConditionalStatus({
+        ready,
+        msg,
+        items,
+      }: {
+        ready: boolean;
+        msg: string | null;
+        items: string[];
+      }) {
         return (
           <div>
             {msg && <div role="status">{msg}</div>}
             {ready ? <p role="status">Ready</p> : <span role="status">Waiting</span>}
+            {items.map((item) => (
+              <div key={item}>
+                <p role="status">{item}</p>
+              </div>
+            ))}
           </div>
         );
       }
     `);
 
-    expect(violations).toHaveLength(3);
+    expect(violations).toHaveLength(4);
     for (const v of violations) {
       expect(v.message).toContain('role="status"');
       expect(v.message).toContain('LiveStatusRegion');
     }
+    expect(violations.some((v) => v.message.includes('.map()'))).toBe(true);
   });
 
-  it('rejects interactive buttons nested inside role="status"', async () => {
+  it('rejects interactive buttons nested inside role="status" or role="alert"', async () => {
     const violations = await lintLiveRegionRules(`
-      import { ActionButton, OutlinedButton } from './FormControls';
+      import { ActionButton, OutlinedButton, SoftDisabledButton } from './FormControls';
 
-      export function BadButtonsInStatus() {
+      export function BadButtonsInLiveRegions() {
         return (
-          <div role="status">
-            <span>Saved.</span>
-            <button type="button">Copy</button>
-            <div>
-              <OutlinedButton size="sm">Retry</OutlinedButton>
-              <ActionButton size="sm">Undo</ActionButton>
+          <div>
+            <div role="status">
+              <span>Saved.</span>
+              <button type="button">Copy</button>
+              <div>
+                <OutlinedButton size="sm">Retry</OutlinedButton>
+                <ActionButton size="sm">Undo</ActionButton>
+                <SoftDisabledButton type="button">Reset</SoftDisabledButton>
+              </div>
+            </div>
+            <div role="alert">
+              <span>Sync conflict.</span>
+              <button type="button">Dismiss</button>
+              <OutlinedButton size="sm">Details</OutlinedButton>
+              <ActionButton size="sm">Resolve</ActionButton>
+              <SoftDisabledButton type="button">Ignore</SoftDisabledButton>
             </div>
           </div>
         );
       }
     `);
 
-    expect(violations).toHaveLength(3);
-    for (const v of violations) {
-      expect(v.message).toContain('outside role="status"');
-    }
+    expect(violations).toHaveLength(8);
+    expect(violations.filter((v) => v.message.includes('outside role="status"'))).toHaveLength(4);
+    expect(violations.filter((v) => v.message.includes('outside role="alert"'))).toHaveLength(4);
   });
 
-  it('allows sibling buttons adjacent to a role="status" element inside a shared container', async () => {
+  it('allows sibling buttons adjacent to role="status" or role="alert" inside a shared container', async () => {
     const violations = await lintLiveRegionRules(`
-      import { ActionButton, OutlinedButton } from './FormControls';
+      import { ActionButton, OutlinedButton, SoftDisabledButton } from './FormControls';
 
       export function GoodSiblingLayout() {
         return (
           <section>
             <p role="status">Saved</p>
+            <p role="alert">Sync conflict</p>
             <button type="button">Close</button>
             <OutlinedButton size="sm">Retry</OutlinedButton>
             <ActionButton size="sm">Undo</ActionButton>
+            <SoftDisabledButton type="button">Reset</SoftDisabledButton>
           </section>
         );
       }
@@ -691,8 +716,11 @@ describe('ESLint disclosure aria-controls guardrails', () => {
   });
 });
 
-describe('ESLint hover-only badge span title guardrails', () => {
-  async function lintBadgeTitles(code: string, relativePath = 'src/components/SsoIdentity.tsx') {
+describe('ESLint hover-only non-interactive title guardrails', () => {
+  async function lintTitleGuardrails(
+    code: string,
+    relativePath = 'src/components/SsoIdentity.tsx',
+  ) {
     const results = await sharedEslint.lintText(code, {
       filePath: resolve(UI_ROOT, relativePath),
     });
@@ -701,53 +729,104 @@ describe('ESLint hover-only badge span title guardrails', () => {
     );
   }
 
-  it('rejects hover-only title attributes on non-focusable rounded-full badge spans', async () => {
-    const violations = await lintBadgeTitles(`
-      export function BadBadges({ issuer, active }: { issuer: string; active: boolean }) {
+  it('rejects hover-only title attributes on non-interactive span, div, code, and p elements', async () => {
+    const violations = await lintTitleGuardrails(`
+      export function BadTitleElements({ issuer, id, desc }: { issuer: string; id: string; desc: string }) {
         return (
           <div>
             <span title={\`SSO (\${issuer})\`} className="rounded-full bg-indigo-50 px-2 py-0.5 text-xs">
               SSO
             </span>
-            <span
-              title="Dynamic pill badge"
-              className={\`inline-flex items-center rounded-full px-2 py-0.5 \${active ? 'bg-emerald-50' : 'bg-slate-100'}\`}
-            >
-              Active
-            </span>
+            <div title={desc} className="max-w-[200px] truncate text-xs">
+              {desc}
+            </div>
+            <code title={id} className="font-mono text-xs">
+              {id.slice(0, 8)}
+            </code>
+            <p title={desc} className="text-xs">
+              Summary
+            </p>
           </div>
         );
       }
     `);
 
-    expect(violations).toHaveLength(2);
+    expect(violations).toHaveLength(4);
     for (const v of violations) {
-      expect(v.message).toContain('rounded-full');
+      expect(v.message).toContain('DetailPopover');
       expect(v.message).toContain('WCAG 2.2 SC 2.1.1');
     }
   });
 
-  it('allows rounded-full badges without title, truncated pills/spans, and role=img/group status indicators', async () => {
-    const violations = await lintBadgeTitles(`
+  it('allows non-interactive elements without title, role=img/group indicators, and interactive elements', async () => {
+    const violations = await lintTitleGuardrails(`
       export function GoodElements({ label }: { label: string }) {
         return (
           <div>
             <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-xs">SSO</span>
-            <span title={label} className="max-w-[180px] truncate rounded-full px-2 py-0.5 text-xs">
-              {label}
-            </span>
-            <span title={label} className="font-mono text-xs truncate">
-              {label}
-            </span>
+            <div className="max-w-[180px] truncate text-xs">{label}</div>
+            <code className="font-mono text-xs">{label}</code>
+            <p className="text-xs">{label}</p>
             <span role="img" aria-label="Healthy" title="Healthy" className="h-2 w-2 rounded-full" />
             <span role="group" aria-label="Live" title="Live" className="rounded-full px-2 py-0.5">
               Live
             </span>
+            <button type="button" title="Copy value">
+              Copy
+            </button>
           </div>
         );
       }
     `);
 
     expect(violations).toEqual([]);
+  });
+});
+
+describe('ESLint direct navigator.clipboard.writeText guardrails', () => {
+  async function lintClipboardGuardrails(code: string, relativePath: string) {
+    const results = await sharedEslint.lintText(code, {
+      filePath: resolve(UI_ROOT, relativePath),
+    });
+    return results.flatMap((result) =>
+      result.messages.filter((msg) => msg.ruleId === 'no-restricted-syntax'),
+    );
+  }
+
+  it('rejects direct navigator.clipboard.writeText calls in screens and components', async () => {
+    const violations = await lintClipboardGuardrails(
+      `
+      export async function copyValue(value: string) {
+        await navigator.clipboard.writeText(value);
+      }
+    `,
+      'src/screens/user-management/ScimProvisioningTab.tsx',
+    );
+
+    expect(violations).toHaveLength(1);
+    expect(violations[0]?.message).toContain('CopyButton');
+    expect(violations[0]?.message).toContain('useCopyFeedback');
+  });
+
+  it('allows navigator.clipboard.writeText inside useCopyFeedback.ts and test files', async () => {
+    const hookViolations = await lintClipboardGuardrails(
+      `
+      export async function writeTextHelper(value: string) {
+        await navigator.clipboard.writeText(value);
+      }
+    `,
+      'src/lib/useCopyFeedback.ts',
+    );
+    expect(hookViolations).toEqual([]);
+
+    const testViolations = await lintClipboardGuardrails(
+      `
+      export async function testHelper(value: string) {
+        await navigator.clipboard.writeText(value);
+      }
+    `,
+      'src/components/CopyButton.test.tsx',
+    );
+    expect(testViolations).toEqual([]);
   });
 });

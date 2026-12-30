@@ -67,6 +67,7 @@ export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
   const [allowedBackupDir, setAllowedBackupDir] = useState(DEFAULT_REMEDIATION_ALLOWED_BACKUP_DIR);
   const [copiedInlineZoneKey, setCopiedInlineZoneKey] = useState<string | null>(null);
   const pendingFilterAnnouncementRef = useRef<'search' | 'select' | null>(null);
+  const lastAnnouncedRemediationKeysRef = useRef<string>('');
   const {
     status: copyCommandStatus,
     copy: copyCommand,
@@ -208,6 +209,31 @@ export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
     workers.length,
     workersQuery.isLoading,
   ]);
+
+  useEffect(() => {
+    const sortedKeys = inlineRemediationZones
+      .map((summary) => summary.key)
+      .sort()
+      .join(',');
+    if (sortedKeys === lastAnnouncedRemediationKeysRef.current) {
+      return;
+    }
+    lastAnnouncedRemediationKeysRef.current = sortedKeys;
+    if (inlineRemediationZones.length === 0) {
+      return;
+    }
+    if (inlineRemediationZones.length === 1) {
+      const [onlyZone] = inlineRemediationZones;
+      if (onlyZone) {
+        announce(
+          `No online workers in zone ${onlyZone.label}. Queued jobs will wait until a worker joins.`,
+        );
+      }
+      return;
+    }
+    const labels = inlineRemediationZones.map((summary) => summary.label).join(', ');
+    announce(`No online workers in zones ${labels}. Queued jobs will wait until a worker joins.`);
+  }, [announce, inlineRemediationZones]);
 
   const handleRefresh = () => {
     refreshLiveClock(5_000);
@@ -635,7 +661,7 @@ export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
                   aria-hidden="true"
                 />
                 <div className="min-w-0 flex-1 space-y-1.5">
-                  <p role="status" className="font-medium">
+                  <p className="font-medium">
                     No online workers in zone{' '}
                     <code className="font-mono font-semibold">{summary.label}</code>. Queued jobs
                     will wait until a worker joins.

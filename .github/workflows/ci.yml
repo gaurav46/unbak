@@ -570,15 +570,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
       - name: Install Python SDK, Airflow provider, and Dagster packages
         run: |
           python3 -m venv .venv-python-sdk
-          .venv-python-sdk/bin/pip install --upgrade pip
-          .venv-python-sdk/bin/pip install \
-            -e python/unbak-sdk \
-            -e python/apache-airflow-providers-unbak \
-            -e python/dagster-unbak \
-            pytest pytest-asyncio ruff
+          .venv-python-sdk/bin/pip install --require-hashes --no-deps -r python/requirements-ci.txt
+          SITE_PACKAGES="$(.venv-python-sdk/bin/python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+          printf '%s\n' \
+            "$PWD/python/unbak-sdk/src" \
+            "$PWD/python/apache-airflow-providers-unbak/src" \
+            "$PWD/python/dagster-unbak/src" \
+            > "$SITE_PACKAGES/unbak_local.pth"
       - name: Run Python SDK, orchestrator, and OpenAPI contract tests
         working-directory: python
         run: ../.venv-python-sdk/bin/pytest -v

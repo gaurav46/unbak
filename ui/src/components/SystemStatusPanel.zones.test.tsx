@@ -96,12 +96,24 @@ describe('SystemStatusPanel worker zones', () => {
       /default \(unzoned\).*1 online/i,
     );
 
-    // Inline amber remediation banner for eu-central includes --zone 'eu-central'.
+    // Inline amber remediation banner for eu-central includes --zone 'eu-central'
+    // without mounting a dynamic role="status" inside the mapped card.
     const remediation = screen.getByTestId('worker-zone-remediation-eu-central');
     expect(remediation).toHaveTextContent(/no online workers in zone eu-central/i);
+    expect(within(remediation).queryByRole('status')).not.toBeInTheDocument();
     expect(screen.getByTestId('worker-zone-remediation-command-eu-central')).toHaveTextContent(
       "--zone 'eu-central'",
     );
+
+    // Persistent LiveAnnouncerProvider announces the offline remediation zone once.
+    const liveAnnouncer = screen.getByTestId('live-announcer');
+    const initialAnnouncement = liveAnnouncer.textContent;
+    expect(initialAnnouncement).toMatch(/no online workers in zone eu-central/i);
+
+    // Refreshing with unchanged offline zone keys must not repeat/mutate the announcement.
+    await user.click(screen.getByRole('button', { name: /^refresh$/i }));
+    expect(screen.getByTestId('worker-zone-remediation-eu-central')).toBeInTheDocument();
+    expect(liveAnnouncer.textContent).toBe(initialAnnouncement);
 
     // Zone column shows named zone badge and Default for unzoned worker.
     expect(screen.getByTestId('system-status-worker-zone-worker-prod-east-1')).toHaveTextContent(

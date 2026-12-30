@@ -3,6 +3,7 @@ import type { JsonColumnSchema, PathRuleParam } from '../api/types';
 import {
   buildHybridSchemaTree,
   buildSingleDocumentTree,
+  compileJsonPathRuleMatcher,
   evaluateJsonMaskPreview,
   jsonPathRuleMatchesNormalizedPath,
 } from './jsonDocumentPreview';
@@ -132,6 +133,57 @@ describe('jsonDocumentPreview helpers', () => {
     ).toBe(true);
     expect(jsonPathRuleMatchesNormalizedPath('$..phone', '$.patient.contacts[*].phone')).toBe(true);
     expect(jsonPathRuleMatchesNormalizedPath('$.patient.*', '$.patient.ssn')).toBe(true);
+  });
+
+  it('produces identical results in compileJsonPathRuleMatcher and jsonPathRuleMatchesNormalizedPath across path kinds and preserves exact precedence', () => {
+    const rulePaths = [
+      '$.patient.ssn',
+      '  $.patient.email  ',
+      '$.patient.contacts[0].phone',
+      '$.patient.contacts[*].phone',
+      '$.patient.*',
+      '$..phone',
+      '$..*',
+      "$['meta']['note.text']",
+      'invalid.path',
+      '   ',
+    ];
+    const targetPaths = [
+      '$',
+      '$.patient',
+      '$.patient.ssn',
+      '$.patient.email',
+      '$.patient.contacts[*].phone',
+      '$.patient.contacts[0].phone',
+      '$.patient.contacts[*].label',
+      '$.visit.department',
+      "$.meta['note.text']",
+    ];
+
+    for (const rulePath of rulePaths) {
+      const rule: PathRuleParam = { path: rulePath, action: 'redact' };
+      const compiled = compileJsonPathRuleMatcher([rule]);
+      for (const targetPath of targetPaths) {
+        expect(Boolean(compiled.findMatchingRule(targetPath))).toBe(
+          jsonPathRuleMatchesNormalizedPath(rulePath, targetPath),
+        );
+      }
+    }
+
+    // Exact path matches take precedence over earlier wildcard / recursive-descent rules.
+    const orderedRules: PathRuleParam[] = [
+      { path: '$..phone', action: 'null' },
+      { path: '$.patient.*', action: 'drop' },
+      { path: '$.patient.contacts[*].phone', action: 'redact' },
+      { path: '$.patient.ssn', action: 'fake' },
+      { path: '$.patient.ssn', action: 'constant' },
+    ];
+    const compiledOrdered = compileJsonPathRuleMatcher(orderedRules);
+    expect(compiledOrdered.findMatchingRule('$.patient.ssn')?.action).toBe('fake');
+    expect(compiledOrdered.findMatchingRule('$.patient.contacts[*].phone')?.action).toBe('redact');
+    expect(compiledOrdered.findMatchingRule('$.patient.email')?.action).toBe('drop');
+    expect(compiledOrdered.findMatchingRule('$.other.deep.phone')?.action).toBe('null');
+    expect(compiledOrdered.findMatchingRule('$.visit.department')).toBeUndefined();
   });
 
   it('evaluates json_mask path rules client-side on masked sample documents', () => {
