@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from typing import Any
 from uuid import UUID
 
@@ -179,10 +180,8 @@ class UnbakHook(BaseHook):
             from unbak_sdk import redact_secrets
 
             conn = None
-            try:
+            with contextlib.suppress(Exception):
                 conn = self.get_connection(self.unbak_conn_id)
-            except Exception:
-                pass
             token = getattr(conn, "password", None) or None
             return False, f"Connection failed: {redact_secrets(str(exc), token=token)}"
 
