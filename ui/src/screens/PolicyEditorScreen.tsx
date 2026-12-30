@@ -7387,7 +7387,7 @@ function TableRuleEditor({
                         className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
                           overridesOnly
                             ? 'border-indigo-600 bg-indigo-50 text-indigo-700 font-semibold'
-                            : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                            : 'border-outline bg-white text-slate-700 hover:bg-slate-50'
                         }`}
                       >
                         Overrides only ({tableOverrideCount})
@@ -8695,7 +8695,7 @@ function AllColumnsRuleEditor({
                   className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
                     overridesOnly
                       ? 'border-indigo-600 bg-indigo-50 text-indigo-700 font-semibold'
-                      : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                      : 'border-outline bg-white text-slate-700 hover:bg-slate-50'
                   }`}
                 >
                   Overrides only ({allOverrideCount})

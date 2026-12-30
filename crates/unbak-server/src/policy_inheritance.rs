@@ -47,11 +47,13 @@ fn strip_parent_lock(mut rule: PolicyColumnRule) -> PolicyColumnRule {
 }
 
 /// Compute the minimal structured [`PolicyOverridePatch`] that transforms `parent_def` into
-/// `child_def`, rejecting any attempt to modify or remove a parent-locked column rule.
-pub fn compute_override_patch(
+/// `child_def`, collecting any [`PolicyInheritanceConflictKind::LockedByParent`] violations
+/// instead of discarding valid non-conflicting overrides.
+#[must_use]
+pub fn compute_override_patch_lenient(
     parent_def: &PolicyDefinition,
     child_def: &PolicyDefinition,
-) -> std::result::Result<PolicyOverridePatch, Vec<PolicyInheritanceConflict>> {
+) -> (PolicyOverridePatch, Vec<PolicyInheritanceConflict>) {
     let mut conflicts = Vec::new();
     let mut table_overrides = Vec::new();
     let mut column_overrides = Vec::new();
@@ -70,14 +72,19 @@ pub fn compute_override_patch(
 
     // Check every parent table against child.
     for (tk, p_table) in &parent_tables {
+        let locked_cols: Vec<&PolicyColumnRule> = p_table
+            .columns
+            .iter()
+            .filter(|c| c.locked_for_children)
+            .collect();
+        let locked_col_names: BTreeSet<String> = locked_cols
+            .iter()
+            .map(|c| c.column.to_ascii_lowercase())
+            .collect();
+
         match child_tables.get(tk) {
             None => {
                 // Table removed in child: forbidden if any column in the table is parent-locked.
-                let locked_cols: Vec<&PolicyColumnRule> = p_table
-                    .columns
-                    .iter()
-                    .filter(|c| c.locked_for_children)
-                    .collect();
                 if !locked_cols.is_empty() {
                     for locked in locked_cols {
                         conflicts.push(PolicyInheritanceConflict {
@@ -104,7 +111,24 @@ pub fn compute_override_patch(
                 }
             }
             Some(c_table) => {
-                let mode_diff = (c_table.mode != p_table.mode).then_some(c_table.mode);
+                let raw_mode_diff = (c_table.mode != p_table.mode).then_some(c_table.mode);
+                let mode_diff = if raw_mode_diff.is_some() && !locked_cols.is_empty() {
+                    for locked in &locked_cols {
+                        conflicts.push(PolicyInheritanceConflict {
+                            kind: PolicyInheritanceConflictKind::LockedByParent,
+                            schema_name: Some(p_table.schema_name.clone()),
+                            table_name: Some(p_table.table_name.clone()),
+                            column: Some(locked.column.clone()),
+                            message: format!(
+                                "Cannot change table mode on {}.{} because column `{}` is locked by the parent policy.",
+                                p_table.schema_name, p_table.table_name, locked.column
+                            ),
+                        });
+                    }
+                    None
+                } else {
+                    raw_mode_diff
+                };
                 let inc_diff = (c_table.incremental != p_table.incremental)
                     .then(|| c_table.incremental.clone());
                 let entity_type_diff = (c_table.entity_type != p_table.entity_type)
@@ -200,11 +224,75 @@ pub fn compute_override_patch(
                 }
 
                 if c_table.rows != p_table.rows {
-                    row_overrides.push(PolicyRowOverride {
-                        schema_name: p_table.schema_name.clone(),
-                        table_name: p_table.table_name.clone(),
-                        rows: c_table.rows.clone(),
-                    });
+                    let mut cleaned_rows = Vec::with_capacity(c_table.rows.len());
+                    for row_rule in &c_table.rows {
+                        if p_table.rows.contains(row_rule) {
+                            cleaned_rows.push(row_rule.clone());
+                            continue;
+                        }
+                        let mut cleaned_rule = row_rule.clone();
+                        let locked_keys: Vec<String> = cleaned_rule
+                            .column_overrides
+                            .keys()
+                            .filter(|col_name| {
+                                locked_col_names.contains(&col_name.to_ascii_lowercase())
+                            })
+                            .cloned()
+                            .collect();
+                        for col_name in locked_keys {
+                            cleaned_rule.column_overrides.remove(&col_name);
+                            conflicts.push(PolicyInheritanceConflict {
+                                kind: PolicyInheritanceConflictKind::LockedByParent,
+                                schema_name: Some(p_table.schema_name.clone()),
+                                table_name: Some(p_table.table_name.clone()),
+                                column: Some(col_name.clone()),
+                                message: format!(
+                                    "Row override on {}.{}.{} is forbidden because the column is locked by the parent policy.",
+                                    p_table.schema_name, p_table.table_name, col_name
+                                ),
+                            });
+                        }
+                        if cleaned_rule.exclude_when.is_some()
+                            || !cleaned_rule.column_overrides.is_empty()
+                        {
+                            cleaned_rows.push(cleaned_rule);
+                        }
+                    }
+                    // Also reject dropping or altering any parent row rule that governs a locked column.
+                    for p_row in &p_table.rows {
+                        let parent_locked_keys: Vec<String> = p_row
+                            .column_overrides
+                            .keys()
+                            .filter(|col_name| {
+                                locked_col_names.contains(&col_name.to_ascii_lowercase())
+                            })
+                            .cloned()
+                            .collect();
+                        if !parent_locked_keys.is_empty() && !c_table.rows.contains(p_row) {
+                            for col_name in parent_locked_keys {
+                                conflicts.push(PolicyInheritanceConflict {
+                                    kind: PolicyInheritanceConflictKind::LockedByParent,
+                                    schema_name: Some(p_table.schema_name.clone()),
+                                    table_name: Some(p_table.table_name.clone()),
+                                    column: Some(col_name.clone()),
+                                    message: format!(
+                                        "Cannot modify or remove parent row rule affecting locked column {}.{}.{}.",
+                                        p_table.schema_name, p_table.table_name, col_name
+                                    ),
+                                });
+                            }
+                            if !cleaned_rows.contains(p_row) {
+                                cleaned_rows.push(p_row.clone());
+                            }
+                        }
+                    }
+                    if cleaned_rows != p_table.rows {
+                        row_overrides.push(PolicyRowOverride {
+                            schema_name: p_table.schema_name.clone(),
+                            table_name: p_table.table_name.clone(),
+                            rows: cleaned_rows,
+                        });
+                    }
                 }
             }
         }
@@ -240,10 +328,6 @@ pub fn compute_override_patch(
         }
     }
 
-    if !conflicts.is_empty() {
-        return Err(conflicts);
-    }
-
     let subsetting_override = if child_def.subsetting != parent_def.subsetting {
         Some(PolicySubsettingOverride {
             config: child_def.subsetting.clone(),
@@ -259,13 +343,29 @@ pub fn compute_override_patch(
             None
         };
 
-    Ok(PolicyOverridePatch {
-        table_overrides,
-        column_overrides,
-        row_overrides,
-        subsetting_override,
-        virtual_foreign_keys_override,
-    })
+    (
+        PolicyOverridePatch {
+            table_overrides,
+            column_overrides,
+            row_overrides,
+            subsetting_override,
+            virtual_foreign_keys_override,
+        },
+        conflicts,
+    )
+}
+
+/// Compute the minimal structured [`PolicyOverridePatch`] that transforms `parent_def` into
+/// `child_def`, rejecting any attempt to modify or remove a parent-locked column rule.
+pub fn compute_override_patch(
+    parent_def: &PolicyDefinition,
+    child_def: &PolicyDefinition,
+) -> std::result::Result<PolicyOverridePatch, Vec<PolicyInheritanceConflict>> {
+    let (patch, conflicts) = compute_override_patch_lenient(parent_def, child_def);
+    if !conflicts.is_empty() {
+        return Err(conflicts);
+    }
+    Ok(patch)
 }
 
 /// Output of resolving a child policy definition against a target approved parent version.
@@ -379,8 +479,25 @@ pub fn resolve_child_definition(
         if let Some(ov) = t_ov
             && !ov.excluded
         {
+            let mut cleaned_ov = ov.clone();
             if let Some(mode) = ov.mode {
-                merged_table.mode = mode;
+                if mode != p_table.mode && has_locked_col {
+                    for locked in p_table.columns.iter().filter(|c| c.locked_for_children) {
+                        conflicts.push(PolicyInheritanceConflict {
+                            kind: PolicyInheritanceConflictKind::LockedByParent,
+                            schema_name: Some(p_table.schema_name.clone()),
+                            table_name: Some(p_table.table_name.clone()),
+                            column: Some(locked.column.clone()),
+                            message: format!(
+                                "Parent locked {}.{}.{}; table mode override was reverted.",
+                                p_table.schema_name, p_table.table_name, locked.column
+                            ),
+                        });
+                    }
+                    cleaned_ov.mode = None;
+                } else {
+                    merged_table.mode = mode;
+                }
             }
             if let Some(ref inc) = ov.incremental {
                 merged_table.incremental = inc.clone();
@@ -391,8 +508,14 @@ pub fn resolve_child_definition(
             if let Some(ref ek) = ov.entity_key_column {
                 merged_table.entity_key_column = ek.clone();
             }
-            kept_table_overrides.push(ov.clone());
-            kept_overrides += 1;
+            if cleaned_ov.mode.is_some()
+                || cleaned_ov.incremental.is_some()
+                || cleaned_ov.entity_type.is_some()
+                || cleaned_ov.entity_key_column.is_some()
+            {
+                kept_table_overrides.push(cleaned_ov);
+                kept_overrides += 1;
+            }
         }
 
         let mut merged_columns = Vec::new();
@@ -500,9 +623,90 @@ pub fn resolve_child_definition(
         merged_table.columns = merged_columns;
 
         if let Some(r_ov) = row_override_map.get(&tk).copied() {
-            merged_table.rows = r_ov.rows.clone();
-            kept_row_overrides.push(r_ov.clone());
-            kept_overrides += 1;
+            let locked_col_names: BTreeSet<String> = p_table
+                .columns
+                .iter()
+                .filter(|c| c.locked_for_children)
+                .map(|c| c.column.to_ascii_lowercase())
+                .collect();
+            if locked_col_names.is_empty() {
+                merged_table.rows = r_ov.rows.clone();
+                kept_row_overrides.push(r_ov.clone());
+                kept_overrides += 1;
+            } else {
+                let mut cleaned_rows = Vec::with_capacity(r_ov.rows.len());
+                for row_rule in &r_ov.rows {
+                    if p_table.rows.contains(row_rule) {
+                        cleaned_rows.push(row_rule.clone());
+                        continue;
+                    }
+                    let mut cleaned_rule = row_rule.clone();
+                    let locked_keys: Vec<String> = cleaned_rule
+                        .column_overrides
+                        .keys()
+                        .filter(|col_name| {
+                            locked_col_names.contains(&col_name.to_ascii_lowercase())
+                        })
+                        .cloned()
+                        .collect();
+                    for col_name in locked_keys {
+                        cleaned_rule.column_overrides.remove(&col_name);
+                        conflicts.push(PolicyInheritanceConflict {
+                            kind: PolicyInheritanceConflictKind::LockedByParent,
+                            schema_name: Some(p_table.schema_name.clone()),
+                            table_name: Some(p_table.table_name.clone()),
+                            column: Some(col_name.clone()),
+                            message: format!(
+                                "Parent locked {}.{}.{}; row override on locked column was stripped.",
+                                p_table.schema_name, p_table.table_name, col_name
+                            ),
+                        });
+                    }
+                    if cleaned_rule.exclude_when.is_some()
+                        || !cleaned_rule.column_overrides.is_empty()
+                    {
+                        cleaned_rows.push(cleaned_rule);
+                    }
+                }
+                for p_row in &p_table.rows {
+                    let parent_locked_keys: Vec<String> = p_row
+                        .column_overrides
+                        .keys()
+                        .filter(|col_name| {
+                            locked_col_names.contains(&col_name.to_ascii_lowercase())
+                        })
+                        .cloned()
+                        .collect();
+                    if !parent_locked_keys.is_empty() && !r_ov.rows.contains(p_row) {
+                        for col_name in parent_locked_keys {
+                            conflicts.push(PolicyInheritanceConflict {
+                                kind: PolicyInheritanceConflictKind::LockedByParent,
+                                schema_name: Some(p_table.schema_name.clone()),
+                                table_name: Some(p_table.table_name.clone()),
+                                column: Some(col_name.clone()),
+                                message: format!(
+                                    "Parent locked {}.{}.{}; parent row rule was restored.",
+                                    p_table.schema_name, p_table.table_name, col_name
+                                ),
+                            });
+                        }
+                        if !cleaned_rows.contains(p_row) {
+                            cleaned_rows.push(p_row.clone());
+                        }
+                    }
+                }
+                if cleaned_rows != p_table.rows {
+                    merged_table.rows = cleaned_rows.clone();
+                    kept_row_overrides.push(PolicyRowOverride {
+                        schema_name: r_ov.schema_name.clone(),
+                        table_name: r_ov.table_name.clone(),
+                        rows: cleaned_rows,
+                    });
+                    kept_overrides += 1;
+                } else {
+                    merged_table.rows = p_table.rows.clone();
+                }
+            }
         }
 
         resolved_tables.push(merged_table);
@@ -834,5 +1038,118 @@ mod tests {
         assert_eq!(cols[1].action, ColumnAction::Fake); // email override preserved
         assert_eq!(cols[3].column, "phone");
         assert_eq!(cols[3].action, ColumnAction::Tokenize); // new parent rule propagated
+    }
+
+    #[test]
+    fn compute_patch_and_resolve_reject_locked_row_override_and_table_mode() {
+        use crate::models::{PolicyRowRule, RowColumnOverride};
+
+        let parent = base_def(vec![
+            col("customer_id", ColumnAction::Keep, false),
+            col("email", ColumnAction::Redact, false),
+            col("ssn", ColumnAction::Redact, true),
+        ]);
+
+        // Attempt 1: bypass locked ssn via row_overrides and change table mode to Truncate.
+        let mut child = parent.clone();
+        child.tables[0].mode = TableMode::Truncate;
+        let mut row_cols = BTreeMap::new();
+        row_cols.insert(
+            "ssn".to_owned(),
+            RowColumnOverride::Action(ColumnAction::Keep),
+        );
+        row_cols.insert(
+            "email".to_owned(),
+            RowColumnOverride::Action(ColumnAction::Fake),
+        );
+        child.tables[0].rows.push(PolicyRowRule {
+            exclude_when: None,
+            when: Some("customer_id > 0".to_owned()),
+            column_overrides: row_cols,
+        });
+
+        let err = compute_override_patch(&parent, &child)
+            .expect_err("must reject locked row override and table mode change");
+        assert_eq!(err.len(), 2);
+        assert!(
+            err.iter()
+                .all(|c| c.kind == PolicyInheritanceConflictKind::LockedByParent)
+        );
+
+        // Lenient patch preserves valid email row override while stripping locked ssn and table mode.
+        let (lenient_patch, lenient_conflicts) = compute_override_patch_lenient(&parent, &child);
+        assert_eq!(lenient_conflicts.len(), 2);
+        assert!(lenient_patch.table_overrides.is_empty());
+        assert_eq!(lenient_patch.row_overrides.len(), 1);
+        assert!(
+            !lenient_patch.row_overrides[0].rows[0]
+                .column_overrides
+                .contains_key("ssn")
+        );
+        assert!(
+            lenient_patch.row_overrides[0].rows[0]
+                .column_overrides
+                .contains_key("email")
+        );
+
+        // Resolve also strips locked row_overrides & table_overrides.mode from an existing patch.
+        let mut raw_row_cols = BTreeMap::new();
+        raw_row_cols.insert(
+            "ssn".to_owned(),
+            RowColumnOverride::Action(ColumnAction::Keep),
+        );
+        raw_row_cols.insert(
+            "email".to_owned(),
+            RowColumnOverride::Action(ColumnAction::Fake),
+        );
+        let malicious_patch = PolicyOverridePatch {
+            table_overrides: vec![PolicyTableOverride {
+                schema_name: "public".to_owned(),
+                table_name: "customers".to_owned(),
+                excluded: false,
+                mode: Some(TableMode::PreserveDestination),
+                incremental: None,
+                entity_type: None,
+                entity_key_column: None,
+            }],
+            column_overrides: vec![],
+            row_overrides: vec![PolicyRowOverride {
+                schema_name: "public".to_owned(),
+                table_name: "customers".to_owned(),
+                rows: vec![PolicyRowRule {
+                    exclude_when: None,
+                    when: Some("customer_id > 0".to_owned()),
+                    column_overrides: raw_row_cols,
+                }],
+            }],
+            subsetting_override: None,
+            virtual_foreign_keys_override: None,
+        };
+        let merged = resolve_child_definition(
+            &parent,
+            &malicious_patch,
+            None,
+            PolicyEnvironment::ProdAnalytics,
+        );
+        assert_eq!(merged.definition.tables[0].mode, TableMode::DeIdentify);
+        assert_eq!(merged.definition.tables[0].rows.len(), 1);
+        assert!(
+            !merged.definition.tables[0].rows[0]
+                .column_overrides
+                .contains_key("ssn")
+        );
+        assert!(
+            merged.definition.tables[0].rows[0]
+                .column_overrides
+                .contains_key("email")
+        );
+        assert_eq!(merged.conflicts.len(), 2);
+        assert!(
+            merged
+                .conflicts
+                .iter()
+                .all(|c| c.kind == PolicyInheritanceConflictKind::LockedByParent)
+        );
+        assert!(merged.cleaned_patch.table_overrides.is_empty());
     }
 }

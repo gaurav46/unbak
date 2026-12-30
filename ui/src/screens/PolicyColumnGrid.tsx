@@ -1664,8 +1664,8 @@ export function PolicyColumnGrid({
                                 }
                                 className={`inline-flex shrink-0 items-center justify-center rounded-md border p-1 transition-colors ${
                                   col.locked_for_children
-                                    ? 'border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100'
-                                    : 'border-slate-200 bg-white text-slate-400 hover:border-slate-300 hover:text-slate-700'
+                                    ? 'border-amber-600 bg-amber-50 text-amber-800 hover:bg-amber-100'
+                                    : 'border-outline bg-white text-slate-600 hover:border-slate-600 hover:text-slate-800'
                                 }`}
                               >
                                 <Lock className="h-3 w-3" aria-hidden="true" />

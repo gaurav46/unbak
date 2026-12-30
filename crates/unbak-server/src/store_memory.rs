@@ -142,8 +142,8 @@ use crate::models::{
 };
 use crate::notifications::ResolvedEventScope;
 use crate::policy_inheritance::{
-    compute_column_origins, compute_override_patch, count_parent_rule_deltas,
-    resolve_child_definition,
+    compute_column_origins, compute_override_patch, compute_override_patch_lenient,
+    count_parent_rule_deltas, resolve_child_definition,
 };
 use crate::privacy::{is_sensitive_label, resolve_recommended_action};
 use crate::sample_dataset::{
@@ -6003,50 +6003,6 @@ impl StoreInner {
             self.recompute_latest_approved_version(policy_id);
         }
         self.sync_policy_preset_index(policy_id);
-    }
-
-    fn commit_draft_policy_version(
-        &mut self,
-        policy_id: Uuid,
-        author_id: Uuid,
-        definition: PolicyDefinition,
-        response_definition: PolicyDefinition,
-        definition_hash: String,
-        target_index: PolicyTargetIndex,
-    ) -> Result<PolicyVersion> {
-        let policy = self
-            .policies
-            .get_mut(&policy_id)
-            .ok_or(ServerError::NotFound {
-                resource: "policy",
-                id: policy_id.to_string(),
-            })?;
-        let next_ver = policy
-            .latest_version
-            .checked_add(1)
-            .ok_or_else(|| ServerError::Internal("policy version overflow".to_owned()))?;
-        policy.latest_version = next_ver;
-        policy.latest_version_state = Some(PolicyVersionState::Draft);
-
-        let pv = PolicyVersion {
-            id: Uuid::new_v4(),
-            policy_id,
-            version: next_ver,
-            state: PolicyVersionState::Draft,
-            author_id,
-            author_display_name: None,
-            author_username: None,
-            definition,
-            definition_hash,
-            inherited_parent_version: None,
-            override_patch: None,
-            created_at: Timestamp::now(),
-            submitted_at: None,
-            finalized_at: None,
-        };
-        let enriched_pv = self.enrich_policy_version_with_definition(&pv, response_definition);
-        self.insert_policy_version_with_target_index(pv, target_index);
-        Ok(enriched_pv)
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -13388,6 +13344,9 @@ struct TargetPolicyFingerprint {
     environment: PolicyEnvironment,
     latest_version: u32,
     latest_pv: Option<LatestPolicyVersionFingerprint>,
+    parent_policy_id: Option<Uuid>,
+    parent_version: Option<u32>,
+    parent_definition_hash: Option<String>,
 }
 
 struct ExistingPolicyVersionSnapshot {
@@ -13409,6 +13368,7 @@ struct TargetPolicySnapshot {
     environment: PolicyEnvironment,
     latest_version: u32,
     latest_pv: Option<ExistingPolicyVersionSnapshot>,
+    parent_ref: Option<(u32, PolicyDefinition)>,
 }
 
 struct PresetPropagationSnapshot {
@@ -13536,6 +13496,27 @@ fn capture_preset_propagation_snapshot(
             (Some(snap), Some(fp))
         };
 
+        let (parent_ref, parent_version, parent_definition_hash) =
+            if let Some(parent_id) = policy.parent_policy_id {
+                let effective_parent_ver = latest_pv_snap
+                    .as_ref()
+                    .and_then(|pv| pv.inherited_parent_version)
+                    .or(policy.inherited_parent_version);
+                if let Some(parent_ver) = effective_parent_ver
+                    && let Some(parent_pv) = guard.policy_versions.get(&(parent_id, parent_ver))
+                {
+                    (
+                        Some((parent_ver, parent_pv.definition.clone())),
+                        Some(parent_ver),
+                        Some(parent_pv.definition_hash.clone()),
+                    )
+                } else {
+                    (None, effective_parent_ver, None)
+                }
+            } else {
+                (None, None, None)
+            };
+
         target_fingerprints.push(TargetPolicyFingerprint {
             policy_id,
             policy_name: policy.name.clone(),
@@ -13543,6 +13524,9 @@ fn capture_preset_propagation_snapshot(
             environment: policy.environment,
             latest_version: policy.latest_version,
             latest_pv: latest_pv_fp,
+            parent_policy_id: policy.parent_policy_id,
+            parent_version,
+            parent_definition_hash,
         });
         targets.push(TargetPolicySnapshot {
             policy_id,
@@ -13551,6 +13535,7 @@ fn capture_preset_propagation_snapshot(
             environment: policy.environment,
             latest_version: policy.latest_version,
             latest_pv: latest_pv_snap,
+            parent_ref,
         });
     }
 
@@ -13569,6 +13554,7 @@ fn rewrite_definition_for_preset_propagation(
     preset: &TransformPresetRecord,
     previous_configs: &[TransformPresetConfigSnapshot],
     include_overrides: bool,
+    locked_columns: &BTreeSet<(String, String, String)>,
 ) -> usize {
     let is_baseline_for_propagation =
         |action: ColumnAction, key_name: Option<&str>, params: Option<&TransformParams>| -> bool {
@@ -13639,7 +13625,16 @@ fn rewrite_definition_for_preset_propagation(
         };
 
     for table in &mut definition.tables {
+        let schema_lc = table.schema_name.to_ascii_lowercase();
+        let table_lc = table.table_name.to_ascii_lowercase();
         for col in &mut table.columns {
+            if locked_columns.contains(&(
+                schema_lc.clone(),
+                table_lc.clone(),
+                col.column.to_ascii_lowercase(),
+            )) {
+                continue;
+            }
             maybe_rewrite_rule(
                 col.preset_id,
                 &mut col.action,
@@ -13648,7 +13643,14 @@ fn rewrite_definition_for_preset_propagation(
             );
         }
         for row_rule in &mut table.rows {
-            for override_val in row_rule.column_overrides.values_mut() {
+            for (col_name, override_val) in &mut row_rule.column_overrides {
+                if locked_columns.contains(&(
+                    schema_lc.clone(),
+                    table_lc.clone(),
+                    col_name.to_ascii_lowercase(),
+                )) {
+                    continue;
+                }
                 let RowColumnOverride::Detailed(spec) = override_val else {
                     continue;
                 };
@@ -13685,12 +13687,32 @@ fn precompute_preset_propagation(
             continue;
         };
 
+        let locked_columns: BTreeSet<(String, String, String)> = target
+            .parent_ref
+            .as_ref()
+            .map(|(_, parent_def)| {
+                parent_def
+                    .tables
+                    .iter()
+                    .flat_map(|t| {
+                        let s = t.schema_name.to_ascii_lowercase();
+                        let tbl = t.table_name.to_ascii_lowercase();
+                        t.columns
+                            .iter()
+                            .filter(|c| c.locked_for_children)
+                            .map(move |c| (s.clone(), tbl.clone(), c.column.to_ascii_lowercase()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let mut next_def = latest_pv.definition;
         let updated_columns = rewrite_definition_for_preset_propagation(
             &mut next_def,
             &snapshot.preset,
             &snapshot.previous_configs,
             include_overrides,
+            &locked_columns,
         );
 
         if updated_columns == 0 {
@@ -13721,6 +13743,22 @@ fn precompute_preset_propagation(
         )?;
         normalize_policy_definition_output_names(&mut next_def);
 
+        let (inherited_parent_version, override_patch) = match target.parent_ref {
+            Some((parent_ver, ref parent_def)) => {
+                let recomputed_patch =
+                    compute_override_patch(parent_def, &next_def).map_err(|errs| {
+                        let msg = errs
+                            .into_iter()
+                            .map(|e| e.message)
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        ServerError::Validation(msg)
+                    })?;
+                (Some(parent_ver), Some(recomputed_patch))
+            }
+            None => (latest_pv.inherited_parent_version, latest_pv.override_patch),
+        };
+
         let definition_hash = hash_policy_definition(&next_def)?;
         let target_index = PolicyTargetIndex::from_definition(&next_def);
         let update_existing_draft = latest_pv.state == PolicyVersionState::Draft;
@@ -13744,8 +13782,8 @@ fn precompute_preset_propagation(
                 author_username: None,
                 definition: next_def,
                 definition_hash,
-                inherited_parent_version: latest_pv.inherited_parent_version,
-                override_patch: latest_pv.override_patch.clone(),
+                inherited_parent_version,
+                override_patch,
                 created_at: latest_pv.created_at,
                 submitted_at: latest_pv.submitted_at,
                 finalized_at: latest_pv.finalized_at,
@@ -13761,8 +13799,8 @@ fn precompute_preset_propagation(
                 author_username: None,
                 definition: next_def,
                 definition_hash,
-                inherited_parent_version: latest_pv.inherited_parent_version,
-                override_patch: latest_pv.override_patch.clone(),
+                inherited_parent_version,
+                override_patch,
                 created_at: Timestamp::now(),
                 submitted_at: None,
                 finalized_at: None,
@@ -13823,8 +13861,20 @@ fn preset_propagation_snapshot_is_fresh(
             || policy.connection_id != target.connection_id
             || policy.environment != target.environment
             || policy.latest_version != target.latest_version
+            || policy.parent_policy_id != target.parent_policy_id
         {
             return false;
+        }
+        if let (Some(parent_id), Some(parent_ver)) =
+            (target.parent_policy_id, target.parent_version)
+        {
+            let current_hash = guard
+                .policy_versions
+                .get(&(parent_id, parent_ver))
+                .map(|pv| pv.definition_hash.as_str());
+            if current_hash != target.parent_definition_hash.as_deref() {
+                return false;
+            }
         }
         match (&target.latest_pv, policy.latest_version) {
             (None, 0) => {}
@@ -14679,11 +14729,23 @@ impl InMemoryStore {
                     )));
                 }
                 let parent_ref_def = if let Some(parent_id) = policy.parent_policy_id {
-                    let parent_ver = policy.inherited_parent_version.ok_or_else(|| {
-                        ServerError::Validation(
-                            "linked child policy is missing inherited_parent_version".to_owned(),
-                        )
-                    })?;
+                    let draft_parent_ver = if policy.latest_version > 0 {
+                        guard
+                            .policy_versions
+                            .get(&(policy_id, policy.latest_version))
+                            .filter(|pv| pv.state == PolicyVersionState::Draft)
+                            .and_then(|pv| pv.inherited_parent_version)
+                    } else {
+                        None
+                    };
+                    let parent_ver = draft_parent_ver
+                        .or(policy.inherited_parent_version)
+                        .ok_or_else(|| {
+                            ServerError::Validation(
+                                "linked child policy is missing inherited_parent_version"
+                                    .to_owned(),
+                            )
+                        })?;
                     let parent_pv = guard.policy_versions.get(&(parent_id, parent_ver)).ok_or(
                         ServerError::NotFound {
                             resource: "policy_version",
@@ -14909,6 +14971,9 @@ impl InMemoryStore {
             environment: PolicyEnvironment,
             latest_version: u32,
             latest_approved_version: Option<u32>,
+            parent_policy_id: Option<Uuid>,
+            parent_version: Option<u32>,
+            parent_definition_hash: Option<String>,
             base_pv: LatestPolicyVersionFingerprint,
             schema_changes: Vec<SchemaChangeFingerprint>,
         }
@@ -14922,6 +14987,7 @@ impl InMemoryStore {
             environment: PolicyEnvironment,
             base_ver: u32,
             base_definition: PolicyDefinition,
+            parent_ref_def: Option<(u32, PolicyDefinition)>,
             changes: Vec<SchemaChange>,
             catalog_tables: HashMap<(Uuid, String, String), CatalogTableDto>,
             drift_column_labels: DriftColumnLabelSnapshot,
@@ -14936,6 +15002,8 @@ impl InMemoryStore {
             response_definition: PolicyDefinition,
             definition_hash: String,
             target_index: PolicyTargetIndex,
+            inherited_parent_version: Option<u32>,
+            override_patch: Option<PolicyOverridePatch>,
         }
 
         fn capture_apply_schema_changes_snapshot(
@@ -14980,6 +15048,35 @@ impl InMemoryStore {
                 definition_hash: base_pv.definition_hash.clone(),
             };
             let base_definition = base_pv.definition.clone();
+            let parent_policy_id = policy.parent_policy_id;
+            let (parent_ref_def, parent_version, parent_definition_hash) =
+                if let Some(parent_id) = parent_policy_id {
+                    let effective_parent_ver = if base_pv.state == PolicyVersionState::Draft {
+                        base_pv
+                            .inherited_parent_version
+                            .or(policy.inherited_parent_version)
+                    } else {
+                        policy.inherited_parent_version
+                    };
+                    let parent_ver = effective_parent_ver.ok_or_else(|| {
+                        ServerError::Validation(
+                            "linked child policy is missing inherited_parent_version".to_owned(),
+                        )
+                    })?;
+                    let parent_pv = guard.policy_versions.get(&(parent_id, parent_ver)).ok_or(
+                        ServerError::NotFound {
+                            resource: "policy_version",
+                            id: format!("{parent_id}:v{parent_ver}"),
+                        },
+                    )?;
+                    (
+                        Some((parent_ver, parent_pv.definition.clone())),
+                        Some(parent_ver),
+                        Some(parent_pv.definition_hash.clone()),
+                    )
+                } else {
+                    (None, None, None)
+                };
 
             let changes = guard.load_validated_draft_schema_changes(
                 deduped_ids,
@@ -15120,6 +15217,9 @@ impl InMemoryStore {
                 environment,
                 latest_version,
                 latest_approved_version,
+                parent_policy_id,
+                parent_version,
+                parent_definition_hash,
                 base_pv: base_pv_fp,
                 schema_changes: schema_change_fps,
             };
@@ -15130,6 +15230,7 @@ impl InMemoryStore {
                 environment,
                 base_ver,
                 base_definition,
+                parent_ref_def,
                 changes,
                 catalog_tables,
                 drift_column_labels,
@@ -15527,6 +15628,22 @@ impl InMemoryStore {
             )?;
             normalize_policy_definition_output_names(&mut definition);
 
+            let (inherited_parent_version, override_patch) = match snapshot.parent_ref_def {
+                Some((parent_ver, ref parent_def)) => {
+                    let patch =
+                        compute_override_patch(parent_def, &definition).map_err(|errs| {
+                            let msg = errs
+                                .into_iter()
+                                .map(|e| e.message)
+                                .collect::<Vec<_>>()
+                                .join("; ");
+                            ServerError::Validation(msg)
+                        })?;
+                    (Some(parent_ver), Some(patch))
+                }
+                None => (None, None),
+            };
+
             let definition_hash = hash_policy_definition(&definition)?;
             let target_index = PolicyTargetIndex::from_definition(&definition);
             let response_definition = definition.clone();
@@ -15537,6 +15654,8 @@ impl InMemoryStore {
                 response_definition,
                 definition_hash,
                 target_index,
+                inherited_parent_version,
+                override_patch,
             })
         }
 
@@ -15555,8 +15674,18 @@ impl InMemoryStore {
                 || policy.environment != fp.environment
                 || policy.latest_version != fp.latest_version
                 || policy.latest_approved_version != fp.latest_approved_version
+                || policy.parent_policy_id != fp.parent_policy_id
             {
                 return false;
+            }
+            if let (Some(parent_id), Some(parent_ver)) = (fp.parent_policy_id, fp.parent_version) {
+                let current_hash = guard
+                    .policy_versions
+                    .get(&(parent_id, parent_ver))
+                    .map(|pv| pv.definition_hash.as_str());
+                if current_hash != fp.parent_definition_hash.as_deref() {
+                    return false;
+                }
             }
             let Some(base_pv) = guard
                 .policy_versions
@@ -15611,13 +15740,15 @@ impl InMemoryStore {
             deduped_ids: Vec<Uuid>,
             ready: PrecomputedApplySchemaChanges,
         ) -> Result<(ApplySchemaChangesToDraftResponse, AuditEvent)> {
-            let enriched_pv = guard.commit_draft_policy_version(
+            let enriched_pv = guard.commit_draft_policy_version_with_inheritance(
                 policy_id,
                 actor.id(),
                 ready.definition,
                 ready.response_definition,
                 ready.definition_hash,
                 ready.target_index,
+                ready.inherited_parent_version,
+                ready.override_patch,
             )?;
 
             let audit_event = AuditEvent {
@@ -16265,6 +16396,11 @@ impl InMemoryStore {
                 if let Some(policy) = guard.policies.get_mut(&policy_id) {
                     policy.latest_version_state = latest_state;
                     policy.latest_approved_version = Some(version);
+                    if policy.parent_policy_id.is_some()
+                        && let Some(approved_parent_ver) = enriched_version.inherited_parent_version
+                    {
+                        policy.inherited_parent_version = Some(approved_parent_ver);
+                    }
                 }
             }
 
@@ -22522,24 +22658,32 @@ impl MetadataStore for InMemoryStore {
         } else {
             None
         };
-        let prev_parent_def = if policy.latest_version > 1 {
+        let effective_parent_version = latest_child_pv
+            .and_then(|pv| pv.inherited_parent_version)
+            .or(inherited_parent_version);
+        let effective_parent_def = effective_parent_version
+            .and_then(|v| guard.policy_versions.get(&(parent_id, v)))
+            .map(|pv| &pv.definition);
+        let prev_parent_def = if effective_parent_version != inherited_parent_version {
+            inherited_parent_def.as_ref()
+        } else if policy.latest_version > 1 {
             guard
                 .policy_versions
                 .get(&(policy_id, policy.latest_version - 1))
                 .and_then(|prev_child| prev_child.inherited_parent_version)
-                .filter(|prev_ver| Some(*prev_ver) != inherited_parent_version)
+                .filter(|prev_ver| Some(*prev_ver) != effective_parent_version)
                 .and_then(|prev_ver| guard.policy_versions.get(&(parent_id, prev_ver)))
                 .map(|pv| &pv.definition)
         } else {
             None
         };
 
-        let column_origins = match (&inherited_parent_def, latest_child_pv) {
+        let column_origins = match (effective_parent_def, latest_child_pv) {
             (Some(p_def), Some(c_pv)) => compute_column_origins(
                 p_def,
                 &c_pv.definition,
                 prev_parent_def,
-                inherited_parent_version,
+                effective_parent_version,
             ),
             _ => Vec::new(),
         };
@@ -22640,22 +22784,32 @@ impl MetadataStore for InMemoryStore {
                 .and_then(|v| guard.policy_versions.get(&(parent_id, v)))
                 .map(|pv| pv.definition.clone());
 
-            let current_patch = if child.latest_version > 0 {
+            let (current_patch, pre_conflicts) = if child.latest_version > 0 {
                 let latest_child_pv = guard
                     .policy_versions
                     .get(&(policy_id, child.latest_version))
                     .cloned();
-                match (latest_child_pv, prev_parent_def.as_ref()) {
-                    (Some(pv), _) if pv.override_patch.is_some() => {
-                        pv.override_patch.unwrap_or_default()
+                match latest_child_pv {
+                    Some(pv) if pv.override_patch.is_some() => {
+                        (pv.override_patch.unwrap_or_default(), Vec::new())
                     }
-                    (Some(pv), Some(prev_def)) => {
-                        compute_override_patch(prev_def, &pv.definition).unwrap_or_default()
+                    Some(pv) => {
+                        let patch_base_def = pv
+                            .inherited_parent_version
+                            .and_then(|v| guard.policy_versions.get(&(parent_id, v)))
+                            .map(|p| &p.definition)
+                            .or(prev_parent_def.as_ref());
+                        match patch_base_def {
+                            Some(base_def) => {
+                                compute_override_patch_lenient(base_def, &pv.definition)
+                            }
+                            None => (PolicyOverridePatch::default(), Vec::new()),
+                        }
                     }
-                    _ => PolicyOverridePatch::default(),
+                    None => (PolicyOverridePatch::default(), Vec::new()),
                 }
             } else {
-                PolicyOverridePatch::default()
+                (PolicyOverridePatch::default(), Vec::new())
             };
 
             let mut merged = resolve_child_definition(
@@ -22664,6 +22818,11 @@ impl MetadataStore for InMemoryStore {
                 prev_parent_def.as_ref(),
                 child.environment,
             );
+            if !pre_conflicts.is_empty() {
+                let mut combined_conflicts = pre_conflicts;
+                combined_conflicts.append(&mut merged.conflicts);
+                merged.conflicts = combined_conflicts;
+            }
 
             // Enforce all policy and lower-env guardrails on the effective merged child definition.
             guard.validate_policy_definition(
@@ -22687,9 +22846,6 @@ impl MetadataStore for InMemoryStore {
                 Some(merged.cleaned_patch),
             )?;
 
-            if let Some(policy_mut) = guard.policies.get_mut(&policy_id) {
-                policy_mut.inherited_parent_version = Some(target_parent_ver);
-            }
             guard.sync_policy_preset_index(policy_id);
             let updated_policy = guard
                 .policies

@@ -77,10 +77,10 @@ async fn create_and_login(
     app: &Router,
     store: &InMemoryStore,
     username: &str,
-    password: &str,
     roles: Vec<Role>,
 ) -> String {
-    let pw = secret_string(password);
+    let ephemeral_pass = format!("ephemeral-{}", Uuid::new_v4());
+    let pw = secret_string(&ephemeral_pass);
     let hash = hash_password_async(pw).await.expect("hash password");
     store
         .create_user(NewUser {
@@ -97,7 +97,7 @@ async fn create_and_login(
         Method::POST,
         "/api/auth/login",
         None,
-        Some(json!({ "username": username, "password": password })),
+        Some(json!({ "username": username, "password": ephemeral_pass })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "login failed: {body}");
@@ -110,32 +110,10 @@ async fn setup_harness() -> InheritanceHarness {
     let state = AppState::new(store.clone());
     let app = build_router(state);
 
-    let admin_tok =
-        create_and_login(&app, &store, "admin", "Admin-Pass-2026!", vec![Role::Admin]).await;
-    let steward_tok = create_and_login(
-        &app,
-        &store,
-        "steward",
-        "Steward-Pass-2026!",
-        vec![Role::DataSteward],
-    )
-    .await;
-    let approver_tok = create_and_login(
-        &app,
-        &store,
-        "approver",
-        "Approver-Pass-2026!",
-        vec![Role::Approver],
-    )
-    .await;
-    let operator_tok = create_and_login(
-        &app,
-        &store,
-        "operator",
-        "Operator-Pass-2026!",
-        vec![Role::Operator],
-    )
-    .await;
+    let admin_tok = create_and_login(&app, &store, "admin", vec![Role::Admin]).await;
+    let steward_tok = create_and_login(&app, &store, "steward", vec![Role::DataSteward]).await;
+    let approver_tok = create_and_login(&app, &store, "approver", vec![Role::Approver]).await;
+    let operator_tok = create_and_login(&app, &store, "operator", vec![Role::Operator]).await;
 
     let (status, conn_body) = send_json(
         &app,
@@ -587,6 +565,10 @@ async fn linked_child_lifecycle_sync_conflicts_guardrails_and_detach() {
     assert_eq!(sync_resp.version.version, 3);
     assert_eq!(sync_resp.version.state, PolicyVersionState::Draft);
     assert_eq!(sync_resp.version.inherited_parent_version, Some(2));
+    // While synced v3 is still a Draft, policy.inherited_parent_version stays at 1 and
+    // parent_update_available remains true until v3 is approved.
+    assert_eq!(sync_resp.policy.inherited_parent_version, Some(1));
+    assert_eq!(sync_resp.policy.parent_update_available, Some(true));
     let synced_cols = &sync_resp.version.definition.tables[0].columns;
     assert_eq!(synced_cols.len(), 4);
     assert!(synced_cols.iter().any(|c| c.column == "phone_number"));
@@ -641,6 +623,24 @@ async fn linked_child_lifecycle_sync_conflicts_guardrails_and_detach() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+
+    // Once approved, policy.inherited_parent_version advances to 2 and parent_update_available clears.
+    let (status, list_body) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/policies",
+        Some(&h.steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let policies: Vec<Policy> = serde_json::from_value(list_body).expect("policies list");
+    let approved_child = policies
+        .iter()
+        .find(|p| p.id == child.id)
+        .expect("child in policies list");
+    assert_eq!(approved_child.inherited_parent_version, Some(2));
+    assert_eq!(approved_child.parent_update_available, Some(false));
 
     // 9. Conflict detection: parent v3 locks `email` which child overrode -> sync reports LockedByParent conflict
     let (status, _) = send_json(
@@ -898,4 +898,243 @@ async fn clone_pipeline_with_link_to_parent_surfaces_parent_policy_update() {
         .expect("child pipeline in list");
     assert_eq!(listed_child.parent_pipeline_id, Some(parent_pipe.id));
     assert_eq!(listed_child.parent_policy_update_available, Some(true));
+}
+
+#[tokio::test]
+async fn linked_child_rejects_locked_row_override_and_table_mode_change() {
+    let h = setup_harness().await;
+    let parent = create_and_approve_parent(&h).await;
+
+    let (status, child_body) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{}/clone", parent.id),
+        Some(&h.steward_tok),
+        Some(json!({
+            "name": "child-lock-guards",
+            "environment": "prod-analytics",
+            "inheritance_mode": "linked_child"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "clone child: {child_body}");
+    let child: Policy = serde_json::from_value(child_body).expect("child policy");
+
+    // Attempt 1: bypass locked `ssn` via row_overrides -> must be rejected.
+    let (status, err_row) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{}/versions", child.id),
+        Some(&h.steward_tok),
+        Some(json!({
+            "definition": {
+                "tables": [{
+                    "schema_name": "dbo",
+                    "table_name": "Patients",
+                    "mode": "de_identify",
+                    "columns": [
+                        { "column": "patient_id", "classification": "public", "action": "keep" },
+                        { "column": "ssn", "classification": "phi.direct", "action": "redact" },
+                        { "column": "email", "classification": "phi.direct", "action": "tokenize" }
+                    ],
+                    "rows": [{
+                        "when": "patient_id > 0",
+                        "column_overrides": { "ssn": "keep" }
+                    }]
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "row_overrides bypass on locked column must be rejected: {err_row}"
+    );
+
+    // Attempt 2: change table mode on a table with locked columns -> must be rejected.
+    let (status, err_mode) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{}/versions", child.id),
+        Some(&h.steward_tok),
+        Some(json!({
+            "definition": {
+                "tables": [{
+                    "schema_name": "dbo",
+                    "table_name": "Patients",
+                    "mode": "truncate",
+                    "columns": [
+                        { "column": "patient_id", "classification": "public", "action": "keep" },
+                        { "column": "ssn", "classification": "phi.direct", "action": "redact" },
+                        { "column": "email", "classification": "phi.direct", "action": "tokenize" }
+                    ],
+                    "rows": []
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "table_overrides.mode change on table with locked columns must be rejected: {err_mode}"
+    );
+}
+
+#[tokio::test]
+async fn propagate_transform_preset_respects_parent_locks_and_updates_override_patch() {
+    let h = setup_harness().await;
+
+    // Create a custom transform preset used by both a locked column (`ssn`) and an unlocked column (`email`).
+    let (status, preset_body) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/transform-presets",
+        Some(&h.steward_tok),
+        Some(json!({
+            "name": "synth-pii-mask",
+            "description": "Initial mask preset",
+            "action": "redact"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create preset: {preset_body}");
+    let preset_id: Uuid = serde_json::from_value(preset_body["id"].clone()).expect("preset id");
+
+    // Create and approve parent policy referencing the preset on both `ssn` (locked) and `email` (unlocked).
+    let (status, parent_body) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/policies",
+        Some(&h.steward_tok),
+        Some(json!({
+            "name": "parent-preset-lock",
+            "connection_id": h.conn_id,
+            "sink_id": h.sink_id,
+            "environment": "prod-analytics",
+            "target_mode": "raw"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let parent: Policy = serde_json::from_value(parent_body).expect("parent policy");
+
+    let (status, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{}/versions", parent.id),
+        Some(&h.steward_tok),
+        Some(json!({
+            "definition": {
+                "tables": [{
+                    "schema_name": "dbo",
+                    "table_name": "Patients",
+                    "mode": "de_identify",
+                    "columns": [
+                        { "column": "patient_id", "classification": "public", "action": "keep" },
+                        { "column": "ssn", "classification": "phi.direct", "action": "redact", "preset_id": preset_id, "locked_for_children": true },
+                        { "column": "email", "classification": "phi.direct", "action": "redact", "preset_id": preset_id }
+                    ],
+                    "rows": []
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{}/versions/1/submit", parent.id),
+        Some(&h.steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{}/versions/1/approve", parent.id),
+        Some(&h.approver_tok),
+        Some(json!({ "comment": "Approve parent" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Clone linked child.
+    let (status, child_body) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{}/clone", parent.id),
+        Some(&h.steward_tok),
+        Some(json!({
+            "name": "child-preset-lock",
+            "environment": "prod-analytics",
+            "inheritance_mode": "linked_child"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let child: Policy = serde_json::from_value(child_body).expect("child policy");
+
+    // Update the preset to `null`, then propagate to the linked child.
+    let (status, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/transform-presets/{preset_id}"),
+        Some(&h.steward_tok),
+        Some(json!({
+            "name": "synth-pii-mask",
+            "description": "Updated to null",
+            "action": "null"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, prop_body) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/transform-presets/{preset_id}/propagate"),
+        Some(&h.steward_tok),
+        Some(json!({
+            "policy_ids": [child.id],
+            "include_overrides": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "propagate preset: {prop_body}");
+
+    // Inspect child's latest version: `ssn` must stay `redact` (locked), `email` becomes `null`,
+    // and `override_patch` must reflect the `email` override (not be stale/empty).
+    let (status, versions_body) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/policies/{}/versions", child.id),
+        Some(&h.steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let versions: Vec<PolicyVersion> = serde_json::from_value(versions_body).expect("versions");
+    let latest = versions.last().expect("latest child version");
+    let ssn_col = latest.definition.tables[0]
+        .columns
+        .iter()
+        .find(|c| c.column == "ssn")
+        .expect("ssn col");
+    let email_col = latest.definition.tables[0]
+        .columns
+        .iter()
+        .find(|c| c.column == "email")
+        .expect("email col");
+    assert_eq!(ssn_col.action, unbak_server::models::ColumnAction::Redact);
+    assert_eq!(email_col.action, unbak_server::models::ColumnAction::Null);
+    let patch = latest
+        .override_patch
+        .as_ref()
+        .expect("override_patch must be present");
+    assert_eq!(patch.column_overrides.len(), 1);
+    assert_eq!(patch.column_overrides[0].column, "email");
 }
