@@ -1425,6 +1425,12 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
             className="text-xs"
           />
 
+          <LoadingStatus
+            active={!sessionsQuery.isError && sessionsQuery.isLoading}
+            className="py-8 text-center text-sm text-on-surface-variant"
+          >
+            Loading active sessions…
+          </LoadingStatus>
           {sessionsQuery.isError ? (
             <QueryErrorBanner
               error={sessionsQuery.error}
@@ -1432,11 +1438,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
               onRetry={() => void sessionsQuery.refetch()}
               isRetrying={sessionsQuery.isFetching}
             />
-          ) : sessionsQuery.isLoading ? (
-            <LoadingStatus className="py-8 text-center text-sm text-on-surface-variant">
-              Loading active sessions…
-            </LoadingStatus>
-          ) : sessions.length === 0 ? (
+          ) : sessionsQuery.isLoading ? null : sessions.length === 0 ? (
             <EmptyState
               icon={Monitor}
               title="No active interactive sessions"
@@ -1993,6 +1995,12 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
             </div>
           )}
 
+          <LoadingStatus
+            active={!tokensQuery.isError && tokensQuery.isLoading}
+            className="py-10 text-center text-sm text-on-surface-variant"
+          >
+            Loading personal API tokens…
+          </LoadingStatus>
           {tokensQuery.isError ? (
             <QueryErrorBanner
               error={tokensQuery.error}
@@ -2000,11 +2008,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
               onRetry={() => void tokensQuery.refetch()}
               isRetrying={tokensQuery.isFetching}
             />
-          ) : tokensQuery.isLoading ? (
-            <LoadingStatus className="py-10 text-center text-sm text-on-surface-variant">
-              Loading personal API tokens…
-            </LoadingStatus>
-          ) : tokens.length === 0 ? (
+          ) : tokensQuery.isLoading ? null : tokens.length === 0 ? (
             <EmptyState
               icon={KeyRound}
               title="No personal API tokens yet"

@@ -28,6 +28,8 @@ export interface LiveStatusRegionProps {
   children?: ReactNode;
   /** Optional inline next-step action button rendered beside Dismiss. */
   action?: LiveStatusAction;
+  /** Optional custom action control(s) rendered outside `role="status"`/`role="alert"` beside Dismiss. */
+  actionSlot?: ReactNode;
   /** Optional ref forwarded to the action button (e.g. for focus handoff). */
   actionRef?: Ref<HTMLButtonElement>;
   /** Optional callback to render a Dismiss button inside the inline banner. */
@@ -125,6 +127,7 @@ export function LiveStatusRegion({
   icon,
   children,
   action,
+  actionSlot,
   actionRef,
   onDismiss,
   dismissLabel = 'Dismiss',
@@ -245,7 +248,7 @@ export function LiveStatusRegion({
             {politeMessage && children && <div className="mt-1">{children}</div>}
           </div>
         </div>
-        {politeMessage && (action || onDismiss) && (
+        {politeMessage && (action || actionSlot || onDismiss) && (
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             {action && (
               <button
@@ -257,6 +260,7 @@ export function LiveStatusRegion({
                 {action.label}
               </button>
             )}
+            {actionSlot}
             {onDismiss && (
               <button
                 type="button"
@@ -281,7 +285,7 @@ export function LiveStatusRegion({
             {icon === null ? null : icon !== undefined ? icon : <ToneIcon tone="error" />}
             <span className="wrap-break-word">{alertMessage}</span>
           </div>
-          {(action || onDismiss) && (
+          {(action || actionSlot || onDismiss) && (
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               {action && (
                 <button
@@ -293,6 +297,7 @@ export function LiveStatusRegion({
                   {action.label}
                 </button>
               )}
+              {actionSlot}
               {onDismiss && (
                 <button
                   type="button"

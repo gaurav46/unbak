@@ -1363,15 +1363,16 @@ export function PipelineSyncStatusPanel({
         </div>
       </div>
 
-      {timelineQuery.isPending ? (
-        <LoadingStatus
-          testId={`pipeline-timeline-loading-${pipelineId}`}
-          className="py-6 text-xs text-slate-600 flex items-center gap-2"
-        >
-          <RefreshCw className="h-3.5 w-3.5 animate-spin text-indigo-700" aria-hidden="true" />
-          <span>Loading timeline for {pipelineName}…</span>
-        </LoadingStatus>
-      ) : hasUncachedTimelineError ? (
+      <LoadingStatus
+        active={timelineQuery.isPending}
+        testId={`pipeline-timeline-loading-${pipelineId}`}
+        className="py-6 text-xs text-slate-600 flex items-center gap-2"
+      >
+        <RefreshCw className="h-3.5 w-3.5 animate-spin text-indigo-700" aria-hidden="true" />
+        <span>Loading timeline for {pipelineName}…</span>
+      </LoadingStatus>
+
+      {timelineQuery.isPending ? null : hasUncachedTimelineError ? (
         <QueryErrorBanner
           title="Unable to load pipeline timeline."
           error={timelineQuery.error}
@@ -1524,49 +1525,29 @@ export function PipelineSyncStatusPanel({
   );
 
   const renderSyncStatusPanel = () => {
-    if (summaryQuery.isPending) {
-      return (
-        <LoadingStatus
-          testId={`pipeline-sync-summary-loading-${pipelineId}`}
-          className="text-xs text-slate-600 flex items-center gap-2"
-        >
-          <RefreshCw className="h-3.5 w-3.5 animate-spin text-indigo-700" aria-hidden="true" />
-          <span>Loading sync summary for {pipelineName}…</span>
-        </LoadingStatus>
-      );
-    }
-
-    if (hasUncachedSummaryError) {
-      return (
-        <QueryErrorBanner
-          title="Unable to load sync summary."
-          error={summaryQuery.error}
-          onRetry={() => void summaryQuery.refetch()}
-          isRetrying={summaryQuery.isFetching}
-          testId={`pipeline-sync-summary-error-${pipelineId}`}
-        />
-      );
-    }
-
-    if (!summary || summary.runs.length === 0) {
-      return (
-        <>
-          {refreshErrorBanner}
-          <div className="rounded-lg border border-dashed border-outline bg-slate-50/60 px-4 py-6 text-center space-y-1.5">
-            <div className="mx-auto flex h-8 w-8 items-center justify-center rounded-full bg-slate-100 text-slate-500">
-              <Activity className="h-4 w-4" aria-hidden="true" />
-            </div>
-            <p className="text-sm font-semibold text-slate-900">No sync history yet</p>
-            <p className="text-xs text-slate-600 max-w-md mx-auto">
-              Sync history and per-table freshness appear here after the first run for{' '}
-              <span className="font-mono font-medium text-slate-800">{pipelineName}</span>.
-            </p>
+    const syncContent = summaryQuery.isPending ? null : hasUncachedSummaryError ? (
+      <QueryErrorBanner
+        title="Unable to load sync summary."
+        error={summaryQuery.error}
+        onRetry={() => void summaryQuery.refetch()}
+        isRetrying={summaryQuery.isFetching}
+        testId={`pipeline-sync-summary-error-${pipelineId}`}
+      />
+    ) : !summary || summary.runs.length === 0 ? (
+      <>
+        {refreshErrorBanner}
+        <div className="rounded-lg border border-dashed border-outline bg-slate-50/60 px-4 py-6 text-center space-y-1.5">
+          <div className="mx-auto flex h-8 w-8 items-center justify-center rounded-full bg-slate-100 text-slate-500">
+            <Activity className="h-4 w-4" aria-hidden="true" />
           </div>
-        </>
-      );
-    }
-
-    return (
+          <p className="text-sm font-semibold text-slate-900">No sync history yet</p>
+          <p className="text-xs text-slate-600 max-w-md mx-auto">
+            Sync history and per-table freshness appear here after the first run for{' '}
+            <span className="font-mono font-medium text-slate-800">{pipelineName}</span>.
+          </p>
+        </div>
+      </>
+    ) : (
       <>
         {refreshErrorBanner}
 
@@ -1599,6 +1580,20 @@ export function PipelineSyncStatusPanel({
           clearDisabledReason={clearDisabledReason}
           onClearTable={onClearTable}
         />
+      </>
+    );
+
+    return (
+      <>
+        {syncContent}
+        <LoadingStatus
+          active={summaryQuery.isPending}
+          testId={`pipeline-sync-summary-loading-${pipelineId}`}
+          className="text-xs text-slate-600 flex items-center gap-2"
+        >
+          <RefreshCw className="h-3.5 w-3.5 animate-spin text-indigo-700" aria-hidden="true" />
+          <span>Loading sync summary for {pipelineName}…</span>
+        </LoadingStatus>
       </>
     );
   };

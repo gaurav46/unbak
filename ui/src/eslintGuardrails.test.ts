@@ -318,3 +318,128 @@ describe('ESLint React 19 context provider guardrails', () => {
     expect(violations).toEqual([]);
   });
 });
+
+describe('ESLint live status and LoadingStatus guardrails', () => {
+  async function lintLiveRegionRules(
+    code: string,
+    relativePath = 'src/components/RealtimeNotifications.tsx',
+  ) {
+    const results = await sharedEslint.lintText(code, {
+      filePath: resolve(UI_ROOT, relativePath),
+    });
+    return results.flatMap((result) =>
+      result.messages.filter((msg) => msg.ruleId === 'no-restricted-syntax'),
+    );
+  }
+
+  it('rejects conditionally mounted role="status" elements via && or ternary', async () => {
+    const violations = await lintLiveRegionRules(`
+      export function BadConditionalStatus({ ready, msg }: { ready: boolean; msg: string | null }) {
+        return (
+          <div>
+            {msg && <div role="status">{msg}</div>}
+            {ready ? <p role="status">Ready</p> : <span role="status">Waiting</span>}
+          </div>
+        );
+      }
+    `);
+
+    expect(violations).toHaveLength(3);
+    for (const v of violations) {
+      expect(v.message).toContain('role="status"');
+      expect(v.message).toContain('LiveStatusRegion');
+    }
+  });
+
+  it('rejects interactive buttons nested inside role="status"', async () => {
+    const violations = await lintLiveRegionRules(`
+      import { ActionButton, OutlinedButton } from './FormControls';
+
+      export function BadButtonsInStatus() {
+        return (
+          <div role="status">
+            <span>Saved.</span>
+            <button type="button">Copy</button>
+            <OutlinedButton size="sm">Retry</OutlinedButton>
+            <ActionButton size="sm">Undo</ActionButton>
+          </div>
+        );
+      }
+    `);
+
+    expect(violations).toHaveLength(3);
+    for (const v of violations) {
+      expect(v.message).toContain('outside role="status"');
+    }
+  });
+
+  it('rejects <LoadingStatus> without an active prop outside fallback wrappers', async () => {
+    const violations = await lintLiveRegionRules(`
+      import { LoadingStatus } from './LiveStatusRegion';
+
+      export function BadLoading({ loading }: { loading: boolean }) {
+        return <div>{loading && <LoadingStatus>Loading…</LoadingStatus>}</div>;
+      }
+    `);
+
+    expect(violations).toHaveLength(1);
+    expect(violations[0]?.message).toContain('active={...}');
+  });
+
+  it('allows persistent role="status", actionSlot siblings, <LoadingStatus active={...}>, Suspense fallbacks, and approved fallback files', async () => {
+    const validConsumer = await lintLiveRegionRules(`
+      import { Suspense } from 'react';
+      import { OutlinedButton } from './FormControls';
+      import { LiveStatusRegion, LoadingStatus } from './LiveStatusRegion';
+
+      export function GoodLiveRegions({
+        loading,
+        notice,
+      }: {
+        loading: boolean;
+        notice: string | null;
+      }) {
+        return (
+          <div>
+            <LiveStatusRegion
+              message={notice}
+              actionSlot={<OutlinedButton size="sm">Retry</OutlinedButton>}
+            />
+            <LoadingStatus active={loading}>Loading…</LoadingStatus>
+            <Suspense fallback={<LoadingStatus>Loading panel…</LoadingStatus>}>
+              <div>Content</div>
+            </Suspense>
+          </div>
+        );
+      }
+    `);
+
+    expect(validConsumer).toEqual([]);
+
+    const validSkeleton = await lintLiveRegionRules(
+      `
+      import { LoadingStatus } from './LiveStatusRegion';
+
+      export function TableSkeleton() {
+        return <LoadingStatus>Loading table…</LoadingStatus>;
+      }
+    `,
+      'src/components/Skeleton.tsx',
+    );
+
+    expect(validSkeleton).toEqual([]);
+
+    const validOidc = await lintLiveRegionRules(
+      `
+      import { LoadingStatus } from '../components/LiveStatusRegion';
+
+      export function OidcCallbackScreen() {
+        return <LoadingStatus>Completing sign-in…</LoadingStatus>;
+      }
+    `,
+      'src/screens/OidcCallbackScreen.tsx',
+    );
+
+    expect(validOidc).toEqual([]);
+  });
+});

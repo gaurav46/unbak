@@ -4462,28 +4462,28 @@ function ClearDestinationModal({
                         : 'border-slate-200'
                     }`}
                   >
-                    {isLoadingPolicyTables ? (
-                      <div className="px-3 py-2.5 space-y-1.5">
-                        {initialRequestedTables.length > 0 && (
-                          <p className="text-[11px] text-slate-600">
-                            Requested {initialRequestedTables.length === 1 ? 'table' : 'tables'}:{' '}
-                            <span className="font-mono font-medium text-slate-900">
-                              {initialRequestedTables.join(', ')}
-                            </span>
-                          </p>
-                        )}
-                        <LoadingStatus
-                          as="p"
-                          className="flex items-center gap-1.5 text-xs text-slate-500"
-                        >
-                          <LoaderCircle
-                            className="h-3.5 w-3.5 shrink-0 animate-spin text-slate-500"
-                            aria-hidden="true"
-                          />
-                          <span>Loading policy tables…</span>
-                        </LoadingStatus>
-                      </div>
-                    ) : displayTables.length === 0 ? (
+                    <div className={isLoadingPolicyTables ? 'px-3 py-2.5 space-y-1.5' : undefined}>
+                      {isLoadingPolicyTables && initialRequestedTables.length > 0 && (
+                        <p className="text-[11px] text-slate-600">
+                          Requested {initialRequestedTables.length === 1 ? 'table' : 'tables'}:{' '}
+                          <span className="font-mono font-medium text-slate-900">
+                            {initialRequestedTables.join(', ')}
+                          </span>
+                        </p>
+                      )}
+                      <LoadingStatus
+                        active={isLoadingPolicyTables}
+                        as="p"
+                        className="flex items-center gap-1.5 text-xs text-slate-500"
+                      >
+                        <LoaderCircle
+                          className="h-3.5 w-3.5 shrink-0 animate-spin text-slate-500"
+                          aria-hidden="true"
+                        />
+                        <span>Loading policy tables…</span>
+                      </LoadingStatus>
+                    </div>
+                    {isLoadingPolicyTables ? null : displayTables.length === 0 ? (
                       <p className="px-3 py-2.5 text-xs text-slate-500">
                         No policy tables available for this pipeline.
                       </p>
@@ -4856,11 +4856,13 @@ function RunOptionsModal({
                 </option>
               ))}
             </Select>
-            {snapshotsQuery.isLoading && !snapshotsBannerError && (
-              <LoadingStatus as="p" className="text-[11px] text-slate-500">
-                Loading snapshots…
-              </LoadingStatus>
-            )}
+            <LoadingStatus
+              active={snapshotsQuery.isLoading && !snapshotsBannerError}
+              as="p"
+              className="text-[11px] text-slate-500"
+            >
+              Loading snapshots…
+            </LoadingStatus>
             {!snapshotsQuery.isLoading && !snapshotsBannerError && !hasSnapshots && (
               <p className="text-[11px] text-slate-500">
                 No discovered snapshots yet. The run will use the latest available snapshot.
@@ -4960,11 +4962,13 @@ function RunOptionsModal({
               </p>
             )}
 
-            {policyVersionQuery.isLoading && !policyBannerError && (
-              <LoadingStatus as="p" className="text-[11px] text-slate-500">
-                Loading policy tables…
-              </LoadingStatus>
-            )}
+            <LoadingStatus
+              active={policyVersionQuery.isLoading && !policyBannerError}
+              as="p"
+              className="text-[11px] text-slate-500"
+            >
+              Loading policy tables…
+            </LoadingStatus>
 
             {Boolean(policyBannerError) &&
               (isLockedToRequestedTables ? (
@@ -10829,22 +10833,27 @@ function RunDetail({
     window.print();
   }, []);
 
+  const runLoadingStatusNode = (
+    <LoadingStatus active={runQuery.isLoading} as="p" className="text-sm text-slate-500">
+      Loading run…
+    </LoadingStatus>
+  );
+
   if (runQuery.isLoading) {
-    return (
-      <LoadingStatus as="p" className="text-sm text-slate-500">
-        Loading run…
-      </LoadingStatus>
-    );
+    return runLoadingStatusNode;
   }
   if (runQuery.error || !run) {
     return (
-      <QueryErrorBanner
-        error={runQuery.error}
-        title="Unable to load run details."
-        fallback="Run not found."
-        onRetry={() => void runQuery.refetch()}
-        isRetrying={runQuery.isFetching}
-      />
+      <>
+        {runLoadingStatusNode}
+        <QueryErrorBanner
+          error={runQuery.error}
+          title="Unable to load run details."
+          fallback="Run not found."
+          onRetry={() => void runQuery.refetch()}
+          isRetrying={runQuery.isFetching}
+        />
+      </>
     );
   }
 
@@ -11013,1446 +11022,1464 @@ function RunDetail({
   ];
 
   return (
-    <div className="space-y-4 print-run-report">
-      <article
-        aria-label={`Run ${run.id}`}
-        className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5 shadow-xs space-y-4 print:hidden"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2 min-w-0">
-            <Activity className="h-4 w-4 text-indigo-600 shrink-0" aria-hidden="true" />
-            <span className="font-mono text-sm font-semibold break-all sm:break-normal">
-              {run.id}
-            </span>
-            <RunStatusBadge status={run.status} />
-            {diagnosticEnabled && (
-              <DetailPopover
-                heading={
-                  diagnosticExpired ? 'Diagnostic logging expired' : 'Diagnostic logging enabled'
-                }
-                content={
-                  run.diagnostic_reason
-                    ? `Diagnostic logging reason: ${run.diagnostic_reason}`
-                    : diagnosticExpired
-                      ? 'Diagnostic logs expired after 24-hour retention window'
-                      : 'Diagnostic logging enabled (24-hour TTL)'
-                }
-                ariaLabel={`Diagnostic logging details for run ${run.id}`}
-                triggerTestId="run-detail-diagnostic-badge"
-                resetKey={run.id}
-                triggerClassName={
-                  diagnosticExpired
-                    ? 'inline-flex items-center gap-1 rounded-full border border-amber-600 bg-amber-50 px-2.5 py-0.5 text-[11px] font-medium text-amber-900 hover:bg-amber-100 cursor-pointer'
-                    : 'inline-flex items-center gap-1 rounded-full border border-emerald-600 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-medium text-emerald-800 hover:bg-emerald-100 cursor-pointer'
-                }
-              >
-                <ShieldCheck className="h-3 w-3 shrink-0" aria-hidden="true" />
-                {diagnosticExpired ? 'Diagnostic Expired' : 'Diagnostic Enabled'}
-              </DetailPopover>
-            )}
-            {run.clear_only && (
-              <span
-                data-testid="run-detail-clear-badge"
-                className="inline-flex items-center rounded-full border border-rose-200 bg-rose-50 px-2.5 py-0.5 text-[11px] font-medium text-rose-700"
-              >
-                Clear only
+    <>
+      {runLoadingStatusNode}
+      <div className="space-y-4 print-run-report">
+        <article
+          aria-label={`Run ${run.id}`}
+          className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5 shadow-xs space-y-4 print:hidden"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
+              <Activity className="h-4 w-4 text-indigo-600 shrink-0" aria-hidden="true" />
+              <span className="font-mono text-sm font-semibold break-all sm:break-normal">
+                {run.id}
               </span>
-            )}
-            {(() => {
-              const scopeLabel = formatRunTableScope(run);
-              if (!scopeLabel) return null;
-              const scopeContent = run.selected_tables?.length
-                ? run.selected_tables.join(', ')
-                : scopeLabel;
-              return (
+              <RunStatusBadge status={run.status} />
+              {diagnosticEnabled && (
                 <DetailPopover
-                  heading="Selective run"
-                  content={scopeContent}
-                  ariaLabel={`Selective run tables for run ${run.id}`}
-                  triggerTestId="run-detail-scope-badge"
-                  contentMonospace={Boolean(run.selected_tables?.length)}
+                  heading={
+                    diagnosticExpired ? 'Diagnostic logging expired' : 'Diagnostic logging enabled'
+                  }
+                  content={
+                    run.diagnostic_reason
+                      ? `Diagnostic logging reason: ${run.diagnostic_reason}`
+                      : diagnosticExpired
+                        ? 'Diagnostic logs expired after 24-hour retention window'
+                        : 'Diagnostic logging enabled (24-hour TTL)'
+                  }
+                  ariaLabel={`Diagnostic logging details for run ${run.id}`}
+                  triggerTestId="run-detail-diagnostic-badge"
                   resetKey={run.id}
-                  triggerClassName="inline-flex items-center rounded-full border border-indigo-600 bg-indigo-50 px-2.5 py-0.5 text-[11px] font-medium text-indigo-800 hover:bg-indigo-100 cursor-pointer"
+                  triggerClassName={
+                    diagnosticExpired
+                      ? 'inline-flex items-center gap-1 rounded-full border border-amber-600 bg-amber-50 px-2.5 py-0.5 text-[11px] font-medium text-amber-900 hover:bg-amber-100 cursor-pointer'
+                      : 'inline-flex items-center gap-1 rounded-full border border-emerald-600 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-medium text-emerald-800 hover:bg-emerald-100 cursor-pointer'
+                  }
                 >
-                  {scopeLabel}
+                  <ShieldCheck className="h-3 w-3 shrink-0" aria-hidden="true" />
+                  {diagnosticExpired ? 'Diagnostic Expired' : 'Diagnostic Enabled'}
                 </DetailPopover>
-              );
-            })()}
-            <OutlinedButton onClick={() => onCopyId(run.id)} size="sm">
-              {isCopied ? (
-                <>
-                  <Check className="h-3 w-3 text-emerald-700" aria-hidden="true" />
-                  Copied
-                </>
-              ) : (
-                <>
-                  <Copy className="h-3 w-3" aria-hidden="true" />
-                  Copy Run ID
-                </>
               )}
-            </OutlinedButton>
-            <OutlinedButton
-              tone={isLinkCopied ? 'primary' : 'neutral'}
-              onClick={() => {
-                onCopyValue(runLinkUrl);
-                announce(`Copied link to run ${run.id}`);
-              }}
-              size="sm"
-              className={`${isLinkCopied ? 'bg-indigo-50 text-indigo-800' : ''}`}
-            >
-              {isLinkCopied ? (
-                <>
-                  <Check className="h-3 w-3 shrink-0" aria-hidden="true" />
-                  Link copied
-                </>
-              ) : (
-                <>
-                  <LinkHorizontal className="h-3 w-3 shrink-0" aria-hidden="true" />
-                  Copy link
-                </>
-              )}
-            </OutlinedButton>
-            <div ref={downloadMenuContainerRef} className="relative inline-flex items-center gap-1">
-              <ActionButton
-                tone={diagnosticEnabled ? 'primary' : 'outlined'}
-                pending={downloadLogs.isPending}
-                pendingLabel="Downloading…"
-                preserveFocusWhenPending
-                onClick={() => handleDownloadLogs('text', 'redacted')}
-                icon={<Download className="h-3 w-3 shrink-0" aria-hidden="true" />}
-                size="sm"
-              >
-                Download Logs
-              </ActionButton>
-              <ActionButton
-                ref={downloadMenuTriggerRef}
-                tone={diagnosticEnabled ? 'primary' : 'outlined'}
-                pending={downloadLogs.isPending}
-                preserveFocusWhenPending
-                aria-label="Download log options"
-                aria-haspopup="menu"
-                aria-expanded={downloadMenuOpen}
-                aria-controls={downloadMenuOpen ? downloadMenuId : undefined}
-                data-testid="download-logs-menu-btn"
-                onClick={handleDownloadMenuTriggerClick}
-                onKeyDown={handleDownloadMenuTriggerKeyDown}
-                icon={<ChevronDown className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
-                iconOnly
-                size="sm"
-              />
-              {downloadMenuOpen && (
-                <div
-                  ref={downloadMenuPanelRef}
-                  id={downloadMenuId}
-                  role="menu"
-                  tabIndex={-1}
-                  aria-label="Download run logs"
-                  data-testid="download-logs-menu"
-                  onKeyDown={handleDownloadMenuKeyDown}
-                  className="absolute right-0 top-full z-30 mt-1.5 w-64 rounded-xl border border-slate-200 bg-white py-1.5 shadow-lg"
+              {run.clear_only && (
+                <span
+                  data-testid="run-detail-clear-badge"
+                  className="inline-flex items-center rounded-full border border-rose-200 bg-rose-50 px-2.5 py-0.5 text-[11px] font-medium text-rose-700"
                 >
-                  <div className="px-3 py-1 text-[11px] font-semibold text-slate-500">
-                    Redacted (.log / .jsonl)
-                  </div>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    data-testid="download-redacted-log-btn"
-                    onClick={() => handleDownloadLogs('text', 'redacted', 'menu')}
-                    className="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs text-slate-800 hover:bg-slate-50 focus-ring-visible"
-                  >
-                    <span>Download redacted.log</span>
-                    <span className="font-mono text-[11px] text-slate-400">.log</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    data-testid="download-redacted-jsonl-btn"
-                    onClick={() => handleDownloadLogs('jsonl', 'redacted', 'menu')}
-                    className="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs text-slate-800 hover:bg-slate-50 focus-ring-visible"
-                  >
-                    <span>Download redacted.jsonl</span>
-                    <span className="font-mono text-[11px] text-slate-400">.jsonl</span>
-                  </button>
-
-                  {canDiagnosticLogs && diagnosticEnabled && (
-                    <>
-                      <div role="separator" className="my-1.5 border-t border-slate-200" />
-                      <div className="flex items-center gap-1.5 px-3 py-1 text-[11px] font-semibold text-amber-900">
-                        <ShieldCheck
-                          className="h-3.5 w-3.5 shrink-0 text-amber-700"
-                          aria-hidden="true"
-                        />
-                        <span>Diagnostic — Audited (.log / .jsonl)</span>
-                      </div>
-                      {diagnosticExpired ? (
-                        <p
-                          data-testid="download-diagnostic-expired-note"
-                          className="px-3 py-1.5 text-[11px] text-slate-500"
-                        >
-                          Diagnostic logs expired after the 24h retention window.
-                        </p>
-                      ) : (
-                        <>
-                          <button
-                            type="button"
-                            role="menuitem"
-                            data-testid="download-diagnostic-log-btn"
-                            onClick={() => handleDownloadLogs('text', 'diagnostic', 'menu')}
-                            className="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs text-slate-800 hover:bg-amber-50/70 focus-ring-visible"
-                          >
-                            <span>Download diagnostic.log</span>
-                            <span className="font-mono text-[11px] text-amber-700">.log</span>
-                          </button>
-                          <button
-                            type="button"
-                            role="menuitem"
-                            data-testid="download-diagnostic-jsonl-btn"
-                            onClick={() => handleDownloadLogs('jsonl', 'diagnostic', 'menu')}
-                            className="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs text-slate-800 hover:bg-amber-50/70 focus-ring-visible"
-                          >
-                            <span>Download diagnostic.jsonl</span>
-                            <span className="font-mono text-[11px] text-amber-700">.jsonl</span>
-                          </button>
-                        </>
-                      )}
-                    </>
-                  )}
-                </div>
+                  Clear only
+                </span>
               )}
+              {(() => {
+                const scopeLabel = formatRunTableScope(run);
+                if (!scopeLabel) return null;
+                const scopeContent = run.selected_tables?.length
+                  ? run.selected_tables.join(', ')
+                  : scopeLabel;
+                return (
+                  <DetailPopover
+                    heading="Selective run"
+                    content={scopeContent}
+                    ariaLabel={`Selective run tables for run ${run.id}`}
+                    triggerTestId="run-detail-scope-badge"
+                    contentMonospace={Boolean(run.selected_tables?.length)}
+                    resetKey={run.id}
+                    triggerClassName="inline-flex items-center rounded-full border border-indigo-600 bg-indigo-50 px-2.5 py-0.5 text-[11px] font-medium text-indigo-800 hover:bg-indigo-100 cursor-pointer"
+                  >
+                    {scopeLabel}
+                  </DetailPopover>
+                );
+              })()}
+              <OutlinedButton onClick={() => onCopyId(run.id)} size="sm">
+                {isCopied ? (
+                  <>
+                    <Check className="h-3 w-3 text-emerald-700" aria-hidden="true" />
+                    Copied
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3 w-3" aria-hidden="true" />
+                    Copy Run ID
+                  </>
+                )}
+              </OutlinedButton>
+              <OutlinedButton
+                tone={isLinkCopied ? 'primary' : 'neutral'}
+                onClick={() => {
+                  onCopyValue(runLinkUrl);
+                  announce(`Copied link to run ${run.id}`);
+                }}
+                size="sm"
+                className={`${isLinkCopied ? 'bg-indigo-50 text-indigo-800' : ''}`}
+              >
+                {isLinkCopied ? (
+                  <>
+                    <Check className="h-3 w-3 shrink-0" aria-hidden="true" />
+                    Link copied
+                  </>
+                ) : (
+                  <>
+                    <LinkHorizontal className="h-3 w-3 shrink-0" aria-hidden="true" />
+                    Copy link
+                  </>
+                )}
+              </OutlinedButton>
+              <div
+                ref={downloadMenuContainerRef}
+                className="relative inline-flex items-center gap-1"
+              >
+                <ActionButton
+                  tone={diagnosticEnabled ? 'primary' : 'outlined'}
+                  pending={downloadLogs.isPending}
+                  pendingLabel="Downloading…"
+                  preserveFocusWhenPending
+                  onClick={() => handleDownloadLogs('text', 'redacted')}
+                  icon={<Download className="h-3 w-3 shrink-0" aria-hidden="true" />}
+                  size="sm"
+                >
+                  Download Logs
+                </ActionButton>
+                <ActionButton
+                  ref={downloadMenuTriggerRef}
+                  tone={diagnosticEnabled ? 'primary' : 'outlined'}
+                  pending={downloadLogs.isPending}
+                  preserveFocusWhenPending
+                  aria-label="Download log options"
+                  aria-haspopup="menu"
+                  aria-expanded={downloadMenuOpen}
+                  aria-controls={downloadMenuOpen ? downloadMenuId : undefined}
+                  data-testid="download-logs-menu-btn"
+                  onClick={handleDownloadMenuTriggerClick}
+                  onKeyDown={handleDownloadMenuTriggerKeyDown}
+                  icon={<ChevronDown className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
+                  iconOnly
+                  size="sm"
+                />
+                {downloadMenuOpen && (
+                  <div
+                    ref={downloadMenuPanelRef}
+                    id={downloadMenuId}
+                    role="menu"
+                    tabIndex={-1}
+                    aria-label="Download run logs"
+                    data-testid="download-logs-menu"
+                    onKeyDown={handleDownloadMenuKeyDown}
+                    className="absolute right-0 top-full z-30 mt-1.5 w-64 rounded-xl border border-slate-200 bg-white py-1.5 shadow-lg"
+                  >
+                    <div className="px-3 py-1 text-[11px] font-semibold text-slate-500">
+                      Redacted (.log / .jsonl)
+                    </div>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-testid="download-redacted-log-btn"
+                      onClick={() => handleDownloadLogs('text', 'redacted', 'menu')}
+                      className="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs text-slate-800 hover:bg-slate-50 focus-ring-visible"
+                    >
+                      <span>Download redacted.log</span>
+                      <span className="font-mono text-[11px] text-slate-400">.log</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-testid="download-redacted-jsonl-btn"
+                      onClick={() => handleDownloadLogs('jsonl', 'redacted', 'menu')}
+                      className="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs text-slate-800 hover:bg-slate-50 focus-ring-visible"
+                    >
+                      <span>Download redacted.jsonl</span>
+                      <span className="font-mono text-[11px] text-slate-400">.jsonl</span>
+                    </button>
+
+                    {canDiagnosticLogs && diagnosticEnabled && (
+                      <>
+                        <div role="separator" className="my-1.5 border-t border-slate-200" />
+                        <div className="flex items-center gap-1.5 px-3 py-1 text-[11px] font-semibold text-amber-900">
+                          <ShieldCheck
+                            className="h-3.5 w-3.5 shrink-0 text-amber-700"
+                            aria-hidden="true"
+                          />
+                          <span>Diagnostic — Audited (.log / .jsonl)</span>
+                        </div>
+                        {diagnosticExpired ? (
+                          <p
+                            data-testid="download-diagnostic-expired-note"
+                            className="px-3 py-1.5 text-[11px] text-slate-500"
+                          >
+                            Diagnostic logs expired after the 24h retention window.
+                          </p>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              data-testid="download-diagnostic-log-btn"
+                              onClick={() => handleDownloadLogs('text', 'diagnostic', 'menu')}
+                              className="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs text-slate-800 hover:bg-amber-50/70 focus-ring-visible"
+                            >
+                              <span>Download diagnostic.log</span>
+                              <span className="font-mono text-[11px] text-amber-700">.log</span>
+                            </button>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              data-testid="download-diagnostic-jsonl-btn"
+                              onClick={() => handleDownloadLogs('jsonl', 'diagnostic', 'menu')}
+                              className="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs text-slate-800 hover:bg-amber-50/70 focus-ring-visible"
+                            >
+                              <span>Download diagnostic.jsonl</span>
+                              <span className="font-mono text-[11px] text-amber-700">.jsonl</span>
+                            </button>
+                          </>
+                        )}
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
-          </div>
-          <div className="flex flex-wrap items-center gap-3">
-            <span className="text-xs text-slate-600 tabular-nums">
-              Read mode <strong>{formatReadMode(run.read_mode)}</strong>
-              {' · '}Duration{' '}
-              <strong>
-                <RunDurationValue
+            <div className="flex flex-wrap items-center gap-3">
+              <span className="text-xs text-slate-600 tabular-nums">
+                Read mode <strong>{formatReadMode(run.read_mode)}</strong>
+                {' · '}Duration{' '}
+                <strong>
+                  <RunDurationValue
+                    startedAt={run.started_at}
+                    finishedAt={run.finished_at}
+                    active={runActive}
+                  />
+                </strong>
+                <RunThroughputSummary
                   startedAt={run.started_at}
                   finishedAt={run.finished_at}
+                  rowsOut={run.rows_out}
+                  bytesWritten={run.bytes_written}
+                  active={runActive}
+                  fallback=" · —"
+                />
+                {run.commit_id && (
+                  <>
+                    {' '}
+                    · commit <span className="font-mono">{run.commit_id}</span>
+                  </>
+                )}
+              </span>
+              {canRerunStatus &&
+                (run.clear_only ? (
+                  <ActionButton
+                    tone="danger"
+                    disabled={!canExecute || !run.pipeline_id || !parentPipeline}
+                    disabledReason={
+                      !run.pipeline_id || !parentPipeline
+                        ? 'Cannot retry clearing because the parent pipeline was deleted.'
+                        : !canExecute
+                          ? 'Clearing destination tables requires the Operator or Admin role.'
+                          : undefined
+                    }
+                    onClick={handleRetryClear}
+                    icon={<Eraser className="h-3.5 w-3.5" aria-hidden="true" />}
+                    data-testid="run-detail-retry-clear-btn"
+                    size="sm"
+                  >
+                    {rerunSelectedTables
+                      ? `Retry Clear Selected Tables (${rerunSelectedTables.length})`
+                      : 'Retry Clear Destination'}
+                  </ActionButton>
+                ) : (
+                  <ActionButton
+                    tone={canRetryFailed ? 'outlined' : 'primary'}
+                    disabled={!canExecute || !run.pipeline_id}
+                    disabledReason={
+                      !run.pipeline_id
+                        ? 'Cannot re-run because the parent pipeline was deleted.'
+                        : !canExecute
+                          ? 'Re-running a pipeline requires the Operator or Admin role.'
+                          : undefined
+                    }
+                    pending={rerun.isPending}
+                    preserveFocusWhenPending
+                    pendingLabel="Starting…"
+                    onClick={handleRerun}
+                    icon={<RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />}
+                    size="sm"
+                  >
+                    {rerunSelectedTables
+                      ? `Re-run Selected Tables (${rerunSelectedTables.length})`
+                      : 'Re-run Pipeline'}
+                  </ActionButton>
+                ))}
+              {canRetryFailed && (
+                <ActionButton
+                  tone="primary"
+                  disabled={
+                    !canExecute ||
+                    !hasActiveStage ||
+                    (isRetryFailedPending &&
+                      (retryingPartitionId !== null || retryingTableKey !== null))
+                  }
+                  disabledReason={retryDisabledReason}
+                  pending={
+                    isRetryFailedPending &&
+                    retryingPartitionId === null &&
+                    retryingTableKey === null
+                  }
+                  preserveFocusWhenPending
+                  pendingLabel="Retrying…"
+                  onClick={handleRetryAllFailed}
+                  icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
+                >
+                  Retry Failed Partitions ({failedPartitionsCount})
+                </ActionButton>
+              )}
+            </div>
+          </div>
+
+          <LiveStatusRegion
+            tone="warning"
+            bannerTestId="run-detail-failure-reason"
+            icon={
+              <TriangleExclamationPoint
+                className="mt-0.5 h-4 w-4 shrink-0 text-rose-700"
+                aria-hidden="true"
+              />
+            }
+            message={
+              run.status === 'failed' && run.failure_reason
+                ? `Run failed: ${run.failure_reason}`
+                : null
+            }
+            className="rounded-lg border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-semibold text-rose-950"
+          />
+
+          <LiveStatusRegion
+            tone="warning"
+            icon={
+              <TriangleExclamationPoint
+                className="mt-0.5 h-4 w-4 shrink-0 text-amber-700"
+                aria-hidden="true"
+              />
+            }
+            message={
+              run.data_committed && run.status === 'failed'
+                ? `Data snapshot committed — post-job SQL stage failed (${postJobFailedCount} ${postJobFailedCount === 1 ? 'script' : 'scripts'})`
+                : null
+            }
+            className="rounded-lg border-amber-300 px-3.5 py-2.5 text-xs font-semibold text-amber-950"
+          >
+            {run.data_committed && run.status === 'failed' && (
+              <p className="font-normal text-amber-900">
+                Committed destination data was preserved and was not rolled back. Inspect the
+                Post-Job Scripts tab for sanitized error details.
+              </p>
+            )}
+          </LiveStatusRegion>
+
+          <LiveStatusRegion
+            tone="warning"
+            icon={
+              <TriangleExclamationPoint
+                className="mt-0.5 h-4 w-4 shrink-0 text-amber-600"
+                aria-hidden="true"
+              />
+            }
+            message={
+              run.data_committed && run.status === 'committed' && postJobWarnedCount > 0
+                ? `Data snapshot committed with ${postJobWarnedCount} post-job script ${postJobWarnedCount === 1 ? 'warning' : 'warnings'} (warn & continue policy).`
+                : null
+            }
+            className="rounded-lg bg-amber-50/80 px-3.5 py-2 text-xs font-normal text-amber-950"
+          />
+
+          <LiveStatusRegion
+            tone="warning"
+            icon={
+              <TriangleExclamationPoint
+                className="h-4 w-4 text-amber-600 shrink-0"
+                aria-hidden="true"
+              />
+            }
+            message={
+              run.status === 'running' && failedPartitionsCount > 0
+                ? `Partial recovery in progress: ${
+                    activePartitions > 0
+                      ? `${activePartitions} ${activePartitions === 1 ? 'partition is' : 'partitions are'} running and `
+                      : ''
+                  }${failedPartitionsCount} failed ${
+                    failedPartitionsCount === 1 ? 'partition still needs' : 'partitions still need'
+                  } retry. You can retry remaining failed partitions now.`
+                : null
+            }
+            className="rounded-lg px-3.5 py-2 text-xs font-medium text-amber-900"
+          />
+
+          {(rerunError || retryError || downloadError) && (
+            <div
+              role="alert"
+              className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
+            >
+              {retryError ?? rerunError ?? downloadError}
+            </div>
+          )}
+
+          {(run.destination_targets?.length ?? 0) > 0 && (
+            <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-xs space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-slate-800">
+                  Resolved destination targets (snapshotted at run start)
+                </span>
+                {run.destination_namespace_mode && (
+                  <span className="rounded-full border border-slate-200 bg-white px-2 py-0.5 font-mono text-[10px] text-slate-600">
+                    mode: {run.destination_namespace_mode}
+                    {run.destination_table_prefix
+                      ? ` · prefix: ${run.destination_table_prefix}`
+                      : ''}
+                  </span>
+                )}
+              </div>
+              <div className="flex flex-wrap gap-1.5 font-mono text-[11px]">
+                {run.destination_targets.map((target: RunDestinationTarget) => (
+                  <span
+                    key={`${target.source_schema}.${target.source_table}`}
+                    className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-slate-700"
+                  >
+                    <span>
+                      {target.source_schema
+                        ? `${target.source_schema}.${target.source_table}`
+                        : target.source_table}
+                    </span>
+                    <span className="text-slate-400" aria-hidden="true">
+                      →
+                    </span>
+                    <span className="font-medium text-emerald-800">
+                      {target.destination_namespace}.{target.destination_table}
+                    </span>
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {remediationSummary && (
+            <section
+              aria-label="Failure remediation guidance"
+              data-testid="run-remediation-banner"
+              data-tone={remediationSummary.tone}
+              className={`rounded-xl border px-4 py-3 text-xs ${
+                remediationSummary.tone === 'rose'
+                  ? 'border-rose-200 bg-rose-50/90 text-rose-950'
+                  : remediationSummary.tone === 'sky'
+                    ? 'border-sky-200 bg-sky-50/90 text-sky-950'
+                    : 'border-amber-200 bg-amber-50/90 text-amber-950'
+              }`}
+            >
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                  {remediationSummary.tone === 'rose' ? (
+                    <CircleExclamationPoint
+                      className="mt-0.5 h-4 w-4 shrink-0 text-rose-600"
+                      aria-hidden="true"
+                    />
+                  ) : remediationSummary.tone === 'sky' ? (
+                    <Clock className="mt-0.5 h-4 w-4 shrink-0 text-sky-600" aria-hidden="true" />
+                  ) : (
+                    <TriangleExclamationPoint
+                      className="mt-0.5 h-4 w-4 shrink-0 text-amber-600"
+                      aria-hidden="true"
+                    />
+                  )}
+                  <div className="min-w-0 space-y-1">
+                    <div className="font-semibold text-sm leading-snug">
+                      {remediationSummary.headline}
+                    </div>
+                    <p className="leading-relaxed opacity-90">
+                      {remediationSummary.description}
+                      {remediationSummary.rateLimitNextAttemptAt && (
+                        <span className="ml-1.5 inline-flex items-center rounded-md bg-sky-100 px-1.5 py-0.5 font-semibold text-sky-900 tabular-nums">
+                          <RetryCountdownLabel
+                            nextAttemptAt={remediationSummary.rateLimitNextAttemptAt}
+                            active={runActive}
+                          />
+                        </span>
+                      )}
+                    </p>
+                    {remediationSummary.secondaryNote && (
+                      <div className="text-[11px] font-medium opacity-80">
+                        {remediationSummary.secondaryNote}
+                      </div>
+                    )}
+                  </div>
+                </div>
+                {remediationSummary.remediationLink && onNavigate && (
+                  <button
+                    type="button"
+                    onClick={() => onNavigate(remediationSummary.remediationLink!.route)}
+                    className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors focus-ring-visible ${
+                      remediationSummary.tone === 'rose'
+                        ? 'border-rose-300 bg-white text-rose-900 hover:bg-rose-100/60'
+                        : remediationSummary.tone === 'sky'
+                          ? 'border-sky-300 bg-white text-sky-900 hover:bg-sky-100/60'
+                          : 'border-amber-300 bg-white text-amber-900 hover:bg-amber-100/60'
+                    }`}
+                  >
+                    <span>{remediationSummary.remediationLink.bannerButtonLabel}</span>
+                    <ExternalLink className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+            </section>
+          )}
+
+          <div>
+            <div className="flex flex-wrap justify-between gap-2 text-xs text-slate-600 mb-1">
+              <span className="font-semibold text-slate-800 tabular-nums">
+                Partitions {done} / {total}
+                {tableRollups.length > 0 && (
+                  <>
+                    {' · '}
+                    {tableRollups.length} {tableRollups.length === 1 ? 'table' : 'tables'}
+                  </>
+                )}
+              </span>
+              <span className="tabular-nums">
+                {formatNumber(run.rows_in)} rows in · {formatNumber(run.rows_out)} rows out ·{' '}
+                {formatBytes(run.bytes_written)}
+                <RunThroughputSummary
+                  startedAt={run.started_at}
+                  finishedAt={run.finished_at}
+                  rowsOut={run.rows_out}
+                  bytesWritten={run.bytes_written}
                   active={runActive}
                 />
-              </strong>
-              <RunThroughputSummary
-                startedAt={run.started_at}
-                finishedAt={run.finished_at}
-                rowsOut={run.rows_out}
-                bytesWritten={run.bytes_written}
-                active={runActive}
-                fallback=" · —"
-              />
-              {run.commit_id && (
-                <>
-                  {' '}
-                  · commit <span className="font-mono">{run.commit_id}</span>
-                </>
-              )}
-            </span>
-            {canRerunStatus &&
-              (run.clear_only ? (
-                <ActionButton
-                  tone="danger"
-                  disabled={!canExecute || !run.pipeline_id || !parentPipeline}
-                  disabledReason={
-                    !run.pipeline_id || !parentPipeline
-                      ? 'Cannot retry clearing because the parent pipeline was deleted.'
-                      : !canExecute
-                        ? 'Clearing destination tables requires the Operator or Admin role.'
-                        : undefined
-                  }
-                  onClick={handleRetryClear}
-                  icon={<Eraser className="h-3.5 w-3.5" aria-hidden="true" />}
-                  data-testid="run-detail-retry-clear-btn"
-                  size="sm"
-                >
-                  {rerunSelectedTables
-                    ? `Retry Clear Selected Tables (${rerunSelectedTables.length})`
-                    : 'Retry Clear Destination'}
-                </ActionButton>
-              ) : (
-                <ActionButton
-                  tone={canRetryFailed ? 'outlined' : 'primary'}
-                  disabled={!canExecute || !run.pipeline_id}
-                  disabledReason={
-                    !run.pipeline_id
-                      ? 'Cannot re-run because the parent pipeline was deleted.'
-                      : !canExecute
-                        ? 'Re-running a pipeline requires the Operator or Admin role.'
-                        : undefined
-                  }
-                  pending={rerun.isPending}
-                  preserveFocusWhenPending
-                  pendingLabel="Starting…"
-                  onClick={handleRerun}
-                  icon={<RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />}
-                  size="sm"
-                >
-                  {rerunSelectedTables
-                    ? `Re-run Selected Tables (${rerunSelectedTables.length})`
-                    : 'Re-run Pipeline'}
-                </ActionButton>
-              ))}
-            {canRetryFailed && (
-              <ActionButton
-                tone="primary"
-                disabled={
-                  !canExecute ||
-                  !hasActiveStage ||
-                  (isRetryFailedPending &&
-                    (retryingPartitionId !== null || retryingTableKey !== null))
-                }
-                disabledReason={retryDisabledReason}
-                pending={
-                  isRetryFailedPending && retryingPartitionId === null && retryingTableKey === null
-                }
-                preserveFocusWhenPending
-                pendingLabel="Retrying…"
-                onClick={handleRetryAllFailed}
-                icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
-              >
-                Retry Failed Partitions ({failedPartitionsCount})
-              </ActionButton>
-            )}
-          </div>
-        </div>
-
-        <LiveStatusRegion
-          tone="warning"
-          bannerTestId="run-detail-failure-reason"
-          icon={
-            <TriangleExclamationPoint
-              className="mt-0.5 h-4 w-4 shrink-0 text-rose-700"
-              aria-hidden="true"
-            />
-          }
-          message={
-            run.status === 'failed' && run.failure_reason
-              ? `Run failed: ${run.failure_reason}`
-              : null
-          }
-          className="rounded-lg border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-semibold text-rose-950"
-        />
-
-        <LiveStatusRegion
-          tone="warning"
-          icon={
-            <TriangleExclamationPoint
-              className="mt-0.5 h-4 w-4 shrink-0 text-amber-700"
-              aria-hidden="true"
-            />
-          }
-          message={
-            run.data_committed && run.status === 'failed'
-              ? `Data snapshot committed — post-job SQL stage failed (${postJobFailedCount} ${postJobFailedCount === 1 ? 'script' : 'scripts'})`
-              : null
-          }
-          className="rounded-lg border-amber-300 px-3.5 py-2.5 text-xs font-semibold text-amber-950"
-        >
-          {run.data_committed && run.status === 'failed' && (
-            <p className="font-normal text-amber-900">
-              Committed destination data was preserved and was not rolled back. Inspect the Post-Job
-              Scripts tab for sanitized error details.
-            </p>
-          )}
-        </LiveStatusRegion>
-
-        <LiveStatusRegion
-          tone="warning"
-          icon={
-            <TriangleExclamationPoint
-              className="mt-0.5 h-4 w-4 shrink-0 text-amber-600"
-              aria-hidden="true"
-            />
-          }
-          message={
-            run.data_committed && run.status === 'committed' && postJobWarnedCount > 0
-              ? `Data snapshot committed with ${postJobWarnedCount} post-job script ${postJobWarnedCount === 1 ? 'warning' : 'warnings'} (warn & continue policy).`
-              : null
-          }
-          className="rounded-lg bg-amber-50/80 px-3.5 py-2 text-xs font-normal text-amber-950"
-        />
-
-        <LiveStatusRegion
-          tone="warning"
-          icon={
-            <TriangleExclamationPoint
-              className="h-4 w-4 text-amber-600 shrink-0"
-              aria-hidden="true"
-            />
-          }
-          message={
-            run.status === 'running' && failedPartitionsCount > 0
-              ? `Partial recovery in progress: ${
-                  activePartitions > 0
-                    ? `${activePartitions} ${activePartitions === 1 ? 'partition is' : 'partitions are'} running and `
-                    : ''
-                }${failedPartitionsCount} failed ${
-                  failedPartitionsCount === 1 ? 'partition still needs' : 'partitions still need'
-                } retry. You can retry remaining failed partitions now.`
-              : null
-          }
-          className="rounded-lg px-3.5 py-2 text-xs font-medium text-amber-900"
-        />
-
-        {(rerunError || retryError || downloadError) && (
-          <div
-            role="alert"
-            className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
-          >
-            {retryError ?? rerunError ?? downloadError}
-          </div>
-        )}
-
-        {(run.destination_targets?.length ?? 0) > 0 && (
-          <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-xs space-y-1.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="font-semibold text-slate-800">
-                Resolved destination targets (snapshotted at run start)
               </span>
-              {run.destination_namespace_mode && (
-                <span className="rounded-full border border-slate-200 bg-white px-2 py-0.5 font-mono text-[10px] text-slate-600">
-                  mode: {run.destination_namespace_mode}
-                  {run.destination_table_prefix ? ` · prefix: ${run.destination_table_prefix}` : ''}
-                </span>
-              )}
             </div>
-            <div className="flex flex-wrap gap-1.5 font-mono text-[11px]">
-              {run.destination_targets.map((target: RunDestinationTarget) => (
-                <span
-                  key={`${target.source_schema}.${target.source_table}`}
-                  className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-slate-700"
-                >
-                  <span>
-                    {target.source_schema
-                      ? `${target.source_schema}.${target.source_table}`
-                      : target.source_table}
-                  </span>
-                  <span className="text-slate-400" aria-hidden="true">
-                    →
-                  </span>
-                  <span className="font-medium text-emerald-800">
-                    {target.destination_namespace}.{target.destination_table}
-                  </span>
-                </span>
-              ))}
-            </div>
+            <ProgressBar
+              value={pct}
+              ariaLabel="Partitions completed"
+              tone={progressToneForRun(run.status)}
+            />
           </div>
-        )}
 
-        {remediationSummary && (
-          <section
-            aria-label="Failure remediation guidance"
-            data-testid="run-remediation-banner"
-            data-tone={remediationSummary.tone}
-            className={`rounded-xl border px-4 py-3 text-xs ${
-              remediationSummary.tone === 'rose'
-                ? 'border-rose-200 bg-rose-50/90 text-rose-950'
-                : remediationSummary.tone === 'sky'
-                  ? 'border-sky-200 bg-sky-50/90 text-sky-950'
-                  : 'border-amber-200 bg-amber-50/90 text-amber-950'
-            }`}
-          >
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <div className="flex min-w-0 flex-1 items-start gap-2.5">
-                {remediationSummary.tone === 'rose' ? (
-                  <CircleExclamationPoint
-                    className="mt-0.5 h-4 w-4 shrink-0 text-rose-600"
-                    aria-hidden="true"
+          <Tabs
+            tabs={detailTabs}
+            activeTab={activeTab}
+            onTabChange={handleActiveTabChange}
+            ariaLabel="Run details sections"
+            className="space-y-3"
+            tabListClassName="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-2.5"
+            renderPanel={(tabId) =>
+              tabId === 'partitions' ? (
+                <div className="space-y-2.5">
+                  <LiveStatusRegion
+                    message={partitionFilterStatusMessage}
+                    tone="info"
+                    variant="inline"
+                    className="sr-only"
                   />
-                ) : remediationSummary.tone === 'sky' ? (
-                  <Clock className="mt-0.5 h-4 w-4 shrink-0 text-sky-600" aria-hidden="true" />
-                ) : (
-                  <TriangleExclamationPoint
-                    className="mt-0.5 h-4 w-4 shrink-0 text-amber-600"
-                    aria-hidden="true"
-                  />
-                )}
-                <div className="min-w-0 space-y-1">
-                  <div className="font-semibold text-sm leading-snug">
-                    {remediationSummary.headline}
-                  </div>
-                  <p className="leading-relaxed opacity-90">
-                    {remediationSummary.description}
-                    {remediationSummary.rateLimitNextAttemptAt && (
-                      <span className="ml-1.5 inline-flex items-center rounded-md bg-sky-100 px-1.5 py-0.5 font-semibold text-sky-900 tabular-nums">
-                        <RetryCountdownLabel
-                          nextAttemptAt={remediationSummary.rateLimitNextAttemptAt}
-                          active={runActive}
-                        />
-                      </span>
-                    )}
-                  </p>
-                  {remediationSummary.secondaryNote && (
-                    <div className="text-[11px] font-medium opacity-80">
-                      {remediationSummary.secondaryNote}
+                  {total > 0 && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <div
+                          role="group"
+                          aria-label="Filter partitions by failure origin"
+                          className="flex flex-wrap items-center gap-1"
+                        >
+                          {(
+                            [
+                              { value: 'all', label: 'All', count: partitionOriginCounts.all },
+                              {
+                                value: 'failed',
+                                label: 'Failed',
+                                count: partitionOriginCounts.failed,
+                              },
+                              {
+                                value: 'source',
+                                label: 'Source',
+                                count: partitionOriginCounts.source,
+                              },
+                              { value: 'sink', label: 'Sink', count: partitionOriginCounts.sink },
+                              {
+                                value: 'policy',
+                                label: 'Policy',
+                                count: partitionOriginCounts.policy,
+                              },
+                              {
+                                value: 'worker',
+                                label: 'Worker',
+                                count: partitionOriginCounts.worker,
+                              },
+                              ...(partitionOriginCounts.control_plane > 0
+                                ? [
+                                    {
+                                      value: 'control_plane' as const,
+                                      label: 'Control plane',
+                                      count: partitionOriginCounts.control_plane,
+                                    },
+                                  ]
+                                : []),
+                            ] as const
+                          ).map((chip) => {
+                            const active = originFilter === chip.value;
+                            return (
+                              <button
+                                key={chip.value}
+                                ref={chip.value === 'all' ? partitionOriginAllRef : undefined}
+                                type="button"
+                                aria-pressed={active}
+                                onClick={() => handleOriginFilterChange(chip.value)}
+                                className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors focus-ring-visible ${
+                                  active
+                                    ? 'border-indigo-300 bg-indigo-50 text-indigo-900'
+                                    : 'border-outline bg-white text-slate-700 hover:bg-slate-50'
+                                }`}
+                              >
+                                <span>{chip.label}</span>{' '}
+                                <span className="tabular-nums opacity-75">({chip.count})</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <label htmlFor={`partition-category-filter-${run.id}`} className="sr-only">
+                          Error Category
+                        </label>
+                        <select
+                          ref={partitionCategorySelectRef}
+                          id={`partition-category-filter-${run.id}`}
+                          aria-label="Error Category"
+                          value={categoryFilter}
+                          onChange={(e) => handleCategoryFilterChange(e.target.value)}
+                          className="rounded-lg border border-outline bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:border-outline focus-ring-visible"
+                        >
+                          {ERROR_CATEGORY_FILTER_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                        {hasPartitionFilters && (
+                          <button
+                            type="button"
+                            onClick={handleResetPartitionFilters}
+                            className="rounded-md px-2 py-1 text-[11px] font-medium text-slate-600 hover:text-slate-900 underline underline-offset-2 focus-ring-visible"
+                          >
+                            Reset filters
+                          </button>
+                        )}
+                      </div>
+                      <div
+                        role="group"
+                        aria-label="Partitions view mode"
+                        className="inline-flex rounded-lg border border-outline-variant bg-surface-container-low p-0.5"
+                      >
+                        <button
+                          type="button"
+                          aria-pressed={partitionsViewMode === 'tables'}
+                          onClick={() => setPartitionsViewOverride('tables')}
+                          className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                            partitionsViewMode === 'tables'
+                              ? 'bg-surface text-on-surface shadow-2xs'
+                              : 'text-on-surface-variant hover:text-on-surface'
+                          }`}
+                        >
+                          By table ({filteredTableRollups.length})
+                        </button>
+                        <button
+                          type="button"
+                          aria-pressed={partitionsViewMode === 'flat'}
+                          onClick={() => setPartitionsViewOverride('flat')}
+                          className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                            partitionsViewMode === 'flat'
+                              ? 'bg-surface text-on-surface shadow-2xs'
+                              : 'text-on-surface-variant hover:text-on-surface'
+                          }`}
+                        >
+                          All partitions ({filteredPartitions.length})
+                        </button>
+                      </div>
                     </div>
                   )}
+                  {hasPartitionFilters && filteredPartitions.length === 0 ? (
+                    <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-4 py-6 text-center text-xs text-slate-600">
+                      <p>No partitions match the current failure origin or category filters.</p>
+                      <button
+                        type="button"
+                        onClick={handleResetPartitionFilters}
+                        className="mt-2 inline-flex items-center rounded-lg border border-slate-300 bg-white px-3 py-1 font-semibold text-slate-800 hover:bg-slate-50 focus-ring-visible"
+                      >
+                        Reset filters
+                      </button>
+                    </div>
+                  ) : partitionsViewMode === 'flat' ? (
+                    <RunPartitionsTable
+                      key={run.id}
+                      partitions={filteredPartitions}
+                      runStatus={run.status}
+                      runActive={runActive}
+                      runFinishedAt={run.finished_at}
+                      canExecute={canExecute}
+                      hasActiveStage={hasActiveStage}
+                      isRetryPending={isRetryFailedPending}
+                      retryingPartitionId={retryingPartitionId}
+                      retryDisabledReason={retryDisabledReason}
+                      onRetryPartition={handleRetryPartition}
+                      resolveRemediationLink={resolveRemediationLink}
+                      onNavigate={onNavigate}
+                      isResetPending={isResetCheckpointPending}
+                      resettingPartitionId={resettingPartitionId}
+                      confirmingResetPartitionId={confirmingResetPartitionId}
+                      resetDisabledReason={resetDisabledReason}
+                      fallbackOriginFocusRef={partitionOriginAllRef}
+                      onStartResetConfirm={handleStartResetConfirm}
+                      onCancelResetConfirm={handleCancelResetConfirm}
+                      onConfirmResetCheckpoint={handleConfirmResetCheckpoint}
+                    />
+                  ) : (
+                    <ScrollableRegion
+                      ariaLabel="Run partitions table"
+                      className="rounded-lg border border-slate-200"
+                    >
+                      <table className="min-w-full text-left text-xs">
+                        <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500">
+                          <tr>
+                            <th scope="col" className="px-3 py-2">
+                              Table
+                            </th>
+                            <th scope="col" className="px-3 py-2">
+                              Status
+                            </th>
+                            <th scope="col" className="px-3 py-2">
+                              Partitions
+                            </th>
+                            <th scope="col" className="px-3 py-2 text-right">
+                              Rows / Bytes
+                            </th>
+                            <th scope="col" className="px-3 py-2 text-right">
+                              Duration
+                            </th>
+                            <th scope="col" className="px-3 py-2 text-right">
+                              Throughput
+                            </th>
+                            <th scope="col" className="px-3 py-2 text-right">
+                              Actions
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200/80">
+                          {filteredTableRollups.length === 0 ? (
+                            <tr>
+                              <td colSpan={7} className="px-3 py-4 text-center text-slate-500">
+                                No partitions recorded for this run.
+                              </td>
+                            </tr>
+                          ) : (
+                            filteredTableRollups.map((table, tableIndex) => {
+                              const isExpanded =
+                                toggledTables[table.tableKey] ??
+                                (table.failedPartitions > 0 ||
+                                  table.leasedPartitions > 0 ||
+                                  table.hasRetryingPartitions);
+                              const detailsRowId = `${tableDetailsIdPrefix}-table-${tableIndex}-${table.tableKey.replace(/[^a-zA-Z0-9_-]/g, '-')}`;
+                              const isTableFailed = table.status === 'failed';
+                              const tablePct =
+                                table.totalPartitions > 0
+                                  ? Math.round(
+                                      (table.completedPartitions / table.totalPartitions) * 100,
+                                    )
+                                  : 0;
+                              const tableFailedIds = table.failedPartitionIds;
+                              const canRetryTable =
+                                tableFailedIds.length > 0 &&
+                                (run.status === 'failed' || run.status === 'running');
+                              const barFillClass = isTableFailed
+                                ? 'bg-rose-600'
+                                : table.status === 'completed'
+                                  ? 'bg-emerald-600'
+                                  : table.status === 'stopped'
+                                    ? 'bg-slate-500'
+                                    : 'bg-indigo-600';
+                              const barTrackClass = isTableFailed
+                                ? 'bg-rose-100'
+                                : table.status === 'stopped'
+                                  ? 'bg-amber-100/60'
+                                  : 'bg-slate-200';
+
+                              return (
+                                <Fragment key={table.tableKey}>
+                                  <tr
+                                    className={
+                                      isTableFailed
+                                        ? 'bg-rose-50/60 hover:bg-rose-50 transition-colors'
+                                        : 'hover:bg-slate-50/80 transition-colors'
+                                    }
+                                  >
+                                    <td className="px-3 py-2.5 whitespace-nowrap">
+                                      <button
+                                        type="button"
+                                        aria-expanded={isExpanded}
+                                        aria-controls={isExpanded ? detailsRowId : undefined}
+                                        aria-label={
+                                          isExpanded
+                                            ? `Collapse ${table.tableKey}`
+                                            : `Expand ${table.tableKey}`
+                                        }
+                                        onClick={() =>
+                                          handleToggleTable(table.tableKey, isExpanded)
+                                        }
+                                        className="inline-flex items-center gap-2 font-mono font-semibold text-slate-900 hover:text-indigo-700"
+                                      >
+                                        {isExpanded ? (
+                                          <ChevronDown
+                                            className="h-3.5 w-3.5 text-slate-500 shrink-0"
+                                            aria-hidden="true"
+                                          />
+                                        ) : (
+                                          <ChevronRight
+                                            className="h-3.5 w-3.5 text-slate-500 shrink-0"
+                                            aria-hidden="true"
+                                          />
+                                        )}
+                                        <span>{table.tableKey}</span>
+                                      </button>
+                                    </td>
+                                    <td className="px-3 py-2.5 whitespace-nowrap">
+                                      <TableRollupStatusBadge status={table.status} />
+                                    </td>
+                                    <td className="px-3 py-2.5 whitespace-nowrap">
+                                      <div className="flex items-center gap-2">
+                                        <div
+                                          className={`w-16 h-1.5 rounded-full overflow-hidden ${barTrackClass}`}
+                                          aria-hidden="true"
+                                        >
+                                          <div
+                                            className={`h-full rounded-full ${barFillClass}`}
+                                            style={{ width: `${tablePct}%` }}
+                                          />
+                                        </div>
+                                        <span className="tabular-nums text-slate-700">
+                                          {table.completedPartitions} / {table.totalPartitions}
+                                        </span>
+                                      </div>
+                                    </td>
+                                    <td className="px-3 py-2.5 text-right tabular-nums whitespace-nowrap">
+                                      <div className="font-medium text-slate-900">
+                                        {formatNumber(table.rowsOut)}
+                                      </div>
+                                      <div className="text-[11px] text-slate-500">
+                                        {formatNumber(table.rowsIn)} in ·{' '}
+                                        {formatBytes(table.bytesWritten)}
+                                      </div>
+                                    </td>
+                                    <TableRollupDurationCell table={table} runActive={runActive} />
+                                    <TableRollupThroughputCell
+                                      table={table}
+                                      runActive={runActive}
+                                    />
+                                    <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                                      {canRetryTable ? (
+                                        <ActionButton
+                                          tone="outlined-primary"
+                                          disabled={
+                                            !canExecute ||
+                                            !hasActiveStage ||
+                                            (isRetryFailedPending &&
+                                              retryingTableKey !== table.tableKey)
+                                          }
+                                          disabledReason={retryDisabledReason}
+                                          pending={
+                                            isRetryFailedPending &&
+                                            retryingTableKey === table.tableKey
+                                          }
+                                          pendingLabel="Retrying…"
+                                          onClick={() =>
+                                            handleRetryTable(table.tableKey, tableFailedIds)
+                                          }
+                                          aria-label={`Retry table ${table.tableKey}`}
+                                          pendingAriaLabel={`Retrying… table ${table.tableKey}`}
+                                          size="sm"
+                                        >
+                                          Retry table
+                                        </ActionButton>
+                                      ) : run.status === 'committed' ? (
+                                        (() => {
+                                          const parentPipeline = run.pipeline_id
+                                            ? pipelines.find((p) => p.id === run.pipeline_id)
+                                            : undefined;
+                                          const refreshDisabledReason = !parentPipeline
+                                            ? 'Cannot refresh because the parent pipeline was deleted.'
+                                            : !canExecute
+                                              ? 'Refreshing a table requires the Operator or Admin role.'
+                                              : undefined;
+                                          return (
+                                            <ActionButton
+                                              tone="outlined"
+                                              disabled={!canExecute || !parentPipeline}
+                                              disabledReason={refreshDisabledReason}
+                                              onClick={() => {
+                                                if (parentPipeline) {
+                                                  onOpenRunOptions(parentPipeline, {
+                                                    initialSelectedTables: [table.tableKey],
+                                                  });
+                                                }
+                                              }}
+                                              aria-label={`Refresh table ${table.tableKey}`}
+                                              size="sm"
+                                            >
+                                              Refresh table
+                                            </ActionButton>
+                                          );
+                                        })()
+                                      ) : (
+                                        <span className="text-slate-400">—</span>
+                                      )}
+                                    </td>
+                                  </tr>
+                                  {isExpanded && (
+                                    <tr id={detailsRowId} className="bg-slate-50/70">
+                                      <td colSpan={7} className="p-0">
+                                        <div className="pl-8 pr-3 py-2.5 border-t border-slate-200/70">
+                                          <div className="rounded-lg border border-slate-200 bg-white overflow-hidden">
+                                            <table
+                                              className="min-w-full text-left text-xs"
+                                              aria-label={`Partitions for ${table.tableKey}`}
+                                            >
+                                              <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500">
+                                                <tr>
+                                                  <th scope="col" className="px-3 py-2">
+                                                    Partition
+                                                  </th>
+                                                  <th scope="col" className="px-3 py-2">
+                                                    Status
+                                                  </th>
+                                                  <th scope="col" className="px-3 py-2">
+                                                    Attempts
+                                                  </th>
+                                                  <th scope="col" className="px-3 py-2 text-right">
+                                                    Duration
+                                                  </th>
+                                                  <th scope="col" className="px-3 py-2">
+                                                    Lease owner
+                                                  </th>
+                                                  <th scope="col" className="px-3 py-2">
+                                                    Checkpoint
+                                                  </th>
+                                                  <th scope="col" className="px-3 py-2">
+                                                    Error detail
+                                                  </th>
+                                                  <th scope="col" className="px-3 py-2 text-right">
+                                                    Rows out
+                                                  </th>
+                                                  <th scope="col" className="px-3 py-2 text-right">
+                                                    Actions
+                                                  </th>
+                                                </tr>
+                                              </thead>
+                                              <tbody className="divide-y divide-slate-100">
+                                                {table.partitions.map((p) => {
+                                                  const display = getPartitionDisplayState(
+                                                    p,
+                                                    runActive,
+                                                    canRetryStatus,
+                                                  );
+                                                  const isHighlighted =
+                                                    highlightedPartitionKey ===
+                                                    `${table.tableKey}::${p.partition_id}`;
+                                                  return (
+                                                    <tr
+                                                      key={p.id}
+                                                      ref={
+                                                        isHighlighted
+                                                          ? highlightedPartitionRowRef
+                                                          : undefined
+                                                      }
+                                                      tabIndex={isHighlighted ? -1 : undefined}
+                                                      data-partition-id={p.partition_id}
+                                                      data-highlighted={
+                                                        isHighlighted ? 'true' : undefined
+                                                      }
+                                                      className={
+                                                        isHighlighted
+                                                          ? `${display.rowClassName} bg-primary-tint/70 ring-2 ring-inset ring-primary focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary`
+                                                          : display.rowClassName
+                                                      }
+                                                    >
+                                                      <td className="px-3 py-2 whitespace-nowrap">
+                                                        <div
+                                                          className="font-mono font-medium text-slate-900"
+                                                          title={p.partition_id}
+                                                        >
+                                                          {p.partition_id
+                                                            ? formatShortHash(p.partition_id)
+                                                            : '—'}
+                                                        </div>
+                                                        <div className="font-mono text-[11px] text-slate-500">
+                                                          {p.table_schema}.{p.table_name}
+                                                        </div>
+                                                      </td>
+                                                      <td className="px-3 py-2 whitespace-nowrap">
+                                                        <PartitionStatusBadge
+                                                          partition={p}
+                                                          runActive={runActive}
+                                                          display={display}
+                                                        />
+                                                      </td>
+                                                      <td className="px-3 py-2 tabular-nums">
+                                                        {p.attempts}/{p.max_attempts}
+                                                      </td>
+                                                      <td className="px-3 py-2 text-right tabular-nums whitespace-nowrap">
+                                                        <PartitionDurationValue
+                                                          startedAt={p.started_at}
+                                                          finishedAt={
+                                                            p.finished_at ?? run.finished_at
+                                                          }
+                                                          runActive={runActive}
+                                                        />
+                                                      </td>
+                                                      <td className="px-3 py-2 font-mono">
+                                                        {p.lease_owner ?? '—'}
+                                                      </td>
+                                                      <td className="px-3 py-2 min-w-[200px]">
+                                                        <PartitionCheckpointCell
+                                                          partition={p}
+                                                          display={display}
+                                                        />
+                                                      </td>
+                                                      <td
+                                                        className={
+                                                          p.error_detail
+                                                            ? `px-3 py-2 ${display.errorDetailColorClass} wrap-break-word max-w-md`
+                                                            : 'px-3 py-2 text-slate-500'
+                                                        }
+                                                      >
+                                                        {p.error_detail ? (
+                                                          <div className="font-mono">
+                                                            {p.error_detail}
+                                                          </div>
+                                                        ) : (
+                                                          '—'
+                                                        )}
+                                                        {(() => {
+                                                          const inlineLink =
+                                                            isPartitionFailingOrRetrying(p)
+                                                              ? resolveRemediationLink(
+                                                                  normalizeFailureOrigin(
+                                                                    p.failure_origin,
+                                                                  ),
+                                                                )
+                                                              : null;
+                                                          if (!inlineLink || !onNavigate)
+                                                            return null;
+                                                          return (
+                                                            <button
+                                                              type="button"
+                                                              onClick={() =>
+                                                                onNavigate(inlineLink.route)
+                                                              }
+                                                              className="mt-1 inline-flex items-center gap-1 text-[11px] font-medium text-indigo-700 hover:text-indigo-900 underline underline-offset-2 focus-ring-visible rounded"
+                                                            >
+                                                              <span>
+                                                                {inlineLink.inlineLinkLabel}
+                                                              </span>
+                                                              <ExternalLink
+                                                                className="h-3 w-3 shrink-0"
+                                                                aria-hidden="true"
+                                                              />
+                                                            </button>
+                                                          );
+                                                        })()}
+                                                      </td>
+                                                      <td className="px-3 py-2 text-right tabular-nums">
+                                                        {p.write_manifest
+                                                          ? formatNumber(p.write_manifest.rows_out)
+                                                          : (() => {
+                                                              const cp = parsePartitionCheckpoint(
+                                                                p.checkpoint,
+                                                              );
+                                                              return cp
+                                                                ? formatNumber(cp.rowsProcessed)
+                                                                : '—';
+                                                            })()}
+                                                      </td>
+                                                      <td className="px-3 py-2 text-right whitespace-nowrap">
+                                                        <PartitionRowActions
+                                                          partition={p}
+                                                          display={display}
+                                                          canRetryStatus={canRetryStatus}
+                                                          canExecute={canExecute}
+                                                          hasActiveStage={hasActiveStage}
+                                                          isRetryPending={isRetryFailedPending}
+                                                          isRetryingThisPartition={
+                                                            retryingPartitionId === p.partition_id
+                                                          }
+                                                          retryDisabledReason={retryDisabledReason}
+                                                          onRetry={() =>
+                                                            handleRetryPartition(
+                                                              p.partition_id,
+                                                              table.tableKey,
+                                                            )
+                                                          }
+                                                          isResetPending={isResetCheckpointPending}
+                                                          isResettingThisPartition={
+                                                            resettingPartitionId === p.id
+                                                          }
+                                                          isConfirmingReset={
+                                                            confirmingResetPartitionId === p.id
+                                                          }
+                                                          resetDisabledReason={resetDisabledReason}
+                                                          fallbackOriginFocusRef={
+                                                            partitionOriginAllRef
+                                                          }
+                                                          onStartResetConfirm={
+                                                            handleStartResetConfirm
+                                                          }
+                                                          onCancelResetConfirm={
+                                                            handleCancelResetConfirm
+                                                          }
+                                                          onConfirmResetCheckpoint={
+                                                            handleConfirmResetCheckpoint
+                                                          }
+                                                        />
+                                                      </td>
+                                                    </tr>
+                                                  );
+                                                })}
+                                              </tbody>
+                                            </table>
+                                          </div>
+                                        </div>
+                                      </td>
+                                    </tr>
+                                  )}
+                                </Fragment>
+                              );
+                            })
+                          )}
+                        </tbody>
+                      </table>
+                    </ScrollableRegion>
+                  )}
                 </div>
-              </div>
-              {remediationSummary.remediationLink && onNavigate && (
-                <button
-                  type="button"
-                  onClick={() => onNavigate(remediationSummary.remediationLink!.route)}
-                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors focus-ring-visible ${
-                    remediationSummary.tone === 'rose'
-                      ? 'border-rose-300 bg-white text-rose-900 hover:bg-rose-100/60'
-                      : remediationSummary.tone === 'sky'
-                        ? 'border-sky-300 bg-white text-sky-900 hover:bg-sky-100/60'
-                        : 'border-amber-300 bg-white text-amber-900 hover:bg-amber-100/60'
-                  }`}
+              ) : tabId === 'timeline' ? (
+                <LazyInlineSection
+                  loader={RunTimelinePanel}
+                  title="Unable to load Run Timeline."
+                  loadingLabel="Loading run timeline…"
+                  headingLevel="h4"
                 >
-                  <span>{remediationSummary.remediationLink.bannerButtonLabel}</span>
-                  <ExternalLink className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                </button>
+                  <RunTimelinePanel
+                    key={run.id}
+                    run={run}
+                    onInspectPartition={handleInspectPartitionFromTimeline}
+                  />
+                </LazyInlineSection>
+              ) : tabId === 'logs' ? (
+                <JobLogPanel key={run.id} run={run} canViewDiagnosticLogs={canDiagnosticLogs} />
+              ) : (
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-semibold text-slate-800">Data Commit Status:</span>
+                      <span
+                        className={`inline-flex items-center rounded-md px-2 py-0.5 text-[11px] font-semibold ${
+                          run.data_committed
+                            ? 'bg-emerald-100 text-emerald-900'
+                            : 'bg-slate-200 text-slate-700'
+                        }`}
+                      >
+                        {run.data_committed ? 'Committed (Preserved)' : 'Not Yet Committed'}
+                      </span>
+                    </div>
+                    <span className="text-slate-600">
+                      {postJobResults.length}{' '}
+                      {postJobResults.length === 1 ? 'script recorded' : 'scripts recorded'}
+                    </span>
+                  </div>
+
+                  {postJobResults.length === 0 ? (
+                    <div className="rounded-lg border border-dashed border-slate-300 bg-slate-50/50 px-4 py-6 text-center text-xs text-slate-600">
+                      No post-job SQL scripts were executed for this run.
+                    </div>
+                  ) : (
+                    <ScrollableRegion
+                      ariaLabel="Post-job script executions table"
+                      className="rounded-lg border border-slate-200"
+                    >
+                      <table className="min-w-full text-left text-xs">
+                        <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500">
+                          <tr>
+                            <th scope="col" className="px-3 py-2">
+                              Script Name
+                            </th>
+                            <th scope="col" className="px-3 py-2">
+                              Destination
+                            </th>
+                            <th scope="col" className="px-3 py-2">
+                              Status
+                            </th>
+                            <th scope="col" className="px-3 py-2 text-right">
+                              Duration
+                            </th>
+                            <th scope="col" className="px-3 py-2">
+                              Output / Error Summary
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {postJobResults.map((item) => (
+                            <tr key={item.script_id} className="align-top">
+                              <td className="px-3 py-2.5 font-medium text-slate-900">
+                                <div>{item.script_name}</div>
+                                <div className="mt-0.5 text-[11px] font-normal text-slate-500">
+                                  Policy:{' '}
+                                  {item.on_failure === 'fail_run' ? 'Fail run' : 'Warn & continue'}
+                                </div>
+                              </td>
+                              <td className="px-3 py-2.5 text-slate-700">
+                                {formatDestinationKind(item.destination_kind)}
+                              </td>
+                              <td className="px-3 py-2.5">
+                                <PostJobScriptStatusBadge status={item.status} />
+                              </td>
+                              <td className="px-3 py-2.5 text-right font-mono text-slate-700">
+                                {item.duration_ms >= 1000
+                                  ? `${(item.duration_ms / 1000).toFixed(1)}s`
+                                  : `${item.duration_ms}ms`}
+                              </td>
+                              <td className="px-3 py-2.5 text-slate-700">
+                                {item.error_summary ? (
+                                  <span className="font-mono text-[11px] text-rose-700">
+                                    {item.error_summary}
+                                  </span>
+                                ) : item.output_summary ? (
+                                  <span>{item.output_summary}</span>
+                                ) : (
+                                  <span className="text-slate-400">—</span>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </ScrollableRegion>
+                  )}
+                </div>
+              )
+            }
+          />
+
+          {canExecute && isRunActive(run) && !run.data_committed && (
+            <RunAbortControls
+              key={run.id}
+              runId={run.id}
+              completedPartitions={done}
+              totalPartitions={total}
+              activePartitions={activePartitions}
+              writtenRows={writtenRows}
+            />
+          )}
+        </article>
+
+        {committed && (
+          <section
+            aria-labelledby="compliance-heading"
+            className={`print-compliance-section rounded-xl border bg-white p-4 sm:p-5 shadow-xs space-y-3 ${
+              leakScanFailed ? 'print-compliance-failed border-rose-300' : 'border-emerald-200'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3
+                id="compliance-heading"
+                className="flex items-center gap-2 text-sm font-semibold text-slate-900"
+              >
+                {leakScanFailed ? (
+                  <ShieldExclamationPoint className="h-4 w-4 text-rose-600" aria-hidden="true" />
+                ) : (
+                  <FileCheck className="h-4 w-4 text-emerald-600" aria-hidden="true" />
+                )}
+                Compliance report
+              </h3>
+              {report && (
+                <div className="flex flex-wrap items-center gap-2 print:hidden">
+                  <OutlinedButton
+                    onClick={() =>
+                      triggerBlobDownload(
+                        formatComplianceReportCsv(report),
+                        `compliance-report-${run.id.slice(0, 8)}.csv`,
+                        'text/csv; charset=utf-8',
+                      )
+                    }
+                    size="sm"
+                  >
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                    Export CSV
+                  </OutlinedButton>
+                  <OutlinedButton
+                    onClick={() =>
+                      triggerBlobDownload(
+                        formatComplianceReportJson(report),
+                        `compliance-report-${run.id.slice(0, 8)}.json`,
+                        'application/json; charset=utf-8',
+                      )
+                    }
+                    size="sm"
+                  >
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                    Export JSON
+                  </OutlinedButton>
+                  <OutlinedButton onClick={handlePrintPdf} size="sm">
+                    <Printer className="h-3.5 w-3.5" aria-hidden="true" />
+                    Print PDF
+                  </OutlinedButton>
+                </div>
               )}
             </div>
+            <AsyncSection
+              isLoading={reportQuery.isLoading}
+              error={reportQuery.error}
+              isEmpty={!report}
+              onRetry={() => void reportQuery.refetch()}
+              isRetrying={reportQuery.isFetching}
+              loadingLabel="Loading compliance report…"
+              loadingVariant="compact"
+              loadingCount={3}
+              loadingClassName="py-2"
+              errorTitle="Unable to load compliance report."
+              empty={
+                <EmptyState
+                  compact
+                  icon={<FileCheck className="h-4 w-4" />}
+                  title="No compliance report available"
+                  description="No compliance report was returned for this committed run."
+                />
+              }
+            >
+              {report && (
+                <>
+                  <p className="hidden print:block text-xs font-mono text-slate-600">
+                    Run {run.id} · Policy version {report.policy_version_id} · Generated{' '}
+                    {formatTimestamp(report.created_at)}
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs text-slate-700">
+                    {leakScanFailed ? (
+                      <div
+                        role="alert"
+                        className="flex items-center gap-1.5 rounded-lg border border-rose-300 bg-rose-50 px-2.5 py-1.5 font-medium text-rose-900"
+                      >
+                        <ShieldExclamationPoint
+                          className="h-3.5 w-3.5 shrink-0 text-rose-600"
+                          aria-hidden="true"
+                        />
+                        Canary leak scan: <strong>FAILED</strong>
+                      </div>
+                    ) : (
+                      <div className="flex items-center gap-1.5">
+                        <ShieldCheck
+                          className="h-3.5 w-3.5 shrink-0 text-emerald-600"
+                          aria-hidden="true"
+                        />
+                        Canary leak scan: <strong>passed</strong>
+                      </div>
+                    )}
+                    <div>
+                      Fuzzy pages measured: <strong>{report.fuzzy_pages_measured}</strong>
+                    </div>
+                    <div>
+                      Rows: <strong>{formatNumber(report.rows_in)}</strong> in →{' '}
+                      <strong>{formatNumber(report.rows_out)}</strong> out
+                    </div>
+                    <div className="font-mono">
+                      Report hash {formatShortHash(report.report_hash)}
+                    </div>
+                    <div className="sm:col-span-2 flex flex-wrap items-center gap-2">
+                      <KeyRound className="h-3.5 w-3.5 text-slate-500" aria-hidden="true" />
+                      Key versions:{' '}
+                      {Object.entries(report.key_versions).map(([k, v]) => (
+                        <span key={k} className="rounded bg-slate-100 px-1.5 py-0.5 font-mono">
+                          {k} v{v}
+                        </span>
+                      ))}
+                      {Object.keys(report.key_versions).length === 0 && '—'}
+                    </div>
+                    {Object.keys(report.row_rule_hits).length > 0 && (
+                      <div className="sm:col-span-2">
+                        Row-rule hits:{' '}
+                        {Object.entries(report.row_rule_hits)
+                          .map(([rule, hits]) => `${rule}: ${formatNumber(hits)}`)
+                          .join(' · ')}
+                      </div>
+                    )}
+                  </div>
+                  <ComplianceColumnSummaryTable
+                    columns={report.column_summary}
+                    isPrinting={isPrinting}
+                  />
+                </>
+              )}
+            </AsyncSection>
           </section>
         )}
 
-        <div>
-          <div className="flex flex-wrap justify-between gap-2 text-xs text-slate-600 mb-1">
-            <span className="font-semibold text-slate-800 tabular-nums">
-              Partitions {done} / {total}
-              {tableRollups.length > 0 && (
-                <>
-                  {' · '}
-                  {tableRollups.length} {tableRollups.length === 1 ? 'table' : 'tables'}
-                </>
-              )}
-            </span>
-            <span className="tabular-nums">
-              {formatNumber(run.rows_in)} rows in · {formatNumber(run.rows_out)} rows out ·{' '}
-              {formatBytes(run.bytes_written)}
-              <RunThroughputSummary
-                startedAt={run.started_at}
-                finishedAt={run.finished_at}
-                rowsOut={run.rows_out}
-                bytesWritten={run.bytes_written}
-                active={runActive}
-              />
-            </span>
-          </div>
-          <ProgressBar
-            value={pct}
-            ariaLabel="Partitions completed"
-            tone={progressToneForRun(run.status)}
-          />
-        </div>
-
-        <Tabs
-          tabs={detailTabs}
-          activeTab={activeTab}
-          onTabChange={handleActiveTabChange}
-          ariaLabel="Run details sections"
-          className="space-y-3"
-          tabListClassName="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-2.5"
-          renderPanel={(tabId) =>
-            tabId === 'partitions' ? (
-              <div className="space-y-2.5">
-                <LiveStatusRegion
-                  message={partitionFilterStatusMessage}
-                  tone="info"
-                  variant="inline"
-                  className="sr-only"
-                />
-                {total > 0 && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <div
-                        role="group"
-                        aria-label="Filter partitions by failure origin"
-                        className="flex flex-wrap items-center gap-1"
-                      >
-                        {(
-                          [
-                            { value: 'all', label: 'All', count: partitionOriginCounts.all },
-                            {
-                              value: 'failed',
-                              label: 'Failed',
-                              count: partitionOriginCounts.failed,
-                            },
-                            {
-                              value: 'source',
-                              label: 'Source',
-                              count: partitionOriginCounts.source,
-                            },
-                            { value: 'sink', label: 'Sink', count: partitionOriginCounts.sink },
-                            {
-                              value: 'policy',
-                              label: 'Policy',
-                              count: partitionOriginCounts.policy,
-                            },
-                            {
-                              value: 'worker',
-                              label: 'Worker',
-                              count: partitionOriginCounts.worker,
-                            },
-                            ...(partitionOriginCounts.control_plane > 0
-                              ? [
-                                  {
-                                    value: 'control_plane' as const,
-                                    label: 'Control plane',
-                                    count: partitionOriginCounts.control_plane,
-                                  },
-                                ]
-                              : []),
-                          ] as const
-                        ).map((chip) => {
-                          const active = originFilter === chip.value;
-                          return (
-                            <button
-                              key={chip.value}
-                              ref={chip.value === 'all' ? partitionOriginAllRef : undefined}
-                              type="button"
-                              aria-pressed={active}
-                              onClick={() => handleOriginFilterChange(chip.value)}
-                              className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors focus-ring-visible ${
-                                active
-                                  ? 'border-indigo-300 bg-indigo-50 text-indigo-900'
-                                  : 'border-outline bg-white text-slate-700 hover:bg-slate-50'
-                              }`}
-                            >
-                              <span>{chip.label}</span>{' '}
-                              <span className="tabular-nums opacity-75">({chip.count})</span>
-                            </button>
-                          );
-                        })}
-                      </div>
-                      <label htmlFor={`partition-category-filter-${run.id}`} className="sr-only">
-                        Error Category
-                      </label>
-                      <select
-                        ref={partitionCategorySelectRef}
-                        id={`partition-category-filter-${run.id}`}
-                        aria-label="Error Category"
-                        value={categoryFilter}
-                        onChange={(e) => handleCategoryFilterChange(e.target.value)}
-                        className="rounded-lg border border-outline bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:border-outline focus-ring-visible"
-                      >
-                        {ERROR_CATEGORY_FILTER_OPTIONS.map((opt) => (
-                          <option key={opt.value} value={opt.value}>
-                            {opt.label}
-                          </option>
-                        ))}
-                      </select>
-                      {hasPartitionFilters && (
-                        <button
-                          type="button"
-                          onClick={handleResetPartitionFilters}
-                          className="rounded-md px-2 py-1 text-[11px] font-medium text-slate-600 hover:text-slate-900 underline underline-offset-2 focus-ring-visible"
-                        >
-                          Reset filters
-                        </button>
-                      )}
-                    </div>
-                    <div
-                      role="group"
-                      aria-label="Partitions view mode"
-                      className="inline-flex rounded-lg border border-outline-variant bg-surface-container-low p-0.5"
-                    >
-                      <button
-                        type="button"
-                        aria-pressed={partitionsViewMode === 'tables'}
-                        onClick={() => setPartitionsViewOverride('tables')}
-                        className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors ${
-                          partitionsViewMode === 'tables'
-                            ? 'bg-surface text-on-surface shadow-2xs'
-                            : 'text-on-surface-variant hover:text-on-surface'
-                        }`}
-                      >
-                        By table ({filteredTableRollups.length})
-                      </button>
-                      <button
-                        type="button"
-                        aria-pressed={partitionsViewMode === 'flat'}
-                        onClick={() => setPartitionsViewOverride('flat')}
-                        className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors ${
-                          partitionsViewMode === 'flat'
-                            ? 'bg-surface text-on-surface shadow-2xs'
-                            : 'text-on-surface-variant hover:text-on-surface'
-                        }`}
-                      >
-                        All partitions ({filteredPartitions.length})
-                      </button>
-                    </div>
-                  </div>
-                )}
-                {hasPartitionFilters && filteredPartitions.length === 0 ? (
-                  <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-4 py-6 text-center text-xs text-slate-600">
-                    <p>No partitions match the current failure origin or category filters.</p>
-                    <button
-                      type="button"
-                      onClick={handleResetPartitionFilters}
-                      className="mt-2 inline-flex items-center rounded-lg border border-slate-300 bg-white px-3 py-1 font-semibold text-slate-800 hover:bg-slate-50 focus-ring-visible"
-                    >
-                      Reset filters
-                    </button>
-                  </div>
-                ) : partitionsViewMode === 'flat' ? (
-                  <RunPartitionsTable
-                    key={run.id}
-                    partitions={filteredPartitions}
-                    runStatus={run.status}
-                    runActive={runActive}
-                    runFinishedAt={run.finished_at}
-                    canExecute={canExecute}
-                    hasActiveStage={hasActiveStage}
-                    isRetryPending={isRetryFailedPending}
-                    retryingPartitionId={retryingPartitionId}
-                    retryDisabledReason={retryDisabledReason}
-                    onRetryPartition={handleRetryPartition}
-                    resolveRemediationLink={resolveRemediationLink}
-                    onNavigate={onNavigate}
-                    isResetPending={isResetCheckpointPending}
-                    resettingPartitionId={resettingPartitionId}
-                    confirmingResetPartitionId={confirmingResetPartitionId}
-                    resetDisabledReason={resetDisabledReason}
-                    fallbackOriginFocusRef={partitionOriginAllRef}
-                    onStartResetConfirm={handleStartResetConfirm}
-                    onCancelResetConfirm={handleCancelResetConfirm}
-                    onConfirmResetCheckpoint={handleConfirmResetCheckpoint}
-                  />
-                ) : (
-                  <ScrollableRegion
-                    ariaLabel="Run partitions table"
-                    className="rounded-lg border border-slate-200"
+        {committed && (
+          <section
+            aria-labelledby="lineage-heading"
+            className="print-lineage-section rounded-xl border border-slate-200 bg-white p-4 sm:p-5 shadow-xs space-y-2"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 id="lineage-heading" className="text-sm font-semibold text-slate-900">
+                Column lineage
+              </h3>
+              {lineageQuery.data && lineageQuery.data.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2 print:hidden">
+                  <OutlinedButton
+                    onClick={() =>
+                      triggerBlobDownload(
+                        formatLineageCsv(lineageQuery.data),
+                        `column-lineage-${run.id.slice(0, 8)}.csv`,
+                        'text/csv; charset=utf-8',
+                      )
+                    }
+                    size="sm"
                   >
-                    <table className="min-w-full text-left text-xs">
-                      <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500">
-                        <tr>
-                          <th scope="col" className="px-3 py-2">
-                            Table
-                          </th>
-                          <th scope="col" className="px-3 py-2">
-                            Status
-                          </th>
-                          <th scope="col" className="px-3 py-2">
-                            Partitions
-                          </th>
-                          <th scope="col" className="px-3 py-2 text-right">
-                            Rows / Bytes
-                          </th>
-                          <th scope="col" className="px-3 py-2 text-right">
-                            Duration
-                          </th>
-                          <th scope="col" className="px-3 py-2 text-right">
-                            Throughput
-                          </th>
-                          <th scope="col" className="px-3 py-2 text-right">
-                            Actions
-                          </th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-200/80">
-                        {filteredTableRollups.length === 0 ? (
-                          <tr>
-                            <td colSpan={7} className="px-3 py-4 text-center text-slate-500">
-                              No partitions recorded for this run.
-                            </td>
-                          </tr>
-                        ) : (
-                          filteredTableRollups.map((table, tableIndex) => {
-                            const isExpanded =
-                              toggledTables[table.tableKey] ??
-                              (table.failedPartitions > 0 ||
-                                table.leasedPartitions > 0 ||
-                                table.hasRetryingPartitions);
-                            const detailsRowId = `${tableDetailsIdPrefix}-table-${tableIndex}-${table.tableKey.replace(/[^a-zA-Z0-9_-]/g, '-')}`;
-                            const isTableFailed = table.status === 'failed';
-                            const tablePct =
-                              table.totalPartitions > 0
-                                ? Math.round(
-                                    (table.completedPartitions / table.totalPartitions) * 100,
-                                  )
-                                : 0;
-                            const tableFailedIds = table.failedPartitionIds;
-                            const canRetryTable =
-                              tableFailedIds.length > 0 &&
-                              (run.status === 'failed' || run.status === 'running');
-                            const barFillClass = isTableFailed
-                              ? 'bg-rose-600'
-                              : table.status === 'completed'
-                                ? 'bg-emerald-600'
-                                : table.status === 'stopped'
-                                  ? 'bg-slate-500'
-                                  : 'bg-indigo-600';
-                            const barTrackClass = isTableFailed
-                              ? 'bg-rose-100'
-                              : table.status === 'stopped'
-                                ? 'bg-amber-100/60'
-                                : 'bg-slate-200';
-
-                            return (
-                              <Fragment key={table.tableKey}>
-                                <tr
-                                  className={
-                                    isTableFailed
-                                      ? 'bg-rose-50/60 hover:bg-rose-50 transition-colors'
-                                      : 'hover:bg-slate-50/80 transition-colors'
-                                  }
-                                >
-                                  <td className="px-3 py-2.5 whitespace-nowrap">
-                                    <button
-                                      type="button"
-                                      aria-expanded={isExpanded}
-                                      aria-controls={isExpanded ? detailsRowId : undefined}
-                                      aria-label={
-                                        isExpanded
-                                          ? `Collapse ${table.tableKey}`
-                                          : `Expand ${table.tableKey}`
-                                      }
-                                      onClick={() => handleToggleTable(table.tableKey, isExpanded)}
-                                      className="inline-flex items-center gap-2 font-mono font-semibold text-slate-900 hover:text-indigo-700"
-                                    >
-                                      {isExpanded ? (
-                                        <ChevronDown
-                                          className="h-3.5 w-3.5 text-slate-500 shrink-0"
-                                          aria-hidden="true"
-                                        />
-                                      ) : (
-                                        <ChevronRight
-                                          className="h-3.5 w-3.5 text-slate-500 shrink-0"
-                                          aria-hidden="true"
-                                        />
-                                      )}
-                                      <span>{table.tableKey}</span>
-                                    </button>
-                                  </td>
-                                  <td className="px-3 py-2.5 whitespace-nowrap">
-                                    <TableRollupStatusBadge status={table.status} />
-                                  </td>
-                                  <td className="px-3 py-2.5 whitespace-nowrap">
-                                    <div className="flex items-center gap-2">
-                                      <div
-                                        className={`w-16 h-1.5 rounded-full overflow-hidden ${barTrackClass}`}
-                                        aria-hidden="true"
-                                      >
-                                        <div
-                                          className={`h-full rounded-full ${barFillClass}`}
-                                          style={{ width: `${tablePct}%` }}
-                                        />
-                                      </div>
-                                      <span className="tabular-nums text-slate-700">
-                                        {table.completedPartitions} / {table.totalPartitions}
-                                      </span>
-                                    </div>
-                                  </td>
-                                  <td className="px-3 py-2.5 text-right tabular-nums whitespace-nowrap">
-                                    <div className="font-medium text-slate-900">
-                                      {formatNumber(table.rowsOut)}
-                                    </div>
-                                    <div className="text-[11px] text-slate-500">
-                                      {formatNumber(table.rowsIn)} in ·{' '}
-                                      {formatBytes(table.bytesWritten)}
-                                    </div>
-                                  </td>
-                                  <TableRollupDurationCell table={table} runActive={runActive} />
-                                  <TableRollupThroughputCell table={table} runActive={runActive} />
-                                  <td className="px-3 py-2.5 text-right whitespace-nowrap">
-                                    {canRetryTable ? (
-                                      <ActionButton
-                                        tone="outlined-primary"
-                                        disabled={
-                                          !canExecute ||
-                                          !hasActiveStage ||
-                                          (isRetryFailedPending &&
-                                            retryingTableKey !== table.tableKey)
-                                        }
-                                        disabledReason={retryDisabledReason}
-                                        pending={
-                                          isRetryFailedPending &&
-                                          retryingTableKey === table.tableKey
-                                        }
-                                        pendingLabel="Retrying…"
-                                        onClick={() =>
-                                          handleRetryTable(table.tableKey, tableFailedIds)
-                                        }
-                                        aria-label={`Retry table ${table.tableKey}`}
-                                        pendingAriaLabel={`Retrying… table ${table.tableKey}`}
-                                        size="sm"
-                                      >
-                                        Retry table
-                                      </ActionButton>
-                                    ) : run.status === 'committed' ? (
-                                      (() => {
-                                        const parentPipeline = run.pipeline_id
-                                          ? pipelines.find((p) => p.id === run.pipeline_id)
-                                          : undefined;
-                                        const refreshDisabledReason = !parentPipeline
-                                          ? 'Cannot refresh because the parent pipeline was deleted.'
-                                          : !canExecute
-                                            ? 'Refreshing a table requires the Operator or Admin role.'
-                                            : undefined;
-                                        return (
-                                          <ActionButton
-                                            tone="outlined"
-                                            disabled={!canExecute || !parentPipeline}
-                                            disabledReason={refreshDisabledReason}
-                                            onClick={() => {
-                                              if (parentPipeline) {
-                                                onOpenRunOptions(parentPipeline, {
-                                                  initialSelectedTables: [table.tableKey],
-                                                });
-                                              }
-                                            }}
-                                            aria-label={`Refresh table ${table.tableKey}`}
-                                            size="sm"
-                                          >
-                                            Refresh table
-                                          </ActionButton>
-                                        );
-                                      })()
-                                    ) : (
-                                      <span className="text-slate-400">—</span>
-                                    )}
-                                  </td>
-                                </tr>
-                                {isExpanded && (
-                                  <tr id={detailsRowId} className="bg-slate-50/70">
-                                    <td colSpan={7} className="p-0">
-                                      <div className="pl-8 pr-3 py-2.5 border-t border-slate-200/70">
-                                        <div className="rounded-lg border border-slate-200 bg-white overflow-hidden">
-                                          <table
-                                            className="min-w-full text-left text-xs"
-                                            aria-label={`Partitions for ${table.tableKey}`}
-                                          >
-                                            <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500">
-                                              <tr>
-                                                <th scope="col" className="px-3 py-2">
-                                                  Partition
-                                                </th>
-                                                <th scope="col" className="px-3 py-2">
-                                                  Status
-                                                </th>
-                                                <th scope="col" className="px-3 py-2">
-                                                  Attempts
-                                                </th>
-                                                <th scope="col" className="px-3 py-2 text-right">
-                                                  Duration
-                                                </th>
-                                                <th scope="col" className="px-3 py-2">
-                                                  Lease owner
-                                                </th>
-                                                <th scope="col" className="px-3 py-2">
-                                                  Checkpoint
-                                                </th>
-                                                <th scope="col" className="px-3 py-2">
-                                                  Error detail
-                                                </th>
-                                                <th scope="col" className="px-3 py-2 text-right">
-                                                  Rows out
-                                                </th>
-                                                <th scope="col" className="px-3 py-2 text-right">
-                                                  Actions
-                                                </th>
-                                              </tr>
-                                            </thead>
-                                            <tbody className="divide-y divide-slate-100">
-                                              {table.partitions.map((p) => {
-                                                const display = getPartitionDisplayState(
-                                                  p,
-                                                  runActive,
-                                                  canRetryStatus,
-                                                );
-                                                const isHighlighted =
-                                                  highlightedPartitionKey ===
-                                                  `${table.tableKey}::${p.partition_id}`;
-                                                return (
-                                                  <tr
-                                                    key={p.id}
-                                                    ref={
-                                                      isHighlighted
-                                                        ? highlightedPartitionRowRef
-                                                        : undefined
-                                                    }
-                                                    tabIndex={isHighlighted ? -1 : undefined}
-                                                    data-partition-id={p.partition_id}
-                                                    data-highlighted={
-                                                      isHighlighted ? 'true' : undefined
-                                                    }
-                                                    className={
-                                                      isHighlighted
-                                                        ? `${display.rowClassName} bg-primary-tint/70 ring-2 ring-inset ring-primary focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary`
-                                                        : display.rowClassName
-                                                    }
-                                                  >
-                                                    <td className="px-3 py-2 whitespace-nowrap">
-                                                      <div
-                                                        className="font-mono font-medium text-slate-900"
-                                                        title={p.partition_id}
-                                                      >
-                                                        {p.partition_id
-                                                          ? formatShortHash(p.partition_id)
-                                                          : '—'}
-                                                      </div>
-                                                      <div className="font-mono text-[11px] text-slate-500">
-                                                        {p.table_schema}.{p.table_name}
-                                                      </div>
-                                                    </td>
-                                                    <td className="px-3 py-2 whitespace-nowrap">
-                                                      <PartitionStatusBadge
-                                                        partition={p}
-                                                        runActive={runActive}
-                                                        display={display}
-                                                      />
-                                                    </td>
-                                                    <td className="px-3 py-2 tabular-nums">
-                                                      {p.attempts}/{p.max_attempts}
-                                                    </td>
-                                                    <td className="px-3 py-2 text-right tabular-nums whitespace-nowrap">
-                                                      <PartitionDurationValue
-                                                        startedAt={p.started_at}
-                                                        finishedAt={
-                                                          p.finished_at ?? run.finished_at
-                                                        }
-                                                        runActive={runActive}
-                                                      />
-                                                    </td>
-                                                    <td className="px-3 py-2 font-mono">
-                                                      {p.lease_owner ?? '—'}
-                                                    </td>
-                                                    <td className="px-3 py-2 min-w-[200px]">
-                                                      <PartitionCheckpointCell
-                                                        partition={p}
-                                                        display={display}
-                                                      />
-                                                    </td>
-                                                    <td
-                                                      className={
-                                                        p.error_detail
-                                                          ? `px-3 py-2 ${display.errorDetailColorClass} wrap-break-word max-w-md`
-                                                          : 'px-3 py-2 text-slate-500'
-                                                      }
-                                                    >
-                                                      {p.error_detail ? (
-                                                        <div className="font-mono">
-                                                          {p.error_detail}
-                                                        </div>
-                                                      ) : (
-                                                        '—'
-                                                      )}
-                                                      {(() => {
-                                                        const inlineLink =
-                                                          isPartitionFailingOrRetrying(p)
-                                                            ? resolveRemediationLink(
-                                                                normalizeFailureOrigin(
-                                                                  p.failure_origin,
-                                                                ),
-                                                              )
-                                                            : null;
-                                                        if (!inlineLink || !onNavigate) return null;
-                                                        return (
-                                                          <button
-                                                            type="button"
-                                                            onClick={() =>
-                                                              onNavigate(inlineLink.route)
-                                                            }
-                                                            className="mt-1 inline-flex items-center gap-1 text-[11px] font-medium text-indigo-700 hover:text-indigo-900 underline underline-offset-2 focus-ring-visible rounded"
-                                                          >
-                                                            <span>
-                                                              {inlineLink.inlineLinkLabel}
-                                                            </span>
-                                                            <ExternalLink
-                                                              className="h-3 w-3 shrink-0"
-                                                              aria-hidden="true"
-                                                            />
-                                                          </button>
-                                                        );
-                                                      })()}
-                                                    </td>
-                                                    <td className="px-3 py-2 text-right tabular-nums">
-                                                      {p.write_manifest
-                                                        ? formatNumber(p.write_manifest.rows_out)
-                                                        : (() => {
-                                                            const cp = parsePartitionCheckpoint(
-                                                              p.checkpoint,
-                                                            );
-                                                            return cp
-                                                              ? formatNumber(cp.rowsProcessed)
-                                                              : '—';
-                                                          })()}
-                                                    </td>
-                                                    <td className="px-3 py-2 text-right whitespace-nowrap">
-                                                      <PartitionRowActions
-                                                        partition={p}
-                                                        display={display}
-                                                        canRetryStatus={canRetryStatus}
-                                                        canExecute={canExecute}
-                                                        hasActiveStage={hasActiveStage}
-                                                        isRetryPending={isRetryFailedPending}
-                                                        isRetryingThisPartition={
-                                                          retryingPartitionId === p.partition_id
-                                                        }
-                                                        retryDisabledReason={retryDisabledReason}
-                                                        onRetry={() =>
-                                                          handleRetryPartition(
-                                                            p.partition_id,
-                                                            table.tableKey,
-                                                          )
-                                                        }
-                                                        isResetPending={isResetCheckpointPending}
-                                                        isResettingThisPartition={
-                                                          resettingPartitionId === p.id
-                                                        }
-                                                        isConfirmingReset={
-                                                          confirmingResetPartitionId === p.id
-                                                        }
-                                                        resetDisabledReason={resetDisabledReason}
-                                                        fallbackOriginFocusRef={
-                                                          partitionOriginAllRef
-                                                        }
-                                                        onStartResetConfirm={
-                                                          handleStartResetConfirm
-                                                        }
-                                                        onCancelResetConfirm={
-                                                          handleCancelResetConfirm
-                                                        }
-                                                        onConfirmResetCheckpoint={
-                                                          handleConfirmResetCheckpoint
-                                                        }
-                                                      />
-                                                    </td>
-                                                  </tr>
-                                                );
-                                              })}
-                                            </tbody>
-                                          </table>
-                                        </div>
-                                      </div>
-                                    </td>
-                                  </tr>
-                                )}
-                              </Fragment>
-                            );
-                          })
-                        )}
-                      </tbody>
-                    </table>
-                  </ScrollableRegion>
-                )}
-              </div>
-            ) : tabId === 'timeline' ? (
-              <LazyInlineSection
-                loader={RunTimelinePanel}
-                title="Unable to load Run Timeline."
-                loadingLabel="Loading run timeline…"
-                headingLevel="h4"
-              >
-                <RunTimelinePanel
-                  key={run.id}
-                  run={run}
-                  onInspectPartition={handleInspectPartitionFromTimeline}
-                />
-              </LazyInlineSection>
-            ) : tabId === 'logs' ? (
-              <JobLogPanel key={run.id} run={run} canViewDiagnosticLogs={canDiagnosticLogs} />
-            ) : (
-              <div className="space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-semibold text-slate-800">Data Commit Status:</span>
-                    <span
-                      className={`inline-flex items-center rounded-md px-2 py-0.5 text-[11px] font-semibold ${
-                        run.data_committed
-                          ? 'bg-emerald-100 text-emerald-900'
-                          : 'bg-slate-200 text-slate-700'
-                      }`}
-                    >
-                      {run.data_committed ? 'Committed (Preserved)' : 'Not Yet Committed'}
-                    </span>
-                  </div>
-                  <span className="text-slate-600">
-                    {postJobResults.length}{' '}
-                    {postJobResults.length === 1 ? 'script recorded' : 'scripts recorded'}
-                  </span>
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                    Export CSV
+                  </OutlinedButton>
+                  <OutlinedButton
+                    onClick={() =>
+                      triggerBlobDownload(
+                        formatLineageJson(lineageQuery.data),
+                        `column-lineage-${run.id.slice(0, 8)}.json`,
+                        'application/json; charset=utf-8',
+                      )
+                    }
+                    size="sm"
+                  >
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                    Export JSON
+                  </OutlinedButton>
                 </div>
-
-                {postJobResults.length === 0 ? (
-                  <div className="rounded-lg border border-dashed border-slate-300 bg-slate-50/50 px-4 py-6 text-center text-xs text-slate-600">
-                    No post-job SQL scripts were executed for this run.
-                  </div>
-                ) : (
-                  <ScrollableRegion
-                    ariaLabel="Post-job script executions table"
-                    className="rounded-lg border border-slate-200"
-                  >
-                    <table className="min-w-full text-left text-xs">
-                      <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500">
-                        <tr>
-                          <th scope="col" className="px-3 py-2">
-                            Script Name
-                          </th>
-                          <th scope="col" className="px-3 py-2">
-                            Destination
-                          </th>
-                          <th scope="col" className="px-3 py-2">
-                            Status
-                          </th>
-                          <th scope="col" className="px-3 py-2 text-right">
-                            Duration
-                          </th>
-                          <th scope="col" className="px-3 py-2">
-                            Output / Error Summary
-                          </th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {postJobResults.map((item) => (
-                          <tr key={item.script_id} className="align-top">
-                            <td className="px-3 py-2.5 font-medium text-slate-900">
-                              <div>{item.script_name}</div>
-                              <div className="mt-0.5 text-[11px] font-normal text-slate-500">
-                                Policy:{' '}
-                                {item.on_failure === 'fail_run' ? 'Fail run' : 'Warn & continue'}
-                              </div>
-                            </td>
-                            <td className="px-3 py-2.5 text-slate-700">
-                              {formatDestinationKind(item.destination_kind)}
-                            </td>
-                            <td className="px-3 py-2.5">
-                              <PostJobScriptStatusBadge status={item.status} />
-                            </td>
-                            <td className="px-3 py-2.5 text-right font-mono text-slate-700">
-                              {item.duration_ms >= 1000
-                                ? `${(item.duration_ms / 1000).toFixed(1)}s`
-                                : `${item.duration_ms}ms`}
-                            </td>
-                            <td className="px-3 py-2.5 text-slate-700">
-                              {item.error_summary ? (
-                                <span className="font-mono text-[11px] text-rose-700">
-                                  {item.error_summary}
-                                </span>
-                              ) : item.output_summary ? (
-                                <span>{item.output_summary}</span>
-                              ) : (
-                                <span className="text-slate-400">—</span>
-                              )}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </ScrollableRegion>
-                )}
-              </div>
-            )
-          }
-        />
-
-        {canExecute && isRunActive(run) && !run.data_committed && (
-          <RunAbortControls
-            key={run.id}
-            runId={run.id}
-            completedPartitions={done}
-            totalPartitions={total}
-            activePartitions={activePartitions}
-            writtenRows={writtenRows}
-          />
-        )}
-      </article>
-
-      {committed && (
-        <section
-          aria-labelledby="compliance-heading"
-          className={`print-compliance-section rounded-xl border bg-white p-4 sm:p-5 shadow-xs space-y-3 ${
-            leakScanFailed ? 'print-compliance-failed border-rose-300' : 'border-emerald-200'
-          }`}
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3
-              id="compliance-heading"
-              className="flex items-center gap-2 text-sm font-semibold text-slate-900"
+              )}
+            </div>
+            <AsyncSection
+              isLoading={lineageQuery.isLoading}
+              error={lineageQuery.error}
+              isEmpty={(lineageQuery.data?.length ?? 0) === 0}
+              onRetry={() => void lineageQuery.refetch()}
+              isRetrying={lineageQuery.isFetching}
+              loadingLabel="Loading column lineage…"
+              loadingVariant="compact"
+              loadingCount={3}
+              loadingClassName="py-2"
+              errorTitle="Unable to load column lineage."
+              empty={
+                <EmptyState
+                  compact
+                  title="No column lineage recorded"
+                  description="No column-level lineage entries were recorded for this committed run."
+                />
+              }
             >
-              {leakScanFailed ? (
-                <ShieldExclamationPoint className="h-4 w-4 text-rose-600" aria-hidden="true" />
-              ) : (
-                <FileCheck className="h-4 w-4 text-emerald-600" aria-hidden="true" />
-              )}
-              Compliance report
-            </h3>
-            {report && (
-              <div className="flex flex-wrap items-center gap-2 print:hidden">
-                <OutlinedButton
-                  onClick={() =>
-                    triggerBlobDownload(
-                      formatComplianceReportCsv(report),
-                      `compliance-report-${run.id.slice(0, 8)}.csv`,
-                      'text/csv; charset=utf-8',
-                    )
-                  }
-                  size="sm"
-                >
-                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                  Export CSV
-                </OutlinedButton>
-                <OutlinedButton
-                  onClick={() =>
-                    triggerBlobDownload(
-                      formatComplianceReportJson(report),
-                      `compliance-report-${run.id.slice(0, 8)}.json`,
-                      'application/json; charset=utf-8',
-                    )
-                  }
-                  size="sm"
-                >
-                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                  Export JSON
-                </OutlinedButton>
-                <OutlinedButton onClick={handlePrintPdf} size="sm">
-                  <Printer className="h-3.5 w-3.5" aria-hidden="true" />
-                  Print PDF
-                </OutlinedButton>
-              </div>
-            )}
-          </div>
-          <AsyncSection
-            isLoading={reportQuery.isLoading}
-            error={reportQuery.error}
-            isEmpty={!report}
-            onRetry={() => void reportQuery.refetch()}
-            isRetrying={reportQuery.isFetching}
-            loadingLabel="Loading compliance report…"
-            loadingVariant="compact"
-            loadingCount={3}
-            loadingClassName="py-2"
-            errorTitle="Unable to load compliance report."
-            empty={
-              <EmptyState
-                compact
-                icon={<FileCheck className="h-4 w-4" />}
-                title="No compliance report available"
-                description="No compliance report was returned for this committed run."
-              />
-            }
-          >
-            {report && (
-              <>
-                <p className="hidden print:block text-xs font-mono text-slate-600">
-                  Run {run.id} · Policy version {report.policy_version_id} · Generated{' '}
-                  {formatTimestamp(report.created_at)}
-                </p>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs text-slate-700">
-                  {leakScanFailed ? (
-                    <div
-                      role="alert"
-                      className="flex items-center gap-1.5 rounded-lg border border-rose-300 bg-rose-50 px-2.5 py-1.5 font-medium text-rose-900"
-                    >
-                      <ShieldExclamationPoint
-                        className="h-3.5 w-3.5 shrink-0 text-rose-600"
-                        aria-hidden="true"
-                      />
-                      Canary leak scan: <strong>FAILED</strong>
-                    </div>
-                  ) : (
-                    <div className="flex items-center gap-1.5">
-                      <ShieldCheck
-                        className="h-3.5 w-3.5 shrink-0 text-emerald-600"
-                        aria-hidden="true"
-                      />
-                      Canary leak scan: <strong>passed</strong>
-                    </div>
-                  )}
-                  <div>
-                    Fuzzy pages measured: <strong>{report.fuzzy_pages_measured}</strong>
-                  </div>
-                  <div>
-                    Rows: <strong>{formatNumber(report.rows_in)}</strong> in →{' '}
-                    <strong>{formatNumber(report.rows_out)}</strong> out
-                  </div>
-                  <div className="font-mono">Report hash {formatShortHash(report.report_hash)}</div>
-                  <div className="sm:col-span-2 flex flex-wrap items-center gap-2">
-                    <KeyRound className="h-3.5 w-3.5 text-slate-500" aria-hidden="true" />
-                    Key versions:{' '}
-                    {Object.entries(report.key_versions).map(([k, v]) => (
-                      <span key={k} className="rounded bg-slate-100 px-1.5 py-0.5 font-mono">
-                        {k} v{v}
-                      </span>
-                    ))}
-                    {Object.keys(report.key_versions).length === 0 && '—'}
-                  </div>
-                  {Object.keys(report.row_rule_hits).length > 0 && (
-                    <div className="sm:col-span-2">
-                      Row-rule hits:{' '}
-                      {Object.entries(report.row_rule_hits)
-                        .map(([rule, hits]) => `${rule}: ${formatNumber(hits)}`)
-                        .join(' · ')}
-                    </div>
-                  )}
-                </div>
-                <ComplianceColumnSummaryTable
-                  columns={report.column_summary}
-                  isPrinting={isPrinting}
-                />
-              </>
-            )}
-          </AsyncSection>
-        </section>
-      )}
-
-      {committed && (
-        <section
-          aria-labelledby="lineage-heading"
-          className="print-lineage-section rounded-xl border border-slate-200 bg-white p-4 sm:p-5 shadow-xs space-y-2"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 id="lineage-heading" className="text-sm font-semibold text-slate-900">
-              Column lineage
-            </h3>
-            {lineageQuery.data && lineageQuery.data.length > 0 && (
-              <div className="flex flex-wrap items-center gap-2 print:hidden">
-                <OutlinedButton
-                  onClick={() =>
-                    triggerBlobDownload(
-                      formatLineageCsv(lineageQuery.data),
-                      `column-lineage-${run.id.slice(0, 8)}.csv`,
-                      'text/csv; charset=utf-8',
-                    )
-                  }
-                  size="sm"
-                >
-                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                  Export CSV
-                </OutlinedButton>
-                <OutlinedButton
-                  onClick={() =>
-                    triggerBlobDownload(
-                      formatLineageJson(lineageQuery.data),
-                      `column-lineage-${run.id.slice(0, 8)}.json`,
-                      'application/json; charset=utf-8',
-                    )
-                  }
-                  size="sm"
-                >
-                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                  Export JSON
-                </OutlinedButton>
-              </div>
-            )}
-          </div>
-          <AsyncSection
-            isLoading={lineageQuery.isLoading}
-            error={lineageQuery.error}
-            isEmpty={(lineageQuery.data?.length ?? 0) === 0}
-            onRetry={() => void lineageQuery.refetch()}
-            isRetrying={lineageQuery.isFetching}
-            loadingLabel="Loading column lineage…"
-            loadingVariant="compact"
-            loadingCount={3}
-            loadingClassName="py-2"
-            errorTitle="Unable to load column lineage."
-            empty={
-              <EmptyState
-                compact
-                title="No column lineage recorded"
-                description="No column-level lineage entries were recorded for this committed run."
-              />
-            }
-          >
-            <ColumnLineageList entries={lineageQuery.data ?? []} isPrinting={isPrinting} />
-          </AsyncSection>
-        </section>
-      )}
-    </div>
+              <ColumnLineageList entries={lineageQuery.data ?? []} isPrinting={isPrinting} />
+            </AsyncSection>
+          </section>
+        )}
+      </div>
+    </>
   );
 }
 
@@ -13210,6 +13237,13 @@ const JobLogPanel = memo(function JobLogPanel({
         </div>
       )}
 
+      <LoadingStatus
+        active={!isDiagnosticExpiredView && logsQuery.isLoading}
+        as="p"
+        className="py-4 text-xs text-slate-500"
+      >
+        Loading job logs…
+      </LoadingStatus>
       {isDiagnosticExpiredView ? (
         <EmptyState
           testId="diagnostic-logs-expired-empty-state"
@@ -13223,11 +13257,7 @@ const JobLogPanel = memo(function JobLogPanel({
             variant: 'primary',
           }}
         />
-      ) : logsQuery.isLoading ? (
-        <LoadingStatus as="p" className="py-4 text-xs text-slate-500">
-          Loading job logs…
-        </LoadingStatus>
-      ) : logsQuery.error ? (
+      ) : logsQuery.isLoading ? null : logsQuery.error ? (
         <QueryErrorBanner
           error={logsQuery.error}
           title="Unable to load job logs."

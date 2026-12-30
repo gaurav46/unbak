@@ -230,11 +230,10 @@ export function PreSubmitDiffDialog({
           testId="pre-submit-no-approver-callout"
         />
       )}
-      {showBaselineLoading ? (
-        <LoadingStatus as="p" className="text-xs text-slate-600">
-          Loading baseline version for comparison…
-        </LoadingStatus>
-      ) : baselineError ? (
+      <LoadingStatus active={showBaselineLoading} as="p" className="text-xs text-slate-600">
+        Loading baseline version for comparison…
+      </LoadingStatus>
+      {showBaselineLoading ? null : baselineError ? (
         <QueryErrorBanner
           error={baselineError}
           title="Unable to load baseline version for diff preview."

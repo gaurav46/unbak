@@ -529,6 +529,51 @@ describe('LiveStatusRegion', () => {
     expect(status).toBeEmptyDOMElement();
     expect(screen.queryByTestId('neutral-banner')).not.toBeInTheDocument();
   });
+
+  it('renders actionSlot controls outside role="status" when active and hides them when idle', async () => {
+    const user = userEvent.setup();
+    const onRetry = vi.fn();
+
+    const { rerender } = render(
+      <LiveStatusRegion
+        message={null}
+        tone="warning"
+        testId="slot-status"
+        actionSlot={
+          <button type="button" onClick={onRetry}>
+            Retry telemetry
+          </button>
+        }
+      />,
+    );
+
+    const status = screen.getByTestId('slot-status');
+    expect(status).toHaveAttribute('role', 'status');
+    expect(status).toBeEmptyDOMElement();
+    expect(screen.queryByRole('button', { name: /retry telemetry/i })).not.toBeInTheDocument();
+
+    rerender(
+      <LiveStatusRegion
+        message="Unable to load worker memory limits."
+        tone="warning"
+        testId="slot-status"
+        actionSlot={
+          <button type="button" onClick={onRetry}>
+            Retry telemetry
+          </button>
+        }
+      />,
+    );
+
+    expect(screen.getByTestId('slot-status')).toBe(status);
+    expect(status).toHaveTextContent('Unable to load worker memory limits.');
+    expect(
+      within(status).queryByRole('button', { name: /retry telemetry/i }),
+    ).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /retry telemetry/i }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('LoadingStatus', () => {

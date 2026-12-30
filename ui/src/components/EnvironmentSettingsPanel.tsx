@@ -550,13 +550,13 @@ export function EnvironmentSettingsPanel() {
         </OutlinedButton>
       </div>
 
-      {settingsQuery.isLoading ? (
-        <div className="rounded-xl border border-slate-200 bg-white p-8">
-          <LoadingStatus className="text-sm text-slate-600">
-            Loading runtime environment settings...
-          </LoadingStatus>
-        </div>
-      ) : (
+      <LoadingStatus
+        active={settingsQuery.isLoading}
+        className="rounded-xl border border-slate-200 bg-white p-8 text-sm text-slate-600"
+      >
+        Loading runtime environment settings...
+      </LoadingStatus>
+      {!settingsQuery.isLoading && (
         <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
           <ScrollableRegion axis="x" ariaLabel="Runtime environment settings table">
             <table className="w-full min-w-[760px] border-collapse text-left">

@@ -10052,7 +10052,7 @@ describe('PipelinesRunsScreen', () => {
     expect(within(checklist).getByRole('checkbox', { name: /dbo\.Patients/i })).not.toBeChecked();
     expect(within(dialog).queryByTestId('run-options-missing-tables-warning')).toBeNull();
     const emptyStatusRegions = within(dialog).getAllByRole('status');
-    expect(emptyStatusRegions).toHaveLength(3);
+    expect(emptyStatusRegions).toHaveLength(5);
     for (const emptyStatusRegion of emptyStatusRegions) {
       expect(emptyStatusRegion).toHaveAttribute('aria-live', 'polite');
       expect(emptyStatusRegion).toHaveAttribute('aria-atomic', 'true');
@@ -15965,11 +15965,14 @@ describe('PipelinesRunsScreen', () => {
     expect(await within(runArticle).findByText('Active tail line seq 1')).toBeInTheDocument();
 
     const logPanel = within(runArticle).getByRole('tabpanel');
-    const statusRegionsBefore = within(logPanel).getAllByRole('status');
-    const tailLiveRegion = statusRegionsBefore.find((el) => (el.textContent ?? '').trim() === '');
-    expect(tailLiveRegion).toBeDefined();
-    expect(tailLiveRegion).toHaveAttribute('aria-live', 'polite');
-    expect(tailLiveRegion).toHaveAttribute('aria-atomic', 'true');
+    const emptyStatusRegionsBefore = within(logPanel)
+      .getAllByRole('status')
+      .filter((el) => (el.textContent ?? '').trim() === '');
+    expect(emptyStatusRegionsBefore.length).toBeGreaterThan(0);
+    for (const statusRegion of emptyStatusRegionsBefore) {
+      expect(statusRegion).toHaveAttribute('aria-live', 'polite');
+      expect(statusRegion).toHaveAttribute('aria-atomic', 'true');
+    }
 
     const checkTailBtn = within(logPanel).getByRole('button', { name: /^check for newer logs$/i });
     checkTailBtn.focus();
@@ -15984,7 +15987,10 @@ describe('PipelinesRunsScreen', () => {
 
     tailCheckDeferred.resolve?.();
     await waitFor(() => {
-      expect(tailLiveRegion).toHaveTextContent('No newer log lines yet.');
+      const populatedRegion = emptyStatusRegionsBefore.find((el) =>
+        (el.textContent ?? '').includes('No newer log lines yet.'),
+      );
+      expect(populatedRegion).toBeDefined();
     });
     expect(checkTailBtn).toHaveFocus();
     expect(checkTailBtn).not.toHaveAttribute('aria-busy', 'true');

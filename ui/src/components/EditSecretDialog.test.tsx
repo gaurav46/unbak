@@ -1136,4 +1136,35 @@ describe('EditSecretDialog', () => {
       /Key material for Tokenization key is generated on the server and cannot be overwritten manually\./i,
     );
   });
+
+  it('keeps an empty role="status" node mounted before server changes and populates the same node when the secret updates externally', () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    const { rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <EditSecretDialog secret={CONNECTION_CRED_SECRET} onClose={vi.fn()} onUpdated={vi.fn()} />
+      </QueryClientProvider>,
+    );
+
+    const dialog = screen.getByRole('dialog');
+    const statusNode = within(dialog).getByRole('status');
+    expect(statusNode).toBeEmptyDOMElement();
+
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <EditSecretDialog
+          secret={{ ...CONNECTION_CRED_SECRET, version: 2 }}
+          onClose={vi.fn()}
+          onUpdated={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    expect(within(dialog).getByRole('status')).toBe(statusNode);
+    expect(statusNode).toHaveTextContent(
+      /this secret was updated on the server while you were editing \(version is now v2\)/i,
+    );
+  });
 });

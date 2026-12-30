@@ -2289,22 +2289,25 @@ export function GuidedPipelineSetupWizard({
                         </OutlinedButton>
                       </div>
                     )}
-                    {effectiveSnapshot?.id &&
-                      !classificationsFailed &&
-                      (classificationsQuery.isLoading ||
-                        isFetchingMoreClassifications ||
-                        hasMoreClassifications) && (
-                        <LoadingStatus className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs text-slate-700">
-                          <LoaderCircle
-                            className="h-3.5 w-3.5 animate-spin text-indigo-600"
-                            aria-hidden="true"
-                          />
-                          <span>
-                            Loading all classification suggestions ({classifications.length} loaded
-                            so far)…
-                          </span>
-                        </LoadingStatus>
+                    <LoadingStatus
+                      active={Boolean(
+                        effectiveSnapshot?.id &&
+                        !classificationsFailed &&
+                        (classificationsQuery.isLoading ||
+                          isFetchingMoreClassifications ||
+                          hasMoreClassifications),
                       )}
+                      className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs text-slate-700"
+                    >
+                      <LoaderCircle
+                        className="h-3.5 w-3.5 animate-spin text-indigo-600"
+                        aria-hidden="true"
+                      />
+                      <span>
+                        Loading all classification suggestions ({classifications.length} loaded so
+                        far)…
+                      </span>
+                    </LoadingStatus>
 
                     {/* Inline PHI / Secret classification review */}
                     {pendingClassifications.length > 0 && (
@@ -2533,15 +2536,17 @@ export function GuidedPipelineSetupWizard({
                           fallbackToMainContent={false}
                           className="text-[11px] text-amber-800"
                         />
-                        {isCatalogLoading ? (
-                          <LoadingStatus className="flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-xs text-slate-700">
-                            <LoaderCircle
-                              className="h-3.5 w-3.5 animate-spin text-indigo-600"
-                              aria-hidden="true"
-                            />
-                            <span>Loading discovered tables for this snapshot…</span>
-                          </LoadingStatus>
-                        ) : isCatalogError ? (
+                        <LoadingStatus
+                          active={isCatalogLoading}
+                          className="flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-xs text-slate-700"
+                        >
+                          <LoaderCircle
+                            className="h-3.5 w-3.5 animate-spin text-indigo-600"
+                            aria-hidden="true"
+                          />
+                          <span>Loading discovered tables for this snapshot…</span>
+                        </LoadingStatus>
+                        {isCatalogLoading ? null : isCatalogError ? (
                           <QueryErrorBanner
                             title={
                               snapshotsQuery.isError && !catalogQuery.isError
@@ -2816,6 +2821,18 @@ export function GuidedPipelineSetupWizard({
         {/* STEP 4: Approval Handoff (matches approved Stitch design mockup) */}
         {wizardState.activeStep === 4 && (
           <div className="space-y-4" data-testid="wizard-step-4">
+            <LoadingStatus
+              active={
+                !(allVersionsQuery.isError && allVersions.length === 0) &&
+                allVersionsQuery.isLoading &&
+                !selectedVersionSummary &&
+                !isSelectedVersionApproved
+              }
+              className="rounded-xl border border-slate-200 bg-slate-50/70 p-6 text-xs text-slate-600 flex items-center gap-2"
+            >
+              <RefreshCw className="h-4 w-4 animate-spin text-indigo-700" aria-hidden="true" />
+              <span>Loading policy approval status…</span>
+            </LoadingStatus>
             {allVersionsQuery.isError && allVersions.length === 0 ? (
               <QueryErrorBanner
                 title="Unable to load policy approval status"
@@ -2826,12 +2843,7 @@ export function GuidedPipelineSetupWizard({
               />
             ) : allVersionsQuery.isLoading &&
               !selectedVersionSummary &&
-              !isSelectedVersionApproved ? (
-              <LoadingStatus className="rounded-xl border border-slate-200 bg-slate-50/70 p-6 text-xs text-slate-600 flex items-center gap-2">
-                <RefreshCw className="h-4 w-4 animate-spin text-indigo-700" aria-hidden="true" />
-                <span>Loading policy approval status…</span>
-              </LoadingStatus>
-            ) : isSelectedVersionApproved ? (
+              !isSelectedVersionApproved ? null : isSelectedVersionApproved ? (
               <div
                 data-testid="approval-ready-card"
                 className="rounded-xl bg-emerald-50 border border-emerald-200 p-6 space-y-3"
@@ -3114,15 +3126,16 @@ export function GuidedPipelineSetupWizard({
               </div>
             )}
 
-            {resumeSavedNotice && (
-              <div
-                role="status"
-                className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-700 flex flex-wrap items-center justify-between gap-2"
-              >
-                <span>
-                  Progress saved. Bookmark or copy this URL to resume Step 4 once peer approval
-                  completes.
-                </span>
+            <LiveStatusRegion
+              message={
+                resumeSavedNotice
+                  ? 'Progress saved. Bookmark or copy this URL to resume Step 4 once peer approval completes.'
+                  : null
+              }
+              tone="neutral"
+              icon={null}
+              className="rounded-lg px-4 py-3 text-xs font-normal"
+              actionSlot={
                 <OutlinedButton
                   size="sm"
                   onClick={() =>
@@ -3132,8 +3145,8 @@ export function GuidedPipelineSetupWizard({
                   <Copy className="h-3.5 w-3.5" aria-hidden="true" />
                   {handoffCopy.status === 'copied' ? 'Resume URL copied' : 'Copy resume URL'}
                 </OutlinedButton>
-              </div>
-            )}
+              }
+            />
           </div>
         )}
 
