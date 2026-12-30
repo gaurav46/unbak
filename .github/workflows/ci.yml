@@ -471,6 +471,110 @@ jobs:
         working-directory: python
         run: ../.venv-python-sdk/bin/ruff check .
 
+  terraform-and-openapi:
+    name: OpenAPI contract · CLI & Terraform acceptance
+    needs: detect
+    if: needs.detect.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            .
+            fuzz
+          shared-key: rust-workspace
+          save-if: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: terraform-provider-unbak/go.mod
+          cache-dependency-path: terraform-provider-unbak/go.sum
+      - name: Build unbak CLI and unbak-server
+        run: cargo build --locked --bin unbak --bin unbak-server
+      - name: Verify zero OpenAPI drift
+        run: |
+          set -euo pipefail
+          ./target/debug/unbak openapi --output /tmp/openapi.generated.json
+          diff -u docs/api/openapi.json /tmp/openapi.generated.json
+          diff -u ui/src/api/openapi.json /tmp/openapi.generated.json
+      - name: Go vet and unit/contract tests (terraform-provider-unbak)
+        working-directory: terraform-provider-unbak
+        run: |
+          set -euo pipefail
+          go vet ./...
+          go test -v -count=1 ./...
+      - name: Run live CLI and Terraform provider acceptance tests
+        run: |
+          set -euo pipefail
+          TMPDIR="$(mktemp -d)"
+          cleanup() {
+            if [ -n "${SERVER_PID:-}" ]; then
+              kill "$SERVER_PID" 2>/dev/null || true
+              wait "$SERVER_PID" 2>/dev/null || true
+            fi
+            rm -rf "$TMPDIR"
+          }
+          trap cleanup EXIT
+
+          printf 'AdminPass123!ChangeMe' > "$TMPDIR/admin.pw"
+          printf 'ApproverPass123!ChangeMe' > "$TMPDIR/approver.pw"
+          chmod 600 "$TMPDIR/admin.pw" "$TMPDIR/approver.pw"
+
+          ./target/debug/unbak-server \
+            --bind 127.0.0.1:18089 \
+            --bootstrap-admin-user ci_admin \
+            --bootstrap-admin-password-file "$TMPDIR/admin.pw" \
+            --bootstrap-approver-user ci_approver \
+            --bootstrap-approver-password-file "$TMPDIR/approver.pw" \
+            > "$TMPDIR/server.log" 2>&1 &
+          SERVER_PID=$!
+
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18089/healthz >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.25
+          done
+          curl -fsS http://127.0.0.1:18089/healthz >/dev/null
+
+          ./target/debug/unbak --config "$TMPDIR/admin.toml" auth login \
+            --server http://127.0.0.1:18089 \
+            --username ci_admin \
+            --password-file "$TMPDIR/admin.pw" >/dev/null
+          TOKEN_OUT="$(./target/debug/unbak --config "$TMPDIR/admin.toml" --json auth token create \
+            --name ci-tf-admin \
+            --output-file "$TMPDIR/admin.pat")"
+          if echo "$TOKEN_OUT" | grep -q "unbak_pqt_"; then
+            echo "::error::Raw unbak_pqt_ token leaked to CLI stdout"
+            exit 1
+          fi
+
+          ./target/debug/unbak --config "$TMPDIR/approver.toml" auth login \
+            --server http://127.0.0.1:18089 \
+            --username ci_approver \
+            --password-file "$TMPDIR/approver.pw" >/dev/null
+          ./target/debug/unbak --config "$TMPDIR/approver.toml" auth token create \
+            --name ci-tf-approver \
+            --output-file "$TMPDIR/approver.pat" >/dev/null
+
+          ADMIN_PAT="$(tr -d '\r\n' < "$TMPDIR/admin.pat")"
+          APPROVER_PAT="$(tr -d '\r\n' < "$TMPDIR/approver.pat")"
+
+          UNBAK_SERVER_URL="http://127.0.0.1:18089" UNBAK_TOKEN="$ADMIN_PAT" \
+            ./target/debug/unbak --json system status >/dev/null
+
+          cd terraform-provider-unbak
+          UNBAK_ACC_SERVER_URL="http://127.0.0.1:18089" \
+          UNBAK_ACC_TOKEN="$ADMIN_PAT" \
+          UNBAK_ACC_APPROVER_TOKEN="$APPROVER_PAT" \
+          go test -v -count=1 -run TestAcc ./internal/provider/...
+
   containers:
     name: Containers · build
     needs: detect

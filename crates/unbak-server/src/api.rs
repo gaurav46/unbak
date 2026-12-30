@@ -900,12 +900,17 @@ pub fn build_router(mut state: AppState) -> Router {
         .route("/api/connections/test", post(test_connection_draft))
         .route(
             "/api/connections/{id}",
-            patch(update_connection).delete(delete_connection),
+            get(get_connection)
+                .patch(update_connection)
+                .delete(delete_connection),
         )
         .route("/api/connections/{id}/test", post(test_connection_by_id))
         .route("/api/sinks", get(list_sinks).post(create_sink))
         .route("/api/sinks/test", post(test_sink_draft))
-        .route("/api/sinks/{id}", patch(update_sink).delete(delete_sink))
+        .route(
+            "/api/sinks/{id}",
+            get(get_sink).patch(update_sink).delete(delete_sink),
+        )
         .route(
             "/api/sinks/{id}/policy-tables",
             get(list_sink_policy_tables),
@@ -982,7 +987,7 @@ pub fn build_router(mut state: AppState) -> Router {
         )
         .route("/api/samples/{id}/unmask", post(unmask_sample))
         .route("/api/policies", get(list_policies).post(create_policy))
-        .route("/api/policies/{id}", patch(update_policy))
+        .route("/api/policies/{id}", get(get_policy).patch(update_policy))
         .route("/api/policies/{id}/clone", post(clone_policy))
         .route("/api/policies/{id}/archive", post(archive_policy))
         .route("/api/policies/{id}/restore", post(restore_policy))
@@ -1023,7 +1028,9 @@ pub fn build_router(mut state: AppState) -> Router {
         )
         .route(
             "/api/pipelines/{id}",
-            patch(update_pipeline).delete(delete_pipeline),
+            get(get_pipeline)
+                .patch(update_pipeline)
+                .delete(delete_pipeline),
         )
         .route("/api/pipelines/{id}/export", get(export_pipeline))
         .route("/api/pipelines/{id}/clone", post(clone_pipeline))
@@ -1116,7 +1123,10 @@ pub fn build_router(mut state: AppState) -> Router {
             "/api/keys/validate-external-ref",
             post(validate_external_secret_ref),
         )
-        .route("/api/keys/{id}", patch(update_key).delete(delete_key))
+        .route(
+            "/api/keys/{id}",
+            get(get_key).patch(update_key).delete(delete_key),
+        )
         .route("/api/keys/{id}/rotate", post(rotate_key))
         .route("/api/lake/{sink}/duckdb.sql", get(get_lake_duckdb_views))
         .route("/api/audit", get(list_audit))
@@ -1146,7 +1156,9 @@ pub fn build_router(mut state: AppState) -> Router {
         )
         .route(
             "/api/notifications/channels/{id}",
-            patch(update_notification_channel).delete(delete_notification_channel),
+            get(get_notification_channel)
+                .patch(update_notification_channel)
+                .delete(delete_notification_channel),
         )
         .route(
             "/api/notifications/channels/{id}/test",
@@ -3225,6 +3237,15 @@ async fn list_connections(
     Ok(Json(state.store.list_connections().await?))
 }
 
+async fn get_connection(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(connection_id): ApiPath<Uuid>,
+) -> Result<Json<Connection>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(state.store.get_connection(connection_id).await?))
+}
+
 #[derive(Debug, Deserialize)]
 struct ConnectionsOverviewQuery {
     snapshot_limit: Option<usize>,
@@ -3808,6 +3829,15 @@ async fn list_sinks(
 ) -> Result<Json<Vec<SinkRecord>>> {
     user.require_permission(Permission::CatalogRead)?;
     Ok(Json(state.store.list_sinks().await?))
+}
+
+async fn get_sink(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(sink_id): ApiPath<Uuid>,
+) -> Result<Json<SinkRecord>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(state.store.get_sink(sink_id).await?))
 }
 
 async fn create_sink(
@@ -4768,6 +4798,15 @@ async fn list_policies(
     ))
 }
 
+async fn get_policy(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(policy_id): ApiPath<Uuid>,
+) -> Result<Json<Policy>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(state.store.get_policy(policy_id).await?))
+}
+
 async fn create_policy(
     user: AuthUser,
     State(state): State<AppState>,
@@ -5418,6 +5457,15 @@ async fn list_pipelines(
     user.require_permission(Permission::CatalogRead)?;
     let params = parse_pipeline_list_params(query)?;
     Ok(Json(state.store.list_pipelines_filtered(params).await?))
+}
+
+async fn get_pipeline(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(pipeline_id): ApiPath<Uuid>,
+) -> Result<Json<Pipeline>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(state.store.get_pipeline(pipeline_id).await?))
 }
 
 async fn get_workspace_pipeline_health_summary(
@@ -7083,6 +7131,15 @@ async fn list_keys(user: AuthUser, State(state): State<AppState>) -> Result<Json
     Ok(Json(state.store.list_secrets().await?))
 }
 
+async fn get_key(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(secret_id): ApiPath<Uuid>,
+) -> Result<Json<SecretRef>> {
+    user.require_permission(Permission::KeysRead)?;
+    Ok(Json(state.store.get_secret(secret_id).await?))
+}
+
 async fn list_connection_credential_keys(
     user: AuthUser,
     State(state): State<AppState>,
@@ -7907,6 +7964,17 @@ async fn list_notification_channels(
 ) -> Result<Json<Vec<NotificationChannel>>> {
     user.require_permission(Permission::NotificationsManage)?;
     Ok(Json(state.store.list_notification_channels().await?))
+}
+
+async fn get_notification_channel(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(channel_id): ApiPath<Uuid>,
+) -> Result<Json<NotificationChannel>> {
+    user.require_permission(Permission::NotificationsManage)?;
+    Ok(Json(
+        state.store.get_notification_channel(channel_id).await?,
+    ))
 }
 
 async fn create_notification_channel(
