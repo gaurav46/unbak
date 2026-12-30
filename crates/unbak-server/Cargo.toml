@@ -156,3 +156,7 @@ harness = false
 [[bench]]
 name = "diagnostic_run_logs_latency"
 harness = false
+
+[[bench]]
+name = "scim_group_sync_latency"
+harness = false

@@ -4592,6 +4592,7 @@ struct StoreInner {
     scim_tokens: BTreeMap<Uuid, StoredScimToken>,
     scim_token_ids_by_hash: HashMap<TokenHashKey, Uuid>,
     scim_groups: BTreeMap<Uuid, StoredScimGroup>,
+    scim_group_ids_by_user: HashMap<Uuid, BTreeSet<Uuid>>,
     secrets: BTreeMap<Uuid, StoredSecret>,
     secrets_by_name: HashMap<String, Uuid>,
     connections: BTreeMap<Uuid, Connection>,
@@ -5090,6 +5091,7 @@ impl StoreInner {
             scim_tokens: BTreeMap::new(),
             scim_token_ids_by_hash: HashMap::new(),
             scim_groups: BTreeMap::new(),
+            scim_group_ids_by_user: HashMap::new(),
             secrets: BTreeMap::new(),
             secrets_by_name: HashMap::new(),
             connections: BTreeMap::new(),
@@ -5501,6 +5503,13 @@ impl StoreInner {
             for gid in group_ids {
                 if let Some(group) = self.groups.get_mut(&gid) {
                     group.members.remove(&user_id);
+                }
+            }
+        }
+        if let Some(scim_group_ids) = self.scim_group_ids_by_user.remove(&user_id) {
+            for gid in scim_group_ids {
+                if let Some(group) = self.scim_groups.get_mut(&gid) {
+                    group.member_ids.remove(&user_id);
                 }
             }
         }
@@ -5977,11 +5986,55 @@ impl StoreInner {
         }
     }
 
+    fn index_scim_group_members(&mut self, group_id: Uuid, member_ids: &BTreeSet<Uuid>) {
+        for &uid in member_ids {
+            self.scim_group_ids_by_user
+                .entry(uid)
+                .or_default()
+                .insert(group_id);
+        }
+    }
+
+    fn unindex_scim_group_members(&mut self, group_id: Uuid, member_ids: &BTreeSet<Uuid>) {
+        for &uid in member_ids {
+            if let Some(set) = self.scim_group_ids_by_user.get_mut(&uid) {
+                set.remove(&group_id);
+                if set.is_empty() {
+                    self.scim_group_ids_by_user.remove(&uid);
+                }
+            }
+        }
+    }
+
+    fn update_scim_group_membership_index(
+        &mut self,
+        group_id: Uuid,
+        prev_members: &BTreeSet<Uuid>,
+        next_members: &BTreeSet<Uuid>,
+    ) {
+        for &uid in prev_members.difference(next_members) {
+            if let Some(set) = self.scim_group_ids_by_user.get_mut(&uid) {
+                set.remove(&group_id);
+                if set.is_empty() {
+                    self.scim_group_ids_by_user.remove(&uid);
+                }
+            }
+        }
+        for &uid in next_members.difference(prev_members) {
+            self.scim_group_ids_by_user
+                .entry(uid)
+                .or_default()
+                .insert(group_id);
+        }
+    }
+
     fn scim_user_record(&self, user: &StoredUser) -> ScimUserRecord {
         let groups: Vec<ScimGroupRef> = self
-            .scim_groups
-            .values()
-            .filter(|g| g.member_ids.contains(&user.id))
+            .scim_group_ids_by_user
+            .get(&user.id)
+            .into_iter()
+            .flat_map(|gids| gids.iter())
+            .filter_map(|gid| self.scim_groups.get(gid))
             .map(|g| ScimGroupRef {
                 id: g.id,
                 display_name: g.display_name.clone(),
@@ -6047,12 +6100,14 @@ impl StoreInner {
             .collect();
 
         let mut desired_scim_roles: BTreeSet<String> = BTreeSet::new();
-        for group in self.scim_groups.values() {
-            if group.member_ids.contains(&user.id)
-                && let Some(ref role_slug) = group.mapped_role
-                && self.role_ids_by_name.contains_key(role_slug)
-            {
-                desired_scim_roles.insert(role_slug.clone());
+        if let Some(group_ids) = self.scim_group_ids_by_user.get(&user.id) {
+            for gid in group_ids {
+                if let Some(group) = self.scim_groups.get(gid)
+                    && let Some(ref role_slug) = group.mapped_role
+                    && self.role_ids_by_name.contains_key(role_slug)
+                {
+                    desired_scim_roles.insert(role_slug.clone());
+                }
             }
         }
 
@@ -6081,6 +6136,8 @@ impl StoreInner {
 
         // First pass: validate service-account and last-admin invariants before mutating any user.
         let mut planned: Vec<(Uuid, Vec<String>, BTreeSet<String>)> = Vec::new();
+        let mut initial_admins: Option<usize> = None;
+        let mut remaining_admins: usize = 0;
         for &uid in &unique_ids {
             let Some(user) = self.users.get(&uid) else {
                 continue;
@@ -6092,23 +6149,45 @@ impl StoreInner {
             }
             let (next_roles, next_scim_managed) = self.compute_scim_roles_for_user(user);
             if next_roles != user.roles || next_scim_managed != user.scim_managed_roles {
-                let current_admins = self.count_active_full_admins(None, None, None);
-                if current_admins > 0 {
-                    let overrides = user.permission_overrides.clone();
-                    let remaining = self.count_active_full_admins(
-                        None,
-                        Some((uid, user.active, &next_roles, &overrides)),
-                        None,
-                    );
-                    if remaining == 0 {
-                        return Err(ServerError::Conflict(
-                            "last-admin protection: cannot remove the last active administrator via SCIM group sync"
-                                .to_owned(),
-                        ));
+                if user.active && next_roles != user.roles {
+                    let current = *initial_admins.get_or_insert_with(|| {
+                        let count = self.count_active_full_admins(None, None, None);
+                        remaining_admins = count;
+                        count
+                    });
+                    if current > 0 {
+                        let before_perms = self.effective_permissions_for_user(
+                            Some(uid),
+                            &user.roles,
+                            &user.permission_overrides,
+                            None,
+                            None,
+                        );
+                        let after_perms = self.effective_permissions_for_user(
+                            Some(uid),
+                            &next_roles,
+                            &user.permission_overrides,
+                            None,
+                            None,
+                        );
+                        match (
+                            has_full_admin_permissions(&before_perms),
+                            has_full_admin_permissions(&after_perms),
+                        ) {
+                            (true, false) => remaining_admins = remaining_admins.saturating_sub(1),
+                            (false, true) => remaining_admins = remaining_admins.saturating_add(1),
+                            _ => {}
+                        }
                     }
                 }
                 planned.push((uid, next_roles, next_scim_managed));
             }
+        }
+        if initial_admins.is_some_and(|n| n > 0) && remaining_admins == 0 {
+            return Err(ServerError::Conflict(
+                "last-admin protection: cannot remove the last active administrator via SCIM group sync"
+                    .to_owned(),
+            ));
         }
 
         let mut changed = Vec::new();
@@ -34782,9 +34861,6 @@ impl MetadataStore for InMemoryStore {
 
             let revoked = guard.revoke_all_user_tokens_count_locked(user_id);
             guard.remove_user_personal_tokens_locked(user_id);
-            for group in guard.scim_groups.values_mut() {
-                group.member_ids.remove(&user_id);
-            }
             guard.remove_user(user_id);
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
@@ -35492,10 +35568,18 @@ impl MetadataStore for InMemoryStore {
                 created_at: now,
                 updated_at: now,
             };
+            guard.index_scim_group_members(group_id, &member_ids);
             guard.scim_groups.insert(group_id, stored);
 
             let affected: Vec<Uuid> = member_ids.iter().copied().collect();
-            let changed = guard.sync_scim_roles_for_users(&affected)?;
+            let changed = match guard.sync_scim_roles_for_users(&affected) {
+                Ok(c) => c,
+                Err(err) => {
+                    guard.scim_groups.remove(&group_id);
+                    guard.unindex_scim_group_members(group_id, &member_ids);
+                    return Err(err);
+                }
+            };
             let record = {
                 let g = guard.scim_groups.get(&group_id).ok_or_else(|| {
                     ServerError::Internal("SCIM group vanished after create".to_owned())
@@ -35619,11 +35703,20 @@ impl MetadataStore for InMemoryStore {
                 group.member_ids = next_members.clone();
                 group.updated_at = Timestamp::now();
             }
+            guard.update_scim_group_membership_index(group_id, &prev_members, &next_members);
 
-            let affected: Vec<Uuid> = prev_members.union(&next_members).copied().collect();
+            let affected: Vec<Uuid> = prev_members
+                .symmetric_difference(&next_members)
+                .copied()
+                .collect();
             let changed = match guard.sync_scim_roles_for_users(&affected) {
                 Ok(c) => c,
                 Err(err) => {
+                    guard.update_scim_group_membership_index(
+                        group_id,
+                        &next_members,
+                        &prev_members,
+                    );
                     if let Some(group) = guard.scim_groups.get_mut(&group_id) {
                         group.display_name = prev_display_name;
                         group.external_id = prev_external_id;
@@ -35760,11 +35853,20 @@ impl MetadataStore for InMemoryStore {
                 group.member_ids = next_members.clone();
                 group.updated_at = Timestamp::now();
             }
+            guard.update_scim_group_membership_index(group_id, &prev_members, &next_members);
 
-            let affected: Vec<Uuid> = prev_members.union(&next_members).copied().collect();
+            let affected: Vec<Uuid> = prev_members
+                .symmetric_difference(&next_members)
+                .copied()
+                .collect();
             let changed = match guard.sync_scim_roles_for_users(&affected) {
                 Ok(c) => c,
                 Err(err) => {
+                    guard.update_scim_group_membership_index(
+                        group_id,
+                        &next_members,
+                        &prev_members,
+                    );
                     if let Some(group) = guard.scim_groups.get_mut(&group_id) {
                         group.display_name = prev_display_name;
                         group.external_id = prev_external_id;
@@ -35866,11 +35968,13 @@ impl MetadataStore for InMemoryStore {
                     id: group_id.to_string(),
                 }
             })?;
+            guard.unindex_scim_group_members(group_id, &removed_group.member_ids);
             let record = guard.scim_group_record(&removed_group);
             let former_members: Vec<Uuid> = removed_group.member_ids.iter().copied().collect();
             let changed = match guard.sync_scim_roles_for_users(&former_members) {
                 Ok(c) => c,
                 Err(err) => {
+                    guard.index_scim_group_members(group_id, &removed_group.member_ids);
                     guard.scim_groups.insert(group_id, removed_group);
                     return Err(err);
                 }
