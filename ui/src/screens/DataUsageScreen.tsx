@@ -1248,7 +1248,7 @@ export function DataUsageScreen({
             })}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 flex-1 justify-end min-w-0">
+          <div className="flex flex-wrap items-center gap-2 w-full basis-full justify-start sm:w-auto sm:flex-1 sm:min-w-[16rem] sm:justify-end">
             <ClearableTextInput
               value={searchQuery}
               onChange={(e) => {
@@ -1289,7 +1289,7 @@ export function DataUsageScreen({
 
             <div
               aria-label="Breakdown grouping"
-              className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5"
+              className="inline-flex flex-wrap items-center max-w-full rounded-lg border border-slate-200 bg-slate-50 p-0.5"
               role="group"
             >
               <button
