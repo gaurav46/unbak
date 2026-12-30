@@ -11,7 +11,7 @@
 #   - unbak-worker  : Sandboxed stateless partition worker (profile: app, non-root, read-only rootfs, no inbound ports)
 #   - ui            : React + Vite dev server against the real API (profile: ui, needs the app profile)
 #
-# The app profile needs .dev-secrets/kek.json, .dev-secrets/admin-password, .dev-secrets/approver-password, and .dev-backups/ (or UNBAK_BACKUPS_DIR) (deploy/README.md §1).
+# The app profile needs .dev-secrets/kek.json, .dev-secrets/admin-password, .dev-secrets/approver-password, .dev-secrets/worker-password, and .dev-backups/ (or UNBAK_BACKUPS_DIR) (deploy/README.md §1).
 #
 # Usage:
 #   docker compose -f deploy/docker-compose.yml up -d                                # infrastructure only
@@ -155,6 +155,10 @@ services:
       - ${UNBAK_DEV_APPROVER_USER:-approver}
       - --bootstrap-approver-password-file
       - /run/secrets/approver_password
+      - --bootstrap-worker-user
+      - ${UNBAK_DEV_WORKER_USER:-worker}
+      - --bootstrap-worker-password-file
+      - /run/secrets/worker_password
       - --allowed-backup-dir
       - /var/lib/unbak/backups
       - --cors-origin
@@ -174,6 +178,7 @@ services:
       - unbak_kek
       - admin_password
       - approver_password
+      - worker_password
     ports:
       - "127.0.0.1:8080:8080"
     volumes:
@@ -193,7 +198,7 @@ services:
       timeout: 3s
       retries: 12
 
-  # One-shot (profile: app), run as root before the worker: copies the KEK and bootstrap admin
+  # One-shot (profile: app), run as root before the worker: copies the KEK and bootstrap worker
   # password into the `worker_secrets` volume, both owned by the worker's uid and mode 0400, and
   # removes any stale `token` file from older volumes. Compose bind-mounts secret files with your
   # host owner, which the capability-less worker could not read.
@@ -205,7 +210,7 @@ services:
       - -I
       - /opt/unbak-dev/stage_worker_secrets.py
       - --password-file
-      - /run/secrets/admin_password
+      - /run/secrets/worker_password
       - --kek-file
       - /run/secrets/unbak_kek
       - --output-dir
@@ -214,7 +219,7 @@ services:
       - "65532:65532"
     secrets:
       - unbak_kek
-      - admin_password
+      - worker_password
     volumes:
       - ./dev:/opt/unbak-dev:ro
       - worker_secrets:/run/unbak-worker
@@ -241,7 +246,7 @@ services:
       - --worker-id
       - worker-dev-1
       - --username
-      - ${UNBAK_DEV_ADMIN_USER:-admin}
+      - ${UNBAK_DEV_WORKER_USER:-worker}
       - --password-file
       - /run/unbak-worker/password
       - --memory-limit-bytes
@@ -295,6 +300,8 @@ secrets:
     file: ../.dev-secrets/admin-password
   approver_password:
     file: ../.dev-secrets/approver-password
+  worker_password:
+    file: ../.dev-secrets/worker-password
 
 volumes:
   postgres_data:

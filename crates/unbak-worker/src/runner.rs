@@ -317,8 +317,97 @@ fn run_blocking_transform_worker(
     Ok((stats, observed_output_schema))
 }
 
-fn spawn_transformed_producer(
+async fn pump_budgeted_source_to_worker(
     mut source_stream: SendableBatchStream,
+    raw_tx: mpsc::Sender<BudgetedBatch>,
+    budget: &ByteBudget,
+    worker_cancel: &CancellationToken,
+) -> Option<WorkerError> {
+    let mut reader_err: Option<WorkerError> = None;
+    loop {
+        let slot = match reserve_cancellable(&raw_tx, worker_cancel).await {
+            ReserveOutcome::Permit(permit) => permit,
+            ReserveOutcome::Closed => break,
+            ReserveOutcome::Cancelled => {
+                reader_err = Some(WorkerError::Core(Error::Cancelled));
+                break;
+            }
+        };
+
+        let next_item = tokio::select! {
+            biased;
+            () = worker_cancel.cancelled() => {
+                drop(slot);
+                reader_err = Some(WorkerError::Core(Error::Cancelled));
+                break;
+            }
+            () = raw_tx.closed() => {
+                drop(slot);
+                break;
+            }
+            next = source_stream.next() => next,
+        };
+
+        let Some(item) = next_item else {
+            drop(slot);
+            break;
+        };
+
+        if worker_cancel.is_cancelled() {
+            drop(slot);
+            reader_err = Some(WorkerError::Core(Error::Cancelled));
+            break;
+        }
+
+        let batch = match item {
+            Ok(b) => b,
+            Err(err) => {
+                drop(slot);
+                reader_err = Some(WorkerError::stage(FailureOrigin::Source, err));
+                break;
+            }
+        };
+
+        let raw_bytes = batch.get_array_memory_size().max(1);
+        tokio::select! {
+            biased;
+            () = worker_cancel.cancelled() => {
+                drop(slot);
+                reader_err = Some(WorkerError::Core(Error::Cancelled));
+                break;
+            }
+            () = raw_tx.closed() => {
+                drop(slot);
+                break;
+            }
+            permit_res = budget.acquire_cancellable(raw_bytes, worker_cancel) => {
+                match permit_res {
+                    Ok(raw_permit) => slot.send(BudgetedBatch {
+                        batch,
+                        _permit: raw_permit,
+                    }),
+                    Err(err) => {
+                        drop(slot);
+                        reader_err = Some(WorkerError::Core(err));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(err) = reader_err {
+        worker_cancel.cancel();
+        drop(raw_tx);
+        return Some(err);
+    }
+
+    drop(raw_tx);
+    None
+}
+
+fn spawn_transformed_producer(
+    source_stream: SendableBatchStream,
     shared_transforms: Arc<[Arc<dyn Transform>]>,
     budget: Arc<ByteBudget>,
     cancel: CancellationToken,
@@ -352,82 +441,9 @@ fn spawn_transformed_producer(
             )
         });
 
-        let mut reader_err: Option<WorkerError> = None;
-        loop {
-            let slot = match reserve_cancellable(&raw_tx, &worker_cancel).await {
-                ReserveOutcome::Permit(permit) => permit,
-                ReserveOutcome::Closed => break,
-                ReserveOutcome::Cancelled => {
-                    reader_err = Some(WorkerError::Core(Error::Cancelled));
-                    break;
-                }
-            };
-
-            let next_item = tokio::select! {
-                biased;
-                () = worker_cancel.cancelled() => {
-                    drop(slot);
-                    reader_err = Some(WorkerError::Core(Error::Cancelled));
-                    break;
-                }
-                () = raw_tx.closed() => {
-                    drop(slot);
-                    break;
-                }
-                next = source_stream.next() => next,
-            };
-
-            let Some(item) = next_item else {
-                drop(slot);
-                break;
-            };
-
-            if worker_cancel.is_cancelled() {
-                drop(slot);
-                reader_err = Some(WorkerError::Core(Error::Cancelled));
-                break;
-            }
-
-            let batch = match item {
-                Ok(b) => b,
-                Err(err) => {
-                    drop(slot);
-                    reader_err = Some(WorkerError::stage(FailureOrigin::Source, err));
-                    break;
-                }
-            };
-
-            let raw_bytes = batch.get_array_memory_size().max(1);
-            tokio::select! {
-                biased;
-                () = worker_cancel.cancelled() => {
-                    drop(slot);
-                    reader_err = Some(WorkerError::Core(Error::Cancelled));
-                    break;
-                }
-                () = raw_tx.closed() => {
-                    drop(slot);
-                    break;
-                }
-                permit_res = budget.acquire_cancellable(raw_bytes, &worker_cancel) => {
-                    match permit_res {
-                        Ok(raw_permit) => slot.send(BudgetedBatch {
-                            batch,
-                            _permit: raw_permit,
-                        }),
-                        Err(err) => {
-                            drop(slot);
-                            reader_err = Some(WorkerError::Core(err));
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        if let Some(err) = reader_err {
-            worker_cancel.cancel();
-            drop(raw_tx);
+        if let Some(err) =
+            pump_budgeted_source_to_worker(source_stream, raw_tx, &budget, &worker_cancel).await
+        {
             let _ = worker_handle.await;
             match &err {
                 WorkerError::Core(Error::Cancelled) => {
@@ -452,7 +468,6 @@ fn spawn_transformed_producer(
             return Err(err);
         }
 
-        drop(raw_tx);
         match worker_handle.await {
             Ok(res) => {
                 drop(tx);
@@ -521,7 +536,7 @@ fn run_blocking_scan_only_worker(
 }
 
 fn spawn_scan_only_producer(
-    mut source_stream: SendableBatchStream,
+    source_stream: SendableBatchStream,
     shared_transforms: Arc<[Arc<dyn Transform>]>,
     budget: Arc<ByteBudget>,
     cancel: CancellationToken,
@@ -544,87 +559,13 @@ fn spawn_scan_only_producer(
             )
         });
 
-        let mut reader_err: Option<WorkerError> = None;
-        loop {
-            let slot = match reserve_cancellable(&raw_tx, &worker_cancel).await {
-                ReserveOutcome::Permit(permit) => permit,
-                ReserveOutcome::Closed => break,
-                ReserveOutcome::Cancelled => {
-                    reader_err = Some(WorkerError::Core(Error::Cancelled));
-                    break;
-                }
-            };
-
-            let next_item = tokio::select! {
-                biased;
-                () = worker_cancel.cancelled() => {
-                    drop(slot);
-                    reader_err = Some(WorkerError::Core(Error::Cancelled));
-                    break;
-                }
-                () = raw_tx.closed() => {
-                    drop(slot);
-                    break;
-                }
-                next = source_stream.next() => next,
-            };
-
-            let Some(item) = next_item else {
-                drop(slot);
-                break;
-            };
-
-            if worker_cancel.is_cancelled() {
-                drop(slot);
-                reader_err = Some(WorkerError::Core(Error::Cancelled));
-                break;
-            }
-
-            let batch = match item {
-                Ok(b) => b,
-                Err(err) => {
-                    drop(slot);
-                    reader_err = Some(WorkerError::stage(FailureOrigin::Source, err));
-                    break;
-                }
-            };
-
-            let raw_bytes = batch.get_array_memory_size().max(1);
-            tokio::select! {
-                biased;
-                () = worker_cancel.cancelled() => {
-                    drop(slot);
-                    reader_err = Some(WorkerError::Core(Error::Cancelled));
-                    break;
-                }
-                () = raw_tx.closed() => {
-                    drop(slot);
-                    break;
-                }
-                permit_res = budget.acquire_cancellable(raw_bytes, &worker_cancel) => {
-                    match permit_res {
-                        Ok(raw_permit) => slot.send(BudgetedBatch {
-                            batch,
-                            _permit: raw_permit,
-                        }),
-                        Err(err) => {
-                            drop(slot);
-                            reader_err = Some(WorkerError::Core(err));
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        if let Some(err) = reader_err {
-            worker_cancel.cancel();
-            drop(raw_tx);
+        if let Some(err) =
+            pump_budgeted_source_to_worker(source_stream, raw_tx, &budget, &worker_cancel).await
+        {
             let _ = worker_handle.await;
             return Err(err);
         }
 
-        drop(raw_tx);
         match worker_handle.await {
             Ok(res) => res,
             Err(join_err) => Err(WorkerError::TaskJoin(join_err.to_string())),

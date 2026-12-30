@@ -44,7 +44,7 @@ Enable the versioned native Git hooks once per clone with `git config core.hooks
 `docs/deck/build.py` freshness, `deploy/dev` Python unit tests, `check_doc_sync.py`, and required offline
 `lychee` for Markdown commits), enforce DCO `Signed-off-by` on `commit-msg`, and run path-scoped static
 checks on `pre-push` (`python3 .github/scripts/check_ignored_tests.py` on Rust or workflow/script
-changes; `cargo clippy`, `cargo deny --all-features --locked check`, and
+changes; `cargo check --locked --bin unbak --bin unbak-server --bin unbak-worker`, `cargo clippy`, `cargo deny --all-features --locked check`, and
 `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked`; `fuzz/` `clippy`
 and `cargo deny` on fuzz, manifest/lockfile, or fuzz path-dependency changes; non-mutating UI OpenAPI
 schema verification against `ui/src/api/generated/schema.ts` when `ui/src/api/openapi.json`,
@@ -59,7 +59,8 @@ and `taiki-e/install-action` (`<tool>@X.Y.Z`) steps);
 `docker compose -f deploy/docker-compose.yml --profile app --profile ui config --quiet` on
 `deploy/docker-compose.yml` changes; `.github/scripts/` workflow/container policy checks and unit
 tests (including `prune_main_caches.py` retention of the newest two `v0-rust-integration-full-*`,
-`v0-rust-nightly-benchmarks-*`, and `v0-rust-fuzz-*` entries on `refs/heads/main`) on `.github/workflows/*`, `.github/actions/*`,
+`v0-rust-nightly-benchmarks-*`, `v0-rust-fuzz-*`, and `node-cache-Linux-x64-npm-*` entries on
+`refs/heads/main`, plus pruning of verified closed PR caches) on `.github/workflows/*`, `.github/actions/*`,
 `.github/dependabot.yml`, `.github/scripts/*`, `.githooks/*`, `Dockerfile`, `Dockerfile.release`, or `deploy/docker-compose.yml` changes; and `python3 deploy/helm/verify_render.py`).
 
 Before pushing or opening a PR, run the active checks enforced by [`.github/workflows/ci.yml`](.github/workflows/ci.yml)
