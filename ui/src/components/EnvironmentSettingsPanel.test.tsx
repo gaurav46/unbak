@@ -58,6 +58,26 @@ describe('EnvironmentSettingsPanel accessibility', () => {
     }
   });
 
+  it('exposes restart-only action cell text via sr-only instead of aria-label on a generic span', async () => {
+    renderPanel();
+
+    const corsOriginsRow = await screen.findByTestId('setting-row-cors_origins');
+    const cells = within(corsOriginsRow).getAllByRole('cell');
+    const actionCell = cells.at(-1);
+    expect(actionCell).toBeDefined();
+    if (!actionCell) {
+      return;
+    }
+
+    expect(actionCell.querySelector('[aria-label]')).toBeNull();
+
+    const dash = within(actionCell).getByText('—');
+    expect(dash).toHaveAttribute('aria-hidden', 'true');
+
+    const srOnlyText = within(actionCell).getByText('Restart required');
+    expect(srOnlyText).toHaveClass('sr-only');
+  });
+
   it('uses setting-specific accessible names starting with visible text on row buttons', async () => {
     const user = userEvent.setup();
     renderPanel();

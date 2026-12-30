@@ -864,12 +864,12 @@ export function EnvironmentSettingsPanel({
 
                             <td className="px-4 py-3.5 align-middle text-right whitespace-nowrap">
                               {entry.reload_mode === 'restart_only' ? (
-                                <span
-                                  className="text-sm text-slate-400"
-                                  aria-label="Restart required"
-                                >
-                                  —
-                                </span>
+                                <>
+                                  <span aria-hidden="true" className="text-sm text-slate-400">
+                                    —
+                                  </span>
+                                  <span className="sr-only">Restart required</span>
+                                </>
                               ) : !canManageSettings ? (
                                 <span className="text-xs text-slate-400">Read-only</span>
                               ) : isEditing ? (
