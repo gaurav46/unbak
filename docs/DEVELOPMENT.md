@@ -353,9 +353,10 @@ Instead of running the server, worker and UI natively (§5.2 to §5.4), you can 
 as well. The `app` profile builds and runs the server and a sandboxed worker, and the `ui` profile
 adds the Vite dev server with the mocks off, proxying `/api` to that server. `ui` needs `app`.
 
-They need three **dev-only** files in `.dev-secrets/` — the KEK keyring `kek.json` (§5.6), the
-bootstrap admin password `admin-password`, and the bootstrap approver password `approver-password`
-(both password files as in §5.2) — plus the local `.dev-backups/` directory (git-ignored,
+They need four **dev-only** files in `.dev-secrets/` — the KEK keyring `kek.json` (§5.6), the
+bootstrap admin password `admin-password`, the bootstrap approver password `approver-password`, and
+the dedicated worker service account password `worker-password` (password files as in §5.2–§5.3) —
+plus the local `.dev-backups/` directory (git-ignored,
 overridable via `UNBAK_BACKUPS_DIR`; mounted read-only into `unbak-worker` as in §5.3). Create them
 as shown in [deploy/README.md §1](../deploy/README.md#1-local-development-stack-docker-compose) (at
 minimum `mkdir -p .dev-backups` before first startup so Docker does not auto-create it as `root`),
@@ -371,9 +372,10 @@ curl -fsS http://127.0.0.1:8080/healthz
 ```
 
 The first start compiles the server and worker (a few minutes) in a one-shot `unbak-build`
-container, into a Docker volume rather than your `target/`. The server bootstraps the `admin` and
-`approver` users from `admin-password` and `approver-password`. A one-shot `worker-secrets` container stages copies of the KEK and the
-bootstrap admin password (mode `0400`, owned by the worker's uid, and clearing any stale `token`
+container, into a Docker volume rather than your `target/`. The server bootstraps the `admin`,
+`approver`, and `worker` users from `admin-password`, `approver-password`, and `worker-password`. A
+one-shot `worker-secrets` container stages copies of the KEK and the dedicated worker service
+account password (mode `0400`, owned by the worker's uid, and clearing any stale `token`
 file from older volumes) so there is no token to create by hand. The worker runs the built binary
 as a non-root user with a read-only filesystem, no capabilities, and `restart: unless-stopped`,
 authenticating in credential mode (`--username` and `--password-file`). The UI is on
