@@ -23,10 +23,11 @@ Envelope-encrypted key/secret management and NIST post-quantum cryptography for 
   - **NIST FIPS 204 (`ML-DSA-65`)** (`MlDsa65Keypair`, `MlDsa65VerifyingKey`) with explicit domain contexts for signing control-plane bearer tokens and append-only audit log entries.
   - Wire-compatible byte-for-byte with `@noble/post-quantum` + WebCrypto in `ui/src/lib/pqcCommon.ts`, `ui/src/lib/pqcKem.ts`, `ui/src/lib/pqcDsa.ts`, and `ui/src/lib/pqcMock.ts` (verified by pinned deterministic vectors in `tests/pqc_props.rs`).
 - Provides [`EnvelopeKeyProvider`](src/provider.rs) implementing `unbak_core::KeyProvider` (requires the `test-support` Cargo feature).
-- Provides external secret store backends in [`external.rs`](src/external.rs) via [`ExternalSecretStoreRegistry::from_env`](src/external.rs):
-  - **AWS Secrets Manager (`aws_secrets_manager`)**: activated when `UNBAK_AWS_SECRETS_REGION` is set, or when `UNBAK_AWS_SECRETS_ENABLED=true` (or `1`) is set alongside `AWS_REGION` / `AWS_DEFAULT_REGION`. Requires `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` (with optional `AWS_SESSION_TOKEN`).
-  - **HashiCorp Vault (`hashicorp_vault`)**: activated when `UNBAK_VAULT_ADDR` is set, or when `UNBAK_VAULT_ENABLED=true` (or `1`) is set alongside ambient `VAULT_ADDR` (ambient `VAULT_ADDR` alone is ignored so developer workstations and CI hosts exporting `VAULT_ADDR` for unrelated tools do not fail startup). Requires `UNBAK_VAULT_TOKEN_FILE`, `UNBAK_VAULT_TOKEN`, `VAULT_TOKEN`, or `UNBAK_VAULT_K8S_ROLE`.
-  - **Google Cloud Secret Manager (`gcp_secret_manager`)** and **Azure Key Vault (`azure_key_vault`)**: opt-in via `UNBAK_GCP_SECRETS_*` and `UNBAK_AZURE_KEYVAULT_*` environment variables.
+- Provides external secret store traits, reference validation, and [`ExternalSecretStoreRegistry`](src/external.rs) (`ExternalSecretStoreRegistry::from_env()`) in [`external.rs`](src/external.rs) so connector credentials can be resolved directly at runtime without storing credential ciphertext in the metadata DB, supporting four backends:
+  - **AWS Secrets Manager** (`AwsSecretsManagerStore`, `aws_secrets_manager`): activated when `UNBAK_AWS_SECRETS_REGION` is set, or when `UNBAK_AWS_SECRETS_ENABLED=true` (or `1`) is set alongside `AWS_REGION` / `AWS_DEFAULT_REGION`. Requires `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` (with optional `AWS_SESSION_TOKEN`).
+  - **Google Cloud Secret Manager** (`GcpSecretManagerStore`, `gcp_secret_manager`): opt-in via `UNBAK_GCP_SECRETS_*` environment variables.
+  - **Azure Key Vault** (`AzureKeyVaultStore`, `azure_key_vault`): opt-in via `UNBAK_AZURE_KEYVAULT_*` environment variables.
+  - **HashiCorp Vault** (`HashiCorpVaultStore`, `hashicorp_vault`): activated when `UNBAK_VAULT_ADDR` is set, or when `UNBAK_VAULT_ENABLED=true` (or `1`) is set alongside ambient `VAULT_ADDR` (ambient `VAULT_ADDR` alone is ignored so developer workstations and CI hosts exporting `VAULT_ADDR` for unrelated tools do not fail startup). Requires `UNBAK_VAULT_TOKEN_FILE`, `UNBAK_VAULT_TOKEN`, `VAULT_TOKEN`, or `UNBAK_VAULT_K8S_ROLE`.
 
 ## Security invariants
 
@@ -37,6 +38,11 @@ Envelope-encrypted key/secret management and NIST post-quantum cryptography for 
   caps reads at 1 MiB, and rejects world-accessible or group-writable KEK files
   (`mode & 0o027 != 0`) when strict mode is enabled (the default for `from_env` and
   `from_path(path, true)`).
+- **External secret store hardening ([`external.rs`](src/external.rs))**: all external store HTTP
+  clients use `rustls` without `openssl`; resolved secret bytes are immediately wrapped in zeroized
+  `unbak_core::SecretBytes` (never embedded in errors, `Debug` output, or tracing logs); response
+  bodies are capped at 1 MiB (`MAX_EXTERNAL_RESPONSE_BYTES`); and all requests enforce explicit
+  timeouts (`EXTERNAL_STORE_REQUEST_TIMEOUT` = `10 s`, `EXTERNAL_STORE_HEALTH_TIMEOUT` = `3 s`).
 - **OS memory locking and core-dump limits**: Both `unbak-keys` and `unbak-worker` enforce
   `#![forbid(unsafe_code)]` and run no `mlockall` or `setrlimit` startup hook. `SecretBytes`
   ensures deterministic zeroization on drop without heap reallocation, while operators enforce
