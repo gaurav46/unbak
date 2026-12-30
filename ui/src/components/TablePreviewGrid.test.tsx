@@ -124,4 +124,84 @@ describe('TablePreviewGrid', () => {
       'No cached rows match the current filter predicate.',
     );
   });
+
+  it('displays trimmed destination output_name and source context for non-dropped aliased columns while keeping unchanged and dropped columns on col.column', () => {
+    const onSelectColumn = vi.fn();
+    const aliasedColumns: readonly PolicyColumnRule[] = [
+      {
+        column: 'PatID',
+        output_name: '  patient_key  ',
+        action: 'tokenize',
+        classification: 'phi.direct',
+        key_name: 'tok-key',
+        transform_params: null,
+      },
+      {
+        column: 'same_name',
+        output_name: '  same_name  ',
+        action: 'keep',
+        classification: 'public',
+        key_name: null,
+        transform_params: null,
+      },
+      {
+        column: 'dropped_secret',
+        output_name: 'should_not_show',
+        action: 'drop',
+        classification: 'secret',
+        key_name: null,
+        transform_params: null,
+      },
+    ];
+    const aliasedRows: readonly PreviewRow[] = [
+      {
+        row_index: 0,
+        excluded: false,
+        cells: {
+          PatID: { input: 'P-1', output: 'tok_1', dropped: false, overridden: false },
+          same_name: { input: 'ok', output: 'ok', dropped: false, overridden: false },
+          dropped_secret: { input: 'sec', output: null, dropped: true, overridden: false },
+        },
+      },
+    ];
+
+    render(
+      <TablePreviewGrid
+        tableRef="dbo.Patients"
+        columns={aliasedColumns}
+        rows={aliasedRows}
+        columnResultByName={new Map()}
+        displayMode="preview"
+        showDiff={false}
+        selectedColumn={null}
+        highlightedColumnSet={new Set()}
+        onSelectColumn={onSelectColumn}
+      />,
+    );
+
+    // Non-dropped aliased column displays trimmed output_name prominently and source column below, with both in title.
+    const patHeader = screen.getByTestId('table-preview-col-header-PatID');
+    const primaryAlias = within(patHeader).getByText('patient_key');
+    const secondarySource = within(patHeader).getByText('from PatID');
+    expect(primaryAlias).toHaveAttribute('title', 'patient_key (source: PatID)');
+    expect(secondarySource).toHaveAttribute('title', 'patient_key (source: PatID)');
+
+    // Clicking the aliased header still invokes onSelectColumn with the source column name.
+    patHeader.click();
+    expect(onSelectColumn).toHaveBeenCalledWith('PatID', patHeader);
+
+    // Unchanged (trimmed output_name === col.column) shows only col.column.
+    const sameHeader = screen.getByTestId('table-preview-col-header-same_name');
+    expect(within(sameHeader).getByText('same_name')).toHaveAttribute('title', 'same_name');
+    expect(within(sameHeader).queryByText(/^from /)).toBeNull();
+
+    // Dropped column hides output_name alias and shows only col.column.
+    const droppedHeader = screen.getByTestId('table-preview-col-header-dropped_secret');
+    expect(within(droppedHeader).getByText('dropped_secret')).toHaveAttribute(
+      'title',
+      'dropped_secret',
+    );
+    expect(within(droppedHeader).queryByText('should_not_show')).toBeNull();
+    expect(within(droppedHeader).queryByText(/^from /)).toBeNull();
+  });
 });
