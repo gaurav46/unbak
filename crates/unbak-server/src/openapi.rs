@@ -4424,13 +4424,56 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "JsonValueKind",
+        json!({
+            "type": "string",
+            "enum": ["object", "array", "string", "number", "boolean", "null"]
+        }),
+    );
+    add(
+        "JsonSchemaNodeDto",
+        json!({
+            "type": "object",
+            "required": ["path", "key", "depth", "value_types", "present_count", "frequency", "is_leaf"],
+            "properties": {
+                "path": { "type": "string" },
+                "key": { "type": "string" },
+                "parent_path": { "type": ["string", "null"] },
+                "depth": { "type": "integer", "minimum": 0 },
+                "value_types": { "type": "array", "items": ref_schema("JsonValueKind") },
+                "present_count": { "type": "integer", "minimum": 0 },
+                "frequency": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                "is_leaf": { "type": "boolean" },
+                "masked_samples": { "type": "array", "items": { "type": "string" } },
+                "sensitivity_hint": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "JsonColumnSchemaDto",
+        json!({
+            "type": "object",
+            "required": ["table_ref", "column_name", "sampled_rows", "parse_error_rows", "truncated", "nodes"],
+            "properties": {
+                "table_ref": { "type": "string" },
+                "column_name": { "type": "string" },
+                "sampled_rows": { "type": "integer", "minimum": 0 },
+                "parse_error_rows": { "type": "integer", "minimum": 0 },
+                "truncated": { "type": "boolean" },
+                "nodes": { "type": "array", "items": ref_schema("JsonSchemaNodeDto") },
+                "sample_documents": { "type": "array", "items": {} }
+            }
+        }),
+    );
+    add(
         "CatalogResponse",
         json!({
             "type": "object",
             "required": ["snapshot", "tables"],
             "properties": {
                 "snapshot": ref_schema("SourceSnapshot"),
-                "tables": { "type": "array", "items": ref_schema("CatalogTableDto") }
+                "tables": { "type": "array", "items": ref_schema("CatalogTableDto") },
+                "json_schemas": { "type": "array", "items": ref_schema("JsonColumnSchemaDto") }
             }
         }),
     );
@@ -8698,7 +8741,8 @@ fn build_schemas() -> Value {
                 "backup_lsn": { "type": ["string", "null"] },
                 "tables": { "type": "array", "items": ref_schema("CatalogTableDto") },
                 "suggestions": { "type": "array", "items": ref_schema("ReportedClassificationSuggestion") },
-                "table_samples": { "type": "array", "items": ref_schema("ReportedTableSampleRows") }
+                "table_samples": { "type": "array", "items": ref_schema("ReportedTableSampleRows") },
+                "json_schemas": { "type": "array", "items": ref_schema("JsonColumnSchemaDto") }
             }
         }),
     );

@@ -86,8 +86,8 @@ use crate::models::{
     HeartbeatDiscoveryJobRequest, HeartbeatRequest, ImportPipelineRequest,
     ImportTransformPresetItemResult, ImportTransformPresetStatus, ImportTransformPresetsRequest,
     ImportTransformPresetsResponse, InvitationDeliveryStatus, InvitationStatus,
-    LeaseDiscoveryJobRequest, LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest,
-    LeasedDiscoveryJob, LeasedProbeJob, LeasedWork, LineageEdge, LoginResponse,
+    JsonColumnSchemaDto, LeaseDiscoveryJobRequest, LeasePartitionRequest, LeaseProbeJobRequest,
+    LeaseWorkRequest, LeasedDiscoveryJob, LeasedProbeJob, LeasedWork, LineageEdge, LoginResponse,
     LogoutOtherSessionsResponse, LogoutResponse, MAX_INVITATION_EXPIRY_HOURS,
     MAX_PARTITION_ATTEMPT_HISTORY, MAX_PIPELINE_SCHEDULES, MAX_PIPELINE_TAG_NAME_LEN,
     MAX_POST_JOB_SCRIPT_SQL_BYTES, MAX_POST_JOB_SCRIPT_TIMEOUT_SECS,
@@ -3942,6 +3942,7 @@ impl PolicyTargetIndex {
 struct CatalogHydrationSnapshot {
     snapshot: SourceSnapshot,
     tables_arc: Option<Arc<Vec<CatalogTableDto>>>,
+    json_schemas_arc: Option<Arc<Vec<JsonColumnSchemaDto>>>,
     table_doc_overrides: Vec<(usize, String)>,
     col_doc_overrides: Vec<(usize, usize, String)>,
     col_classification_overrides: Vec<(usize, usize, ClassificationLabel)>,
@@ -3963,9 +3964,14 @@ impl CatalogHydrationSnapshot {
             tables[table_idx].columns[col_idx].classification_label =
                 Some(label.as_str().to_owned());
         }
+        let json_schemas = self
+            .json_schemas_arc
+            .map(|schemas_arc| (*schemas_arc).clone())
+            .unwrap_or_default();
         CatalogResponse {
             snapshot: self.snapshot,
             tables,
+            json_schemas,
         }
     }
 }
@@ -4147,6 +4153,7 @@ struct StoreInner {
     probe_lease_expiries: BTreeSet<(Timestamp, Uuid)>,
     terminal_probe_jobs: BTreeSet<(Timestamp, Uuid)>,
     catalog_tables: BTreeMap<Uuid, Arc<Vec<CatalogTableDto>>>,
+    snapshot_json_schemas: BTreeMap<Uuid, Arc<Vec<JsonColumnSchemaDto>>>,
     schema_changes: BTreeMap<Uuid, SchemaChange>,
     unresolved_schema_changes_by_connection: BTreeMap<Uuid, BTreeSet<Uuid>>,
     unresolved_breaking_schema_changes_by_connection: BTreeMap<Uuid, BTreeSet<Uuid>>,
@@ -4624,6 +4631,7 @@ impl StoreInner {
             probe_lease_expiries: BTreeSet::new(),
             terminal_probe_jobs: BTreeSet::new(),
             catalog_tables: BTreeMap::new(),
+            snapshot_json_schemas: BTreeMap::new(),
             schema_changes: BTreeMap::new(),
             unresolved_schema_changes_by_connection: BTreeMap::new(),
             unresolved_breaking_schema_changes_by_connection: BTreeMap::new(),
@@ -8825,6 +8833,7 @@ impl StoreInner {
                 id: snapshot_id.to_string(),
             })?;
         let tables_arc = self.catalog_tables.get(&snapshot_id).map(Arc::clone);
+        let json_schemas_arc = self.snapshot_json_schemas.get(&snapshot_id).map(Arc::clone);
         let mut table_doc_overrides = Vec::new();
         let mut col_doc_overrides = Vec::new();
         let mut col_classification_overrides = Vec::new();
@@ -8866,6 +8875,7 @@ impl StoreInner {
         Ok(CatalogHydrationSnapshot {
             snapshot,
             tables_arc,
+            json_schemas_arc,
             table_doc_overrides,
             col_doc_overrides,
             col_classification_overrides,
@@ -13835,6 +13845,10 @@ impl InMemoryStore {
         let column_ids = Arc::new(column_ids_map);
         let tables_discovered = u32::try_from(new_tables.len()).unwrap_or(u32::MAX);
 
+        let bounded_json_schemas = Arc::new(crate::models::bound_discovery_json_schemas(
+            req.json_schemas,
+            crate::models::MAX_DISCOVERY_JSON_SCHEMAS_BYTES,
+        ));
         let mut raw_samples_vec = Vec::new();
         let mut sample_column_ids = Vec::new();
         let per_table_bounded: Vec<crate::models::ReportedTableSampleRows> = req
@@ -14117,6 +14131,11 @@ impl InMemoryStore {
                     guard
                         .catalog_tables
                         .insert(snapshot.id, Arc::clone(&new_tables));
+                    if !bounded_json_schemas.is_empty() {
+                        guard
+                            .snapshot_json_schemas
+                            .insert(snapshot.id, Arc::clone(&bounded_json_schemas));
+                    }
 
                     let mut schema_changes_detected = 0u32;
                     let mut breaking_changes_detected = 0u32;
@@ -39657,6 +39676,7 @@ mod tests {
                         masked_samples: Vec::new(),
                     }],
                     table_samples: Vec::new(),
+                    json_schemas: Vec::new(),
                 },
             )
             .await
@@ -41752,6 +41772,7 @@ mod tests {
             tables: vec![],
             suggestions: vec![],
             table_samples: Vec::new(),
+            json_schemas: Vec::new(),
         };
         let completed_first = store
             .complete_discovery_job(&op, j1.id, complete_req.clone())
@@ -42023,6 +42044,7 @@ mod tests {
                     tables: vec![],
                     suggestions: vec![],
                     table_samples: Vec::new(),
+                    json_schemas: Vec::new(),
                 },
             )
             .await
@@ -42661,6 +42683,7 @@ mod tests {
                     tables: vec![],
                     suggestions: vec![],
                     table_samples: Vec::new(),
+                    json_schemas: Vec::new(),
                 },
             )
             .await
@@ -42694,6 +42717,7 @@ mod tests {
                         masked_samples: vec!["a***@example.test".to_owned()],
                     }],
                     table_samples: Vec::new(),
+                    json_schemas: Vec::new(),
                 },
             )
             .await
@@ -43115,6 +43139,7 @@ mod tests {
                         tables: vec![target_table.clone()],
                         suggestions: vec![],
                         table_samples: Vec::new(),
+                        json_schemas: Vec::new(),
                     },
                 )
                 .await
@@ -46436,6 +46461,7 @@ mod tests {
                     tables,
                     suggestions: Vec::new(),
                     table_samples: Vec::new(),
+                    json_schemas: Vec::new(),
                 },
             )
             .await
@@ -46594,6 +46620,7 @@ mod tests {
                     tables: tables_a2,
                     suggestions: Vec::new(),
                     table_samples: Vec::new(),
+                    json_schemas: Vec::new(),
                 },
             )
             .await
@@ -46948,6 +46975,7 @@ mod tests {
                     tables: tables_v2,
                     suggestions: Vec::new(),
                     table_samples: Vec::new(),
+                    json_schemas: Vec::new(),
                 },
                 || async {
                     store
@@ -47024,6 +47052,7 @@ mod tests {
             )],
             suggestions: Vec::new(),
             table_samples: Vec::new(),
+            json_schemas: Vec::new(),
         };
 
         let mut audit_count_after_first = 0usize;
@@ -47096,6 +47125,7 @@ mod tests {
                     tables: Vec::new(),
                     suggestions: Vec::new(),
                     table_samples: Vec::new(),
+                    json_schemas: Vec::new(),
                 },
                 || async {
                     store
@@ -47140,6 +47170,7 @@ mod tests {
                     tables: Vec::new(),
                     suggestions: Vec::new(),
                     table_samples: Vec::new(),
+                    json_schemas: Vec::new(),
                 },
                 || async {
                     store
@@ -47394,6 +47425,7 @@ mod tests {
                                 Some("900-00-1234".to_owned()),
                             ]],
                         }],
+                        json_schemas: Vec::new(),
                     },
                 )
                 .await
@@ -47510,6 +47542,7 @@ mod tests {
                         },
                     ],
                     table_samples: Vec::new(),
+                    json_schemas: Vec::new(),
                 },
             )
             .await
@@ -47602,6 +47635,7 @@ mod tests {
                             Some("synth-public-42".to_owned()),
                         ]],
                     }],
+                    json_schemas: Vec::new(),
                 },
                 || async {
                     // Flip both classifications during the unlocked window:
@@ -59865,6 +59899,7 @@ mod tests {
                     tables: vec![orders_table],
                     table_samples: Vec::new(),
                     suggestions: Vec::new(),
+                    json_schemas: Vec::new(),
                 },
             )
             .await
@@ -60972,7 +61007,11 @@ mod tests {
                     }
                 }
             }
-            Ok(CatalogResponse { snapshot, tables })
+            Ok(CatalogResponse {
+                snapshot,
+                tables,
+                json_schemas: Vec::new(),
+            })
         }
 
         // Populate sparse docs and classifications (~1% of columns, 10% of tables).
@@ -63556,6 +63595,7 @@ mod tests {
                         columns: cols.clone(),
                         masked_rows: oversized_rows,
                     }],
+                    json_schemas: Vec::new(),
                 },
             )
             .await
@@ -68442,6 +68482,7 @@ mod tests {
                         },
                     ],
                     table_samples: Vec::new(),
+                    json_schemas: Vec::new(),
                 },
             )
             .await
@@ -70684,6 +70725,7 @@ mod tests {
                     tables: Vec::new(),
                     suggestions: Vec::new(),
                     table_samples: Vec::new(),
+                    json_schemas: Vec::new(),
                 },
             )
             .await
@@ -71282,6 +71324,7 @@ mod tests {
                             tables: vec![table],
                             suggestions: Vec::new(),
                             table_samples: Vec::new(),
+                            json_schemas: Vec::new(),
                         },
                     )
                     .await
@@ -71570,6 +71613,7 @@ mod tests {
                         masked_samples: vec![],
                     }],
                     table_samples: Vec::new(),
+                    json_schemas: Vec::new(),
                 },
             )
             .await
@@ -71763,6 +71807,7 @@ mod tests {
                     )],
                     suggestions: Vec::new(),
                     table_samples: Vec::new(),
+                    json_schemas: Vec::new(),
                 },
             )
             .await

@@ -335,6 +335,7 @@ async fn bench_case(label: &str, iterations: usize, concurrent_policy_approvals:
             tables,
             suggestions,
             table_samples,
+            json_schemas: Vec::new(),
         });
     }
 

@@ -8,6 +8,7 @@ use std::fmt;
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use uuid::Uuid;
 
 pub use unbak_classify::{ColumnRule, ColumnTypeClass, RulePack};
@@ -2293,12 +2294,15 @@ pub struct CatalogTableDto {
 }
 
 /// Response returned by `GET /api/snapshots/{id}/catalog`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CatalogResponse {
     /// Snapshot metadata.
     pub snapshot: SourceSnapshot,
     /// Tables discovered in this snapshot.
     pub tables: Vec<CatalogTableDto>,
+    /// Bounded JSON column schemas discovered for semi-structured columns in this snapshot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub json_schemas: Vec<JsonColumnSchemaDto>,
 }
 
 /// Kind of structural schema change detected between consecutive snapshots of a connection.
@@ -4443,6 +4447,28 @@ pub const MAX_TABLE_SAMPLE_BYTES: usize = 64 * 1024;
 /// [`CompleteDiscoveryJobRequest`], leaving ample headroom for catalog metadata and suggestions
 /// under the server's 2 MiB default HTTP body limit.
 pub const MAX_DISCOVERY_TABLE_SAMPLES_BYTES: usize = 1024 * 1024;
+
+/// Maximum JSON nesting depth traversed during worker discovery schema extraction.
+pub const MAX_JSON_SCHEMA_DEPTH: usize = 16;
+
+/// Maximum unique normalized JSONPath nodes retained per discovered JSON column.
+pub const MAX_JSON_SCHEMA_PATHS_PER_COLUMN: usize = 256;
+
+/// Maximum leaf-masked JSON sample documents captured per JSON column for Single view and preview.
+pub const MAX_JSON_SCHEMA_SAMPLE_ROWS: usize = 100;
+
+/// Maximum masked leaf sample previews retained per discovered JSON schema node.
+pub const MAX_JSON_SCHEMA_LEAF_SAMPLES: usize = 3;
+
+/// Maximum UTF-8 byte length for a single masked leaf sample value in JSON schema metadata.
+pub const MAX_JSON_SCHEMA_LEAF_BYTES: usize = 128;
+
+/// Maximum serialized JSON byte budget for a single column's [`JsonColumnSchemaDto`].
+pub const MAX_JSON_SCHEMA_COLUMN_BYTES: usize = 64 * 1024;
+
+/// Maximum total serialized JSON byte budget across all `json_schemas` in a
+/// [`CompleteDiscoveryJobRequest`].
+pub const MAX_DISCOVERY_JSON_SCHEMAS_BYTES: usize = 256 * 1024;
 
 /// Maximum number of columns allowed in a single `POST /api/policies/{id}/preview` request.
 pub const MAX_PREVIEW_COLUMNS: usize = 64;
@@ -7846,6 +7872,291 @@ pub fn bound_discovery_table_samples(
         .collect()
 }
 
+/// Inferred JSON value kind observed at a discovered JSONPath node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JsonValueKind {
+    /// JSON object (`{ ... }`).
+    Object,
+    /// JSON array (`[ ... ]`).
+    Array,
+    /// JSON string.
+    String,
+    /// JSON number.
+    Number,
+    /// JSON boolean.
+    Boolean,
+    /// JSON `null`.
+    Null,
+}
+
+/// A single discovered path node in a semi-structured JSON column schema.
+///
+/// Never carries raw unmasked leaf values. Custom [`fmt::Debug`] redacts `masked_samples`.
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub struct JsonSchemaNodeDto {
+    /// Normalized JSONPath expression (for example `$.patient.ssn` or `$.items[*].code`).
+    pub path: String,
+    /// Display segment name (for example `$`, `patient`, `ssn`, or `[*]`).
+    pub key: String,
+    /// Parent normalized JSONPath, or `None` for the root `$` node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_path: Option<String>,
+    /// Zero-based nesting depth (`0` for `$`).
+    pub depth: u32,
+    /// Distinct value kinds observed at this path across sampled rows.
+    #[serde(default)]
+    pub value_types: Vec<JsonValueKind>,
+    /// Number of parsed JSON rows containing this path.
+    pub present_count: u32,
+    /// Presence frequency in `[0.0, 1.0]` (`present_count / sampled_rows`).
+    pub frequency: f64,
+    /// Whether this path carries leaf values (primitives or `null`) rather than only containers.
+    pub is_leaf: bool,
+    /// Up to [`MAX_JSON_SCHEMA_LEAF_SAMPLES`] steward-safe masked leaf previews.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub masked_samples: Vec<String>,
+    /// Optional heuristic sensitivity label hint (e.g. `"phi.direct"`, `"phi.quasi"`, `"secret"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensitivity_hint: Option<String>,
+}
+
+impl fmt::Debug for JsonSchemaNodeDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JsonSchemaNodeDto")
+            .field("path", &self.path)
+            .field("key", &self.key)
+            .field("depth", &self.depth)
+            .field("value_types", &self.value_types)
+            .field("present_count", &self.present_count)
+            .field("frequency", &self.frequency)
+            .field("is_leaf", &self.is_leaf)
+            .field("masked_sample_count", &self.masked_samples.len())
+            .field("sensitivity_hint", &self.sensitivity_hint)
+            .finish()
+    }
+}
+
+/// Bounded JSON schema tree and leaf-masked per-row document snapshots discovered for a single
+/// semi-structured JSON column.
+///
+/// Never carries raw unmasked leaf values. Custom [`fmt::Debug`] redacts `sample_documents`.
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub struct JsonColumnSchemaDto {
+    /// Schema-qualified table name (`schema.table`).
+    pub table_ref: String,
+    /// Column name within `table_ref`.
+    pub column_name: String,
+    /// Number of non-null sampled rows that parsed as JSON objects or arrays.
+    pub sampled_rows: u32,
+    /// Number of non-null sampled rows that failed to parse as JSON objects or arrays.
+    #[serde(default)]
+    pub parse_error_rows: u32,
+    /// Whether extraction truncated paths or sample documents due to depth, path, or byte limits.
+    #[serde(default)]
+    pub truncated: bool,
+    /// Discovered schema nodes in deterministic path order.
+    #[serde(default)]
+    pub nodes: Vec<JsonSchemaNodeDto>,
+    /// Bounded, leaf-masked per-row JSON documents (up to [`MAX_JSON_SCHEMA_SAMPLE_ROWS`]) for
+    /// Single view inspection and live masked preview.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sample_documents: Vec<Value>,
+}
+
+impl fmt::Debug for JsonColumnSchemaDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JsonColumnSchemaDto")
+            .field("table_ref", &self.table_ref)
+            .field("column_name", &self.column_name)
+            .field("sampled_rows", &self.sampled_rows)
+            .field("parse_error_rows", &self.parse_error_rows)
+            .field("truncated", &self.truncated)
+            .field("node_count", &self.nodes.len())
+            .field("sample_document_count", &self.sample_documents.len())
+            .finish()
+    }
+}
+
+fn bound_masked_json_value(
+    value: Value,
+    depth: usize,
+    max_depth: usize,
+    max_leaf_bytes: usize,
+) -> Value {
+    match value {
+        Value::Null => Value::Null,
+        Value::String(s) => {
+            if s.len() <= max_leaf_bytes {
+                Value::String(s)
+            } else {
+                Value::String(truncate_utf8_bytes(&s, max_leaf_bytes).to_owned())
+            }
+        }
+        Value::Bool(_) | Value::Number(_) => {
+            // Worker always masks non-null leaves to strings; enforce defensive redaction if a
+            // raw primitive ever reaches the server boundary.
+            Value::String("<redacted>".to_owned())
+        }
+        Value::Object(map) => {
+            if depth >= max_depth {
+                return Value::Object(serde_json::Map::new());
+            }
+            let mut out = serde_json::Map::new();
+            for (k, v) in map.into_iter().take(MAX_JSON_SCHEMA_PATHS_PER_COLUMN) {
+                let bounded_key = if k.len() <= max_leaf_bytes {
+                    k
+                } else {
+                    truncate_utf8_bytes(&k, max_leaf_bytes).to_owned()
+                };
+                out.insert(
+                    bounded_key,
+                    bound_masked_json_value(v, depth.saturating_add(1), max_depth, max_leaf_bytes),
+                );
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => {
+            if depth >= max_depth {
+                return Value::Array(Vec::new());
+            }
+            let bounded = items
+                .into_iter()
+                .take(16)
+                .map(|v| {
+                    bound_masked_json_value(v, depth.saturating_add(1), max_depth, max_leaf_bytes)
+                })
+                .collect();
+            Value::Array(bounded)
+        }
+    }
+}
+
+/// Enforce depth, unique-path, sample-row, leaf-byte, and serialized byte-budget bounds on a
+/// single [`JsonColumnSchemaDto`].
+#[must_use]
+pub fn bound_json_column_schema(
+    mut schema: JsonColumnSchemaDto,
+    max_column_bytes: usize,
+) -> Option<JsonColumnSchemaDto> {
+    if schema.table_ref.trim().is_empty()
+        || schema.column_name.trim().is_empty()
+        || schema.nodes.is_empty()
+        || max_column_bytes < 64
+    {
+        return None;
+    }
+
+    let max_depth_u32 = u32::try_from(MAX_JSON_SCHEMA_DEPTH).unwrap_or(u32::MAX);
+    let mut truncated = schema.truncated;
+
+    // 1. Bound nodes by depth, path count, and masked leaf sample count/length.
+    let mut bounded_nodes =
+        Vec::with_capacity(schema.nodes.len().min(MAX_JSON_SCHEMA_PATHS_PER_COLUMN));
+    for mut node in schema.nodes {
+        if node.depth > max_depth_u32 {
+            truncated = true;
+            continue;
+        }
+        if bounded_nodes.len() >= MAX_JSON_SCHEMA_PATHS_PER_COLUMN {
+            truncated = true;
+            break;
+        }
+        node.frequency = if node.frequency.is_finite() {
+            node.frequency.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if node.masked_samples.len() > MAX_JSON_SCHEMA_LEAF_SAMPLES {
+            node.masked_samples.truncate(MAX_JSON_SCHEMA_LEAF_SAMPLES);
+        }
+        for sample in &mut node.masked_samples {
+            if sample.len() > MAX_JSON_SCHEMA_LEAF_BYTES {
+                *sample = truncate_utf8_bytes(sample, MAX_JSON_SCHEMA_LEAF_BYTES).to_owned();
+            }
+        }
+        bounded_nodes.push(node);
+    }
+    if bounded_nodes.is_empty() {
+        return None;
+    }
+    schema.nodes = bounded_nodes;
+
+    // 2. Bound per-row sample documents by row count, depth, and leaf byte length.
+    if schema.sample_documents.len() > MAX_JSON_SCHEMA_SAMPLE_ROWS {
+        schema
+            .sample_documents
+            .truncate(MAX_JSON_SCHEMA_SAMPLE_ROWS);
+        truncated = true;
+    }
+    schema.sample_documents = schema
+        .sample_documents
+        .into_iter()
+        .map(|doc| {
+            bound_masked_json_value(doc, 0, MAX_JSON_SCHEMA_DEPTH, MAX_JSON_SCHEMA_LEAF_BYTES)
+        })
+        .collect();
+    schema.truncated = truncated;
+
+    // 3. Enforce per-column serialized byte budget: trim sample documents first, then nodes.
+    let serialized_len =
+        |s: &JsonColumnSchemaDto| serde_json::to_vec(s).map_or(usize::MAX, |v| v.len());
+    if serialized_len(&schema) > max_column_bytes {
+        schema.truncated = true;
+        while !schema.sample_documents.is_empty() && serialized_len(&schema) > max_column_bytes {
+            let new_len = schema.sample_documents.len() / 2;
+            schema.sample_documents.truncate(new_len);
+        }
+        while schema.nodes.len() > 1 && serialized_len(&schema) > max_column_bytes {
+            let new_len = (schema.nodes.len() / 2).max(1);
+            schema.nodes.truncate(new_len);
+        }
+        if serialized_len(&schema) > max_column_bytes {
+            return None;
+        }
+    }
+
+    Some(schema)
+}
+
+/// Enforce per-column and total serialized JSON byte budgets across all discovered
+/// [`JsonColumnSchemaDto`] entries in a [`CompleteDiscoveryJobRequest`].
+#[must_use]
+pub fn bound_discovery_json_schemas(
+    schemas: Vec<JsonColumnSchemaDto>,
+    max_total_bytes: usize,
+) -> Vec<JsonColumnSchemaDto> {
+    if schemas.is_empty() || max_total_bytes < 2 {
+        return Vec::new();
+    }
+    let mut kept = Vec::new();
+    let mut used_bytes = 2usize; // outer `[]`
+    for schema in schemas {
+        let Some(bounded) = bound_json_column_schema(schema, MAX_JSON_SCHEMA_COLUMN_BYTES) else {
+            continue;
+        };
+        let entry_bytes = serde_json::to_vec(&bounded).map_or(usize::MAX, |v| v.len());
+        let additional = entry_bytes.saturating_add(usize::from(!kept.is_empty()));
+        if used_bytes.saturating_add(additional) <= max_total_bytes {
+            used_bytes = used_bytes.saturating_add(additional);
+            kept.push(bounded);
+        } else {
+            let remaining = max_total_bytes
+                .saturating_sub(used_bytes)
+                .saturating_sub(usize::from(!kept.is_empty()));
+            if let Some(shrunk) = bound_json_column_schema(bounded, remaining) {
+                let shrunk_bytes = serde_json::to_vec(&shrunk).map_or(usize::MAX, |v| v.len());
+                let shrunk_add = shrunk_bytes.saturating_add(usize::from(!kept.is_empty()));
+                if used_bytes.saturating_add(shrunk_add) <= max_total_bytes {
+                    used_bytes = used_bytes.saturating_add(shrunk_add);
+                    kept.push(shrunk);
+                }
+            }
+        }
+    }
+    kept
+}
+
 /// Request body for `POST /api/worker/discovery/{job_id}/complete`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompleteDiscoveryJobRequest {
@@ -7865,6 +8176,9 @@ pub struct CompleteDiscoveryJobRequest {
     /// Row-aligned masked sample tuples captured per discovered table (capped at [`MAX_PREVIEW_ROWS`]).
     #[serde(default)]
     pub table_samples: Vec<ReportedTableSampleRows>,
+    /// Optional bounded JSON column schemas and leaf-masked sample documents for semi-structured columns.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub json_schemas: Vec<JsonColumnSchemaDto>,
 }
 
 /// Response returned by `POST /api/worker/discovery/{job_id}/complete`.

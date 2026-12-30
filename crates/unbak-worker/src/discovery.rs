@@ -28,11 +28,11 @@ use unbak_core::{
 };
 use unbak_server::models::{
     CatalogColumnDto, CatalogFkDto, CatalogTableDto, ClassificationLabel,
-    CompleteDiscoveryJobRequest, Connection, DiscoveryJob, LeasedDiscoveryJob,
-    MAX_DISCOVERY_TABLE_SAMPLES_BYTES, MAX_PREVIEW_ROWS, MAX_SAMPLE_CELL_BYTES,
-    MAX_TABLE_SAMPLE_BYTES, ReportedClassificationSuggestion, ReportedTableSampleRows,
-    bound_discovery_table_samples, estimated_sample_row_json_bytes,
-    estimated_table_sample_header_json_bytes, truncate_utf8_bytes,
+    CompleteDiscoveryJobRequest, Connection, DiscoveryJob, JsonColumnSchemaDto, LeasedDiscoveryJob,
+    MAX_DISCOVERY_JSON_SCHEMAS_BYTES, MAX_DISCOVERY_TABLE_SAMPLES_BYTES, MAX_PREVIEW_ROWS,
+    MAX_SAMPLE_CELL_BYTES, MAX_TABLE_SAMPLE_BYTES, ReportedClassificationSuggestion,
+    ReportedTableSampleRows, bound_discovery_json_schemas, bound_discovery_table_samples,
+    estimated_sample_row_json_bytes, estimated_table_sample_header_json_bytes, truncate_utf8_bytes,
 };
 use uuid::Uuid;
 
@@ -145,7 +145,7 @@ pub async fn discover_and_classify_source_with_concurrency(
     let masker = SampleMasker::new();
 
     let requested_concurrency = max_table_concurrency.clamp(1, MAX_DISCOVERY_TABLE_CONCURRENCY);
-    let (suggestions, table_samples) = sample_and_classify_tables(
+    let (suggestions, table_samples, json_schemas) = sample_and_classify_tables(
         ctx,
         source,
         &catalog.tables,
@@ -166,6 +166,7 @@ pub async fn discover_and_classify_source_with_concurrency(
         tables,
         suggestions,
         table_samples,
+        json_schemas,
     })
 }
 
@@ -191,6 +192,7 @@ impl Drop for CancelOnDrop {
 type TableDiscoveryOutput = (
     Vec<ReportedClassificationSuggestion>,
     Option<ReportedTableSampleRows>,
+    Vec<JsonColumnSchemaDto>,
 );
 
 async fn sample_and_classify_single_table(
@@ -269,13 +271,15 @@ async fn sample_and_classify_tables(
 ) -> Result<(
     Vec<ReportedClassificationSuggestion>,
     Vec<ReportedTableSampleRows>,
+    Vec<JsonColumnSchemaDto>,
 )> {
     if tables.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
     }
 
     let mut suggestions = Vec::new();
     let mut table_samples = Vec::new();
+    let mut json_schemas = Vec::new();
     let mut next_idx = 0usize;
     let mut run_concurrency = 1usize;
 
@@ -286,12 +290,13 @@ async fn sample_and_classify_tables(
         while next_idx < tables.len() {
             let table = &tables[next_idx];
             let peak_before = ctx.budget().stats().peak_in_use;
-            let ((table_suggestions, maybe_rows), permit_bytes) =
+            let ((table_suggestions, maybe_rows, table_json_schemas), permit_bytes) =
                 sample_and_classify_single_table(ctx, source, table, classifier, masker).await?;
             suggestions.extend(table_suggestions);
             if let Some(rows) = maybe_rows {
                 table_samples.push(rows);
             }
+            json_schemas.extend(table_json_schemas);
             next_idx += 1;
 
             let peak_after = ctx.budget().stats().peak_in_use;
@@ -317,21 +322,26 @@ async fn sample_and_classify_tables(
     if next_idx >= tables.len() {
         let bounded_samples =
             bound_discovery_table_samples(table_samples, MAX_DISCOVERY_TABLE_SAMPLES_BYTES);
-        return Ok((suggestions, bounded_samples));
+        let bounded_json_schemas =
+            bound_discovery_json_schemas(json_schemas, MAX_DISCOVERY_JSON_SCHEMAS_BYTES);
+        return Ok((suggestions, bounded_samples, bounded_json_schemas));
     }
 
     if run_concurrency <= 1 {
         for table in &tables[next_idx..] {
-            let ((table_suggestions, maybe_rows), _) =
+            let ((table_suggestions, maybe_rows, table_json_schemas), _) =
                 sample_and_classify_single_table(ctx, source, table, classifier, masker).await?;
             suggestions.extend(table_suggestions);
             if let Some(rows) = maybe_rows {
                 table_samples.push(rows);
             }
+            json_schemas.extend(table_json_schemas);
         }
         let bounded_samples =
             bound_discovery_table_samples(table_samples, MAX_DISCOVERY_TABLE_SAMPLES_BYTES);
-        return Ok((suggestions, bounded_samples));
+        let bounded_json_schemas =
+            bound_discovery_json_schemas(json_schemas, MAX_DISCOVERY_JSON_SCHEMAS_BYTES);
+        return Ok((suggestions, bounded_samples, bounded_json_schemas));
     }
 
     let remaining = &tables[next_idx..];
@@ -399,16 +409,20 @@ async fn sample_and_classify_tables(
         return Err(WorkerError::Core(unbak_core::Error::Cancelled));
     }
 
-    for (table_suggestions, maybe_rows) in ordered_results.into_iter().flatten() {
+    for (table_suggestions, maybe_rows, table_json_schemas) in ordered_results.into_iter().flatten()
+    {
         suggestions.extend(table_suggestions);
         if let Some(rows) = maybe_rows {
             table_samples.push(rows);
         }
+        json_schemas.extend(table_json_schemas);
     }
 
     let bounded_samples =
         bound_discovery_table_samples(table_samples, MAX_DISCOVERY_TABLE_SAMPLES_BYTES);
-    Ok((suggestions, bounded_samples))
+    let bounded_json_schemas =
+        bound_discovery_json_schemas(json_schemas, MAX_DISCOVERY_JSON_SCHEMAS_BYTES);
+    Ok((suggestions, bounded_samples, bounded_json_schemas))
 }
 
 async fn resolve_classifier(custom_rule_packs: &[RulePack]) -> Result<Arc<Classifier>> {
@@ -545,9 +559,16 @@ fn classify_and_mask_table(
 
     let table_sample_rows =
         capture_masked_table_rows(&table_ref, &col_names, &batches, &best_label_by_col, masker);
+    let json_schemas = crate::json_schema::extract_table_json_schemas(
+        &table_ref,
+        &table.columns,
+        &batches,
+        &best_label_by_col,
+        masker,
+    );
 
     drop(batches);
-    Ok((reported, table_sample_rows))
+    Ok((reported, table_sample_rows, json_schemas))
 }
 
 fn capture_masked_table_rows(
@@ -1482,7 +1503,7 @@ mod tests {
             })
             .collect();
 
-        let (actual, sample_rows) = classify_and_mask_table(
+        let (actual, sample_rows, _json_schemas) = classify_and_mask_table(
             &classifier,
             &masker,
             table.clone(),
@@ -2068,6 +2089,7 @@ mod tests {
             tables: Vec::new(),
             suggestions: Vec::new(),
             table_samples: Vec::new(),
+            json_schemas: Vec::new(),
         }
     }
 

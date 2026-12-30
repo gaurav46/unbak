@@ -13,6 +13,7 @@ pub mod aggregate;
 pub mod client;
 pub mod discovery;
 pub mod error;
+pub mod json_schema;
 pub mod lineage;
 pub(crate) mod local_path;
 pub mod metrics;

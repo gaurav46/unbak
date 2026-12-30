@@ -76,6 +76,7 @@ import type {
   ClassificationLabel,
   ColumnAction,
   ColumnFkInheritanceDto,
+  JsonColumnSchema,
   Policy,
   PolicyColumnRule,
   PolicyDefinition,
@@ -2554,6 +2555,14 @@ function PolicyVersionEditor({
     }
     return map;
   }, [catalogTables]);
+
+  const jsonSchemaByColumnKey = useMemo(() => {
+    const map = new Map<string, JsonColumnSchema>();
+    for (const schema of catalogQuery.data?.json_schemas ?? []) {
+      map.set(`${schema.table_ref}:${schema.column_name}`, schema);
+    }
+    return map;
+  }, [catalogQuery.data]);
 
   const subsettingTablesKey = useMemo(
     () => encodeSubsettingTablesKey(displayedDefinition.tables),
@@ -5219,6 +5228,7 @@ function PolicyVersionEditor({
               catalog={activeCatalog}
               allTables={displayedDefinition.tables}
               catalogTables={catalogTableByKey}
+              jsonSchemasByColumn={jsonSchemaByColumnKey}
               virtualForeignKeys={effectiveVirtualFks}
               unresolvedChanges={unresolvedDriftByTable.get(activeKey) ?? []}
               environment={policy.environment}
@@ -5412,6 +5422,10 @@ function PolicyVersionEditor({
               allTables={displayedDefinition.tables}
               catalogTables={catalogTableByKey}
               virtualForeignKeys={effectiveVirtualFks}
+              jsonColumnSchema={
+                jsonSchemaByColumnKey.get(`${tableKey(paramRule)}:${activeParamColumn.column}`) ??
+                null
+              }
               presets={transformPresets}
               presetsQueryStatus={presetsQueryStatus}
               editable={editable && paramRule.mode !== 'preserve_destination'}
@@ -5457,6 +5471,11 @@ function PolicyVersionEditor({
               allTables={displayedDefinition.tables}
               catalogTables={catalogTableByKey}
               virtualForeignKeys={effectiveVirtualFks}
+              jsonColumnSchema={
+                jsonSchemaByColumnKey.get(
+                  `${tableKey(overrideRule)}:${activeOverrideColumn.column}`,
+                ) ?? null
+              }
               presets={transformPresets}
               presetsQueryStatus={presetsQueryStatus}
               editable={editable && overrideRule.mode !== 'preserve_destination'}
@@ -5624,6 +5643,7 @@ interface TableRuleEditorProps {
   catalog: CatalogTable | undefined;
   allTables?: readonly PolicyTableRule[];
   catalogTables?: ReadonlyMap<string, CatalogTable>;
+  jsonSchemasByColumn?: ReadonlyMap<string, JsonColumnSchema>;
   virtualForeignKeys?: readonly PolicyVirtualForeignKey[];
   unresolvedChanges: readonly SchemaChange[];
   environment: PolicyEnvironment;
@@ -6126,6 +6146,7 @@ function TableRuleEditor({
   catalog,
   allTables,
   catalogTables,
+  jsonSchemasByColumn,
   virtualForeignKeys,
   unresolvedChanges,
   environment,
@@ -6651,6 +6672,7 @@ function TableRuleEditor({
                 catalogClassifications={previewCatalogClassifications}
                 allTables={allTables}
                 catalogTables={catalogTables}
+                jsonSchemasByColumn={jsonSchemasByColumn}
                 virtualForeignKeys={virtualForeignKeys}
                 presets={transformPresets}
                 presetsQueryStatus={presetsQueryStatus}

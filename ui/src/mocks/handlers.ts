@@ -7166,7 +7166,7 @@ export const handlers: HttpHandler[] = [
     const snapshot = state.snapshots.find((s) => s.id === id);
     const catalog = state.catalogs.get(id);
     if (!snapshot || !catalog) throw notFound('snapshot', id);
-    return { snapshot, tables: catalog.tables };
+    return { snapshot, tables: catalog.tables, json_schemas: catalog.json_schemas ?? [] };
   }),
 
   // --- classifications ------------------------------------------------------------------------

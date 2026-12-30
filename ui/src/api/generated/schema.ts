@@ -2851,6 +2851,7 @@ export interface components {
             referenced_table: string;
         };
         CatalogResponse: {
+            json_schemas?: components["schemas"]["JsonColumnSchemaDto"][];
             snapshot: components["schemas"]["SourceSnapshot"];
             tables: components["schemas"]["CatalogTableDto"][];
         };
@@ -3069,6 +3070,7 @@ export interface components {
         CompleteDiscoveryJobRequest: {
             backup_lsn?: string | null;
             database_name?: string | null;
+            json_schemas?: components["schemas"]["JsonColumnSchemaDto"][];
             snapshot_key: string;
             suggestions?: components["schemas"]["ReportedClassificationSuggestion"][];
             table_samples?: components["schemas"]["ReportedTableSampleRows"][];
@@ -3624,6 +3626,29 @@ export interface components {
         InvitationDeliveryStatus: "email_sent" | "manual_link" | "email_failed";
         /** @enum {string} */
         InvitationStatus: "pending" | "redeemed" | "revoked" | "expired";
+        JsonColumnSchemaDto: {
+            column_name: string;
+            nodes: components["schemas"]["JsonSchemaNodeDto"][];
+            parse_error_rows: number;
+            sample_documents?: unknown[];
+            sampled_rows: number;
+            table_ref: string;
+            truncated: boolean;
+        };
+        JsonSchemaNodeDto: {
+            depth: number;
+            frequency: number;
+            is_leaf: boolean;
+            key: string;
+            masked_samples?: string[];
+            parent_path?: string | null;
+            path: string;
+            present_count: number;
+            sensitivity_hint?: string | null;
+            value_types: components["schemas"]["JsonValueKind"][];
+        };
+        /** @enum {string} */
+        JsonValueKind: "object" | "array" | "string" | "number" | "boolean" | "null";
         KeyMetadataResponse: {
             active_kek_id: string;
             external_backends: components["schemas"]["ExternalBackendHealth"][];

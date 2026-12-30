@@ -1,0 +1,156 @@
+import { describe, expect, it } from 'vitest';
+import type { JsonColumnSchema, PathRuleParam } from '../api/types';
+import {
+  buildHybridSchemaTree,
+  buildSingleDocumentTree,
+  evaluateJsonMaskPreview,
+  jsonPathRuleMatchesNormalizedPath,
+} from './jsonDocumentPreview';
+
+const SAMPLE_SCHEMA: JsonColumnSchema = {
+  table_ref: 'dbo.Patients',
+  column_name: 'intake_notes',
+  sampled_rows: 10,
+  parse_error_rows: 0,
+  truncated: false,
+  nodes: [
+    {
+      path: '$',
+      parent_path: null,
+      key: '$',
+      depth: 0,
+      value_types: ['object'],
+      present_count: 10,
+      frequency: 1,
+      is_leaf: false,
+      masked_samples: [],
+      sensitivity_hint: null,
+    },
+    {
+      path: '$.patient',
+      parent_path: '$',
+      key: 'patient',
+      depth: 1,
+      value_types: ['object'],
+      present_count: 10,
+      frequency: 1,
+      is_leaf: false,
+      masked_samples: [],
+      sensitivity_hint: null,
+    },
+    {
+      path: '$.patient.ssn',
+      parent_path: '$.patient',
+      key: 'ssn',
+      depth: 2,
+      value_types: ['string'],
+      present_count: 9,
+      frequency: 0.9,
+      is_leaf: true,
+      masked_samples: ['***-**-****'],
+      sensitivity_hint: 'phi.direct',
+    },
+    {
+      path: '$.patient.contacts',
+      parent_path: '$.patient',
+      key: 'contacts',
+      depth: 2,
+      value_types: ['array'],
+      present_count: 7,
+      frequency: 0.7,
+      is_leaf: false,
+      masked_samples: [],
+      sensitivity_hint: null,
+    },
+    {
+      path: '$.patient.contacts[*].phone',
+      parent_path: '$.patient.contacts',
+      key: 'phone',
+      depth: 4,
+      value_types: ['string'],
+      present_count: 7,
+      frequency: 0.7,
+      is_leaf: true,
+      masked_samples: ['(***) ***-****'],
+      sensitivity_hint: 'phi.direct',
+    },
+  ],
+  sample_documents: [
+    {
+      patient: {
+        ssn: '***-**-****',
+        contacts: [{ phone: '(***) ***-****' }, { phone: '(***) ***-****' }],
+      },
+    },
+  ],
+};
+
+describe('jsonDocumentPreview helpers', () => {
+  it('builds a nested hybrid schema tree from flat discovered nodes', () => {
+    const roots = buildHybridSchemaTree(SAMPLE_SCHEMA.nodes);
+    expect(roots).toHaveLength(1);
+    expect(roots[0]!.node.path).toBe('$');
+    expect(roots[0]!.children.map((c) => c.node.path)).toEqual(['$.patient']);
+    const patient = roots[0]!.children[0]!;
+    expect(patient.children.map((c) => c.node.path)).toEqual([
+      '$.patient.ssn',
+      '$.patient.contacts',
+    ]);
+    const contacts = patient.children[1]!;
+    expect(contacts.children.map((c) => c.node.path)).toEqual(['$.patient.contacts[*].phone']);
+  });
+
+  it('builds a single-document tree preserving array indices and normalized paths', () => {
+    const root = buildSingleDocumentTree(SAMPLE_SCHEMA.sample_documents![0]);
+    expect(root.instancePath).toBe('$');
+    expect(root.normalizedPath).toBe('$');
+    const patient = root.children[0]!;
+    expect(patient.key).toBe('patient');
+    const contacts = patient.children.find((c) => c.key === 'contacts')!;
+    expect(contacts.children).toHaveLength(2);
+    expect(contacts.children[0]!.instancePath).toBe('$.patient.contacts[0]');
+    expect(contacts.children[0]!.normalizedPath).toBe('$.patient.contacts[*]');
+    expect(contacts.children[0]!.children[0]!.instancePath).toBe('$.patient.contacts[0].phone');
+    expect(contacts.children[0]!.children[0]!.normalizedPath).toBe('$.patient.contacts[*].phone');
+    expect(contacts.children[0]!.children[0]!.leafValue).toBe('(***) ***-****');
+  });
+
+  it('matches exact, wildcard, and recursive-descent JSONPath rules against normalized paths', () => {
+    expect(jsonPathRuleMatchesNormalizedPath('$.patient.ssn', '$.patient.ssn')).toBe(true);
+    expect(jsonPathRuleMatchesNormalizedPath('$.patient.ssn', '$.patient.email')).toBe(false);
+    expect(
+      jsonPathRuleMatchesNormalizedPath(
+        '$.patient.contacts[*].phone',
+        '$.patient.contacts[*].phone',
+      ),
+    ).toBe(true);
+    expect(
+      jsonPathRuleMatchesNormalizedPath(
+        '$.patient.contacts[0].phone',
+        '$.patient.contacts[*].phone',
+      ),
+    ).toBe(true);
+    expect(jsonPathRuleMatchesNormalizedPath('$..phone', '$.patient.contacts[*].phone')).toBe(true);
+    expect(jsonPathRuleMatchesNormalizedPath('$.patient.*', '$.patient.ssn')).toBe(true);
+  });
+
+  it('evaluates json_mask path rules client-side on masked sample documents', () => {
+    const rules: PathRuleParam[] = [
+      {
+        path: '$.patient.ssn',
+        action: 'redact',
+        transform_params: { mask_char: '#', keep_last: 2 },
+      },
+      { path: '$.patient.contacts[*].phone', action: 'null' },
+    ];
+    const result = evaluateJsonMaskPreview(SAMPLE_SCHEMA.sample_documents![0], rules);
+    expect(result.matchedPaths.has('$.patient.ssn')).toBe(true);
+    expect(result.matchedPaths.has('$.patient.contacts[*].phone')).toBe(true);
+    const transformed = result.transformed as {
+      patient: { ssn: string; contacts: Array<{ phone: unknown }> };
+    };
+    expect(transformed.patient.ssn).toContain('#');
+    expect(transformed.patient.contacts[0]!.phone).toBeNull();
+    expect(transformed.patient.contacts[1]!.phone).toBeNull();
+  });
+});
