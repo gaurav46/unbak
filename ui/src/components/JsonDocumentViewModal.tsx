@@ -45,7 +45,7 @@ import {
   type PolicyColumnContext,
 } from '../lib/transformParams';
 import { patchLeafSubRule } from './CompositeSubRuleControls';
-import { ActionButton, OutlinedButton, Select, TextInput } from './FormControls';
+import { ActionButton, OutlinedButton, Select, Switch, TextInput } from './FormControls';
 import { KeyReferenceField, LeafTransformParamsEditor } from './LeafTransformParamsEditor';
 import { LiveStatusRegion } from './LiveStatusRegion';
 import { ModalDialog } from './ModalDialog';
@@ -107,6 +107,25 @@ function formatChildPathForPreview(parent: string, key: string): string {
     : `${parent}['${key.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}']`;
 }
 
+function renderHighlightedJsonLiteral(content: string, mediumWeight = false): ReactNode {
+  return (
+    <mark
+      className={`inline-flex items-center gap-1.5 rounded border border-emerald-600 bg-emerald-100 px-1.5 py-0.5 text-emerald-950 ${
+        mediumWeight ? 'font-medium' : ''
+      }`}
+    >
+      <span className="sr-only">Masked value: </span>
+      <span>{content}</span>
+      <span
+        aria-hidden="true"
+        className="rounded border border-emerald-700/60 bg-emerald-700 px-1 py-0 font-sans text-[10px] font-semibold leading-tight text-white"
+      >
+        Masked
+      </span>
+    </mark>
+  );
+}
+
 function renderFormattedJsonValue(
   value: unknown,
   currentPath: string,
@@ -119,7 +138,7 @@ function renderFormattedJsonValue(
   if (value === null || value === undefined) {
     const isHighlighted = highlightedPaths.has(currentPath);
     return isHighlighted ? (
-      <span className="rounded-full bg-emerald-100 px-1.5 py-0.5 text-emerald-950">null</span>
+      renderHighlightedJsonLiteral('null')
     ) : (
       <span className="text-slate-500">null</span>
     );
@@ -129,9 +148,7 @@ function renderFormattedJsonValue(
     const literal = JSON.stringify(value);
     const isHighlighted = highlightedPaths.has(currentPath);
     return isHighlighted ? (
-      <span className="rounded-full bg-emerald-100 px-1.5 py-0.5 font-medium text-emerald-950">
-        {literal}
-      </span>
+      renderHighlightedJsonLiteral(literal, true)
     ) : (
       <span className="text-slate-600">{literal}</span>
     );
@@ -763,7 +780,7 @@ export function JsonDocumentViewModal({
       {/* Top Header Bar */}
       <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-5 py-3">
         {/* Left: Breadcrumb & Compact Badge */}
-        <div className="flex min-w-0 items-center gap-2.5">
+        <div className="flex min-w-0 flex-wrap items-center gap-2.5">
           <h2
             id={titleId}
             className="flex min-w-0 items-center gap-1.5 truncate font-mono text-sm text-slate-600"
@@ -831,28 +848,18 @@ export function JsonDocumentViewModal({
         </div>
 
         {/* Right: Live preview toggle, Cancel, Apply */}
-        <div className="flex shrink-0 items-center gap-3">
+        <div className="flex min-w-0 flex-wrap items-center gap-3">
           <div className="inline-flex items-center gap-2">
             <span className="text-xs font-medium text-slate-800">Live preview</span>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={livePreview}
+            <Switch
+              size="sm"
+              checked={livePreview}
               aria-label="Live preview"
               data-testid="doc-view-live-preview-toggle"
               onClick={() => setLivePreview((prev) => !prev)}
-              className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors ${
-                livePreview ? 'bg-emerald-700' : 'bg-slate-300'
-              }`}
-            >
-              <span
-                className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
-                  livePreview ? 'translate-x-4' : 'translate-x-1'
-                }`}
-              />
-            </button>
+            />
           </div>
-          <div className="h-5 w-px bg-slate-200" aria-hidden="true" />
+          <div className="hidden h-5 w-px bg-slate-200 sm:block" aria-hidden="true" />
           <OutlinedButton type="button" size="sm" onClick={onClose}>
             Cancel
           </OutlinedButton>
@@ -872,9 +879,17 @@ export function JsonDocumentViewModal({
       </header>
 
       {/* Main 3-Pane Body */}
-      <div className="flex min-h-0 flex-1 divide-x divide-slate-200">
+      <div
+        data-testid="doc-view-body"
+        className="flex min-h-0 flex-1 flex-col divide-y divide-slate-200 overflow-y-auto lg:flex-row lg:divide-x lg:divide-y-0 lg:overflow-hidden"
+      >
         {/* 1. Left Pane: Search, Filter Chips, Schema Tree / Single View */}
-        <div className={`flex min-h-0 flex-col bg-white ${livePreview ? 'w-[36%]' : 'w-[54%]'}`}>
+        <div
+          data-testid="doc-view-schema-pane"
+          className={`flex min-h-0 w-full shrink-0 flex-col bg-white ${
+            livePreview ? 'lg:w-[36%]' : 'lg:w-[54%]'
+          }`}
+        >
           {/* Search & Filter Controls */}
           <div className="shrink-0 space-y-2.5 border-b border-slate-200 p-3.5">
             <div className="relative">
@@ -882,7 +897,7 @@ export function JsonDocumentViewModal({
                 className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400"
                 aria-hidden="true"
               />
-              <input
+              <TextInput
                 id={searchInputId}
                 type="text"
                 value={searchQuery}
@@ -890,12 +905,16 @@ export function JsonDocumentViewModal({
                 aria-label="Filter JSON fields"
                 data-testid="doc-view-field-search"
                 placeholder="Filter JSON fields..."
-                className="h-9 w-full rounded-lg border border-slate-300 bg-white pl-8 pr-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:outline-hidden focus:ring-2 focus:ring-emerald-600/20"
+                className="h-9 w-full rounded-lg pl-8 pr-3 text-xs focus:border-emerald-600 focus:outline-hidden focus:ring-2 focus:ring-emerald-600/20"
               />
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5" role="group" aria-label="Field filters">
+              <div
+                className="flex flex-wrap items-center gap-1.5"
+                role="group"
+                aria-label="Field filters"
+              >
                 <button
                   type="button"
                   aria-pressed={fieldFilter === 'all'}
@@ -995,7 +1014,7 @@ export function JsonDocumentViewModal({
             id={treeTabPanelId}
             role="tabpanel"
             aria-labelledby={viewMode === 'hybrid' ? hybridTabId : singleTabId}
-            className="min-h-0 flex-1 overflow-y-auto px-2 py-2"
+            className="min-h-0 flex-1 px-2 py-2 lg:overflow-y-auto"
             data-testid="doc-view-tree"
           >
             {jsonSchema?.truncated && (
@@ -1106,8 +1125,8 @@ export function JsonDocumentViewModal({
         {/* 2. Middle Pane: Field Inspector */}
         <div
           data-testid="doc-view-inspector"
-          className={`flex min-h-0 flex-col overflow-y-auto bg-white p-4 ${
-            livePreview ? 'w-[28%]' : 'w-[46%]'
+          className={`flex min-h-0 w-full shrink-0 flex-col bg-white p-4 lg:overflow-y-auto ${
+            livePreview ? 'lg:w-[28%]' : 'lg:w-[46%]'
           }`}
         >
           <div className="mb-4 flex items-center justify-between border-b border-slate-200 pb-3">
@@ -1320,7 +1339,7 @@ export function JsonDocumentViewModal({
         {livePreview && (
           <div
             data-testid="doc-view-live-preview"
-            className="flex min-h-0 w-[36%] flex-col bg-white"
+            className="flex min-h-0 w-full shrink-0 flex-col bg-white lg:w-[36%]"
           >
             <div className="flex h-11 shrink-0 items-center justify-between border-b border-slate-200 bg-slate-50 px-4">
               <span className="text-xs font-semibold text-slate-900">Live masked preview</span>
@@ -1355,7 +1374,7 @@ export function JsonDocumentViewModal({
             </div>
 
             {previewResult ? (
-              <div className="grid min-h-0 flex-1 grid-cols-1 divide-y divide-slate-200 overflow-y-auto">
+              <div className="grid min-h-0 flex-1 grid-cols-1 divide-y divide-slate-200 lg:overflow-y-auto">
                 {/* Original masked sample */}
                 <div className="flex min-h-0 flex-col p-3.5">
                   <p className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-500">

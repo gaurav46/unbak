@@ -409,4 +409,91 @@ describe('JsonDocumentViewModal', () => {
     expect(liveStatus).toHaveTextContent('Showing row 1 of 1.');
     expect(liveStatus.textContent).not.toBe(firstText);
   });
+
+  it('stacks panes vertically below lg, wraps header/filter groups, and uses high-contrast FormControls', () => {
+    renderModal();
+    const dialog = screen.getByRole('dialog');
+
+    const header = dialog.querySelector('header');
+    expect(header).not.toBeNull();
+    const breadcrumbGroup = within(dialog).getByTestId('document-view-scan-badge').parentElement;
+    expect(breadcrumbGroup).toHaveClass('flex-wrap');
+
+    const livePreviewToggle = within(dialog).getByTestId('doc-view-live-preview-toggle');
+    const rightHeaderGroup = livePreviewToggle.closest('div')?.parentElement;
+    expect(rightHeaderGroup).toHaveClass('flex-wrap');
+
+    const fieldFilterGroup = within(dialog).getByRole('group', { name: 'Field filters' });
+    expect(fieldFilterGroup).toHaveClass('flex-wrap');
+
+    const body = within(dialog).getByTestId('doc-view-body');
+    expect(body).toHaveClass(
+      'flex-col',
+      'overflow-y-auto',
+      'divide-y',
+      'lg:flex-row',
+      'lg:overflow-hidden',
+      'lg:divide-x',
+      'lg:divide-y-0',
+    );
+
+    const schemaPane = within(dialog).getByTestId('doc-view-schema-pane');
+    const inspectorPane = within(dialog).getByTestId('doc-view-inspector');
+    const previewPane = within(dialog).getByTestId('doc-view-live-preview');
+
+    expect(schemaPane).toHaveClass('w-full', 'shrink-0', 'lg:w-[36%]');
+    expect(inspectorPane).toHaveClass('w-full', 'shrink-0', 'lg:w-[28%]');
+    expect(previewPane).toHaveClass('w-full', 'shrink-0', 'lg:w-[36%]');
+
+    const searchInput = within(dialog).getByTestId('doc-view-field-search');
+    expect(searchInput).toHaveClass('border-outline', 'placeholder:text-placeholder');
+    expect(searchInput).not.toHaveClass('border-slate-300');
+
+    // Unchecked Live preview switch uses FormControls Switch border-outline token (>= 3:1 contrast)
+    expect(livePreviewToggle).toHaveAttribute('aria-checked', 'true');
+    fireEvent.click(livePreviewToggle);
+    expect(livePreviewToggle).toHaveAttribute('aria-checked', 'false');
+    expect(livePreviewToggle).toHaveClass('border-outline');
+    expect(livePreviewToggle).not.toHaveClass('bg-slate-300');
+
+    // Remaining two panes stay stacked below lg and widen on lg+ when live preview is off
+    expect(schemaPane).toHaveClass('w-full', 'shrink-0', 'lg:w-[54%]');
+    expect(inspectorPane).toHaveClass('w-full', 'shrink-0', 'lg:w-[46%]');
+  });
+
+  it('marks transformed primitive and null JSON values with <mark>, Masked badge, and sr-only prefix only in transformed preview', () => {
+    renderModal({
+      pathRules: [
+        {
+          path: '$.patient.ssn',
+          action: 'redact',
+          transform_params: { mask_char: '*', keep_last: 4 },
+        },
+        {
+          path: '$.patient.email',
+          action: 'null',
+        },
+      ],
+    });
+    const dialog = screen.getByRole('dialog');
+
+    const originalPre = within(dialog).getByTestId('preview-original-json');
+    expect(originalPre.querySelectorAll('mark')).toHaveLength(0);
+    expect(within(originalPre).queryByText('Masked')).not.toBeInTheDocument();
+    expect(within(originalPre).queryByText(/Masked value:/)).not.toBeInTheDocument();
+
+    const transformedPre = within(dialog).getByTestId('preview-transformed-json');
+    const marks = Array.from(transformedPre.querySelectorAll('mark'));
+    expect(marks).toHaveLength(2);
+
+    for (const mark of marks) {
+      expect(mark).toHaveClass('border', 'border-emerald-600');
+      const srPrefix = mark.querySelector('.sr-only');
+      expect(srPrefix).toHaveTextContent('Masked value:');
+      const badge = within(mark).getByText('Masked');
+      expect(badge).toHaveAttribute('aria-hidden', 'true');
+    }
+
+    expect(marks.some((mark) => mark.textContent?.includes('null'))).toBe(true);
+  });
 });
