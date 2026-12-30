@@ -1823,6 +1823,12 @@ describe('CreateSecretDialog active KEK discovery and secret preservation', () =
         /no external secret store backends are currently configured on this server/i,
       );
 
+      // Accessible description ID sits on the message <p> so "Retry" is not appended to <Select>.
+      const errorHintEl = dialog.querySelector('#secret-external-provider-hint');
+      expect(errorHintEl?.tagName).toBe('P');
+      expect(errorHintEl).toHaveTextContent(/could not load external secret store metadata/i);
+      expect(errorHintEl).not.toHaveTextContent(/\bretry\b$/i);
+
       // Save button and provider select remain enabled while metadata failed to load.
       const providerSelect = within(dialog).getByLabelText(/secret manager provider/i);
       expect(providerSelect).toBeEnabled();
@@ -2119,6 +2125,115 @@ describe('CreateSecretDialog active KEK discovery and secret preservation', () =
         'Azure Key Vault (not configured)',
         'HashiCorp Vault',
       ]);
+    });
+
+    it('hides stale validation result and error when /keys/metadata resolves and silently switches the default backend', async () => {
+      const user = userEvent.setup();
+      let metadataDeferred: { resolve: ((value: Response) => void) | null } = { resolve: null };
+      let validateAttempt = 0;
+
+      server.use(
+        http.get(`${API_BASE}/keys/metadata`, () => {
+          return new Promise<Response>((resolve) => {
+            metadataDeferred.resolve = resolve;
+          });
+        }),
+        http.post(`${API_BASE}/keys/validate-external-ref`, () => {
+          validateAttempt += 1;
+          if (validateAttempt === 1) {
+            return HttpResponse.json({
+              valid: true,
+              syntax_valid: true,
+              reachable: true,
+              message: 'AWS reference reachable.',
+              hint: null,
+            });
+          }
+          return HttpResponse.json(
+            { error: { code: 'bad_gateway', message: 'AWS backend unreachable' } },
+            { status: 502 },
+          );
+        }),
+      );
+
+      // 1. Validation result banner disappears on silent default switch.
+      const first = render(<CreateSecretHarness defaultPurpose="connection_credential" />);
+      await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
+      const dialog1 = screen.getByRole('dialog');
+
+      await user.click(within(dialog1).getByRole('button', { name: /external secret store/i }));
+      const providerSelect1 = within(dialog1).getByLabelText(/secret manager provider/i);
+      expect(providerSelect1).toHaveValue('aws_secrets_manager');
+
+      const refInput1 = within(dialog1).getByLabelText(/external secret reference/i);
+      await user.click(refInput1);
+      await user.paste('arn:aws:secretsmanager:us-east-1:123456789012:secret:unbak/db');
+      await user.click(within(dialog1).getByRole('button', { name: /test reference/i }));
+
+      expect(
+        await within(dialog1).findByTestId('external-ref-validation-banner'),
+      ).toHaveTextContent('AWS reference reachable.');
+
+      metadataDeferred.resolve?.(
+        HttpResponse.json({
+          active_kek_id: 'dev-kek-01',
+          external_backends: [
+            {
+              backend: 'hashicorp_vault',
+              label: 'HashiCorp Vault',
+              configured: true,
+              healthy: true,
+            },
+          ],
+        }),
+      );
+
+      await waitFor(() => {
+        expect(providerSelect1).toHaveValue('hashicorp_vault');
+      });
+      expect(
+        within(dialog1).queryByTestId('external-ref-validation-banner'),
+      ).not.toBeInTheDocument();
+      expect(within(dialog1).getByRole('status')).toHaveTextContent('');
+      first.unmount();
+
+      // 2. Validation error alert disappears on silent default switch.
+      metadataDeferred = { resolve: null };
+      render(<CreateSecretHarness defaultPurpose="connection_credential" />);
+      await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
+      const dialog2 = screen.getByRole('dialog');
+
+      await user.click(within(dialog2).getByRole('button', { name: /external secret store/i }));
+      const providerSelect2 = within(dialog2).getByLabelText(/secret manager provider/i);
+      expect(providerSelect2).toHaveValue('aws_secrets_manager');
+
+      const refInput2 = within(dialog2).getByLabelText(/external secret reference/i);
+      await user.click(refInput2);
+      await user.paste('arn:aws:secretsmanager:us-east-1:123456789012:secret:unbak/db');
+      await user.click(within(dialog2).getByRole('button', { name: /test reference/i }));
+
+      expect(await within(dialog2).findByRole('alert')).toHaveTextContent(
+        /aws backend unreachable/i,
+      );
+
+      metadataDeferred.resolve?.(
+        HttpResponse.json({
+          active_kek_id: 'dev-kek-01',
+          external_backends: [
+            {
+              backend: 'hashicorp_vault',
+              label: 'HashiCorp Vault',
+              configured: true,
+              healthy: true,
+            },
+          ],
+        }),
+      );
+
+      await waitFor(() => {
+        expect(providerSelect2).toHaveValue('hashicorp_vault');
+      });
+      expect(within(dialog2).queryByRole('alert')).not.toBeInTheDocument();
     });
   });
 });

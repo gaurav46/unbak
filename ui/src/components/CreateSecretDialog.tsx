@@ -80,6 +80,7 @@ function ExternalBackendMetadataStatus({
 }: ExternalBackendMetadataStatusProps) {
   const modalFocus = useModalFocusContext();
   const armFocusRestore = useDismissFocusRestore({
+    isVisible: isError,
     onFallbackFocus: modalFocus?.restoreModalFocus,
     fallbackToMainContent: modalFocus === null,
     restoreOnUnmount: true,
@@ -95,7 +96,6 @@ function ExternalBackendMetadataStatus({
     const detail = error ? errorMessage(error) : null;
     return (
       <div
-        id={id}
         role="alert"
         className="mt-2 flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
       >
@@ -104,7 +104,7 @@ function ExternalBackendMetadataStatus({
             className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-700"
             aria-hidden="true"
           />
-          <p className="min-w-0 leading-relaxed">
+          <p id={id} className="min-w-0 leading-relaxed">
             Could not load external secret store metadata
             {detail ? ` (${detail})` : ''}. Retry or select a provider manually.
           </p>
@@ -200,10 +200,15 @@ export function CreateSecretDialog({
     useState<SecretStorageBackend>('aws_secrets_manager');
   const [externalBackendTouched, setExternalBackendTouched] = useState(false);
   const [externalRef, setExternalRef] = useState('');
-  const [validating, setValidating] = useState(false);
-  const [validationResult, setValidationResult] =
-    useState<ValidateExternalSecretRefResponse | null>(null);
-  const [validationError, setValidationError] = useState<string | null>(null);
+  const [validatingBackend, setValidatingBackend] = useState<SecretStorageBackend | null>(null);
+  const [validationResult, setValidationResult] = useState<{
+    backend: SecretStorageBackend;
+    result: ValidateExternalSecretRefResponse;
+  } | null>(null);
+  const [validationError, setValidationError] = useState<{
+    backend: SecretStorageBackend;
+    message: string;
+  } | null>(null);
   const [prevSyncKey, setPrevSyncKey] = useState<string>(
     `${open}:${effectiveDefaultPurpose}:${defaultSshCredentialMode}:${defaultConnectionCredentialFormat}`,
   );
@@ -250,7 +255,7 @@ export function CreateSecretDialog({
       setExternalBackend('aws_secrets_manager');
       setExternalBackendTouched(false);
       setExternalRef('');
-      setValidating(false);
+      setValidatingBackend(null);
       setValidationResult(null);
       setValidationError(null);
       setKekId('');
@@ -264,7 +269,7 @@ export function CreateSecretDialog({
     } else {
       setName('');
       setExternalRef('');
-      setValidating(false);
+      setValidatingBackend(null);
       setValidationResult(null);
       setValidationError(null);
       setSecretValue('');
@@ -289,9 +294,15 @@ export function CreateSecretDialog({
   const isTlsClientCert = purpose === 'tls_client_cert';
   const isSshTunnelCredential = purpose === 'ssh_tunnel_credential';
 
+  const isValidating = validatingBackend === selectedExternalBackend;
+  const activeValidationResult =
+    validationResult?.backend === selectedExternalBackend ? validationResult.result : null;
+  const activeValidationError =
+    validationError?.backend === selectedExternalBackend ? validationError.message : null;
+
   const invalidateExternalValidation = () => {
     validationSeqRef.current += 1;
-    setValidating(false);
+    setValidatingBackend(null);
     setValidationResult(null);
     setValidationError(null);
   };
@@ -308,7 +319,7 @@ export function CreateSecretDialog({
   };
 
   const handleTestExternalRef = async () => {
-    if (validating) return;
+    if (isValidating) return;
     const trimmedRef = externalRef.trim();
     if (!trimmedRef) {
       setFieldErrors((prev) => ({
@@ -318,24 +329,25 @@ export function CreateSecretDialog({
       focusFieldById('secret-external-ref');
       return;
     }
+    const targetBackend = selectedExternalBackend;
     const seq = ++validationSeqRef.current;
     setFieldErrors((prev) => ({ ...prev, externalRef: undefined }));
     setValidationError(null);
     setValidationResult(null);
-    setValidating(true);
+    setValidatingBackend(targetBackend);
     try {
       const res = await validateExternalRef.mutateAsync({
-        storage_backend: selectedExternalBackend,
+        storage_backend: targetBackend,
         external_ref: trimmedRef,
       });
       if (validationSeqRef.current !== seq) return;
-      setValidationResult(res);
+      setValidationResult({ backend: targetBackend, result: res });
     } catch (err) {
       if (validationSeqRef.current !== seq) return;
-      setValidationError(errorMessage(err));
+      setValidationError({ backend: targetBackend, message: errorMessage(err) });
     } finally {
       if (validationSeqRef.current === seq) {
-        setValidating(false);
+        setValidatingBackend(null);
       }
     }
   };
@@ -729,11 +741,11 @@ export function CreateSecretDialog({
                   type="button"
                   size="sm"
                   disabled={isSubmitting}
-                  pending={validating}
+                  pending={isValidating}
                   onClick={() => void handleTestExternalRef()}
                   className="shrink-0 whitespace-nowrap"
                 >
-                  {validating ? 'Testing…' : 'Test Reference'}
+                  {isValidating ? 'Testing…' : 'Test Reference'}
                 </OutlinedButton>
               </div>
             )}
@@ -741,17 +753,19 @@ export function CreateSecretDialog({
 
           <LiveStatusRegion
             message={
-              validationResult
-                ? [validationResult.message, validationResult.hint].filter(Boolean).join(' ')
+              activeValidationResult
+                ? [activeValidationResult.message, activeValidationResult.hint]
+                    .filter(Boolean)
+                    .join(' ')
                 : null
             }
-            tone={validationResult?.valid ? 'success' : 'warning'}
+            tone={activeValidationResult?.valid ? 'success' : 'warning'}
             variant="compact"
             bannerTestId="external-ref-validation-banner"
             className="w-full"
           />
 
-          {validationError && <FormErrorSummary error={validationError} />}
+          {activeValidationError && <FormErrorSummary error={activeValidationError} />}
         </div>
       ) : (
         <div>
