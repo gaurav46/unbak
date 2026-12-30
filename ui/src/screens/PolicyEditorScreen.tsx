@@ -1332,105 +1332,109 @@ const PolicyTableSidebarRow = memo(function PolicyTableSidebarRow({
 
   return (
     <>
-      <Checkbox
-        aria-label={`Select table ${key}`}
-        checked={selected}
-        disabled={!editable}
-        onClick={(e) => {
-          pendingShiftKeyRef.current = e.shiftKey;
-        }}
-        onChange={(e) => {
-          const shiftKey = pendingShiftKeyRef.current;
-          pendingShiftKeyRef.current = false;
-          onToggleSelectTable(key, e.target.checked, shiftKey);
-        }}
-      />
-      <button
-        type="button"
-        aria-label={key}
-        aria-pressed={isActiveTable}
-        onClick={() => onSelectTable(key)}
-        className={`min-w-0 flex-1 wrap-break-word text-left font-mono text-xs ${
-          isActiveTable
-            ? 'font-bold text-indigo-800'
-            : included
-              ? 'text-slate-800'
-              : 'text-slate-600'
-        }`}
-      >
-        {tableName}
-      </button>
-      {included ? (
-        tableMode === 'truncate' ? (
-          <span className="shrink-0 rounded-full border border-amber-200 bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
-            Truncate
-          </span>
-        ) : tableMode === 'preserve_destination' ? (
-          <span className="shrink-0 rounded-full border border-sky-200 bg-sky-100 px-1.5 py-0.5 text-[10px] font-semibold text-sky-900">
-            Preserved
-          </span>
-        ) : tableMode === 'incremental' ? (
-          <span className="shrink-0 rounded-full border border-emerald-200 bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-900">
-            Incremental
-          </span>
-        ) : (
-          <span className="shrink-0 rounded-full border border-indigo-200 bg-indigo-100 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-900">
-            De-ID
-          </span>
-        )
-      ) : (
-        <span className="shrink-0 rounded-full border border-slate-200 bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
-          Excluded
-        </span>
-      )}
-      {included &&
-        (tableMode === 'truncate' || tableMode === 'preserve_destination') &&
-        atRiskCount === 0 && (
-          <span
-            data-testid={`table-zero-row-protected-badge-${key}`}
-            title="No source rows are emitted"
-            className="inline-flex items-center gap-1 shrink-0 whitespace-nowrap rounded-full border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800"
-          >
-            <CircleCheck className="h-3 w-3 shrink-0" aria-hidden="true" />
-            <span>Protected · 0 rows</span>
-          </span>
-        )}
-      {atRiskCount > 0 && (
-        <span
-          data-testid={`table-at-risk-badge-${key}`}
-          title={`${atRiskCount} at-risk sensitive ${atRiskCount === 1 ? 'column' : 'columns'}`}
-          className="shrink-0 rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[10px] font-semibold text-rose-800 tabular-nums"
-        >
-          {atRiskCount} at risk
-        </span>
-      )}
-      {driftCount > 0 && (
-        <span
-          data-testid={`table-drift-badge-${key}`}
-          title={`${driftCount} ${driftSuffix}`}
-          className={`inline-flex items-center gap-1 shrink-0 whitespace-nowrap tabular-nums rounded-full border px-1.5 py-0.5 text-[10px] font-bold ${
-            hasBreakingDrift
-              ? 'border-rose-200 bg-rose-100 text-rose-800'
-              : 'border-amber-200 bg-amber-100 text-amber-900'
+      <div className="flex min-w-36 max-w-full flex-1 items-center gap-2">
+        <Checkbox
+          aria-label={`Select table ${key}`}
+          checked={selected}
+          disabled={!editable}
+          onClick={(e) => {
+            pendingShiftKeyRef.current = e.shiftKey;
+          }}
+          onChange={(e) => {
+            const shiftKey = pendingShiftKeyRef.current;
+            pendingShiftKeyRef.current = false;
+            onToggleSelectTable(key, e.target.checked, shiftKey);
+          }}
+        />
+        <button
+          type="button"
+          aria-label={key}
+          aria-pressed={isActiveTable}
+          onClick={() => onSelectTable(key)}
+          className={`min-w-0 flex-1 wrap-break-word text-left font-mono text-xs ${
+            isActiveTable
+              ? 'font-bold text-indigo-800'
+              : included
+                ? 'text-slate-800'
+                : 'text-slate-600'
           }`}
         >
-          {hasBreakingDrift ? (
-            <TriangleExclamationPoint className="h-3 w-3 shrink-0" aria-hidden="true" />
+          {tableName}
+        </button>
+      </div>
+      <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-1.5">
+        {included ? (
+          tableMode === 'truncate' ? (
+            <span className="shrink-0 rounded-full border border-amber-200 bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
+              Truncate
+            </span>
+          ) : tableMode === 'preserve_destination' ? (
+            <span className="shrink-0 rounded-full border border-sky-200 bg-sky-100 px-1.5 py-0.5 text-[10px] font-semibold text-sky-900">
+              Preserved
+            </span>
+          ) : tableMode === 'incremental' ? (
+            <span className="shrink-0 rounded-full border border-emerald-200 bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-900">
+              Incremental
+            </span>
           ) : (
-            <GitCompare className="h-3 w-3 shrink-0" aria-hidden="true" />
+            <span className="shrink-0 rounded-full border border-indigo-200 bg-indigo-100 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-900">
+              De-ID
+            </span>
+          )
+        ) : (
+          <span className="shrink-0 rounded-full border border-slate-200 bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
+            Excluded
+          </span>
+        )}
+        {included &&
+          (tableMode === 'truncate' || tableMode === 'preserve_destination') &&
+          atRiskCount === 0 && (
+            <span
+              data-testid={`table-zero-row-protected-badge-${key}`}
+              title="No source rows are emitted"
+              className="inline-flex items-center gap-1 shrink-0 whitespace-nowrap rounded-full border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800"
+            >
+              <CircleCheck className="h-3 w-3 shrink-0" aria-hidden="true" />
+              <span>Protected · 0 rows</span>
+            </span>
           )}
-          <span>{driftCount}</span>{' '}
-          <span aria-hidden="true">{hasBreakingDrift ? 'breaking' : 'drift'}</span>{' '}
-          <span className="sr-only">{driftSuffix}</span>
-        </span>
-      )}
-      <Switch
-        size="sm"
-        checked={included}
-        disabled={!editable}
-        aria-label={`Include table ${key}`}
-        onClick={() => onToggleTable(key, !included)}
-      />
+        {atRiskCount > 0 && (
+          <span
+            data-testid={`table-at-risk-badge-${key}`}
+            title={`${atRiskCount} at-risk sensitive ${atRiskCount === 1 ? 'column' : 'columns'}`}
+            className="shrink-0 rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[10px] font-semibold text-rose-800 tabular-nums"
+          >
+            {atRiskCount} at risk
+          </span>
+        )}
+        {driftCount > 0 && (
+          <span
+            data-testid={`table-drift-badge-${key}`}
+            title={`${driftCount} ${driftSuffix}`}
+            className={`inline-flex items-center gap-1 shrink-0 whitespace-nowrap tabular-nums rounded-full border px-1.5 py-0.5 text-[10px] font-bold ${
+              hasBreakingDrift
+                ? 'border-rose-200 bg-rose-100 text-rose-800'
+                : 'border-amber-200 bg-amber-100 text-amber-900'
+            }`}
+          >
+            {hasBreakingDrift ? (
+              <TriangleExclamationPoint className="h-3 w-3 shrink-0" aria-hidden="true" />
+            ) : (
+              <GitCompare className="h-3 w-3 shrink-0" aria-hidden="true" />
+            )}
+            <span>{driftCount}</span>{' '}
+            <span aria-hidden="true">{hasBreakingDrift ? 'breaking' : 'drift'}</span>{' '}
+            <span className="sr-only">{driftSuffix}</span>
+          </span>
+        )}
+        <Switch
+          size="sm"
+          checked={included}
+          disabled={!editable}
+          aria-label={`Include table ${key}`}
+          onClick={() => onToggleTable(key, !included)}
+        />
+      </div>
     </>
   );
 });
@@ -1668,7 +1672,7 @@ export const PolicyTableSidebarList = memo(function PolicyTableSidebarList({
       if (item.kind === 'schema') {
         return 'flex items-center gap-2 rounded-md px-1.5 py-1 hover:bg-slate-50';
       }
-      return `flex items-center gap-2 rounded-md pl-6 pr-2 py-1 ${
+      return `flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md pl-6 pr-2 py-1 ${
         activeTableKey === item.tableKey ? 'bg-indigo-50/50' : 'hover:bg-slate-50'
       }`;
     },

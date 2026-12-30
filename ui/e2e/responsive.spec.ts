@@ -461,4 +461,105 @@ test.describe('multi-device responsiveness (iPhone, iPad, Mac, Apple TV / 4K)', 
       `Copy curl button right (${copyCurlBox!.x + copyCurlBox!.width}) overflows parent right (${parentBox!.x + parentBox!.width})`,
     ).toBeLessThanOrEqual(parentBox!.x + parentBox!.width + 1);
   });
+
+  for (const viewport of [
+    { name: '320x800', width: 320, height: 800 },
+    { name: '390x844', width: 390, height: 844 },
+  ]) {
+    test(`${viewport.name} reflow on /policies: table sidebar rows keep 16px checkboxes, readable table names, and non-overlapping virtualized rows`, async ({
+      page,
+    }) => {
+      await page.setViewportSize({ width: viewport.width, height: viewport.height });
+      await page.goto('/');
+
+      await page.getByLabel('Username').fill('casey.admin');
+      await page.getByLabel('Password').fill(PASSWORD);
+      await page.getByRole('button', { name: /^sign in$/i }).click();
+      await expect(page.getByRole('region', { name: /signed-in user/i })).toContainText(
+        'casey.admin',
+      );
+
+      await navigateToPrimaryScreen(page, /policy editor/i, true);
+      await expect(page.getByRole('heading', { name: 'Policy Editor', level: 1 })).toBeVisible();
+      await page.waitForLoadState('networkidle');
+
+      await assertNoHorizontalOverflow(page, `${viewport.name} /policies`);
+
+      const filteredTablesRegion = page.getByRole('region', { name: 'Filtered tables' });
+      const patientsButton = filteredTablesRegion.getByRole('button', { name: 'dbo.Patients' });
+      await expect(patientsButton).toBeVisible();
+
+      const patientsBox = await patientsButton.boundingBox();
+      expect(patientsBox, 'dbo.Patients button should have a bounding box').not.toBeNull();
+      expect(
+        patientsBox!.width,
+        `dbo.Patients button width (${patientsBox!.width}) should not be crushed at ${viewport.name}`,
+      ).toBeGreaterThanOrEqual(80);
+      expect(
+        patientsBox!.height,
+        `dbo.Patients button height (${patientsBox!.height}) should not collapse into single-character vertical stacking`,
+      ).toBeLessThanOrEqual(48);
+
+      const patientsCheckbox = filteredTablesRegion.getByRole('checkbox', {
+        name: 'Select table dbo.Patients',
+      });
+      await expect(patientsCheckbox).toBeVisible();
+      const patientsCheckboxBox = await patientsCheckbox.boundingBox();
+      expect(
+        patientsCheckboxBox,
+        'dbo.Patients checkbox should have a bounding box',
+      ).not.toBeNull();
+      expect(patientsCheckboxBox!.width).toBeGreaterThanOrEqual(15.5);
+      expect(patientsCheckboxBox!.height).toBeGreaterThanOrEqual(15.5);
+
+      const rows = filteredTablesRegion.locator('ul[role="list"] > li');
+      const rowCount = await rows.count();
+      expect(rowCount).toBeGreaterThanOrEqual(4);
+
+      const rowBoxes: { index: number; y: number; height: number }[] = [];
+      for (let i = 0; i < rowCount; i++) {
+        const row = rows.nth(i);
+        const rowBox = await row.boundingBox();
+        expect(rowBox, `Sidebar row ${i} should have a bounding box`).not.toBeNull();
+        rowBoxes.push({ index: i, y: rowBox!.y, height: rowBox!.height });
+
+        const rowOverflow = await row.evaluate((el) => ({
+          scrollWidth: el.scrollWidth,
+          clientWidth: el.clientWidth,
+        }));
+        expect(
+          rowOverflow.scrollWidth,
+          `Sidebar row ${i} overflowed horizontally: scrollWidth=${rowOverflow.scrollWidth} > clientWidth=${rowOverflow.clientWidth}`,
+        ).toBeLessThanOrEqual(rowOverflow.clientWidth + 1);
+
+        const rowCheckbox = row.locator('input[type="checkbox"]');
+        if ((await rowCheckbox.count()) > 0) {
+          const cbBox = await rowCheckbox.first().boundingBox();
+          expect(cbBox, `Sidebar row ${i} checkbox should have a bounding box`).not.toBeNull();
+          expect(cbBox!.width).toBeGreaterThanOrEqual(15.5);
+          expect(cbBox!.height).toBeGreaterThanOrEqual(15.5);
+        }
+
+        const rowSwitch = row.getByRole('switch');
+        if ((await rowSwitch.count()) > 0) {
+          const switchBox = await rowSwitch.first().boundingBox();
+          expect(switchBox, `Sidebar row ${i} switch should have a bounding box`).not.toBeNull();
+          expect(
+            switchBox!.x + switchBox!.width,
+            `Sidebar row ${i} switch right (${switchBox!.x + switchBox!.width}) overflows row right (${rowBox!.x + rowBox!.width})`,
+          ).toBeLessThanOrEqual(rowBox!.x + rowBox!.width + 1);
+        }
+      }
+
+      rowBoxes.sort((a, b) => a.y - b.y);
+      for (let i = 1; i < rowBoxes.length; i++) {
+        const prev = rowBoxes[i - 1]!;
+        const curr = rowBoxes[i]!;
+        expect(
+          curr.y,
+          `Virtualized sidebar row ${curr.index} (y=${curr.y}) overlaps previous row ${prev.index} (bottom=${prev.y + prev.height})`,
+        ).toBeGreaterThanOrEqual(prev.y + prev.height - 1);
+      }
+    });
+  }
 });
