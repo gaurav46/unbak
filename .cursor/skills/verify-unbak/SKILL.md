@@ -7,9 +7,9 @@ description: Verify changes to unbak end-to-end across its Governance Console we
 
 Project-local verification skill for `gaurav46/unbak`. Use this whenever you need to prove a change works against the real running application — not just unit tests — across `unbak`'s three primary user-facing surfaces:
 
-1. **Governance Console Web UI** (`ui/`, React 19 + TypeScript + Vite 8, 13 authenticated screens + `LoginScreen`, browser `ML-KEM-768` credential encapsulation and `ML-DSA-65` client-side audit verification).
+1. **Governance Console Web UI** (`ui/`, React 19 + TypeScript + Vite 8, 14 authenticated screens including **Data Usage** and **Account Settings**, plus `LoginScreen` and the public `/auth/oidc/callback` SSO callback, browser `ML-KEM-768` credential encapsulation and `ML-DSA-65` client-side audit verification).
 2. **Control-Plane HTTP/WebSocket API** (`unbak-server`, Axum REST API under `/api` + `GET /api/events/ws`, in-memory `InMemoryStore` with `UNBAK_KEK_FILE` envelope encryption and `ML-DSA-65` signed bearer tokens & audit chain).
-3. **Offline CLI** (`unbak` from `crates/unbak-cli`, stable `--json` v1 envelope for `catalog --demo`, `plan --demo`, `run --demo`, `verify`, `openapi`, and `lake views`).
+3. **Offline and remote CLI** (`unbak` from `crates/unbak-cli`, stable `--json` v1 envelope for local `catalog --demo`, `plan --demo`, `run --demo`, `verify`, `openapi`, and `lake views`, plus remote `auth`, `connections`, `sinks`, `policies`, `pipelines`, `runs`, `keys`, and `system` against a live `unbak-server`).
 
 > **Data safety invariant (ADR 0009):** Use only synthetic data and throwaway dev-only keys/passwords generated inside the disposable scratch directory. Never point verification at real `.bak` backups, real databases, or real credentials.
 
@@ -123,13 +123,14 @@ See [features/README.md](features/README.md) for the full feature map and step-b
 
 Prefer stable ARIA roles, accessible names, labels, and route paths (defined in `ui/src/lib/router.ts` and `ui/src/lib/screenMeta.ts`):
 
-- **Routes:** `/connections`, `/catalog`, `/classifications`, `/policies`, `/presets`, `/approvals`, `/pipelines`, `/keys`, `/users`, `/alerts`, `/security`, `/system`, `/account`.
+- **Routes:** `/connections`, `/catalog`, `/classifications`, `/policies`, `/presets`, `/approvals`, `/pipelines`, `/usage`, `/keys`, `/users`, `/alerts`, `/security`, `/system`, `/account`. Public unauthenticated paths include `/invite/:token`, `/reset-password/:token`, and `/auth/oidc/callback`.
+- **Lazy-load wait:** After navigation, wait until the screen-specific status (`Loading ${screen label}…`, for example `Loading Keys & Secrets…`) or the generic `Loading screen…` is gone before asserting body content. `AuthenticatedWorkspace` passes the active screen into `ScreenLoadingFallback`.
 - **Sign-in (`LoginScreen`):**
   - Wait for encrypted sign-in banner: `page.getByText(/encrypted sign-in active/i)`
   - Fill `page.getByLabel('Username')` and `page.getByLabel('Password')`
   - Click `page.getByRole('button', { name: /^sign in$/i })`
   - Assert signed-in header region: `page.getByRole('region', { name: /signed-in user/i })`
-- **Navigation rail links:** `page.getByRole('link', { name: /connections & snapshots|catalog explorer|classification queue|policy editor|transform presets|approvals|pipelines & runs|keys & secrets|users & access|alerts & webhooks|audit log|system status/i })`. Accessible names include the full screen label even when the rail shows a short label such as **Presets**.
+- **Navigation rail links:** `page.getByRole('link', { name: /connections & snapshots|catalog explorer|classification queue|policy editor|transform presets|approvals|pipelines & runs|data usage|keys & secrets|users & access|alerts & webhooks|audit log|system status/i })`. Accessible names include the full screen label even when the rail shows a short label such as **Presets** or **Usage**. On Catalog Explorer, prefer `classification queue` over `/classification/i`: seeded classification badges expose names such as `Public: review registry_id`.
 - **Sign out:** open the account menu with `page.getByRole('region', { name: /signed-in user/i }).getByRole('button', { name: /account menu$/i })`, then click `page.getByRole('menu', { name: /^account menu$/i }).getByRole('menuitem', { name: /sign out/i })` → verify `page.getByRole('heading', { name: /sign in to unbak/i })`. Desktop has no standalone header **Sign out** button.
 - **Running a targeted Playwright verification script against a live or mock instance:**
   Use `ui/node_modules/playwright-core` (or `@playwright/test`) from `ui/` with `executablePath` auto-resolved to `/usr/bin/google-chrome` or `~/.cache/ms-playwright` Chromium (never run `npx playwright install` in offline/pre-provisioned sandboxes).
@@ -172,6 +173,11 @@ source "$STATE_FILE"
 curl -fsS -H "Authorization: Bearer ${ADMIN_TOKEN}" "${SERVER_URL}/api/audit?limit=500" > "${SCRATCH_DIR}/audit.json"
 jq -e '.has_more == false' "${SCRATCH_DIR}/audit.json"
 "${CLI_BIN}" --json verify --audit-file "${SCRATCH_DIR}/audit.json"
+
+# Remote CLI against the live server. Pass the token via UNBAK_TOKEN from the
+# disposable login response; never echo it or write it into PROOF_DIR.
+UNBAK_SERVER_URL="${SERVER_URL}" UNBAK_TOKEN="${ADMIN_TOKEN}" \
+  "${CLI_BIN}" --json system status
 ```
 
 ---
@@ -232,4 +238,5 @@ See [features/README.md](features/README.md) for the indexed user-facing feature
 - [features/policies-and-four-eyes-approvals.md](features/policies-and-four-eyes-approvals.md)
 - [features/transform-presets.md](features/transform-presets.md)
 - [features/pipelines-and-runs.md](features/pipelines-and-runs.md)
+- [features/data-usage.md](features/data-usage.md)
 - [features/cli-plan-run-verify.md](features/cli-plan-run-verify.md)

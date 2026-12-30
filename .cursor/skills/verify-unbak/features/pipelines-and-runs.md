@@ -16,7 +16,7 @@ Operators create pipelines that bind a source connection, approved policy, and t
 
 Preconditions: Live instance started with `.cursor/skills/verify-unbak/scripts/launch.sh` (`--mode live`), `doctor.sh "$STATE_FILE"` exited `0`, `source "$STATE_FILE"` loaded, and signed in as `admin`.
 
-- **Open Pipelines & Runs:** Click `page.getByRole('link', { name: /pipelines/i })` and assert `page.getByRole('heading', { name: /pipelines & runs/i, level: 1 })`. Wait until `Loading screen…` is gone.
+- **Open Pipelines & Runs:** Click `page.getByRole('link', { name: /pipelines & runs/i })` and assert `page.getByRole('heading', { name: /pipelines & runs/i, level: 1 })`. Wait until `Loading Pipelines & Runs…` or `Loading screen…` is gone.
 - **Confirm empty live state:** Assert `page.getByRole('heading', { name: /^pipelines$/i })`, `page.getByText(/no pipelines yet/i)`, `page.getByRole('button', { name: /new pipeline/i })`, and `page.getByText(/no run selected yet/i)` are visible. Capture `${PROOF_DIR}/pipelines-empty.png`. Observable result: a new live server has no pipelines until an approved policy is bound to a connection and sink.
 - **Confirm worker warning:** Assert `page.getByText(/no active unbak-worker instances online/i)` is visible. Observable result: queued jobs wait until a worker polls the control plane.
 
