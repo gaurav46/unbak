@@ -42,6 +42,7 @@ function MenuButtonHarness({
           aria-disabled={triggerAriaDisabled ? 'true' : undefined}
           aria-haspopup="menu"
           aria-expanded={open}
+          aria-controls={open ? 'test-actions-menu' : undefined}
           onClick={handleTriggerClick}
           onKeyDown={handleTriggerKeyDown}
         >
@@ -50,6 +51,7 @@ function MenuButtonHarness({
 
         {open && (
           <div
+            id="test-actions-menu"
             ref={menuRef}
             role="menu"
             aria-label="Test actions"

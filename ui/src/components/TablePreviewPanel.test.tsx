@@ -1417,4 +1417,28 @@ describe('TablePreviewPanel', () => {
     });
     expect(latHeaderBtn).toHaveFocus();
   });
+
+  it('omits aria-controls on Unmask samples trigger when collapsed and links to the mounted UnmaskReasonForm when expanded', async () => {
+    const user = userEvent.setup();
+    renderTablePreview({ username: 'morgan.approver' });
+
+    await screen.findByTestId('table-preview-grid');
+    const unmaskBtn = screen.getByTestId('table-preview-unmask-btn');
+    expect(unmaskBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(unmaskBtn).not.toHaveAttribute('aria-controls');
+
+    await user.click(unmaskBtn);
+    expect(unmaskBtn).toHaveAttribute('aria-expanded', 'true');
+    const formId = unmaskBtn.getAttribute('aria-controls');
+    expect(formId).toBeTruthy();
+
+    const form = document.getElementById(formId!);
+    expect(form).toBeInTheDocument();
+    expect(form).toHaveAttribute('data-testid', 'table-preview-unmask-form');
+
+    await user.click(within(form!).getByRole('button', { name: 'Cancel' }));
+    expect(unmaskBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(unmaskBtn).not.toHaveAttribute('aria-controls');
+    expect(document.getElementById(formId!)).toBeNull();
+  });
 });

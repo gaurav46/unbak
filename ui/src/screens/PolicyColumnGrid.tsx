@@ -533,6 +533,7 @@ const COMMENT_POPOVER_VIEWPORT_MARGIN = 8;
 const COMMENT_POPOVER_GAP = 6;
 
 interface ColumnCommentPopoverProps {
+  id: string;
   target: ActiveCommentPopoverState;
   scrollContainerRef: RefObject<HTMLDivElement | null>;
   onSave: (tableKey: string, columnName: string, nextComment: string | undefined) => void;
@@ -540,6 +541,7 @@ interface ColumnCommentPopoverProps {
 }
 
 function ColumnCommentPopover({
+  id,
   target,
   scrollContainerRef,
   onSave,
@@ -656,6 +658,7 @@ function ColumnCommentPopover({
 
   return createPortal(
     <div
+      id={id}
       ref={popoverRef}
       role="dialog"
       aria-label={`Column comment for ${targetLabel}`}
@@ -781,6 +784,7 @@ export function PolicyColumnGrid({
   const [activeCommentTarget, setActiveCommentTarget] = useState<ActiveCommentPopoverState | null>(
     null,
   );
+  const commentPopoverId = useId();
   const activeCommentTargetRef = useRef<ActiveCommentPopoverState | null>(null);
   const pendingCommentFocusRestoreRef = useRef<HTMLButtonElement | null | undefined>(undefined);
 
@@ -1423,7 +1427,9 @@ export function PolicyColumnGrid({
                             <button
                               type="button"
                               aria-label={buttonLabel}
+                              aria-haspopup="dialog"
                               aria-expanded={isCommentOpen}
+                              aria-controls={isCommentOpen ? commentPopoverId : undefined}
                               title={
                                 hasComment
                                   ? trimmedComment
@@ -1857,6 +1863,7 @@ export function PolicyColumnGrid({
         {activeCommentTarget && (
           <ColumnCommentPopover
             key={activeCommentTarget.rowKey}
+            id={commentPopoverId}
             target={activeCommentTarget}
             scrollContainerRef={scrollContainerRef}
             onSave={handleSaveComment}

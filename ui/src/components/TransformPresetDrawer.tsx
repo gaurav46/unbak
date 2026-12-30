@@ -1321,6 +1321,12 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       return;
     }
     const nextAction = chosen.action;
+    if (nextAction === 'geo') {
+      if (canHandOffToGeo && onRequestGeoEditor) {
+        onRequestGeoEditor();
+      }
+      return;
+    }
     const nextTransformParams = applyPresetTransformParams(
       nextAction,
       chosen.transform_params,

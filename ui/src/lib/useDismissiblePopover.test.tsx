@@ -47,13 +47,20 @@ function PopoverHarness({
           ref={triggerRef}
           type="button"
           aria-expanded={open}
+          aria-controls={open ? 'test-popover-panel' : undefined}
           onClick={() => setOpen((prev) => !prev)}
         >
           Toggle popover
         </button>
         <button type="button">Sibling in container</button>
         {open && (
-          <div ref={panelRef} role="dialog" aria-label="Test popover" tabIndex={-1}>
+          <div
+            id="test-popover-panel"
+            ref={panelRef}
+            role="dialog"
+            aria-label="Test popover"
+            tabIndex={-1}
+          >
             <button type="button">Inside action</button>
           </div>
         )}
