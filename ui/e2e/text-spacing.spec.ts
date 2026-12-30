@@ -235,4 +235,34 @@ test.describe('WCAG 2.2 SC 1.4.12 text spacing regression', () => {
       })
       .toBe('ok');
   });
+
+  test('wraps target-type selector button labels without clipping on /alerts under text spacing overrides', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto('/alerts');
+    await expect(page.getByRole('heading', { name: /sign in to unbak/i })).toBeVisible();
+    await page.getByLabel('Username').fill('casey.admin');
+    await page.getByLabel('Password').fill(PASSWORD);
+    await page.getByRole('button', { name: /^sign in$/i }).click();
+    await expect(page.getByRole('region', { name: /signed-in user/i })).toContainText(
+      'casey.admin',
+    );
+    await expect(page).toHaveURL(/\/alerts(\?|$)/);
+    await expect(page.getByRole('heading', { name: 'Alerts & Webhooks', level: 1 })).toBeVisible();
+
+    const targetTypeFieldset = page.getByRole('group', { name: 'Target type' });
+    await expect(targetTypeFieldset).toBeVisible();
+
+    await applyTextSpacingOverrides(page);
+
+    for (const label of ['Slack webhook', 'Generic HTTPS', 'Email'] as const) {
+      const button = targetTypeFieldset.getByRole('button', { name: label, exact: true });
+      await expectNoClipping(button, `Target type button "${label}"`);
+      await expectNoClipping(
+        button.locator('span', { hasText: label }),
+        `Target type label "${label}"`,
+      );
+    }
+  });
 });

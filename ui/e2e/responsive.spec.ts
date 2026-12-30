@@ -691,4 +691,71 @@ test.describe('multi-device responsiveness (iPhone, iPad, Mac, Apple TV / 4K)', 
       }
     });
   }
+
+  test('320x568 reflow on /alerts: target-type selector stacks vertically without clipping labels', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 320, height: 568 });
+    await page.goto('/');
+
+    await page.getByLabel('Username').fill('casey.admin');
+    await page.getByLabel('Password').fill(PASSWORD);
+    await page.getByRole('button', { name: /^sign in$/i }).click();
+    await expect(page.getByRole('region', { name: /signed-in user/i })).toContainText(
+      'casey.admin',
+    );
+
+    await navigateToPrimaryScreen(page, /alerts & webhooks/i, true);
+    await expect(page.getByRole('heading', { name: 'Alerts & Webhooks', level: 1 })).toBeVisible();
+    await page.waitForLoadState('networkidle');
+
+    await assertNoHorizontalOverflow(page, '320x568 /alerts');
+
+    const targetTypeFieldset = page.getByRole('group', { name: 'Target type' });
+    await expect(targetTypeFieldset).toBeVisible();
+
+    const labels = ['Slack webhook', 'Generic HTTPS', 'Email'] as const;
+    const buttonBoxes: { label: string; y: number; height: number }[] = [];
+
+    for (const label of labels) {
+      const button = targetTypeFieldset.getByRole('button', { name: label, exact: true });
+      await expect(button, `Target type button "${label}" should be visible`).toBeVisible();
+
+      const buttonBox = await button.boundingBox();
+      expect(buttonBox, `Target type button "${label}" should have a bounding box`).not.toBeNull();
+      buttonBoxes.push({ label, y: buttonBox!.y, height: buttonBox!.height });
+
+      const labelSpan = button.locator('span', { hasText: label });
+      await expect(labelSpan).toBeVisible();
+
+      for (const [kind, locator] of [
+        ['button', button],
+        ['label', labelSpan],
+      ] as const) {
+        const metrics = await locator.evaluate((el) => ({
+          scrollWidth: el.scrollWidth,
+          clientWidth: el.clientWidth,
+          scrollHeight: el.scrollHeight,
+          clientHeight: el.clientHeight,
+        }));
+        expect(
+          metrics.scrollWidth,
+          `Target type ${kind} "${label}" clipped horizontally (${metrics.scrollWidth}px vs ${metrics.clientWidth}px)`,
+        ).toBeLessThanOrEqual(metrics.clientWidth);
+        expect(
+          metrics.scrollHeight,
+          `Target type ${kind} "${label}" clipped vertically (${metrics.scrollHeight}px vs ${metrics.clientHeight}px)`,
+        ).toBeLessThanOrEqual(metrics.clientHeight);
+      }
+    }
+
+    for (let i = 1; i < buttonBoxes.length; i += 1) {
+      const prev = buttonBoxes[i - 1]!;
+      const curr = buttonBoxes[i]!;
+      expect(
+        curr.y,
+        `Target type button "${curr.label}" (y=${curr.y}) should stack below "${prev.label}" (bottom=${prev.y + prev.height}) at 320px`,
+      ).toBeGreaterThanOrEqual(prev.y + prev.height - 1);
+    }
+  });
 });
