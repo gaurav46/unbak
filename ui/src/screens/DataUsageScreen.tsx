@@ -9,7 +9,7 @@ import {
   Search,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { type ReactNode, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { errorMessage } from '../api/client';
 import {
   useConnections,
@@ -58,6 +58,46 @@ interface IndexedTableUsageRow {
   row: TableUsageRollup;
   qualifiedName: string;
   qualifiedNameLower: string;
+}
+
+type UsageMetricRollup = Pick<
+  PipelineUsageRollup,
+  'read_mode' | 'run_count' | 'rows_in' | 'rows_out' | 'bytes_written' | 'last_run_at'
+>;
+
+function compareUsageRollups(
+  aName: string,
+  bName: string,
+  a: UsageMetricRollup,
+  b: UsageMetricRollup,
+  sortColumn: SortColumn,
+  sortDirection: SortDirection,
+): number {
+  let cmp: number;
+  switch (sortColumn) {
+    case 'name':
+      cmp = aName.localeCompare(bName);
+      break;
+    case 'read_mode':
+      cmp = a.read_mode.localeCompare(b.read_mode);
+      break;
+    case 'runs':
+      cmp = a.run_count - b.run_count;
+      break;
+    case 'rows_in':
+      cmp = a.rows_in - b.rows_in;
+      break;
+    case 'rows_out':
+      cmp = a.rows_out - b.rows_out;
+      break;
+    case 'bytes_written':
+      cmp = a.bytes_written - b.bytes_written;
+      break;
+    case 'last_run':
+      cmp = (a.last_run_at ?? '').localeCompare(b.last_run_at ?? '');
+      break;
+  }
+  return sortDirection === 'asc' ? cmp : -cmp;
 }
 
 const EMPTY_PIPELINES: readonly PipelineUsageRollup[] = [];
@@ -166,6 +206,53 @@ function buildUsageQueryScope(params: {
     connectionId: params.connectionId ?? '',
     sinkId: params.sinkId ?? '',
   });
+}
+
+interface UsageBreakdownRowProps {
+  rowIndex: number;
+  nameCell: ReactNode;
+  metrics: UsageMetricRollup;
+  windowAnchorMs: number;
+}
+
+function UsageBreakdownRow({
+  rowIndex,
+  nameCell,
+  metrics,
+  windowAnchorMs,
+}: UsageBreakdownRowProps) {
+  return (
+    <tr
+      aria-rowindex={rowIndex + 2}
+      data-index={rowIndex}
+      className="hover:bg-slate-50 transition-colors"
+    >
+      {nameCell}
+      <td className="px-4 py-3">
+        <ReadModePill mode={metrics.read_mode} />
+      </td>
+      <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-900 text-right">
+        {formatNumber(metrics.run_count)}
+      </td>
+      <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-900 text-right">
+        {formatNumber(metrics.rows_in)}
+      </td>
+      <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-900 text-right">
+        {formatNumber(metrics.rows_out)}
+      </td>
+      <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-900 text-right">
+        {formatBytes(metrics.bytes_written)}
+      </td>
+      <td
+        className="px-4 py-3 text-xs font-mono tabular-nums text-slate-600 text-right"
+        title={metrics.last_run_at ? formatTimestamp(metrics.last_run_at) : undefined}
+      >
+        {metrics.last_run_at
+          ? formatRelativeTime(metrics.last_run_at, { nowMs: windowAnchorMs })
+          : '—'}
+      </td>
+    </tr>
+  );
 }
 
 interface UsageBreakdownTableProps {
@@ -368,48 +455,28 @@ function UsageBreakdownTable({
                 const row = pipelines[virtualRow.index];
                 if (!row) return null;
                 return (
-                  <tr
+                  <UsageBreakdownRow
                     key={row.pipeline_id ?? `deleted:${row.pipeline_name}`}
-                    aria-rowindex={virtualRow.index + 2}
-                    data-index={virtualRow.index}
-                    className="hover:bg-slate-50 transition-colors"
-                  >
-                    <td className="px-4 py-3 text-sm">
-                      <span
-                        className={
-                          row.deleted ? 'font-normal text-slate-500' : 'font-medium text-slate-900'
-                        }
-                      >
-                        {row.pipeline_name}
-                      </span>
-                      {row.deleted && (
-                        <span className="ml-1.5 text-xs text-slate-500">(deleted)</span>
-                      )}
-                    </td>
-                    <td className="px-4 py-3">
-                      <ReadModePill mode={row.read_mode} />
-                    </td>
-                    <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-900 text-right">
-                      {formatNumber(row.run_count)}
-                    </td>
-                    <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-900 text-right">
-                      {formatNumber(row.rows_in)}
-                    </td>
-                    <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-900 text-right">
-                      {formatNumber(row.rows_out)}
-                    </td>
-                    <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-900 text-right">
-                      {formatBytes(row.bytes_written)}
-                    </td>
-                    <td
-                      className="px-4 py-3 text-xs font-mono tabular-nums text-slate-600 text-right"
-                      title={row.last_run_at ? formatTimestamp(row.last_run_at) : undefined}
-                    >
-                      {row.last_run_at
-                        ? formatRelativeTime(row.last_run_at, { nowMs: windowAnchorMs })
-                        : '—'}
-                    </td>
-                  </tr>
+                    rowIndex={virtualRow.index}
+                    metrics={row}
+                    windowAnchorMs={windowAnchorMs}
+                    nameCell={
+                      <td className="px-4 py-3 text-sm">
+                        <span
+                          className={
+                            row.deleted
+                              ? 'font-normal text-slate-500'
+                              : 'font-medium text-slate-900'
+                          }
+                        >
+                          {row.pipeline_name}
+                        </span>
+                        {row.deleted && (
+                          <span className="ml-1.5 text-xs text-slate-500">(deleted)</span>
+                        )}
+                      </td>
+                    }
+                  />
                 );
               })
             : virtualRows.map((virtualRow) => {
@@ -417,39 +484,17 @@ function UsageBreakdownTable({
                 if (!item) return null;
                 const { row, qualifiedName } = item;
                 return (
-                  <tr
+                  <UsageBreakdownRow
                     key={`${qualifiedName}:${row.read_mode}`}
-                    aria-rowindex={virtualRow.index + 2}
-                    data-index={virtualRow.index}
-                    className="hover:bg-slate-50 transition-colors"
-                  >
-                    <td className="px-4 py-3 text-sm font-medium font-mono text-slate-900">
-                      {qualifiedName}
-                    </td>
-                    <td className="px-4 py-3">
-                      <ReadModePill mode={row.read_mode} />
-                    </td>
-                    <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-900 text-right">
-                      {formatNumber(row.run_count)}
-                    </td>
-                    <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-900 text-right">
-                      {formatNumber(row.rows_in)}
-                    </td>
-                    <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-900 text-right">
-                      {formatNumber(row.rows_out)}
-                    </td>
-                    <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-900 text-right">
-                      {formatBytes(row.bytes_written)}
-                    </td>
-                    <td
-                      className="px-4 py-3 text-xs font-mono tabular-nums text-slate-600 text-right"
-                      title={row.last_run_at ? formatTimestamp(row.last_run_at) : undefined}
-                    >
-                      {row.last_run_at
-                        ? formatRelativeTime(row.last_run_at, { nowMs: windowAnchorMs })
-                        : '—'}
-                    </td>
-                  </tr>
+                    rowIndex={virtualRow.index}
+                    metrics={row}
+                    windowAnchorMs={windowAnchorMs}
+                    nameCell={
+                      <td className="px-4 py-3 text-sm font-medium font-mono text-slate-900">
+                        {qualifiedName}
+                      </td>
+                    }
+                  />
                 );
               })}
           {paddingBottom > 0 && (
@@ -655,33 +700,9 @@ export function DataUsageScreen({
       return EMPTY_PIPELINES;
     }
     const rows = summary?.pipelines ?? EMPTY_PIPELINES;
-    return [...rows].sort((a, b) => {
-      let cmp = 0;
-      switch (sortColumn) {
-        case 'name':
-          cmp = a.pipeline_name.localeCompare(b.pipeline_name);
-          break;
-        case 'read_mode':
-          cmp = a.read_mode.localeCompare(b.read_mode);
-          break;
-        case 'runs':
-          cmp = a.run_count - b.run_count;
-          break;
-        case 'rows_in':
-          cmp = a.rows_in - b.rows_in;
-          break;
-        case 'rows_out':
-          cmp = a.rows_out - b.rows_out;
-          break;
-        case 'bytes_written':
-          cmp = a.bytes_written - b.bytes_written;
-          break;
-        case 'last_run':
-          cmp = (a.last_run_at ?? '').localeCompare(b.last_run_at ?? '');
-          break;
-      }
-      return sortDirection === 'asc' ? cmp : -cmp;
-    });
+    return [...rows].sort((a, b) =>
+      compareUsageRollups(a.pipeline_name, b.pipeline_name, a, b, sortColumn, sortDirection),
+    );
   }, [breakdownMode, summary?.pipelines, sortColumn, sortDirection]);
 
   const filteredPipelines = useMemo<readonly PipelineUsageRollup[]>(() => {
@@ -713,33 +734,16 @@ export function DataUsageScreen({
     if (breakdownMode !== 'table') {
       return EMPTY_INDEXED_TABLES;
     }
-    return [...indexedTables].sort((a, b) => {
-      let cmp = 0;
-      switch (sortColumn) {
-        case 'name':
-          cmp = a.qualifiedName.localeCompare(b.qualifiedName);
-          break;
-        case 'read_mode':
-          cmp = a.row.read_mode.localeCompare(b.row.read_mode);
-          break;
-        case 'runs':
-          cmp = a.row.run_count - b.row.run_count;
-          break;
-        case 'rows_in':
-          cmp = a.row.rows_in - b.row.rows_in;
-          break;
-        case 'rows_out':
-          cmp = a.row.rows_out - b.row.rows_out;
-          break;
-        case 'bytes_written':
-          cmp = a.row.bytes_written - b.row.bytes_written;
-          break;
-        case 'last_run':
-          cmp = (a.row.last_run_at ?? '').localeCompare(b.row.last_run_at ?? '');
-          break;
-      }
-      return sortDirection === 'asc' ? cmp : -cmp;
-    });
+    return [...indexedTables].sort((a, b) =>
+      compareUsageRollups(
+        a.qualifiedName,
+        b.qualifiedName,
+        a.row,
+        b.row,
+        sortColumn,
+        sortDirection,
+      ),
+    );
   }, [breakdownMode, indexedTables, sortColumn, sortDirection]);
 
   const filteredTables = useMemo<readonly IndexedTableUsageRow[]>(() => {

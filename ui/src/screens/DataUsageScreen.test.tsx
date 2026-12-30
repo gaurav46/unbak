@@ -1487,4 +1487,170 @@ describe('DataUsageScreen', () => {
     expect(restoredRows.length).toBeGreaterThan(0);
     expect(restoredRows.length).toBeLessThan(40);
   });
+
+  it('sorts by read_mode and last_run with null timestamps across pipeline and table modes', async () => {
+    const user = userEvent.setup();
+    const summaryWithNullLastRun: UsageSummaryResponse = {
+      from: '2026-11-28T00:00:00Z',
+      to: '2026-12-28T00:00:00Z',
+      include_non_committed: false,
+      total_runs: 15,
+      rows_in: 12_450_000,
+      rows_out: 12_100_000,
+      bytes_written: 4_831_838_208,
+      pipelines: [
+        {
+          pipeline_id: 'pipe-streaming',
+          pipeline_name: 'stream-orders',
+          connection_id: 'conn-1',
+          sink_id: 'sink-1',
+          read_mode: 'streaming',
+          deleted: false,
+          run_count: 10,
+          rows_in: 8_450_000,
+          rows_out: 8_200_000,
+          bytes_written: 3_221_225_472,
+          last_run_at: '2026-12-28T02:00:00Z',
+        },
+        {
+          pipeline_id: null,
+          pipeline_name: 'columnstore-never-ran',
+          connection_id: null,
+          sink_id: null,
+          read_mode: 'columnstore',
+          deleted: true,
+          run_count: 0,
+          rows_in: 0,
+          rows_out: 0,
+          bytes_written: 0,
+          last_run_at: null,
+        },
+        {
+          pipeline_id: 'pipe-selective',
+          pipeline_name: 'selective-encounters',
+          connection_id: 'conn-1',
+          sink_id: 'sink-1',
+          read_mode: 'selective',
+          deleted: false,
+          run_count: 5,
+          rows_in: 4_000_000,
+          rows_out: 3_900_000,
+          bytes_written: 1_610_612_736,
+          last_run_at: '2026-12-20T01:00:00Z',
+        },
+      ],
+      tables: [
+        {
+          table_schema: 'public',
+          table_name: 'orders',
+          read_mode: 'streaming',
+          run_count: 10,
+          rows_in: 8_450_000,
+          rows_out: 8_200_000,
+          bytes_written: 3_221_225_472,
+          last_run_at: '2026-12-28T02:00:00Z',
+        },
+        {
+          table_schema: 'warehouse',
+          table_name: 'facts_empty',
+          read_mode: 'columnstore',
+          run_count: 0,
+          rows_in: 0,
+          rows_out: 0,
+          bytes_written: 0,
+          last_run_at: null,
+        },
+        {
+          table_schema: 'ehr',
+          table_name: 'encounters',
+          read_mode: 'selective',
+          run_count: 5,
+          rows_in: 4_000_000,
+          rows_out: 3_900_000,
+          bytes_written: 1_610_612_736,
+          last_run_at: '2026-12-20T01:00:00Z',
+        },
+      ],
+    };
+
+    server.use(
+      http.get(`${API_BASE}/usage/summary`, () => HttpResponse.json(summaryWithNullLastRun)),
+    );
+
+    renderStandaloneUsage({});
+
+    const tbody = await screen.findByTestId('usage-table-body');
+    const readModeBtn = screen.getByRole('button', { name: 'Read mode' });
+    const lastRunBtn = screen.getByRole('button', { name: 'Last run' });
+
+    const rowFirstCells = () =>
+      within(tbody)
+        .getAllByRole('row')
+        .map((row) => within(row).getAllByRole('cell')[0]!.textContent);
+
+    const rowLastCells = () =>
+      within(tbody)
+        .getAllByRole('row')
+        .map((row) => within(row).getAllByRole('cell')[6]!);
+
+    // Pipeline mode: sort by Read mode ascending -> columnstore, selective, streaming.
+    await user.click(readModeBtn);
+    expect(readModeBtn.closest('th')).toHaveAttribute('aria-sort', 'ascending');
+    expect(rowFirstCells()).toEqual([
+      'columnstore-never-ran(deleted)',
+      'selective-encounters',
+      'stream-orders',
+    ]);
+    expect(rowLastCells()[0]).toHaveTextContent('—');
+    expect(rowLastCells()[0]).not.toHaveAttribute('title');
+
+    // Pipeline mode: toggle Read mode descending -> streaming, selective, columnstore.
+    await user.click(readModeBtn);
+    expect(readModeBtn.closest('th')).toHaveAttribute('aria-sort', 'descending');
+    expect(rowFirstCells()).toEqual([
+      'stream-orders',
+      'selective-encounters',
+      'columnstore-never-ran(deleted)',
+    ]);
+
+    // Pipeline mode: sort by Last run descending -> newest, older, null last.
+    await user.click(lastRunBtn);
+    expect(lastRunBtn.closest('th')).toHaveAttribute('aria-sort', 'descending');
+    expect(rowFirstCells()).toEqual([
+      'stream-orders',
+      'selective-encounters',
+      'columnstore-never-ran(deleted)',
+    ]);
+
+    // Pipeline mode: toggle Last run ascending -> null first, older, newest.
+    await user.click(lastRunBtn);
+    expect(lastRunBtn.closest('th')).toHaveAttribute('aria-sort', 'ascending');
+    expect(rowFirstCells()).toEqual([
+      'columnstore-never-ran(deleted)',
+      'selective-encounters',
+      'stream-orders',
+    ]);
+
+    // Switch to Table mode: active Last run ascending sort carries over with null first.
+    await user.click(screen.getByTestId('usage-view-table'));
+    expect(lastRunBtn.closest('th')).toHaveAttribute('aria-sort', 'ascending');
+    expect(rowFirstCells()).toEqual(['warehouse.facts_empty', 'ehr.encounters', 'public.orders']);
+    expect(rowLastCells()[0]).toHaveTextContent('—');
+    expect(rowLastCells()[0]).not.toHaveAttribute('title');
+
+    // Table mode: toggle Last run descending -> newest, older, null last.
+    await user.click(lastRunBtn);
+    expect(lastRunBtn.closest('th')).toHaveAttribute('aria-sort', 'descending');
+    expect(rowFirstCells()).toEqual(['public.orders', 'ehr.encounters', 'warehouse.facts_empty']);
+
+    // Table mode: sort by Read mode ascending -> columnstore, selective, streaming.
+    await user.click(readModeBtn);
+    expect(readModeBtn.closest('th')).toHaveAttribute('aria-sort', 'ascending');
+    expect(rowFirstCells()).toEqual(['warehouse.facts_empty', 'ehr.encounters', 'public.orders']);
+
+    // Table mode: toggle Read mode descending -> streaming, selective, columnstore.
+    await user.click(readModeBtn);
+    expect(readModeBtn.closest('th')).toHaveAttribute('aria-sort', 'descending');
+    expect(rowFirstCells()).toEqual(['public.orders', 'ehr.encounters', 'warehouse.facts_empty']);
+  });
 });
