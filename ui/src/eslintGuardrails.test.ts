@@ -466,60 +466,85 @@ describe('ESLint live status and LoadingStatus guardrails', () => {
     );
   }
 
-  it('rejects conditionally mounted role="status" elements via && or ternary', async () => {
+  it('rejects conditionally mounted role="status" elements via &&, ternary, or .map()', async () => {
     const violations = await lintLiveRegionRules(`
-      export function BadConditionalStatus({ ready, msg }: { ready: boolean; msg: string | null }) {
+      export function BadConditionalStatus({
+        ready,
+        msg,
+        items,
+      }: {
+        ready: boolean;
+        msg: string | null;
+        items: string[];
+      }) {
         return (
           <div>
             {msg && <div role="status">{msg}</div>}
             {ready ? <p role="status">Ready</p> : <span role="status">Waiting</span>}
+            {items.map((item) => (
+              <div key={item}>
+                <p role="status">{item}</p>
+              </div>
+            ))}
           </div>
         );
       }
     `);
 
-    expect(violations).toHaveLength(3);
+    expect(violations).toHaveLength(4);
     for (const v of violations) {
       expect(v.message).toContain('role="status"');
       expect(v.message).toContain('LiveStatusRegion');
     }
+    expect(violations.some((v) => v.message.includes('.map()'))).toBe(true);
   });
 
-  it('rejects interactive buttons nested inside role="status"', async () => {
+  it('rejects interactive buttons nested inside role="status" or role="alert"', async () => {
     const violations = await lintLiveRegionRules(`
-      import { ActionButton, OutlinedButton } from './FormControls';
+      import { ActionButton, OutlinedButton, SoftDisabledButton } from './FormControls';
 
-      export function BadButtonsInStatus() {
+      export function BadButtonsInLiveRegions() {
         return (
-          <div role="status">
-            <span>Saved.</span>
-            <button type="button">Copy</button>
-            <div>
-              <OutlinedButton size="sm">Retry</OutlinedButton>
-              <ActionButton size="sm">Undo</ActionButton>
+          <div>
+            <div role="status">
+              <span>Saved.</span>
+              <button type="button">Copy</button>
+              <div>
+                <OutlinedButton size="sm">Retry</OutlinedButton>
+                <ActionButton size="sm">Undo</ActionButton>
+                <SoftDisabledButton type="button">Reset</SoftDisabledButton>
+              </div>
+            </div>
+            <div role="alert">
+              <span>Sync conflict.</span>
+              <button type="button">Dismiss</button>
+              <OutlinedButton size="sm">Details</OutlinedButton>
+              <ActionButton size="sm">Resolve</ActionButton>
+              <SoftDisabledButton type="button">Ignore</SoftDisabledButton>
             </div>
           </div>
         );
       }
     `);
 
-    expect(violations).toHaveLength(3);
-    for (const v of violations) {
-      expect(v.message).toContain('outside role="status"');
-    }
+    expect(violations).toHaveLength(8);
+    expect(violations.filter((v) => v.message.includes('outside role="status"'))).toHaveLength(4);
+    expect(violations.filter((v) => v.message.includes('outside role="alert"'))).toHaveLength(4);
   });
 
-  it('allows sibling buttons adjacent to a role="status" element inside a shared container', async () => {
+  it('allows sibling buttons adjacent to role="status" or role="alert" inside a shared container', async () => {
     const violations = await lintLiveRegionRules(`
-      import { ActionButton, OutlinedButton } from './FormControls';
+      import { ActionButton, OutlinedButton, SoftDisabledButton } from './FormControls';
 
       export function GoodSiblingLayout() {
         return (
           <section>
             <p role="status">Saved</p>
+            <p role="alert">Sync conflict</p>
             <button type="button">Close</button>
             <OutlinedButton size="sm">Retry</OutlinedButton>
             <ActionButton size="sm">Undo</ActionButton>
+            <SoftDisabledButton type="button">Reset</SoftDisabledButton>
           </section>
         );
       }

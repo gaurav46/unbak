@@ -4421,6 +4421,7 @@ function PolicyVersionEditor({
           bannerTestId="policy-inheritance-sync-conflicts"
           onDismiss={() => setSyncConflicts([])}
           returnFocusRef={syncWithParentButtonRef}
+          fallbackRef={policyHeadingRef}
           className="rounded-lg border-amber-300 px-3.5 py-2.5 text-xs font-semibold"
         >
           {syncConflicts.length > 0 ? (

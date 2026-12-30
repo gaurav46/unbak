@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { JsonColumnSchema, PathRuleParam } from '../api/types';
+import * as jsonDocumentPreview from '../lib/jsonDocumentPreview';
 import { JsonDocumentViewModal } from './JsonDocumentViewModal';
 
 const DISCOVERED_SCHEMA: JsonColumnSchema = {
@@ -252,6 +253,7 @@ describe('JsonDocumentViewModal', () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.useRealTimers();
   });
 
@@ -569,5 +571,67 @@ describe('JsonDocumentViewModal', () => {
     expect(applyBtn).not.toHaveAttribute('aria-disabled');
     fireEvent.click(applyBtn);
     expect(onApplyRules).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not recompile JSONPath rules or rebuild formatted preview nodes on selection, collapse, search, or filter updates', () => {
+    const compileSpy = vi.spyOn(jsonDocumentPreview, 'compileJsonPathRuleMatcher');
+    const previewSpy = vi.spyOn(jsonDocumentPreview, 'evaluateJsonMaskPreview');
+    const stringifySpy = vi.spyOn(JSON, 'stringify');
+
+    renderModal({
+      pathRules: [
+        { path: '$..email', action: 'fake' },
+        {
+          path: '$.patient.ssn',
+          action: 'redact',
+          transform_params: { mask_char: '*', keep_last: 4 },
+        },
+      ],
+    });
+    const dialog = screen.getByRole('dialog');
+
+    expect(compileSpy).toHaveBeenCalledTimes(1);
+    expect(previewSpy).toHaveBeenCalledTimes(1);
+    expect(stringifySpy).toHaveBeenCalled();
+
+    compileSpy.mockClear();
+    previewSpy.mockClear();
+    stringifySpy.mockClear();
+
+    // Selecting a leaf node does not recompile rules or rebuild formatted previews.
+    fireEvent.click(within(dialog).getByTestId('doc-tree-node-$.patient.email'));
+    expect(compileSpy).not.toHaveBeenCalled();
+    expect(previewSpy).not.toHaveBeenCalled();
+    expect(stringifySpy).not.toHaveBeenCalled();
+
+    // Toggling a collapsed branch does not recompile rules or rebuild formatted previews.
+    const patientContainerBtn = within(dialog).getByRole('button', { name: /patient/i });
+    fireEvent.click(patientContainerBtn);
+    fireEvent.click(patientContainerBtn);
+    expect(compileSpy).not.toHaveBeenCalled();
+    expect(previewSpy).not.toHaveBeenCalled();
+    expect(stringifySpy).not.toHaveBeenCalled();
+
+    // Typing in search or toggling field filters does not recompile rules or rebuild previews.
+    fireEvent.change(within(dialog).getByTestId('doc-view-field-search'), {
+      target: { value: 'email' },
+    });
+    fireEvent.click(within(dialog).getByTestId('doc-view-filter-masked'));
+    fireEvent.click(within(dialog).getByTestId('doc-view-filter-all'));
+    fireEvent.change(within(dialog).getByTestId('doc-view-field-search'), {
+      target: { value: '' },
+    });
+    expect(compileSpy).not.toHaveBeenCalled();
+    expect(previewSpy).not.toHaveBeenCalled();
+    expect(stringifySpy).not.toHaveBeenCalled();
+
+    // Editing a leaf transform rule DOES recompile rules and refresh the transformed preview.
+    fireEvent.click(within(dialog).getByTestId('doc-tree-node-$.visit.department'));
+    fireEvent.change(within(dialog).getByTestId('inspector-transform-select'), {
+      target: { value: 'null' },
+    });
+    expect(compileSpy).toHaveBeenCalledTimes(1);
+    expect(previewSpy).toHaveBeenCalledTimes(1);
+    expect(stringifySpy).toHaveBeenCalled();
   });
 });

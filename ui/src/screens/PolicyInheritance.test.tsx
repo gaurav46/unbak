@@ -321,6 +321,6 @@ describe('Parent-child policy inheritance UI', () => {
       expect(screen.queryByTestId('policy-inheritance-sync-conflicts')).not.toBeInTheDocument();
     });
     expect(document.activeElement).not.toBe(document.body);
-    expect(document.activeElement).toBe(document.getElementById('main-content'));
+    expect(screen.getByRole('heading', { name: 'Clinical QA Regional' })).toHaveFocus();
   });
 });
