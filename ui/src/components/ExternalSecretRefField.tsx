@@ -112,7 +112,7 @@ export function ExternalSecretRefField({
         error={error ?? localError ?? undefined}
       >
         {(controlProps) => (
-          <div className="mt-1 flex items-center gap-2">
+          <div className="mt-1 flex flex-wrap items-center gap-2 sm:flex-nowrap">
             <TextInput
               {...controlProps}
               type="text"
@@ -122,7 +122,7 @@ export function ExternalSecretRefField({
               value={value}
               onChange={(e) => handleInputChange(e.target.value)}
               placeholder={backendMeta.refPlaceholder}
-              className="w-full rounded-md px-2.5 py-1.5 text-xs font-mono"
+              className="w-full min-w-0 rounded-md px-2.5 py-1.5 text-xs font-mono"
             />
             <OutlinedButton
               type="button"
