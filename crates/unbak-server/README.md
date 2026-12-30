@@ -75,7 +75,7 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     exceeding the authenticated or per-user cap receive a `too_many_requests` error frame and close
     with RFC 6455 code `1013` (`WS_CLOSE_TRY_AGAIN_LATER`).
   - **Deny-by-default RBAC filtering, continuous re-validation & graceful shutdown:** `EventHub`
-    (`tokio::sync::broadcast`) filters all 57 event kinds per subscriber's effective permissions
+    (`tokio::sync::broadcast`) filters all 60 event kinds per subscriber's effective permissions
     (including `discovery_job_updated`, `probe_job_updated`, `schema_drift_detected`,
     `schema_drift_breaking`, `schema_drift_non_breaking`, `policy_updated`, `policy_archived`,
     `policy_restored`, `pipeline_updated`,

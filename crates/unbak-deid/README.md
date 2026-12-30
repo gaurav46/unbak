@@ -6,7 +6,7 @@ Arrow-native deterministic de-identification engine for unbak
 ## Purpose
 
 Implements `unbak_core::Transform` via [`DeidTransform`](src/transform.rs) operating directly on
-Arrow `RecordBatch`es with 19 de-identification techniques:
+Arrow `RecordBatch`es with 20 de-identification techniques:
 
 1. **Deterministic Tokenization** (`tokenize.rs`): domain-separated, `u32` big-endian
    length-prefixed `HMAC-SHA256` via `hmac_sha256_framed` / `FramedHmacPrefix` (`DOMAIN_TOKENIZE`
@@ -153,13 +153,19 @@ Arrow `RecordBatch`es with 19 de-identification techniques:
     sparse (clamping latitude to `[-90.0, 90.0]`, wrapping longitude into `[-180.0, 180.0]`, and
     returning `DeidError::GeoNoQualifyingCells` when zero cells qualify), using unkeyed CSPRNG or
     keyed `HMAC-SHA256` (`DOMAIN_GEO` / `DOMAIN_GEO_REF`, optionally seeded by `consistent_with`).
+20. **Random Boolean Generation** (`random_boolean.rs`): `random_boolean_array` emits data-free
+    boolean values (`true` with probability `percent_true / 100.0`, default `50.0`, clamping `0.0`
+    and `100.0` without floating-point drift) for Arrow `BooleanArray` columns and semi-structured
+    scalar leaves (honoring `preserve_nulls`), supporting both unkeyed counter-mode `HMAC-SHA256`
+    CSPRNG (`consistent == false`) and keyed deterministic `HMAC-SHA256` (`DOMAIN_RANDOM_BOOLEAN`
+    / `DOMAIN_RANDOM_BOOLEAN_REF`, optionally seeded by `consistent_with`).
 
 Also enforces compiled `RowRule::ExcludeWhen` row filtering, `RowRule::ConditionalColumn` per-row
 overrides, `consistent_with` / `consistency_key_column` reference-column seeding across
 `character_scramble`, `date_shift`, `fake`, `noise`, `categorical`, `custom_categorical`,
-`random_number`, `random_timestamp`, `continuous`, `event_timestamps`, and `geo`, cross-table sum
-aggregate injection (`AGGREGATE_INJECTED_METADATA_KEY`), and automatic dropping of hidden helper
-columns (`CompiledTablePlan::hidden_columns`).
+`random_number`, `random_boolean`, `random_timestamp`, `continuous`, `event_timestamps`, and `geo`,
+cross-table sum aggregate injection (`AGGREGATE_INJECTED_METADATA_KEY`), and automatic dropping of
+hidden helper columns (`CompiledTablePlan::hidden_columns`).
 
 ## Feature Gates
 
@@ -167,8 +173,9 @@ columns (`CompiledTablePlan::hidden_columns`).
   re-exports in `src/lib.rs` (`character_scramble_str`, `compute_entity_day_offset`,
   `compute_entity_day_offset_opt`, `is_age_over_89`, `safe_harbor_over_89_bucket_day`,
   `extract_entity_keys`, `generate_fake`, `generate_fake_opt`, `generalize_zip3_safe_harbor`,
-  `evaluate_template_array`, and `tokenize_str`) for integration tests and benchmarks without
-  exposing them in default production builds.
+  `evaluate_template_array`, and `tokenize_str`) plus `GeoProfile::qualifying_cell_count`
+  (`src/geo.rs`) for integration tests and benchmarks without exposing them in default production
+  builds.
 
 ## Invariants
 

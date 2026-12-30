@@ -20,7 +20,7 @@ for unbak ([ADR 0006](../../docs/adr/0006-deny-by-default.md),
   `ColumnRule::FindAndReplace`, `ColumnRule::Noise`, `ColumnRule::Constant`,
   `ColumnRule::Categorical { partition_by, max_partitions, differential_privacy, dp_epsilon, dp_min_category_count, .. }`,
   `ColumnRule::CustomCategorical`, `ColumnRule::SequentialInteger`, `ColumnRule::RandomNumber`,
-  `ColumnRule::RandomTimestamp`, `ColumnRule::Continuous { partition_by, max_partitions, link_group, differential_privacy, epsilon, min_partition_size, .. }`,
+  `ColumnRule::RandomBoolean`, `ColumnRule::RandomTimestamp`, `ColumnRule::Continuous { partition_by, max_partitions, link_group, differential_privacy, epsilon, min_partition_size, .. }`,
   `ColumnRule::Template`, `ColumnRule::Algebraic` (`AlgebraicNullPolicy`,
   `DivisionByZeroBehavior`), `ColumnRule::CrossTableSum` (`EmptyGroupFallback`),
   `ColumnRule::EventTimestamps`, and `ColumnRule::Geo` (`GeoRole`), `NullReferenceBehavior`, `PathMaskRule`, `ParseErrorFallback`,
@@ -121,9 +121,10 @@ for unbak ([ADR 0006](../../docs/adr/0006-deny-by-default.md),
   `validate_lower_env_regex_mask_rule`) enforces the same posture on `on_no_match`
   (`NoMatchFallback::Keep` forbidden on `PhiDirect`/`FreeTextPossiblePhi`/`Secret`, and
   `NoMatchFallback::Redact` additionally forbidden on `Secret`) and on each capture-group leaf rule
-  inside `RegexMaskRule::group_rules`. Data-free numeric and temporal generators
-  (`ColumnRule::SequentialInteger`, `ColumnRule::RandomNumber`, and `ColumnRule::RandomTimestamp`)
-  are permitted on sensitive `lower-env` columns because source cell values are discarded; note that
+  inside `RegexMaskRule::group_rules`. Data-free numeric, boolean, and temporal generators
+  (`ColumnRule::SequentialInteger`, `ColumnRule::RandomNumber`, `ColumnRule::RandomBoolean`, and
+  `ColumnRule::RandomTimestamp`) are permitted on sensitive `lower-env` columns because source cell
+  values are discarded; note that
   `ColumnRule::SequentialInteger` preserves source row order (and `preserve_nulls: true` preserves
   the nullness pattern) and is scoped per partition (not globally unique across multi-partition
   runs or retries under ADR 0010 until coordinator range leasing is implemented).
