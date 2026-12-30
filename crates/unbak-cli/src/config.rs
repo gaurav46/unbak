@@ -31,6 +31,8 @@ pub struct RemoteContextEnv {
     pub config_path: Option<PathBuf>,
     /// Value of `HOME` (used to resolve `~/.config/unbak/config.json`), if set.
     pub home_dir: Option<PathBuf>,
+    /// Value of `UNBAK_ALLOW_INSECURE_HTTP`, if truthy (`1` or `true`).
+    pub allow_insecure_http: bool,
 }
 
 impl fmt::Debug for RemoteContextEnv {
@@ -41,6 +43,7 @@ impl fmt::Debug for RemoteContextEnv {
             .field("profile", &self.profile)
             .field("config_path", &self.config_path)
             .field("home_dir", &self.home_dir)
+            .field("allow_insecure_http", &self.allow_insecure_http)
             .finish()
     }
 }
@@ -54,6 +57,8 @@ pub struct RemoteOverrides {
     pub profile: Option<String>,
     /// Explicit `--config` file path override.
     pub config_path: Option<PathBuf>,
+    /// Explicit `--allow-insecure-http` opt-in for non-loopback plain `http://`.
+    pub allow_insecure_http: bool,
 }
 
 /// Stored configuration for a single named CLI profile.
@@ -123,6 +128,8 @@ pub struct ResolvedRemoteContext {
     pub token: Option<Sensitive<String>>,
     /// Source of the bearer token (`"env"`, `"profile"`, or `"none"`).
     pub token_source: &'static str,
+    /// Whether non-loopback plain `http://` endpoints are explicitly permitted.
+    pub allow_insecure_http: bool,
 }
 
 impl fmt::Debug for ResolvedRemoteContext {
@@ -133,6 +140,7 @@ impl fmt::Debug for ResolvedRemoteContext {
             .field("server_url", &self.server_url)
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
             .field("token_source", &self.token_source)
+            .field("allow_insecure_http", &self.allow_insecure_http)
             .finish()
     }
 }
@@ -282,17 +290,64 @@ pub fn resolve_remote_context(
         server_url,
         token,
         token_source,
+        allow_insecure_http: overrides.allow_insecure_http || env.allow_insecure_http,
     })
 }
 
-/// Normalize and validate an `unbak-server` base URL (`http://` or `https://`).
-pub fn normalize_server_url(raw: &str) -> anyhow::Result<String> {
-    let trimmed = raw.trim().trim_end_matches('/');
-    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
-        bail!("invalid server URL `{trimmed}`: expected `http://` or `https://` scheme");
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
     }
-    if trimmed.contains('?') || trimmed.contains('#') {
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    unbracketed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Reports whether `raw` is a plain `http://` URL targeting a non-loopback host.
+#[must_use]
+pub fn is_non_loopback_http(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    parsed.host_str().is_some_and(|h| !is_loopback_host(h))
+}
+
+/// Normalize and validate an `unbak-server` base URL (`https://`, or `http://` on loopback).
+pub fn normalize_server_url(raw: &str) -> anyhow::Result<String> {
+    normalize_server_url_with_options(raw, false)
+}
+
+/// Normalize and validate an `unbak-server` base URL, optionally permitting non-loopback `http://`.
+pub fn normalize_server_url_with_options(
+    raw: &str,
+    allow_insecure_http: bool,
+) -> anyhow::Result<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| {
+        anyhow::anyhow!("invalid server URL `{trimmed}`: expected `http://` or `https://` URL")
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        bail!("invalid server URL `{trimmed}`: expected `http://` or `https://` scheme with host");
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
         bail!("invalid server URL `{trimmed}`: query strings and fragments are not allowed");
+    }
+    if parsed.scheme() == "http"
+        && parsed.host_str().is_some_and(|h| !is_loopback_host(h))
+        && !allow_insecure_http
+    {
+        bail!(
+            "refusing plain http:// server URL `{trimmed}` for non-loopback host: use https:// or explicitly pass `--allow-insecure-http` (or `UNBAK_ALLOW_INSECURE_HTTP=1`)"
+        );
     }
     Ok(trimmed.to_owned())
 }
@@ -332,5 +387,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         assert_eq!(dir_mode, 0o700);
         assert_eq!(file_mode, 0o600);
+    }
+
+    #[test]
+    fn normalize_server_url_allows_https_and_loopback_http() {
+        assert_eq!(
+            normalize_server_url("https://unbak.example.com/").expect("https"),
+            "https://unbak.example.com"
+        );
+        assert_eq!(
+            normalize_server_url("http://127.0.0.1:8080/").expect("127.0.0.1"),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            normalize_server_url("http://localhost:8080").expect("localhost"),
+            "http://localhost:8080"
+        );
+        assert_eq!(
+            normalize_server_url("http://[::1]:8080").expect("ipv6 loopback"),
+            "http://[::1]:8080"
+        );
+        assert!(!is_non_loopback_http("http://127.0.0.1:8080"));
+        assert!(!is_non_loopback_http("https://unbak.internal:8080"));
+    }
+
+    #[test]
+    fn normalize_server_url_rejects_non_loopback_plain_http_by_default() {
+        for url in ["http://unbak.internal:8080", "http://10.0.0.5:8080"] {
+            assert!(is_non_loopback_http(url));
+            let err = normalize_server_url(url).expect_err("must reject non-loopback plain http");
+            assert!(err.to_string().contains("--allow-insecure-http"));
+            assert_eq!(
+                normalize_server_url_with_options(url, true).expect("opt-in allow"),
+                url
+            );
+        }
     }
 }

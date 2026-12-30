@@ -203,6 +203,7 @@ async fn remote_cli_auth_tokens_crud_and_runs_against_live_server() {
         profile: None,
         config_path: Some(tmp.join("unused.json")),
         home_dir: None,
+        allow_insecure_http: false,
     };
 
     // 4. Keys CRUD

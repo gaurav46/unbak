@@ -26,8 +26,9 @@ use uuid::Uuid;
 use crate::CliOutput;
 use crate::client::UnbakClient;
 use crate::config::{
-    CliProfile, RemoteContextEnv, RemoteOverrides, ResolvedRemoteContext, load_config,
-    normalize_server_url, resolve_remote_context, save_config, write_secret_file,
+    CliProfile, RemoteContextEnv, RemoteOverrides, ResolvedRemoteContext, is_non_loopback_http,
+    load_config, normalize_server_url_with_options, resolve_remote_context, save_config,
+    write_secret_file,
 };
 
 // ---------------- Auth ----------------
@@ -542,6 +543,14 @@ pub enum SystemCommand {
 
 // ---------------- Helpers ----------------
 
+fn warn_if_insecure_http(server_url: &str, allow_insecure_http: bool) {
+    if allow_insecure_http && is_non_loopback_http(server_url) {
+        eprintln!(
+            "warning: using plain http:// for non-loopback server URL `{server_url}`; credentials and API tokens will be sent unencrypted"
+        );
+    }
+}
+
 fn build_client(ctx: &ResolvedRemoteContext, require_token: bool) -> anyhow::Result<UnbakClient> {
     let server_url = ctx.server_url.as_deref().ok_or_else(|| {
         anyhow::anyhow!(
@@ -555,12 +564,15 @@ fn build_client(ctx: &ResolvedRemoteContext, require_token: bool) -> anyhow::Res
             ctx.profile_name
         );
     }
-    UnbakClient::new(
+    let client = UnbakClient::new_with_options(
         server_url,
         ctx.token
             .as_ref()
             .map(|t| Sensitive::new(t.expose_secret().clone())),
-    )
+        ctx.allow_insecure_http,
+    )?;
+    warn_if_insecure_http(client.base_url(), ctx.allow_insecure_http);
+    Ok(client)
 }
 
 fn read_password(args: &AuthLoginArgs) -> anyhow::Result<Sensitive<String>> {
@@ -643,9 +655,11 @@ pub async fn run_auth(
                     "missing server URL: pass `--server <url>` or set `UNBAK_SERVER_URL`"
                 )
             })?;
-            let normalized = normalize_server_url(server_url)?;
+            let normalized =
+                normalize_server_url_with_options(server_url, ctx.allow_insecure_http)?;
             let password = read_password(&login_args)?;
-            let client = UnbakClient::new(&normalized, None)?;
+            let client = UnbakClient::new_with_options(&normalized, None, ctx.allow_insecure_http)?;
+            warn_if_insecure_http(client.base_url(), ctx.allow_insecure_http);
             let resp = client
                 .login(&LoginRequest {
                     username: login_args.username.clone(),

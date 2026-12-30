@@ -44,3 +44,5 @@ Remote control-plane commands (aligned with `docs/api/openapi.json`; configure v
 - `--json` outputs a versioned JSON envelope (`schema_version = "1"`) suitable for machine parsing
   by host orchestrators.
 - Never prints or logs sensitive row values, passwords, tokens, or key material.
+- Refuses HTTP redirects and non-loopback plain `http://` server URLs by default (pass
+  `--allow-insecure-http` or `UNBAK_ALLOW_INSECURE_HTTP=1` to opt in with a stderr warning).

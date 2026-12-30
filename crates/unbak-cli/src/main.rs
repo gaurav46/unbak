@@ -21,6 +21,12 @@ fn env_path(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+fn env_bool(name: &str) -> bool {
+    env_string(name).is_some_and(|v| {
+        v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+    })
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
@@ -31,6 +37,7 @@ async fn main() -> anyhow::Result<()> {
         profile: env_string("UNBAK_PROFILE"),
         config_path: env_path("UNBAK_CONFIG"),
         home_dir: env_path("HOME"),
+        allow_insecure_http: env_bool("UNBAK_ALLOW_INSECURE_HTTP"),
     };
     let output = execute_with_env(cli, env).await?;
     if emit_json {

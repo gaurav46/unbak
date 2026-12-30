@@ -70,7 +70,19 @@ func (r *KeyRefResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				Computed: true,
 			},
 			"external_ref": schema.StringAttribute{
-				Optional: true,
+				Description: "External secret reference pointer (required for external storage backends; clearing requires replacing the key reference).",
+				Optional:    true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.RequiresReplaceIf(
+						func(_ context.Context, req planmodifier.StringRequest, resp *stringplanmodifier.RequiresReplaceIfFuncResponse) {
+							if !req.StateValue.IsNull() && req.PlanValue.IsNull() {
+								resp.RequiresReplace = true
+							}
+						},
+						"Clearing external_ref requires replacing the key reference.",
+						"Clearing external_ref requires replacing the key reference.",
+					),
+				},
 			},
 			"ciphertext_hex": schema.StringAttribute{
 				Description: "Write-only hex-encoded ciphertext material (never returned by the server and never stored in terraform.tfstate; requires Terraform 1.11+).",

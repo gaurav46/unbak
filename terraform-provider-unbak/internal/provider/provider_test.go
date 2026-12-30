@@ -737,6 +737,59 @@ func TestPatchClearsOptionalFieldsAndKeyRefWriteOnly(t *testing.T) {
 	if gotCipher != "deadbeef" || gotDek != "cafebabe" {
 		t.Fatalf("expected server to receive write-only ciphertext_hex & wrapped_dek_hex, got %v / %v", gotCipher, gotDek)
 	}
+
+	// Verify unbak_key_ref.external_ref updates in place when changed, but forces replacement when cleared.
+	extPriorState := makeDynamicValue(t, keyObjType, map[string]tftypes.Value{
+		"id":              tftypes.NewValue(tftypes.String, "88888888-8888-8888-8888-888888888888"),
+		"name":            tftypes.NewValue(tftypes.String, "ext-key"),
+		"purpose":         tftypes.NewValue(tftypes.String, "connection_credential"),
+		"kek_id":          tftypes.NewValue(tftypes.String, "external"),
+		"storage_backend": tftypes.NewValue(tftypes.String, "hashicorp_vault"),
+		"external_ref":    tftypes.NewValue(tftypes.String, "secret/data/v1"),
+		"update_reason":   tftypes.NewValue(tftypes.String, "Updated via Terraform"),
+		"algorithm":       tftypes.NewValue(tftypes.String, "EXTERNAL"),
+		"version":         tftypes.NewValue(tftypes.Number, big.NewFloat(1)),
+		"created_at":      tftypes.NewValue(tftypes.String, "2026-01-01T00:00:00Z"),
+	})
+	extChangedCfg := makeDynamicValue(t, keyObjType, map[string]tftypes.Value{
+		"name":            tftypes.NewValue(tftypes.String, "ext-key"),
+		"purpose":         tftypes.NewValue(tftypes.String, "connection_credential"),
+		"storage_backend": tftypes.NewValue(tftypes.String, "hashicorp_vault"),
+		"external_ref":    tftypes.NewValue(tftypes.String, "secret/data/v2"),
+	})
+	extChangedPlan, err := srv.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{
+		TypeName:         "unbak_key_ref",
+		PriorState:       extPriorState,
+		ProposedNewState: extChangedCfg,
+		Config:           extChangedCfg,
+	})
+	if err != nil {
+		t.Fatalf("PlanResourceChange(key_ref update external_ref) failed: %v", err)
+	}
+	assertNoDiagErrors(t, "PlanResourceChange(key_ref update external_ref)", extChangedPlan.Diagnostics)
+	if len(extChangedPlan.RequiresReplace) != 0 {
+		t.Fatalf("expected updating external_ref in place without replacement, got RequiresReplace=%v", extChangedPlan.RequiresReplace)
+	}
+
+	extClearedCfg := makeDynamicValue(t, keyObjType, map[string]tftypes.Value{
+		"name":            tftypes.NewValue(tftypes.String, "ext-key"),
+		"purpose":         tftypes.NewValue(tftypes.String, "connection_credential"),
+		"storage_backend": tftypes.NewValue(tftypes.String, "hashicorp_vault"),
+		"external_ref":    tftypes.NewValue(tftypes.String, nil),
+	})
+	extClearedPlan, err := srv.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{
+		TypeName:         "unbak_key_ref",
+		PriorState:       extPriorState,
+		ProposedNewState: extClearedCfg,
+		Config:           extClearedCfg,
+	})
+	if err != nil {
+		t.Fatalf("PlanResourceChange(key_ref clear external_ref) failed: %v", err)
+	}
+	assertNoDiagErrors(t, "PlanResourceChange(key_ref clear external_ref)", extClearedPlan.Diagnostics)
+	if len(extClearedPlan.RequiresReplace) == 0 {
+		t.Fatalf("expected RequiresReplace when clearing unbak_key_ref.external_ref")
+	}
 }
 
 // TestAccLiveUnbakServer exercises all 7 resources, all 7 data sources, import,

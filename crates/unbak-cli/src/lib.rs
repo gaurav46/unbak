@@ -66,6 +66,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub config: Option<PathBuf>,
 
+    /// Permit plain `http://` requests to non-loopback hosts (falls back to `UNBAK_ALLOW_INSECURE_HTTP=1`).
+    #[arg(long, global = true, default_value_t = false)]
+    pub allow_insecure_http: bool,
+
     /// Subcommand to execute.
     #[command(subcommand)]
     pub command: Command,
@@ -243,6 +247,7 @@ pub async fn execute_with_env(cli: Cli, env: RemoteContextEnv) -> anyhow::Result
         server_url: cli.server,
         profile: cli.profile,
         config_path: cli.config,
+        allow_insecure_http: cli.allow_insecure_http,
     };
     match cli.command {
         Command::Catalog(args) => run_catalog(args),

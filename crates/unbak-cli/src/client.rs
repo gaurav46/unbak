@@ -24,7 +24,7 @@ use unbak_server::models::{
 };
 use uuid::Uuid;
 
-use crate::config::normalize_server_url;
+use crate::config::normalize_server_url_with_options;
 
 /// Default HTTP request timeout for remote CLI operations.
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -58,10 +58,23 @@ struct ApiErrorBody {
 
 impl UnbakClient {
     /// Construct a new typed client targeting `base_url` with an optional bearer token.
+    ///
+    /// Refuses non-loopback plain `http://` URLs and disables HTTP redirects so bearer
+    /// credentials cannot be sent in cleartext or forwarded to another host.
     pub fn new(base_url: &str, token: Option<Sensitive<String>>) -> anyhow::Result<Self> {
-        let normalized = normalize_server_url(base_url)?;
+        Self::new_with_options(base_url, token, false)
+    }
+
+    /// Construct a new typed client with explicit transport security options.
+    pub fn new_with_options(
+        base_url: &str,
+        token: Option<Sensitive<String>>,
+        allow_insecure_http: bool,
+    ) -> anyhow::Result<Self> {
+        let normalized = normalize_server_url_with_options(base_url, allow_insecure_http)?;
         let http = reqwest::Client::builder()
             .timeout(DEFAULT_REQUEST_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("unbak-cli/", env!("CARGO_PKG_VERSION")))
             .build()
             .context("failed to build HTTP client")?;
@@ -103,6 +116,12 @@ impl UnbakClient {
             )
         })?;
         let status = resp.status();
+        if status.is_redirection() {
+            anyhow::bail!(
+                "HTTP redirects are not permitted for unbak API requests ({method} {path}, HTTP {})",
+                status.as_u16()
+            );
+        }
         let bytes = resp.bytes().await.map_err(|err| {
             anyhow::anyhow!(
                 "failed to read HTTP response ({method} {path}): {}",
@@ -130,6 +149,12 @@ impl UnbakClient {
             )
         })?;
         let status = resp.status();
+        if status.is_redirection() {
+            anyhow::bail!(
+                "HTTP redirects are not permitted for unbak API requests ({method} {path}, HTTP {})",
+                status.as_u16()
+            );
+        }
         if !status.is_success() {
             let bytes = resp.bytes().await.unwrap_or_default();
             return Err(format_api_error(method, path, status, &bytes));
@@ -512,5 +537,45 @@ mod tests {
         assert!(!snippet.contains('\n'));
         assert!(snippet.ends_with("..."));
         assert!(snippet.chars().count() <= 203);
+    }
+
+    #[test]
+    fn client_rejects_non_loopback_plain_http_by_default() {
+        let err = UnbakClient::new("http://unbak.internal:8080", None)
+            .expect_err("must reject non-loopback plain http");
+        assert!(err.to_string().contains("--allow-insecure-http"));
+        assert!(UnbakClient::new_with_options("http://unbak.internal:8080", None, true).is_ok());
+    }
+
+    #[tokio::test]
+    async fn client_refuses_http_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let addr = listener.local_addr().expect("local_addr");
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let response = b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = sock.write_all(response).await;
+        });
+
+        let client = UnbakClient::new(
+            &format!("http://{addr}"),
+            Some(Sensitive::new("unbak_pqt_test".to_owned())),
+        )
+        .expect("build client");
+        let err = client
+            .get_system_status()
+            .await
+            .expect_err("must refuse 302 redirect");
+        assert!(
+            err.to_string().contains("redirects are not permitted"),
+            "unexpected error: {err}"
+        );
+        server.await.expect("server task");
     }
 }
