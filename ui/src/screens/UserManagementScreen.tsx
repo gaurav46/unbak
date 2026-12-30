@@ -1,18 +1,42 @@
 import { useMemo, useState } from 'react';
 import { usePermissions } from '../api/hooks';
+import { LazyInlineSection } from '../components/LazyInlineSection';
 import { LoadingStatus } from '../components/LiveStatusRegion';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { Tabs, type TabItem } from '../components/Tabs';
 import { useCurrentUser, useSession } from '../context/SessionContext';
 import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
+import { lazyWithRetry } from '../lib/lazyWithRetry';
 import type { AccessTab } from '../lib/router';
-import { ApplicationsTab } from './user-management/ApplicationsTab';
-import { GroupsTab } from './user-management/GroupsTab';
 import { OidcStatusCard } from './user-management/OidcStatusCard';
-import { RolesTab } from './user-management/RolesTab';
-import { ScimProvisioningTab } from './user-management/ScimProvisioningTab';
 import { UsersTab } from './user-management/UsersTab';
+
+const GroupsTab = lazyWithRetry(
+  () => import('./user-management/GroupsTab').then((m) => ({ default: m.GroupsTab })),
+  { id: 'user-management-groups-tab' },
+);
+
+const RolesTab = lazyWithRetry(
+  () => import('./user-management/RolesTab').then((m) => ({ default: m.RolesTab })),
+  { id: 'user-management-roles-tab' },
+);
+
+const ApplicationsTab = lazyWithRetry(
+  () =>
+    import('./user-management/ApplicationsTab').then((m) => ({
+      default: m.ApplicationsTab,
+    })),
+  { id: 'user-management-applications-tab' },
+);
+
+const ScimProvisioningTab = lazyWithRetry(
+  () =>
+    import('./user-management/ScimProvisioningTab').then((m) => ({
+      default: m.ScimProvisioningTab,
+    })),
+  { id: 'user-management-scim-tab' },
+);
 
 export interface UserManagementScreenProps {
   selectedTab?: AccessTab | null;
@@ -142,38 +166,64 @@ export function UserManagementScreen({
                 }
                 if (tabId === 'groups' && (canManageUsers || canManageRoles)) {
                   return (
-                    <GroupsTab
-                      currentUserId={currentUser.id}
-                      canManageUsers={canManageUsers}
-                      canManageRoles={canManageRoles}
-                      selectedGroupId={selectedGroupId}
-                      onSelectGroup={onSelectGroup}
-                      onRegisterDirtyGuard={onRegisterDirtyGuard}
-                      onRequestNavigation={onRequestNavigation}
-                    />
+                    <LazyInlineSection
+                      loader={GroupsTab}
+                      title="Unable to load Groups tab."
+                      loadingLabel="Loading groups…"
+                    >
+                      <GroupsTab
+                        currentUserId={currentUser.id}
+                        canManageUsers={canManageUsers}
+                        canManageRoles={canManageRoles}
+                        selectedGroupId={selectedGroupId}
+                        onSelectGroup={onSelectGroup}
+                        onRegisterDirtyGuard={onRegisterDirtyGuard}
+                        onRequestNavigation={onRequestNavigation}
+                      />
+                    </LazyInlineSection>
                   );
                 }
                 if (tabId === 'roles' && canManageRoles) {
                   return (
-                    <RolesTab
-                      permissions={permissions}
-                      selectedRoleId={selectedRoleId}
-                      onSelectRole={onSelectRole}
-                      onRegisterDirtyGuard={onRegisterDirtyGuard}
-                      onRequestNavigation={onRequestNavigation}
-                    />
+                    <LazyInlineSection
+                      loader={RolesTab}
+                      title="Unable to load Roles & Permissions tab."
+                      loadingLabel="Loading roles and permissions…"
+                    >
+                      <RolesTab
+                        permissions={permissions}
+                        selectedRoleId={selectedRoleId}
+                        onSelectRole={onSelectRole}
+                        onRegisterDirtyGuard={onRegisterDirtyGuard}
+                        onRequestNavigation={onRequestNavigation}
+                      />
+                    </LazyInlineSection>
                   );
                 }
                 if (tabId === 'applications' && canManageUsers) {
                   return (
-                    <ApplicationsTab
-                      callerPermissions={currentUser.permissions}
-                      permissions={permissions}
-                    />
+                    <LazyInlineSection
+                      loader={ApplicationsTab}
+                      title="Unable to load Applications tab."
+                      loadingLabel="Loading applications…"
+                    >
+                      <ApplicationsTab
+                        callerPermissions={currentUser.permissions}
+                        permissions={permissions}
+                      />
+                    </LazyInlineSection>
                   );
                 }
                 if (tabId === 'scim' && canManageUsers) {
-                  return <ScimProvisioningTab />;
+                  return (
+                    <LazyInlineSection
+                      loader={ScimProvisioningTab}
+                      title="Unable to load SCIM Provisioning tab."
+                      loadingLabel="Loading SCIM provisioning…"
+                    >
+                      <ScimProvisioningTab />
+                    </LazyInlineSection>
+                  );
                 }
                 return null;
               }}
