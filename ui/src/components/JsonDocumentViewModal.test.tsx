@@ -1,5 +1,5 @@
-import { fireEvent, render, screen, within } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { JsonColumnSchema, PathRuleParam } from '../api/types';
 import { JsonDocumentViewModal } from './JsonDocumentViewModal';
 
@@ -230,5 +230,183 @@ describe('JsonDocumentViewModal', () => {
     fireEvent.keyDown(singleTab, { key: 'ArrowLeft' });
     expect(hybridTab).toHaveAttribute('aria-selected', 'true');
     expect(tabPanel.getAttribute('aria-labelledby')).toBe(hybridTab.id);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('exposes aria-expanded and conditional aria-controls on Hybrid and Single tree containers', () => {
+    renderModal();
+    const dialog = screen.getByRole('dialog');
+
+    const hybridPatientBtn = within(dialog).getByRole('button', { name: /patient/i });
+    expect(hybridPatientBtn).toHaveAttribute('aria-expanded', 'true');
+    const hybridControlsId = hybridPatientBtn.getAttribute('aria-controls');
+    expect(hybridControlsId).toBeTruthy();
+    expect(document.getElementById(hybridControlsId!)).toBeInTheDocument();
+
+    fireEvent.click(hybridPatientBtn);
+    expect(hybridPatientBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(hybridPatientBtn).not.toHaveAttribute('aria-controls');
+    expect(within(dialog).queryByTestId('doc-tree-node-$.patient.ssn')).not.toBeInTheDocument();
+
+    fireEvent.click(hybridPatientBtn);
+    expect(hybridPatientBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(hybridPatientBtn).toHaveAttribute('aria-controls', hybridControlsId);
+    expect(within(dialog).getByTestId('doc-tree-node-$.patient.ssn')).toBeInTheDocument();
+
+    // Switch to Single view and verify container disclosure state
+    fireEvent.click(within(dialog).getByTestId('doc-view-tab-single'));
+    const singleVisitBtn = within(dialog).getByRole('button', { name: /visit/i });
+    expect(singleVisitBtn).toHaveAttribute('aria-expanded', 'true');
+    const singleControlsId = singleVisitBtn.getAttribute('aria-controls');
+    expect(singleControlsId).toBeTruthy();
+    expect(document.getElementById(singleControlsId!)).toBeInTheDocument();
+
+    fireEvent.click(singleVisitBtn);
+    expect(singleVisitBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(singleVisitBtn).not.toHaveAttribute('aria-controls');
+    expect(
+      within(dialog).queryByTestId('single-tree-node-$.visit.department'),
+    ).not.toBeInTheDocument();
+  });
+
+  it('exposes aria-pressed on field filter buttons and aria-current on selected leaf and manual rule buttons', () => {
+    renderModal({
+      pathRules: [
+        {
+          path: '$.patient.ssn',
+          action: 'redact',
+          transform_params: { mask_char: '*', keep_last: 4 },
+        },
+        {
+          path: '$.custom.note',
+          action: 'fake',
+        },
+      ],
+    });
+    const dialog = screen.getByRole('dialog');
+
+    const allBtn = within(dialog).getByTestId('doc-view-filter-all');
+    const maskedBtn = within(dialog).getByTestId('doc-view-filter-masked');
+    const sensitiveBtn = within(dialog).getByTestId('doc-view-filter-sensitive');
+    expect(allBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(maskedBtn).toHaveAttribute('aria-pressed', 'false');
+    expect(sensitiveBtn).toHaveAttribute('aria-pressed', 'false');
+
+    fireEvent.click(maskedBtn);
+    expect(allBtn).toHaveAttribute('aria-pressed', 'false');
+    expect(maskedBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(sensitiveBtn).toHaveAttribute('aria-pressed', 'false');
+
+    fireEvent.click(allBtn);
+    expect(allBtn).toHaveAttribute('aria-pressed', 'true');
+
+    // Initial selection is $.patient.ssn
+    const ssnLeaf = within(dialog).getByTestId('doc-tree-node-$.patient.ssn');
+    const emailLeaf = within(dialog).getByTestId('doc-tree-node-$.patient.email');
+    const manualRuleBtn = within(dialog).getByTestId('doc-manual-rule-1');
+    expect(ssnLeaf).toHaveAttribute('aria-current', 'true');
+    expect(emailLeaf).not.toHaveAttribute('aria-current');
+    expect(manualRuleBtn).not.toHaveAttribute('aria-current');
+
+    fireEvent.click(emailLeaf);
+    expect(emailLeaf).toHaveAttribute('aria-current', 'true');
+    expect(ssnLeaf).not.toHaveAttribute('aria-current');
+
+    // Select manual JSONPath rule
+    fireEvent.click(manualRuleBtn);
+    expect(manualRuleBtn).toHaveAttribute('aria-current', 'true');
+    expect(emailLeaf).not.toHaveAttribute('aria-current');
+
+    // Switch to Single view and select a leaf node
+    fireEvent.click(within(dialog).getByTestId('doc-view-tab-single'));
+    const singleDeptLeaf = within(dialog).getByTestId('single-tree-node-$.visit.department');
+    expect(singleDeptLeaf).not.toHaveAttribute('aria-current');
+    fireEvent.click(singleDeptLeaf);
+    expect(singleDeptLeaf).toHaveAttribute('aria-current', 'true');
+    expect(manualRuleBtn).not.toHaveAttribute('aria-current');
+  });
+
+  it('announces filter counts and zero-match empty states via persistent LiveStatusRegion without speaking on mount', () => {
+    vi.useFakeTimers();
+    renderModal();
+    const dialog = screen.getByRole('dialog');
+
+    const liveStatus = within(dialog).getByRole('status');
+    expect(liveStatus).toHaveAttribute('aria-live', 'polite');
+    expect(liveStatus).toHaveAttribute('aria-atomic', 'true');
+    expect(liveStatus).toHaveTextContent('');
+
+    // Filter button clicks announce matching counts immediately
+    fireEvent.click(within(dialog).getByTestId('doc-view-filter-masked'));
+    expect(liveStatus).toHaveTextContent('1 matching field.');
+
+    fireEvent.click(within(dialog).getByTestId('doc-view-filter-sensitive'));
+    expect(liveStatus).toHaveTextContent('2 matching fields.');
+
+    // Rapid search typing is debounced before announcing
+    const searchInput = within(dialog).getByTestId('doc-view-field-search');
+    fireEvent.change(searchInput, { target: { value: 'z' } });
+    fireEvent.change(searchInput, { target: { value: 'zzz' } });
+    expect(liveStatus).toHaveTextContent('2 matching fields.');
+
+    act(() => {
+      vi.advanceTimersByTime(250);
+    });
+    expect(liveStatus).toHaveTextContent('0 matching fields.');
+    expect(within(dialog).getByTestId('doc-view-empty-filter')).toHaveTextContent(
+      'No JSON fields match the current filter.',
+    );
+
+    // Repeated zero-match search still updates the status text so screen readers re-announce
+    const firstZeroText = liveStatus.textContent;
+    fireEvent.change(searchInput, { target: { value: 'zzzz' } });
+    act(() => {
+      vi.advanceTimersByTime(250);
+    });
+    expect(liveStatus).toHaveTextContent('0 matching fields.');
+    expect(liveStatus.textContent).not.toBe(firstZeroText);
+
+    // Single view also renders the visible empty-filter state
+    fireEvent.click(within(dialog).getByTestId('doc-view-tab-single'));
+    expect(within(dialog).getByTestId('doc-view-empty-filter')).toHaveTextContent(
+      'No JSON fields match the current filter.',
+    );
+  });
+
+  it('announces sampled row transitions for multi-row and single-row sample sets', () => {
+    renderModal();
+    const dialog = screen.getByRole('dialog');
+    const liveStatus = within(dialog).getByRole('status');
+    expect(liveStatus).toHaveTextContent('');
+
+    // Preview stepper announces row transition
+    fireEvent.click(within(dialog).getByTestId('preview-next-row'));
+    expect(liveStatus).toHaveTextContent('Showing row 2 of 2.');
+
+    // Single view stepper announces row transition
+    fireEvent.click(within(dialog).getByTestId('doc-view-tab-single'));
+    fireEvent.click(within(dialog).getByTestId('single-view-prev-row'));
+    expect(liveStatus).toHaveTextContent('Showing row 1 of 2.');
+  });
+
+  it('updates live status text on repeated stepping in a single-row sample set', () => {
+    const singleRowSchema: JsonColumnSchema = {
+      ...DISCOVERED_SCHEMA,
+      sample_documents: [DISCOVERED_SCHEMA.sample_documents![0]!],
+    };
+    renderModal({ jsonSchema: singleRowSchema });
+    const dialog = screen.getByRole('dialog');
+    const liveStatus = within(dialog).getByRole('status');
+
+    fireEvent.click(within(dialog).getByTestId('preview-next-row'));
+    expect(liveStatus).toHaveTextContent('Showing row 1 of 1.');
+    const firstText = liveStatus.textContent;
+
+    fireEvent.click(within(dialog).getByTestId('preview-next-row'));
+    expect(liveStatus).toHaveTextContent('Showing row 1 of 1.');
+    expect(liveStatus.textContent).not.toBe(firstText);
   });
 });
