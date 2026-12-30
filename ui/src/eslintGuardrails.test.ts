@@ -485,9 +485,29 @@ describe('ESLint live status and LoadingStatus guardrails', () => {
     }
   });
 
-  it('rejects interactive buttons nested inside role="status"', async () => {
+  it('rejects role="status" dynamically mounted inside a .map() callback', async () => {
     const violations = await lintLiveRegionRules(`
-      import { ActionButton, OutlinedButton } from './FormControls';
+      export function BadMappedStatus({ zones }: { zones: string[] }) {
+        return (
+          <div>
+            {zones.map((zone) => (
+              <p key={zone} role="status">
+                No workers in {zone}
+              </p>
+            ))}
+          </div>
+        );
+      }
+    `);
+
+    expect(violations).toHaveLength(1);
+    expect(violations[0]?.message).toContain('.map()');
+    expect(violations[0]?.message).toContain('useLiveAnnounce()');
+  });
+
+  it('rejects interactive buttons (including SoftDisabledButton) nested inside role="status" or role="alert"', async () => {
+    const statusViolations = await lintLiveRegionRules(`
+      import { ActionButton, OutlinedButton, SoftDisabledButton } from './FormControls';
 
       export function BadButtonsInStatus() {
         return (
@@ -497,16 +517,77 @@ describe('ESLint live status and LoadingStatus guardrails', () => {
             <div>
               <OutlinedButton size="sm">Retry</OutlinedButton>
               <ActionButton size="sm">Undo</ActionButton>
+              <SoftDisabledButton>Wait</SoftDisabledButton>
             </div>
           </div>
         );
       }
     `);
 
-    expect(violations).toHaveLength(3);
-    for (const v of violations) {
+    expect(statusViolations).toHaveLength(4);
+    for (const v of statusViolations) {
       expect(v.message).toContain('outside role="status"');
     }
+
+    const alertViolations = await lintLiveRegionRules(
+      `
+      import { ActionButton, OutlinedButton, SoftDisabledButton } from './FormControls';
+
+      export function BadButtonsInAlert() {
+        return (
+          <div role="alert">
+            <span>Sync conflict.</span>
+            <button type="button">Dismiss</button>
+            <div>
+              <OutlinedButton size="sm">Retry</OutlinedButton>
+              <ActionButton size="sm">Resolve</ActionButton>
+              <SoftDisabledButton>Locked</SoftDisabledButton>
+            </div>
+          </div>
+        );
+      }
+    `,
+      'src/screens/PolicyEditorScreen.tsx',
+    );
+
+    expect(alertViolations).toHaveLength(4);
+    for (const v of alertViolations) {
+      expect(v.message).toContain('outside role="alert"');
+    }
+  });
+
+  it('preserves combined legacy exemptions on IncrementalTableModeConfig.tsx without dropping form error-border guardrails', async () => {
+    const exemptViolations = await lintLiveRegionRules(
+      `
+      export function LegacyExemptions({ blocked }: { blocked: boolean }) {
+        return (
+          <div role="alert">
+            <span>Error</span>
+            <button type="button" disabled={blocked} title="Retry blocked">
+              Retry
+            </button>
+          </div>
+        );
+      }
+    `,
+      'src/components/IncrementalTableModeConfig.tsx',
+    );
+
+    expect(exemptViolations).toEqual([]);
+
+    const enforcedViolations = await lintLiveRegionRules(
+      `
+      import { TextInput } from './FormControls';
+
+      export function StillEnforced() {
+        return <TextInput className="w-full border-rose-600" />;
+      }
+    `,
+      'src/components/IncrementalTableModeConfig.tsx',
+    );
+
+    expect(enforcedViolations).toHaveLength(1);
+    expect(enforcedViolations[0]?.message).toContain('border-rose-600');
   });
 
   it('allows sibling buttons adjacent to a role="status" element inside a shared container', async () => {
