@@ -19,10 +19,15 @@ use unbak_core::{
     Source, SourceCaps, StageHandle, TableId, TargetSchema, Transform, TypeMapper, WriteMode,
 };
 use unbak_keys::{KekMaterial, KekProvider, KeyError};
+use unbak_policy::{
+    ClassificationLabel, ColumnRule, CompiledColumnPlan, CompiledTablePlan, EnvironmentTag,
+    TableMode,
+};
 use unbak_server::models::{DeadLetterMode, DeadLetterPolicy};
 use unbak_types::{LogicalType, TypeError};
 use unbak_worker::dead_letter::{
     DeadLetterContext, InMemoryDeadLetterStore, decrypt_dead_letter_artifact,
+    excluded_columns_from_compiled_policy,
 };
 use unbak_worker::{WorkerConfig, WorkerError, WorkerRunner};
 
@@ -340,13 +345,14 @@ async fn quarantine_continue_streams_valid_rows_and_writes_encrypted_parquet_dlq
         policy: DeadLetterPolicy {
             mode: DeadLetterMode::QuarantineContinue,
             max_rejected_rows_per_partition: Some(500),
-            uri_prefix: Some("s3://clinical-dlq-prod/unbak/run-test".to_owned()),
+            uri_prefix: Some("s3://clinical-dlq-prod/unbak/dlq".to_owned()),
             encryption_key_id: Some("dlq-kek".to_owned()),
             encryption_key_version: Some(3),
             allowed_columns: vec!["id".to_owned()],
         },
         store: dlq_store.clone(),
         kek_provider: Some(Arc::clone(&kek)),
+        run_id: "run-test".to_owned(),
         partition_id: "part-02".to_owned(),
         attempt: 1,
         excluded_columns: std::collections::BTreeSet::new(),
@@ -395,12 +401,12 @@ async fn quarantine_continue_streams_valid_rows_and_writes_encrypted_parquet_dlq
         );
     }
 
-    // Encrypted dead-letter artifact recorded and stored with attempt+chunk filename.
+    // Encrypted dead-letter artifact recorded and stored with run_id + attempt + chunk URI.
     assert_eq!(report.stats.dead_letter_artifacts.len(), 1);
     let artifact = &report.stats.dead_letter_artifacts[0];
     assert_eq!(
         artifact.uri,
-        "s3://clinical-dlq-prod/unbak/run-test/part-02-attempt-1-chunk-0000.dlq.parquet.enc"
+        "s3://clinical-dlq-prod/unbak/dlq/run-test/part-02-attempt-1-chunk-0000.dlq.parquet.enc"
     );
     assert_eq!(artifact.row_count, 2);
     assert!(artifact.byte_size > 0);
@@ -467,13 +473,14 @@ async fn exceeding_max_rejected_rows_fails_partition_without_committing_partial_
         policy: DeadLetterPolicy {
             mode: DeadLetterMode::QuarantineContinue,
             max_rejected_rows_per_partition: Some(2),
-            uri_prefix: Some("s3://clinical-dlq-prod/unbak/run-abort".to_owned()),
+            uri_prefix: Some("s3://clinical-dlq-prod/unbak/dlq".to_owned()),
             encryption_key_id: Some("dlq-kek".to_owned()),
             encryption_key_version: Some(1),
             allowed_columns: Vec::new(),
         },
         store: dlq_store.clone(),
         kek_provider: Some(kek),
+        run_id: "run-abort".to_owned(),
         partition_id: "part-04".to_owned(),
         attempt: 2,
         excluded_columns: std::collections::BTreeSet::new(),
@@ -502,7 +509,7 @@ async fn exceeding_max_rejected_rows_fails_partition_without_committing_partial_
             assert_eq!(info.dead_letter_artifacts.len(), 1);
             assert_eq!(
                 info.dead_letter_artifacts[0].uri,
-                "s3://clinical-dlq-prod/unbak/run-abort/part-04-attempt-2-chunk-0000.dlq.parquet.enc"
+                "s3://clinical-dlq-prod/unbak/dlq/run-abort/part-04-attempt-2-chunk-0000.dlq.parquet.enc"
             );
             assert_eq!(info.dead_letter_artifacts[0].row_count, 3);
             assert_eq!(
@@ -538,13 +545,14 @@ async fn quarantine_continue_fails_closed_without_encryption_or_matching_kek() {
         policy: DeadLetterPolicy {
             mode: DeadLetterMode::QuarantineContinue,
             max_rejected_rows_per_partition: Some(10),
-            uri_prefix: Some("s3://clinical-dlq-prod/unbak/run-no-enc".to_owned()),
+            uri_prefix: Some("s3://clinical-dlq-prod/unbak/dlq".to_owned()),
             encryption_key_id: None,
             encryption_key_version: None,
             allowed_columns: Vec::new(),
         },
         store: dlq_store.clone(),
         kek_provider: None,
+        run_id: "run-no-enc".to_owned(),
         partition_id: "part-no-enc".to_owned(),
         attempt: 1,
         excluded_columns: std::collections::BTreeSet::new(),
@@ -575,13 +583,14 @@ async fn quarantine_continue_fails_closed_without_encryption_or_matching_kek() {
         policy: DeadLetterPolicy {
             mode: DeadLetterMode::QuarantineContinue,
             max_rejected_rows_per_partition: Some(10),
-            uri_prefix: Some("s3://clinical-dlq-prod/unbak/run-mismatch".to_owned()),
+            uri_prefix: Some("s3://clinical-dlq-prod/unbak/dlq".to_owned()),
             encryption_key_id: Some("expected-kek".to_owned()),
             encryption_key_version: Some(1),
             allowed_columns: Vec::new(),
         },
         store: dlq_store.clone(),
         kek_provider: Some(wrong_kek),
+        run_id: "run-mismatch".to_owned(),
         partition_id: "part-mismatch".to_owned(),
         attempt: 1,
         excluded_columns: std::collections::BTreeSet::new(),
@@ -662,4 +671,199 @@ fn local_file_dead_letter_store_confines_writes_rejects_symlinks_and_sets_restri
     }
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn reruns_include_run_id_in_uri_and_do_not_conflate_envelope_version_with_key_version() {
+    let runner = WorkerRunner::new(WorkerConfig::new("worker-dlq-5")).expect("runner");
+    let source = TestSource {
+        batches: vec![patient_batch(&[(1, "bad-email-1")])],
+    };
+    let transforms: Vec<Arc<dyn Transform>> = vec![Arc::new(EmailValidationTransform)];
+    let dlq_store = Arc::new(InMemoryDeadLetterStore::new());
+    let kek: Arc<dyn KekProvider> = Arc::new(StaticTestKekProvider {
+        kek_id: "dlq-kek".to_owned(),
+        key: [0x21; 32],
+    });
+
+    let policy = DeadLetterPolicy {
+        mode: DeadLetterMode::QuarantineContinue,
+        max_rejected_rows_per_partition: Some(10),
+        uri_prefix: Some("s3://clinical-dlq-prod/unbak/shared-prefix".to_owned()),
+        encryption_key_id: Some("dlq-kek".to_owned()),
+        encryption_key_version: None,
+        allowed_columns: Vec::new(),
+    };
+
+    let run_a_ctx = DeadLetterContext {
+        policy: policy.clone(),
+        store: dlq_store.clone(),
+        kek_provider: Some(Arc::clone(&kek)),
+        run_id: "run-001".to_owned(),
+        partition_id: "part-01".to_owned(),
+        attempt: 1,
+        excluded_columns: std::collections::BTreeSet::new(),
+    };
+    let run_b_ctx = DeadLetterContext {
+        policy,
+        store: dlq_store.clone(),
+        kek_provider: Some(kek),
+        run_id: "run-002".to_owned(),
+        partition_id: "part-01".to_owned(),
+        attempt: 1,
+        excluded_columns: std::collections::BTreeSet::new(),
+    };
+
+    let sink_a = RecordingSink::new();
+    let report_a = runner
+        .execute_partition_with_dead_letter(
+            &test_ctx(),
+            &source,
+            &transforms,
+            &sink_a,
+            &test_stage(),
+            &test_partition(),
+            None,
+            None,
+            Some(run_a_ctx),
+        )
+        .await
+        .expect("run A succeeds");
+
+    let sink_b = RecordingSink::new();
+    let report_b = runner
+        .execute_partition_with_dead_letter(
+            &test_ctx(),
+            &source,
+            &transforms,
+            &sink_b,
+            &test_stage(),
+            &test_partition(),
+            None,
+            None,
+            Some(run_b_ctx),
+        )
+        .await
+        .expect("run B succeeds");
+
+    let art_a = &report_a.stats.dead_letter_artifacts[0];
+    let art_b = &report_b.stats.dead_letter_artifacts[0];
+    assert_eq!(
+        art_a.uri,
+        "s3://clinical-dlq-prod/unbak/shared-prefix/run-001/part-01-attempt-1-chunk-0000.dlq.parquet.enc"
+    );
+    assert_eq!(
+        art_b.uri,
+        "s3://clinical-dlq-prod/unbak/shared-prefix/run-002/part-01-attempt-1-chunk-0000.dlq.parquet.enc"
+    );
+    assert_ne!(art_a.uri, art_b.uri);
+    assert_eq!(dlq_store.uris().len(), 2);
+
+    // Must not fall back to envelope format version (`wrapped.version == 1`).
+    assert_eq!(art_a.key_version, None);
+    assert_eq!(art_b.key_version, None);
+}
+
+fn test_compiled_col(
+    name: &str,
+    logical_type: LogicalType,
+    classification: ClassificationLabel,
+    rule: ColumnRule,
+) -> CompiledColumnPlan {
+    CompiledColumnPlan {
+        name: name.to_owned(),
+        output_name: name.to_owned(),
+        source_type: logical_type.clone(),
+        output_type: logical_type,
+        nullable: true,
+        classification,
+        rule,
+        entity_type: None,
+        entity_key_column: None,
+        link_group: None,
+        consistency_key_column: None,
+    }
+}
+
+#[test]
+fn compiled_policy_populates_excluded_columns_when_allowed_columns_non_empty() {
+    let table = TableId::new("dbo", "Patients");
+    let proj = Projection::for_table(
+        &table,
+        vec![
+            "id".to_owned(),
+            "ssn".to_owned(),
+            "api_secret".to_owned(),
+            "clinical_note".to_owned(),
+            "entity_helper".to_owned(),
+        ],
+    )
+    .expect("proj");
+    let plan = CompiledTablePlan {
+        policy_id: "pol-1".to_owned(),
+        policy_version: 1,
+        environment: EnvironmentTag::LowerEnv,
+        table: table.clone(),
+        mode: TableMode::DeIdentify,
+        selection: Selection::new(table, proj),
+        output_columns: vec![
+            test_compiled_col(
+                "id",
+                LogicalType::Int64,
+                ClassificationLabel::Public,
+                ColumnRule::Keep,
+            ),
+            test_compiled_col(
+                "ssn",
+                LogicalType::Utf8,
+                ClassificationLabel::PhiDirect,
+                ColumnRule::Tokenize {
+                    key_ref: "k1".to_owned(),
+                    format_preserving: false,
+                },
+            ),
+            test_compiled_col(
+                "api_secret",
+                LogicalType::Utf8,
+                ClassificationLabel::Secret,
+                ColumnRule::Null,
+            ),
+            test_compiled_col(
+                "clinical_note",
+                LogicalType::Utf8,
+                ClassificationLabel::FreeTextPossiblePhi,
+                ColumnRule::Null,
+            ),
+        ],
+        evaluation_order: vec![0, 1, 2, 3],
+        hidden_columns: vec!["entity_helper".to_owned()],
+        exclude_predicates: Vec::new(),
+        conditional_rules: Vec::new(),
+        entity_binding: None,
+        required_key_refs: std::collections::BTreeSet::new(),
+        primary_key: vec!["id".to_owned()],
+        incremental: None,
+        watermark_column_type: None,
+    };
+
+    // Empty allowed_columns -> metadata-only DLQ, empty excluded set.
+    assert!(excluded_columns_from_compiled_policy(&plan, &[]).is_empty());
+
+    // Non-empty allowed_columns -> excludes PhiDirect, Secret, FreeTextPossiblePhi,
+    // hidden_columns, and dropped/unapproved columns, while preserving safe emitted `id`.
+    let allowed = vec![
+        "id".to_owned(),
+        "ssn".to_owned(),
+        "api_secret".to_owned(),
+        "clinical_note".to_owned(),
+        "entity_helper".to_owned(),
+        "dropped_col".to_owned(),
+    ];
+    let excluded = excluded_columns_from_compiled_policy(&plan, &allowed);
+    assert!(!excluded.contains("id"));
+    assert!(excluded.contains("ssn"));
+    assert!(excluded.contains("api_secret"));
+    assert!(excluded.contains("clinical_note"));
+    assert!(excluded.contains("entity_helper"));
+    assert!(excluded.contains("dropped_col"));
 }

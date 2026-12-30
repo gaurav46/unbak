@@ -355,6 +355,7 @@ async fn run_worker_with_options(
                         kek_provider,
                         allowed_dlq_dir.as_deref(),
                         None,
+                        None,
                     )?;
                     tracing::info!(
                         partition_id = %part.partition_id,

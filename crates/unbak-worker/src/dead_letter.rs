@@ -21,12 +21,13 @@ use parquet::file::properties::WriterProperties;
 use tokio_util::sync::CancellationToken;
 use unbak_core::{BudgetPermit, ByteBudget, Error, SecretBytes};
 use unbak_keys::{EnvelopeCipher, KekProvider, WrappedSecret};
+use unbak_policy::{ClassificationLabel, ColumnRule, CompiledTablePlan};
 use unbak_server::models::{
     DEFAULT_MAX_REJECTED_ROWS_PER_PARTITION, DeadLetterArtifact, DeadLetterMode, DeadLetterPolicy,
 };
 use unbak_server::store::sanitize_rejection_reasons;
 use unbak_types::TypeError;
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 use crate::error::{DeadLetterThresholdExceeded, FailureOrigin, Result, WorkerError};
 use crate::local_path::parse_normalized_local_path;
@@ -299,6 +300,9 @@ pub struct DeadLetterContext {
     pub store: Arc<dyn DeadLetterStore>,
     /// Workspace KEK provider required for AES-256-GCM envelope encryption (ADR 0008).
     pub kek_provider: Option<Arc<dyn KekProvider>>,
+    /// Parent run identifier included in artifact URIs and AAD secret IDs so reruns starting at
+    /// `attempt-1` never collide across runs.
+    pub run_id: String,
     /// Deterministic partition identifier included in artifact filenames and metadata columns.
     pub partition_id: String,
     /// 1-based partition execution attempt number included in artifact filenames so retries
@@ -326,6 +330,7 @@ impl std::fmt::Debug for DeadLetterContext {
             .field("allowed_columns_count", &self.policy.allowed_columns.len())
             .field("excluded_columns_count", &self.excluded_columns.len())
             .field("has_kek_provider", &self.kek_provider.is_some())
+            .field("run_id", &self.run_id)
             .field("partition_id", &self.partition_id)
             .field("attempt", &self.attempt)
             .finish_non_exhaustive()
@@ -352,6 +357,77 @@ impl DeadLetterContext {
     pub fn normalized_attempt(&self) -> u32 {
         self.attempt.max(1)
     }
+
+    /// Populate [`Self::excluded_columns`] from a compiled table policy when
+    /// `self.policy.allowed_columns` is non-empty (ADR 0006 defense-in-depth).
+    #[must_use]
+    pub fn with_compiled_policy(mut self, plan: &CompiledTablePlan) -> Self {
+        if !self.policy.allowed_columns.is_empty() {
+            self.excluded_columns
+                .extend(excluded_columns_from_compiled_policy(
+                    plan,
+                    &self.policy.allowed_columns,
+                ));
+        }
+        self
+    }
+}
+
+/// Derive policy-excluded column names from a [`CompiledTablePlan`] when `allowed_columns` is
+/// non-empty (ADR 0006 defense-in-depth).
+///
+/// Any column that is:
+/// - listed in `plan.hidden_columns` (helper columns dropped after transformation),
+/// - marked with [`ColumnRule::Drop`] or classified as [`ClassificationLabel::Secret`],
+///   [`ClassificationLabel::PhiDirect`], or [`ClassificationLabel::FreeTextPossiblePhi`], or
+/// - requested in `allowed_columns` without being an emitted column in `plan.output_columns`
+///   (such as dropped or unapproved source columns)
+///
+/// is returned in the excluded set so it can never be written to a dead-letter artifact.
+#[must_use]
+pub fn excluded_columns_from_compiled_policy(
+    plan: &CompiledTablePlan,
+    allowed_columns: &[String],
+) -> BTreeSet<String> {
+    if allowed_columns.is_empty() {
+        return BTreeSet::new();
+    }
+
+    let mut excluded = BTreeSet::new();
+    for hidden in &plan.hidden_columns {
+        let lower = hidden.trim().to_ascii_lowercase();
+        if !lower.is_empty() {
+            excluded.insert(lower);
+        }
+    }
+
+    let mut emitted_names = BTreeSet::new();
+    for col in &plan.output_columns {
+        let src_lower = col.name.trim().to_ascii_lowercase();
+        let out_lower = col.output_name.trim().to_ascii_lowercase();
+        emitted_names.insert(src_lower.clone());
+        emitted_names.insert(out_lower.clone());
+
+        let is_sensitive = matches!(
+            col.classification,
+            ClassificationLabel::Secret
+                | ClassificationLabel::PhiDirect
+                | ClassificationLabel::FreeTextPossiblePhi
+        );
+        if is_sensitive || matches!(col.rule, ColumnRule::Drop) {
+            excluded.insert(src_lower);
+            excluded.insert(out_lower);
+        }
+    }
+
+    for allowed in allowed_columns {
+        let lower = allowed.trim().to_ascii_lowercase();
+        if !lower.is_empty() && !emitted_names.contains(&lower) {
+            excluded.insert(lower);
+        }
+    }
+
+    excluded
 }
 
 /// Construct a validated [`DeadLetterContext`] for a leased [`unbak_server::models::RunPartition`].
@@ -359,7 +435,8 @@ impl DeadLetterContext {
 /// Returns `Ok(None)` when `part.dead_letter_policy` is absent or set to
 /// [`DeadLetterMode::FailPartition`]. Fails closed if `quarantine_continue` is requested without
 /// required encryption settings, a worker [`KekProvider`], or an explicit storage backend /
-/// confined local directory.
+/// confined local directory. When `compiled_policy` is provided and `allowed_columns` is
+/// non-empty, [`DeadLetterContext::excluded_columns`] is populated from the compiled policy.
 ///
 /// # Errors
 /// Returns [`WorkerError::InvalidConfig`] when required dead-letter encryption or storage
@@ -369,6 +446,7 @@ pub fn build_dead_letter_context_for_partition(
     kek_provider: Option<Arc<dyn KekProvider>>,
     allowed_dead_letter_dir: Option<&Path>,
     store_override: Option<Arc<dyn DeadLetterStore>>,
+    compiled_policy: Option<&CompiledTablePlan>,
 ) -> Result<Option<DeadLetterContext>> {
     let Some(policy) = part.dead_letter_policy.clone() else {
         return Ok(None);
@@ -414,13 +492,21 @@ pub fn build_dead_letter_context_for_partition(
         ));
     };
 
+    let excluded_columns = match compiled_policy {
+        Some(plan) if !policy.allowed_columns.is_empty() => {
+            excluded_columns_from_compiled_policy(plan, &policy.allowed_columns)
+        }
+        _ => BTreeSet::new(),
+    };
+
     Ok(Some(DeadLetterContext {
         policy,
         store,
         kek_provider,
+        run_id: part.run_id.to_string(),
         partition_id: part.partition_id.clone(),
         attempt: part.attempts.max(1),
-        excluded_columns: BTreeSet::new(),
+        excluded_columns,
     }))
 }
 
@@ -712,37 +798,37 @@ impl DeadLetterAccumulator {
         let combined_permit =
             self.acquire_transient_permit(combined.get_array_memory_size().max(1))?;
         let row_count = u64::try_from(combined.num_rows()).unwrap_or(0);
-        let mut parquet_bytes = encode_batch_to_parquet(&combined)?;
+        let parquet_bytes = Zeroizing::new(encode_batch_to_parquet(&combined)?);
         drop(combined);
         drop(combined_permit);
 
         let parquet_permit = self.acquire_transient_permit(parquet_bytes.len().max(1))?;
 
-        let safe_part_id = sanitize_partition_slug(&self.ctx.partition_id);
+        let safe_run_id = sanitize_uri_slug(&self.ctx.run_id, "run");
+        let safe_part_id = sanitize_uri_slug(&self.ctx.partition_id, "partition");
         let attempt = self.ctx.normalized_attempt();
         let chunk_idx = self.next_chunk_index;
         self.next_chunk_index = self.next_chunk_index.saturating_add(1);
 
-        let secret_id = format!("dlq:{safe_part_id}:attempt-{attempt}:chunk-{chunk_idx:04}");
+        let secret_id =
+            format!("dlq:{safe_run_id}:{safe_part_id}:attempt-{attempt}:chunk-{chunk_idx:04}");
         let encryptor = EnvelopeCipher::new(kek_provider);
-        let wrapped = handle
-            .block_on(encryptor.wrap_secret(
-                &secret_id,
-                DEAD_LETTER_ENVELOPE_PURPOSE,
-                &parquet_bytes,
-            ))
-            .map_err(|err| {
-                WorkerError::stage(
-                    FailureOrigin::Policy,
-                    Error::data(
-                        "dead_letter_encrypt",
-                        format!("envelope encrypt failed: {err}"),
-                    ),
-                )
-            })?;
-        parquet_bytes.zeroize();
+        let wrap_result = handle.block_on(encryptor.wrap_secret(
+            &secret_id,
+            DEAD_LETTER_ENVELOPE_PURPOSE,
+            &parquet_bytes,
+        ));
         drop(parquet_bytes);
         drop(parquet_permit);
+        let wrapped = wrap_result.map_err(|err| {
+            WorkerError::stage(
+                FailureOrigin::Policy,
+                Error::data(
+                    "dead_letter_encrypt",
+                    format!("envelope encrypt failed: {err}"),
+                ),
+            )
+        })?;
 
         if wrapped.kek_id != expected_kek_id {
             return Err(WorkerError::InvalidConfig(
@@ -760,11 +846,7 @@ impl DeadLetterAccumulator {
         let envelope_permit = self.acquire_transient_permit(encoded_envelope.len().max(1))?;
 
         let reported_key_id = Some(wrapped.kek_id);
-        let reported_key_version = self
-            .ctx
-            .policy
-            .encryption_key_version
-            .or(Some(wrapped.version));
+        let reported_key_version = self.ctx.policy.encryption_key_version;
 
         let normalized_prefix = if prefix.ends_with('/') {
             prefix.to_owned()
@@ -772,7 +854,7 @@ impl DeadLetterAccumulator {
             format!("{prefix}/")
         };
         let artifact_uri = format!(
-            "{normalized_prefix}{safe_part_id}-attempt-{attempt}-chunk-{chunk_idx:04}.dlq.parquet.enc"
+            "{normalized_prefix}{safe_run_id}/{safe_part_id}-attempt-{attempt}-chunk-{chunk_idx:04}.dlq.parquet.enc"
         );
         let byte_size = u64::try_from(encoded_envelope.len()).unwrap_or(u64::MAX);
 
@@ -793,14 +875,14 @@ impl DeadLetterAccumulator {
     }
 }
 
-fn sanitize_partition_slug(partition_id: &str) -> String {
-    let safe: String = partition_id
+fn sanitize_uri_slug(value: &str, fallback: &str) -> String {
+    let safe: String = value
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
         .take(64)
         .collect();
     if safe.is_empty() {
-        "partition".to_owned()
+        fallback.to_owned()
     } else {
         safe
     }

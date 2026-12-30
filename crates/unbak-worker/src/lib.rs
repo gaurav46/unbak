@@ -35,7 +35,7 @@ pub use dead_letter::{
     DEAD_LETTER_ENVELOPE_PURPOSE, DeadLetterAccumulator, DeadLetterContext, DeadLetterStore,
     DeadLetterSummary, InMemoryDeadLetterStore, LocalFileDeadLetterStore,
     build_dead_letter_context_for_partition, classify_rejection_reason,
-    decrypt_dead_letter_artifact,
+    decrypt_dead_letter_artifact, excluded_columns_from_compiled_policy,
 };
 pub use discovery::{
     DEFAULT_DISCOVERY_SAMPLE_ROWS, DEFAULT_DISCOVERY_TABLE_CONCURRENCY, DiscoveryOptions,
