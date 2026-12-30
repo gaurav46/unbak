@@ -3673,7 +3673,9 @@
           "uuid",
           "state",
           "zip",
-          "country"
+          "country",
+          "iban",
+          "sin"
         ],
         "type": "string"
       },

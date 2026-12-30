@@ -711,6 +711,10 @@ pub enum FakeKind {
     Zip,
     /// Synthetic ISO 3166-1 country name.
     Country,
+    /// Synthetic ISO 13616 International Bank Account Number (IBAN) with valid mod-97 check digits.
+    Iban,
+    /// Synthetic Luhn-valid 9-digit Canadian Social Insurance Number (`NNN-NNN-NNN`).
+    Sin,
 }
 
 impl FakeKind {

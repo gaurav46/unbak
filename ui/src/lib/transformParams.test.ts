@@ -1094,8 +1094,8 @@ describe('policyJson and policyDiff with transform_params', () => {
     expect(parsePolicyImportJson(badScaleJson).ok).toBe(false);
   });
 
-  it('supports categorical, custom_categorical, and all 20 fake kinds', () => {
-    expect(FAKE_KINDS).toHaveLength(20);
+  it('supports categorical, custom_categorical, and all 22 fake kinds', () => {
+    expect(FAKE_KINDS).toHaveLength(22);
     expect(FAKE_KINDS).toContain('ssn');
     expect(FAKE_KINDS).toContain('credit_card');
     expect(FAKE_KINDS).toContain('ip_address');
@@ -1106,11 +1106,17 @@ describe('policyJson and policyDiff with transform_params', () => {
     expect(FAKE_KINDS).toContain('state');
     expect(FAKE_KINDS).toContain('zip');
     expect(FAKE_KINDS).toContain('country');
+    expect(FAKE_KINDS).toContain('iban');
+    expect(FAKE_KINDS).toContain('sin');
     expect(formatFakeKind('ssn')).toBe('SSN');
     expect(formatFakeKind('ip_address')).toBe('IP address');
     expect(formatFakeKind('url')).toBe('URL');
     expect(formatFakeKind('hostname')).toBe('Hostname');
     expect(formatFakeKind('mac_address')).toBe('MAC address');
+    expect(formatFakeKind('iban')).toBe('IBAN');
+    expect(formatFakeKind('sin')).toBe('SIN');
+    expect(isEmailFakeKind('iban')).toBe(false);
+    expect(isEmailFakeKind('sin')).toBe(false);
 
     expect(actionSupportsKeyName('categorical')).toBe(false);
     expect(actionSupportsKeyName('categorical', { consistent: true })).toBe(true);
