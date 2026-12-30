@@ -1088,6 +1088,8 @@ function AuthenticatedWorkspaceContent({
                   : null
               }
               onSelectTab={handleSelectSystemTab}
+              onRegisterDirtyGuard={registerDirtyGuard}
+              onRequestNavigation={requestNavigation}
               onNavigate={navigate}
             />
           )}

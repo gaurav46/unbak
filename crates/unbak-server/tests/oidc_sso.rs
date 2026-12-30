@@ -888,6 +888,166 @@ async fn oidc_provisioned_user_cannot_bypass_sso_via_password_reset_or_local_log
 }
 
 #[tokio::test]
+async fn require_sso_auth_blocks_human_password_change_but_allows_service_account_and_non_sso_mode()
+{
+    let (issuer, _idp) = spawn_mock_idp().await;
+    let store = Arc::new(InMemoryStore::new());
+
+    let human_initial_pw = "HumanPass!20260101";
+    let human_rotated_pw = "HumanRotated!20260102";
+    let worker_initial_pw = "WorkerPass!20260101";
+    let worker_rotated_pw = "WorkerRotated!20260102";
+
+    let human = store
+        .create_user(NewUser {
+            username: "local.human".to_owned(),
+            display_name: "Local Human".to_owned(),
+            password_hash: hash_password_async(secret_string(human_initial_pw))
+                .await
+                .expect("hash human"),
+            roles: vec![Role::Admin],
+        })
+        .await
+        .expect("create human");
+
+    let worker = store
+        .create_user(NewUser {
+            username: "worker.svc".to_owned(),
+            display_name: "Worker Service".to_owned(),
+            password_hash: hash_password_async(secret_string(worker_initial_pw))
+                .await
+                .expect("hash worker"),
+            roles: vec![Role::Operator],
+        })
+        .await
+        .expect("create worker");
+    store
+        .mark_service_account(worker.id)
+        .await
+        .expect("mark worker");
+
+    // Pre-existing interactive session for the local human account before SSO-only mode is enabled.
+    let expires_at =
+        Timestamp::from_second(Timestamp::now().as_second() + 3600).expect("valid expires_at");
+    let human_session = store
+        .mint_pqc_session_token_with_metadata(
+            human.id,
+            "session",
+            expires_at,
+            unbak_server::store::SessionClientMetadata::default(),
+        )
+        .await
+        .expect("mint human session");
+
+    let store_dyn: Arc<dyn MetadataStore> = store.clone();
+    let app_sso_only =
+        build_router(AppState::new(store_dyn.clone()).with_oidc(build_oidc_runtime(&issuer, true)));
+
+    // 1. With UNBAK_OIDC_REQUIRE_SSO_AUTH=true, local human password change is rejected with 403.
+    let human_change_sso_resp = app_sso_only
+        .clone()
+        .oneshot(
+            Request::post("/api/auth/change-password")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", human_session.expose_secret().as_str()),
+                )
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({
+                        "current_password": human_initial_pw,
+                        "new_password": human_rotated_pw,
+                        "revoke_api_tokens": false,
+                    }))
+                    .expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("human change password under sso-only");
+    assert_eq!(human_change_sso_resp.status(), StatusCode::FORBIDDEN);
+
+    // Human password must remain unchanged.
+    store
+        .authenticate_password("local.human", secret_string(human_initial_pw))
+        .await
+        .expect("human initial password must still be valid");
+
+    // 2. Service account can still sign in and rotate its password under UNBAK_OIDC_REQUIRE_SSO_AUTH=true.
+    let worker_login_resp = app_sso_only
+        .clone()
+        .oneshot(
+            Request::post("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({
+                        "username": "worker.svc",
+                        "password": worker_initial_pw,
+                    }))
+                    .expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("worker login");
+    assert_eq!(worker_login_resp.status(), StatusCode::OK);
+    let worker_login_bytes = axum::body::to_bytes(worker_login_resp.into_body(), usize::MAX)
+        .await
+        .expect("bytes");
+    let worker_login: LoginResponse =
+        serde_json::from_slice(&worker_login_bytes).expect("worker login json");
+
+    let worker_change_resp = app_sso_only
+        .clone()
+        .oneshot(
+            Request::post("/api/auth/change-password")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", worker_login.access_token),
+                )
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({
+                        "current_password": worker_initial_pw,
+                        "new_password": worker_rotated_pw,
+                        "revoke_api_tokens": false,
+                    }))
+                    .expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("worker change password");
+    assert_eq!(worker_change_resp.status(), StatusCode::OK);
+
+    // 3. When UNBAK_OIDC_REQUIRE_SSO_AUTH=false, local human interactive session can change password.
+    let app_sso_optional =
+        build_router(AppState::new(store_dyn).with_oidc(build_oidc_runtime(&issuer, false)));
+    let human_change_ok_resp = app_sso_optional
+        .clone()
+        .oneshot(
+            Request::post("/api/auth/change-password")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", human_session.expose_secret().as_str()),
+                )
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({
+                        "current_password": human_initial_pw,
+                        "new_password": human_rotated_pw,
+                        "revoke_api_tokens": false,
+                    }))
+                    .expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("human change password when sso-only disabled");
+    assert_eq!(human_change_ok_resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn oidc_login_reconciles_local_group_external_claims_alongside_legacy_role_mapping() {
     let (issuer, idp) = spawn_mock_idp().await;
     let store = Arc::new(InMemoryStore::new());

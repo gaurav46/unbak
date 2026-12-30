@@ -1241,44 +1241,15 @@ fn schedule_waves_with_rollups(
         return Ok(Vec::new());
     }
 
-    // Determine which key-exporting tables must be split into a lightweight `key_scan_only` pass
-    // followed by a write/commit pass because a cross-table rollup creates a bidirectional
-    // dependency between subsetting (parent -> child) and aggregation (child -> parent).
+    // Split every key-exporting table that has non-empty `rollup_deps` into a lightweight
+    // `key_scan_only` pass followed by a write/commit pass. Because all `subset_deps` edges target
+    // `KeyScan(T)` for split tables and `KeyScan` nodes only depend on `subset_deps` (never
+    // `rollup_deps`), splitting these tables breaks every subsetting-versus-rollup cycle in
+    // `node_deps` while keeping intermediate exporting tables without direct `rollup_deps` unsplit.
     let mut split_tables: BTreeSet<TableId> = BTreeSet::new();
     if !rollup_deps.is_empty() && !exports_map.is_empty() {
-        // Any table `T` that exports key sets AND has transitive rollup dependencies (either
-        // directly or via an ancestor/descendant) whose subsetting descendants overlap with
-        // `T`'s rollup prerequisites is split into `KeyScan(T)` + `Write(T)`.
-        for table_id in exports_map.keys() {
-            if rollup_deps.get(table_id).is_some_and(|d| !d.is_empty()) {
-                split_tables.insert(table_id.clone());
-                continue;
-            }
-            // Also check if any table that transitively depends on `table_id` via `rollup_deps`
-            // is reachable from `table_id` via `subset_deps`.
-            let mut subset_desc = BTreeSet::new();
-            let mut q = VecDeque::new();
-            q.push_back(table_id);
-            while let Some(curr) = q.pop_front() {
-                for (dep_table, prereqs) in subset_deps {
-                    if prereqs.contains(curr) && subset_desc.insert(dep_table) {
-                        q.push_back(dep_table);
-                    }
-                }
-            }
-            let mut rollup_prereqs = BTreeSet::new();
-            let mut rq = VecDeque::new();
-            rq.push_back(table_id);
-            while let Some(curr) = rq.pop_front() {
-                if let Some(prereqs) = rollup_deps.get(curr) {
-                    for p in prereqs {
-                        if rollup_prereqs.insert(p) {
-                            rq.push_back(p);
-                        }
-                    }
-                }
-            }
-            if subset_desc.intersection(&rollup_prereqs).next().is_some() {
+        for (table_id, deps) in rollup_deps {
+            if !deps.is_empty() && exports_map.contains_key(table_id) {
                 split_tables.insert(table_id.clone());
             }
         }
@@ -1634,5 +1605,225 @@ mod tests {
     fn schedule_waves_empty_graph_returns_empty_waves() {
         let waves = run_schedule(&[], &[]).expect("empty graph should return no waves");
         assert_eq!(waves, Vec::new());
+    }
+
+    fn test_key_set_id(table: &str) -> KeySetId {
+        KeySetId {
+            source_table: TableId::new("dbo", table),
+            columns: vec!["id".to_owned()],
+        }
+    }
+
+    fn test_agg_id(child_table: &str) -> AggregateId {
+        AggregateId {
+            child_table: TableId::new("dbo", child_table),
+            child_column: "amount".to_owned(),
+            child_key_columns: vec!["parent_id".to_owned()],
+        }
+    }
+
+    fn test_agg_import(child_table: &str) -> AggregateImport {
+        AggregateImport {
+            id: test_agg_id(child_table),
+            parent_key_columns: vec!["id".to_owned()],
+            target_column: "total_amount".to_owned(),
+            on_empty_group: EmptyGroupFallback::Zero,
+            preserve_nulls: false,
+        }
+    }
+
+    #[test]
+    fn schedule_waves_with_rollups_multi_hop_chain_and_direct_rollup() {
+        // Subsetting chain: t0 -> t1 -> t2 (both t0 and intermediate t1 export key sets).
+        // Direct rollup: t0 depends on t2; intermediate t1 has no direct rollup_deps and stays unsplit.
+        let names = ["t0", "t1", "t2"];
+        let ids: Vec<TableId> = names.iter().map(|n| TableId::new("dbo", *n)).collect();
+        let owned_policies: Vec<TablePolicy> = ids.iter().map(dummy_table_policy).collect();
+        let policy_tables: BTreeMap<TableId, &TablePolicy> =
+            ids.iter().cloned().zip(owned_policies.iter()).collect();
+        let roles: BTreeMap<TableId, SubsetTableRole> = ids
+            .iter()
+            .cloned()
+            .map(|id| (id, SubsetTableRole::Full))
+            .collect();
+
+        let subset_deps = BTreeMap::from([
+            (ids[0].clone(), BTreeSet::new()),
+            (ids[1].clone(), BTreeSet::from([ids[0].clone()])),
+            (ids[2].clone(), BTreeSet::from([ids[1].clone()])),
+        ]);
+        let rollup_deps = BTreeMap::from([(ids[0].clone(), BTreeSet::from([ids[2].clone()]))]);
+        let exports_map = BTreeMap::from([
+            (ids[0].clone(), BTreeSet::from([test_key_set_id("t0")])),
+            (ids[1].clone(), BTreeSet::from([test_key_set_id("t1")])),
+        ]);
+        let agg_exports_map =
+            BTreeMap::from([(ids[2].clone(), BTreeSet::from([test_agg_id("t2")]))]);
+        let agg_imports_map = BTreeMap::from([(ids[0].clone(), vec![test_agg_import("t2")])]);
+
+        let waves = schedule_waves_with_rollups(
+            &policy_tables,
+            &subset_deps,
+            &rollup_deps,
+            &roles,
+            &exports_map,
+            &agg_exports_map,
+            &agg_imports_map,
+        )
+        .expect("multi-hop subsetting with direct rollup should schedule cleanly");
+
+        let summary: Vec<(usize, Vec<(&str, bool)>)> = waves
+            .iter()
+            .map(|w| {
+                (
+                    w.index,
+                    w.tables
+                        .iter()
+                        .map(|s| (s.table.name.as_str(), s.key_scan_only))
+                        .collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (0, vec![("t0", true)]),
+                (1, vec![("t1", false)]),
+                (2, vec![("t2", false)]),
+                (3, vec![("t0", false)]),
+            ]
+        );
+        assert_eq!(waves[0].tables[0].emit_key_sets.len(), 1);
+        assert_eq!(waves[0].tables[0].import_aggregates.len(), 0);
+        assert_eq!(waves[1].tables[0].emit_key_sets.len(), 1);
+        assert_eq!(waves[2].tables[0].emit_aggregates.len(), 1);
+        assert_eq!(waves[3].tables[0].emit_key_sets.len(), 0);
+        assert_eq!(waves[3].tables[0].import_aggregates.len(), 1);
+    }
+
+    #[test]
+    fn schedule_waves_with_rollups_multi_hop_chain_and_multi_hop_rollups() {
+        // Subsetting chain: t0 -> t1 -> t2 (t0 and t1 export keys).
+        // Multi-hop rollup chain: t0 <- t1 <- t2 (both t0 and t1 have direct rollup_deps).
+        let names = ["t0", "t1", "t2"];
+        let ids: Vec<TableId> = names.iter().map(|n| TableId::new("dbo", *n)).collect();
+        let owned_policies: Vec<TablePolicy> = ids.iter().map(dummy_table_policy).collect();
+        let policy_tables: BTreeMap<TableId, &TablePolicy> =
+            ids.iter().cloned().zip(owned_policies.iter()).collect();
+        let roles: BTreeMap<TableId, SubsetTableRole> = ids
+            .iter()
+            .cloned()
+            .map(|id| (id, SubsetTableRole::Full))
+            .collect();
+
+        let subset_deps = BTreeMap::from([
+            (ids[0].clone(), BTreeSet::new()),
+            (ids[1].clone(), BTreeSet::from([ids[0].clone()])),
+            (ids[2].clone(), BTreeSet::from([ids[1].clone()])),
+        ]);
+        let rollup_deps = BTreeMap::from([
+            (ids[0].clone(), BTreeSet::from([ids[1].clone()])),
+            (ids[1].clone(), BTreeSet::from([ids[2].clone()])),
+        ]);
+        let exports_map = BTreeMap::from([
+            (ids[0].clone(), BTreeSet::from([test_key_set_id("t0")])),
+            (ids[1].clone(), BTreeSet::from([test_key_set_id("t1")])),
+        ]);
+        let agg_exports_map = BTreeMap::from([
+            (ids[1].clone(), BTreeSet::from([test_agg_id("t1")])),
+            (ids[2].clone(), BTreeSet::from([test_agg_id("t2")])),
+        ]);
+        let agg_imports_map = BTreeMap::from([
+            (ids[0].clone(), vec![test_agg_import("t1")]),
+            (ids[1].clone(), vec![test_agg_import("t2")]),
+        ]);
+
+        let waves = schedule_waves_with_rollups(
+            &policy_tables,
+            &subset_deps,
+            &rollup_deps,
+            &roles,
+            &exports_map,
+            &agg_exports_map,
+            &agg_imports_map,
+        )
+        .expect("multi-hop subsetting with multi-hop rollups should schedule cleanly");
+
+        let summary: Vec<(usize, Vec<(&str, bool)>)> = waves
+            .iter()
+            .map(|w| {
+                (
+                    w.index,
+                    w.tables
+                        .iter()
+                        .map(|s| (s.table.name.as_str(), s.key_scan_only))
+                        .collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (0, vec![("t0", true)]),
+                (1, vec![("t1", true)]),
+                (2, vec![("t2", false)]),
+                (3, vec![("t1", false)]),
+                (4, vec![("t0", false)]),
+            ]
+        );
+        assert_eq!(waves[0].tables[0].emit_key_sets.len(), 1);
+        assert_eq!(waves[0].tables[0].import_aggregates.len(), 0);
+        assert_eq!(waves[1].tables[0].emit_key_sets.len(), 1);
+        assert_eq!(waves[1].tables[0].emit_aggregates.len(), 0);
+        assert_eq!(waves[1].tables[0].import_aggregates.len(), 0);
+        assert_eq!(waves[2].tables[0].emit_aggregates.len(), 1);
+        assert_eq!(waves[3].tables[0].emit_key_sets.len(), 0);
+        assert_eq!(waves[3].tables[0].emit_aggregates.len(), 1);
+        assert_eq!(waves[3].tables[0].import_aggregates.len(), 1);
+        assert_eq!(waves[4].tables[0].emit_key_sets.len(), 0);
+        assert_eq!(waves[4].tables[0].import_aggregates.len(), 1);
+    }
+
+    #[test]
+    fn schedule_waves_with_rollups_ignores_empty_rollup_dep_entries() {
+        let names = ["t0", "t1"];
+        let ids: Vec<TableId> = names.iter().map(|n| TableId::new("dbo", *n)).collect();
+        let owned_policies: Vec<TablePolicy> = ids.iter().map(dummy_table_policy).collect();
+        let policy_tables: BTreeMap<TableId, &TablePolicy> =
+            ids.iter().cloned().zip(owned_policies.iter()).collect();
+        let roles: BTreeMap<TableId, SubsetTableRole> = ids
+            .iter()
+            .cloned()
+            .map(|id| (id, SubsetTableRole::Full))
+            .collect();
+
+        let subset_deps = BTreeMap::from([
+            (ids[0].clone(), BTreeSet::new()),
+            (ids[1].clone(), BTreeSet::from([ids[0].clone()])),
+        ]);
+        // Explicit empty dependency set for t0 must not trigger a split pass.
+        let rollup_deps = BTreeMap::from([(ids[0].clone(), BTreeSet::new())]);
+        let exports_map =
+            BTreeMap::from([(ids[0].clone(), BTreeSet::from([test_key_set_id("t0")]))]);
+
+        let waves = schedule_waves_with_rollups(
+            &policy_tables,
+            &subset_deps,
+            &rollup_deps,
+            &roles,
+            &exports_map,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .expect("empty rollup_deps entry should not split table");
+
+        assert_eq!(waves.len(), 2);
+        assert_eq!(waves[0].tables.len(), 1);
+        assert_eq!(waves[0].tables[0].table, ids[0]);
+        assert!(!waves[0].tables[0].key_scan_only);
+        assert_eq!(waves[0].tables[0].emit_key_sets.len(), 1);
+        assert_eq!(waves[1].tables.len(), 1);
+        assert_eq!(waves[1].tables[0].table, ids[1]);
+        assert!(!waves[1].tables[0].key_scan_only);
     }
 }

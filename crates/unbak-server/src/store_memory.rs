@@ -12885,6 +12885,31 @@ impl InMemoryStore {
         await_audit_entry(audit_rx).await
     }
 
+    /// Enqueue a batch of audit events in bounded chunks onto the FIFO signing worker and await
+    /// all committed entries.
+    ///
+    /// Chunking by [`AUDIT_WORKER_MAX_BATCH_SIZE`] (strictly below [`AUDIT_QUEUE_CAPACITY`])
+    /// enables parallel `ML-DSA-65` signing and one `audit_log` write lock per batch while
+    /// preventing `reserve_audit_slots` from deadlocking on bursts larger than the queue capacity.
+    async fn append_audit_events(&self, mut events: Vec<AuditEvent>) -> Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+
+        while !events.is_empty() {
+            let chunk_len = events.len().min(AUDIT_WORKER_MAX_BATCH_SIZE);
+            let mut chunk_permits = self.reserve_audit_slots(chunk_len).await?;
+            let mut chunk_rxs = Vec::with_capacity(chunk_len);
+            for event in events.drain(..chunk_len) {
+                chunk_rxs.push(chunk_permits.take_slot()?.enqueue(event));
+            }
+            drop(chunk_permits);
+            await_audit_entries(chunk_rxs).await?;
+        }
+
+        Ok(())
+    }
+
     async fn audited_write_optional<T, F>(&self, mutate: F) -> Result<T>
     where
         F: FnOnce(&mut StoreInner) -> Result<(T, Option<AuditEvent>)>,
@@ -16745,12 +16770,10 @@ impl InMemoryStore {
         for item in entries {
             let ts = item.timestamp.unwrap_or(now);
             let stage = crate::store::sanitize_run_log_stage(&item.stage);
-            let redacted_msg = crate::store::sanitize_run_log_message(&item.message);
-            if capture_diagnostic {
-                let diag_msg = Zeroizing::new(crate::store::sanitize_diagnostic_run_log_message(
-                    &item.message,
-                ));
-                prepared_diag_plain.push((ts, item.level, stage.clone(), diag_msg));
+            let (redacted_msg, diag_msg) =
+                crate::store::sanitize_run_log_message_pair(&item.message, capture_diagnostic);
+            if let Some(diag_msg) = diag_msg {
+                prepared_diag_plain.push((ts, item.level, stage.clone(), Zeroizing::new(diag_msg)));
             }
             prepared_redacted.push(RunLogEntry {
                 seq: 0,
@@ -20192,9 +20215,7 @@ impl MetadataStore for InMemoryStore {
             (outcomes, audit_events)
         };
 
-        for event in audit_events {
-            self.append_audit(event).await?;
-        }
+        self.append_audit_events(audit_events).await?;
 
         Ok(outcomes)
     }
@@ -32064,6 +32085,7 @@ impl MetadataStore for InMemoryStore {
         revoke_api_tokens: bool,
         argon2_limiter: &Argon2Limiter,
     ) -> Result<PasswordChangeRevocations> {
+        actor.require_interactive_session()?;
         validate_password_strength(&new_password)?;
 
         let stored_hash = {
@@ -77853,6 +77875,347 @@ mod tests {
         );
         assert_eq!(ext_lease.external_ref, aws_arn_v2);
         assert_eq!(ext_lease.purpose, "connection_credential");
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn mk_leased_run_for_timeout_batch_test(
+        run_id: Uuid,
+        pipeline_id: Uuid,
+        pipeline_name: &str,
+        policy_version_id: Uuid,
+        triggered_by: Uuid,
+        run_started_at: Timestamp,
+        part_started_at: Timestamp,
+        leased_count: usize,
+        max_attempts: u32,
+        part_id_prefix: u128,
+    ) -> Run {
+        let mut partitions = Vec::with_capacity(leased_count);
+        for idx in 0..leased_count {
+            let part_id = Uuid::from_u128((part_id_prefix << 64) | (idx as u128 + 1));
+            partitions.push(RunPartition {
+                id: part_id,
+                run_id,
+                table_schema: "dbo".to_owned(),
+                table_name: "Patients".to_owned(),
+                spec: json!({}),
+                partition_id: format!("p{idx:05}"),
+                wave_index: Some(0),
+                status: PartitionStatus::Leased,
+                lease_owner: Some(format!("worker-{}", idx % 4)),
+                lease_expires_at: Some(part_started_at + SignedDuration::from_secs(3600)),
+                checkpoint: None,
+                write_manifest: None,
+                attempts: 1,
+                max_attempts,
+                next_attempt_at: None,
+                error_kind: None,
+                error_detail: None,
+                failure_origin: None,
+                error_category: None,
+                started_at: Some(part_started_at),
+                finished_at: None,
+                attempt_history: vec![PartitionAttemptInterval {
+                    attempt: 1,
+                    worker_id: format!("worker-{}", idx % 4),
+                    started_at: part_started_at,
+                    finished_at: None,
+                    outcome: PartitionAttemptOutcome::Running,
+                    error_kind: None,
+                }],
+                memory_limit_bytes: None,
+            });
+        }
+
+        Run {
+            id: run_id,
+            pipeline_id: Some(pipeline_id),
+            pipeline_name: Some(pipeline_name.to_owned()),
+            connection_id: None,
+            sink_id: None,
+            policy_id: None,
+            snapshot_id: None,
+            policy_version_id,
+            status: RunStatus::Running,
+            read_mode: PlannedReadMode::Streaming,
+            stage_id: Some(format!("stage_{run_id}")),
+            commit_id: None,
+            key_versions: BTreeMap::new(),
+            rows_in: 0,
+            rows_out: 0,
+            bytes_written: 0,
+            triggered_by,
+            started_at: run_started_at,
+            finished_at: None,
+            commit_started_at: None,
+            commit_finished_at: None,
+            post_job_started_at: None,
+            wave_order: Vec::new(),
+            partitions_total: u32::try_from(leased_count).expect("leased_count fits u32"),
+            partitions_completed: 0,
+            data_committed: false,
+            post_job_results: Vec::new(),
+            destination_namespace_mode: None,
+            destination_namespace_format: None,
+            destination_table_prefix: None,
+            include_destination_metadata_columns: false,
+            destination_targets: Vec::new(),
+            selected_tables: None,
+            policy_tables_total: None,
+            clear_only: false,
+            failure_reason: None,
+            partitions,
+            diagnostic_logging: false,
+            diagnostic_expires_at: None,
+            diagnostic_reason: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn reap_timed_out_executions_batches_timeout_and_auto_disable_audits() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "op-rb", vec![Role::DataSteward, Role::Operator]).await;
+        let approver = mk_fast_user(&store, "app-rb", vec![Role::Approver]).await;
+        let (pipe_id, _, _) = setup_retry_test_pipeline(&store, &op, &approver, "rb").await;
+        store
+            .update_pipeline(
+                &op,
+                pipe_id,
+                UpdatePipelineRequest {
+                    schedule_cron: Some(Some("0 * * * *".to_owned())),
+                    retry_max_attempts: Some(3),
+                    retry_initial_delay_secs: Some(5),
+                    run_timeout_secs: Some(Some(300)),
+                    partition_timeout_secs: Some(Some(30)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("configure timeouts and schedule");
+
+        let (pipeline_name, pv_id) = {
+            let mut guard = store.write().expect("write lock");
+            guard.mutate_pipeline(pipe_id, |pipeline| {
+                for entry in &mut pipeline.schedules {
+                    entry.enabled = true;
+                }
+                sync_pipeline_schedule_projections(pipeline);
+                pipeline.failure_auto_disable_count = Some(2);
+                pipeline.failure_auto_disable_window_hours = 0;
+            });
+            let pipe = guard.pipelines.get(&pipe_id).expect("pipeline").clone();
+            let pv_id = guard
+                .policy_versions
+                .values()
+                .find(|pv| pv.policy_id == pipe.policy_id)
+                .expect("policy version")
+                .id;
+            (pipe.name, pv_id)
+        };
+
+        // Empty append_audit_events must not touch the audit worker or acquire the audit write lock.
+        let empty_locks_before = store.audit_log_write_lock_count();
+        store
+            .append_audit_events(Vec::new())
+            .await
+            .expect("empty append_audit_events");
+        assert_eq!(store.audit_log_write_lock_count(), empty_locks_before);
+
+        let t0 = Timestamp::now();
+        let run1_id = Uuid::from_u128(1);
+        let run2_id = Uuid::from_u128(2);
+        let run3_id = Uuid::from_u128(3);
+
+        // Two runs that exceed run_timeout_secs (300s) at t0 + 301s.
+        // Failing run2 reaches consecutive_failures == 2 and triggers auto-disable.
+        let run1 = mk_leased_run_for_timeout_batch_test(
+            run1_id,
+            pipe_id,
+            &pipeline_name,
+            pv_id,
+            op.id(),
+            t0,
+            t0,
+            1,
+            3,
+            1,
+        );
+        let run2 = mk_leased_run_for_timeout_batch_test(
+            run2_id,
+            pipe_id,
+            &pipeline_name,
+            pv_id,
+            op.id(),
+            t0 + SignedDuration::from_secs(1),
+            t0 + SignedDuration::from_secs(1),
+            1,
+            3,
+            2,
+        );
+        // Active run started later (not exceeding run_timeout_secs) with 32 leased partitions
+        // that exceed partition_timeout_secs (30s) at t0 + 301s.
+        let part_burst_count = 32usize;
+        let run3_started = t0 + SignedDuration::from_secs(200);
+        let run3 = mk_leased_run_for_timeout_batch_test(
+            run3_id,
+            pipe_id,
+            &pipeline_name,
+            pv_id,
+            op.id(),
+            run3_started,
+            run3_started,
+            part_burst_count,
+            3,
+            3,
+        );
+        let expected_part_ids: Vec<String> =
+            run3.partitions.iter().map(|p| p.id.to_string()).collect();
+
+        store
+            .seed_historical_run_for_bench(run1)
+            .expect("seed run1");
+        store
+            .seed_historical_run_for_bench(run2)
+            .expect("seed run2");
+        store
+            .seed_historical_run_for_bench(run3)
+            .expect("seed run3");
+
+        // No-op tick before any timeout expires must not acquire the audit write lock.
+        let noop_locks_before = store.audit_log_write_lock_count();
+        let noop_outcomes = store
+            .reap_timed_out_executions(t0 + SignedDuration::from_secs(10))
+            .await
+            .expect("noop reap");
+        assert!(noop_outcomes.is_empty());
+        assert_eq!(store.audit_log_write_lock_count(), noop_locks_before);
+
+        // Burst tick: 2 expired runs (1 auto-disable) + 32 expired leased partitions = 35 audit events.
+        let audit_start = store.audit_read().expect("audit read").entries.len();
+        let locks_before = store.audit_log_write_lock_count();
+        let outcomes = store
+            .reap_timed_out_executions(t0 + SignedDuration::from_secs(302))
+            .await
+            .expect("burst reap");
+        let locks_after = store.audit_log_write_lock_count();
+
+        assert_eq!(
+            locks_after - locks_before,
+            1,
+            "35 timeout/auto-disable audit events must be signed in 1 batch"
+        );
+        assert_eq!(outcomes.len(), 2 + part_burst_count);
+
+        let entries = audit_entries_since(&store, audit_start);
+        assert_eq!(entries.len(), 3 + part_burst_count);
+        for (idx, entry) in entries.iter().enumerate() {
+            assert_eq!(entry.seq, entries[0].seq + idx as u64);
+        }
+        assert_eq!(entries[0].action, "run.timeout");
+        assert_eq!(entries[0].resource_id, run1_id.to_string());
+        assert_eq!(entries[1].action, "pipeline.schedule.auto_disabled");
+        assert_eq!(entries[1].resource_id, pipe_id.to_string());
+        assert_eq!(entries[2].action, "run.timeout");
+        assert_eq!(entries[2].resource_id, run2_id.to_string());
+        for (idx, entry) in entries[3..].iter().enumerate() {
+            assert_eq!(entry.action, "partition.timeout");
+            assert_eq!(entry.resource_id, expected_part_ids[idx]);
+        }
+
+        let verify = store.verify_audit_log().await.expect("verify_audit_log");
+        assert!(verify.chain_valid, "chain invalid: {:?}", verify.error);
+        assert!(
+            verify.pqc_signatures_valid,
+            "pqc signatures invalid: {:?}",
+            verify.error
+        );
+    }
+
+    #[tokio::test]
+    async fn reap_timed_out_executions_chunks_oversized_burst_above_queue_capacity() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "op-ro", vec![Role::DataSteward, Role::Operator]).await;
+        let approver = mk_fast_user(&store, "app-ro", vec![Role::Approver]).await;
+        let (pipe_id, _, _) = setup_retry_test_pipeline(&store, &op, &approver, "ro").await;
+        store
+            .update_pipeline(
+                &op,
+                pipe_id,
+                UpdatePipelineRequest {
+                    retry_max_attempts: Some(3),
+                    retry_initial_delay_secs: Some(5),
+                    run_timeout_secs: Some(Some(3600)),
+                    partition_timeout_secs: Some(Some(30)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("configure timeouts");
+
+        let (pipeline_name, pv_id) = {
+            let guard = store.read().expect("read lock");
+            let pipe = guard.pipelines.get(&pipe_id).expect("pipeline").clone();
+            let pv_id = guard
+                .policy_versions
+                .values()
+                .find(|pv| pv.policy_id == pipe.policy_id)
+                .expect("policy version")
+                .id;
+            (pipe.name, pv_id)
+        };
+
+        let oversized_count = AUDIT_QUEUE_CAPACITY + 32;
+        let t0 = Timestamp::now();
+        let run_id = Uuid::from_u128(100);
+        let run = mk_leased_run_for_timeout_batch_test(
+            run_id,
+            pipe_id,
+            &pipeline_name,
+            pv_id,
+            op.id(),
+            t0,
+            t0,
+            oversized_count,
+            3,
+            100,
+        );
+        let expected_part_ids: Vec<String> =
+            run.partitions.iter().map(|p| p.id.to_string()).collect();
+        store.seed_historical_run_for_bench(run).expect("seed run");
+
+        let audit_start = store.audit_read().expect("audit read").entries.len();
+        let locks_before = store.audit_log_write_lock_count();
+        let outcomes = tokio::time::timeout(
+            Duration::from_secs(30),
+            store.reap_timed_out_executions(t0 + SignedDuration::from_secs(31)),
+        )
+        .await
+        .expect("oversized timeout burst must not deadlock")
+        .expect("oversized reap succeeds");
+        let locks_after = store.audit_log_write_lock_count();
+
+        assert_eq!(outcomes.len(), oversized_count);
+        assert_eq!(
+            locks_after - locks_before,
+            oversized_count.div_ceil(AUDIT_WORKER_MAX_BATCH_SIZE),
+            "oversized burst must commit in bounded chunks of AUDIT_WORKER_MAX_BATCH_SIZE"
+        );
+
+        let entries = audit_entries_since(&store, audit_start);
+        assert_eq!(entries.len(), oversized_count);
+        for (idx, entry) in entries.iter().enumerate() {
+            assert_eq!(entry.seq, entries[0].seq + idx as u64);
+            assert_eq!(entry.action, "partition.timeout");
+            assert_eq!(entry.resource_id, expected_part_ids[idx]);
+        }
+
+        let verify = store.verify_audit_log().await.expect("verify_audit_log");
+        assert!(verify.chain_valid, "chain invalid: {:?}", verify.error);
+        assert!(
+            verify.pqc_signatures_valid,
+            "pqc signatures invalid: {:?}",
+            verify.error
+        );
     }
 }
 

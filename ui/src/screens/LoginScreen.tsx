@@ -107,8 +107,6 @@ export function LoginScreen({
   const [signupSubmitError, setSignupSubmitError] = useState<string | null>(null);
   const [signupPending, setSignupPending] = useState(false);
 
-  useDocumentTitle(signupOpen ? 'Create account' : 'Sign in');
-
   const mainRef = useRef<HTMLElement | null>(null);
   const headingRef = useRef<HTMLHeadingElement | null>(null);
   const usernameInputRef = useRef<HTMLInputElement | null>(null);
@@ -136,6 +134,14 @@ export function LoginScreen({
   const oidcEnabled = oidcStatus?.enabled ?? false;
   const requireSsoAuth = Boolean(oidcEnabled && oidcStatus?.require_sso_auth);
   const signupEnabled = !requireSsoAuth && signupStatusQuery.data?.enabled === true;
+
+  const documentTitle =
+    forgotPasswordOpen && !requireSsoAuth
+      ? 'Reset password'
+      : signupOpen
+        ? 'Create account'
+        : 'Sign in';
+  useDocumentTitle(documentTitle);
   const ssoProviderLabel = oidcStatus?.provider_label?.trim() || null;
   const ssoButtonLabel = ssoProviderLabel
     ? `Sign in with SSO (${ssoProviderLabel})`
