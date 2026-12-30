@@ -622,6 +622,8 @@ fn local_file_dead_letter_store_confines_writes_rejects_symlinks_and_sets_restri
     let outside = base.join("outside");
     std::fs::create_dir_all(&allowed).expect("create allowed");
     std::fs::create_dir_all(&outside).expect("create outside");
+    let allowed = std::fs::canonicalize(&allowed).expect("canonicalize allowed");
+    let outside = std::fs::canonicalize(&outside).expect("canonicalize outside");
 
     let store = LocalFileDeadLetterStore::new(allowed.clone());
 
