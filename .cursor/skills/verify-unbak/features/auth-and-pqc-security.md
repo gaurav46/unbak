@@ -12,11 +12,12 @@ Users sign in to the `unbak` Governance Console using browser-side NIST FIPS 203
 
 ## How to get to it (user POV)
 
-- **Web UI Login:** Navigate to `${UI_URL}/`. Unauthenticated visitors land on `LoginScreen`, except `/invite/:token` and `/reset-password/:token`, which render the public activation and password-reset screens.
+- **Web UI Login:** Navigate to `${UI_URL}/`. Unauthenticated visitors land on `LoginScreen`, except `/invite/:token`, `/reset-password/:token`, and `/auth/oidc/callback`, which render the public activation, password-reset, and SSO callback screens. **Create account** appears on `LoginScreen` only when signup is enabled and SSO is not required.
 - **Web UI Keys & Secrets (Post-Quantum Keys):** Click the navigation rail link **Keys & Secrets** (`/keys`) and select the **Post-Quantum Keys** tab, or open `/keys?tab=pqc` directly.
 - **Web UI Audit Log:** Click the navigation rail link **Audit Log** (`/security`, also accessible via the `/audit` alias).
 - **Web UI Users & Access / Account:** Click **Users & Access** (`/users`), or open the header account menu and choose **Account & API Tokens** to reach **Account Settings** (`/account`).
-- **REST API:** `GET /api/crypto/pqc-keys`, `POST /api/crypto/pqc-challenge`, `POST /api/auth/login`, `GET /api/audit`, `GET /api/audit/export`, `GET /api/audit/verify`, `POST /api/auth/logout`.
+- **REST API:** `GET /api/crypto/pqc-keys`, `POST /api/crypto/pqc-challenge`, `POST /api/auth/login`, `GET /api/audit`, `GET /api/audit/export`, `GET /api/audit/verify`, `POST /api/auth/logout`. OIDC status is `GET /api/auth/oidc/status`.
+- **Web UI SSO callback:** Open `${UI_URL}/auth/oidc/callback` with no `code`. The public **Single Sign-On** screen reports that the authorization code is missing.
 
 ## Driving it with Playwright and curl
 
@@ -35,6 +36,7 @@ Preconditions: Live instance started with `.cursor/skills/verify-unbak/scripts/l
   ```
   Observable result: JSON reports `"chain_valid": true`, `"pqc_signatures_valid": true`, and `entries_checked >= 1`.
 - **Sign out cleanly:** Click `page.getByRole('region', { name: /signed-in user/i }).getByRole('button', { name: /account menu$/i })`, then `page.getByRole('menu', { name: /^account menu$/i }).getByRole('menuitem', { name: /sign out/i })`, and assert `await expect(page.getByRole('heading', { name: /sign in to unbak/i })).toBeVisible()`. Observable result: the UI clears the in-memory token, best-effort calls `POST /api/auth/logout`, and returns to `LoginScreen`.
+- **Open the public SSO callback without a code:** After sign-out, `page.goto(`${UI_URL}/auth/oidc/callback`)`, wait until `Loading screen…` is gone, and assert `page.getByRole('heading', { name: /single sign-on/i, level: 1 })` plus `page.getByText(/missing single sign-on authorization code/i)`. Capture `${PROOF_DIR}/oidc-callback-missing-code.png`. Observable result: the callback is public and fails closed without a `code` query param.
 
 ## Gotchas
 
@@ -42,4 +44,6 @@ Preconditions: Live instance started with `.cursor/skills/verify-unbak/scripts/l
 - **Session tokens live in memory only:** A full browser reload (`page.reload()`) clears the in-memory `unbak_pqt_` token and returns to `LoginScreen` by design; do not expect session persistence across hard reloads.
 - **Bootstrap admin vs mock accounts:** In `--mode live`, only `admin` and `approver` (with throwaway passwords in `$ADMIN_PW_FILE` / `$APPROVER_PW_FILE`) exist; mock accounts (`casey.admin` / `demo-password`) only work in `--mode mock`.
 - **Desktop Sign out is a menu item:** `getByRole('button', { name: /sign out/i })` matches nothing until the account menu is open, and even then the control is a `menuitem`.
-- **Wait for lazy screens:** After navigation, wait until `Loading screen…` disappears before asserting screen body content. The shell `h1` appears first.
+- **Wait for lazy screens:** After navigation, wait until the screen-specific status (`Loading Keys & Secrets…`, `Loading Audit Log…`, or the generic `Loading screen…`) disappears before asserting screen body content. The shell `h1` appears first.
+- **Encrypted banner is async:** `Encrypted sign-in active` appears after `GET /api/crypto/pqc-keys`. Wait for that banner before filling the form; an immediate screenshot can still show the login skeleton.
+- **Signup stays off unless enabled:** A bootstrap live instance does not show **Create account** unless the server reports signup enabled.
