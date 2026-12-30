@@ -13845,8 +13845,15 @@ impl InMemoryStore {
         let column_ids = Arc::new(column_ids_map);
         let tables_discovered = u32::try_from(new_tables.len()).unwrap_or(u32::MAX);
 
+        let valid_json_schemas: Vec<crate::models::JsonColumnSchemaDto> = req
+            .json_schemas
+            .into_iter()
+            .filter(|schema| {
+                column_ids.contains_key(&(schema.table_ref.clone(), schema.column_name.clone()))
+            })
+            .collect();
         let bounded_json_schemas = Arc::new(crate::models::bound_discovery_json_schemas(
-            req.json_schemas,
+            valid_json_schemas,
             crate::models::MAX_DISCOVERY_JSON_SCHEMAS_BYTES,
         ));
         let mut raw_samples_vec = Vec::new();

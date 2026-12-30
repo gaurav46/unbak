@@ -25,6 +25,7 @@ import type {
 
 export const MAX_LINK_GROUP_LEN = 64;
 export const MAX_EMAIL_DOMAIN_LEN = 253;
+export const MAX_PATH_RULES = 64;
 export const DEFAULT_FAKE_EMAIL_DOMAIN = 'synthetic.invalid';
 
 const LINK_GROUP_PATTERN = /^[A-Za-z0-9_-]+$/;

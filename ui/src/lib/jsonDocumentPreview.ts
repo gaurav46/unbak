@@ -33,6 +33,13 @@ export interface JsonMaskPreviewResult {
   transformedPaths: Set<string>;
 }
 
+const MAX_PREVIEW_DEPTH = 16;
+const MAX_PREVIEW_STEPS = 4096;
+
+function isUnsafeObjectKey(key: string): boolean {
+  return key === '__proto__' || key === 'constructor' || key === 'prototype';
+}
+
 function formatChildFieldPath(parent: string, key: string): string {
   return /^[A-Za-z0-9_-]+$/.test(key)
     ? `${parent}.${key}`
@@ -81,9 +88,46 @@ export function buildSingleDocumentTree(
   normalizedPath = '$',
   key = '$',
   depth = 0,
+  budget: { steps: number } = { steps: 0 },
 ): SingleDocumentTreeNode {
   const valueType = inferJsonValueKind(doc);
+  budget.steps += 1;
+  if (depth >= MAX_PREVIEW_DEPTH || budget.steps > MAX_PREVIEW_STEPS) {
+    return {
+      instancePath,
+      normalizedPath,
+      key,
+      depth,
+      valueType,
+      isLeaf: true,
+      leafValue:
+        doc === null || doc === undefined
+          ? 'null'
+          : typeof doc === 'object'
+            ? Array.isArray(doc)
+              ? '[...]'
+              : '{...}'
+            : typeof doc === 'string' || typeof doc === 'number' || typeof doc === 'boolean'
+              ? String(doc)
+              : JSON.stringify(doc),
+      children: [],
+    };
+  }
   if (Array.isArray(doc)) {
+    const children: SingleDocumentTreeNode[] = [];
+    for (let idx = 0; idx < doc.length; idx += 1) {
+      if (budget.steps >= MAX_PREVIEW_STEPS) break;
+      children.push(
+        buildSingleDocumentTree(
+          doc[idx],
+          `${instancePath}[${idx}]`,
+          `${normalizedPath}[*]`,
+          `[${idx}]`,
+          depth + 1,
+          budget,
+        ),
+      );
+    }
     return {
       instancePath,
       normalizedPath,
@@ -92,19 +136,25 @@ export function buildSingleDocumentTree(
       valueType: 'array',
       isLeaf: false,
       leafValue: null,
-      children: doc.map((item, idx) =>
-        buildSingleDocumentTree(
-          item,
-          `${instancePath}[${idx}]`,
-          `${normalizedPath}[*]`,
-          `[${idx}]`,
-          depth + 1,
-        ),
-      ),
+      children,
     };
   }
   if (doc !== null && typeof doc === 'object') {
     const obj = doc as Record<string, unknown>;
+    const children: SingleDocumentTreeNode[] = [];
+    for (const [childKey, childVal] of Object.entries(obj)) {
+      if (budget.steps >= MAX_PREVIEW_STEPS) break;
+      children.push(
+        buildSingleDocumentTree(
+          childVal,
+          formatChildFieldPath(instancePath, childKey),
+          formatChildFieldPath(normalizedPath, childKey),
+          childKey,
+          depth + 1,
+          budget,
+        ),
+      );
+    }
     return {
       instancePath,
       normalizedPath,
@@ -113,15 +163,7 @@ export function buildSingleDocumentTree(
       valueType: 'object',
       isLeaf: false,
       leafValue: null,
-      children: Object.entries(obj).map(([childKey, childVal]) =>
-        buildSingleDocumentTree(
-          childVal,
-          formatChildFieldPath(instancePath, childKey),
-          formatChildFieldPath(normalizedPath, childKey),
-          childKey,
-          depth + 1,
-        ),
-      ),
+      children,
     };
   }
   return {
@@ -234,36 +276,44 @@ export function jsonPathRuleMatchesNormalizedPath(
   const targetSegs = parseJsonPathSegments(normalizedTargetPath);
   if (ruleSegs.length === 0 || targetSegs.length === 0) return false;
 
+  const memo = new Map<string, boolean>();
   const matchFrom = (ri: number, ti: number): boolean => {
-    if (ri === ruleSegs.length) return ti === targetSegs.length;
-    const r = ruleSegs[ri]!;
-    if (r.kind === 'recursive_wildcard') {
-      for (let nextTi = ti; nextTi <= targetSegs.length; nextTi += 1) {
-        if (matchFrom(ri + 1, nextTi)) return true;
-      }
-      return false;
-    }
-    if (r.kind === 'recursive_field') {
-      for (let nextTi = ti; nextTi < targetSegs.length; nextTi += 1) {
-        const t = targetSegs[nextTi]!;
-        if (t.kind === 'field' && t.value === r.value && matchFrom(ri + 1, nextTi + 1)) {
-          return true;
+    const cacheKey = `${ri}:${ti}`;
+    const cached = memo.get(cacheKey);
+    if (cached !== undefined) return cached;
+    let result = false;
+    if (ri === ruleSegs.length) {
+      result = ti === targetSegs.length;
+    } else {
+      const r = ruleSegs[ri]!;
+      if (r.kind === 'recursive_wildcard') {
+        for (let nextTi = ti; nextTi <= targetSegs.length; nextTi += 1) {
+          if (matchFrom(ri + 1, nextTi)) {
+            result = true;
+            break;
+          }
+        }
+      } else if (r.kind === 'recursive_field') {
+        for (let nextTi = ti; nextTi < targetSegs.length; nextTi += 1) {
+          const t = targetSegs[nextTi]!;
+          if (t.kind === 'field' && t.value === r.value && matchFrom(ri + 1, nextTi + 1)) {
+            result = true;
+            break;
+          }
+        }
+      } else if (ti < targetSegs.length) {
+        const t = targetSegs[ti]!;
+        if (r.kind === 'wildcard') {
+          result = matchFrom(ri + 1, ti + 1);
+        } else if (r.kind === 'index' && (t.kind === 'wildcard' || t.kind === 'index')) {
+          result = matchFrom(ri + 1, ti + 1);
+        } else if (r.kind === 'field' && t.kind === 'field' && r.value === t.value) {
+          result = matchFrom(ri + 1, ti + 1);
         }
       }
-      return false;
     }
-    if (ti >= targetSegs.length) return false;
-    const t = targetSegs[ti]!;
-    if (r.kind === 'wildcard') {
-      return matchFrom(ri + 1, ti + 1);
-    }
-    if (r.kind === 'index' && (t.kind === 'wildcard' || t.kind === 'index')) {
-      return matchFrom(ri + 1, ti + 1);
-    }
-    if (r.kind === 'field' && t.kind === 'field' && r.value === t.value) {
-      return matchFrom(ri + 1, ti + 1);
-    }
-    return false;
+    memo.set(cacheKey, result);
+    return result;
   };
   return matchFrom(0, 0);
 }
@@ -385,6 +435,7 @@ export function evaluateJsonMaskPreview(
 ): JsonMaskPreviewResult {
   const matchedPaths = new Set<string>();
   const transformedPaths = new Set<string>();
+  let steps = 0;
 
   const transformNode = (
     node: unknown,
@@ -392,7 +443,12 @@ export function evaluateJsonMaskPreview(
     segIdx: number,
     normalizedPath: string,
     rule: PathRuleParam,
+    depth: number,
   ): unknown => {
+    steps += 1;
+    if (depth > MAX_PREVIEW_DEPTH || steps > MAX_PREVIEW_STEPS) {
+      return node;
+    }
     if (segIdx >= segs.length) {
       matchedPaths.add(normalizedPath);
       const next = applyLeafActionPreview(node, normalizedPath, rule.action, rule.transform_params);
@@ -404,19 +460,26 @@ export function evaluateJsonMaskPreview(
 
     const seg = segs[segIdx]!;
     if (seg.kind === 'recursive_field' || seg.kind === 'recursive_wildcard') {
-      const walkRecursive = (current: unknown, currPath: string): unknown => {
+      const walkRecursive = (current: unknown, currPath: string, currDepth: number): unknown => {
+        steps += 1;
+        if (currDepth > MAX_PREVIEW_DEPTH || steps > MAX_PREVIEW_STEPS) {
+          return current;
+        }
         if (Array.isArray(current)) {
-          return current.map((item) => walkRecursive(item, `${currPath}[*]`));
+          return current.map((item) => walkRecursive(item, `${currPath}[*]`, currDepth + 1));
         }
         if (current !== null && typeof current === 'object') {
           const obj = current as Record<string, unknown>;
           const copy: Record<string, unknown> = {};
           for (const [k, v] of Object.entries(obj)) {
+            if (isUnsafeObjectKey(k)) continue;
             const childPath = formatChildFieldPath(currPath, k);
             const matchesHere = seg.kind === 'recursive_wildcard' || seg.value === k;
-            let nextVal = matchesHere ? transformNode(v, segs, segIdx + 1, childPath, rule) : v;
+            let nextVal = matchesHere
+              ? transformNode(v, segs, segIdx + 1, childPath, rule, currDepth + 1)
+              : v;
             if (nextVal !== undefined && nextVal !== null && typeof nextVal === 'object') {
-              nextVal = walkRecursive(nextVal, childPath);
+              nextVal = walkRecursive(nextVal, childPath, currDepth + 1);
             }
             if (nextVal !== undefined) {
               copy[k] = nextVal;
@@ -426,7 +489,7 @@ export function evaluateJsonMaskPreview(
         }
         return current;
       };
-      return walkRecursive(node, normalizedPath);
+      return walkRecursive(node, normalizedPath, depth);
     }
 
     if (Array.isArray(node)) {
@@ -435,7 +498,7 @@ export function evaluateJsonMaskPreview(
         return (node as unknown[])
           .map((item: unknown, idx): unknown =>
             seg.kind === 'wildcard' || idx === targetIdx
-              ? transformNode(item, segs, segIdx + 1, `${normalizedPath}[*]`, rule)
+              ? transformNode(item, segs, segIdx + 1, `${normalizedPath}[*]`, rule, depth + 1)
               : item,
           )
           .filter((item) => item !== undefined);
@@ -445,20 +508,30 @@ export function evaluateJsonMaskPreview(
 
     if (node !== null && typeof node === 'object') {
       const obj = node as Record<string, unknown>;
-      const copy: Record<string, unknown> = { ...obj };
+      const copy: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(obj)) {
+        if (!isUnsafeObjectKey(k)) {
+          copy[k] = v;
+        }
+      }
       if (seg.kind === 'wildcard') {
         for (const [k, v] of Object.entries(obj)) {
+          if (isUnsafeObjectKey(k)) continue;
           const childPath = formatChildFieldPath(normalizedPath, k);
-          const nextVal = transformNode(v, segs, segIdx + 1, childPath, rule);
+          const nextVal = transformNode(v, segs, segIdx + 1, childPath, rule, depth + 1);
           if (nextVal === undefined) {
             delete copy[k];
           } else {
             copy[k] = nextVal;
           }
         }
-      } else if (seg.kind === 'field' && Object.hasOwn(obj, seg.value)) {
+      } else if (
+        seg.kind === 'field' &&
+        !isUnsafeObjectKey(seg.value) &&
+        Object.hasOwn(obj, seg.value)
+      ) {
         const childPath = formatChildFieldPath(normalizedPath, seg.value);
-        const nextVal = transformNode(obj[seg.value], segs, segIdx + 1, childPath, rule);
+        const nextVal = transformNode(obj[seg.value], segs, segIdx + 1, childPath, rule, depth + 1);
         if (nextVal === undefined) {
           delete copy[seg.value];
         } else {
@@ -474,9 +547,10 @@ export function evaluateJsonMaskPreview(
   let transformed: unknown = originalDoc !== undefined ? structuredClone(originalDoc) : originalDoc;
 
   for (const rule of rules) {
+    if (steps > MAX_PREVIEW_STEPS) break;
     const segs = parseJsonPathSegments(rule.path);
     if (segs.length === 0) continue;
-    transformed = transformNode(transformed, segs, 0, '$', rule);
+    transformed = transformNode(transformed, segs, 0, '$', rule, 0);
   }
 
   return {

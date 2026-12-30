@@ -8062,6 +8062,22 @@ pub fn bound_json_column_schema(
             truncated = true;
             break;
         }
+        if node.key.len() > MAX_JSON_SCHEMA_LEAF_BYTES {
+            node.key = truncate_utf8_bytes(&node.key, MAX_JSON_SCHEMA_LEAF_BYTES).to_owned();
+            truncated = true;
+        }
+        if node.path.len() > unbak_policy::MAX_PATH_EXPRESSION_BYTES {
+            node.path =
+                truncate_utf8_bytes(&node.path, unbak_policy::MAX_PATH_EXPRESSION_BYTES).to_owned();
+            truncated = true;
+        }
+        if let Some(parent) = node.parent_path.as_mut()
+            && parent.len() > unbak_policy::MAX_PATH_EXPRESSION_BYTES
+        {
+            *parent =
+                truncate_utf8_bytes(parent, unbak_policy::MAX_PATH_EXPRESSION_BYTES).to_owned();
+            truncated = true;
+        }
         node.frequency = if node.frequency.is_finite() {
             node.frequency.clamp(0.0, 1.0)
         } else {

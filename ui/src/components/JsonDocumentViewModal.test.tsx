@@ -203,4 +203,32 @@ describe('JsonDocumentViewModal', () => {
     expect(applied).toHaveLength(1);
     expect(applied[0]!.path.startsWith('$')).toBe(true);
   });
+
+  it('enforces MAX_PATH_RULES client-side and supports accessible keyboard tab navigation', () => {
+    const sixtyFourRules: PathRuleParam[] = Array.from({ length: 64 }, (_, i) => ({
+      path: `$.field_${i}`,
+      action: 'redact',
+    }));
+    renderModal({ pathRules: sixtyFourRules });
+    const dialog = screen.getByRole('dialog');
+
+    expect(within(dialog).getByTestId('doc-view-add-manual-rule')).toBeDisabled();
+    expect(within(dialog).getByTestId('inspector-max-rules-warning')).toBeInTheDocument();
+
+    const hybridTab = within(dialog).getByTestId('doc-view-tab-hybrid');
+    const singleTab = within(dialog).getByTestId('doc-view-tab-single');
+    const tabPanel = within(dialog).getByRole('tabpanel');
+    expect(hybridTab.getAttribute('aria-controls')).toBe(tabPanel.id);
+    expect(singleTab.getAttribute('aria-controls')).toBeNull();
+    expect(tabPanel.getAttribute('aria-labelledby')).toBe(hybridTab.id);
+
+    fireEvent.keyDown(hybridTab, { key: 'ArrowRight' });
+    expect(singleTab).toHaveAttribute('aria-selected', 'true');
+    expect(singleTab.getAttribute('aria-controls')).toBe(tabPanel.id);
+    expect(tabPanel.getAttribute('aria-labelledby')).toBe(singleTab.id);
+
+    fireEvent.keyDown(singleTab, { key: 'ArrowLeft' });
+    expect(hybridTab).toHaveAttribute('aria-selected', 'true');
+    expect(tabPanel.getAttribute('aria-labelledby')).toBe(hybridTab.id);
+  });
 });

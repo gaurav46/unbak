@@ -153,4 +153,30 @@ describe('jsonDocumentPreview helpers', () => {
     expect(transformed.patient.contacts[0]!.phone).toBeNull();
     expect(transformed.patient.contacts[1]!.phone).toBeNull();
   });
+
+  it('bounds deeply nested documents and ignores prototype-pollution keys', () => {
+    let deep: Record<string, unknown> = { leaf: 'v' };
+    for (let i = 0; i < 40; i += 1) {
+      deep = { [`k${i}`]: deep };
+    }
+    const tree = buildSingleDocumentTree(deep);
+    let maxDepth = 0;
+    const walkDepth = (n: typeof tree) => {
+      maxDepth = Math.max(maxDepth, n.depth);
+      for (const c of n.children) walkDepth(c);
+    };
+    walkDepth(tree);
+    expect(maxDepth).toBeLessThanOrEqual(16);
+
+    const parsedWithProto = JSON.parse('{"__proto__":{"polluted":"yes"},"safe":"ok"}') as Record<
+      string,
+      unknown
+    >;
+    const preview = evaluateJsonMaskPreview(parsedWithProto, [
+      { path: '$.__proto__.polluted', action: 'constant', transform_params: { value: 'bad' } },
+      { path: '$..*', action: 'redact' },
+    ]);
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    expect(Object.hasOwn(preview.transformed as Record<string, unknown>, '__proto__')).toBe(false);
+  });
 });

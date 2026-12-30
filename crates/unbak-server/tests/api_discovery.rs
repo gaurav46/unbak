@@ -1669,11 +1669,13 @@ async fn complete_discovery_stores_and_serves_bounded_json_schemas_in_catalog() 
 
     let store = Arc::new(InMemoryStore::new());
     let app = build_router(AppState::new(store.clone()));
+    let operator_pw = format!("Syn-{}!", Uuid::new_v4());
+    let steward_pw = format!("Syn-{}!", Uuid::new_v4());
     let operator_tok = create_and_login(
         &app,
         &store,
         "operator.json",
-        "SyntheticPass!1234",
+        &operator_pw,
         vec![Role::Operator],
     )
     .await;
@@ -1681,7 +1683,7 @@ async fn complete_discovery_stores_and_serves_bounded_json_schemas_in_catalog() 
         &app,
         &store,
         "steward.json",
-        "SyntheticPass!1234",
+        &steward_pw,
         vec![Role::DataSteward],
     )
     .await;
@@ -1754,42 +1756,85 @@ async fn complete_discovery_stores_and_serves_bounded_json_schemas_in_catalog() 
         }],
         suggestions: Vec::new(),
         table_samples: Vec::new(),
-        json_schemas: vec![JsonColumnSchemaDto {
-            table_ref: "clinical.encounters".to_owned(),
-            column_name: "payload_json".to_owned(),
-            sampled_rows: 100,
-            parse_error_rows: 0,
-            truncated: false,
-            nodes: vec![
-                JsonSchemaNodeDto {
+        json_schemas: vec![
+            JsonColumnSchemaDto {
+                table_ref: "clinical.encounters".to_owned(),
+                column_name: "payload_json".to_owned(),
+                sampled_rows: 100,
+                parse_error_rows: 0,
+                truncated: false,
+                nodes: vec![
+                    JsonSchemaNodeDto {
+                        path: "$".to_owned(),
+                        key: "$".to_owned(),
+                        parent_path: None,
+                        depth: 0,
+                        value_types: vec![JsonValueKind::Object],
+                        present_count: 100,
+                        frequency: 1.0,
+                        is_leaf: false,
+                        masked_samples: Vec::new(),
+                        sensitivity_hint: None,
+                    },
+                    JsonSchemaNodeDto {
+                        path: "$.patient.ssn".to_owned(),
+                        key: "ssn".to_owned(),
+                        parent_path: Some("$.patient".to_owned()),
+                        depth: 2,
+                        value_types: vec![JsonValueKind::String],
+                        present_count: 98,
+                        frequency: 0.98,
+                        is_leaf: true,
+                        masked_samples: vec!["***-**-6789".to_owned()],
+                        sensitivity_hint: Some("phi.direct".to_owned()),
+                    },
+                ],
+                sample_documents: vec![json!({
+                    "patient": { "ssn": "***-**-6789" }
+                })],
+            },
+            // Orphan table_ref/column_name not present in `tables` must be dropped server-side.
+            JsonColumnSchemaDto {
+                table_ref: "clinical.unknown_table".to_owned(),
+                column_name: "payload_json".to_owned(),
+                sampled_rows: 10,
+                parse_error_rows: 0,
+                truncated: false,
+                nodes: vec![JsonSchemaNodeDto {
                     path: "$".to_owned(),
                     key: "$".to_owned(),
                     parent_path: None,
                     depth: 0,
                     value_types: vec![JsonValueKind::Object],
-                    present_count: 100,
+                    present_count: 10,
                     frequency: 1.0,
                     is_leaf: false,
                     masked_samples: Vec::new(),
                     sensitivity_hint: None,
-                },
-                JsonSchemaNodeDto {
-                    path: "$.patient.ssn".to_owned(),
-                    key: "ssn".to_owned(),
-                    parent_path: Some("$.patient".to_owned()),
-                    depth: 2,
-                    value_types: vec![JsonValueKind::String],
-                    present_count: 98,
-                    frequency: 0.98,
-                    is_leaf: true,
-                    masked_samples: vec!["***-**-6789".to_owned()],
-                    sensitivity_hint: Some("phi.direct".to_owned()),
-                },
-            ],
-            sample_documents: vec![json!({
-                "patient": { "ssn": "***-**-6789" }
-            })],
-        }],
+                }],
+                sample_documents: Vec::new(),
+            },
+            JsonColumnSchemaDto {
+                table_ref: "clinical.encounters".to_owned(),
+                column_name: "nonexistent_col".to_owned(),
+                sampled_rows: 10,
+                parse_error_rows: 0,
+                truncated: false,
+                nodes: vec![JsonSchemaNodeDto {
+                    path: "$".to_owned(),
+                    key: "$".to_owned(),
+                    parent_path: None,
+                    depth: 0,
+                    value_types: vec![JsonValueKind::Object],
+                    present_count: 10,
+                    frequency: 1.0,
+                    is_leaf: false,
+                    masked_samples: Vec::new(),
+                    sensitivity_hint: None,
+                }],
+                sample_documents: Vec::new(),
+            },
+        ],
     };
 
     let (status, complete_val) = send_json(

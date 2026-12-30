@@ -1,4 +1,12 @@
-import { useId, useMemo, useState, type ReactNode } from 'react';
+import {
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type ReactNode,
+  type RefObject,
+} from 'react';
 import {
   ChevronDown,
   ChevronLeft,
@@ -31,6 +39,7 @@ import {
   defaultPathRuleForAction,
   isLowerEnvLeafActionBlocked,
   LEAF_COLUMN_ACTIONS,
+  MAX_PATH_RULES,
   pickPriorityDiscoveredJsonPath,
   type PolicyColumnContext,
 } from '../lib/transformParams';
@@ -44,6 +53,7 @@ import { ScrollableRegion } from './ScrollableRegion';
 export interface JsonDocumentViewModalProps {
   open: boolean;
   onClose: () => void;
+  returnFocusRef?: RefObject<HTMLElement | null>;
   tableRef: string;
   columnName: string;
   jsonSchema: JsonColumnSchema | null;
@@ -158,6 +168,7 @@ function renderFormattedJsonValue(
 export function JsonDocumentViewModal({
   open,
   onClose,
+  returnFocusRef,
   tableRef,
   columnName,
   jsonSchema,
@@ -174,10 +185,15 @@ export function JsonDocumentViewModal({
   onApplyRules,
 }: JsonDocumentViewModalProps) {
   const titleId = useId();
+  const hybridTabId = useId();
+  const singleTabId = useId();
+  const treeTabPanelId = useId();
   const searchInputId = useId();
   const transformSelectId = useId();
   const manualPathInputId = useId();
   const blockedWarningId = useId();
+  const hybridTabRef = useRef<HTMLButtonElement | null>(null);
+  const singleTabRef = useRef<HTMLButtonElement | null>(null);
 
   const columnContext = useMemo<PolicyColumnContext>(
     () => ({
@@ -357,15 +373,45 @@ export function JsonDocumentViewModal({
     ? isLowerEnvLeafActionBlocked(inspectedRule.action, columnContext)
     : false;
 
+  const isAtMaxPathRules = draftRules.length >= MAX_PATH_RULES;
+  const exceedsMaxPathRules = draftRules.length > MAX_PATH_RULES;
+
   const hasInvalidDraftRule = useMemo(
     () =>
       draftRules.length === 0 ||
+      draftRules.length > MAX_PATH_RULES ||
       draftRules.some(
         (r) =>
           !r.path.trim().startsWith('$') || isLowerEnvLeafActionBlocked(r.action, columnContext),
       ),
     [draftRules, columnContext],
   );
+
+  const handleViewTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
+    if (
+      event.key !== 'ArrowLeft' &&
+      event.key !== 'ArrowRight' &&
+      event.key !== 'Home' &&
+      event.key !== 'End'
+    ) {
+      return;
+    }
+    event.preventDefault();
+    const nextMode: ViewMode =
+      event.key === 'Home'
+        ? 'hybrid'
+        : event.key === 'End'
+          ? 'single'
+          : viewMode === 'hybrid'
+            ? 'single'
+            : 'hybrid';
+    setViewMode(nextMode);
+    if (nextMode === 'hybrid') {
+      hybridTabRef.current?.focus();
+    } else {
+      singleTabRef.current?.focus();
+    }
+  };
 
   const handleSelectLeafTransform = (nextValue: string) => {
     if (!editable || !inspectedPath) return;
@@ -389,6 +435,7 @@ export function JsonDocumentViewModal({
         ),
       );
     } else {
+      if (draftRules.length >= MAX_PATH_RULES) return;
       const seeded = patchLeafSubRule(
         defaultPathRuleForAction('json_mask', inspectedPath, columnContext, jsonSchema),
         { action: nextAction },
@@ -417,7 +464,7 @@ export function JsonDocumentViewModal({
   };
 
   const handleAddManualRule = () => {
-    if (!editable) return;
+    if (!editable || draftRules.length >= MAX_PATH_RULES) return;
     const existingSet = new Set(draftRules.map((r) => r.path.trim()));
     const seededPath = pickPriorityDiscoveredJsonPath(jsonSchema, existingSet) ?? '$.patient.name';
     const nextRule = defaultPathRuleForAction('json_mask', seededPath, columnContext, jsonSchema);
@@ -591,6 +638,7 @@ export function JsonDocumentViewModal({
       open={open}
       onClose={onClose}
       labelledBy={titleId}
+      returnFocusRef={returnFocusRef}
       dialogTestId="json-document-view-modal"
       className="flex h-[min(760px,90vh)] w-[min(1260px,96vw)] max-w-none flex-col overflow-hidden rounded-xl border border-slate-200 bg-white p-0 shadow-2xl"
     >
@@ -625,11 +673,16 @@ export function JsonDocumentViewModal({
           aria-label="Document view mode"
         >
           <button
+            ref={hybridTabRef}
+            id={hybridTabId}
             type="button"
             role="tab"
             aria-selected={viewMode === 'hybrid'}
+            aria-controls={viewMode === 'hybrid' ? treeTabPanelId : undefined}
+            tabIndex={viewMode === 'hybrid' ? 0 : -1}
             data-testid="doc-view-tab-hybrid"
             onClick={() => setViewMode('hybrid')}
+            onKeyDown={handleViewTabKeyDown}
             className={`rounded-md px-3 py-1 text-xs font-medium transition-colors ${
               viewMode === 'hybrid'
                 ? 'bg-emerald-700 text-white shadow-xs'
@@ -639,11 +692,16 @@ export function JsonDocumentViewModal({
             Hybrid view
           </button>
           <button
+            ref={singleTabRef}
+            id={singleTabId}
             type="button"
             role="tab"
             aria-selected={viewMode === 'single'}
+            aria-controls={viewMode === 'single' ? treeTabPanelId : undefined}
+            tabIndex={viewMode === 'single' ? 0 : -1}
             data-testid="doc-view-tab-single"
             onClick={() => setViewMode('single')}
+            onKeyDown={handleViewTabKeyDown}
             className={`rounded-md px-3 py-1 text-xs font-medium transition-colors ${
               viewMode === 'single'
                 ? 'bg-emerald-700 text-white shadow-xs'
@@ -762,8 +820,14 @@ export function JsonDocumentViewModal({
                 <button
                   type="button"
                   data-testid="doc-view-add-manual-rule"
+                  disabled={isAtMaxPathRules}
                   onClick={handleAddManualRule}
-                  className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-emerald-700 hover:bg-emerald-50"
+                  title={
+                    isAtMaxPathRules
+                      ? `Maximum of ${MAX_PATH_RULES} JSONPath rules reached`
+                      : undefined
+                  }
+                  className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-emerald-700 hover:bg-emerald-50 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   <Plus className="h-3 w-3" aria-hidden="true" />
                   Manual path
@@ -806,7 +870,13 @@ export function JsonDocumentViewModal({
           )}
 
           {/* Tree / Empty-discovery Content */}
-          <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2" data-testid="doc-view-tree">
+          <div
+            id={treeTabPanelId}
+            role="tabpanel"
+            aria-labelledby={viewMode === 'hybrid' ? hybridTabId : singleTabId}
+            className="min-h-0 flex-1 overflow-y-auto px-2 py-2"
+            data-testid="doc-view-tree"
+          >
             {jsonSchema?.truncated && (
               <div className="mb-2 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-900">
                 <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -977,7 +1047,7 @@ export function JsonDocumentViewModal({
                 <Select
                   id={transformSelectId}
                   data-testid="inspector-transform-select"
-                  disabled={!editable}
+                  disabled={!editable || (inspectedRule === null && isAtMaxPathRules)}
                   aria-invalid={isInspectedActionBlocked || undefined}
                   aria-describedby={isInspectedActionBlocked ? blockedWarningId : undefined}
                   value={inspectedRule ? inspectedRule.action : 'unmasked'}
@@ -1083,6 +1153,18 @@ export function JsonDocumentViewModal({
                 >
                   At least one JSONPath rule is required for{' '}
                   <span className="font-mono">json_mask</span>.
+                </p>
+              )}
+
+              {(isAtMaxPathRules || exceedsMaxPathRules) && (
+                <p
+                  role="alert"
+                  data-testid="inspector-max-rules-warning"
+                  className="rounded-md border border-amber-200 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-900"
+                >
+                  {exceedsMaxPathRules
+                    ? `Too many JSONPath rules (${draftRules.length}/${MAX_PATH_RULES}). Remove rules before applying.`
+                    : `Maximum of ${MAX_PATH_RULES} JSONPath rules reached.`}
                 </p>
               )}
             </div>

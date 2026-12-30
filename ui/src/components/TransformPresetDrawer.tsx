@@ -4215,6 +4215,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
         <JsonDocumentViewModal
           open={isDocumentViewOpen}
           onClose={() => setIsDocumentViewOpen(false)}
+          returnFocusRef={openDocumentViewButtonRef}
           tableRef={`${tableRule.schema_name}.${tableRule.table_name}`}
           columnName={effectiveRule.column}
           jsonSchema={jsonColumnSchema}
