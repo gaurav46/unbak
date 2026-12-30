@@ -7981,7 +7981,7 @@ describe('TransformPresetDrawer', () => {
     await user.selectOptions(handoffSelect, 'geo');
     expect(onRequestGeoEditor).toHaveBeenCalledTimes(1);
     expect(onUpdateColumn).not.toHaveBeenCalled();
-
+  });
 
   it('launches Document View for json_mask columns and seeds new path rules from discovered JSON schema', () => {
     const queryClient = new QueryClient({

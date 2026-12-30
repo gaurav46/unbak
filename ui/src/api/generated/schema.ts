@@ -2822,6 +2822,11 @@ export interface components {
             /** Format: uuid */
             policy_version_id: string;
         };
+        ArrayElementRuleParam: {
+            action: components["schemas"]["ColumnAction"];
+            key_name?: string | null;
+            transform_params?: components["schemas"]["TransformParams"] | null;
+        };
         AuditEntry: {
             action: string;
             /** Format: uuid */
@@ -3057,7 +3062,7 @@ export interface components {
             target_mode?: components["schemas"]["TargetMode"] | null;
         };
         /** @enum {string} */
-        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask" | "html_mask" | "csv_mask" | "character_scramble" | "regex_mask" | "find_and_replace" | "noise" | "constant" | "categorical" | "custom_categorical" | "sequential_integer" | "random_number" | "random_boolean" | "random_timestamp" | "template" | "algebraic" | "cross_table_sum" | "continuous" | "event_timestamps" | "geo";
+        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask" | "html_mask" | "csv_mask" | "character_scramble" | "regex_mask" | "find_and_replace" | "noise" | "constant" | "categorical" | "custom_categorical" | "sequential_integer" | "random_number" | "random_boolean" | "random_timestamp" | "template" | "algebraic" | "cross_table_sum" | "continuous" | "event_timestamps" | "geo" | "array_map";
         ColumnFkInheritanceDto: {
             conflict_reason?: string | null;
             constraint_name: string;
@@ -5538,6 +5543,7 @@ export interface components {
             differential_privacy?: boolean | null;
             dp_epsilon?: number | null;
             dp_min_category_count?: number | null;
+            element_rule?: components["schemas"]["ArrayElementRuleParam"] | null;
             email_domain?: string | null;
             end_timestamp?: string | null;
             epsilon?: number | null;
@@ -5563,6 +5569,7 @@ export interface components {
             mode?: components["schemas"]["GeneralizeMode"] | null;
             noise_mode?: components["schemas"]["NoiseMode"] | null;
             on_divide_by_zero?: components["schemas"]["DivisionByZeroBehavior"] | null;
+            on_element_error?: components["schemas"]["ParseErrorFallback"] | null;
             on_empty_group?: components["schemas"]["EmptyGroupFallback"] | null;
             on_no_match?: components["schemas"]["NoMatchFallback"] | null;
             on_null_reference?: components["schemas"]["NullReferenceBehavior"] | null;
@@ -5572,6 +5579,7 @@ export interface components {
             path_rules?: components["schemas"]["PathRuleParam"][] | null;
             percent_true?: number | null;
             preserve_case?: boolean | null;
+            preserve_null_elements?: boolean | null;
             preserve_nulls?: boolean | null;
             preserve_quotes?: boolean | null;
             quote_char?: string | null;
