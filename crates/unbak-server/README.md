@@ -300,6 +300,7 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   `regex_mask_array`, `find_and_replace_array`, `noise_array`, `constant_array`,
   `categorical_array`, `categorical_array_partitioned`, `continuous_arrays_partitioned`,
   `custom_categorical_array`, `sequential_integer_array`, `random_number_array`,
+  `random_boolean_array`,
   `event_timestamps_sequence_arrays`, `evaluate_template_row`, and `evaluate_algebraic_preview_row`,
   while emitting a warning and omitting output for `cross_table_sum`, which aggregates child rows at
   pipeline execution time) on `tokio::task::spawn_blocking` with
@@ -355,7 +356,8 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   `min`, `max`, `differential_privacy`, `epsilon`, `min_partition_size`, `preserve_nulls`,
   `consistent`, `consistent_with`), `custom_categorical` (`values`, `consistent`,
   `consistent_with`), `sequential_integer` (`start`, `step`, `preserve_nulls`), `random_number`
-  (`min`, `max`, `preserve_nulls`, `consistent`, `consistent_with`), `event_timestamps`
+  (`min`, `max`, `preserve_nulls`, `consistent`, `consistent_with`), `random_boolean`
+  (`percent_true`, `preserve_nulls`, `consistent`, `consistent_with`), `event_timestamps`
   (`sequence_group`, `sequence_order`, `preserve_nulls`, `consistent`, `consistent_with`),
   `template` (`template`, `preserve_nulls`, `on_null_reference`), `algebraic` (`expression`,
   `algebraic_on_null`, `on_divide_by_zero`), and `cross_table_sum` (`child_table`, `child_column`,

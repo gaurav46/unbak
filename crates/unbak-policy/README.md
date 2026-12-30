@@ -19,6 +19,7 @@ for unbak ([ADR 0006](../../docs/adr/0006-deny-by-default.md),
   `ColumnRule::FindAndReplace`, `ColumnRule::Noise`, `ColumnRule::Constant`,
   `ColumnRule::Categorical { partition_by, max_partitions, differential_privacy, dp_epsilon, dp_min_category_count, .. }`,
   `ColumnRule::CustomCategorical`, `ColumnRule::SequentialInteger`, `ColumnRule::RandomNumber`,
+  `ColumnRule::RandomBoolean`,
   `ColumnRule::Continuous { partition_by, max_partitions, link_group, differential_privacy, epsilon, min_partition_size, .. }`,
   `ColumnRule::Template`, `ColumnRule::Algebraic` (`AlgebraicNullPolicy`,
   `DivisionByZeroBehavior`), `ColumnRule::CrossTableSum` (`EmptyGroupFallback`), and
@@ -113,8 +114,8 @@ for unbak ([ADR 0006](../../docs/adr/0006-deny-by-default.md),
   `validate_lower_env_regex_mask_rule`) enforces the same posture on `on_no_match`
   (`NoMatchFallback::Keep` forbidden on `PhiDirect`/`FreeTextPossiblePhi`/`Secret`, and
   `NoMatchFallback::Redact` additionally forbidden on `Secret`) and on each capture-group leaf rule
-  inside `RegexMaskRule::group_rules`. Data-free numeric generators
-  (`ColumnRule::SequentialInteger` and `ColumnRule::RandomNumber`) are permitted on sensitive
+  inside `RegexMaskRule::group_rules`. Data-free generators (`ColumnRule::SequentialInteger`,
+  `ColumnRule::RandomNumber`, and `ColumnRule::RandomBoolean`) are permitted on sensitive
   `lower-env` columns because source cell values are discarded; note that
   `ColumnRule::SequentialInteger` preserves source row order (and `preserve_nulls: true` preserves
   the nullness pattern) and is scoped per partition (not globally unique across multi-partition

@@ -31,6 +31,9 @@ use crate::entity::{
 use crate::error::{DeidError, Result};
 
 const OP_RANDOM_BOOLEAN: &str = "random_boolean";
+const SELF_CONSISTENT_NULL_INPUT: &[u8] = ENTITY_KEY_ABSENT_TAG;
+const SELF_CONSISTENT_FALSE_INPUT: &[u8] = &[0x01, 0x00];
+const SELF_CONSISTENT_TRUE_INPUT: &[u8] = &[0x01, 0x01];
 
 /// Precompiled HMAC-SHA256 prefix state for a keyed `ColumnRule::RandomBoolean` rule.
 pub(crate) enum CompiledRandomBooleanPrefixes {
@@ -329,10 +332,14 @@ pub(crate) fn random_boolean_array_with_ref(
                 builder.append_null();
                 continue;
             }
-            let bits = sampler.sample_u128(column, row, ENTITY_KEY_ABSENT_TAG, rng)?;
+            let bits = sampler.sample_u128(column, row, SELF_CONSISTENT_NULL_INPUT, rng)?;
             builder.append_value(sample_bool_from_u128(bits, pct));
         } else {
-            let canonical: &[u8] = if bool_arr.value(row) { &[1] } else { &[0] };
+            let canonical: &[u8] = if bool_arr.value(row) {
+                SELF_CONSISTENT_TRUE_INPUT
+            } else {
+                SELF_CONSISTENT_FALSE_INPUT
+            };
             let bits = sampler.sample_u128(column, row, canonical, rng)?;
             builder.append_value(sample_bool_from_u128(bits, pct));
         }
@@ -508,5 +515,67 @@ mod tests {
         assert!(random_boolean_scalar("is_vip", b"false", 100.0, None, &mut rng).unwrap());
         assert!(random_boolean_scalar("is_vip", b"true", -1.0, None, &mut rng).is_err());
         assert!(random_boolean_scalar("is_vip", b"true", f64::NAN, None, &mut rng).is_err());
+    }
+
+    #[test]
+    fn random_boolean_self_consistent_tags_null_false_true_distinctly() {
+        assert_eq!(SELF_CONSISTENT_NULL_INPUT, &[0x00]);
+        assert_eq!(SELF_CONSISTENT_FALSE_INPUT, &[0x01, 0x00]);
+        assert_eq!(SELF_CONSISTENT_TRUE_INPUT, &[0x01, 0x01]);
+
+        let key = test_key();
+        let prefixes =
+            CompiledRandomBooleanPrefixes::compile("is_vip", &EntityType::Patient, &key, false);
+        let CompiledRandomBooleanPrefixes::SelfConsistent(prefix) = &prefixes else {
+            unreachable!()
+        };
+        let sampler = RandomBooleanSampler::SelfConsistent(prefix);
+        let mut rng = CsprngStream::default();
+
+        let null_bits = sampler
+            .sample_u128("is_vip", 0, SELF_CONSISTENT_NULL_INPUT, &mut rng)
+            .unwrap();
+        let false_bits = sampler
+            .sample_u128("is_vip", 1, SELF_CONSISTENT_FALSE_INPUT, &mut rng)
+            .unwrap();
+        let true_bits = sampler
+            .sample_u128("is_vip", 2, SELF_CONSISTENT_TRUE_INPUT, &mut rng)
+            .unwrap();
+
+        assert_ne!(
+            null_bits, false_bits,
+            "NULL and false must derive distinct HMAC inputs in SelfConsistent mode"
+        );
+        assert_ne!(null_bits, true_bits);
+        assert_ne!(false_bits, true_bits);
+
+        // Pick a percent_true threshold strictly between the unit values of NULL and false
+        // so random_boolean_array (with preserve_nulls = false) must emit different booleans.
+        #[expect(clippy::cast_precision_loss)]
+        let unit = |bits: u128| ((bits >> 75) as u64 as f64) / ((1_u64 << 53) as f64);
+        let u_null = unit(null_bits);
+        let u_false = unit(false_bits);
+        assert_ne!(u_null, u_false);
+        let midpoint_pct = f64::midpoint(u_null, u_false) * 100.0;
+
+        let input = BooleanArray::from(vec![None, Some(false), Some(true)]);
+        let out = random_boolean_array(
+            "is_vip",
+            &input,
+            FiniteF64::new(midpoint_pct).unwrap(),
+            false,
+            &EntityType::Patient,
+            Some(&key),
+            None,
+        )
+        .unwrap();
+        let out_arr = out.as_any().downcast_ref::<BooleanArray>().unwrap();
+        assert!(!out_arr.is_null(0));
+        assert!(!out_arr.is_null(1));
+        assert_ne!(
+            out_arr.value(0),
+            out_arr.value(1),
+            "NULL and false must not collide in SelfConsistent mode when preserve_nulls is false"
+        );
     }
 }

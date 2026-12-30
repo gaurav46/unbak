@@ -1358,6 +1358,43 @@ fn execute_row_aligned_preview(
                         .as_ref()
                         .map(|s| Sensitive::new(s.expose_secret().clone())),
                 );
+            } else if let ColumnRule::RandomBoolean {
+                percent_true,
+                key_ref,
+                preserve_nulls: false,
+                consistent_with,
+                ..
+            } = &resolved.rule
+            {
+                let key = derive_optional_preview_key(
+                    ctx.policy_id,
+                    table_ref,
+                    &col_rule.column,
+                    key_ref.as_deref(),
+                )?;
+                let null_arr = BooleanArray::from(vec![None]);
+                let one_ek = [row_entity_keys[r]
+                    .as_ref()
+                    .map(|s| Sensitive::new(s.expose_secret().clone()))];
+                let ref_keys = consistent_with.as_ref().map(|_| &one_ek[..]);
+                match random_boolean_array(
+                    &col_rule.column,
+                    &null_arr,
+                    *percent_true,
+                    false,
+                    &resolved.entity_type,
+                    key.as_ref(),
+                    ref_keys,
+                ) {
+                    Ok(out) => {
+                        cell_outputs[r] = format_array_value(out.as_ref(), 0);
+                    }
+                    Err(err) => {
+                        resolved
+                            .warnings
+                            .push(format!("preview random_boolean failed: {err}"));
+                    }
+                }
             }
         }
 
@@ -9905,6 +9942,19 @@ mod tests {
             },
         );
 
+        let table_rows = Some(TableCachedRows::from_shared(
+            PreviewSampleSource::CatalogUnmasked,
+            Arc::new(StoredTableSampleRows {
+                columns: vec!["is_vip_patient".to_owned(), "is_archived".to_owned()],
+                rows: Sensitive::new(Zeroizing::new(vec![
+                    vec![Some("true".to_owned()), Some("true".to_owned())],
+                    vec![Some("false".to_owned()), Some("false".to_owned())],
+                    vec![None, None],
+                    vec![Some("true".to_owned()), Some("true".to_owned())],
+                ])),
+            }),
+        ));
+
         let ctx = PolicyPreviewContext {
             policy_id,
             environment: PolicyEnvironment::LowerEnv,
@@ -9913,7 +9963,7 @@ mod tests {
             catalog_columns,
             catalog_classifications: BTreeMap::new(),
             column_samples,
-            table_rows: None,
+            table_rows,
         };
 
         let req = PolicyPreviewRequest {
@@ -9922,8 +9972,8 @@ mod tests {
             row_rule_index: None,
             row_filter: None,
             snapshot_id: None,
-            use_unmasked: false,
-            reason: None,
+            use_unmasked: true,
+            reason: Some("unit test".to_owned()),
         };
 
         let resp = execute_policy_preview(&req, &ctx).expect("random_boolean preview must succeed");
@@ -9938,10 +9988,11 @@ mod tests {
             "unexpected warnings: {:?}",
             vip.warnings
         );
-        assert_eq!(vip.samples.len(), 3);
+        assert_eq!(vip.samples.len(), 4);
         assert_eq!(vip.samples[0].output.as_deref(), Some("true"));
         assert_eq!(vip.samples[1].output.as_deref(), Some("true"));
-        assert_eq!(vip.samples[2].output.as_deref(), Some("true"));
+        assert_eq!(vip.samples[2].output, None);
+        assert_eq!(vip.samples[3].output.as_deref(), Some("true"));
 
         let archived = resp
             .columns
@@ -9953,10 +10004,11 @@ mod tests {
             "unexpected warnings: {:?}",
             archived.warnings
         );
-        assert_eq!(archived.samples.len(), 3);
+        assert_eq!(archived.samples.len(), 4);
         assert_eq!(archived.samples[0].output.as_deref(), Some("false"));
         assert_eq!(archived.samples[1].output.as_deref(), Some("false"));
         assert_eq!(archived.samples[2].output.as_deref(), Some("false"));
+        assert_eq!(archived.samples[3].output.as_deref(), Some("false"));
     }
 
     #[test]

@@ -2040,7 +2040,9 @@ pub(crate) fn mutate_json_leaf<'a>(
         LeafActionResult::ReplaceStr(s) => *s,
     };
 
-    if matches!(rule, CompiledLeafRule::RandomBoolean { .. }) && matches!(val, Value::Bool(_)) {
+    if matches!(rule, CompiledLeafRule::RandomBoolean { .. })
+        && matches!(val, Value::Bool(_) | Value::Number(_))
+    {
         if replacement == "true" {
             *val = Value::Bool(true);
             return Ok(LeafMutation::Modified);
@@ -8367,5 +8369,54 @@ mod tests {
                 proptest::prop_assert_eq!(actual, expected.as_str());
             }
         }
+    }
+
+    #[test]
+    fn json_mask_random_boolean_emits_bool_for_bool_number_and_null_leaves() {
+        let arr = StringArray::from(vec![Some(
+            r#"{"flag_bool":false,"flag_num":0,"flag_null":null,"flag_str":"no"}"#,
+        )]);
+        let mk_rule = |path: &str, percent_true: f64, preserve_nulls: bool| PathMaskRule {
+            path: path.to_owned(),
+            rule: Box::new(ColumnRule::RandomBoolean {
+                percent_true: unbak_policy::FiniteF64::new(percent_true).unwrap(),
+                consistent: false,
+                key_ref: None,
+                preserve_nulls,
+                consistent_with: None,
+            }),
+        };
+        let rules = vec![
+            mk_rule("$.flag_bool", 100.0, true),
+            mk_rule("$.flag_num", 100.0, true),
+            mk_rule("$.flag_null", 0.0, false),
+            mk_rule("$.flag_str", 100.0, true),
+        ];
+        let out = mask_semi_structured_array(
+            "payload",
+            &arr,
+            SemiStructuredFormat::Json,
+            &rules,
+            ParseErrorFallback::FailRun,
+            &EntityType::Patient,
+            None,
+            &test_keys(),
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        )
+        .expect("json_mask random_boolean should succeed");
+        let rendered = out
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8")
+            .value(0);
+        let parsed: serde_json::Value = serde_json::from_str(rendered).expect("valid json");
+        assert_eq!(parsed["flag_bool"], serde_json::Value::Bool(true));
+        assert_eq!(parsed["flag_num"], serde_json::Value::Bool(true));
+        assert_eq!(parsed["flag_null"], serde_json::Value::Bool(false));
+        assert_eq!(
+            parsed["flag_str"],
+            serde_json::Value::String("true".to_owned())
+        );
     }
 }

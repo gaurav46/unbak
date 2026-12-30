@@ -104,17 +104,23 @@ Arrow `RecordBatch`es with 17 de-identification techniques:
     `UInt8`, `Float32`, `Float64`, and `Decimal128`, supporting both unkeyed counter-mode
     `HMAC-SHA256` CSPRNG (`consistent == false`) and keyed deterministic `HMAC-SHA256`
     (`DOMAIN_RANDOM_NUMBER` / `DOMAIN_RANDOM_NUMBER_REF`, optionally seeded by `consistent_with`).
-13. **Liquid-Subset Text Templates** (`template.rs`): `evaluate_template_row` (and batch
+13. **Random Boolean Generation** (`random_boolean.rs`): `random_boolean_array` emits data-free
+    booleans over `BooleanArray` columns (and scalar semi-structured leaves) with configurable
+    `percent_true` in `0.0..=100.0` (exact boundary clamping at `0.0` and `100.0`), supporting both
+    unkeyed counter-mode `HMAC-SHA256` CSPRNG (`consistent == false`) and keyed deterministic
+    `HMAC-SHA256` (`DOMAIN_RANDOM_BOOLEAN` / `DOMAIN_RANDOM_BOOLEAN_REF`, optionally seeded by
+    `consistent_with`), plus `preserve_nulls`.
+14. **Liquid-Subset Text Templates** (`template.rs`): `evaluate_template_row` (and batch
     evaluation via `DeidTransform`) renders precompiled `unbak_policy::CompiledTemplate` expressions
     against already-transformed sibling columns in topological DAG order, respecting
     `preserve_nulls` and `NullReferenceBehavior` while enforcing per-row output and filter bounds
     (`MAX_RENDERED_TEMPLATE_BYTES` = `65_536` bytes and `MAX_SPLIT_PARTS` = `4_096` parts).
-14. **Find and Replace** (`find_and_replace.rs`): `find_and_replace_array` and
+15. **Find and Replace** (`find_and_replace.rs`): `find_and_replace_array` and
     `find_and_replace_array_compiled` (via `CompiledFindAndReplacePlan`) replace every
     non-overlapping literal substring or linear-time `regex` match with literal replacement text
     (`regex::NoExpand`), leaving unmatched cells and `NULL`s untouched while enforcing the per-cell
     output bound `MAX_FIND_REPLACE_OUTPUT_BYTES` (`1 MiB`).
-15. **Empirical Event Timestamp Synthesis** (`event_timestamps.rs`): two-pass
+16. **Empirical Event Timestamp Synthesis** (`event_timestamps.rs`): two-pass
     `EventTimestampsProfiler` / `EventTimestampsProfile` and `event_timestamps_sequence_arrays`
     observe bounded `O(bins)` histograms (`BoundedHistogram`, capped by
     `DEFAULT_MAX_EVENT_TIMESTAMP_TOTAL_BINS` and `DEFAULT_EVENT_TIMESTAMP_PROFILER_BUDGET_BYTES`,
@@ -123,12 +129,12 @@ Arrow `RecordBatch`es with 17 de-identification techniques:
     `TimestampNanosecond` columns using unkeyed CSPRNG or keyed HMAC-SHA256
     (`DOMAIN_EVENT_TIMESTAMPS` / `DOMAIN_EVENT_TIMESTAMPS_REF`, optionally seeded by
     `consistent_with`).
-16. **Checked Sibling-Column Algebraic Expressions** (`algebraic.rs`): `evaluate_algebraic_array`
+17. **Checked Sibling-Column Algebraic Expressions** (`algebraic.rs`): `evaluate_algebraic_array`
     evaluates precompiled `unbak_policy::CompiledAlgebraicExpr` formulas over already-transformed
     sibling Arrow arrays in exact checked scaled `i128` arithmetic for integer and `Decimal128`
     targets (and finite IEEE-754 `f64` for `Float32`/`Float64`), honoring `AlgebraicNullPolicy`
     and `DivisionByZeroBehavior`.
-17. **Multivariate Continuous Gaussian Synthesis** (`continuous.rs`): two-pass
+18. **Multivariate Continuous Gaussian Synthesis** (`continuous.rs`): two-pass
     `ContinuousProfiler` / `ContinuousProfile` and `continuous_arrays_partitioned` accumulate
     online Welford means, variances, and pairwise co-moments per partition (`O(d^2)` memory) with
     optional approximate `(ε, δ)`-Differential Privacy clipping, Laplace noise, and small-partition
@@ -140,7 +146,7 @@ Arrow `RecordBatch`es with 17 de-identification techniques:
 Also enforces compiled `RowRule::ExcludeWhen` row filtering, `RowRule::ConditionalColumn` per-row
 overrides, `consistent_with` / `consistency_key_column` reference-column seeding across
 `character_scramble`, `date_shift`, `fake`, `noise`, `categorical`, `custom_categorical`,
-`random_number`, `continuous`, and `event_timestamps`, cross-table sum aggregate injection
+`random_number`, `random_boolean`, `continuous`, and `event_timestamps`, cross-table sum aggregate injection
 (`AGGREGATE_INJECTED_METADATA_KEY`), and automatic dropping of hidden helper columns
 (`CompiledTablePlan::hidden_columns`).
 
