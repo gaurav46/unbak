@@ -63,8 +63,9 @@ use crate::geo::{
     geo_pair_arrays_with_context,
 };
 use crate::noise::{CompiledNoisePrefixes, NoiseScratch, noise_array_with_ref};
-use crate::random_number::{CompiledRandomNumberPrefixes, random_number_array_with_ref};
-use crate::random_timestamp::{CompiledRandomTimestampPrefixes, random_timestamp_array_with_ref};
+use crate::random_number::{RANDOM_NUMBER_DOMAIN, random_number_array_with_ref};
+use crate::random_sampler::CompiledRandomPrefixes;
+use crate::random_timestamp::{RANDOM_TIMESTAMP_DOMAIN, random_timestamp_array_with_ref};
 use crate::redact::{cast_array, generalize_array, null_array, redact_array};
 use crate::regex_mask::{CompiledRegexMaskPlan, regex_mask_array_compiled};
 use crate::semi_structured::{
@@ -110,8 +111,8 @@ enum CompiledColumnRuleHmac {
     Categorical(CompiledCategoricalPrefixes),
     CustomCategorical(CompiledCategoricalPrefixes),
     CharacterScramble(CompiledCharacterScramblePrefixes),
-    RandomNumber(CompiledRandomNumberPrefixes),
-    RandomTimestamp(CompiledRandomTimestampPrefixes),
+    RandomNumber(CompiledRandomPrefixes),
+    RandomTimestamp(CompiledRandomPrefixes),
     Continuous(CompiledContinuousPrefixes),
     EventTimestamps(CompiledEventTimestampsPrefixes),
     Geo(CompiledGeoPrefix),
@@ -3543,7 +3544,13 @@ fn compile_column_rule_hmac(
         } => {
             let key = keys.get(key_ref.as_deref().unwrap_or(""))?;
             Some(CompiledColumnRuleHmac::RandomNumber(
-                CompiledRandomNumberPrefixes::compile(column, entity_type, key, cross_column),
+                CompiledRandomPrefixes::compile(
+                    column,
+                    entity_type,
+                    key,
+                    cross_column,
+                    RANDOM_NUMBER_DOMAIN,
+                ),
             ))
         }
         ColumnRule::RandomTimestamp {
@@ -3553,7 +3560,13 @@ fn compile_column_rule_hmac(
         } => {
             let key = keys.get(key_ref.as_deref().unwrap_or(""))?;
             Some(CompiledColumnRuleHmac::RandomTimestamp(
-                CompiledRandomTimestampPrefixes::compile(column, entity_type, key, cross_column),
+                CompiledRandomPrefixes::compile(
+                    column,
+                    entity_type,
+                    key,
+                    cross_column,
+                    RANDOM_TIMESTAMP_DOMAIN,
+                ),
             ))
         }
         ColumnRule::EventTimestamps {
