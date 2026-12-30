@@ -27029,7 +27029,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Generate a new SCIM 2.0 bearer token for IdP provisioning; plaintext returned once (users:manage)",
+        "summary": "Generate a new SCIM 2.0 bearer token for IdP provisioning; plaintext returned once (users:manage, roles:manage)",
         "tags": [
           "scim"
         ]
@@ -27119,7 +27119,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Revoke a SCIM 2.0 bearer token immediately (users:manage)",
+        "summary": "Revoke a SCIM 2.0 bearer token immediately (users:manage, roles:manage)",
         "tags": [
           "scim"
         ]

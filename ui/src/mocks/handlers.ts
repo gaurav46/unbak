@@ -4849,6 +4849,7 @@ export const handlers: HttpHandler[] = [
   }),
   route('post', '/scim/tokens', async ({ request, caller }) => {
     requirePermission(caller, 'users:manage');
+    requirePermission(caller, 'roles:manage');
     const body = (await request.json()) as { name?: string };
     const name = (body.name ?? '').trim();
     if (!name || name.length > 120) {
@@ -4892,6 +4893,7 @@ export const handlers: HttpHandler[] = [
   }),
   route('delete', '/scim/tokens/{id}', async ({ params, caller }) => {
     requirePermission(caller, 'users:manage');
+    requirePermission(caller, 'roles:manage');
     const tokenId = params.id ?? '';
     const existing = state.scimTokens.find((t) => t.id === tokenId);
     if (!existing) throw notFound('scim_token', tokenId);

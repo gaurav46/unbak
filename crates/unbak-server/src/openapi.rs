@@ -675,13 +675,13 @@ fn build_paths() -> Value {
         "/api/scim/tokens",
         json!({
             "get": op("listScimTokens", "scim", "List SCIM 2.0 bearer tokens and lifecycle metadata without exposing hashes or plaintext (users:manage)", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("ScimTokenSummary") })),
-            "post": op("createScimToken", "scim", "Generate a new SCIM 2.0 bearer token for IdP provisioning; plaintext returned once (users:manage)", true, json!([]), Some(req_body("CreateScimTokenRequest")), "201", ref_schema("CreateScimTokenResponse"))
+            "post": op("createScimToken", "scim", "Generate a new SCIM 2.0 bearer token for IdP provisioning; plaintext returned once (users:manage, roles:manage)", true, json!([]), Some(req_body("CreateScimTokenRequest")), "201", ref_schema("CreateScimTokenResponse"))
         }),
     );
     add(
         "/api/scim/tokens/{id}",
         json!({
-            "delete": op("revokeScimToken", "scim", "Revoke a SCIM 2.0 bearer token immediately (users:manage)", true, json!([id_param.clone()]), None, "200", ref_schema("ScimTokenSummary"))
+            "delete": op("revokeScimToken", "scim", "Revoke a SCIM 2.0 bearer token immediately (users:manage, roles:manage)", true, json!([id_param.clone()]), None, "200", ref_schema("ScimTokenSummary"))
         }),
     );
     add(

@@ -895,7 +895,8 @@ async fn scim_guardrails_block_service_account_local_accounts_and_last_admin_mut
 #[tokio::test]
 async fn scim_group_mapping_blocks_privilege_escalation_and_self_escalation() {
     let fx = setup_fixture().await;
-    let (_, scim_token) = create_scim_token(&fx.app, &fx.admin_token, "IdP Escalation").await;
+    let (scim_tok_meta, scim_token) =
+        create_scim_token(&fx.app, &fx.admin_token, "IdP Escalation").await;
 
     // Create a delegated user with `users:manage` ONLY (not full admin).
     let delegated_pw = runtime_password();
@@ -929,6 +930,122 @@ async fn scim_group_mapping_blocks_privilege_escalation_and_self_escalation() {
         .await
         .expect("grant users:manage");
     let delegated_token = login(&fx.app, "delegated.mgr", &delegated_pw).await;
+
+    // Create an admin-mapped SCIM group that a delegated actor might try to join via a minted token.
+    let (status, _, admin_mapped_grp) = send_scim(
+        &fx.app,
+        Method::POST,
+        "/scim/v2/Groups",
+        Some(&scim_token),
+        Some(json!({ "displayName": "idp-admins" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let admin_mapped_group_id: Uuid = admin_mapped_grp["id"]
+        .as_str()
+        .expect("id")
+        .parse()
+        .expect("uuid");
+    let (status, _) = send_api(
+        &fx.app,
+        Method::PUT,
+        &format!("/api/scim/groups/{admin_mapped_group_id}/mapping"),
+        Some(&fx.admin_token),
+        Some(json!({ "mapped_role": "admin" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Delegated `users:manage`-only actor MUST NOT be able to mint or revoke SCIM bearer tokens
+    // (blocks second-order privilege escalation via `PATCH /scim/v2/Groups/{admin_mapped_group_id}`).
+    let (status, err) = send_api(
+        &fx.app,
+        Method::POST,
+        "/api/scim/tokens",
+        Some(&delegated_token),
+        Some(json!({ "name": "Escalation Token" })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "delegated users:manage actor must not create SCIM token: {err}"
+    );
+    let (status, err) = send_api(
+        &fx.app,
+        Method::DELETE,
+        &format!("/api/scim/tokens/{}", scim_tok_meta.id),
+        Some(&delegated_token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "delegated users:manage actor must not revoke SCIM token: {err}"
+    );
+
+    // Even an actor with both `users:manage` and `roles:manage` who has a `deny` override on a
+    // permission held by an existing mapped SCIM group role (`admin` -> `audit:read`) MUST NOT
+    // be able to mint a SCIM token (dominance check against mapped SCIM groups).
+    let restricted_admin_pw = runtime_password();
+    let restricted_admin = fx
+        .store
+        .create_user(NewUser {
+            username: "restricted.admin".to_owned(),
+            display_name: "Restricted Admin".to_owned(),
+            password_hash: hash_password(&secret_string(&restricted_admin_pw)).expect("hash"),
+            roles: vec![Role::Admin],
+        })
+        .await
+        .expect("create restricted admin");
+    fx.store
+        .update_user(
+            &admin_actor,
+            restricted_admin.id,
+            UpdateUserRequest {
+                display_name: None,
+                email: None,
+                active: None,
+                roles: None,
+                permission_overrides: Some(vec![PermissionOverride {
+                    permission: Permission::AuditRead,
+                    effect: PermissionEffect::Deny,
+                    reason: "No audit access".to_owned(),
+                }]),
+            },
+        )
+        .await
+        .expect("deny audit:read");
+    let restricted_admin_token = login(&fx.app, "restricted.admin", &restricted_admin_pw).await;
+    let (status, err) = send_api(
+        &fx.app,
+        Method::POST,
+        "/api/scim/tokens",
+        Some(&restricted_admin_token),
+        Some(json!({ "name": "Restricted Admin Token" })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "admin lacking a permission of an existing mapped SCIM group must not mint SCIM token: {err}"
+    );
+
+    // Full admin without deny overrides CAN still mint a SCIM token even with an admin-mapped group.
+    let (status, created_ok) = send_api(
+        &fx.app,
+        Method::POST,
+        "/api/scim/tokens",
+        Some(&fx.admin_token),
+        Some(json!({ "name": "Full Admin Token" })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "full admin should still create SCIM token: {created_ok}"
+    );
 
     // Create a SCIM group containing the delegated user.
     let (status, _, grp_res) = send_scim(

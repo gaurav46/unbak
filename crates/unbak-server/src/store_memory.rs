@@ -32057,7 +32057,29 @@ impl MetadataStore for InMemoryStore {
         let (raw_secret, token_prefix, token_hash) = generate_scim_bearer_token()?;
         let bearer_token = raw_secret.expose_secret().as_str().to_owned();
         self.audited_write(|guard| {
-            let _ = guard.actor_effective_state(actor, Permission::UsersManage)?;
+            let (_actor_roles, actor_perms) =
+                guard.actor_effective_state(actor, Permission::UsersManage)?;
+            if !has_full_admin_permissions(&actor_perms) {
+                return Err(ServerError::Forbidden(
+                    "creating SCIM bearer tokens requires full admin permissions (users:manage and roles:manage)".to_owned(),
+                ));
+            }
+            let delegable_perms = delegable_permissions_for(&actor_perms);
+            for group in guard.scim_groups.values() {
+                if let Some(ref role_slug) = group.mapped_role
+                    && let Some(role_id) = guard.role_ids_by_name.get(role_slug).copied()
+                    && let Some(role) = guard.roles.get(&role_id)
+                {
+                    require_permission_subset(
+                        &delegable_perms,
+                        &role.permissions,
+                        &format!(
+                            "privilege escalation blocked: cannot mint SCIM token while group '{}' is mapped to role '{}' with permissions you do not hold",
+                            group.display_name, role_slug
+                        ),
+                    )?;
+                }
+            }
             let now = Timestamp::now();
             let expires_at = req
                 .expires_in_days
@@ -32129,7 +32151,13 @@ impl MetadataStore for InMemoryStore {
         token_id: Uuid,
     ) -> Result<ScimTokenSummary> {
         self.audited_write(|guard| {
-            let _ = guard.actor_effective_state(actor, Permission::UsersManage)?;
+            let (_actor_roles, actor_perms) =
+                guard.actor_effective_state(actor, Permission::UsersManage)?;
+            if !has_full_admin_permissions(&actor_perms) {
+                return Err(ServerError::Forbidden(
+                    "revoking SCIM bearer tokens requires full admin permissions (users:manage and roles:manage)".to_owned(),
+                ));
+            }
             let now = Timestamp::now();
             let (summary, token_name, token_prefix) =
                 {

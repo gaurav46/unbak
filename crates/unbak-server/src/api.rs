@@ -3143,6 +3143,7 @@ async fn create_scim_token(
     ApiJson(req): ApiJson<CreateScimTokenRequest>,
 ) -> Result<(StatusCode, Json<CreateScimTokenResponse>)> {
     user.require_permission(Permission::UsersManage)?;
+    user.require_permission(Permission::RolesManage)?;
     let created = state.store.create_scim_token(&user, req).await?;
     Ok((StatusCode::CREATED, Json(created)))
 }
@@ -3153,6 +3154,7 @@ async fn revoke_scim_token(
     ApiPath(token_id): ApiPath<Uuid>,
 ) -> Result<Json<ScimTokenSummary>> {
     user.require_permission(Permission::UsersManage)?;
+    user.require_permission(Permission::RolesManage)?;
     let revoked = state.store.revoke_scim_token(&user, token_id).await?;
     Ok(Json(revoked))
 }

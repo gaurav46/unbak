@@ -2008,7 +2008,7 @@ export interface paths {
         /** List SCIM 2.0 bearer tokens and lifecycle metadata without exposing hashes or plaintext (users:manage) */
         get: operations["listScimTokens"];
         put?: never;
-        /** Generate a new SCIM 2.0 bearer token for IdP provisioning; plaintext returned once (users:manage) */
+        /** Generate a new SCIM 2.0 bearer token for IdP provisioning; plaintext returned once (users:manage, roles:manage) */
         post: operations["createScimToken"];
         delete?: never;
         options?: never;
@@ -2026,7 +2026,7 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
-        /** Revoke a SCIM 2.0 bearer token immediately (users:manage) */
+        /** Revoke a SCIM 2.0 bearer token immediately (users:manage, roles:manage) */
         delete: operations["revokeScimToken"];
         options?: never;
         head?: never;
