@@ -1678,12 +1678,12 @@ const AuditEntryRow = memo(function AuditEntryRow({
                 ·
               </span>
               <span>actor:</span>
-              <span
-                className="font-mono text-slate-800 truncate max-w-[180px]"
-                title={entry.actor_id}
-              >
+              <span className="font-mono text-slate-800 truncate max-w-[180px]">
                 {formatActorLabel(entry.actor_id, actorUsername)}
               </span>
+              {formatActorLabel(entry.actor_id, actorUsername) !== entry.actor_id && (
+                <span className="sr-only">{` (Actor ID: ${entry.actor_id})`}</span>
+              )}
             </span>
           )}
           {justification && (
@@ -1691,9 +1691,7 @@ const AuditEntryRow = memo(function AuditEntryRow({
               <span aria-hidden="true" className="text-slate-500">
                 ·
               </span>
-              <span className="text-slate-600 truncate max-w-[360px]" title={justification}>
-                {justification}
-              </span>
+              <span className="text-slate-600 truncate max-w-[360px]">{justification}</span>
             </span>
           )}
         </div>

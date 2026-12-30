@@ -1868,4 +1868,73 @@ describe('FormControls', () => {
     expect(screen.getByTestId('live-announcer')).toHaveTextContent('Failed to copy SQL grants');
     expect(onStatusChange).toHaveBeenCalledWith('failed');
   });
+
+  it('supports outlined and primary variants, ref forwarding, and suppresses duplicate announce when onCopyError handles failures', async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn().mockRejectedValue(new Error('Clipboard blocked'));
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+    const execSpy = vi.fn().mockReturnValue(false);
+    Object.defineProperty(document, 'execCommand', {
+      value: execSpy,
+      configurable: true,
+    });
+    const onCopySuccess = vi.fn();
+    const onCopyError = vi.fn();
+    const buttonRef = createRef<HTMLButtonElement>();
+
+    const { rerender } = render(
+      <LiveAnnouncerProvider>
+        <CopyButton
+          ref={buttonRef}
+          value="https://example.com/scim/v2"
+          itemLabel="SCIM base URL"
+          variant="outlined"
+          label="Copy URL"
+          copiedLabel="Copied"
+          failedLabel="Failed"
+          onCopySuccess={onCopySuccess}
+          onCopyError={onCopyError}
+        />
+      </LiveAnnouncerProvider>,
+    );
+
+    const outlinedBtn = screen.getByRole('button', { name: 'Copy SCIM base URL' });
+    expect(buttonRef.current).toBe(outlinedBtn);
+    expect(outlinedBtn).toHaveClass('min-h-6', 'min-w-6', 'rounded-full');
+
+    await user.click(outlinedBtn);
+    await waitFor(() => {
+      expect(onCopyError).toHaveBeenCalledWith(
+        'Unable to copy SCIM base URL. Copy it manually or try again.',
+      );
+    });
+    expect(outlinedBtn).toHaveTextContent('Failed');
+    // Parent owns the error alert, so LiveAnnouncerContext stays silent on error.
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent('');
+
+    writeText.mockResolvedValueOnce(undefined);
+    rerender(
+      <LiveAnnouncerProvider>
+        <CopyButton
+          key="primary"
+          value="tok_secret"
+          itemLabel="SCIM bearer token"
+          variant="primary"
+          label="Copy Token"
+          onCopySuccess={onCopySuccess}
+          onCopyError={onCopyError}
+        />
+      </LiveAnnouncerProvider>,
+    );
+
+    const primaryBtn = screen.getByRole('button', { name: 'Copy SCIM bearer token' });
+    await user.click(primaryBtn);
+    await waitFor(() => {
+      expect(onCopySuccess).toHaveBeenCalledWith('Copied SCIM bearer token to clipboard.');
+    });
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent('Copied SCIM bearer token');
+  });
 });

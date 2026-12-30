@@ -160,6 +160,10 @@ if [ ! -f .dev-secrets/approver-password ]; then
   openssl rand -base64 18 > .dev-secrets/approver-password
 fi
 chmod 0600 .dev-secrets/approver-password
+if [ ! -f .dev-secrets/worker-password ]; then
+  openssl rand -base64 18 > .dev-secrets/worker-password
+fi
+chmod 0600 .dev-secrets/worker-password
 
 docker compose -f deploy/docker-compose.yml --profile app --profile ui up
 ```

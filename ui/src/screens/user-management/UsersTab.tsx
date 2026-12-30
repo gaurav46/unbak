@@ -1293,11 +1293,6 @@ export function UsersTab({
                               <span
                                 key={g.id}
                                 className="inline-flex items-center gap-1 rounded-lg border border-primary/25 bg-primary-container/25 px-2 py-0.5 text-xs font-medium text-on-primary-container"
-                                title={
-                                  g.source === 'oidc'
-                                    ? `Inherited via OIDC-synced group "${g.display_name}"`
-                                    : `Inherited via user group "${g.display_name}"`
-                                }
                               >
                                 <Users className="h-3 w-3 shrink-0" aria-hidden="true" />
                                 <span>{g.display_name}</span>
@@ -1306,6 +1301,11 @@ export function UsersTab({
                                     OIDC
                                   </span>
                                 )}
+                                <span className="sr-only">
+                                  {g.source === 'oidc'
+                                    ? ` (Inherited via OIDC-synced group "${g.display_name}")`
+                                    : ` (Inherited via user group "${g.display_name}")`}
+                                </span>
                               </span>
                             ))}
                             {u.permission_overrides.map((ov) => (

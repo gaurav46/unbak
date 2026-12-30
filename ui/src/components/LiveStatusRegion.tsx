@@ -18,8 +18,10 @@ export interface LiveStatusRegionProps {
   id?: string;
   /** Current status or error message. Pass `null` or `""` when idle. */
   message: string | null;
-  /** Visual and semantic tone. `'error'` uses `role="alert"`; others use `role="status"`. */
+  /** Visual and semantic tone. `'error'` defaults to `role="alert"`; others default to `role="status"`. */
   tone?: LiveStatusTone;
+  /** Optional explicit ARIA live region role override (e.g. `liveRole="alert"` with `tone="warning"`). */
+  liveRole?: 'status' | 'alert';
   /** Visual layout variant. Defaults to `'banner'`. */
   variant?: LiveStatusVariant;
   /** Optional custom leading icon, or `null` to omit the icon. Defaults to tone icon for `'banner'`/`'compact'` and none for `'inline'`. */
@@ -205,6 +207,7 @@ export function LiveStatusRegion({
   id,
   message,
   tone = 'success',
+  liveRole,
   variant = 'banner',
   icon,
   children,
@@ -224,9 +227,9 @@ export function LiveStatusRegion({
 }: LiveStatusRegionProps) {
   const text = message?.trim() ? message : null;
   const isVisible = text !== null;
-  const isError = tone === 'error';
-  const politeMessage = !isError ? text : null;
-  const alertMessage = isError ? text : null;
+  const isAlert = (liveRole ?? (tone === 'error' ? 'alert' : 'status')) === 'alert';
+  const politeMessage = !isAlert ? text : null;
+  const alertMessage = isAlert ? text : null;
   const styles = BANNER_STYLES[tone];
 
   const resolvedIcon =
@@ -354,7 +357,7 @@ export function LiveStatusRegion({
           <div className={politeMessage && variant !== 'inline' ? 'min-w-0 flex-1' : undefined}>
             <div
               ref={statusRef}
-              id={!isError ? id : undefined}
+              id={!isAlert ? id : undefined}
               tabIndex={statusRef ? -1 : undefined}
               role="status"
               aria-live="polite"
@@ -424,10 +427,10 @@ export function LiveStatusRegion({
                 : 'flex items-center gap-2.5 min-w-0'
             }
           >
-            {icon === null ? null : icon !== undefined ? icon : <ToneIcon tone="error" />}
+            {icon === null ? null : icon !== undefined ? icon : <ToneIcon tone={tone} />}
             <div className="min-w-0 flex-1">
               <div
-                id={isError ? id : undefined}
+                id={isAlert ? id : undefined}
                 role="alert"
                 data-testid={alertTestId}
                 className="min-w-0 wrap-break-word"
