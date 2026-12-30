@@ -626,7 +626,6 @@ export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
           return (
             <div
               key={summary.key}
-              role="status"
               data-testid={`worker-zone-remediation-${summary.key}`}
               className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50/80 px-4 py-3 text-xs text-amber-950"
             >
@@ -636,7 +635,7 @@ export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
                   aria-hidden="true"
                 />
                 <div className="min-w-0 flex-1 space-y-1.5">
-                  <p className="font-medium">
+                  <p role="status" className="font-medium">
                     No online workers in zone{' '}
                     <code className="font-mono font-semibold">{summary.label}</code>. Queued jobs
                     will wait until a worker joins.

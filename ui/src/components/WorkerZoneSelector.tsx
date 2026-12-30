@@ -138,32 +138,38 @@ export function WorkerZoneSelector({
         )}
       </FormField>
 
-      {showZeroOnlineWarning && (
-        <div
-          role="status"
-          data-testid={`${testIdPrefix}-zero-online-warning`}
-          className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50/80 px-3 py-2 text-xs text-amber-950"
-        >
-          <TriangleExclamationPoint
-            className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
-            aria-hidden="true"
-          />
-          <span>
-            {effectiveZone ? (
-              <>
-                No online workers are currently serving zone{' '}
-                <code className="font-mono font-semibold">{effectiveZone}</code>. Jobs routed to
-                this zone will wait until a matching worker joins.
-              </>
-            ) : (
-              <>
-                No online unzoned workers are currently available. Jobs routed to the default zone
-                will wait until an unzoned worker joins.
-              </>
-            )}
-          </span>
-        </div>
-      )}
+      <div
+        role="status"
+        data-testid={showZeroOnlineWarning ? `${testIdPrefix}-zero-online-warning` : undefined}
+        className={
+          showZeroOnlineWarning
+            ? 'flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50/80 px-3 py-2 text-xs text-amber-950'
+            : 'sr-only'
+        }
+      >
+        {showZeroOnlineWarning ? (
+          <>
+            <TriangleExclamationPoint
+              className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
+              aria-hidden="true"
+            />
+            <span>
+              {effectiveZone ? (
+                <>
+                  No online workers are currently serving zone{' '}
+                  <code className="font-mono font-semibold">{effectiveZone}</code>. Jobs routed to
+                  this zone will wait until a matching worker joins.
+                </>
+              ) : (
+                <>
+                  No online unzoned workers are currently available. Jobs routed to the default zone
+                  will wait until an unzoned worker joins.
+                </>
+              )}
+            </span>
+          </>
+        ) : null}
+      </div>
     </div>
   );
 }
