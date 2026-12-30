@@ -94,6 +94,44 @@ describe('LiveStatusRegion', () => {
     expect(alert).toHaveTextContent('4 reviewed, 1 failed: conflict');
   });
 
+  it('supports liveRole="alert" on warning tone with amber styling and children/Dismiss outside role="alert"', async () => {
+    const user = userEvent.setup();
+    const onDismiss = vi.fn();
+
+    render(
+      <LiveStatusRegion
+        message="Parent sync adjusted 1 rule"
+        tone="warning"
+        liveRole="alert"
+        onDismiss={onDismiss}
+        testId="warning-status-region"
+        bannerTestId="warning-alert-banner"
+        alertTestId="warning-alert-node"
+      >
+        <ul>
+          <li>dbo.Patients.ssn: locked by parent</li>
+        </ul>
+      </LiveStatusRegion>,
+    );
+
+    const status = screen.getByTestId('warning-status-region');
+    expect(status).toHaveAttribute('role', 'status');
+    expect(status).toBeEmptyDOMElement();
+
+    const banner = screen.getByTestId('warning-alert-banner');
+    expect(banner).toHaveClass('border-amber-200', 'bg-amber-50', 'text-amber-950');
+
+    const alert = screen.getByTestId('warning-alert-node');
+    expect(alert).toHaveAttribute('role', 'alert');
+    expect(alert).toHaveTextContent('Parent sync adjusted 1 rule');
+    expect(alert).not.toHaveTextContent(/dbo\.Patients\.ssn/i);
+    expect(within(alert).queryByRole('button', { name: /^dismiss$/i })).not.toBeInTheDocument();
+
+    expect(within(banner).getByText(/dbo\.Patients\.ssn/i)).toBeInTheDocument();
+    await user.click(within(banner).getByRole('button', { name: /^dismiss$/i }));
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+  });
+
   it('renders error children, action, actionSlot, and Dismiss inside bannerTestId and outside role="alert"', async () => {
     const user = userEvent.setup();
     const onAction = vi.fn();

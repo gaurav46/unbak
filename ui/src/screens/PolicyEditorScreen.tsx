@@ -1974,6 +1974,7 @@ function PolicyVersionEditor({
   );
   const policyHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const restoreButtonRef = useRef<HTMLButtonElement | null>(null);
+  const syncWithParentButtonRef = useRef<HTMLButtonElement | null>(null);
 
   const handleEditOpenChange = useCallback(
     (nextOpen: boolean) => {
@@ -4390,6 +4391,7 @@ function PolicyVersionEditor({
               canAuthor &&
               !isArchived && (
                 <ActionButton
+                  ref={syncWithParentButtonRef}
                   size="sm"
                   disabled={dirty || isViewingHistory}
                   disabledReason={
@@ -4408,26 +4410,22 @@ function PolicyVersionEditor({
               )}
           </div>
         )}
-        {syncConflicts.length > 0 && (
-          <div
-            role="alert"
-            data-testid="policy-inheritance-sync-conflicts"
-            className="rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950 space-y-1.5"
-          >
-            <div className="flex items-center justify-between gap-2">
-              <span className="font-semibold">
-                Parent sync adjusted {syncConflicts.length}{' '}
-                {syncConflicts.length === 1 ? 'rule' : 'rules'}
-              </span>
-              <button
-                type="button"
-                onClick={() => setSyncConflicts([])}
-                className="text-[11px] font-medium text-amber-900 underline hover:text-amber-950"
-              >
-                Dismiss
-              </button>
-            </div>
-            <ul className="list-disc pl-4 space-y-0.5 text-[11px]">
+        <LiveStatusRegion
+          tone="warning"
+          liveRole="alert"
+          bannerTestId="policy-inheritance-sync-conflicts"
+          message={
+            syncConflicts.length > 0
+              ? `Parent sync adjusted ${syncConflicts.length} ${syncConflicts.length === 1 ? 'rule' : 'rules'}`
+              : null
+          }
+          onDismiss={() => setSyncConflicts([])}
+          returnFocusRef={syncWithParentButtonRef}
+          fallbackRef={policyHeadingRef}
+          className="rounded-lg border-amber-300 px-3.5 py-2.5 text-xs font-semibold"
+        >
+          {syncConflicts.length > 0 ? (
+            <ul className="list-disc pl-4 space-y-0.5 text-[11px] font-normal">
               {syncConflicts.map((c, idx) => (
                 <li key={`${c.schema_name}.${c.table_name}.${c.column ?? ''}-${idx}`}>
                   <span className="font-mono">
@@ -4438,8 +4436,8 @@ function PolicyVersionEditor({
                 </li>
               ))}
             </ul>
-          </div>
-        )}
+          ) : undefined}
+        </LiveStatusRegion>
         {hasApprover === false && !isArchived && (
           <NoApproverCallout
             context="policy-editor"

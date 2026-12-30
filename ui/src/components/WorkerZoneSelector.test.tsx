@@ -81,8 +81,8 @@ describe('WorkerZoneSelector', () => {
 });
 
 describe('PipelineZoneMismatchWarning', () => {
-  it('renders nothing when pipeline, source connection, and target sink zones all match', () => {
-    const { container } = render(
+  it('keeps an empty sr-only role="status" container mounted when zones match and injects text on mismatch', () => {
+    const { rerender } = render(
       <PipelineZoneMismatchWarning
         pipelineZone="us-east-vpc"
         sourceConnectionName="prod-pg"
@@ -91,7 +91,30 @@ describe('PipelineZoneMismatchWarning', () => {
         targetSinkZone="us-east-vpc"
       />,
     );
-    expect(container).toBeEmptyDOMElement();
+
+    expect(screen.queryByTestId('pipeline-worker-zone-mismatch-warning')).not.toBeInTheDocument();
+    const status = screen.getByRole('status');
+    expect(status).toHaveAttribute('aria-live', 'polite');
+    expect(status).toHaveAttribute('aria-atomic', 'true');
+    expect(status).toBeEmptyDOMElement();
+    expect(status.closest('.sr-only')).not.toBeNull();
+
+    rerender(
+      <PipelineZoneMismatchWarning
+        pipelineZone="eu-central"
+        sourceConnectionName="prod-pg"
+        sourceConnectionZone="us-east-vpc"
+        targetSinkName="analytics-ch"
+        targetSinkZone="eu-central"
+      />,
+    );
+
+    expect(screen.getByRole('status')).toBe(status);
+    expect(status.closest('.sr-only')).toBeNull();
+    expect(status).toHaveTextContent(/differs from source connection prod-pg \(us-east-vpc\)/i);
+    expect(screen.getByTestId('pipeline-worker-zone-mismatch-warning')).toHaveTextContent(
+      /differs from source connection prod-pg \(us-east-vpc\)/i,
+    );
   });
 
   it('warns when pipeline zone differs from source connection or target sink zone', () => {

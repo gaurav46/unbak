@@ -9,6 +9,7 @@ import {
   validateWorkerZone,
 } from '../lib/workerZone';
 import { FormField, Select, TextInput } from './FormControls';
+import { LiveStatusRegion } from './LiveStatusRegion';
 
 const CUSTOM_ZONE_OPTION = '__custom__';
 
@@ -205,54 +206,31 @@ export function PipelineZoneMismatchWarning({
     sourceConnectionName !== undefined && normalizedPipelineZone !== normalizedSourceZone;
   const sinkDiffers = targetSinkName !== undefined && normalizedPipelineZone !== normalizedSinkZone;
 
-  if (!sourceDiffers && !sinkDiffers) {
-    return null;
-  }
-
   const pipelineLabel = formatWorkerZoneLabel(normalizedPipelineZone);
   const sourceLabel = formatWorkerZoneLabel(normalizedSourceZone);
   const sinkLabel = formatWorkerZoneLabel(normalizedSinkZone);
 
+  const warningMessage =
+    sourceDiffers && sinkDiffers
+      ? `Selected pipeline zone ${pipelineLabel} differs from source connection ${sourceConnectionName} (${sourceLabel}) and target sink ${targetSinkName} (${sinkLabel}). Ensure workers in ${pipelineLabel} can reach both endpoints.`
+      : sourceDiffers
+        ? `Selected pipeline zone ${pipelineLabel} differs from source connection ${sourceConnectionName} (${sourceLabel}). Ensure workers in ${pipelineLabel} can reach the source.`
+        : sinkDiffers
+          ? `Selected pipeline zone ${pipelineLabel} differs from target sink ${targetSinkName} (${sinkLabel}). Ensure workers in ${pipelineLabel} can reach the target sink.`
+          : null;
+
   return (
-    <div
-      role="status"
-      data-testid={`${testIdPrefix}-mismatch-warning`}
-      className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50/80 px-3 py-2 text-xs text-amber-950"
-    >
-      <TriangleExclamationPoint
-        className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
-        aria-hidden="true"
-      />
-      <span>
-        {sourceDiffers && sinkDiffers ? (
-          <>
-            Selected pipeline zone <code className="font-mono font-semibold">{pipelineLabel}</code>{' '}
-            differs from source connection{' '}
-            <span className="font-medium">{sourceConnectionName}</span> (
-            <code className="font-mono">{sourceLabel}</code>) and target sink{' '}
-            <span className="font-medium">{targetSinkName}</span> (
-            <code className="font-mono">{sinkLabel}</code>). Ensure workers in{' '}
-            <code className="font-mono font-semibold">{pipelineLabel}</code> can reach both
-            endpoints.
-          </>
-        ) : sourceDiffers ? (
-          <>
-            Selected pipeline zone <code className="font-mono font-semibold">{pipelineLabel}</code>{' '}
-            differs from source connection{' '}
-            <span className="font-medium">{sourceConnectionName}</span> (
-            <code className="font-mono">{sourceLabel}</code>). Ensure workers in{' '}
-            <code className="font-mono font-semibold">{pipelineLabel}</code> can reach the source.
-          </>
-        ) : (
-          <>
-            Selected pipeline zone <code className="font-mono font-semibold">{pipelineLabel}</code>{' '}
-            differs from target sink <span className="font-medium">{targetSinkName}</span> (
-            <code className="font-mono">{sinkLabel}</code>). Ensure workers in{' '}
-            <code className="font-mono font-semibold">{pipelineLabel}</code> can reach the target
-            sink.
-          </>
-        )}
-      </span>
-    </div>
+    <LiveStatusRegion
+      tone="warning"
+      message={warningMessage}
+      bannerTestId={`${testIdPrefix}-mismatch-warning`}
+      icon={
+        <TriangleExclamationPoint
+          className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
+          aria-hidden="true"
+        />
+      }
+      className="rounded-lg border-amber-300 bg-amber-50/80 px-3 py-2 text-xs font-normal"
+    />
   );
 }

@@ -96,12 +96,24 @@ describe('SystemStatusPanel worker zones', () => {
       /default \(unzoned\).*1 online/i,
     );
 
-    // Inline amber remediation banner for eu-central includes --zone 'eu-central'.
+    // Inline amber remediation banner for eu-central includes --zone 'eu-central' without mounting a nested role="status".
     const remediation = screen.getByTestId('worker-zone-remediation-eu-central');
     expect(remediation).toHaveTextContent(/no online workers in zone eu-central/i);
+    expect(remediation.querySelector('[role="status"]')).toBeNull();
     expect(screen.getByTestId('worker-zone-remediation-command-eu-central')).toHaveTextContent(
       "--zone 'eu-central'",
     );
+
+    // Offline zone remediation announces politely through the persistent LiveAnnouncerProvider.
+    const liveAnnouncer = screen.getByTestId('live-announcer');
+    expect(liveAnnouncer).toHaveTextContent(
+      'No online workers in zone eu-central. Queued jobs will wait until a worker joins.',
+    );
+    const initialAnnouncement = liveAnnouncer.textContent;
+
+    // Clicking Refresh with unchanged offline zones does not repeat the announcement (no trailing NBSP toggle).
+    await user.click(screen.getByRole('button', { name: /^refresh$/i }));
+    expect(liveAnnouncer.textContent).toBe(initialAnnouncement);
 
     // Zone column shows named zone badge and Default for unzoned worker.
     expect(screen.getByTestId('system-status-worker-zone-worker-prod-east-1')).toHaveTextContent(
