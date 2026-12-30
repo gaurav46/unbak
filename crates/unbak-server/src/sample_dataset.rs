@@ -75,6 +75,7 @@ pub fn build_sample_connection(now: Timestamp, actor_id: Option<Uuid>) -> Connec
         created_at: now,
         latest_snapshot_id: Some(SAMPLE_SNAPSHOT_ID),
         is_sample: true,
+        worker_zone: None,
     }
 }
 
@@ -95,6 +96,7 @@ pub fn build_sample_sink(now: Timestamp, actor_id: Option<Uuid>) -> SinkRecord {
         created_by: actor_id,
         created_at: now,
         is_sample: true,
+        worker_zone: None,
     }
 }
 
@@ -136,6 +138,7 @@ pub fn build_sample_discovery_job(now: Timestamp, actor_id: Option<Uuid>) -> Dis
         created_at: now,
         started_at: Some(now),
         finished_at: Some(now),
+        worker_zone: None,
     }
 }
 

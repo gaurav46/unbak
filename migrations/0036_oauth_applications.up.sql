@@ -1,4 +1,4 @@
--- 0033_oauth_applications.up.sql
+-- 0036_oauth_applications.up.sql
 -- Add workspace-owned OAuth2 applications (client_credentials machine principals)
 -- and link application-issued bearer tokens on `api_tokens`.
 

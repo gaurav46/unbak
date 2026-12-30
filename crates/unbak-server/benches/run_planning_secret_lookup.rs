@@ -77,6 +77,7 @@ async fn setup_large_masked_pipeline(
                 config: json!({}),
                 secret_id: None,
                 ssh_tunnel_secret_id: None,
+                worker_zone: None,
             },
         )
         .await
@@ -91,6 +92,7 @@ async fn setup_large_masked_pipeline(
                 secret_id: None,
                 ssh_tunnel_secret_id: None,
                 object_store_url: Some("s3://bucket/secret-lookup-bench".to_owned()),
+                worker_zone: None,
             },
         )
         .await
@@ -124,6 +126,7 @@ async fn setup_large_masked_pipeline(
             preset_id: None,
             comment: None,
             fk_override: false,
+            locked_for_children: false,
         });
         for c in 0..KEYED_COLS_PER_TABLE {
             let key_idx = (t * KEYED_COLS_PER_TABLE + c) % DISTINCT_KEYS;
@@ -138,6 +141,7 @@ async fn setup_large_masked_pipeline(
                 preset_id: None,
                 comment: None,
                 fk_override: false,
+                locked_for_children: false,
             });
         }
         tables.push(PolicyTableRule {
@@ -162,6 +166,7 @@ async fn setup_large_masked_pipeline(
                     subsetting: None,
                     virtual_foreign_keys: Vec::new(),
                 },
+                override_patch: None,
             },
         )
         .await
@@ -210,7 +215,9 @@ async fn setup_large_masked_pipeline(
                 destination_namespace_format: None,
                 destination_table_prefix: None,
                 include_destination_metadata_columns: false,
+                dead_letter_policy: None,
                 tag_ids: Vec::new(),
+                worker_zone: None,
             },
         )
         .await
@@ -294,6 +301,7 @@ async fn bench_start_run_and_heartbeat_contention() {
                 lease_ttl_secs: Some(3600),
                 default_memory_limit_bytes: None,
                 effective_memory_ceiling_bytes: None,
+                zone: None,
             },
             t0,
         )

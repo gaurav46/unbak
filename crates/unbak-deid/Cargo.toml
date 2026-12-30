@@ -16,6 +16,7 @@ test-support = []
 
 [dependencies]
 arrow-array.workspace = true
+arrow-buffer.workspace = true
 arrow-cast.workspace = true
 arrow-schema.workspace = true
 arrow-select.workspace = true
@@ -50,3 +51,8 @@ harness = false
 [[bench]]
 name = "concurrent_key_fetch"
 harness = false
+
+[[bench]]
+name = "geo_kdtree"
+harness = false
+

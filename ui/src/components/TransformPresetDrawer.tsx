@@ -39,6 +39,7 @@ import type {
   ColumnPreviewResult,
   CsvDefaultRuleParam,
   CsvIndexRuleParam,
+  JsonColumnSchema,
   NoMatchFallback,
   NullReferenceBehavior,
   ParseErrorFallback,
@@ -56,6 +57,8 @@ import type {
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
 import { ActionGuardrailField } from './ActionGuardrailField';
+import { ArrayMapEditorSection, ArrayMapPreviewList } from './ArrayMapEditorSection';
+import { StatusIndicator } from './StatusIndicator';
 import { diffPathRules } from '../lib/policyDiff';
 import {
   formatLowerEnvBlockedHint,
@@ -99,6 +102,7 @@ import {
   LEAF_COLUMN_ACTIONS,
   MAX_CSV_FIELD_INDEX,
   NO_MATCH_FALLBACKS,
+  pickPriorityDiscoveredJsonPath,
   sanitizeTransformParamsForAction,
   stripConsistentWithFromParams,
   validateCsvDelimiter,
@@ -131,7 +135,11 @@ import {
   LeafTransformParamsEditor,
   type TableColumnOption,
 } from './LeafTransformParamsEditor';
-import { LinkGroupField, type LinkGroupSiblingInfo } from './LinkGroupField';
+import {
+  applyLinkGroupInputChange,
+  LinkGroupField,
+  type LinkGroupSiblingInfo,
+} from './LinkGroupField';
 import { LoadingStatus } from './LiveStatusRegion';
 import {
   buildNumericTransformParams,
@@ -149,6 +157,7 @@ import { ScrollableRegion } from './ScrollableRegion';
 import { ClassificationBadge } from './StatusBadge';
 import { QueryBackedSelect, type PickerQueryStatus } from './PickerQueryState';
 import { TemplateEditorSection } from './TemplateEditorSection';
+import { JsonDocumentViewModal } from './JsonDocumentViewModal';
 import { TransformPresetOptions } from './TransformPresetOptions';
 import { useColumnPreview } from './useColumnPreview';
 import type { TablePreviewStatus } from './useTablePreview';
@@ -167,6 +176,9 @@ export interface ConditionalOverrideDrawerConfig {
 }
 
 const EMPTY_STRING_LIST: string[] = [];
+const NON_GEO_COLUMN_ACTIONS: readonly ColumnAction[] = POLICY_COLUMN_ACTIONS.filter(
+  (action) => action !== 'geo',
+);
 
 export interface TransformPresetDrawerProps {
   policyId: string;
@@ -183,6 +195,12 @@ export interface TransformPresetDrawerProps {
   onClose: () => void;
   /** Optional navigation handler to open the top-level Transform Presets screen (`/presets`). */
   onManagePresets?: () => void;
+  /**
+   * Optional handoff callback invoked when the user switches the column action to `geo`.
+   * When omitted (or in conditional row-override mode), `geo` is hidden because paired
+   * latitude/longitude editing requires `GeoRuleDrawer`.
+   */
+  onRequestGeoEditor?: () => void;
   /** Optional fallback element to focus on close when the original trigger is unavailable. */
   returnFocusRef?: RefObject<HTMLElement | null>;
   /** When provided, opens the drawer in conditional row override mode. */
@@ -206,6 +224,8 @@ export interface TransformPresetDrawerProps {
   catalogTables?: ReadonlyMap<string, CatalogTable>;
   /** Policy-scoped virtual foreign keys (used for `cross_table_sum` join discovery). */
   virtualForeignKeys?: readonly PolicyVirtualForeignKey[];
+  /** Optional worker-discovered JSON schema for this column (used for `json_mask` Document View & path seeding). */
+  jsonColumnSchema?: JsonColumnSchema | null;
 }
 
 const INVALID_LINK_GROUP_PRESET_ERROR = 'Fix the invalid link group before saving this preset.';
@@ -367,6 +387,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   onUpdateColumn,
   onClose,
   onManagePresets,
+  onRequestGeoEditor,
   returnFocusRef,
   conditionalOverride,
   docked = false,
@@ -377,6 +398,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   allTables,
   catalogTables,
   virtualForeignKeys,
+  jsonColumnSchema = null,
 }: TransformPresetDrawerProps) {
   const isTablePreserved = tableRule.mode === 'preserve_destination';
   const editable = editableProp && !isTablePreserved;
@@ -390,6 +412,8 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   const savePresetButtonRef = useRef<HTMLButtonElement | null>(null);
   const editPresetButtonRef = useRef<HTMLButtonElement | null>(null);
   const addPathRuleButtonRef = useRef<HTMLButtonElement | null>(null);
+  const openDocumentViewButtonRef = useRef<HTMLButtonElement | null>(null);
+  const [isDocumentViewOpen, setIsDocumentViewOpen] = useState(false);
   const addCsvRuleButtonRef = useRef<HTMLButtonElement | null>(null);
   const addRegexRuleButtonRef = useRef<HTMLButtonElement | null>(null);
   const prevRegexSampleBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -480,7 +504,12 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     return Array.from(byName.values());
   }, [catalogColumns, catalogClassifications, tableRule.columns]);
 
-  const availableActions = isOverrideMode ? POLICY_ROW_OVERRIDE_ACTIONS : POLICY_COLUMN_ACTIONS;
+  const canHandOffToGeo = !isOverrideMode && Boolean(onRequestGeoEditor);
+  const availableActions = isOverrideMode
+    ? POLICY_ROW_OVERRIDE_ACTIONS
+    : canHandOffToGeo
+      ? POLICY_COLUMN_ACTIONS
+      : NON_GEO_COLUMN_ACTIONS;
   const lowerEnvForbiddenActions = useMemo(
     () => getLowerEnvForbiddenActions(environment, effectiveRule.classification),
     [environment, effectiveRule.classification],
@@ -501,8 +530,13 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     ? getLowerEnvForbiddenActionReason(effectiveRule.action, effectiveRule.classification)
     : null;
   const availablePresets = useMemo(
-    () => (isOverrideMode ? presets.filter((p) => p.action !== 'drop') : presets),
-    [isOverrideMode, presets],
+    () =>
+      isOverrideMode
+        ? presets.filter((p) => p.action !== 'drop' && p.action !== 'geo')
+        : canHandOffToGeo
+          ? presets
+          : presets.filter((p) => p.action !== 'geo'),
+    [canHandOffToGeo, isOverrideMode, presets],
   );
   const blockedPresetReasons = useMemo(() => {
     const map = new Map<string, string>();
@@ -698,8 +732,15 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
 
   const [continuousDraftError, setContinuousDraftError] = useState<string | null>(null);
 
-  const supportsLinkGroup =
-    effectiveRule.action === 'fake' || effectiveRule.action === 'continuous';
+  const linkGroupAction =
+    effectiveRule.action === 'fake' || effectiveRule.action === 'continuous'
+      ? effectiveRule.action
+      : null;
+  const supportsLinkGroup = linkGroupAction !== null;
+  const commitLinkGroup = (nextLinkGroup: string | undefined) => {
+    clearInvalidLinkGroupDraft();
+    updateParams({ ...params, link_group: nextLinkGroup });
+  };
   const activeLinkGroup = supportsLinkGroup ? params?.link_group?.trim() || null : null;
   const activeSequenceGroup =
     effectiveRule.action === 'event_timestamps' &&
@@ -1289,6 +1330,12 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       return;
     }
     const nextAction = chosen.action;
+    if (nextAction === 'geo') {
+      if (canHandOffToGeo && onRequestGeoEditor) {
+        onRequestGeoEditor();
+      }
+      return;
+    }
     const nextTransformParams = applyPresetTransformParams(
       nextAction,
       chosen.transform_params,
@@ -1312,6 +1359,12 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     clearNumericDrafts();
     clearInvalidLinkGroupDraft();
     clearCsvDrafts();
+    if (nextAction === 'geo') {
+      if (canHandOffToGeo && onRequestGeoEditor) {
+        onRequestGeoEditor();
+      }
+      return;
+    }
     const patch = applyRuleActionChange(effectiveRule, nextAction, {
       environment,
       classification: effectiveRule.classification,
@@ -1594,6 +1647,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     effectiveRule.action === 'xml_mask' ||
     effectiveRule.action === 'html_mask';
   const isRegexMask = effectiveRule.action === 'regex_mask';
+  const isArrayMap = effectiveRule.action === 'array_map';
   const activeConsistentWith = actionSupportsConsistentWith(effectiveRule.action, params)
     ? getConsistentWithFromParams(params)
     : null;
@@ -1618,9 +1672,10 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
           ? defaultPathRulesForAction(
               effectiveRule.action as 'json_mask' | 'xml_mask' | 'html_mask',
               columnContext,
+              effectiveRule.action === 'json_mask' ? jsonColumnSchema : undefined,
             )
           : [],
-    [isSemiStructured, pathRulesParam, effectiveRule.action, columnContext],
+    [isSemiStructured, pathRulesParam, effectiveRule.action, columnContext, jsonColumnSchema],
   );
   const [initialPathRulesState] = useState<{
     key: string;
@@ -1666,7 +1721,10 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     if (!isSemiStructured) return;
     const defaultPath =
       effectiveRule.action === 'json_mask'
-        ? '$.patient.name'
+        ? (pickPriorityDiscoveredJsonPath(
+            jsonColumnSchema,
+            new Set(currentPathRules.map((rule) => rule.path)),
+          ) ?? '$.patient.name')
         : effectiveRule.action === 'html_mask'
           ? '//span/@data-mrn'
           : '/record/patient/name';
@@ -1676,6 +1734,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
         effectiveRule.action as 'json_mask' | 'xml_mask' | 'html_mask',
         defaultPath,
         columnContext,
+        effectiveRule.action === 'json_mask' ? jsonColumnSchema : undefined,
       ),
     ]);
   };
@@ -1994,15 +2053,14 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                     : 'text-emerald-700'
               }`}
             >
-              <span
-                className={`h-2 w-2 rounded-full ${
+              <StatusIndicator
+                tone={
                   previewStatus === 'error'
-                    ? 'bg-amber-600'
+                    ? 'warning'
                     : previewStatus === 'updating'
-                      ? 'bg-indigo-500 animate-pulse'
-                      : 'bg-emerald-500'
-                }`}
-                aria-hidden="true"
+                      ? 'active'
+                      : 'live'
+                }
               />
               {previewStatus === 'error'
                 ? 'Preview paused on error'
@@ -2137,10 +2195,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                         data-testid="compiler-check-loading-badge"
                         className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-700"
                       >
-                        <span
-                          className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse"
-                          aria-hidden="true"
-                        />
+                        <StatusIndicator tone="warning" size="sm" />
                         Checking…
                       </span>
                     ) : previewError ? (
@@ -2175,26 +2230,23 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                         Compiler check passed
                       </span>
                     ) : (
-                      <span
-                        className="h-2 w-2 rounded-full bg-amber-400 animate-pulse"
-                        aria-hidden="true"
-                      />
+                      <StatusIndicator tone="warning" />
                     )
                   ) : (
-                    <span
-                      className={`h-2 w-2 rounded-full ${
-                        isPreviewLoading
-                          ? 'bg-amber-400 animate-pulse'
-                          : previewError
-                            ? 'bg-rose-500'
-                            : 'bg-emerald-500'
-                      }`}
-                      aria-hidden="true"
+                    <StatusIndicator
+                      tone={isPreviewLoading ? 'warning' : previewError ? 'error' : 'live'}
                     />
                   )}
                 </div>
               </div>
 
+              <LoadingStatus
+                active={!previewError && !previewColumnResult}
+                as="p"
+                className="text-xs text-slate-500"
+              >
+                Loading sample preview…
+              </LoadingStatus>
               {previewError ? (
                 <p role="alert" className="text-xs text-rose-700">
                   {errorMessage(previewError)}
@@ -2359,6 +2411,11 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                       </div>
                     );
                   })()
+                ) : isArrayMap ? (
+                  <ArrayMapPreviewList
+                    samples={previewColumnResult.samples}
+                    warnings={previewColumnResult.warnings}
+                  />
                 ) : (
                   <div className="space-y-1.5">
                     {previewColumnResult.samples.slice(0, 3).map((pair, idx) => (
@@ -2597,11 +2654,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                       })()}
                   </div>
                 )
-              ) : (
-                <LoadingStatus as="p" className="text-xs text-slate-500">
-                  Loading sample preview…
-                </LoadingStatus>
-              )}
+              ) : null}
             </div>
           </div>
         )}
@@ -3087,99 +3140,76 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
           onSelectJoin={handleNumericSelectJoin}
         />
       )}
-      {!isSemiStructured && !isRegexMask && !isTemplateAction && !isNumericAction && (
-        <LeafTransformParamsEditor
-          action={effectiveRule.action}
+      {isArrayMap && (
+        <ArrayMapEditorSection
           params={params}
           editable={editable}
+          environment={environment}
+          classification={effectiveRule.classification}
           maxKeepLast={maxKeepLast}
           isLowerEnvPhiDirect={isLowerEnvPhiDirect}
-          environment={environment}
           draftSourceKey={draftSourceKey}
+          availableKeys={tokenizationKeys}
           onChange={updateParams}
-          onContinuousDraftErrorChange={setContinuousDraftError}
-          flushRef={flushTopLevelDraftsRef}
-          tableColumns={availableTableColumns}
-          currentColumnName={effectiveRule.column}
-          partitionSummary={
-            (docked ? dockedPreviewColumnResult : previewColumnResult)?.partition_summary ?? null
-          }
-          dpSummary={(docked ? dockedPreviewColumnResult : previewColumnResult)?.dp_summary ?? null}
-          continuousSummary={
-            (docked ? dockedPreviewColumnResult : previewColumnResult)?.continuous_summary ?? null
-          }
-          extraContinuousContent={
-            <LinkGroupField
-              id={linkGroupInputId}
-              datalistId={linkGroupDatalistId}
-              action="continuous"
-              value={linkGroupInputValue}
-              activeLinkGroup={activeLinkGroup}
-              existingLinkGroups={existingLinkGroups}
-              error={linkGroupError}
-              disabled={!editable}
-              siblings={siblingLinkedColumns}
-              tableLabel={`${tableRule.schema_name}.${tableRule.table_name}`}
-              onChange={(raw) => {
-                const trimmed = raw.trim();
-                if (!trimmed) {
-                  clearInvalidLinkGroupDraft();
-                  updateParams({ ...params, link_group: undefined });
-                  return;
-                }
-                if (validateLinkGroupName(trimmed) === null) {
-                  clearInvalidLinkGroupDraft();
-                  updateParams({ ...params, link_group: trimmed });
-                } else {
-                  setInvalidLinkGroupDraft({
-                    source: draftSourceKey,
-                    value: raw,
-                  });
-                }
-              }}
-              onClear={() => {
-                clearInvalidLinkGroupDraft();
-                updateParams({ ...params, link_group: undefined });
-              }}
-            />
-          }
-          extraFakeContent={
-            <LinkGroupField
-              id={linkGroupInputId}
-              datalistId={linkGroupDatalistId}
-              action="fake"
-              value={linkGroupInputValue}
-              activeLinkGroup={activeLinkGroup}
-              existingLinkGroups={existingLinkGroups}
-              error={linkGroupError}
-              disabled={!editable}
-              siblings={siblingLinkedColumns}
-              tableLabel={`${tableRule.schema_name}.${tableRule.table_name}`}
-              onChange={(raw) => {
-                const trimmed = raw.trim();
-                if (!trimmed) {
-                  clearInvalidLinkGroupDraft();
-                  updateParams({ ...params, link_group: undefined });
-                  return;
-                }
-                if (validateLinkGroupName(trimmed) === null) {
-                  clearInvalidLinkGroupDraft();
-                  updateParams({ ...params, link_group: trimmed });
-                } else {
-                  setInvalidLinkGroupDraft({
-                    source: draftSourceKey,
-                    value: raw,
-                  });
-                }
-              }}
-              onClear={() => {
-                clearInvalidLinkGroupDraft();
-                updateParams({ ...params, link_group: undefined });
-              }}
-            />
-          }
         />
       )}
+      {!isSemiStructured &&
+        !isRegexMask &&
+        !isTemplateAction &&
+        !isNumericAction &&
+        !isArrayMap && (
+          <LeafTransformParamsEditor
+            action={effectiveRule.action}
+            params={params}
+            editable={editable}
+            maxKeepLast={maxKeepLast}
+            isLowerEnvPhiDirect={isLowerEnvPhiDirect}
+            environment={environment}
+            draftSourceKey={draftSourceKey}
+            onChange={updateParams}
+            onContinuousDraftErrorChange={setContinuousDraftError}
+            flushRef={flushTopLevelDraftsRef}
+            tableColumns={availableTableColumns}
+            currentColumnName={effectiveRule.column}
+            partitionSummary={
+              (docked ? dockedPreviewColumnResult : previewColumnResult)?.partition_summary ?? null
+            }
+            dpSummary={
+              (docked ? dockedPreviewColumnResult : previewColumnResult)?.dp_summary ?? null
+            }
+            continuousSummary={
+              (docked ? dockedPreviewColumnResult : previewColumnResult)?.continuous_summary ?? null
+            }
+            extraLinkGroupContent={
+              linkGroupAction ? (
+                <LinkGroupField
+                  id={linkGroupInputId}
+                  datalistId={linkGroupDatalistId}
+                  action={linkGroupAction}
+                  value={linkGroupInputValue}
+                  activeLinkGroup={activeLinkGroup}
+                  existingLinkGroups={existingLinkGroups}
+                  error={linkGroupError}
+                  disabled={!editable}
+                  siblings={siblingLinkedColumns}
+                  tableLabel={`${tableRule.schema_name}.${tableRule.table_name}`}
+                  onChange={(raw) =>
+                    applyLinkGroupInputChange(raw, {
+                      onCommit: commitLinkGroup,
+                      onInvalid: (value) => {
+                        setInvalidLinkGroupDraft({
+                          source: draftSourceKey,
+                          value,
+                        });
+                      },
+                    })
+                  }
+                  onClear={() => commitLinkGroup(undefined)}
+                />
+              ) : undefined
+            }
+          />
+        )}
 
       {isSemiStructured && (
         <div data-testid="semi-structured-path-rules" className="space-y-4">
@@ -3194,18 +3224,32 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                   {currentPathRules.length} {currentPathRules.length === 1 ? 'rule' : 'rules'}
                 </span>
               </div>
-              {editable && (
-                <OutlinedButton
-                  ref={addPathRuleButtonRef}
-                  type="button"
-                  data-testid="add-path-rule-button"
-                  onClick={handleAddPathRule}
-                  size="sm"
-                >
-                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                  Add rule
-                </OutlinedButton>
-              )}
+              <div className="flex items-center gap-1.5">
+                {effectiveRule.action === 'json_mask' && (
+                  <OutlinedButton
+                    ref={openDocumentViewButtonRef}
+                    type="button"
+                    data-testid="open-document-view-button"
+                    onClick={() => setIsDocumentViewOpen(true)}
+                    size="sm"
+                  >
+                    <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+                    Document View
+                  </OutlinedButton>
+                )}
+                {editable && (
+                  <OutlinedButton
+                    ref={addPathRuleButtonRef}
+                    type="button"
+                    data-testid="add-path-rule-button"
+                    onClick={handleAddPathRule}
+                    size="sm"
+                  >
+                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                    Add rule
+                  </OutlinedButton>
+                )}
+              </div>
             </div>
             <p className="text-[11px] text-slate-500">
               Evaluated in order using{' '}
@@ -4183,6 +4227,30 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
           No additional transform parameters for action{' '}
           <code className="font-mono font-semibold text-slate-800">{effectiveRule.action}</code>.
         </p>
+      )}
+      {isDocumentViewOpen && effectiveRule.action === 'json_mask' && (
+        <JsonDocumentViewModal
+          open={isDocumentViewOpen}
+          onClose={() => setIsDocumentViewOpen(false)}
+          returnFocusRef={openDocumentViewButtonRef}
+          tableRef={`${tableRule.schema_name}.${tableRule.table_name}`}
+          columnName={effectiveRule.column}
+          jsonSchema={jsonColumnSchema}
+          pathRules={currentPathRules}
+          environment={environment}
+          classification={effectiveRule.classification}
+          editable={editable}
+          maxKeepLast={maxKeepLast}
+          isLowerEnvPhiDirect={isLowerEnvPhiDirect}
+          tokenizationKeys={tokenizationKeys}
+          canReadKeys={canReadKeys}
+          keysQueryStatus={keysQueryStatus}
+          draftSourceKey={`${columnIdentityKey}:json-doc`}
+          onApplyRules={(nextRules) => {
+            updateSemiStructuredParams(nextRules);
+            setIsDocumentViewOpen(false);
+          }}
+        />
       )}
     </>,
   );

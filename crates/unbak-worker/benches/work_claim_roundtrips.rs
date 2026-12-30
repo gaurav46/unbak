@@ -77,6 +77,7 @@ async fn setup_run(store: &InMemoryStore, partitions: u32) -> (Uuid, String) {
                 config: serde_json::json!({ "backup_path": "/tmp/bench.bak" }),
                 secret_id: None,
                 ssh_tunnel_secret_id: None,
+                worker_zone: None,
             },
         )
         .await
@@ -92,6 +93,7 @@ async fn setup_run(store: &InMemoryStore, partitions: u32) -> (Uuid, String) {
                 object_store_url: None,
                 secret_id: None,
                 ssh_tunnel_secret_id: None,
+                worker_zone: None,
             },
         )
         .await
@@ -127,7 +129,10 @@ async fn setup_run(store: &InMemoryStore, partitions: u32) -> (Uuid, String) {
         .create_policy_version(
             &operator,
             policy.id,
-            CreatePolicyVersionRequest { definition },
+            CreatePolicyVersionRequest {
+                definition,
+                override_patch: None,
+            },
         )
         .await
         .expect("create policy version");
@@ -177,7 +182,9 @@ async fn setup_run(store: &InMemoryStore, partitions: u32) -> (Uuid, String) {
                 destination_namespace_format: None,
                 destination_table_prefix: None,
                 include_destination_metadata_columns: false,
+                dead_letter_policy: None,
                 tag_ids: Vec::new(),
+                worker_zone: None,
             },
         )
         .await
@@ -273,6 +280,7 @@ async fn run_legacy_loop(
             .json(&LeaseProbeJobRequest {
                 worker_id: worker_id.to_owned(),
                 lease_ttl_secs: Some(60),
+                zone: None,
             })
             .send()
             .await
@@ -288,6 +296,7 @@ async fn run_legacy_loop(
             .json(&LeaseDiscoveryJobRequest {
                 worker_id: worker_id.to_owned(),
                 lease_ttl_secs: Some(60),
+                zone: None,
             })
             .send()
             .await
@@ -306,6 +315,7 @@ async fn run_legacy_loop(
                 lease_ttl_secs: Some(60),
                 default_memory_limit_bytes: None,
                 effective_memory_ceiling_bytes: None,
+                zone: None,
             })
             .send()
             .await
@@ -397,6 +407,9 @@ async fn run_legacy_loop(
                     rows_out: 10,
                     bytes_written: 128,
                     artifact_ids: vec!["bench-art".to_owned()],
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 lineage_edges: vec![],
                 log_entries: vec![],
@@ -463,6 +476,9 @@ fn main() {
                             rows_out: 10,
                             bytes_written: 128,
                             artifact_ids: vec!["bench-art".to_owned()],
+                            rows_rejected: 0,
+                            rejection_reasons: Default::default(),
+                            dead_letter_artifacts: Vec::new(),
                         },
                         vec![],
                     ))

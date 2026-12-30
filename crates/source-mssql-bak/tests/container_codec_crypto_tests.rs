@@ -21,7 +21,7 @@ fn pack_xpress_table(lengths: &[(usize, u8)]) -> [u8; 256] {
     let mut table = [0u8; 256];
     for &(sym, len) in lengths {
         let byte_idx = sym / 2;
-        if sym % 2 == 0 {
+        if sym.is_multiple_of(2) {
             table[byte_idx] |= len & 0x0F;
         } else {
             table[byte_idx] |= (len & 0x0F) << 4;

@@ -7878,4 +7878,223 @@ describe('TransformPresetDrawer', () => {
     expect(equityBadge).toHaveTextContent(/key_name/i);
     expect(equityBadge).toHaveTextContent(/consistent_with/i);
   });
+
+  it('hides geo when pair editing is unavailable and invokes onRequestGeoEditor when supported', async () => {
+    const user = userEvent.setup();
+    const queryClient = createQueryClient();
+    const session = issueMockSession('alex.steward');
+    const onUpdateColumn = vi.fn();
+
+    // 1. Without onRequestGeoEditor, geo is omitted from the Action dropdown.
+    const { unmount } = render(
+      <QueryClientProvider client={queryClient}>
+        <LiveAnnouncerProvider>
+          <SessionProvider initialSession={session}>
+            <TransformPresetDrawer
+              policyId={POLICY_CLINICAL}
+              snapshotId={SNAP_CLINICAL_FULL}
+              environment="prod-analytics"
+              tableRule={SAMPLE_TABLE_RULE}
+              columnRule={SAMPLE_COLUMN_RULE}
+              presets={SAMPLE_PRESETS}
+              editable
+              canAuthor
+              canPreview={false}
+              onUpdateColumn={onUpdateColumn}
+              onClose={vi.fn()}
+            />
+          </SessionProvider>
+        </LiveAnnouncerProvider>
+      </QueryClientProvider>,
+    );
+
+    const noHandoffDialog = screen.getByRole('dialog', { name: /transform & preset/i });
+    const noHandoffSelect = within(noHandoffDialog).getByLabelText(/^Action$/i);
+    expect(within(noHandoffSelect).queryByRole('option', { name: /^Geo$/i })).toBeNull();
+    unmount();
+
+    // 2. In conditional row-override mode, geo is omitted even when onRequestGeoEditor is provided.
+    const onRequestGeoInOverride = vi.fn();
+    const { unmount: unmountOverride } = render(
+      <QueryClientProvider client={queryClient}>
+        <LiveAnnouncerProvider>
+          <SessionProvider initialSession={session}>
+            <TransformPresetDrawer
+              policyId={POLICY_CLINICAL}
+              snapshotId={SNAP_CLINICAL_FULL}
+              environment="prod-analytics"
+              tableRule={SAMPLE_TABLE_RULE}
+              columnRule={SAMPLE_COLUMN_RULE}
+              presets={SAMPLE_PRESETS}
+              editable
+              canAuthor
+              canPreview={false}
+              onUpdateColumn={onUpdateColumn}
+              onRequestGeoEditor={onRequestGeoInOverride}
+              onClose={vi.fn()}
+              conditionalOverride={{
+                rowRuleIndex: 0,
+                predicate: "state = 'CA'",
+                override: { action: 'redact', transform_params: null },
+                onApply: vi.fn(),
+              }}
+            />
+          </SessionProvider>
+        </LiveAnnouncerProvider>
+      </QueryClientProvider>,
+    );
+
+    const overrideDialog = screen.getByRole('dialog', { name: /conditional override/i });
+    const overrideSelect = within(overrideDialog).getByLabelText(/^Action$/i);
+    expect(within(overrideSelect).queryByRole('option', { name: /^Geo$/i })).toBeNull();
+    unmountOverride();
+
+    // 3. When onRequestGeoEditor is provided in normal column mode, selecting geo invokes the handoff callback without mutating the column.
+    const onRequestGeoEditor = vi.fn();
+    render(
+      <QueryClientProvider client={queryClient}>
+        <LiveAnnouncerProvider>
+          <SessionProvider initialSession={session}>
+            <TransformPresetDrawer
+              policyId={POLICY_CLINICAL}
+              snapshotId={SNAP_CLINICAL_FULL}
+              environment="prod-analytics"
+              tableRule={SAMPLE_TABLE_RULE}
+              columnRule={SAMPLE_COLUMN_RULE}
+              presets={SAMPLE_PRESETS}
+              editable
+              canAuthor
+              canPreview={false}
+              onUpdateColumn={onUpdateColumn}
+              onRequestGeoEditor={onRequestGeoEditor}
+              onClose={vi.fn()}
+            />
+          </SessionProvider>
+        </LiveAnnouncerProvider>
+      </QueryClientProvider>,
+    );
+
+    const handoffDialog = screen.getByRole('dialog', { name: /transform & preset/i });
+    const handoffSelect = within(handoffDialog).getByLabelText(/^Action$/i);
+    expect(within(handoffSelect).getByRole('option', { name: /^Geo$/i })).toBeInTheDocument();
+
+    await user.selectOptions(handoffSelect, 'geo');
+    expect(onRequestGeoEditor).toHaveBeenCalledTimes(1);
+    expect(onUpdateColumn).not.toHaveBeenCalled();
+  });
+
+  it('launches Document View for json_mask columns and seeds new path rules from discovered JSON schema', () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const session = issueMockSession('casey.admin');
+    const onUpdateColumn = vi.fn();
+    const tableRule: PolicyTableRule = {
+      schema_name: 'dbo',
+      table_name: 'Patients',
+      mode: 'de_identify',
+      columns: [
+        {
+          column: 'intake_notes',
+          action: 'json_mask',
+          classification: 'phi.direct',
+          key_name: null,
+          preset_id: null,
+          transform_params: {
+            path_rules: [
+              {
+                path: '$.member.email',
+                action: 'redact',
+                transform_params: { mask_char: '*', keep_last: 4 },
+              },
+            ],
+            on_parse_error: 'null',
+          },
+        },
+      ],
+    };
+
+    const jsonSchema = {
+      table_ref: 'dbo.Patients',
+      column_name: 'intake_notes',
+      sampled_rows: 10,
+      parse_error_rows: 0,
+      truncated: false,
+      nodes: [
+        {
+          path: '$',
+          parent_path: null,
+          key: '$',
+          depth: 0,
+          value_types: ['object' as const],
+          present_count: 10,
+          frequency: 1,
+          is_leaf: false,
+          masked_samples: [],
+          sensitivity_hint: null,
+        },
+        {
+          path: '$.member.email',
+          parent_path: '$',
+          key: 'email',
+          depth: 2,
+          value_types: ['string' as const],
+          present_count: 10,
+          frequency: 1,
+          is_leaf: true,
+          masked_samples: ['a***@e***.org'],
+          sensitivity_hint: 'phi.direct',
+        },
+        {
+          path: '$.member.phone',
+          parent_path: '$',
+          key: 'phone',
+          depth: 2,
+          value_types: ['string' as const],
+          present_count: 9,
+          frequency: 0.9,
+          is_leaf: true,
+          masked_samples: ['(***) ***-****'],
+          sensitivity_hint: 'phi.direct',
+        },
+      ],
+      sample_documents: [{ member: { email: 'a***@e***.org', phone: '(***) ***-****' } }],
+    };
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <LiveAnnouncerProvider>
+          <SessionProvider initialSession={session}>
+            <TransformPresetDrawer
+              policyId={POLICY_CLINICAL}
+              snapshotId={SNAP_CLINICAL_FULL}
+              environment="lower-env"
+              tableRule={tableRule}
+              columnRule={tableRule.columns[0]!}
+              presets={SAMPLE_PRESETS}
+              jsonColumnSchema={jsonSchema}
+              editable
+              canAuthor
+              canPreview={false}
+              onUpdateColumn={onUpdateColumn}
+              onClose={vi.fn()}
+            />
+          </SessionProvider>
+        </LiveAnnouncerProvider>
+      </QueryClientProvider>,
+    );
+
+    const drawer = screen.getByRole('dialog', { name: /transform & preset/i });
+    fireEvent.click(within(drawer).getByTestId('add-path-rule-button'));
+    expect(onUpdateColumn).toHaveBeenCalledTimes(1);
+    const firstPatch = onUpdateColumn.mock.calls[0]![0] as Partial<PolicyColumnRule>;
+    const addedParams = firstPatch.transform_params as {
+      path_rules: Array<{ path: string }>;
+    };
+    expect(addedParams.path_rules.map((r) => r.path)).toEqual(['$.member.email', '$.member.phone']);
+
+    // Launch Document View modal
+    fireEvent.click(within(drawer).getByTestId('open-document-view-button'));
+    expect(screen.getByTestId('doc-view-tree')).toBeInTheDocument();
+  });
 });

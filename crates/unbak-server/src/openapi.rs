@@ -841,6 +841,7 @@ fn build_paths() -> Value {
     add(
         "/api/connections/{id}",
         json!({
+            "get": op("getConnection", "connections", "Get a single source connection by ID (catalog:read)", true, json!([id_param.clone()]), None, "200", ref_schema("Connection")),
             "patch": op("updateConnection", "connections", "Update a source connection (connections:manage)", true, json!([id_param.clone()]), Some(req_body("UpdateConnectionRequest")), "200", ref_schema("Connection")),
             "delete": op("deleteConnection", "connections", "Delete an unused source connection (connections:manage; 409 Conflict if referenced)", true, json!([id_param.clone()]), None, "200", ref_schema("DeleteConnectionResponse"))
         }),
@@ -873,6 +874,7 @@ fn build_paths() -> Value {
     add(
         "/api/sinks/{id}",
         json!({
+            "get": op("getSink", "sinks", "Get a single target sink by ID (catalog:read)", true, json!([id_param.clone()]), None, "200", ref_schema("SinkRecord")),
             "patch": op("updateSink", "sinks", "Update a target sink (connections:manage)", true, json!([id_param.clone()]), Some(req_body("UpdateSinkRequest")), "200", ref_schema("SinkRecord")),
             "delete": op("deleteSink", "sinks", "Delete an unused target sink (connections:manage; 409 Conflict if referenced)", true, json!([id_param.clone()]), None, "200", ref_schema("DeleteSinkResponse"))
         }),
@@ -1355,13 +1357,32 @@ fn build_paths() -> Value {
     add(
         "/api/policies/{id}",
         json!({
+            "get": op("getPolicy", "policies", "Get a single governance policy by ID (catalog:read)", true, json!([id_param.clone()]), None, "200", ref_schema("Policy")),
             "patch": op("updatePolicy", "policies", "Update policy metadata or bindings on an active policy (policies:author)", true, json!([id_param.clone()]), Some(req_body("UpdatePolicyRequest")), "200", ref_schema("Policy"))
         }),
     );
     add(
         "/api/policies/{id}/clone",
         json!({
-            "post": op("clonePolicy", "policies", "Atomically clone a policy and optionally copy rules as draft v1 (policies:author)", true, json!([id_param.clone()]), Some(req_body("ClonePolicyRequest")), "201", ref_schema("Policy"))
+            "post": op("clonePolicy", "policies", "Atomically clone a policy and optionally copy rules as draft v1 or link as a child policy (policies:author)", true, json!([id_param.clone()]), Some(req_body("ClonePolicyRequest")), "201", ref_schema("Policy"))
+        }),
+    );
+    add(
+        "/api/policies/{id}/inheritance",
+        json!({
+            "get": op("getPolicyInheritance", "policies", "Get parent-child inheritance status, column origins, and pending parent updates for a policy", true, json!([id_param.clone()]), None, "200", ref_schema("PolicyInheritanceStatusResponse"))
+        }),
+    );
+    add(
+        "/api/policies/{id}/sync-parent",
+        json!({
+            "post": op("syncPolicyWithParent", "policies", "Sync a linked child policy with a newer approved parent version by staging a new child draft version (policies:author)", true, json!([id_param.clone()]), Some(req_body("SyncPolicyWithParentRequest")), "201", ref_schema("SyncPolicyWithParentResponse"))
+        }),
+    );
+    add(
+        "/api/policies/{id}/detach",
+        json!({
+            "post": op("detachPolicy", "policies", "Detach a linked child policy into a standalone policy while retaining its resolved definition and version history (policies:author)", true, json!([id_param.clone()]), None, "200", ref_schema("Policy"))
         }),
     );
     add(
@@ -1795,6 +1816,7 @@ fn build_paths() -> Value {
     add(
         "/api/pipelines/{id}",
         json!({
+            "get": op("getPipeline", "pipelines", "Get a single pipeline by ID (catalog:read)", true, json!([id_param.clone()]), None, "200", ref_schema("Pipeline")),
             "patch": op("updatePipeline", "pipelines", "Update an idle pipeline (pipelines:manage; 409 Conflict if an active run exists)", true, json!([id_param.clone()]), Some(req_body("UpdatePipelineRequest")), "200", ref_schema("Pipeline")),
             "delete": op("deletePipeline", "pipelines", "Delete an idle pipeline while preserving historical runs, compliance reports, and lineage (pipelines:manage; 409 Conflict if an active run exists)", true, json!([id_param.clone()]), None, "200", ref_schema("DeletePipelineResponse"))
         }),
@@ -2314,6 +2336,7 @@ fn build_paths() -> Value {
     add(
         "/api/keys/{id}",
         json!({
+            "get": op("getKey", "keys", "Get a single envelope-encrypted secret reference by ID (keys:read; never returns plaintext)", true, json!([id_param.clone()]), None, "200", ref_schema("SecretRef")),
             "patch": op("updateKey", "keys", "Update an envelope-encrypted secret's name, KEK, or credential material in place (keys:manage)", true, json!([id_param.clone()]), Some(req_body("UpdateSecretRequest")), "200", ref_schema("SecretRef")),
             "delete": op("deleteKey", "keys", "Delete an unreferenced secret (keys:manage; returns 409 Conflict if referenced)", true, json!([id_param.clone()]), None, "200", ref_schema("DeleteSecretResponse"))
         }),
@@ -2736,6 +2759,16 @@ fn build_paths() -> Value {
     add(
         "/api/notifications/channels/{id}",
         json!({
+            "get": op(
+                "getNotificationChannel",
+                "notifications",
+                "Get a single outbound alert channel by ID (notifications:manage)",
+                true,
+                json!([{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }]),
+                None,
+                "200",
+                ref_schema("NotificationChannel")
+            ),
             "patch": op(
                 "updateNotificationChannel",
                 "notifications",
@@ -2867,6 +2900,10 @@ fn insert_pipeline_core_properties(props: &mut serde_json::Map<String, Value>) {
                 "include_destination_metadata_columns",
                 json!({ "type": "boolean" }),
             ),
+            (
+                "dead_letter_policy",
+                json!({ "anyOf": [ref_schema("DeadLetterPolicy"), { "type": "null" }] }),
+            ),
         ],
     );
     insert_pipeline_schedule_properties(props);
@@ -2942,6 +2979,14 @@ fn insert_pipeline_execution_limit_properties(props: &mut serde_json::Map<String
                     "type": ["integer", "null"],
                     "minimum": 1_048_576_u64,
                     "maximum": u32::MAX
+                }),
+            ),
+            (
+                "worker_zone",
+                json!({
+                    "type": ["string", "null"],
+                    "maxLength": 63,
+                    "description": "Optional normalized worker zone tag restricting execution to workers serving this exact zone; null targets unzoned default workers."
                 }),
             ),
         ],
@@ -3028,7 +3073,8 @@ fn build_schemas() -> Value {
                 "activity_kind": ref_schema("WorkerActivityKind"),
                 "active_job_id": { "type": ["string", "null"] },
                 "default_memory_limit_bytes": { "type": ["integer", "null"], "minimum": 1 },
-                "effective_memory_ceiling_bytes": { "type": ["integer", "null"], "minimum": 1 }
+                "effective_memory_ceiling_bytes": { "type": ["integer", "null"], "minimum": 1 },
+                "zone": { "type": ["string", "null"], "maxLength": 63 }
             }
         }),
     );
@@ -3332,10 +3378,17 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "AuthSource",
+        json!({
+            "type": "string",
+            "enum": ["local", "oidc"]
+        }),
+    );
+    add(
         "UserProfile",
         json!({
             "type": "object",
-            "required": ["id", "username", "display_name", "roles", "permissions", "permission_overrides", "active", "active_sessions", "created_at"],
+            "required": ["id", "username", "display_name", "roles", "permissions", "permission_overrides", "active", "active_sessions", "auth_source", "created_at"],
             "properties": {
                 "id": { "type": "string", "format": "uuid" },
                 "username": { "type": "string" },
@@ -3346,6 +3399,8 @@ fn build_schemas() -> Value {
                 "permission_overrides": { "type": "array", "items": ref_schema("PermissionOverride") },
                 "active": { "type": "boolean" },
                 "active_sessions": { "type": "integer", "minimum": 0 },
+                "auth_source": ref_schema("AuthSource"),
+                "sso_issuer": { "type": ["string", "null"] },
                 "created_at": { "type": "string", "format": "date-time" }
             }
         }),
@@ -3526,12 +3581,13 @@ fn build_schemas() -> Value {
         "WorkspaceSignupSettings",
         json!({
             "type": "object",
-            "required": ["enabled", "allowed_domains", "default_role"],
+            "required": ["enabled", "allowed_domains", "default_role", "overridden_by_sso"],
             "properties": {
                 "enabled": { "type": "boolean" },
                 "allowed_domains": { "type": "array", "items": { "type": "string" } },
                 "default_role": { "type": "string" },
-                "updated_at": { "type": ["string", "null"], "format": "date-time" }
+                "updated_at": { "type": ["string", "null"], "format": "date-time" },
+                "overridden_by_sso": { "type": "boolean", "readOnly": true }
             }
         }),
     );
@@ -4192,7 +4248,8 @@ fn build_schemas() -> Value {
                 "created_by": { "type": ["string", "null"], "format": "uuid" },
                 "created_at": { "type": "string", "format": "date-time" },
                 "latest_snapshot_id": { "type": ["string", "null"], "format": "uuid" },
-                "is_sample": { "type": "boolean" }
+                "is_sample": { "type": "boolean" },
+                "worker_zone": { "type": ["string", "null"], "maxLength": 63 }
             }
         }),
     );
@@ -4277,7 +4334,8 @@ fn build_schemas() -> Value {
                 "kind": { "type": "string" },
                 "config": {},
                 "secret_id": { "type": ["string", "null"], "format": "uuid" },
-                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" }
+                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "worker_zone": { "type": ["string", "null"], "maxLength": 63 }
             }
         }),
     );
@@ -4290,7 +4348,8 @@ fn build_schemas() -> Value {
                 "kind": { "type": ["string", "null"] },
                 "config": {},
                 "secret_id": { "type": ["string", "null"], "format": "uuid" },
-                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" }
+                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "worker_zone": { "type": ["string", "null"], "maxLength": 63 }
             }
         }),
     );
@@ -4320,7 +4379,8 @@ fn build_schemas() -> Value {
                 "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" },
                 "created_by": { "type": ["string", "null"], "format": "uuid" },
                 "created_at": { "type": "string", "format": "date-time" },
-                "is_sample": { "type": "boolean" }
+                "is_sample": { "type": "boolean" },
+                "worker_zone": { "type": ["string", "null"], "maxLength": 63 }
             }
         }),
     );
@@ -4335,7 +4395,8 @@ fn build_schemas() -> Value {
                 "object_store_url": { "type": ["string", "null"] },
                 "config": {},
                 "secret_id": { "type": ["string", "null"], "format": "uuid" },
-                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" }
+                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "worker_zone": { "type": ["string", "null"], "maxLength": 63 }
             }
         }),
     );
@@ -4349,7 +4410,8 @@ fn build_schemas() -> Value {
                 "object_store_url": { "type": ["string", "null"] },
                 "config": {},
                 "secret_id": { "type": ["string", "null"], "format": "uuid" },
-                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" }
+                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "worker_zone": { "type": ["string", "null"], "maxLength": 63 }
             }
         }),
     );
@@ -4374,7 +4436,8 @@ fn build_schemas() -> Value {
                 "kind": { "type": "string" },
                 "config": {},
                 "secret_id": { "type": ["string", "null"], "format": "uuid" },
-                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" }
+                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "worker_zone": { "type": ["string", "null"], "maxLength": 63 }
             }
         }),
     );
@@ -4389,7 +4452,8 @@ fn build_schemas() -> Value {
                 "object_store_url": { "type": ["string", "null"] },
                 "config": {},
                 "secret_id": { "type": ["string", "null"], "format": "uuid" },
-                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" }
+                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "worker_zone": { "type": ["string", "null"], "maxLength": 63 }
             }
         }),
     );
@@ -4455,7 +4519,8 @@ fn build_schemas() -> Value {
                 "config": { "type": "object", "additionalProperties": true },
                 "object_store_url": { "type": ["string", "null"] },
                 "secret_id": { "type": ["string", "null"], "format": "uuid" },
-                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" }
+                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "worker_zone": { "type": ["string", "null"], "maxLength": 63 }
             }
         }),
     );
@@ -4478,7 +4543,8 @@ fn build_schemas() -> Value {
                 "error_detail": { "type": ["string", "null"] },
                 "created_at": { "type": "string", "format": "date-time" },
                 "started_at": { "type": ["string", "null"], "format": "date-time" },
-                "finished_at": { "type": ["string", "null"], "format": "date-time" }
+                "finished_at": { "type": ["string", "null"], "format": "date-time" },
+                "worker_zone": { "type": ["string", "null"], "maxLength": 63 }
             }
         }),
     );
@@ -4489,7 +4555,8 @@ fn build_schemas() -> Value {
             "required": ["worker_id"],
             "properties": {
                 "worker_id": { "type": "string" },
-                "lease_ttl_secs": { "type": ["integer", "null"], "minimum": 5, "maximum": 120 }
+                "lease_ttl_secs": { "type": ["integer", "null"], "minimum": 5, "maximum": 120 },
+                "zone": { "type": ["string", "null"], "maxLength": 63 }
             }
         }),
     );
@@ -4621,13 +4688,56 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "JsonValueKind",
+        json!({
+            "type": "string",
+            "enum": ["object", "array", "string", "number", "boolean", "null"]
+        }),
+    );
+    add(
+        "JsonSchemaNodeDto",
+        json!({
+            "type": "object",
+            "required": ["path", "key", "depth", "value_types", "present_count", "frequency", "is_leaf"],
+            "properties": {
+                "path": { "type": "string" },
+                "key": { "type": "string" },
+                "parent_path": { "type": ["string", "null"] },
+                "depth": { "type": "integer", "minimum": 0 },
+                "value_types": { "type": "array", "items": ref_schema("JsonValueKind") },
+                "present_count": { "type": "integer", "minimum": 0 },
+                "frequency": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                "is_leaf": { "type": "boolean" },
+                "masked_samples": { "type": "array", "items": { "type": "string" } },
+                "sensitivity_hint": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "JsonColumnSchemaDto",
+        json!({
+            "type": "object",
+            "required": ["table_ref", "column_name", "sampled_rows", "parse_error_rows", "truncated", "nodes"],
+            "properties": {
+                "table_ref": { "type": "string" },
+                "column_name": { "type": "string" },
+                "sampled_rows": { "type": "integer", "minimum": 0 },
+                "parse_error_rows": { "type": "integer", "minimum": 0 },
+                "truncated": { "type": "boolean" },
+                "nodes": { "type": "array", "items": ref_schema("JsonSchemaNodeDto") },
+                "sample_documents": { "type": "array", "items": {} }
+            }
+        }),
+    );
+    add(
         "CatalogResponse",
         json!({
             "type": "object",
             "required": ["snapshot", "tables"],
             "properties": {
                 "snapshot": ref_schema("SourceSnapshot"),
-                "tables": { "type": "array", "items": ref_schema("CatalogTableDto") }
+                "tables": { "type": "array", "items": ref_schema("CatalogTableDto") },
+                "json_schemas": { "type": "array", "items": ref_schema("JsonColumnSchemaDto") }
             }
         }),
     );
@@ -4871,7 +4981,7 @@ fn build_schemas() -> Value {
     );
     add(
         "ColumnAction",
-        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "html_mask", "csv_mask", "character_scramble", "regex_mask", "find_and_replace", "noise", "constant", "categorical", "custom_categorical", "sequential_integer", "random_number", "random_timestamp", "template", "algebraic", "cross_table_sum", "continuous", "event_timestamps", "geo"] }),
+        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "html_mask", "csv_mask", "character_scramble", "regex_mask", "find_and_replace", "noise", "constant", "categorical", "custom_categorical", "sequential_integer", "random_number", "random_boolean", "random_timestamp", "template", "algebraic", "cross_table_sum", "continuous", "event_timestamps", "geo", "array_map"] }),
     );
     add(
         "GeoRole",
@@ -4911,6 +5021,19 @@ fn build_schemas() -> Value {
             "additionalProperties": false,
             "properties": {
                 "index": { "type": "integer", "minimum": 0, "maximum": 1023 },
+                "action": ref_schema("ColumnAction"),
+                "key_name": { "type": ["string", "null"] },
+                "transform_params": { "oneOf": [ref_schema("TransformParams"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "ArrayElementRuleParam",
+        json!({
+            "type": "object",
+            "required": ["action"],
+            "additionalProperties": false,
+            "properties": {
                 "action": ref_schema("ColumnAction"),
                 "key_name": { "type": ["string", "null"] },
                 "transform_params": { "oneOf": [ref_schema("TransformParams"), { "type": "null" }] }
@@ -4983,7 +5106,9 @@ fn build_schemas() -> Value {
                 "uuid",
                 "state",
                 "zip",
-                "country"
+                "country",
+                "iban",
+                "sin"
             ]
         }),
     );
@@ -5165,6 +5290,10 @@ fn build_schemas() -> Value {
         .and_then(Value::as_object_mut)
     {
         props.insert(
+            "percent_true".to_owned(),
+            json!({ "type": ["number", "null"], "minimum": 0, "maximum": 100 }),
+        );
+        props.insert(
             "email_domain".to_owned(),
             json!({ "type": ["string", "null"], "minLength": 1, "maxLength": 253 }),
         );
@@ -5316,6 +5445,18 @@ fn build_schemas() -> Value {
         props.insert(
             "min_partition_size".to_owned(),
             json!({ "type": ["integer", "null"], "minimum": 2, "maximum": 10000 }),
+        );
+        props.insert(
+            "element_rule".to_owned(),
+            json!({ "oneOf": [ref_schema("ArrayElementRuleParam"), { "type": "null" }] }),
+        );
+        props.insert(
+            "preserve_null_elements".to_owned(),
+            json!({ "type": ["boolean", "null"] }),
+        );
+        props.insert(
+            "on_element_error".to_owned(),
+            json!({ "anyOf": [ref_schema("ParseErrorFallback"), { "type": "null" }] }),
         );
     }
     add("TransformParams", transform_params_schema);
@@ -5617,7 +5758,8 @@ fn build_schemas() -> Value {
                     "type": ["string", "null"],
                     "maxLength": crate::store::MAX_POLICY_COLUMN_COMMENT_LEN
                 },
-                "fk_override": { "type": "boolean" }
+                "fk_override": { "type": "boolean" },
+                "locked_for_children": { "type": "boolean" }
             }
         }),
     );
@@ -5815,7 +5957,12 @@ fn build_schemas() -> Value {
                 "latest_version_state": { "anyOf": [ref_schema("PolicyVersionState"), { "type": "null" }] },
                 "latest_approved_version": { "anyOf": [{ "type": "integer", "minimum": 1 }, { "type": "null" }] },
                 "archived_at": { "type": ["string", "null"], "format": "date-time" },
-                "archived_by": { "type": ["string", "null"], "format": "uuid" }
+                "archived_by": { "type": ["string", "null"], "format": "uuid" },
+                "parent_policy_id": { "type": ["string", "null"], "format": "uuid" },
+                "inherited_parent_version": { "type": ["integer", "null"], "minimum": 1 },
+                "parent_policy_name": { "type": ["string", "null"] },
+                "parent_latest_approved_version": { "type": ["integer", "null"], "minimum": 1 },
+                "parent_update_available": { "type": ["boolean", "null"] }
             }
         }),
     );
@@ -5849,6 +5996,13 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "PolicyInheritanceMode",
+        json!({
+            "type": "string",
+            "enum": ["detached", "linked_child"]
+        }),
+    );
+    add(
         "ClonePolicyRequest",
         json!({
             "type": "object",
@@ -5860,7 +6014,186 @@ fn build_schemas() -> Value {
                 "sink_id": { "type": ["string", "null"], "format": "uuid" },
                 "target_mode": { "anyOf": [ref_schema("TargetMode"), { "type": "null" }] },
                 "copy_rules": { "type": "boolean" },
-                "source_version": { "type": ["integer", "null"], "minimum": 1 }
+                "source_version": { "type": ["integer", "null"], "minimum": 1 },
+                "inheritance_mode": ref_schema("PolicyInheritanceMode")
+            }
+        }),
+    );
+    add(
+        "PolicyTableOverride",
+        json!({
+            "type": "object",
+            "required": ["schema_name", "table_name"],
+            "properties": {
+                "schema_name": { "type": "string" },
+                "table_name": { "type": "string" },
+                "excluded": { "type": "boolean" },
+                "mode": { "anyOf": [ref_schema("TableMode"), { "type": "null" }] },
+                "incremental": { "anyOf": [ref_schema("PolicyIncrementalConfig"), { "type": "null" }] },
+                "entity_type": { "type": ["string", "null"] },
+                "entity_key_column": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "PolicyColumnOverride",
+        json!({
+            "type": "object",
+            "required": ["schema_name", "table_name", "column"],
+            "properties": {
+                "schema_name": { "type": "string" },
+                "table_name": { "type": "string" },
+                "column": { "type": "string" },
+                "rule": { "anyOf": [ref_schema("PolicyColumnRule"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "PolicyRowOverride",
+        json!({
+            "type": "object",
+            "required": ["schema_name", "table_name", "rows"],
+            "properties": {
+                "schema_name": { "type": "string" },
+                "table_name": { "type": "string" },
+                "rows": { "type": "array", "items": ref_schema("PolicyRowRule") }
+            }
+        }),
+    );
+    add(
+        "PolicySubsettingOverride",
+        json!({
+            "type": "object",
+            "properties": {
+                "config": { "anyOf": [ref_schema("PolicySubsettingConfig"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "PolicyOverridePatch",
+        json!({
+            "type": "object",
+            "properties": {
+                "table_overrides": { "type": "array", "items": ref_schema("PolicyTableOverride") },
+                "column_overrides": { "type": "array", "items": ref_schema("PolicyColumnOverride") },
+                "row_overrides": { "type": "array", "items": ref_schema("PolicyRowOverride") },
+                "subsetting_override": { "anyOf": [ref_schema("PolicySubsettingOverride"), { "type": "null" }] },
+                "virtual_foreign_keys_override": {
+                    "anyOf": [
+                        { "type": "array", "items": ref_schema("PolicyVirtualForeignKey") },
+                        { "type": "null" }
+                    ]
+                }
+            }
+        }),
+    );
+    add(
+        "PolicyInheritanceConflictKind",
+        json!({
+            "type": "string",
+            "enum": [
+                "locked_by_parent",
+                "parent_removed_table",
+                "parent_removed_column",
+                "parent_modified_overridden_column",
+                "lower_env_guardrail_adjusted"
+            ]
+        }),
+    );
+    add(
+        "PolicyInheritanceConflict",
+        json!({
+            "type": "object",
+            "required": ["kind", "message"],
+            "properties": {
+                "kind": ref_schema("PolicyInheritanceConflictKind"),
+                "schema_name": { "type": ["string", "null"] },
+                "table_name": { "type": ["string", "null"] },
+                "column": { "type": ["string", "null"] },
+                "message": { "type": "string" }
+            }
+        }),
+    );
+    add(
+        "PolicyColumnOriginKind",
+        json!({
+            "type": "string",
+            "enum": ["inherited", "inherited_new", "overridden", "locked_by_parent", "child_only"]
+        }),
+    );
+    add(
+        "PolicyColumnOrigin",
+        json!({
+            "type": "object",
+            "required": ["schema_name", "table_name", "column", "origin"],
+            "properties": {
+                "schema_name": { "type": "string" },
+                "table_name": { "type": "string" },
+                "column": { "type": "string" },
+                "origin": ref_schema("PolicyColumnOriginKind"),
+                "parent_rule": { "anyOf": [ref_schema("PolicyColumnRule"), { "type": "null" }] },
+                "introduced_in_parent_version": { "type": ["integer", "null"], "minimum": 1 }
+            }
+        }),
+    );
+    add(
+        "SyncPolicyWithParentRequest",
+        json!({
+            "type": "object",
+            "properties": {
+                "parent_version": { "type": ["integer", "null"], "minimum": 1 }
+            }
+        }),
+    );
+    add(
+        "SyncPolicyWithParentResponse",
+        json!({
+            "type": "object",
+            "required": [
+                "policy",
+                "version",
+                "to_parent_version",
+                "added_parent_rules",
+                "updated_parent_rules",
+                "kept_overrides",
+                "conflicts"
+            ],
+            "properties": {
+                "policy": ref_schema("Policy"),
+                "version": ref_schema("PolicyVersion"),
+                "from_parent_version": { "type": ["integer", "null"], "minimum": 1 },
+                "to_parent_version": { "type": "integer", "minimum": 1 },
+                "added_parent_rules": { "type": "integer", "minimum": 0 },
+                "updated_parent_rules": { "type": "integer", "minimum": 0 },
+                "kept_overrides": { "type": "integer", "minimum": 0 },
+                "conflicts": { "type": "array", "items": ref_schema("PolicyInheritanceConflict") }
+            }
+        }),
+    );
+    add(
+        "PolicyInheritanceStatusResponse",
+        json!({
+            "type": "object",
+            "required": [
+                "policy_id",
+                "parent_update_available",
+                "pending_new_parent_rules",
+                "pending_updated_parent_rules",
+                "local_override_count",
+                "column_origins"
+            ],
+            "properties": {
+                "policy_id": { "type": "string", "format": "uuid" },
+                "parent_policy_id": { "type": ["string", "null"], "format": "uuid" },
+                "parent_policy_name": { "type": ["string", "null"] },
+                "inherited_parent_version": { "type": ["integer", "null"], "minimum": 1 },
+                "parent_latest_approved_version": { "type": ["integer", "null"], "minimum": 1 },
+                "parent_update_available": { "type": "boolean" },
+                "pending_new_parent_rules": { "type": "integer", "minimum": 0 },
+                "pending_updated_parent_rules": { "type": "integer", "minimum": 0 },
+                "local_override_count": { "type": "integer", "minimum": 0 },
+                "parent_definition": { "anyOf": [ref_schema("PolicyDefinition"), { "type": "null" }] },
+                "column_origins": { "type": "array", "items": ref_schema("PolicyColumnOrigin") }
             }
         }),
     );
@@ -5879,6 +6212,8 @@ fn build_schemas() -> Value {
                 "author_username": { "type": ["string", "null"] },
                 "definition": ref_schema("PolicyDefinition"),
                 "definition_hash": { "type": "string" },
+                "inherited_parent_version": { "type": ["integer", "null"], "minimum": 1 },
+                "override_patch": { "anyOf": [ref_schema("PolicyOverridePatch"), { "type": "null" }] },
                 "created_at": { "type": "string", "format": "date-time" },
                 "submitted_at": { "type": ["string", "null"], "format": "date-time" },
                 "finalized_at": { "type": ["string", "null"], "format": "date-time" }
@@ -5900,6 +6235,8 @@ fn build_schemas() -> Value {
                 "author_username": { "type": ["string", "null"] },
                 "definition": ref_schema("PolicyDefinition"),
                 "definition_hash": { "type": "string" },
+                "inherited_parent_version": { "type": ["integer", "null"], "minimum": 1 },
+                "override_patch": { "anyOf": [ref_schema("PolicyOverridePatch"), { "type": "null" }] },
                 "created_at": { "type": "string", "format": "date-time" },
                 "submitted_at": { "type": ["string", "null"], "format": "date-time" },
                 "finalized_at": { "type": ["string", "null"], "format": "date-time" }
@@ -5911,7 +6248,10 @@ fn build_schemas() -> Value {
         json!({
             "type": "object",
             "required": ["definition"],
-            "properties": { "definition": ref_schema("PolicyDefinition") }
+            "properties": {
+                "definition": ref_schema("PolicyDefinition"),
+                "override_patch": { "anyOf": [ref_schema("PolicyOverridePatch"), { "type": "null" }] }
+            }
         }),
     );
     add(
@@ -6990,6 +7330,14 @@ fn build_schemas() -> Value {
                 "pending_freshness_snapshot_at",
                 json!({ "type": ["string", "null"], "format": "date-time" }),
             ),
+            (
+                "parent_pipeline_id",
+                json!({ "type": ["string", "null"], "format": "uuid" }),
+            ),
+            (
+                "parent_policy_update_available",
+                json!({ "type": ["boolean", "null"] }),
+            ),
         ],
     );
     insert_properties(
@@ -7539,6 +7887,7 @@ fn build_schemas() -> Value {
             "maxItems": 10
         }),
     );
+    clone_pipeline_props.insert("link_to_parent".to_owned(), json!({ "type": "boolean" }));
     add(
         "ClonePipelineRequest",
         json!({
@@ -7638,6 +7987,47 @@ fn build_schemas() -> Value {
         json!({ "type": "string", "enum": ["pending", "leased", "completed", "failed"] }),
     );
     add(
+        "DeadLetterMode",
+        json!({ "type": "string", "enum": ["fail_partition", "quarantine_continue"] }),
+    );
+    add(
+        "DeadLetterPolicy",
+        json!({
+            "type": "object",
+            "required": ["mode"],
+            "properties": {
+                "mode": ref_schema("DeadLetterMode"),
+                "max_rejected_rows_per_partition": {
+                    "type": ["integer", "null"],
+                    "minimum": 1,
+                    "maximum": 1_000_000
+                },
+                "uri_prefix": { "type": ["string", "null"], "maxLength": 512 },
+                "encryption_key_id": { "type": ["string", "null"], "maxLength": 128 },
+                "encryption_key_version": { "type": ["integer", "null"], "minimum": 1 },
+                "allowed_columns": {
+                    "type": "array",
+                    "maxItems": 128,
+                    "items": { "type": "string", "minLength": 1, "maxLength": 128 }
+                }
+            }
+        }),
+    );
+    add(
+        "DeadLetterArtifact",
+        json!({
+            "type": "object",
+            "required": ["uri", "row_count", "byte_size"],
+            "properties": {
+                "uri": { "type": "string", "maxLength": 512 },
+                "row_count": { "type": "integer", "minimum": 0 },
+                "byte_size": { "type": "integer", "minimum": 0 },
+                "key_id": { "type": ["string", "null"], "maxLength": 128 },
+                "key_version": { "type": ["integer", "null"], "minimum": 1 }
+            }
+        }),
+    );
+    add(
         "PartitionWriteManifest",
         json!({
             "type": "object",
@@ -7647,7 +8037,10 @@ fn build_schemas() -> Value {
                 "rows_in": { "type": "integer", "minimum": 0 },
                 "rows_out": { "type": "integer", "minimum": 0 },
                 "bytes_written": { "type": "integer", "minimum": 0 },
-                "artifact_ids": { "type": "array", "items": { "type": "string" } }
+                "artifact_ids": { "type": "array", "items": { "type": "string" } },
+                "rows_rejected": { "type": "integer", "minimum": 0 },
+                "rejection_reasons": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } },
+                "dead_letter_artifacts": { "type": "array", "items": ref_schema("DeadLetterArtifact") }
             }
         }),
     );
@@ -7702,7 +8095,11 @@ fn build_schemas() -> Value {
                     "type": ["integer", "null"],
                     "minimum": 1_048_576_u64,
                     "maximum": u32::MAX
-                }
+                },
+                "dead_letter_policy": { "anyOf": [ref_schema("DeadLetterPolicy"), { "type": "null" }] },
+                "rows_rejected": { "type": "integer", "minimum": 0 },
+                "rejection_reasons": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } },
+                "dead_letter_artifacts": { "type": "array", "items": ref_schema("DeadLetterArtifact") }
             }
         }),
     );
@@ -7767,6 +8164,22 @@ fn build_schemas() -> Value {
         props.insert(
             "diagnostic_reason".to_owned(),
             json!({ "type": ["string", "null"] }),
+        );
+        props.insert(
+            "worker_zone".to_owned(),
+            json!({ "type": ["string", "null"], "maxLength": 63 }),
+        );
+        props.insert(
+            "rows_rejected".to_owned(),
+            json!({ "type": "integer", "minimum": 0 }),
+        );
+        props.insert(
+            "rejection_reasons".to_owned(),
+            json!({ "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } }),
+        );
+        props.insert(
+            "dead_letter_policy".to_owned(),
+            json!({ "anyOf": [ref_schema("DeadLetterPolicy"), { "type": "null" }] }),
         );
     }
     add("Run", run_schema);
@@ -7873,7 +8286,8 @@ fn build_schemas() -> Value {
                 "run_id": { "type": ["string", "null"], "format": "uuid" },
                 "lease_ttl_secs": { "type": ["integer", "null"], "minimum": 5, "maximum": 3600 },
                 "default_memory_limit_bytes": { "type": ["integer", "null"], "minimum": 1 },
-                "effective_memory_ceiling_bytes": { "type": ["integer", "null"], "minimum": 1 }
+                "effective_memory_ceiling_bytes": { "type": ["integer", "null"], "minimum": 1 },
+                "zone": { "type": ["string", "null"], "maxLength": 63 }
             }
         }),
     );
@@ -7895,7 +8309,8 @@ fn build_schemas() -> Value {
                 "run_id": { "type": ["string", "null"], "format": "uuid" },
                 "lease_ttl_secs": { "type": ["integer", "null"], "minimum": 5, "maximum": 3600 },
                 "default_memory_limit_bytes": { "type": ["integer", "null"], "minimum": 1 },
-                "effective_memory_ceiling_bytes": { "type": ["integer", "null"], "minimum": 1 }
+                "effective_memory_ceiling_bytes": { "type": ["integer", "null"], "minimum": 1 },
+                "zone": { "type": ["string", "null"], "maxLength": 63 }
             }
         }),
     );
@@ -7988,7 +8403,10 @@ fn build_schemas() -> Value {
                 "retryable": { "type": "boolean" },
                 "failure_origin": { "type": ["string", "null"] },
                 "error_category": { "type": ["string", "null"] },
-                "log_entries": { "type": "array", "items": ref_schema("PushPartitionLogItem") }
+                "log_entries": { "type": "array", "items": ref_schema("PushPartitionLogItem") },
+                "rows_rejected": { "type": "integer", "minimum": 0 },
+                "rejection_reasons": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } },
+                "dead_letter_artifacts": { "type": "array", "items": ref_schema("DeadLetterArtifact") }
             }
         }),
     );
@@ -8113,6 +8531,9 @@ fn build_schemas() -> Value {
                 "fuzzy_pages_measured": { "type": "integer", "minimum": 0 },
                 "rows_in": { "type": "integer", "minimum": 0 },
                 "rows_out": { "type": "integer", "minimum": 0 },
+                "rows_rejected": { "type": "integer", "minimum": 0 },
+                "rejection_reasons": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } },
+                "dead_letter_artifacts": { "type": "array", "items": ref_schema("DeadLetterArtifact") },
                 "report_hash": { "type": "string" },
                 "created_at": { "type": "string", "format": "date-time" }
             }
@@ -8796,7 +9217,8 @@ fn build_schemas() -> Value {
                 "error_detail": { "type": ["string", "null"] },
                 "created_at": { "type": "string", "format": "date-time" },
                 "started_at": { "type": ["string", "null"], "format": "date-time" },
-                "finished_at": { "type": ["string", "null"], "format": "date-time" }
+                "finished_at": { "type": ["string", "null"], "format": "date-time" },
+                "worker_zone": { "type": ["string", "null"], "maxLength": 63 }
             }
         }),
     );
@@ -8807,7 +9229,8 @@ fn build_schemas() -> Value {
             "required": ["worker_id"],
             "properties": {
                 "worker_id": { "type": "string" },
-                "lease_ttl_secs": { "type": ["integer", "null"], "minimum": 5, "maximum": 3600 }
+                "lease_ttl_secs": { "type": ["integer", "null"], "minimum": 5, "maximum": 3600 },
+                "zone": { "type": ["string", "null"], "maxLength": 63 }
             }
         }),
     );
@@ -8895,7 +9318,8 @@ fn build_schemas() -> Value {
                 "backup_lsn": { "type": ["string", "null"] },
                 "tables": { "type": "array", "items": ref_schema("CatalogTableDto") },
                 "suggestions": { "type": "array", "items": ref_schema("ReportedClassificationSuggestion") },
-                "table_samples": { "type": "array", "items": ref_schema("ReportedTableSampleRows") }
+                "table_samples": { "type": "array", "items": ref_schema("ReportedTableSampleRows") },
+                "json_schemas": { "type": "array", "items": ref_schema("JsonColumnSchemaDto") }
             }
         }),
     );
@@ -8952,9 +9376,20 @@ mod tests {
         assert!(paths.contains_key("/api/users/{id}/revoke-sessions"));
         assert!(paths.contains_key("/api/roles"));
         assert!(paths.contains_key("/api/roles/{id}"));
+        assert!(paths.contains_key("/api/connections/{id}"));
+        assert!(paths["/api/connections/{id}"]["get"].is_object());
+        assert!(paths.contains_key("/api/sinks/{id}"));
+        assert!(paths["/api/sinks/{id}"]["get"].is_object());
+        assert!(paths.contains_key("/api/policies/{id}"));
+        assert!(paths["/api/policies/{id}"]["get"].is_object());
         assert!(paths.contains_key("/api/pipelines/{id}"));
+        assert!(paths["/api/pipelines/{id}"]["get"].is_object());
         assert!(paths["/api/pipelines/{id}"]["patch"].is_object());
         assert!(paths["/api/pipelines/{id}"]["delete"].is_object());
+        assert!(paths.contains_key("/api/keys/{id}"));
+        assert!(paths["/api/keys/{id}"]["get"].is_object());
+        assert!(paths.contains_key("/api/notifications/channels/{id}"));
+        assert!(paths["/api/notifications/channels/{id}"]["get"].is_object());
         assert!(paths.contains_key("/api/policies/{id}/versions/{v}/approve"));
         assert!(paths.contains_key("/api/samples/{id}/unmask"));
         assert!(paths.contains_key("/api/connections/credential-keys"));

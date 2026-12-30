@@ -255,6 +255,36 @@ describe('RunTimelinePanel', () => {
     expect(screen.getByTestId('timeline-commit-row')).toHaveTextContent('inferred');
   });
 
+  it('keeps an empty role="status" node mounted for non-historical runs and populates the same node for historical fallback runs', () => {
+    const { rerender } = render(<RunTimelinePanel run={buildFixtureRun()} />);
+
+    const statusNode = screen.getByRole('status');
+    expect(statusNode).toBeEmptyDOMElement();
+    expect(screen.queryByTestId('timeline-historical-notice')).not.toBeInTheDocument();
+
+    const basePart = buildFixtureRun().partitions[0]!;
+    const historical = buildFixtureRun({
+      wave_order: undefined,
+      commit_started_at: undefined,
+      commit_finished_at: undefined,
+      post_job_started_at: undefined,
+      post_job_results: [],
+      partitions: [
+        {
+          ...basePart,
+          wave_index: undefined,
+          attempt_history: undefined,
+        },
+      ],
+    });
+
+    rerender(<RunTimelinePanel run={historical} />);
+
+    expect(screen.getByRole('status')).toBe(statusNode);
+    expect(statusNode).toHaveTextContent(/historical run without recorded wave/i);
+    expect(screen.getByTestId('timeline-historical-notice')).toBeInTheDocument();
+  });
+
   it('collapses tables by default and virtualizes smoothly when run has 500 partitions', () => {
     const manyPartitions: RunPartition[] = Array.from({ length: 500 }, (_, i) => ({
       id: `p-${i}`,
@@ -731,5 +761,71 @@ describe('RunTimelinePanel', () => {
 
     const backoffButton = screen.getByTestId('timeline-bar-p-ord-2-backoff-1');
     expect(backoffButton).toHaveClass('min-h-6', 'min-w-6', 'hover:z-20', 'focus-visible:z-20');
+  });
+
+  it('wires conditional aria-controls on table row disclosures to currently mounted partition rows only', () => {
+    render(<RunTimelinePanel run={buildFixtureRun()} />);
+
+    const ordersToggle = screen.getByRole('button', { name: 'public.orders' });
+    expect(ordersToggle).toHaveAttribute('aria-expanded', 'true');
+
+    const controlsAttr = ordersToggle.getAttribute('aria-controls');
+    expect(controlsAttr).toBeTruthy();
+    const idRefs = controlsAttr!.split(/\s+/).filter(Boolean);
+    expect(idRefs.length).toBeGreaterThan(0);
+    for (const idRef of idRefs) {
+      const partitionRow = document.getElementById(idRef);
+      expect(partitionRow).toBeInTheDocument();
+      expect(partitionRow?.getAttribute('data-testid')).toMatch(/^timeline-partition-row-/);
+    }
+
+    fireEvent.click(ordersToggle);
+    expect(ordersToggle).toHaveAttribute('aria-expanded', 'false');
+    expect(ordersToggle).not.toHaveAttribute('aria-controls');
+    for (const idRef of idRefs) {
+      expect(document.getElementById(idRef)).toBeNull();
+    }
+  });
+
+  it('links aria-controls only to currently mounted virtualized partition rows on large runs', () => {
+    const baseMs = Date.parse('2026-11-12T10:00:00Z');
+    const manyPartitions: RunPartition[] = Array.from({ length: 120 }, (_, i) => ({
+      id: `p-${i}`,
+      run_id: 'run-virtual-aria',
+      partition_id: `partition_${String(i).padStart(3, '0')}`,
+      table_schema: 'public',
+      table_name: 'events',
+      spec: {},
+      status: 'completed',
+      attempts: 1,
+      max_attempts: 3,
+      rows_processed: 100,
+      bytes_processed: 1024,
+      started_at: new Date(baseMs + i * 1000).toISOString(),
+      finished_at: new Date(baseMs + (i + 1) * 1000).toISOString(),
+      attempt_history: [],
+    }));
+    const largeRun = buildFixtureRun({
+      id: 'run-virtual-aria',
+      partitions: manyPartitions,
+    });
+
+    render(<RunTimelinePanel run={largeRun} />);
+
+    const eventsToggle = screen.getByRole('button', { name: 'public.events' });
+    expect(eventsToggle).toHaveAttribute('aria-expanded', 'false');
+    expect(eventsToggle).not.toHaveAttribute('aria-controls');
+
+    fireEvent.click(eventsToggle);
+    const expandedEventsToggle = screen.getByRole('button', { name: 'public.events' });
+    expect(expandedEventsToggle).toHaveAttribute('aria-expanded', 'true');
+    const controlsAttr = expandedEventsToggle.getAttribute('aria-controls');
+    expect(controlsAttr).toBeTruthy();
+    const idRefs = controlsAttr!.split(/\s+/).filter(Boolean);
+    expect(idRefs.length).toBeGreaterThan(0);
+    expect(idRefs.length).toBeLessThan(120);
+    for (const idRef of idRefs) {
+      expect(document.getElementById(idRef)).toBeInTheDocument();
+    }
   });
 });

@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { OnlineWorkerMemorySummary } from '../lib/workerMemory';
 import {
   PipelineExecutionLimitsSection,
@@ -273,5 +273,93 @@ describe('PipelineExecutionLimitsSection accessibility', () => {
     expect(statusNode).toBeEmptyDOMElement();
     expect(screen.queryByTestId('test-limits-memory-clamp-warning')).not.toBeInTheDocument();
     expect(memoryInput).toHaveAttribute('aria-describedby', 'test-limits-memory-budget-hint');
+  });
+
+  it('keeps a single persistent role="status" node across telemetry loading, error, and ready states with Retry outside role="status"', async () => {
+    const user = userEvent.setup();
+    const onRetry = vi.fn();
+
+    function TelemetryHarness({ workerMemory }: { workerMemory: OnlineWorkerMemorySummary }) {
+      const draft = createExecutionLimitsDraft(null);
+      const validation = validateExecutionLimitsDraft(draft, null);
+      return (
+        <PipelineExecutionLimitsSection
+          idPrefix="telemetry-limits"
+          draft={draft}
+          validation={validation}
+          workerMemory={workerMemory}
+          onRetryWorkerMemory={onRetry}
+          onChange={() => {}}
+        />
+      );
+    }
+
+    const { rerender } = render(
+      <TelemetryHarness
+        workerMemory={createWorkerMemory({
+          telemetryStatus: 'ready',
+          telemetryLabel: 'Fleet default: 64 MiB · Active ceiling: 64 MiB (2 online workers)',
+        })}
+      />,
+    );
+
+    const clampStatus = screen.getByTestId('telemetry-limits-memory-clamp-status');
+    const telemetryStatus = screen.getAllByRole('status').find((node) => node !== clampStatus);
+    expect(telemetryStatus).toBeDefined();
+    expect(telemetryStatus).toBeEmptyDOMElement();
+
+    rerender(
+      <TelemetryHarness
+        workerMemory={createWorkerMemory({
+          telemetryStatus: 'loading',
+          lowestCeilingBytes: null,
+          lowestCeilingMib: null,
+          telemetryLabel: 'Loading worker memory limits…',
+        })}
+      />,
+    );
+
+    expect(screen.getByTestId('telemetry-limits-memory-ceiling-telemetry')).toBe(telemetryStatus);
+    expect(telemetryStatus).toHaveTextContent('Loading worker memory limits…');
+
+    rerender(
+      <TelemetryHarness
+        workerMemory={createWorkerMemory({
+          telemetryStatus: 'error',
+          lowestCeilingBytes: null,
+          lowestCeilingMib: null,
+          telemetryLabel: 'Unable to load worker memory limits. Clamp checks are unavailable.',
+        })}
+      />,
+    );
+
+    expect(screen.getAllByRole('status').find((node) => node !== clampStatus)).toBe(
+      telemetryStatus,
+    );
+    expect(telemetryStatus).toHaveTextContent(
+      'Unable to load worker memory limits. Clamp checks are unavailable.',
+    );
+    expect(
+      within(telemetryStatus!).queryByRole('button', { name: /retry/i }),
+    ).not.toBeInTheDocument();
+
+    const retryButton = screen.getByRole('button', { name: /retry/i });
+    await user.click(retryButton);
+    expect(onRetry).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <TelemetryHarness
+        workerMemory={createWorkerMemory({
+          telemetryStatus: 'ready',
+          telemetryLabel: 'Fleet default: 64 MiB · Active ceiling: 64 MiB (2 online workers)',
+        })}
+      />,
+    );
+
+    expect(screen.getAllByRole('status').find((node) => node !== clampStatus)).toBe(
+      telemetryStatus,
+    );
+    expect(telemetryStatus).toBeEmptyDOMElement();
+    expect(screen.queryByRole('button', { name: /retry/i })).not.toBeInTheDocument();
   });
 });

@@ -8,6 +8,7 @@ import { validateEmailDomain, validateRandomTimestampBounds } from '../lib/trans
 import type {
   ApprovalRecord,
   AuditEntry,
+  AuthSource,
   CatalogColumn,
   CatalogTable,
   ClassificationLabel,
@@ -19,6 +20,7 @@ import type {
   DiscoveryJob,
   InvitationDeliveryStatus,
   InvitationStatus,
+  JsonColumnSchema,
   LineageEdge,
   NotificationChannel,
   NotificationDelivery,
@@ -418,6 +420,8 @@ export interface MockUser {
   roles: string[];
   permission_overrides: PermissionOverride[];
   active: boolean;
+  auth_source?: AuthSource;
+  sso_issuer?: string | null;
   created_at: string;
   password: string;
 }
@@ -471,6 +475,8 @@ export function toProfile(u: MockUser, state?: MockState): UserProfile {
     permission_overrides: u.permission_overrides.map((ov) => ({ ...ov })),
     active: u.active,
     active_sessions: activeSessions,
+    auth_source: u.auth_source ?? 'local',
+    ...(u.sso_issuer ? { sso_issuer: u.sso_issuer } : {}),
     created_at: u.created_at,
   };
 }
@@ -1016,6 +1022,221 @@ const CLAIMS_TABLES: TableSeed[] = [
 interface MockCatalog {
   snapshotId: string;
   tables: CatalogTable[];
+  json_schemas?: JsonColumnSchema[];
+}
+
+function mockClinicalJsonSchemas(): JsonColumnSchema[] {
+  return [
+    {
+      table_ref: 'dbo.Patients',
+      column_name: 'intake_notes',
+      sampled_rows: 100,
+      parse_error_rows: 2,
+      truncated: false,
+      nodes: [
+        {
+          path: '$',
+          parent_path: null,
+          key: '$',
+          depth: 0,
+          value_types: ['object'],
+          present_count: 98,
+          frequency: 1,
+          is_leaf: false,
+          masked_samples: [],
+          sensitivity_hint: null,
+        },
+        {
+          path: '$.patient',
+          parent_path: '$',
+          key: 'patient',
+          depth: 1,
+          value_types: ['object'],
+          present_count: 98,
+          frequency: 1,
+          is_leaf: false,
+          masked_samples: [],
+          sensitivity_hint: null,
+        },
+        {
+          path: '$.patient.ssn',
+          parent_path: '$.patient',
+          key: 'ssn',
+          depth: 2,
+          value_types: ['string'],
+          present_count: 92,
+          frequency: 0.94,
+          is_leaf: true,
+          masked_samples: ['***-**-****'],
+          sensitivity_hint: 'phi.direct',
+        },
+        {
+          path: '$.patient.full_name',
+          parent_path: '$.patient',
+          key: 'full_name',
+          depth: 2,
+          value_types: ['string'],
+          present_count: 98,
+          frequency: 1,
+          is_leaf: true,
+          masked_samples: ['A*** S***'],
+          sensitivity_hint: 'phi.direct',
+        },
+        {
+          path: '$.patient.email',
+          parent_path: '$.patient',
+          key: 'email',
+          depth: 2,
+          value_types: ['string'],
+          present_count: 85,
+          frequency: 0.87,
+          is_leaf: true,
+          masked_samples: ['a***@e***.org'],
+          sensitivity_hint: 'phi.direct',
+        },
+        {
+          path: '$.patient.dob',
+          parent_path: '$.patient',
+          key: 'dob',
+          depth: 2,
+          value_types: ['string'],
+          present_count: 96,
+          frequency: 0.98,
+          is_leaf: true,
+          masked_samples: ['19**-**-**'],
+          sensitivity_hint: 'phi.quasi',
+        },
+        {
+          path: '$.patient.contacts',
+          parent_path: '$.patient',
+          key: 'contacts',
+          depth: 2,
+          value_types: ['array'],
+          present_count: 71,
+          frequency: 0.72,
+          is_leaf: false,
+          masked_samples: [],
+          sensitivity_hint: null,
+        },
+        {
+          path: '$.patient.contacts[*].phone',
+          parent_path: '$.patient.contacts',
+          key: 'phone',
+          depth: 4,
+          value_types: ['string'],
+          present_count: 71,
+          frequency: 0.72,
+          is_leaf: true,
+          masked_samples: ['(***) ***-****'],
+          sensitivity_hint: 'phi.direct',
+        },
+        {
+          path: '$.patient.contacts[*].relation',
+          parent_path: '$.patient.contacts',
+          key: 'relation',
+          depth: 4,
+          value_types: ['string'],
+          present_count: 71,
+          frequency: 0.72,
+          is_leaf: true,
+          masked_samples: ['S*****'],
+          sensitivity_hint: null,
+        },
+        {
+          path: '$.visit',
+          parent_path: '$',
+          key: 'visit',
+          depth: 1,
+          value_types: ['object'],
+          present_count: 94,
+          frequency: 0.96,
+          is_leaf: false,
+          masked_samples: [],
+          sensitivity_hint: null,
+        },
+        {
+          path: '$.visit.triage_level',
+          parent_path: '$.visit',
+          key: 'triage_level',
+          depth: 2,
+          value_types: ['number'],
+          present_count: 94,
+          frequency: 0.96,
+          is_leaf: true,
+          masked_samples: ['*'],
+          sensitivity_hint: null,
+        },
+        {
+          path: '$.visit.consent_signed',
+          parent_path: '$.visit',
+          key: 'consent_signed',
+          depth: 2,
+          value_types: ['boolean'],
+          present_count: 94,
+          frequency: 0.96,
+          is_leaf: true,
+          masked_samples: ['****'],
+          sensitivity_hint: null,
+        },
+        {
+          path: '$.visit.department',
+          parent_path: '$.visit',
+          key: 'department',
+          depth: 2,
+          value_types: ['string'],
+          present_count: 94,
+          frequency: 0.96,
+          is_leaf: true,
+          masked_samples: ['C*********'],
+          sensitivity_hint: null,
+        },
+      ],
+      sample_documents: [
+        {
+          patient: {
+            ssn: '***-**-****',
+            full_name: 'A*** S***',
+            email: 'a***@e***.org',
+            dob: '19**-**-**',
+            contacts: [
+              { phone: '(***) ***-****', relation: 'S*****' },
+              { phone: '(***) ***-****', relation: 'P*****' },
+            ],
+          },
+          visit: {
+            triage_level: '*',
+            consent_signed: '****',
+            department: 'C*********',
+          },
+        },
+        {
+          patient: {
+            ssn: '***-**-****',
+            full_name: 'M*** R***',
+            email: 'm***@e***.org',
+            dob: '19**-**-**',
+            contacts: [{ phone: '(***) ***-****', relation: 'S*****' }],
+          },
+          visit: {
+            triage_level: '*',
+            consent_signed: '****',
+            department: 'O*********',
+          },
+        },
+        {
+          patient: {
+            full_name: 'J*** D***',
+            dob: '19**-**-**',
+          },
+          visit: {
+            triage_level: '*',
+            consent_signed: '****',
+            department: 'E********',
+          },
+        },
+      ],
+    },
+  ];
 }
 
 function buildCatalog(snapshotIndex: number, snapshotId: string, seeds: TableSeed[]): MockCatalog {
@@ -1059,7 +1280,11 @@ function buildCatalog(snapshotIndex: number, snapshotId: string, seeds: TableSee
       columns,
     };
   });
-  return { snapshotId, tables };
+  return {
+    snapshotId,
+    tables,
+    json_schemas: seeds === CLINICAL_TABLES ? mockClinicalJsonSchemas() : [],
+  };
 }
 
 interface SuggestionSeed {
@@ -1632,6 +1857,7 @@ export function validateTransformParams(
     params.find !== undefined || params.replace !== undefined || params.use_regex !== undefined;
   const hasNoiseOnly = params.noise_mode !== undefined || params.scale !== undefined;
   const hasRangeBounds = params.min !== undefined || params.max !== undefined;
+  const hasRandomBoolean = params.percent_true !== undefined;
   const hasRandomTimestamp =
     params.start_timestamp !== undefined || params.end_timestamp !== undefined;
   const hasConstantOnly = params.value !== undefined;
@@ -1694,11 +1920,12 @@ export function validateTransformParams(
     action !== 'continuous' &&
     action !== 'custom_categorical' &&
     action !== 'random_number' &&
+    action !== 'random_boolean' &&
     action !== 'random_timestamp' &&
     action !== 'event_timestamps' &&
     action !== 'geo'
   ) {
-    return `${context}: \`consistent\` parameter is only valid for \`character_scramble\`, \`noise\`, \`categorical\`, \`continuous\`, \`custom_categorical\`, \`random_number\`, \`random_timestamp\`, \`event_timestamps\`, or \`geo\`, not \`${action}\``;
+    return `${context}: \`consistent\` parameter is only valid for \`character_scramble\`, \`noise\`, \`categorical\`, \`continuous\`, \`custom_categorical\`, \`random_number\`, \`random_boolean\`, \`random_timestamp\`, \`event_timestamps\`, or \`geo\`, not \`${action}\``;
   }
   if (hasRegexMask && action !== 'regex_mask') {
     return `${context}: regex_mask parameters (\`regex_rules\`, \`replace_all\`, \`on_no_match\`) are only valid for action \`regex_mask\`, not \`${action}\``;
@@ -1717,6 +1944,9 @@ export function validateTransformParams(
   ) {
     return `${context}: range parameters (\`min\`, \`max\`) are only valid for \`noise\`, \`random_number\`, or \`continuous\`, not \`${action}\``;
   }
+  if (hasRandomBoolean && action !== 'random_boolean') {
+    return `${context}: random_boolean parameter (\`percent_true\`) is only valid for action \`random_boolean\`, not \`${action}\``;
+  }
   if (hasRandomTimestamp && action !== 'random_timestamp') {
     return `${context}: random_timestamp parameters (\`start_timestamp\`, \`end_timestamp\`) are only valid for action \`random_timestamp\`, not \`${action}\``;
   }
@@ -1732,6 +1962,7 @@ export function validateTransformParams(
     action !== 'constant' &&
     action !== 'sequential_integer' &&
     action !== 'random_number' &&
+    action !== 'random_boolean' &&
     action !== 'random_timestamp' &&
     action !== 'template' &&
     action !== 'algebraic' &&
@@ -1740,7 +1971,7 @@ export function validateTransformParams(
     action !== 'event_timestamps' &&
     action !== 'geo'
   ) {
-    return `${context}: \`preserve_nulls\` parameter is only valid for \`noise\`, \`constant\`, \`sequential_integer\`, \`random_number\`, \`random_timestamp\`, \`template\`, \`algebraic\`, \`cross_table_sum\`, \`continuous\`, \`event_timestamps\`, or \`geo\`, not \`${action}\``;
+    return `${context}: \`preserve_nulls\` parameter is only valid for \`noise\`, \`constant\`, \`sequential_integer\`, \`random_number\`, \`random_boolean\`, \`random_timestamp\`, \`template\`, \`algebraic\`, \`cross_table_sum\`, \`continuous\`, \`event_timestamps\`, or \`geo\`, not \`${action}\``;
   }
   if (hasTemplateOnly && action !== 'template') {
     return `${context}: template parameters (\`template\`, \`on_null_reference\`) are only valid for action \`template\`, not \`${action}\``;
@@ -1822,6 +2053,20 @@ export function validateTransformParams(
     }
     if (params.min >= params.max) {
       return `${context}: \`random_number\` min (${params.min}) must be strictly less than max (${params.max})`;
+    }
+  }
+  if (
+    action === 'random_boolean' &&
+    params.percent_true !== undefined &&
+    params.percent_true !== null
+  ) {
+    if (
+      typeof params.percent_true !== 'number' ||
+      !Number.isFinite(params.percent_true) ||
+      params.percent_true < 0 ||
+      params.percent_true > 100
+    ) {
+      return `${context}: \`random_boolean\` percent_true must be a finite number between 0 and 100`;
     }
   }
   if (action === 'random_timestamp') {
@@ -2915,6 +3160,13 @@ export function createInitialMockState(): MockState {
       destination_namespace_format: null,
       destination_table_prefix: null,
       include_destination_metadata_columns: false,
+      dead_letter_policy: {
+        mode: 'quarantine_continue',
+        max_rejected_rows_per_partition: 500,
+        uri_prefix: 's3://clinical-dlq-prod/unbak',
+        encryption_key_id: 'dlq-kek',
+        encryption_key_version: 3,
+      },
       tags: [TAG_CLINICAL, TAG_LOWER_ENV],
       created_by: OPERATOR,
       created_at: '2026-11-19T09:00:00Z',
@@ -3536,6 +3788,7 @@ export function createInitialMockState(): MockState {
       allowed_domains: [],
       default_role: 'viewer',
       updated_at: null,
+      overridden_by_sso: false,
     },
     auditCount: 0,
   };

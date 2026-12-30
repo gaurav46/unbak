@@ -48,6 +48,7 @@ pub async fn setup_bench_pipeline(
                 config: json!({}),
                 secret_id: None,
                 ssh_tunnel_secret_id: None,
+                worker_zone: None,
             },
         )
         .await
@@ -62,6 +63,7 @@ pub async fn setup_bench_pipeline(
                 secret_id: None,
                 ssh_tunnel_secret_id: None,
                 object_store_url: Some(object_store_url.to_owned()),
+                worker_zone: None,
             },
         )
         .await
@@ -98,6 +100,7 @@ pub async fn setup_bench_pipeline(
             preset_id: None,
             comment: None,
             fk_override: false,
+            locked_for_children: false,
         }],
         rows: vec![],
     }];
@@ -111,6 +114,7 @@ pub async fn setup_bench_pipeline(
                     subsetting: None,
                     virtual_foreign_keys: Vec::new(),
                 },
+                override_patch: None,
             },
         )
         .await
@@ -159,7 +163,9 @@ pub async fn setup_bench_pipeline(
                 destination_namespace_format: None,
                 destination_table_prefix: None,
                 include_destination_metadata_columns: false,
+                dead_letter_policy: None,
                 tag_ids: Vec::new(),
+                worker_zone: None,
             },
         )
         .await

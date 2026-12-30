@@ -105,7 +105,13 @@ fn build_synthetic_table(table_name: &str, rows: usize) -> (TableMeta, RecordBat
         .map(|i| format!("Synthetic clinical intake note #{i:04} for benchmark coverage"))
         .collect();
     let statuses: Vec<&str> = (0..rows)
-        .map(|i| if i % 2 == 0 { "active" } else { "archived" })
+        .map(|i| {
+            if i.is_multiple_of(2) {
+                "active"
+            } else {
+                "archived"
+            }
+        })
         .collect();
 
     let batch = RecordBatch::try_new(
@@ -224,6 +230,7 @@ fn main() {
             created_at: jiff::Timestamp::now(),
             latest_snapshot_id: None,
             is_sample: false,
+            worker_zone: None,
         };
 
         // Warm up the lazily initialized built-in classifier OnceCell before timing.

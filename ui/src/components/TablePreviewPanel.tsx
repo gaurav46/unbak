@@ -13,6 +13,7 @@ import { errorMessage } from '../api/client';
 import type {
   CatalogTable,
   ClassificationLabel,
+  JsonColumnSchema,
   PolicyColumnRule,
   PolicyEnvironment,
   PolicyTableRule,
@@ -30,12 +31,14 @@ import {
   TextInput,
   focusFieldById,
 } from './FormControls';
+import { GeoRuleDrawer, type GeoColumnPairUpdate } from './GeoRuleDrawer';
 import { LoadingStatus } from './LiveStatusRegion';
 import type { TableColumnOption } from './LeafTransformParamsEditor';
 import type { PickerQueryStatus } from './PickerQueryState';
 import { QueryErrorBanner } from './QueryErrorBanner';
 import { TablePreviewGrid, type PreviewDisplayMode } from './TablePreviewGrid';
 import { TransformPresetDrawer } from './TransformPresetDrawer';
+import { useDisclosureProps } from './useDisclosureProps';
 import { MAX_PREVIEW_COLUMNS, useTablePreview } from './useTablePreview';
 
 export interface TablePreviewPanelProps {
@@ -49,6 +52,8 @@ export interface TablePreviewPanelProps {
   canAuthor: boolean;
   canPreview: boolean;
   onUpdateColumn: (columnName: string, patch: Partial<PolicyColumnRule>) => void;
+  /** Atomic multi-column update handler used by paired editors such as `GeoRuleDrawer`. */
+  onUpdateColumns?: (updates: readonly GeoColumnPairUpdate[]) => void;
   /** Optional full catalog column list for this table (including hidden/unselected columns). */
   catalogColumns?: readonly TableColumnOption[];
   /** Optional catalog classification labels by column name (used for template & numeric lower-env guardrails). */
@@ -59,15 +64,19 @@ export interface TablePreviewPanelProps {
   catalogTables?: ReadonlyMap<string, CatalogTable>;
   /** Policy-scoped virtual foreign keys (used for `cross_table_sum` join discovery). */
   virtualForeignKeys?: readonly PolicyVirtualForeignKey[];
+  /** Worker-discovered JSON column schemas keyed by `schema.table:column`. */
+  jsonSchemasByColumn?: ReadonlyMap<string, JsonColumnSchema>;
   onManagePresets?: () => void;
 }
 
 interface UnmaskReasonFormProps {
+  id: string;
   onSubmitReason: (reason: string) => void;
   onCancel: () => void;
 }
 
 const UnmaskReasonForm = memo(function UnmaskReasonForm({
+  id,
   onSubmitReason,
   onCancel,
 }: UnmaskReasonFormProps) {
@@ -89,6 +98,7 @@ const UnmaskReasonForm = memo(function UnmaskReasonForm({
 
   return (
     <form
+      id={id}
       data-testid="table-preview-unmask-form"
       onSubmit={handleSubmit}
       className="rounded-lg border border-amber-300 bg-amber-50/70 p-3 space-y-2.5"
@@ -135,11 +145,13 @@ export function TablePreviewPanel({
   canAuthor,
   canPreview,
   onUpdateColumn,
+  onUpdateColumns,
   catalogColumns,
   catalogClassifications,
   allTables,
   catalogTables,
   virtualForeignKeys,
+  jsonSchemasByColumn,
   onManagePresets,
 }: TablePreviewPanelProps) {
   const { hasPermission } = useSession();
@@ -151,7 +163,11 @@ export function TablePreviewPanel({
   const [showDiff, setShowDiff] = useState(false);
   const [rowFilter, setRowFilter] = useState('');
   const [windowIndex, setWindowIndex] = useState(0);
-  const [selectedColumn, setSelectedColumn] = useState<string | null>(null);
+  const [selectedColumnState, setSelectedColumnState] = useState<{
+    column: string;
+    drawerMode: 'transform' | 'geo';
+  } | null>(null);
+  const selectedColumn = selectedColumnState?.column ?? null;
   const [highlightedGroup, setHighlightedGroup] = useState<string | null>(null);
 
   const [showUnmaskForm, setShowUnmaskForm] = useState(false);
@@ -164,6 +180,7 @@ export function TablePreviewPanel({
   const effectiveUnmaskedReason = canUnmask ? unmaskedReason : null;
   const isUnmasked = effectiveUnmaskedReason !== null;
   const isUnmaskFormVisible = showUnmaskForm && !isUnmasked && canUnmask;
+  const unmaskDisclosure = useDisclosureProps({ open: isUnmaskFormVisible });
   const tableRef = `${tableRule.schema_name}.${tableRule.table_name}`;
 
   const armUnmaskSubmitFocusRestore = useDismissFocusRestore({
@@ -311,19 +328,23 @@ export function TablePreviewPanel({
     (columnName: string, triggerElement: HTMLButtonElement) => {
       drawerReturnFocusRef.current = triggerElement;
       if (selectedColumn === columnName) {
-        setSelectedColumn(null);
+        setSelectedColumnState(null);
         return;
       }
       const targetWindow = columnWindowByName.get(columnName);
       if (targetWindow !== undefined) {
         setWindowIndex(targetWindow);
       }
-      setSelectedColumn(columnName);
+      setSelectedColumnState({ column: columnName, drawerMode: 'transform' });
     },
     [selectedColumn, columnWindowByName],
   );
 
   const activeColumnName = activeColumnRule?.column ?? null;
+  const isGeoDrawerOpen =
+    activeColumnRule !== null &&
+    (activeColumnRule.action === 'geo' || selectedColumnState?.drawerMode === 'geo');
+
   const handleUpdateActiveColumn = useCallback(
     (patch: Partial<PolicyColumnRule>) => {
       if (activeColumnName !== null) {
@@ -333,8 +354,26 @@ export function TablePreviewPanel({
     [activeColumnName, onUpdateColumn],
   );
 
+  const handleApplyGeoPair = useCallback(
+    (updates: readonly GeoColumnPairUpdate[]) => {
+      if (updates.length === 0) return;
+      if (onUpdateColumns) {
+        onUpdateColumns(updates);
+        return;
+      }
+      for (const update of updates) {
+        onUpdateColumn(update.column, update.patch);
+      }
+    },
+    [onUpdateColumn, onUpdateColumns],
+  );
+
+  const handleRequestGeoEditor = useCallback(() => {
+    setSelectedColumnState((prev) => (prev ? { ...prev, drawerMode: 'geo' } : prev));
+  }, []);
+
   const handleCloseDrawer = useCallback(() => {
-    setSelectedColumn(null);
+    setSelectedColumnState(null);
   }, []);
 
   if (!canPreview) {
@@ -446,10 +485,10 @@ export function TablePreviewPanel({
               </div>
             ) : canUnmask ? (
               <OutlinedButton
+                {...unmaskDisclosure.triggerProps}
                 ref={unmaskButtonRef}
                 type="button"
                 data-testid="table-preview-unmask-btn"
-                aria-expanded={showUnmaskForm}
                 onClick={() => {
                   setShowUnmaskForm((prev) => !prev);
                 }}
@@ -474,6 +513,7 @@ export function TablePreviewPanel({
         {/* Audited Unmask Reason Form */}
         {isUnmaskFormVisible && (
           <UnmaskReasonForm
+            id={unmaskDisclosure.panelProps.id}
             onSubmitReason={handleSubmitUnmaskReason}
             onCancel={handleCancelUnmaskForm}
           />
@@ -505,18 +545,17 @@ export function TablePreviewPanel({
             </div>
 
             <div className="flex items-center gap-2 text-xs text-slate-600">
-              {isLoading && (
-                <LoadingStatus
-                  data-testid="table-preview-loading"
-                  className="inline-flex items-center gap-1.5 text-xs text-indigo-700"
-                >
-                  <span
-                    className="inline-block h-2 w-2 animate-pulse rounded-full bg-indigo-600"
-                    aria-hidden="true"
-                  />
-                  Updating…
-                </LoadingStatus>
-              )}
+              <LoadingStatus
+                active={isLoading}
+                testId={isLoading ? 'table-preview-loading' : undefined}
+                className="inline-flex items-center gap-1.5 text-xs text-indigo-700"
+              >
+                <span
+                  className="inline-block h-2 w-2 animate-pulse rounded-full bg-indigo-600"
+                  aria-hidden="true"
+                />
+                Updating…
+              </LoadingStatus>
               <span
                 data-testid="table-preview-row-count"
                 role="status"
@@ -760,8 +799,25 @@ export function TablePreviewPanel({
         </p>
       </div>
 
-      {/* Non-blocking docked Column Rule editor */}
-      {activeColumnRule && (
+      {/* Non-blocking docked Column Rule editor (or paired GeoRuleDrawer) */}
+      {activeColumnRule && isGeoDrawerOpen && (
+        <GeoRuleDrawer
+          key={`${policyId}:${tableRef}:${activeColumnRule.column}:geo`}
+          policyId={policyId}
+          snapshotId={snapshotId}
+          environment={environment}
+          tableRule={tableRule}
+          columnRule={activeColumnRule}
+          catalogTable={catalogTables?.get(tableRef)}
+          catalogClassifications={catalogClassifications}
+          editable={editable}
+          canPreview={canPreview}
+          onApplyPair={handleApplyGeoPair}
+          onClose={handleCloseDrawer}
+          returnFocusRef={drawerReturnFocusRef}
+        />
+      )}
+      {activeColumnRule && !isGeoDrawerOpen && (
         <TransformPresetDrawer
           key={`${policyId}:${tableRef}:${activeColumnRule.column}`}
           docked
@@ -778,6 +834,7 @@ export function TablePreviewPanel({
           canAuthor={canAuthor}
           canPreview={canPreview}
           onUpdateColumn={handleUpdateActiveColumn}
+          onRequestGeoEditor={handleRequestGeoEditor}
           onClose={handleCloseDrawer}
           onManagePresets={onManagePresets}
           returnFocusRef={drawerReturnFocusRef}
@@ -786,6 +843,9 @@ export function TablePreviewPanel({
           allTables={allTables}
           catalogTables={catalogTables}
           virtualForeignKeys={virtualForeignKeys}
+          jsonColumnSchema={
+            jsonSchemasByColumn?.get(`${tableRef}:${activeColumnRule.column}`) ?? null
+          }
         />
       )}
     </div>

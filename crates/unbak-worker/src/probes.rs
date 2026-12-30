@@ -1147,7 +1147,18 @@ async fn unwrap_and_parse_probe_secret<T, H: Into<String>>(
                         ext.storage_backend.label(),
                         sanitize_error(&err.to_string())
                     );
-                    fail(msg, ext.storage_backend.configuration_hint())
+                    let hint = match &err {
+                        unbak_keys::KeyError::ExternalAccessDenied { hint, .. }
+                        | unbak_keys::KeyError::ExternalSecretNotFound { hint, .. }
+                        | unbak_keys::KeyError::ExternalBackendNotConfigured { hint, .. } => {
+                            hint.as_str()
+                        }
+                        unbak_keys::KeyError::InvalidExternalRef { .. } => {
+                            "Check the reference format required by the selected secret manager provider."
+                        }
+                        _ => ext.storage_backend.configuration_hint(),
+                    };
+                    fail(msg, hint)
                 })?
         }
         (None, None, Some(id)) => {
@@ -2182,84 +2193,18 @@ async fn probe_postgres_auth(
     }
 }
 
-async fn probe_postgres_read_access(
-    mut stream: PgStream,
-    config: &serde_json::Value,
-) -> ProbeStepResult {
-    let started = Instant::now();
-    if let Err(err) = pg_run_simple_query(&mut stream, "SELECT 1").await {
-        let _ = pg_send_message(&mut stream, b'X', &[]).await;
-        return fatal_step(
-            "Read Access",
-            started,
-            format!("`SELECT 1` health query failed: {err}"),
-            Some(
-                "Verify the PostgreSQL session can execute read queries on the target database."
-                    .to_owned(),
-            ),
-        );
-    }
+const PG_USER_RELATION_EXISTS_EXPR: &str = "EXISTS (SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND c.relkind IN ('r', 'p', 'v', 'm', 'f'))";
 
-    if let Err(err) = pg_run_simple_query(
-        &mut stream,
-        "SELECT count(*) FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog', 'information_schema')",
-    )
-    .await
-    {
-        let _ = pg_send_message(&mut stream, b'X', &[]).await;
-        return fatal_step("Read Access", started, format!("Schema visibility check failed: {err}"), Some(
-                "Grant SELECT/USAGE permissions on target schemas to the configured PostgreSQL role."
-                    .to_owned(),
-            ));
-    }
-
-    let wal_checked = if let Some(failure) =
-        probe_postgres_wal_prerequisites(&mut stream, config, started).await
-    {
-        let _ = pg_send_message(&mut stream, b'X', &[]).await;
-        return failure;
-    } else {
-        extract_pg_wal_config(config).is_some()
-    };
-
-    let _ = pg_send_message(&mut stream, b'X', &[]).await;
-    let message = if wal_checked {
-        "Verified `SELECT 1`, schema visibility, and logical replication (`wal_level = logical`, `REPLICATION` privilege, publication)"
-            .to_owned()
-    } else {
-        "Verified `SELECT 1` and schema visibility on PostgreSQL".to_owned()
-    };
-    ProbeStepResult {
-        name: "Read Access".to_owned(),
-        status: ProbeStepStatus::Pass,
-        message,
-        hint: None,
-        latency_ms: Some(elapsed_ms(started)),
-    }
+fn is_pg_truthy(val: &str) -> bool {
+    let trimmed = val.trim();
+    trimmed.eq_ignore_ascii_case("t") || trimmed.eq_ignore_ascii_case("true") || trimmed == "1"
 }
 
-fn extract_pg_wal_config(config: &serde_json::Value) -> Option<(&str, &str)> {
-    let obj = config.as_object()?;
-    let slot = obj
-        .get("replication_slot")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    let pub_name = obj
-        .get("publication_name")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    Some((slot, pub_name))
-}
-
-async fn probe_postgres_wal_prerequisites(
-    stream: &mut PgStream,
-    config: &serde_json::Value,
+fn validate_pg_wal_identifiers(
+    slot_name: &str,
+    pub_name: &str,
     started: Instant,
 ) -> Option<ProbeStepResult> {
-    let (slot_name, pub_name) = extract_pg_wal_config(config)?;
-
     // Validate replication_slot against PostgreSQL's slot naming rules ([a-z0-9_], 1..=63).
     let valid_slot = slot_name.len() <= 63
         && slot_name
@@ -2290,9 +2235,41 @@ async fn probe_postgres_wal_prerequisites(
         ));
     }
 
-    match pg_run_simple_query_scalar(stream, "SHOW wal_level").await {
-        Ok(Some(level)) if level.trim().eq_ignore_ascii_case("logical") => {}
-        Ok(Some(level)) => {
+    None
+}
+
+fn build_postgres_probe_sql(wal_pub_name: Option<&str>) -> String {
+    match wal_pub_name {
+        Some(pub_name) => {
+            let folded_expr = if pub_name.bytes().any(|b| b.is_ascii_uppercase()) {
+                let folded = pub_name.to_ascii_lowercase();
+                format!(
+                    "EXISTS (SELECT 1 FROM pg_catalog.pg_publication WHERE pubname = '{folded}')"
+                )
+            } else {
+                "false".to_owned()
+            };
+            format!(
+                "SELECT {PG_USER_RELATION_EXISTS_EXPR}, \
+                 current_setting('wal_level'), \
+                 EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = current_user AND (rolreplication OR rolsuper)), \
+                 EXISTS (SELECT 1 FROM pg_catalog.pg_publication WHERE pubname = '{pub_name}'), \
+                 {folded_expr}"
+            )
+        }
+        None => format!("SELECT {PG_USER_RELATION_EXISTS_EXPR}"),
+    }
+}
+
+fn evaluate_postgres_wal_probe_row(
+    row: Option<&[Option<String>]>,
+    pub_name: &str,
+    started: Instant,
+) -> Option<ProbeStepResult> {
+    let wal_level = row.and_then(|cols| cols.get(1)).and_then(|c| c.as_deref());
+    match wal_level {
+        Some(level) if level.trim().eq_ignore_ascii_case("logical") => {}
+        Some(level) => {
             return Some(fatal_step(
                 "Read Access",
                 started,
@@ -2303,7 +2280,7 @@ async fn probe_postgres_wal_prerequisites(
                 ),
             ));
         }
-        Ok(None) => {
+        None => {
             return Some(fatal_step(
                 "Read Access",
                 started,
@@ -2311,105 +2288,196 @@ async fn probe_postgres_wal_prerequisites(
                 Some("Verify the PostgreSQL server exposes `wal_level = logical`.".to_owned()),
             ));
         }
-        Err(err) => {
-            return Some(fatal_step(
-                "Read Access",
-                started,
-                format!("`SHOW wal_level` check failed: {err}"),
-                Some("Verify the PostgreSQL role can query server parameters.".to_owned()),
-            ));
-        }
     }
 
-    match pg_run_simple_query_scalar(
-        stream,
-        "SELECT CASE WHEN rolreplication OR rolsuper THEN 't' ELSE 'f' END FROM pg_roles WHERE rolname = current_user",
-    )
-    .await
-    {
-        Ok(Some(flag)) if flag.trim().eq_ignore_ascii_case("t") => {}
-        Ok(_) => {
-            return Some(fatal_step(
-                "Read Access",
-                started,
-                "PostgreSQL role lacks `REPLICATION` privilege".to_owned(),
-                Some(
-                    "Grant logical replication privilege with `ALTER ROLE <user> WITH REPLICATION`."
-                        .to_owned(),
-                ),
-            ));
-        }
-        Err(err) => {
-            return Some(fatal_step(
-                "Read Access",
-                started,
-                format!("`REPLICATION` privilege check failed: {err}"),
-                Some(
-                    "Verify the PostgreSQL role can read `pg_roles` and has `REPLICATION` privilege."
-                        .to_owned(),
-                ),
-            ));
-        }
-    }
-
-    probe_postgres_publication(stream, pub_name, started).await
-}
-
-async fn probe_postgres_publication(
-    stream: &mut PgStream,
-    pub_name: &str,
-    started: Instant,
-) -> Option<ProbeStepResult> {
-    let pub_sql = format!("SELECT 1 FROM pg_publication WHERE pubname = '{pub_name}'");
-    match pg_run_simple_query_scalar(stream, &pub_sql).await {
-        Ok(Some(val)) if val.trim() == "1" => None,
-        Ok(_) => {
-            if pub_name.bytes().any(|b| b.is_ascii_uppercase()) {
-                let folded = pub_name.to_ascii_lowercase();
-                let folded_sql = format!("SELECT 1 FROM pg_publication WHERE pubname = '{folded}'");
-                if let Ok(Some(val)) = pg_run_simple_query_scalar(stream, &folded_sql).await
-                    && val.trim() == "1"
-                {
-                    return Some(fatal_step(
-                        "Read Access",
-                        started,
-                        format!(
-                            "PostgreSQL publication `{pub_name}` was not found (found lowercase `{folded}` instead)"
-                        ),
-                        Some(format!(
-                            "PostgreSQL folds unquoted identifiers to lowercase. Either configure `publication_name` as `{folded}`, or create the mixed-case publication with `CREATE PUBLICATION \"{pub_name}\" FOR TABLE ...` on the source database."
-                        )),
-                    ));
-                }
-            }
-            Some(fatal_step(
-                "Read Access",
-                started,
-                format!("PostgreSQL publication `{pub_name}` was not found"),
-                Some(format!(
-                    "Create the publication with `CREATE PUBLICATION \"{pub_name}\" FOR TABLE ...` on the source database."
-                )),
-            ))
-        }
-        Err(err) => Some(fatal_step(
+    let has_replication = row
+        .and_then(|cols| cols.get(2))
+        .and_then(|c| c.as_deref())
+        .is_some_and(is_pg_truthy);
+    if !has_replication {
+        return Some(fatal_step(
             "Read Access",
             started,
-            format!("Publication `{pub_name}` lookup failed: {err}"),
-            Some("Verify the PostgreSQL role can query `pg_publication`.".to_owned()),
+            "PostgreSQL role lacks `REPLICATION` privilege".to_owned(),
+            Some(
+                "Grant logical replication privilege with `ALTER ROLE <user> WITH REPLICATION`."
+                    .to_owned(),
+            ),
+        ));
+    }
+
+    let exact_pub_exists = row
+        .and_then(|cols| cols.get(3))
+        .and_then(|c| c.as_deref())
+        .is_some_and(is_pg_truthy);
+    if exact_pub_exists {
+        return None;
+    }
+
+    if pub_name.bytes().any(|b| b.is_ascii_uppercase()) {
+        let folded_pub_exists = row
+            .and_then(|cols| cols.get(4))
+            .and_then(|c| c.as_deref())
+            .is_some_and(is_pg_truthy);
+        if folded_pub_exists {
+            let folded = pub_name.to_ascii_lowercase();
+            return Some(fatal_step(
+                "Read Access",
+                started,
+                format!(
+                    "PostgreSQL publication `{pub_name}` was not found (found lowercase `{folded}` instead)"
+                ),
+                Some(format!(
+                    "PostgreSQL folds unquoted identifiers to lowercase. Either configure `publication_name` as `{folded}`, or create the mixed-case publication with `CREATE PUBLICATION \"{pub_name}\" FOR TABLE ...` on the source database."
+                )),
+            ));
+        }
+    }
+
+    Some(fatal_step(
+        "Read Access",
+        started,
+        format!("PostgreSQL publication `{pub_name}` was not found"),
+        Some(format!(
+            "Create the publication with `CREATE PUBLICATION \"{pub_name}\" FOR TABLE ...` on the source database."
         )),
+    ))
+}
+
+async fn probe_postgres_read_access(
+    mut stream: PgStream,
+    config: &serde_json::Value,
+) -> ProbeStepResult {
+    let started = Instant::now();
+    let wal_config = extract_pg_wal_config(config);
+
+    if let Some((slot_name, pub_name)) = wal_config
+        && let Some(failure) = validate_pg_wal_identifiers(slot_name, pub_name, started)
+    {
+        let _ = pg_send_message(&mut stream, b'X', &[]).await;
+        return failure;
+    }
+
+    let sql = build_postgres_probe_sql(wal_config.map(|(_, pub_name)| pub_name));
+    let row = match pg_run_simple_query_row(&mut stream, &sql).await {
+        Ok(row) => row,
+        Err(err) => {
+            let _ = pg_send_message(&mut stream, b'X', &[]).await;
+            let (message, hint) = if wal_config.is_some() {
+                (
+                    format!("Schema visibility and WAL prerequisite check failed: {err}"),
+                    "Verify the PostgreSQL role can execute read queries, inspect catalog visibility, and query server parameters, `pg_roles`, and `pg_publication`."
+                        .to_owned(),
+                )
+            } else {
+                (
+                    format!("Schema visibility check failed: {err}"),
+                    "Grant SELECT/USAGE permissions on target schemas to the configured PostgreSQL role."
+                        .to_owned(),
+                )
+            };
+            return fatal_step("Read Access", started, message, Some(hint));
+        }
+    };
+
+    if let Some((_, pub_name)) = wal_config
+        && let Some(failure) = evaluate_postgres_wal_probe_row(row.as_deref(), pub_name, started)
+    {
+        let _ = pg_send_message(&mut stream, b'X', &[]).await;
+        return failure;
+    }
+
+    let _ = pg_send_message(&mut stream, b'X', &[]).await;
+    let message = if wal_config.is_some() {
+        "Verified `SELECT 1`, schema visibility, and logical replication (`wal_level = logical`, `REPLICATION` privilege, publication)"
+            .to_owned()
+    } else {
+        "Verified `SELECT 1` and schema visibility on PostgreSQL".to_owned()
+    };
+    ProbeStepResult {
+        name: "Read Access".to_owned(),
+        status: ProbeStepStatus::Pass,
+        message,
+        hint: None,
+        latency_ms: Some(elapsed_ms(started)),
     }
 }
 
-async fn pg_run_simple_query_scalar(
+fn extract_pg_wal_config(config: &serde_json::Value) -> Option<(&str, &str)> {
+    let obj = config.as_object()?;
+    let slot = obj
+        .get("replication_slot")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let pub_name = obj
+        .get("publication_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some((slot, pub_name))
+}
+
+fn pg_parse_data_row(body: &[u8]) -> std::result::Result<Vec<Option<String>>, String> {
+    // DataRow: i16 column_count, then (i32 len, bytes[len]) per column (-1 = NULL).
+    if body.len() < 2 {
+        return Err("Malformed PostgreSQL DataRow: truncated column count".to_owned());
+    }
+    let ncols_raw = i16::from_be_bytes([body[0], body[1]]);
+    let Ok(ncols) = usize::try_from(ncols_raw) else {
+        return Err("Malformed PostgreSQL DataRow: negative column count".to_owned());
+    };
+    let mut cols = Vec::with_capacity(ncols.min(64));
+    let mut offset = 2usize;
+    for _ in 0..ncols {
+        let len_end = offset
+            .checked_add(4)
+            .ok_or_else(|| "Malformed PostgreSQL DataRow: offset overflow".to_owned())?;
+        if len_end > body.len() {
+            return Err("Malformed PostgreSQL DataRow: truncated column length".to_owned());
+        }
+        let cell_len = i32::from_be_bytes([
+            body[offset],
+            body[offset + 1],
+            body[offset + 2],
+            body[offset + 3],
+        ]);
+        offset = len_end;
+        if cell_len == -1 {
+            cols.push(None);
+        } else if cell_len >= 0 {
+            let byte_len = usize::try_from(cell_len)
+                .map_err(|_| "Malformed PostgreSQL DataRow: invalid column length".to_owned())?;
+            let cell_end = offset
+                .checked_add(byte_len)
+                .ok_or_else(|| "Malformed PostgreSQL DataRow: length overflow".to_owned())?;
+            if cell_end > body.len() {
+                return Err("Malformed PostgreSQL DataRow: truncated column value".to_owned());
+            }
+            cols.push(Some(
+                String::from_utf8_lossy(&body[offset..cell_end]).into_owned(),
+            ));
+            offset = cell_end;
+        } else {
+            return Err(format!(
+                "Malformed PostgreSQL DataRow: invalid negative column length {cell_len}"
+            ));
+        }
+    }
+    Ok(cols)
+}
+
+async fn pg_run_simple_query_row(
     stream: &mut PgStream,
     sql: &str,
-) -> std::result::Result<Option<String>, String> {
+) -> std::result::Result<Option<Vec<Option<String>>>, String> {
     let mut payload = Vec::with_capacity(sql.len() + 1);
     payload.extend_from_slice(sql.as_bytes());
     payload.push(0);
     pg_send_message(stream, b'Q', &payload).await?;
     let mut query_error: Option<String> = None;
-    let mut first_cell: Option<String> = None;
+    let mut parse_error: Option<String> = None;
+    let mut first_row: Option<Vec<Option<String>>> = None;
     let mut query_msgs = 0usize;
     loop {
         query_msgs += 1;
@@ -2418,19 +2486,14 @@ async fn pg_run_simple_query_scalar(
         }
         let (tag, body) = pg_read_message(stream).await?;
         match tag {
-            b'D' if first_cell.is_none() => {
-                // DataRow: i16 column_count, then (i32 len, bytes[len]) per column.
-                if body.len() >= 6 {
-                    let ncols = i16::from_be_bytes([body[0], body[1]]);
-                    let cell_len = i32::from_be_bytes([body[2], body[3], body[4], body[5]]);
-                    if ncols >= 1 && cell_len >= 0 {
-                        let end = 6usize.saturating_add(usize::try_from(cell_len).unwrap_or(0));
-                        if end <= body.len() {
-                            first_cell = Some(String::from_utf8_lossy(&body[6..end]).into_owned());
-                        }
+            b'D' if first_row.is_none() => match pg_parse_data_row(&body) {
+                Ok(row) => first_row = Some(row),
+                Err(err) => {
+                    if parse_error.is_none() {
+                        parse_error = Some(err);
                     }
                 }
-            }
+            },
             b'E' => {
                 let (_, msg) = pg_parse_error_response(&body);
                 query_error = Some(msg);
@@ -2439,36 +2502,10 @@ async fn pg_run_simple_query_scalar(
                 if let Some(err) = query_error {
                     return Err(err);
                 }
-                return Ok(first_cell);
-            }
-            _ => {}
-        }
-    }
-}
-
-async fn pg_run_simple_query(stream: &mut PgStream, sql: &str) -> std::result::Result<(), String> {
-    let mut payload = Vec::with_capacity(sql.len() + 1);
-    payload.extend_from_slice(sql.as_bytes());
-    payload.push(0);
-    pg_send_message(stream, b'Q', &payload).await?;
-    let mut query_error: Option<String> = None;
-    let mut query_msgs = 0usize;
-    loop {
-        query_msgs += 1;
-        if query_msgs > MAX_PG_MESSAGES {
-            return Err("PostgreSQL query exceeded maximum protocol message limit".to_owned());
-        }
-        let (tag, body) = pg_read_message(stream).await?;
-        match tag {
-            b'E' => {
-                let (_, msg) = pg_parse_error_response(&body);
-                query_error = Some(msg);
-            }
-            b'Z' => {
-                if let Some(err) = query_error {
+                if let Some(err) = parse_error {
                     return Err(err);
                 }
-                return Ok(());
+                return Ok(first_row);
             }
             _ => {}
         }
@@ -4414,6 +4451,7 @@ mod tests {
                 created_at: now,
                 started_at: Some(now),
                 finished_at: None,
+                worker_zone: None,
             },
             target: ProbeJobTargetSpec {
                 target_kind: ProbeJobTargetKind::Connection,
@@ -4423,6 +4461,7 @@ mod tests {
                 object_store_url: None,
                 secret_id: Some(Uuid::new_v4()),
                 ssh_tunnel_secret_id: None,
+                worker_zone: None,
             },
             wrapped_secret: Some(wrapped),
             wrapped_ssh_tunnel_secret: None,
@@ -4813,6 +4852,7 @@ mod tests {
             created_at: now,
             started_at: Some(now),
             finished_at: None,
+            worker_zone: None,
         }
     }
 
@@ -4882,6 +4922,7 @@ mod tests {
                 object_store_url: None,
                 secret_id: None,
                 ssh_tunnel_secret_id: None,
+                worker_zone: None,
             },
             wrapped_secret: None,
             wrapped_ssh_tunnel_secret: None,
@@ -5576,6 +5617,7 @@ mod tests {
                 object_store_url: None,
                 secret_id: None,
                 ssh_tunnel_secret_id: None,
+                worker_zone: None,
             },
             wrapped_secret: None,
             wrapped_ssh_tunnel_secret: None,
@@ -5682,15 +5724,23 @@ mod tests {
         );
     }
 
-    async fn spawn_mock_pg_wal_probe_server(
+    struct MockPgProbeServerConfig {
+        has_user_tables: bool,
         wal_level: &'static str,
         has_replication: bool,
         publications: &'static [&'static str],
-    ) -> SocketAddr {
+        error_response: Option<&'static str>,
+    }
+
+    async fn spawn_mock_pg_probe_server(
+        cfg: MockPgProbeServerConfig,
+    ) -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
         let addr = listener.local_addr().expect("addr");
+        let query_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let query_count_task = Arc::clone(&query_count);
         tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.expect("accept");
             let write_msg = |tag: u8, payload: &[u8]| -> Vec<u8> {
@@ -5701,12 +5751,47 @@ mod tests {
                 frame.extend_from_slice(payload);
                 frame
             };
-            let write_data_row = |cell: &str| -> Vec<u8> {
+            let write_data_row = |cells: &[Option<&str>]| -> Vec<u8> {
                 let mut body = Vec::new();
-                body.extend_from_slice(&1i16.to_be_bytes());
-                body.extend_from_slice(&(i32::try_from(cell.len()).unwrap_or(0)).to_be_bytes());
-                body.extend_from_slice(cell.as_bytes());
+                let ncols = i16::try_from(cells.len()).unwrap_or(0);
+                body.extend_from_slice(&ncols.to_be_bytes());
+                for cell in cells {
+                    match cell {
+                        Some(val) => {
+                            body.extend_from_slice(
+                                &(i32::try_from(val.len()).unwrap_or(0)).to_be_bytes(),
+                            );
+                            body.extend_from_slice(val.as_bytes());
+                        }
+                        None => {
+                            body.extend_from_slice(&(-1i32).to_be_bytes());
+                        }
+                    }
+                }
                 write_msg(b'D', &body)
+            };
+            let write_error = |msg: &str| -> Vec<u8> {
+                let mut body = Vec::with_capacity(msg.len() + 4);
+                body.push(b'M');
+                body.extend_from_slice(msg.as_bytes());
+                body.push(0);
+                body.push(0);
+                write_msg(b'E', &body)
+            };
+            let extract_pub_names = |sql: &str| -> Vec<String> {
+                let marker = "pg_catalog.pg_publication WHERE pubname = '";
+                let mut names = Vec::new();
+                let mut rest = sql;
+                while let Some(pos) = rest.find(marker) {
+                    let after = &rest[pos + marker.len()..];
+                    if let Some(end) = after.find('\'') {
+                        names.push(after[..end].to_owned());
+                        rest = &after[end + 1..];
+                    } else {
+                        break;
+                    }
+                }
+                names
             };
 
             loop {
@@ -5732,35 +5817,71 @@ mod tests {
                     break;
                 }
                 if tag == b'Q' {
+                    let count =
+                        query_count_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                     let sql = String::from_utf8_lossy(&body)
                         .trim_end_matches('\0')
                         .to_owned();
                     let mut resp = Vec::new();
-                    if sql == "SHOW wal_level" {
-                        resp.extend_from_slice(&write_data_row(wal_level));
-                    } else if sql.contains("pg_roles") {
-                        resp.extend_from_slice(&write_data_row(if has_replication {
-                            "t"
-                        } else {
-                            "f"
-                        }));
-                    } else if let Some(rest) =
-                        sql.strip_prefix("SELECT 1 FROM pg_publication WHERE pubname = '")
+                    if count > 1 {
+                        resp.extend_from_slice(&write_error(
+                            "unexpected extra PostgreSQL probe query round-trip",
+                        ));
+                    } else if let Some(err_msg) = cfg.error_response {
+                        resp.extend_from_slice(&write_error(err_msg));
+                    } else if sql.contains("information_schema.tables") {
+                        resp.extend_from_slice(&write_error(
+                            "unexpected full information_schema scan",
+                        ));
+                    } else if sql.contains("current_setting('wal_level')")
+                        && sql.contains("pg_catalog.pg_class")
+                        && sql.contains("pg_catalog.pg_roles")
                     {
-                        if let Some(queried_pub) = rest.strip_suffix('\'')
-                            && publications.contains(&queried_pub)
-                        {
-                            resp.extend_from_slice(&write_data_row("1"));
-                        }
-                    } else if sql == "SELECT 1" || sql.contains("information_schema") {
-                        resp.extend_from_slice(&write_data_row("1"));
+                        let queried_pubs = extract_pub_names(&sql);
+                        let exact_exists = queried_pubs
+                            .first()
+                            .is_some_and(|p| cfg.publications.contains(&p.as_str()));
+                        let folded_exists = queried_pubs
+                            .get(1)
+                            .is_some_and(|p| cfg.publications.contains(&p.as_str()));
+                        let has_tables = if cfg.has_user_tables { "t" } else { "f" };
+                        let has_repl = if cfg.has_replication { "t" } else { "f" };
+                        let exact_flag = if exact_exists { "t" } else { "f" };
+                        let folded_flag = if folded_exists { "t" } else { "f" };
+                        resp.extend_from_slice(&write_data_row(&[
+                            Some(has_tables),
+                            Some(cfg.wal_level),
+                            Some(has_repl),
+                            Some(exact_flag),
+                            Some(folded_flag),
+                        ]));
+                    } else if sql.contains("pg_catalog.pg_class") {
+                        let has_tables = if cfg.has_user_tables { "t" } else { "f" };
+                        resp.extend_from_slice(&write_data_row(&[Some(has_tables)]));
+                    } else {
+                        resp.extend_from_slice(&write_error("unexpected PostgreSQL probe query"));
                     }
                     resp.extend_from_slice(&write_msg(b'Z', b"I"));
                     let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, &resp).await;
                 }
             }
         });
-        addr
+        (addr, query_count)
+    }
+
+    async fn spawn_mock_pg_wal_probe_server(
+        wal_level: &'static str,
+        has_replication: bool,
+        publications: &'static [&'static str],
+    ) -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        spawn_mock_pg_probe_server(MockPgProbeServerConfig {
+            has_user_tables: true,
+            wal_level,
+            has_replication,
+            publications,
+            error_response: None,
+        })
+        .await
     }
 
     #[tokio::test]
@@ -5772,35 +5893,44 @@ mod tests {
             "publication_name": "unbak_pub",
         });
 
-        // 1. All prerequisites satisfied -> Pass
-        let ok_addr = spawn_mock_pg_wal_probe_server("logical", true, &["unbak_pub"]).await;
+        // 1. All prerequisites satisfied -> Pass in a single query round-trip
+        let (ok_addr, ok_queries) =
+            spawn_mock_pg_wal_probe_server("logical", true, &["unbak_pub"]).await;
         let ok_stream = PgStream::Plain(Box::new(
             TcpStream::connect(ok_addr).await.expect("connect"),
         ));
         let ok_res = probe_postgres_read_access(ok_stream, &cfg).await;
         assert_eq!(ok_res.status, ProbeStepStatus::Pass);
         assert!(ok_res.message.contains("wal_level = logical"));
+        assert_eq!(ok_queries.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-        // 2. wal_level = replica -> Fatal
-        let bad_wal = spawn_mock_pg_wal_probe_server("replica", true, &["unbak_pub"]).await;
+        // 2. wal_level = replica -> Fatal in a single query round-trip
+        let (bad_wal, bad_wal_queries) =
+            spawn_mock_pg_wal_probe_server("replica", true, &["unbak_pub"]).await;
         let bad_wal_stream = PgStream::Plain(Box::new(
             TcpStream::connect(bad_wal).await.expect("connect"),
         ));
         let bad_wal_res = probe_postgres_read_access(bad_wal_stream, &cfg).await;
         assert_eq!(bad_wal_res.status, ProbeStepStatus::Fatal);
         assert!(bad_wal_res.message.contains("wal_level"));
+        assert_eq!(bad_wal_queries.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-        // 3. Missing REPLICATION privilege -> Fatal
-        let bad_priv = spawn_mock_pg_wal_probe_server("logical", false, &["unbak_pub"]).await;
+        // 3. Missing REPLICATION privilege -> Fatal in a single query round-trip
+        let (bad_priv, bad_priv_queries) =
+            spawn_mock_pg_wal_probe_server("logical", false, &["unbak_pub"]).await;
         let bad_priv_stream = PgStream::Plain(Box::new(
             TcpStream::connect(bad_priv).await.expect("connect"),
         ));
         let bad_priv_res = probe_postgres_read_access(bad_priv_stream, &cfg).await;
         assert_eq!(bad_priv_res.status, ProbeStepStatus::Fatal);
         assert!(bad_priv_res.message.contains("REPLICATION"));
+        assert_eq!(
+            bad_priv_queries.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
 
-        // 4. Missing publication -> Fatal with quoted SQL hint
-        let bad_pub = spawn_mock_pg_wal_probe_server("logical", true, &[]).await;
+        // 4. Missing publication -> Fatal with quoted SQL hint in a single query round-trip
+        let (bad_pub, bad_pub_queries) = spawn_mock_pg_wal_probe_server("logical", true, &[]).await;
         let bad_pub_stream = PgStream::Plain(Box::new(
             TcpStream::connect(bad_pub).await.expect("connect"),
         ));
@@ -5813,21 +5943,50 @@ mod tests {
                 .as_deref()
                 .is_some_and(|h| h.contains("CREATE PUBLICATION \"unbak_pub\" FOR TABLE ..."))
         );
+        assert_eq!(bad_pub_queries.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-        // 5. Invalid replication_slot identifier -> Fatal
+        // 5. Invalid replication_slot identifier -> Fatal locally with 0 queries sent
         let bad_slot_cfg = serde_json::json!({
             "host": "127.0.0.1",
             "database": "app",
             "replication_slot": "INVALID-SLOT;DROP",
             "publication_name": "unbak_pub",
         });
-        let bad_slot_addr = spawn_mock_pg_wal_probe_server("logical", true, &["unbak_pub"]).await;
+        let (bad_slot_addr, bad_slot_queries) =
+            spawn_mock_pg_wal_probe_server("logical", true, &["unbak_pub"]).await;
         let bad_slot_stream = PgStream::Plain(Box::new(
             TcpStream::connect(bad_slot_addr).await.expect("connect"),
         ));
         let bad_slot_res = probe_postgres_read_access(bad_slot_stream, &bad_slot_cfg).await;
         assert_eq!(bad_slot_res.status, ProbeStepStatus::Fatal);
         assert!(bad_slot_res.message.contains("replication_slot"));
+        assert_eq!(
+            bad_slot_queries.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+
+        // 6. Invalid publication_name identifier -> Fatal locally with 0 queries sent
+        let bad_pub_name_cfg = serde_json::json!({
+            "host": "127.0.0.1",
+            "database": "app",
+            "replication_slot": "unbak_orders_slot",
+            "publication_name": "bad-pub;DROP",
+        });
+        let (bad_pub_name_addr, bad_pub_name_queries) =
+            spawn_mock_pg_wal_probe_server("logical", true, &["unbak_pub"]).await;
+        let bad_pub_name_stream = PgStream::Plain(Box::new(
+            TcpStream::connect(bad_pub_name_addr)
+                .await
+                .expect("connect"),
+        ));
+        let bad_pub_name_res =
+            probe_postgres_read_access(bad_pub_name_stream, &bad_pub_name_cfg).await;
+        assert_eq!(bad_pub_name_res.status, ProbeStepStatus::Fatal);
+        assert!(bad_pub_name_res.message.contains("publication_name"));
+        assert_eq!(
+            bad_pub_name_queries.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
     }
 
     #[tokio::test]
@@ -5840,7 +5999,8 @@ mod tests {
         });
 
         // 1. Missing mixed-case publication -> Fatal with double-quoted CREATE PUBLICATION hint
-        let missing_addr = spawn_mock_pg_wal_probe_server("logical", true, &[]).await;
+        let (missing_addr, missing_queries) =
+            spawn_mock_pg_wal_probe_server("logical", true, &[]).await;
         let missing_stream = PgStream::Plain(Box::new(
             TcpStream::connect(missing_addr).await.expect("connect"),
         ));
@@ -5854,9 +6014,11 @@ mod tests {
                 .as_deref()
                 .is_some_and(|h| h.contains("CREATE PUBLICATION \"MyPub\" FOR TABLE ..."))
         );
+        assert_eq!(missing_queries.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         // 2. Lowercase-folded publication exists -> Fatal with targeted case-folding diagnostic
-        let folded_addr = spawn_mock_pg_wal_probe_server("logical", true, &["mypub"]).await;
+        let (folded_addr, folded_queries) =
+            spawn_mock_pg_wal_probe_server("logical", true, &["mypub"]).await;
         let folded_stream = PgStream::Plain(Box::new(
             TcpStream::connect(folded_addr).await.expect("connect"),
         ));
@@ -5867,15 +6029,160 @@ mod tests {
         assert!(folded_res.hint.as_deref().is_some_and(|h| {
             h.contains("`mypub`") && h.contains("CREATE PUBLICATION \"MyPub\" FOR TABLE ...")
         }));
+        assert_eq!(folded_queries.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-        // 3. Exact-case mixed-case publication exists -> Pass
-        let exact_addr = spawn_mock_pg_wal_probe_server("logical", true, &["MyPub"]).await;
+        // 3. Exact-case mixed-case publication exists -> Pass in 1 query round-trip
+        let (exact_addr, exact_queries) =
+            spawn_mock_pg_wal_probe_server("logical", true, &["MyPub"]).await;
         let exact_stream = PgStream::Plain(Box::new(
             TcpStream::connect(exact_addr).await.expect("connect"),
         ));
         let exact_res = probe_postgres_read_access(exact_stream, &mixed_cfg).await;
         assert_eq!(exact_res.status, ProbeStepStatus::Pass);
         assert!(exact_res.message.contains("wal_level = logical"));
+        assert_eq!(exact_queries.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn postgres_read_access_probe_without_wal_uses_single_bounded_query() {
+        let cfg = serde_json::json!({
+            "host": "127.0.0.1",
+            "database": "app",
+        });
+
+        // 1. Populated database -> Pass in 1 query round-trip
+        let (populated_addr, populated_queries) =
+            spawn_mock_pg_probe_server(MockPgProbeServerConfig {
+                has_user_tables: true,
+                wal_level: "replica",
+                has_replication: false,
+                publications: &[],
+                error_response: None,
+            })
+            .await;
+        let populated_stream = PgStream::Plain(Box::new(
+            TcpStream::connect(populated_addr).await.expect("connect"),
+        ));
+        let populated_res = probe_postgres_read_access(populated_stream, &cfg).await;
+        assert_eq!(populated_res.status, ProbeStepStatus::Pass);
+        assert_eq!(
+            populated_res.message,
+            "Verified `SELECT 1` and schema visibility on PostgreSQL"
+        );
+        assert_eq!(
+            populated_queries.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        // 2. Empty database (EXISTS returns false) -> still Pass in 1 query round-trip
+        let (empty_addr, empty_queries) = spawn_mock_pg_probe_server(MockPgProbeServerConfig {
+            has_user_tables: false,
+            wal_level: "replica",
+            has_replication: false,
+            publications: &[],
+            error_response: None,
+        })
+        .await;
+        let empty_stream = PgStream::Plain(Box::new(
+            TcpStream::connect(empty_addr).await.expect("connect"),
+        ));
+        let empty_res = probe_postgres_read_access(empty_stream, &cfg).await;
+        assert_eq!(empty_res.status, ProbeStepStatus::Pass);
+        assert_eq!(
+            empty_res.message,
+            "Verified `SELECT 1` and schema visibility on PostgreSQL"
+        );
+        assert_eq!(empty_queries.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 3. Restricted role ErrorResponse (non-WAL) -> Fatal with sanitized error and hint
+        let (err_addr, err_queries) = spawn_mock_pg_probe_server(MockPgProbeServerConfig {
+            has_user_tables: false,
+            wal_level: "replica",
+            has_replication: false,
+            publications: &[],
+            error_response: Some("permission denied for relation pg_class"),
+        })
+        .await;
+        let err_stream = PgStream::Plain(Box::new(
+            TcpStream::connect(err_addr).await.expect("connect"),
+        ));
+        let err_res = probe_postgres_read_access(err_stream, &cfg).await;
+        assert_eq!(err_res.status, ProbeStepStatus::Fatal);
+        assert_eq!(err_res.name, "Read Access");
+        assert!(
+            err_res
+                .message
+                .contains("permission denied for relation pg_class")
+        );
+        assert!(err_res.hint.is_some());
+        assert_eq!(err_queries.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 4. Restricted role ErrorResponse (WAL) -> Fatal with sanitized error and hint
+        let wal_cfg = serde_json::json!({
+            "host": "127.0.0.1",
+            "database": "app",
+            "replication_slot": "unbak_orders_slot",
+            "publication_name": "unbak_pub",
+        });
+        let (wal_err_addr, wal_err_queries) = spawn_mock_pg_probe_server(MockPgProbeServerConfig {
+            has_user_tables: false,
+            wal_level: "logical",
+            has_replication: true,
+            publications: &["unbak_pub"],
+            error_response: Some("permission denied for table pg_publication"),
+        })
+        .await;
+        let wal_err_stream = PgStream::Plain(Box::new(
+            TcpStream::connect(wal_err_addr).await.expect("connect"),
+        ));
+        let wal_err_res = probe_postgres_read_access(wal_err_stream, &wal_cfg).await;
+        assert_eq!(wal_err_res.status, ProbeStepStatus::Fatal);
+        assert_eq!(wal_err_res.name, "Read Access");
+        assert!(
+            wal_err_res
+                .message
+                .contains("permission denied for table pg_publication")
+        );
+        assert!(wal_err_res.hint.is_some());
+        assert_eq!(wal_err_queries.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn pg_parse_data_row_decodes_multi_column_nulls_and_rejects_truncation() {
+        let mut body = Vec::new();
+        body.extend_from_slice(&4i16.to_be_bytes());
+        // col 0: "t"
+        body.extend_from_slice(&1i32.to_be_bytes());
+        body.extend_from_slice(b"t");
+        // col 1: NULL (-1)
+        body.extend_from_slice(&(-1i32).to_be_bytes());
+        // col 2: "" (empty string)
+        body.extend_from_slice(&0i32.to_be_bytes());
+        // col 3: "logical"
+        body.extend_from_slice(&7i32.to_be_bytes());
+        body.extend_from_slice(b"logical");
+
+        let row = pg_parse_data_row(&body).expect("valid DataRow");
+        assert_eq!(
+            row,
+            vec![
+                Some("t".to_owned()),
+                None,
+                Some(String::new()),
+                Some("logical".to_owned()),
+            ]
+        );
+
+        // Truncated header
+        assert!(pg_parse_data_row(&[0]).is_err());
+        // Negative column count
+        assert!(pg_parse_data_row(&(-1i16).to_be_bytes()).is_err());
+        // Truncated column payload
+        let mut truncated = Vec::new();
+        truncated.extend_from_slice(&1i16.to_be_bytes());
+        truncated.extend_from_slice(&10i32.to_be_bytes());
+        truncated.extend_from_slice(b"abc");
+        assert!(pg_parse_data_row(&truncated).is_err());
     }
 
     struct MockWorkerExternalStore {
@@ -5971,5 +6278,155 @@ mod tests {
             .expect("unconfigured backend must fail");
         assert_eq!(uncfg_step.status, ProbeStepStatus::Fatal);
         assert!(uncfg_step.message.contains("HashiCorp Vault"));
+        assert_eq!(
+            uncfg_step.hint.as_deref(),
+            Some(unbak_keys::SecretStorageBackend::HashiCorpVault.configuration_hint())
+        );
+    }
+
+    struct FailingWorkerExternalStore {
+        backend: unbak_keys::SecretStorageBackend,
+        make_error: Box<dyn Fn() -> unbak_keys::KeyError + Send + Sync>,
+    }
+
+    #[async_trait::async_trait]
+    impl unbak_keys::ExternalSecretStore for FailingWorkerExternalStore {
+        fn backend(&self) -> unbak_keys::SecretStorageBackend {
+            self.backend
+        }
+
+        async fn resolve_secret(&self, _external_ref: &str) -> unbak_keys::Result<SecretBytes> {
+            Err((self.make_error)())
+        }
+
+        async fn health_check(&self) -> unbak_keys::ExternalBackendHealth {
+            unbak_keys::ExternalBackendHealth {
+                backend: self.backend,
+                label: self.backend.label().to_owned(),
+                configured: true,
+                healthy: true,
+                message: None,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_probe_preserves_specific_external_secret_error_hints() {
+        let backend = unbak_keys::SecretStorageBackend::AwsSecretsManager;
+        let valid_arn = "arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/pg-AbCdEf";
+
+        let make_lease = |external_ref: &str| {
+            let secret_id = Uuid::new_v4();
+            let mut lease = make_unsupported_lease_with_preflight();
+            lease.target.secret_id = Some(secret_id);
+            lease.wrapped_secret = None;
+            lease.external_secret = Some(ExternalSecretLeaseRef {
+                secret_id,
+                storage_backend: backend,
+                external_ref: external_ref.to_owned(),
+                purpose: "connection_credential".to_owned(),
+            });
+            lease
+        };
+
+        // 1. ExternalAccessDenied preserves its specific IAM remediation hint.
+        let access_hint = "Grant secretsmanager:GetSecretValue on this ARN to the worker IAM role.";
+        let mut deny_registry = ExternalSecretStoreRegistry::new();
+        deny_registry.register(Arc::new(FailingWorkerExternalStore {
+            backend,
+            make_error: Box::new(move || unbak_keys::KeyError::ExternalAccessDenied {
+                backend: backend.as_str(),
+                hint: access_hint.to_owned(),
+            }),
+        }));
+        let deny_runtime = WorkerProbeRuntime::new(None, ProbePolicy::strict(), None, 2)
+            .with_external_secret_stores(Arc::new(deny_registry));
+        let deny_step = unwrap_lease_credentials(&make_lease(valid_arn), &deny_runtime)
+            .await
+            .err()
+            .expect("access denied must fail");
+        assert_eq!(deny_step.status, ProbeStepStatus::Fatal);
+        assert_eq!(deny_step.hint.as_deref(), Some(access_hint));
+        assert_ne!(
+            deny_step.hint.as_deref(),
+            Some(backend.configuration_hint())
+        );
+
+        // 2. ExternalSecretNotFound preserves its specific missing-secret hint.
+        let not_found_hint =
+            "Verify the secret ARN exists in us-east-1 and is not scheduled for deletion.";
+        let mut missing_registry = ExternalSecretStoreRegistry::new();
+        missing_registry.register(Arc::new(FailingWorkerExternalStore {
+            backend,
+            make_error: Box::new(move || unbak_keys::KeyError::ExternalSecretNotFound {
+                backend: backend.as_str(),
+                hint: not_found_hint.to_owned(),
+            }),
+        }));
+        let missing_runtime = WorkerProbeRuntime::new(None, ProbePolicy::strict(), None, 2)
+            .with_external_secret_stores(Arc::new(missing_registry));
+        let missing_step = unwrap_lease_credentials(&make_lease(valid_arn), &missing_runtime)
+            .await
+            .err()
+            .expect("missing secret must fail");
+        assert_eq!(missing_step.status, ProbeStepStatus::Fatal);
+        assert_eq!(missing_step.hint.as_deref(), Some(not_found_hint));
+        assert_ne!(
+            missing_step.hint.as_deref(),
+            Some(backend.configuration_hint())
+        );
+
+        // 3. ExternalBackendNotConfigured preserves its specific hint.
+        let backend_hint = "Custom backend configuration remediation hint.";
+        let mut not_cfg_registry = ExternalSecretStoreRegistry::new();
+        not_cfg_registry.register(Arc::new(FailingWorkerExternalStore {
+            backend,
+            make_error: Box::new(move || unbak_keys::KeyError::ExternalBackendNotConfigured {
+                backend: backend.as_str(),
+                hint: backend_hint.to_owned(),
+            }),
+        }));
+        let not_cfg_runtime = WorkerProbeRuntime::new(None, ProbePolicy::strict(), None, 2)
+            .with_external_secret_stores(Arc::new(not_cfg_registry));
+        let not_cfg_step = unwrap_lease_credentials(&make_lease(valid_arn), &not_cfg_runtime)
+            .await
+            .err()
+            .expect("backend not configured must fail");
+        assert_eq!(not_cfg_step.hint.as_deref(), Some(backend_hint));
+
+        // 4. InvalidExternalRef preserves syntax guidance.
+        let invalid_ref_runtime = WorkerProbeRuntime::new(None, ProbePolicy::strict(), None, 2)
+            .with_external_secret_stores(Arc::new(ExternalSecretStoreRegistry::new()));
+        let invalid_ref_step = unwrap_lease_credentials(
+            &make_lease("arn:aws:s3:::not-a-secret"),
+            &invalid_ref_runtime,
+        )
+        .await
+        .err()
+        .expect("invalid external ref must fail");
+        assert_eq!(
+            invalid_ref_step.hint.as_deref(),
+            Some("Check the reference format required by the selected secret manager provider.")
+        );
+
+        // 5. Generic ExternalStoreError falls back to backend.configuration_hint().
+        let mut store_err_registry = ExternalSecretStoreRegistry::new();
+        store_err_registry.register(Arc::new(FailingWorkerExternalStore {
+            backend,
+            make_error: Box::new(move || unbak_keys::KeyError::ExternalStoreError {
+                backend: backend.as_str(),
+                reason: "upstream timeout".to_owned(),
+            }),
+        }));
+        let store_err_runtime = WorkerProbeRuntime::new(None, ProbePolicy::strict(), None, 2)
+            .with_external_secret_stores(Arc::new(store_err_registry));
+        let store_err_step = unwrap_lease_credentials(&make_lease(valid_arn), &store_err_runtime)
+            .await
+            .err()
+            .expect("external store error must fail");
+        assert_eq!(
+            store_err_step.hint.as_deref(),
+            Some(backend.configuration_hint())
+        );
     }
 }

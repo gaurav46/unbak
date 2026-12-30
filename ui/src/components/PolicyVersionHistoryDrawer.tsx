@@ -497,11 +497,10 @@ function PolicyVersionHistoryDrawerContent({
         </div>
       }
     >
-      {versionsQuery.isLoading ? (
-        <LoadingStatus as="p" className="text-xs text-slate-600">
-          Loading version history…
-        </LoadingStatus>
-      ) : versionsQuery.error ? (
+      <LoadingStatus active={versionsQuery.isLoading} as="p" className="text-xs text-slate-600">
+        Loading version history…
+      </LoadingStatus>
+      {versionsQuery.isLoading ? null : versionsQuery.error ? (
         <QueryErrorBanner
           error={versionsQuery.error}
           title="Unable to load policy version history."
@@ -619,12 +618,15 @@ function PolicyVersionHistoryDrawerContent({
                   </div>
                 )}
               </div>
+              <LoadingStatus
+                active={Boolean(diffPair && isLoadingDiff)}
+                as="p"
+                className="text-xs text-slate-600"
+              >
+                Loading version diff…
+              </LoadingStatus>
               {diffPair ? (
-                isLoadingDiff ? (
-                  <LoadingStatus as="p" className="text-xs text-slate-600">
-                    Loading version diff…
-                  </LoadingStatus>
-                ) : diffError ? (
+                isLoadingDiff ? null : diffError ? (
                   <QueryErrorBanner
                     error={diffError}
                     title="Unable to load version diff."

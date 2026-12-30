@@ -1044,4 +1044,54 @@ describe('ImportPipelineModal policy binding compatibility', () => {
     expect(importCalls).toBe(0);
     expect(policySelect).toHaveAttribute('aria-invalid', 'true');
   });
+
+  it('keeps an empty loaded-summary role="status" mounted before load, populates the same node on load, and keeps action buttons outside role="status"', async () => {
+    const user = userEvent.setup();
+    let exportedJson = '';
+    const downloadSpy = vi.spyOn(exportLib, 'triggerBlobDownload').mockImplementation((content) => {
+      exportedJson = typeof content === 'string' ? content : '';
+    });
+
+    try {
+      renderAppAs('riley.operator', 'pipelines');
+
+      const [exportBtn] = await screen.findAllByRole('button', {
+        name: /^export json for /i,
+      });
+      await user.click(exportBtn!);
+      await waitFor(() => expect(exportedJson).not.toBe(''));
+
+      await user.click(screen.getByRole('button', { name: /import json/i }));
+      const modal = await screen.findByTestId('import-pipeline-modal');
+
+      const statusNode = within(modal).getByTestId('import-loaded-summary-status');
+      expect(statusNode).toHaveAttribute('role', 'status');
+      expect(statusNode).toBeEmptyDOMElement();
+
+      await user.click(within(modal).getByRole('button', { name: /paste json/i }));
+      const textarea = within(modal).getByLabelText(/pipeline export json/i);
+      await user.click(textarea);
+      await user.paste(exportedJson);
+      await user.click(within(modal).getByRole('button', { name: /done editing/i }));
+
+      expect(within(modal).getByTestId('import-loaded-summary-status')).toBe(statusNode);
+      expect(statusNode).toHaveTextContent(/valid v1 config/i);
+
+      expect(
+        within(statusNode).queryByRole('button', { name: /replace file/i }),
+      ).not.toBeInTheDocument();
+      expect(
+        within(statusNode).queryByRole('button', { name: /edit json/i }),
+      ).not.toBeInTheDocument();
+      expect(
+        within(statusNode).queryByRole('button', { name: /view json/i }),
+      ).not.toBeInTheDocument();
+
+      expect(within(modal).getByRole('button', { name: /replace file/i })).toBeInTheDocument();
+      expect(within(modal).getByRole('button', { name: /edit json/i })).toBeInTheDocument();
+      expect(within(modal).getByRole('button', { name: /view json/i })).toBeInTheDocument();
+    } finally {
+      downloadSpy.mockRestore();
+    }
+  });
 });

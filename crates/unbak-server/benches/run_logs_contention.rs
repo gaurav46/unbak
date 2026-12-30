@@ -27,7 +27,7 @@ fn build_synthetic_log_batch(worker_idx: usize, ts: Timestamp) -> Vec<PushPartit
     (0..MAX_RUN_LOG_BATCH_ENTRIES)
         .map(|i| PushPartitionLogItem {
             timestamp: Some(ts),
-            level: if i % 20 == 0 {
+            level: if i.is_multiple_of(20) {
                 RunLogLevel::Warn
             } else {
                 RunLogLevel::Info
@@ -96,6 +96,7 @@ async fn run_benchmark() {
                     lease_ttl_secs: Some(3600),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -182,6 +183,7 @@ async fn run_benchmark() {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 lease_ts,
             )

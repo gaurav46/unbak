@@ -21,7 +21,7 @@ use unbak_server::notifications::{NotificationDispatcherConfig, spawn_notificati
 use unbak_server::{
     AppState, DEFAULT_SCHEDULER_TICK_INTERVAL, DEFAULT_WORKER_SWEEP_INTERVAL, EventHub,
     InMemoryStore, MetadataStore, NewUser, OidcConfig, OidcEnvInput, OidcRuntime, ProbePolicy,
-    ServerMetrics, build_metrics_router, build_router, dummy_password_hash_async,
+    ServerMetrics, StoreInitError, build_metrics_router, build_router, dummy_password_hash_async,
     normalize_console_origin, secret_string, spawn_scheduler, spawn_worker_fleet_sweeper,
 };
 
@@ -455,7 +455,7 @@ async fn build_app_components_with_store_init<F>(
     init_store: F,
 ) -> anyhow::Result<BuiltApp>
 where
-    F: FnOnce() -> unbak_keys::Result<InMemoryStore>,
+    F: FnOnce() -> std::result::Result<InMemoryStore, StoreInitError>,
 {
     build_app_components_with_store_init_and_env(
         args,
@@ -473,7 +473,7 @@ async fn build_app_components_with_store_init_and_env<F>(
     env_presence: StorageEnvPresence,
 ) -> anyhow::Result<BuiltApp>
 where
-    F: FnOnce() -> unbak_keys::Result<InMemoryStore>,
+    F: FnOnce() -> std::result::Result<InMemoryStore, StoreInitError>,
 {
     let resolved_public_url = resolve_startup_public_url(
         args.public_url.as_deref(),
@@ -501,8 +501,7 @@ where
         args.metrics_bind,
         env_presence.metrics_bind.as_deref(),
     )?;
-    let mut store = init_store()
-        .context("failed to initialize metadata store KEK provider from UNBAK_KEK_FILE")?;
+    let mut store = init_store()?;
     if let Some(ref dir) = args.allowed_backup_dir {
         store = store.with_allowed_backup_dir(dir.clone());
     }
@@ -738,11 +737,11 @@ async fn build_app_with_store_init<F>(
 where
     F: FnOnce() -> unbak_keys::Result<InMemoryStore>,
 {
-    Ok(
-        build_app_components_with_store_init(args, shutdown, init_store)
-            .await?
-            .router,
-    )
+    Ok(build_app_components_with_store_init(args, shutdown, || {
+        init_store().map_err(StoreInitError::KekProvider)
+    })
+    .await?
+    .router)
 }
 
 async fn serve_app<F>(
@@ -2719,5 +2718,62 @@ mod tests {
                 "expected {disallowed_role} to be rejected as unverified signup default role"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn startup_separates_kek_and_external_secret_store_init_errors() {
+        let args = ServerArgs::try_parse_from(["unbak-server", "--bind", "127.0.0.1:0"])
+            .expect("parse args");
+
+        // External secret store errors must not blame UNBAK_KEK_FILE.
+        let Err(ext_err) = build_app_components_with_store_init_and_env(
+            &args,
+            CancellationToken::new(),
+            || {
+                Err(StoreInitError::ExternalSecretStores(
+                    unbak_keys::KeyError::ExternalBackendNotConfigured {
+                        backend: "hashicorp_vault",
+                        hint: "UNBAK_VAULT_ADDR is set but no HashiCorp Vault auth is configured; set UNBAK_VAULT_TOKEN_FILE, UNBAK_VAULT_TOKEN, VAULT_TOKEN, or UNBAK_VAULT_K8S_ROLE.".to_owned(),
+                    },
+                ))
+            },
+            StorageEnvPresence::default(),
+        )
+        .await else {
+            panic!("expected external secret store init failure");
+        };
+        let ext_msg = format!("{ext_err:#}");
+        assert!(
+            ext_msg.contains("HashiCorp Vault") && ext_msg.contains("UNBAK_VAULT_ADDR"),
+            "external store error should name HashiCorp Vault and UNBAK_VAULT_ADDR, got: {ext_msg}"
+        );
+        assert!(
+            !ext_msg.contains("UNBAK_KEK_FILE"),
+            "external store error must not mention UNBAK_KEK_FILE, got: {ext_msg}"
+        );
+
+        // KEK provider errors continue to blame UNBAK_KEK_FILE.
+        let Err(kek_err) = build_app_components_with_store_init_and_env(
+            &args,
+            CancellationToken::new(),
+            || {
+                Err(StoreInitError::KekProvider(
+                    unbak_keys::KeyError::InvalidKeyFile {
+                        path: "/tmp/invalid.kek".to_owned(),
+                        reason: "malformed key material".to_owned(),
+                    },
+                ))
+            },
+            StorageEnvPresence::default(),
+        )
+        .await
+        else {
+            panic!("expected KEK init failure");
+        };
+        let kek_msg = format!("{kek_err:#}");
+        assert!(
+            kek_msg.contains("UNBAK_KEK_FILE"),
+            "KEK error should mention UNBAK_KEK_FILE, got: {kek_msg}"
+        );
     }
 }

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type {
+  JsonColumnSchema,
   PolicyColumnRule,
   PolicyDefinition,
   PolicyExport,
@@ -37,6 +38,7 @@ import {
   LEAF_COLUMN_ACTIONS,
   MAX_CSV_FIELD_INDEX,
   MAX_CSV_INDEX_RULES,
+  pickPriorityDiscoveredJsonPath,
   sanitizeTransformParamsForAction,
   seedTransformParamsForAction,
   stripConsistentWithFromParams,
@@ -1094,8 +1096,8 @@ describe('policyJson and policyDiff with transform_params', () => {
     expect(parsePolicyImportJson(badScaleJson).ok).toBe(false);
   });
 
-  it('supports categorical, custom_categorical, and all 20 fake kinds', () => {
-    expect(FAKE_KINDS).toHaveLength(20);
+  it('supports categorical, custom_categorical, and all 22 fake kinds', () => {
+    expect(FAKE_KINDS).toHaveLength(22);
     expect(FAKE_KINDS).toContain('ssn');
     expect(FAKE_KINDS).toContain('credit_card');
     expect(FAKE_KINDS).toContain('ip_address');
@@ -1106,11 +1108,17 @@ describe('policyJson and policyDiff with transform_params', () => {
     expect(FAKE_KINDS).toContain('state');
     expect(FAKE_KINDS).toContain('zip');
     expect(FAKE_KINDS).toContain('country');
+    expect(FAKE_KINDS).toContain('iban');
+    expect(FAKE_KINDS).toContain('sin');
     expect(formatFakeKind('ssn')).toBe('SSN');
     expect(formatFakeKind('ip_address')).toBe('IP address');
     expect(formatFakeKind('url')).toBe('URL');
     expect(formatFakeKind('hostname')).toBe('Hostname');
     expect(formatFakeKind('mac_address')).toBe('MAC address');
+    expect(formatFakeKind('iban')).toBe('IBAN');
+    expect(formatFakeKind('sin')).toBe('SIN');
+    expect(isEmailFakeKind('iban')).toBe(false);
+    expect(isEmailFakeKind('sin')).toBe(false);
 
     expect(actionSupportsKeyName('categorical')).toBe(false);
     expect(actionSupportsKeyName('categorical', { consistent: true })).toBe(true);
@@ -2915,5 +2923,179 @@ describe('policyJson and policyDiff with transform_params', () => {
         'dbo.Patients.name',
       ),
     ).toMatch(/email_domain/i);
+  });
+
+  it('seeds json_mask path rules from the highest-priority discovered JSON leaf path', () => {
+    const schema: JsonColumnSchema = {
+      table_ref: 'dbo.Patients',
+      column_name: 'intake_notes',
+      sampled_rows: 10,
+      parse_error_rows: 0,
+      truncated: false,
+      nodes: [
+        {
+          path: '$',
+          parent_path: null,
+          key: '$',
+          depth: 0,
+          value_types: ['object'],
+          present_count: 10,
+          frequency: 1,
+          is_leaf: false,
+          masked_samples: [],
+          sensitivity_hint: null,
+        },
+        {
+          path: '$.meta.source',
+          parent_path: '$',
+          key: 'source',
+          depth: 2,
+          value_types: ['string'],
+          present_count: 10,
+          frequency: 1,
+          is_leaf: true,
+          masked_samples: ['E**'],
+          sensitivity_hint: null,
+        },
+        {
+          path: '$.member.email',
+          parent_path: '$',
+          key: 'email',
+          depth: 2,
+          value_types: ['string'],
+          present_count: 9,
+          frequency: 0.9,
+          is_leaf: true,
+          masked_samples: ['a***@e***.org'],
+          sensitivity_hint: 'phi.direct',
+        },
+        {
+          path: '$.member.dob',
+          parent_path: '$',
+          key: 'dob',
+          depth: 2,
+          value_types: ['string'],
+          present_count: 8,
+          frequency: 0.8,
+          is_leaf: true,
+          masked_samples: ['19**-**-**'],
+          sensitivity_hint: 'phi.quasi',
+        },
+      ],
+      sample_documents: [],
+    };
+
+    expect(pickPriorityDiscoveredJsonPath(schema)).toBe('$.member.email');
+    expect(pickPriorityDiscoveredJsonPath(schema, new Set(['$.member.email']))).toBe(
+      '$.member.dob',
+    );
+    expect(defaultPathRulesForAction('json_mask', undefined, schema)[0]!.path).toBe(
+      '$.member.email',
+    );
+    expect(defaultPathRuleForAction('json_mask', undefined, undefined, schema).path).toBe(
+      '$.member.email',
+    );
+    // Falls back cleanly when no discovered schema is available.
+    expect(defaultPathRulesForAction('json_mask', undefined, null)[0]!.path).toBe('$.patient.ssn');
+  });
+
+  it('supports random_boolean labels, seeding, sanitizing, summarizing, diff formatting, and validation', () => {
+    expect(formatColumnActionLabel('random_boolean')).toBe('Random boolean');
+    expect(LEAF_COLUMN_ACTIONS).toContain('random_boolean');
+    expect(POLICY_COLUMN_ACTIONS).toContain('random_boolean');
+    expect(isLowerEnvLeafActionBlocked('random_boolean')).toBe(false);
+    expect(allowedLowerEnvLeafActions()).toContain('random_boolean');
+
+    expect(actionSupportsKeyName('random_boolean', null)).toBe(false);
+    expect(actionSupportsKeyName('random_boolean', { consistent: false })).toBe(false);
+    expect(actionSupportsKeyName('random_boolean', { consistent: true })).toBe(true);
+    expect(actionSupportsConsistentWith('random_boolean', null)).toBe(false);
+    expect(actionSupportsConsistentWith('random_boolean', { consistent: true })).toBe(true);
+
+    expect(seedTransformParamsForAction('random_boolean', null)).toEqual({
+      percent_true: 50,
+      preserve_nulls: true,
+    });
+
+    expect(
+      sanitizeTransformParamsForAction('random_boolean', {
+        percent_true: 30,
+        consistent: true,
+        consistent_with: '  patient_id  ',
+        preserve_nulls: false,
+        min: 1,
+        max: 10,
+      }),
+    ).toEqual({
+      percent_true: 30,
+      consistent: true,
+      consistent_with: 'patient_id',
+      preserve_nulls: false,
+    });
+
+    expect(
+      sanitizeTransformParamsForAction('random_boolean', {
+        percent_true: 25,
+        consistent: false,
+        consistent_with: 'patient_id',
+      }),
+    ).toEqual({
+      percent_true: 25,
+      consistent: false,
+    });
+
+    expect(
+      summarizeColumnParams({
+        column: 'is_vip_patient',
+        action: 'random_boolean',
+        transform_params: { percent_true: 30 },
+      }),
+    ).toBe('30% true');
+
+    expect(
+      summarizeColumnParams({
+        column: 'is_vip_patient',
+        action: 'random_boolean',
+        transform_params: { percent_true: 75, consistent: true, preserve_nulls: false },
+      }),
+    ).toBe('75% true, keyed · overwrite nulls');
+
+    expect(
+      formatTransformParamsForDiff({
+        percent_true: 30,
+        consistent: true,
+        preserve_nulls: false,
+      }),
+    ).toEqual(['consistent=true', 'preserve_nulls=false', 'percent_true=30']);
+
+    expect(
+      validateTransformParams(
+        'random_boolean',
+        'lower-env',
+        'phi.direct',
+        { percent_true: 30, preserve_nulls: true },
+        'dbo.Patients.is_vip_patient',
+      ),
+    ).toBeNull();
+
+    expect(
+      validateTransformParams(
+        'random_boolean',
+        'lower-env',
+        'phi.direct',
+        { percent_true: -1 },
+        'dbo.Patients.is_vip_patient',
+      ),
+    ).toMatch(/percent_true/i);
+
+    expect(
+      validateTransformParams(
+        'random_boolean',
+        'lower-env',
+        'phi.direct',
+        { percent_true: 100.5 },
+        'dbo.Patients.is_vip_patient',
+      ),
+    ).toMatch(/percent_true/i);
   });
 });

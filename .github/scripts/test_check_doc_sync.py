@@ -641,8 +641,8 @@ class CheckDocSyncTest(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, msg=f"stderr: {proc.stderr}")
         self.assertIn("Doc-sync contract check passed", proc.stdout)
-        self.assertIn("32 migration(s)", proc.stdout)
-        self.assertIn("61 workspace benchmark(s)", proc.stdout)
+        self.assertIn("35 migration(s)", proc.stdout)
+        self.assertIn("63 workspace benchmark(s)", proc.stdout)
 
     def test_valid_fixture_passes_cli(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -2026,7 +2026,7 @@ class CheckDocSyncTest(unittest.TestCase):
     def test_migrations_repo_passes(self) -> None:
         count, errors = check_doc_sync.check_migrations(REPO_ROOT)
         self.assertEqual(errors, [])
-        self.assertEqual(count, 32)
+        self.assertEqual(count, 35)
 
     def test_migrations_unpaired_up_or_down_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

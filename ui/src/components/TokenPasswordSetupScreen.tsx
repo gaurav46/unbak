@@ -1,5 +1,12 @@
 import { useEffect, useRef, type ReactNode, type SubmitEvent } from 'react';
-import { ArrowLeft, LoaderCircle, RefreshCw, Shield, TriangleExclamationPoint } from 'lucide-react';
+import {
+  ArrowLeft,
+  KeyRound,
+  LoaderCircle,
+  RefreshCw,
+  Shield,
+  TriangleExclamationPoint,
+} from 'lucide-react';
 import type { PqcKeySummary } from '../api/types';
 import {
   ActionButton,
@@ -18,12 +25,21 @@ export interface BackToSignInOptions {
   preserveHistory?: boolean;
 }
 
+export interface SsoRequiredNotice {
+  ariaLabel: string;
+  heading: string;
+  message: string;
+  buttonLabel: string;
+  onSsoSignIn: () => void;
+}
+
 export interface TokenPasswordSetupScreenProps {
   title: string;
   subtitle: string;
   securityBannerAriaLabel: string;
   webCryptoAvailable: boolean;
   completionCard?: ReactNode;
+  ssoRequiredNotice?: SsoRequiredNotice;
   hideSecurityBanner?: boolean;
   isLoading: boolean;
   loadingAriaLabel: string;
@@ -72,6 +88,7 @@ export function TokenPasswordSetupScreen({
   securityBannerAriaLabel,
   webCryptoAvailable,
   completionCard,
+  ssoRequiredNotice,
   hideSecurityBanner = false,
   isLoading,
   loadingAriaLabel,
@@ -117,19 +134,24 @@ export function TokenPasswordSetupScreen({
   const newPasswordInputRef = useRef<HTMLInputElement | null>(null);
   const invalidHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const transientErrorHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const ssoNoticeHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const viewState = isLoading
     ? 'loading'
-    : isTransientError
-      ? 'transient'
-      : isInvalid
-        ? 'invalid'
-        : 'ready';
+    : ssoRequiredNotice
+      ? 'sso-required'
+      : isTransientError
+        ? 'transient'
+        : isInvalid
+          ? 'invalid'
+          : 'ready';
   const prevViewStateRef = useRef(viewState);
 
   useEffect(() => {
     const prevState = prevViewStateRef.current;
     if (prevState !== viewState) {
-      if (viewState === 'transient' && prevState === 'loading') {
+      if (viewState === 'sso-required' && prevState === 'loading') {
+        ssoNoticeHeadingRef.current?.focus();
+      } else if (viewState === 'transient' && prevState === 'loading') {
         transientErrorHeadingRef.current?.focus();
       } else if (
         viewState === 'invalid' &&
@@ -202,20 +224,83 @@ export function TokenPasswordSetupScreen({
           />
         )}
 
+        <section
+          aria-label={!completionCard && isLoading ? loadingAriaLabel : undefined}
+          className={
+            !completionCard && isLoading
+              ? 'rounded-xl border border-outline bg-white p-6'
+              : 'sr-only'
+          }
+        >
+          <LoadingStatus
+            active={!completionCard && isLoading}
+            className="flex items-center gap-3 text-sm text-slate-700"
+          >
+            <LoaderCircle
+              className="h-4 w-4 animate-spin text-indigo-600 shrink-0"
+              aria-hidden="true"
+            />
+            <span>{loadingMessage}</span>
+          </LoadingStatus>
+        </section>
+
+        <section
+          role="status"
+          aria-live="polite"
+          aria-atomic="true"
+          aria-label={!completionCard && !isLoading ? ssoRequiredNotice?.ariaLabel : undefined}
+          className="sr-only"
+        >
+          {!completionCard && !isLoading && ssoRequiredNotice ? (
+            <>
+              {ssoRequiredNotice.heading}. {ssoRequiredNotice.message}
+            </>
+          ) : null}
+        </section>
+
         {completionCard ? (
           completionCard
-        ) : isLoading ? (
+        ) : isLoading ? null : ssoRequiredNotice ? (
           <section
-            aria-label={loadingAriaLabel}
-            className="rounded-xl border border-outline bg-white p-6"
+            aria-label={ssoRequiredNotice.ariaLabel}
+            className="rounded-xl border border-amber-200 bg-white p-6 space-y-5"
           >
-            <LoadingStatus className="flex items-center gap-3 text-sm text-slate-700">
-              <LoaderCircle
-                className="h-4 w-4 animate-spin text-indigo-600 shrink-0"
-                aria-hidden="true"
-              />
-              <span>{loadingMessage}</span>
-            </LoadingStatus>
+            <div className="flex items-start gap-2.5 text-slate-900">
+              <KeyRound className="mt-0.5 h-5 w-5 shrink-0 text-indigo-600" aria-hidden="true" />
+              <div className="space-y-1">
+                <Heading
+                  level="card"
+                  ref={ssoNoticeHeadingRef}
+                  tabIndex={-1}
+                  className="focus-ring-visible rounded-sm"
+                >
+                  {ssoRequiredNotice.heading}
+                </Heading>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  {ssoRequiredNotice.message}
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-col items-center gap-2.5 pt-1">
+              <ActionButton
+                type="button"
+                tone="primary"
+                onClick={ssoRequiredNotice.onSsoSignIn}
+                icon={<KeyRound className="h-4 w-4" aria-hidden="true" />}
+                size="lg"
+                className="w-full"
+              >
+                {ssoRequiredNotice.buttonLabel}
+              </ActionButton>
+              <button
+                type="button"
+                onClick={() => onBackToSignIn()}
+                className="focus-ring-visible inline-flex items-center justify-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50 hover:text-slate-900"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Return to sign in</span>
+              </button>
+            </div>
           </section>
         ) : isTransientError ? (
           <section

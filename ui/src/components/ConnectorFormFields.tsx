@@ -11,7 +11,8 @@ import {
   ShieldCheck,
   TriangleExclamationPoint,
 } from 'lucide-react';
-import type { SecretRef } from '../api/types';
+import type { SecretRef, WorkerStatus } from '../api/types';
+import { WorkerZoneSelector } from './WorkerZoneSelector';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import {
   ALL_CONNECTOR_SECRET_PURPOSES,
@@ -43,6 +44,7 @@ import { S3_SCHEME_RE, parseAzureUri } from '../lib/storageUri';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { FieldError, FormField, OutlinedButton, Select, TextArea, TextInput } from './FormControls';
+import { useDisclosureProps } from './useDisclosureProps';
 import { LiveStatusRegion } from './LiveStatusRegion';
 import { QueryBackedSelect, type PickerQueryStatus } from './PickerQueryState';
 import type { ConnectorSecretBaseline } from './useConnectorResourceCrud';
@@ -533,6 +535,7 @@ function AdvancedJsonDisclosure({
 }) {
   const [open, setOpen] = useState(() => value.trim().length > 0);
   const isOpen = open || Boolean(error);
+  const { triggerProps, panelProps } = useDisclosureProps({ open: isOpen });
   const parsed = parseAdvancedJson(value);
   const customKeyCount = parsed.value ? Object.keys(parsed.value).length : 0;
 
@@ -540,8 +543,8 @@ function AdvancedJsonDisclosure({
     <div>
       <div className="flex flex-wrap items-center gap-2">
         <button
+          {...triggerProps}
           type="button"
-          aria-expanded={isOpen}
           onClick={() => setOpen((prev) => !prev)}
           className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-slate-900"
         >
@@ -559,25 +562,26 @@ function AdvancedJsonDisclosure({
         )}
       </div>
       {isOpen && (
-        <FormField
-          id={id}
-          label="Advanced JSON (optional, no secrets)"
-          srOnlyLabel
-          hint="Deleting a key here removes it on save."
-          error={error}
-          className="mt-2"
-        >
-          {(controlProps) => (
-            <TextArea
-              {...controlProps}
-              rows={2}
-              value={value}
-              onChange={(e) => onChange(e.target.value)}
-              placeholder={placeholder}
-              className="w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
-            />
-          )}
-        </FormField>
+        <div {...panelProps} className="mt-2">
+          <FormField
+            id={id}
+            label="Advanced JSON (optional, no secrets)"
+            srOnlyLabel
+            hint="Deleting a key here removes it on save."
+            error={error}
+          >
+            {(controlProps) => (
+              <TextArea
+                {...controlProps}
+                rows={2}
+                value={value}
+                onChange={(e) => onChange(e.target.value)}
+                placeholder={placeholder}
+                className="w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
+              />
+            )}
+          </FormField>
+        </div>
       )}
     </div>
   );
@@ -633,6 +637,9 @@ function PostgresTlsPanel({
   const selectedSecretLabel = selectedTlsKey?.name ?? (tlsClientSecretId.trim() || null);
   const [mtlsOpen, setMtlsOpen] = useState(() => tlsClientSecretId.trim().length > 0);
   const isMtlsOpen = mtlsOpen || Boolean(tlsClientSecretIdError) || hasDisallowedSelectedTlsKey;
+  const { triggerProps: mtlsTriggerProps, panelProps: mtlsPanelProps } = useDisclosureProps({
+    open: isMtlsOpen,
+  });
   const showDisallowedWarning = hasDisallowedSelectedTlsKey && !tlsClientSecretIdError;
   const tlsSelectDescribedBy =
     [
@@ -678,8 +685,8 @@ function PostgresTlsPanel({
 
       <div className="border-t border-slate-200 pt-2.5">
         <button
+          {...mtlsTriggerProps}
           type="button"
-          aria-expanded={isMtlsOpen}
           onClick={() => setMtlsOpen((prev) => !prev)}
           className="w-full flex items-center justify-between gap-2 text-left rounded-md py-1 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-indigo-600 focus-visible:outline-offset-2 transition-colors"
         >
@@ -713,7 +720,7 @@ function PostgresTlsPanel({
         </button>
 
         {isMtlsOpen && (
-          <div className="mt-2.5">
+          <div {...mtlsPanelProps} className="mt-2.5">
             {canReadKeys ? (
               <div>
                 <label htmlFor={tlsSecretId} className="block text-xs font-medium text-slate-700">
@@ -847,9 +854,20 @@ function ConnectorTailFields(props: {
   showSshTunnel: boolean;
   isBastionLocked?: boolean;
   advancedJsonPlaceholder: string;
-  value: SshTunnelFormFields & { kind: string; advancedJson: string; secretId: string };
+  value: SshTunnelFormFields & {
+    kind: string;
+    advancedJson: string;
+    secretId: string;
+    workerZone?: string | null;
+  };
   onPatch: (
-    patch: Partial<SshTunnelFormFields & { advancedJson: string; secretId: string }>,
+    patch: Partial<
+      SshTunnelFormFields & {
+        advancedJson: string;
+        secretId: string;
+        workerZone?: string | null;
+      }
+    >,
   ) => void;
   fieldErrors: Partial<Record<'advancedJson' | 'secretId' | SshTunnelFieldKey, string>>;
   clearedSecretNotice?: string | null;
@@ -857,6 +875,8 @@ function ConnectorTailFields(props: {
   canManageKeys: boolean;
   keys: readonly SecretRef[];
   keysQueryStatus?: PickerQueryStatus;
+  workers?: readonly WorkerStatus[];
+  workersLoaded?: boolean;
   onCreateSecret?: () => void;
   onCreateSshTunnelSecret?: () => void;
 }) {
@@ -870,6 +890,8 @@ function ConnectorTailFields(props: {
     onPatch,
     fieldErrors,
     clearedSecretNotice,
+    workers,
+    workersLoaded,
     onCreateSecret,
     onCreateSshTunnelSecret,
     ...keyAccess
@@ -887,6 +909,19 @@ function ConnectorTailFields(props: {
           onCreateSshTunnelSecret={onCreateSshTunnelSecret}
         />
       )}
+      <WorkerZoneSelector
+        id={`${idPrefix}-worker-zone`}
+        testIdPrefix={`${idPrefix}-worker-zone`}
+        value={value.workerZone ?? null}
+        onChange={(workerZone) => onPatch({ workerZone })}
+        workers={workers}
+        workersLoaded={workersLoaded ?? workers !== undefined}
+        hint={
+          targetKind === 'connection'
+            ? 'Routes connection probes and snapshot discovery scans strictly to workers in this zone.'
+            : 'Routes sink connectivity probes strictly to workers in this zone.'
+        }
+      />
       <AdvancedJsonDisclosure
         id={`${idPrefix}-advanced-json`}
         value={value.advancedJson}
@@ -1169,6 +1204,8 @@ export function ConnectionStructuredFields({
   canManageKeys: boolean;
   keys: readonly SecretRef[];
   keysQueryStatus?: PickerQueryStatus;
+  workers?: readonly WorkerStatus[];
+  workersLoaded?: boolean;
   onCreateSecret?: () => void;
   onCreateSshTunnelSecret?: () => void;
   onCreateTlsSecret?: () => void;
@@ -1586,6 +1623,8 @@ export function SinkStructuredFields({
   canManageKeys: boolean;
   keys: readonly SecretRef[];
   keysQueryStatus?: PickerQueryStatus;
+  workers?: readonly WorkerStatus[];
+  workersLoaded?: boolean;
   onCreateSecret?: () => void;
   onCreateSshTunnelSecret?: () => void;
 }) {

@@ -51,6 +51,7 @@ const EXHAUSTIVE_COLUMN_ACTIONS: Record<ColumnAction, true> = {
   custom_categorical: true,
   sequential_integer: true,
   random_number: true,
+  random_boolean: true,
   random_timestamp: true,
   template: true,
   algebraic: true,
@@ -58,6 +59,7 @@ const EXHAUSTIVE_COLUMN_ACTIONS: Record<ColumnAction, true> = {
   continuous: true,
   event_timestamps: true,
   geo: true,
+  array_map: true,
 };
 
 describe('lowerEnvGuardrails', () => {
@@ -749,6 +751,43 @@ describe('lowerEnvGuardrails', () => {
           { isLowerEnvPhiDirect: true },
         ),
       ).toBeNull();
+    });
+  });
+
+  describe('array_map lower-env guardrails', () => {
+    it('enforces element_rule and on_element_error guardrails in lower-env', () => {
+      expect(
+        isLowerEnvActionForbiddenWithParams('lower-env', 'phi.direct', 'array_map', {
+          element_rule: {
+            action: 'character_scramble',
+            transform_params: { preserve_case: true, consistent: true },
+          },
+          preserve_null_elements: true,
+          on_element_error: 'null',
+        }),
+      ).toBe(false);
+
+      expect(
+        isLowerEnvActionForbiddenWithParams('lower-env', 'phi.direct', 'array_map', {
+          element_rule: { action: 'keep' },
+          preserve_null_elements: true,
+          on_element_error: 'null',
+        }),
+      ).toBe(true);
+
+      expect(
+        isLowerEnvActionForbiddenWithParams('lower-env', 'phi.direct', 'array_map', {
+          element_rule: { action: 'character_scramble' },
+          on_element_error: 'keep',
+        }),
+      ).toBe(true);
+
+      expect(
+        isLowerEnvActionForbiddenWithParams('lower-env', 'secret', 'array_map', {
+          element_rule: { action: 'character_scramble' },
+          on_element_error: 'redact',
+        }),
+      ).toBe(true);
     });
   });
 });

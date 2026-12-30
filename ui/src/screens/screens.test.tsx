@@ -132,16 +132,24 @@ describe('Approvals', () => {
     const selfAuthored = await screen.findByRole('article', {
       name: /approval review for Claims Sandbox Subset version 2/i,
     });
-    // Wait for lazy export loading status to settle so role="status" uniquely matches the guard.
+    // Wait for lazy export loading status to settle; guard status coexists with persistent empty LoadingStatus.
     await within(selfAuthored).findByRole('table');
-    expect(within(selfAuthored).getByRole('status')).toHaveTextContent(/four-eyes: you authored/i);
+    expect(
+      within(selfAuthored)
+        .getAllByRole('status')
+        .some((el) => /four-eyes: you authored/i.test(el.textContent ?? '')),
+    ).toBe(true);
     expect(within(selfAuthored).getByRole('button', { name: /approve policy v2/i })).toBeDisabled();
 
     const peer = screen.getByRole('article', {
       name: /approval review for Lower-Env Clinical De-ID version 3/i,
     });
     await within(peer).findByRole('table');
-    expect(within(peer).getByRole('status')).toHaveTextContent(/four-eyes eligible/i);
+    expect(
+      within(peer)
+        .getAllByRole('status')
+        .some((el) => /four-eyes eligible/i.test(el.textContent ?? '')),
+    ).toBe(true);
     expect(within(peer).getAllByText('Added').length).toBeGreaterThan(0);
     expect(within(peer).getByText('Removed')).toBeInTheDocument();
     expect(within(peer).getByText('Changed')).toBeInTheDocument();
@@ -159,9 +167,13 @@ describe('Approvals', () => {
     const peer = await screen.findByRole('article', {
       name: /approval review for Lower-Env Clinical De-ID version 3/i,
     });
-    // Wait for lazy export loading status to settle so role="status" uniquely matches the guard.
+    // Wait for lazy export loading status to settle; guard status coexists with persistent empty LoadingStatus.
     await within(peer).findByRole('table');
-    expect(within(peer).getByRole('status')).toHaveTextContent(/requires the approver role/i);
+    expect(
+      within(peer)
+        .getAllByRole('status')
+        .some((el) => /requires the approver role/i.test(el.textContent ?? '')),
+    ).toBe(true);
     expect(within(peer).getByRole('button', { name: /approve policy v3/i })).toBeDisabled();
   });
 });

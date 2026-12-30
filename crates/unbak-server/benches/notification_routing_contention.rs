@@ -72,7 +72,10 @@ async fn run_benchmark() {
                 true,
             )
         } else {
-            (vec![RealtimeEventKind::PolicyVersionApproved], i % 2 == 0)
+            (
+                vec![RealtimeEventKind::PolicyVersionApproved],
+                i.is_multiple_of(2),
+            )
         };
         store
             .create_notification_channel(
@@ -122,6 +125,7 @@ async fn run_benchmark() {
                     lease_ttl_secs: Some(3600),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -180,7 +184,7 @@ async fn run_benchmark() {
     let mut legacy_alerts_seen = 0usize;
 
     for i in 0..burst_events {
-        let kind = if (i + 1) % alert_every == 0 {
+        let kind = if (i + 1).is_multiple_of(alert_every) {
             RealtimeEventKind::RunFailed
         } else {
             unsubscribed_kinds[i % unsubscribed_kinds.len()]
@@ -223,7 +227,7 @@ async fn run_benchmark() {
     let mut filtered_alerts_seen = 0usize;
 
     for i in 0..burst_events {
-        let kind = if (i + 1) % alert_every == 0 {
+        let kind = if (i + 1).is_multiple_of(alert_every) {
             RealtimeEventKind::RunFailed
         } else {
             unsubscribed_kinds[i % unsubscribed_kinds.len()]

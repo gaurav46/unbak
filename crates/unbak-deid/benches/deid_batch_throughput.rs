@@ -26,15 +26,16 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Schema};
 use unbak_core::{ByteBudget, ColumnMeta, TableId, TableMeta, Transform};
 use unbak_deid::{
-    CategoricalProfiler, ContinuousProfiler, ContinuousProfilerConfig, DeidTransform, EntityLinkMap,
+    CategoricalProfiler, ContinuousProfiler, ContinuousProfilerConfig, DeidTransform,
+    EntityLinkMap, GeoProfiler,
 };
 use unbak_keys::{EnvelopeKeyProvider, FileKekProvider};
 use unbak_policy::{
     AlgebraicNullPolicy, ClassificationLabel, ColumnPolicy, ColumnRule, CsvIndexMaskRule,
     CustomCategoryValue, DivisionByZeroBehavior, EntityBinding, EntityType, EnvironmentTag,
-    FakeKind, FiniteF64, GeneralizeMode, NoMatchFallback, NoiseMode, NullReferenceBehavior,
-    ParseErrorFallback, PathMaskRule, PolicyCompiler, PolicySpec, PolicyState, RegexMaskRule,
-    RowPredicate, RowRule, TablePolicy,
+    FakeKind, FiniteF64, GeneralizeMode, GeoRole, NoMatchFallback, NoiseMode,
+    NullReferenceBehavior, ParseErrorFallback, PathMaskRule, PolicyCompiler, PolicySpec,
+    PolicyState, RegexMaskRule, RowPredicate, RowRule, TablePolicy,
 };
 use unbak_types::{LogicalType, NativeType};
 
@@ -150,7 +151,7 @@ fn build_clinical_batch(rows: usize, string_keys: bool) -> (TableMeta, RecordBat
         .collect();
     let zips: Vec<String> = (0..rows)
         .map(|i| {
-            if i % 20 == 0 {
+            if i.is_multiple_of(20) {
                 format!("036{:02}", i % 100) // low-pop ZIP3 -> "000"
             } else {
                 format!("{:05}", 10_000 + (i % 89_000))
@@ -159,7 +160,7 @@ fn build_clinical_batch(rows: usize, string_keys: bool) -> (TableMeta, RecordBat
         .collect();
     let dobs: Vec<i32> = (0..rows)
         .map(|i| {
-            if i % 25 == 0 {
+            if i.is_multiple_of(25) {
                 -15_000 // > 89 years old relative to 2026-01-01
             } else {
                 1_000 + i32::try_from(i % 15_000).expect("i32")
@@ -172,7 +173,7 @@ fn build_clinical_batch(rows: usize, string_keys: bool) -> (TableMeta, RecordBat
     let discharges: Vec<i32> = admits.iter().map(|d| d + 4).collect();
     // 2% sparse match rate for "VIP", 0% for "NEVER", 100% for "ALL"
     let flags: Vec<&str> = (0..rows)
-        .map(|i| if i % 50 == 0 { "VIP" } else { "STD" })
+        .map(|i| if i.is_multiple_of(50) { "VIP" } else { "STD" })
         .collect();
 
     let batch = RecordBatch::try_new(
@@ -342,7 +343,7 @@ fn build_semi_structured_batch(rows: usize) -> (TableMeta, RecordBatch) {
         .collect();
     let json_docs: Vec<String> = (0..rows)
         .map(|i| {
-            let dob_year = if i % 25 == 0 { 1930 } else { 1950 + (i % 50) };
+            let dob_year = if i.is_multiple_of(25) { 1930 } else { 1950 + (i % 50) };
             let day = 1 + (i % 28);
             format!(
                 r#"{{"patient":{{"mrn":"MRN-{i:08}","account":"ACC-{i:08}","full_name":"Synth Person {i}","dob":"{dob_year:04}-03-{day:02}","admit_date":"2024-06-{day:02}","discharge_date":"2024-06-{day:02}T14:30:00Z"}},"diagnosis_code":"J06.9"}}"#
@@ -351,7 +352,7 @@ fn build_semi_structured_batch(rows: usize) -> (TableMeta, RecordBatch) {
         .collect();
     let xml_docs: Vec<String> = (0..rows)
         .map(|i| {
-            let dob_year = if i % 25 == 0 { 1930 } else { 1950 + (i % 50) };
+            let dob_year = if i.is_multiple_of(25) { 1930 } else { 1950 + (i % 50) };
             let day = 1 + (i % 28);
             format!(
                 r#"<?xml version="1.0"?><encounter><patient mrn="MRN-{i:08}" account="ACC-{i:08}"><full_name>Synth Person {i}</full_name><dob>{dob_year:04}-03-{day:02}</dob><admit_date>2024-06-{day:02}</admit_date><discharge_date>2024-06-{day:02}T14:30:00Z</discharge_date></patient><diagnosis_code>J06.9</diagnosis_code></encounter>"#
@@ -584,7 +585,7 @@ fn build_leaf_rules_batch(rows: usize) -> (TableMeta, RecordBatch) {
     let patient_ids: Vec<String> = (0..rows).map(|i| format!("PAT-{i:08}")).collect();
     let json_docs: Vec<String> = (0..rows)
         .map(|i| {
-            let zip = if i % 20 == 0 {
+            let zip = if i.is_multiple_of(20) {
                 format!("036{:02}", i % 100)
             } else {
                 format!("{:05}", 10_000 + (i % 89_000))
@@ -592,7 +593,7 @@ fn build_leaf_rules_batch(rows: usize) -> (TableMeta, RecordBatch) {
             let year = 1950 + (i % 50);
             let day = 1 + (i % 28);
             let score = 20 + (i % 80);
-            let active = if i % 2 == 0 { "YES" } else { "NO" };
+            let active = if i.is_multiple_of(2) { "YES" } else { "NO" };
             format!(
                 r#"{{"patient":{{"ssn":"900-{:02}-{:04}","zip":"{zip}","birth_date":"{year:04}-05-{day:02}","score":"{score}","active":"{active}","code":"REF-{i:06}-AB"}}}}"#,
                 10 + (i % 89),
@@ -602,7 +603,7 @@ fn build_leaf_rules_batch(rows: usize) -> (TableMeta, RecordBatch) {
         .collect();
     let xml_docs: Vec<String> = (0..rows)
         .map(|i| {
-            let zip = if i % 20 == 0 {
+            let zip = if i.is_multiple_of(20) {
                 format!("036{:02}", i % 100)
             } else {
                 format!("{:05}", 10_000 + (i % 89_000))
@@ -610,7 +611,7 @@ fn build_leaf_rules_batch(rows: usize) -> (TableMeta, RecordBatch) {
             let year = 1950 + (i % 50);
             let day = 1 + (i % 28);
             let score = 20 + (i % 80);
-            let active = if i % 2 == 0 { "YES" } else { "NO" };
+            let active = if i.is_multiple_of(2) { "YES" } else { "NO" };
             format!(
                 r#"<?xml version="1.0"?><record><patient ssn="900-{:02}-{:04}" zip="{zip}"><birth_date>{year:04}-05-{day:02}</birth_date><score>{score}</score><active>{active}</active><code>REF-{i:06}-AB</code></patient></record>"#,
                 10 + (i % 89),
@@ -620,12 +621,12 @@ fn build_leaf_rules_batch(rows: usize) -> (TableMeta, RecordBatch) {
         .collect();
     let regex_refs: Vec<String> = (0..rows)
         .map(|i| {
-            let zip = if i % 20 == 0 {
+            let zip = if i.is_multiple_of(20) {
                 format!("036{:02}", i % 100)
             } else {
                 format!("{:05}", 10_000 + (i % 89_000))
             };
-            let active = if i % 2 == 0 { "YES" } else { "NO" };
+            let active = if i.is_multiple_of(2) { "YES" } else { "NO" };
             format!(
                 "SSN=900-{:02}-{:04};ZIP={zip};ACTIVE={active};CODE=REF-{i:06}-AB",
                 10 + (i % 89),
@@ -1121,7 +1122,7 @@ fn build_wide_table_batch(rows: usize, num_columns: usize) -> (TableMeta, Record
     meta_cols.push(col_meta(1, "program_flag", LogicalType::Utf8, false));
     fields.push(Field::new("program_flag", DataType::Utf8, false));
     let flags: Vec<&str> = (0..rows)
-        .map(|i| if i % 50 == 0 { "VIP" } else { "STD" })
+        .map(|i| if i.is_multiple_of(50) { "VIP" } else { "STD" })
         .collect();
     arrays.push(Arc::new(StringArray::from(flags)));
 
@@ -1171,7 +1172,7 @@ async fn build_wide_table_transform(
     for rule_idx in 0..num_conditional_rules {
         let target_col_idx = 2 + (rule_idx % attr_count);
         let target_col = &meta.columns[target_col_idx].name;
-        let predicate = if rule_idx % 3 == 0 {
+        let predicate = if rule_idx.is_multiple_of(3) {
             "program_flag = 'VIP'"
         } else {
             "program_flag = 'NEVER_MATCHES'"
@@ -1818,7 +1819,7 @@ fn build_sparse_50node_json_batch(
             let mrn = format!("{:08}", 10_000_000 + i);
             let zip = format!("{:05}", 10_000 + (i % 89_000));
             let phone = format!("555-{:03}-{:04}", 200 + (i % 700), i % 10_000);
-            let sensitive_fragment = if match_every.is_some_and(|n| i % n == 0) {
+            let sensitive_fragment = if match_every.is_some_and(|n| i.is_multiple_of(n)) {
                 let ssn = format!("900-{:02}-{:04}", 10 + (i % 89), i % 10_000);
                 format!(r#","sensitive_ssn":"{ssn}""#)
             } else {
@@ -1866,7 +1867,7 @@ fn build_sparse_50node_xml_batch(
             let mrn = format!("{:08}", 10_000_000 + i);
             let zip = format!("{:05}", 10_000 + (i % 89_000));
             let phone = format!("555-{:03}-{:04}", 200 + (i % 700), i % 10_000);
-            let sensitive_fragment = if match_every.is_some_and(|n| i % n == 0) {
+            let sensitive_fragment = if match_every.is_some_and(|n| i.is_multiple_of(n)) {
                 let ssn = format!("900-{:02}-{:04}", 10 + (i % 89), i % 10_000);
                 format!("<sensitive_ssn>{ssn}</sensitive_ssn>")
             } else {
@@ -2102,7 +2103,7 @@ fn build_categorical_batch(rows: usize, distinct_categories: usize) -> (TableMet
     let ids: Vec<i64> = (0..rows).map(|i| i64::try_from(i).expect("i64")).collect();
     let vals: Vec<Option<String>> = (0..rows)
         .map(|i| {
-            if i % 50 == 0 {
+            if i.is_multiple_of(50) {
                 None
             } else {
                 Some(format!("category_value_{:04}", i % distinct_categories))
@@ -2353,7 +2354,7 @@ fn build_partitioned_multi_col_categorical_batch(rows: usize) -> (TableMeta, Rec
     let make_cat = |prefix: &str, stride: usize| -> Vec<Option<String>> {
         (0..rows)
             .map(|i| {
-                if i % 50 == 0 {
+                if i.is_multiple_of(50) {
                     None
                 } else {
                     Some(format!("{prefix}_{:03}", (i * stride) % 32))
@@ -2587,17 +2588,17 @@ fn build_constant_batch(rows: usize) -> (TableMeta, RecordBatch) {
         .map(|i| i64::try_from(i + 1).expect("i64"))
         .collect();
     let counters: Vec<Option<i64>> = (0..rows)
-        .map(|i| (i % 10 != 0).then(|| i64::try_from(i).expect("i64")))
+        .map(|i| (!i.is_multiple_of(10)).then(|| i64::try_from(i).expect("i64")))
         .collect();
     let amounts: Vec<Option<i128>> = (0..rows)
-        .map(|i| (i % 10 != 0).then(|| i128::try_from(i * 100 + 25).expect("i128")))
+        .map(|i| (!i.is_multiple_of(10)).then(|| i128::try_from(i * 100 + 25).expect("i128")))
         .collect();
     let statuses: Vec<Option<&str>> = (0..rows)
-        .map(|i| (i % 10 != 0).then_some("PENDING"))
+        .map(|i| (!i.is_multiple_of(10)).then_some("PENDING"))
         .collect();
     let uuids = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
         (0..rows).map(|i| {
-            (i % 10 != 0).then(|| {
+            (!i.is_multiple_of(10)).then(|| {
                 let mut bytes = [0_u8; 16];
                 bytes[..8].copy_from_slice(&(i as u64).to_be_bytes());
                 bytes
@@ -2822,7 +2823,7 @@ async fn build_wide_small_batch_keyed_hmac_transform(
     ]);
 
     for g in 0..groups {
-        let cw = if g % 2 == 0 {
+        let cw = if g.is_multiple_of(2) {
             None
         } else {
             Some("ref_key".to_owned())
@@ -3321,7 +3322,7 @@ fn build_find_and_replace_batch(rows: usize) -> (TableMeta, RecordBatch) {
         .collect();
     let urls: Vec<String> = (0..rows)
         .map(|i| {
-            if i % 10 == 0 {
+            if i.is_multiple_of(10) {
                 format!("https://partner.example.org/events/{i:06}")
             } else {
                 format!("https://prod.example.test/hooks/{i:06}/prod.example.test/events")
@@ -3330,7 +3331,7 @@ fn build_find_and_replace_batch(rows: usize) -> (TableMeta, RecordBatch) {
         .collect();
     let notes: Vec<String> = (0..rows)
         .map(|i| {
-            if i % 10 == 0 {
+            if i.is_multiple_of(10) {
                 format!("routine status check #{i:06} completed")
             } else {
                 format!(
@@ -3715,7 +3716,7 @@ fn build_continuous_batch(rows: usize, sparse_nulls: bool) -> (TableMeta, Record
 
     let patient_ids: Vec<Option<i64>> = (0..rows)
         .map(|i| {
-            if i % 10 == 0 {
+            if i.is_multiple_of(10) {
                 None
             } else {
                 Some(i64::try_from(100_000 + i).expect("i64"))
@@ -3727,7 +3728,7 @@ fn build_continuous_batch(rows: usize, sparse_nulls: bool) -> (TableMeta, Record
     let cat_vals: Vec<Option<&str>> = (0..rows).map(|i| Some(cats[i % cats.len()])).collect();
     let salary_vals: Vec<Option<f64>> = (0..rows)
         .map(|i| {
-            if sparse_nulls && i % 10 != 0 {
+            if sparse_nulls && !i.is_multiple_of(10) {
                 None
             } else {
                 Some(50_000.0 + (i % 500) as f64 * 125.0)
@@ -3736,7 +3737,7 @@ fn build_continuous_batch(rows: usize, sparse_nulls: bool) -> (TableMeta, Record
         .collect();
     let bonus_vals: Vec<Option<f64>> = (0..rows)
         .map(|i| {
-            if sparse_nulls && i % 10 != 0 {
+            if sparse_nulls && !i.is_multiple_of(10) {
                 None
             } else {
                 Some(5_000.0 + (i % 500) as f64 * 15.0)
@@ -3745,7 +3746,7 @@ fn build_continuous_batch(rows: usize, sparse_nulls: bool) -> (TableMeta, Record
         .collect();
     let age_vals: Vec<Option<i64>> = (0..rows)
         .map(|i| {
-            if sparse_nulls && i % 10 != 0 {
+            if sparse_nulls && !i.is_multiple_of(10) {
                 None
             } else {
                 Some(i64::try_from(22 + (i % 55)).expect("i64"))
@@ -4398,5 +4399,218 @@ email_domain: None, },
 
         // 18. Wide CSV masking (128 fields/row, 64 index rules, with and without active ByteBudget).
         run_csv_mask_benches(&keys).await;
+
+        // 19. Geo Pass 1 profiling and Pass 2 resampling (dense, repeated keys, sparse/all-null preserved).
+        run_geo_benches(&keys).await;
     });
+}
+
+fn build_geo_batch(
+    rows: usize,
+    null_every: Option<usize>,
+    unique_entities: usize,
+) -> (TableMeta, RecordBatch) {
+    let table_id = TableId::new("dbo", "geo_bench");
+    let meta = TableMeta {
+        id: table_id,
+        columns: vec![
+            col_meta(0, "patient_id", LogicalType::Utf8, false),
+            col_meta(1, "lat", LogicalType::Float64, true),
+            col_meta(2, "lon", LogicalType::Float64, true),
+        ],
+        primary_key: vec!["patient_id".to_owned()],
+        foreign_keys: vec![],
+        estimated_rows: Some(rows as u64),
+        estimated_bytes: None,
+    };
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("patient_id", DataType::Utf8, false),
+        Field::new("lat", DataType::Float64, true),
+        Field::new("lon", DataType::Float64, true),
+    ]));
+
+    let keys: Vec<String> = (0..rows)
+        .map(|i| format!("PAT-{:08}", i % unique_entities.max(1)))
+        .collect();
+    let lats: Vec<Option<f64>> = (0..rows)
+        .map(|i| match null_every {
+            Some(1) => None,
+            Some(step) if i % step != 0 => None,
+            _ => Some(37.7749 + ((i % 200) as f64) * 0.0001),
+        })
+        .collect();
+    let lons: Vec<Option<f64>> = (0..rows)
+        .map(|i| match null_every {
+            Some(1) => None,
+            Some(step) if i % step != 0 => None,
+            _ => Some(-122.4194 + ((i % 200) as f64) * 0.0001),
+        })
+        .collect();
+
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from(keys)),
+            Arc::new(Float64Array::from(lats)),
+            Arc::new(Float64Array::from(lons)),
+        ],
+    )
+    .expect("geo bench batch");
+
+    (meta, batch)
+}
+
+async fn build_geo_transform(
+    meta: &TableMeta,
+    keys: &EnvelopeKeyProvider,
+    consistent: bool,
+    preserve_nulls: bool,
+) -> DeidTransform {
+    let table_id = meta.id.clone();
+    let key_ref = consistent.then(|| KEY_TOKENIZE.to_owned());
+    let policy = PolicySpec {
+        virtual_foreign_keys: Vec::new(),
+        subsetting: None,
+        id: "pol-bench-geo".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![TablePolicy {
+            incremental: None,
+            mode: unbak_policy::TableMode::DeIdentify,
+            table: table_id.clone(),
+            columns: vec![
+                ColumnPolicy::new("patient_id", ColumnRule::Drop),
+                ColumnPolicy::new(
+                    "lat",
+                    ColumnRule::Geo {
+                        role: GeoRole::Latitude,
+                        geo_group: "home_geo".to_owned(),
+                        grid_size_km: FiniteF64::new(4.9).expect("finite grid"),
+                        min_cell_count: 15,
+                        consistent,
+                        key_ref: key_ref.clone(),
+                        consistent_with: None,
+                        preserve_nulls,
+                    },
+                ),
+                ColumnPolicy::new(
+                    "lon",
+                    ColumnRule::Geo {
+                        role: GeoRole::Longitude,
+                        geo_group: "home_geo".to_owned(),
+                        grid_size_km: FiniteF64::new(4.9).expect("finite grid"),
+                        min_cell_count: 15,
+                        consistent,
+                        key_ref,
+                        consistent_with: None,
+                        preserve_nulls,
+                    },
+                ),
+            ],
+            row_rules: vec![],
+            entity_binding: Some(EntityBinding {
+                table: table_id,
+                primary_entity: EntityType::Patient,
+                key_column: "patient_id".to_owned(),
+                link_entity: None,
+            }),
+            extra_entity_keys: BTreeMap::new(),
+        }],
+    };
+
+    let classifications = BTreeMap::from([
+        ("patient_id".to_owned(), ClassificationLabel::PhiDirect),
+        ("lat".to_owned(), ClassificationLabel::PhiQuasi),
+        ("lon".to_owned(), ClassificationLabel::PhiQuasi),
+    ]);
+
+    let plan =
+        PolicyCompiler::compile(&policy, meta, &classifications).expect("compile geo policy");
+    DeidTransform::from_plan(plan, keys)
+        .await
+        .expect("build geo transform")
+}
+
+fn bench_geo_profiler_direct(name: &str, batch: &RecordBatch) {
+    if let Some(filter) = std::env::args().nth(1)
+        && !filter.starts_with('-')
+        && !name.contains(&filter)
+    {
+        return;
+    }
+    let lat = batch.column(1).as_ref();
+    let lon = batch.column(2).as_ref();
+
+    for _ in 0..WARMUP_ITERS {
+        let mut p = GeoProfiler::new("home_geo", 4.9, 15);
+        p.observe_pair_arrays("lat", lat, "lon", lon)
+            .expect("warmup geo observe");
+        black_box(p);
+    }
+
+    let start = Instant::now();
+    for _ in 0..BENCH_ITERS {
+        let mut p = GeoProfiler::new("home_geo", 4.9, 15);
+        p.observe_pair_arrays("lat", lat, "lon", lon)
+            .expect("bench geo observe");
+        black_box(p);
+    }
+    let elapsed = start.elapsed();
+    let total_rows = (batch.num_rows() * BENCH_ITERS) as f64;
+    let ms_per_batch = (elapsed.as_secs_f64() * 1000.0) / BENCH_ITERS as f64;
+    let rows_per_sec = total_rows / elapsed.as_secs_f64();
+    println!("  {name:<42} | {ms_per_batch:7.3} ms/batch | {rows_per_sec:12.0} rows/sec");
+}
+
+async fn run_geo_benches(keys: &EnvelopeKeyProvider) {
+    let (meta_dense, batch_dense) = build_geo_batch(ROWS_PER_BATCH, None, ROWS_PER_BATCH);
+    let (meta_repeat, batch_repeat) = build_geo_batch(ROWS_PER_BATCH, None, 64);
+    let (meta_all_null, batch_all_null) = build_geo_batch(ROWS_PER_BATCH, Some(1), 64);
+
+    bench_geo_profiler_direct("geo_pass1_direct_dense_4096", &batch_dense);
+
+    for (label, meta, profile_batch, apply_batch, consistent) in [
+        (
+            "geo_pass2_consistent_unique_4096",
+            &meta_dense,
+            &batch_dense,
+            &batch_dense,
+            true,
+        ),
+        (
+            "geo_pass2_consistent_repeat64_4096",
+            &meta_repeat,
+            &batch_repeat,
+            &batch_repeat,
+            true,
+        ),
+        (
+            "geo_pass2_nonconsistent_dense_4096",
+            &meta_dense,
+            &batch_dense,
+            &batch_dense,
+            false,
+        ),
+        (
+            "geo_pass2_consistent_all_null_4096",
+            &meta_all_null,
+            &batch_dense,
+            &batch_all_null,
+            true,
+        ),
+        (
+            "geo_pass2_nonconsistent_all_null_4096",
+            &meta_all_null,
+            &batch_dense,
+            &batch_all_null,
+            false,
+        ),
+    ] {
+        let mut t = build_geo_transform(meta, keys, consistent, true).await;
+        t.profile_batch(profile_batch).expect("profile geo");
+        t.finalize_categorical_profiles().expect("finalize geo");
+        bench_scenario(label, &t, apply_batch);
+    }
 }

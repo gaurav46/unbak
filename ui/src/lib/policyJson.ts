@@ -1,4 +1,5 @@
 import type {
+  ArrayElementRuleParam,
   ClassificationLabel,
   ColumnAction,
   CustomCategoryValue,
@@ -23,14 +24,19 @@ import type {
   TransformParams,
 } from '../api/types';
 import {
+  ARRAY_MAP_ELEMENT_ACTIONS,
   FAKE_KINDS,
   LEAF_COLUMN_ACTIONS,
+  MAX_GEO_GRID_SIZE_KM,
+  MAX_GEO_MIN_CELL_COUNT,
+  MIN_GEO_GRID_SIZE_KM,
   NO_MATCH_FALLBACKS,
   NOISE_MODES,
   PARSE_ERROR_FALLBACKS,
   SIMPLE_CAST_TYPES,
   isEmailFakeKind,
   validateEmailDomain,
+  validateGeoGroupName,
   validateLinkGroupName,
   validateSequenceGroupName,
 } from './transformParams';
@@ -58,6 +64,7 @@ export const POLICY_COLUMN_ACTIONS: readonly ColumnAction[] = [
   'custom_categorical',
   'sequential_integer',
   'random_number',
+  'random_boolean',
   'random_timestamp',
   'template',
   'algebraic',
@@ -65,6 +72,7 @@ export const POLICY_COLUMN_ACTIONS: readonly ColumnAction[] = [
   'continuous',
   'event_timestamps',
   'geo',
+  'array_map',
 ];
 
 export const POLICY_ROW_OVERRIDE_ACTIONS: readonly ColumnAction[] = POLICY_COLUMN_ACTIONS.filter(
@@ -99,10 +107,11 @@ const CLASSIFICATION_LABEL_SET: ReadonlySet<string> = new Set(POLICY_CLASSIFICAT
 const FAKE_KIND_SET: ReadonlySet<string> = new Set(FAKE_KINDS);
 const SIMPLE_CAST_TYPE_SET: ReadonlySet<string> = new Set(SIMPLE_CAST_TYPES);
 const LEAF_ACTION_SET: ReadonlySet<string> = new Set(LEAF_COLUMN_ACTIONS);
+const ARRAY_MAP_ELEMENT_ACTION_SET: ReadonlySet<string> = new Set(ARRAY_MAP_ELEMENT_ACTIONS);
 const PARSE_ERROR_FALLBACK_SET: ReadonlySet<string> = new Set(PARSE_ERROR_FALLBACKS);
 const NO_MATCH_FALLBACK_SET: ReadonlySet<string> = new Set(NO_MATCH_FALLBACKS);
 const NOISE_MODE_SET: ReadonlySet<string> = new Set(NOISE_MODES);
-const ALLOWED_TRANSFORM_PARAM_KEYS: ReadonlySet<string> = new Set([
+export const ALLOWED_TRANSFORM_PARAM_KEYS: ReadonlySet<string> = new Set([
   'mask_char',
   'keep_last',
   'format_preserving',
@@ -132,6 +141,7 @@ const ALLOWED_TRANSFORM_PARAM_KEYS: ReadonlySet<string> = new Set([
   'scale',
   'min',
   'max',
+  'percent_true',
   'start_timestamp',
   'end_timestamp',
   'value',
@@ -165,6 +175,9 @@ const ALLOWED_TRANSFORM_PARAM_KEYS: ReadonlySet<string> = new Set([
   'default_rule',
   'sequence_group',
   'sequence_order',
+  'element_rule',
+  'preserve_null_elements',
+  'on_element_error',
 ]);
 const ALLOWED_ROW_OVERRIDE_KEYS: ReadonlySet<string> = new Set([
   'action',
@@ -180,6 +193,11 @@ const ALLOWED_PATH_RULE_KEYS: ReadonlySet<string> = new Set([
 ]);
 const ALLOWED_REGEX_RULE_KEYS: ReadonlySet<string> = new Set(['pattern', 'groups']);
 const ALLOWED_REGEX_GROUP_KEYS: ReadonlySet<string> = new Set([
+  'action',
+  'key_name',
+  'transform_params',
+]);
+const ALLOWED_ARRAY_ELEMENT_RULE_KEYS: ReadonlySet<string> = new Set([
   'action',
   'key_name',
   'transform_params',
@@ -325,6 +343,59 @@ function validateTransformParams(
     }
     params.link_group = raw.link_group.trim();
   }
+  if (raw.role !== undefined && raw.role !== null) {
+    if (raw.role !== 'latitude' && raw.role !== 'longitude') {
+      return {
+        ok: false,
+        error: `Invalid transform_params.role "${describeValue(raw.role)}" for ${context}: expected "latitude" or "longitude".`,
+      };
+    }
+    params.role = raw.role;
+  }
+  if (raw.geo_group !== undefined && raw.geo_group !== null) {
+    if (typeof raw.geo_group !== 'string') {
+      return {
+        ok: false,
+        error: `Invalid transform_params.geo_group for ${context}: expected a string.`,
+      };
+    }
+    const geoGroupErr = validateGeoGroupName(raw.geo_group);
+    if (geoGroupErr) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.geo_group for ${context}: ${geoGroupErr}`,
+      };
+    }
+    params.geo_group = raw.geo_group.trim();
+  }
+  if (raw.grid_size_km !== undefined && raw.grid_size_km !== null) {
+    if (
+      typeof raw.grid_size_km !== 'number' ||
+      !Number.isFinite(raw.grid_size_km) ||
+      raw.grid_size_km < MIN_GEO_GRID_SIZE_KM ||
+      raw.grid_size_km > MAX_GEO_GRID_SIZE_KM
+    ) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.grid_size_km for ${context}: expected a finite number between ${MIN_GEO_GRID_SIZE_KM} and ${MAX_GEO_GRID_SIZE_KM}.`,
+      };
+    }
+    params.grid_size_km = raw.grid_size_km;
+  }
+  if (raw.min_cell_count !== undefined && raw.min_cell_count !== null) {
+    if (
+      typeof raw.min_cell_count !== 'number' ||
+      !Number.isInteger(raw.min_cell_count) ||
+      raw.min_cell_count < 1 ||
+      raw.min_cell_count > MAX_GEO_MIN_CELL_COUNT
+    ) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.min_cell_count for ${context}: expected an integer between 1 and ${MAX_GEO_MIN_CELL_COUNT}.`,
+      };
+    }
+    params.min_cell_count = raw.min_cell_count;
+  }
   if (raw.email_domain !== undefined && raw.email_domain !== null) {
     if (typeof raw.email_domain !== 'string') {
       return {
@@ -445,6 +516,71 @@ function validateTransformParams(
       };
     }
     params.on_parse_error = raw.on_parse_error as ParseErrorFallback;
+  }
+  if (raw.element_rule !== undefined && raw.element_rule !== null) {
+    const elemCtx = `${context}.element_rule`;
+    if (!isRecord(raw.element_rule)) {
+      return {
+        ok: false,
+        error: `Invalid ${elemCtx}: expected an object.`,
+      };
+    }
+    for (const k of Object.keys(raw.element_rule)) {
+      if (FORBIDDEN_OBJECT_KEYS.has(k) || !ALLOWED_ARRAY_ELEMENT_RULE_KEYS.has(k)) {
+        return {
+          ok: false,
+          error: `Unknown field "${k}" in ${elemCtx}.`,
+        };
+      }
+    }
+    if (
+      typeof raw.element_rule.action !== 'string' ||
+      !ARRAY_MAP_ELEMENT_ACTION_SET.has(raw.element_rule.action)
+    ) {
+      return {
+        ok: false,
+        error: `Invalid ${elemCtx}.action "${describeValue(raw.element_rule.action)}": expected a supported single-pass element action.`,
+      };
+    }
+    if (!isOptionalNullableString(raw.element_rule.key_name)) {
+      return {
+        ok: false,
+        error: `Invalid ${elemCtx}.key_name: expected a string or null.`,
+      };
+    }
+    const subParamsRes = validateTransformParams(raw.element_rule.transform_params, elemCtx);
+    if (!subParamsRes.ok) return subParamsRes;
+    const elemRule: ArrayElementRuleParam = {
+      action: raw.element_rule.action as ColumnAction,
+    };
+    if (raw.element_rule.key_name !== undefined && raw.element_rule.key_name !== null) {
+      elemRule.key_name = raw.element_rule.key_name;
+    }
+    if (subParamsRes.value) {
+      elemRule.transform_params = subParamsRes.value;
+    }
+    params.element_rule = elemRule;
+  }
+  if (raw.preserve_null_elements !== undefined && raw.preserve_null_elements !== null) {
+    if (typeof raw.preserve_null_elements !== 'boolean') {
+      return {
+        ok: false,
+        error: `Invalid transform_params.preserve_null_elements for ${context}: expected a boolean.`,
+      };
+    }
+    params.preserve_null_elements = raw.preserve_null_elements;
+  }
+  if (raw.on_element_error !== undefined && raw.on_element_error !== null) {
+    if (
+      typeof raw.on_element_error !== 'string' ||
+      !PARSE_ERROR_FALLBACK_SET.has(raw.on_element_error)
+    ) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.on_element_error "${describeValue(raw.on_element_error)}" for ${context}.`,
+      };
+    }
+    params.on_element_error = raw.on_element_error as ParseErrorFallback;
   }
   if (raw.delimiter !== undefined && raw.delimiter !== null) {
     if (typeof raw.delimiter !== 'string' || Array.from(raw.delimiter).length !== 1) {
@@ -922,6 +1058,20 @@ function validateTransformParams(
     }
     params.max = raw.max;
   }
+  if (raw.percent_true !== undefined && raw.percent_true !== null) {
+    if (
+      typeof raw.percent_true !== 'number' ||
+      !Number.isFinite(raw.percent_true) ||
+      raw.percent_true < 0 ||
+      raw.percent_true > 100
+    ) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.percent_true for ${context}: expected a finite number between 0 and 100.`,
+      };
+    }
+    params.percent_true = raw.percent_true;
+  }
   if (
     params.min !== undefined &&
     params.max !== undefined &&
@@ -1232,6 +1382,9 @@ export function formatPolicyExportJson(
 }
 
 export const MAX_POLICY_COLUMN_COMMENT_LEN = 500;
+const MAX_OUTPUT_COLUMN_NAME_LEN = 128;
+const RESERVED_OUTPUT_COLUMN_PREFIX = '_unbak_';
+const OUTPUT_COLUMN_NAME_REGEX = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 export function normalizeColumnComment(value: string | null | undefined): string | undefined {
   if (typeof value !== 'string') return undefined;
@@ -1244,6 +1397,7 @@ function validateColumnRule(
   tableKey: string,
   index: number,
   seenColumns: Set<string>,
+  seenOutputNames: Set<string>,
 ): { ok: true; rule: PolicyColumnRule } | { ok: false; error: string } {
   if (!isRecord(raw)) {
     return {
@@ -1327,6 +1481,68 @@ function validateColumnRule(
   }
   const normalizedComment = normalizeColumnComment(raw.comment);
 
+  if (!isOptionalNullableString(raw.output_name)) {
+    return {
+      ok: false,
+      error: `Invalid output_name for ${tableKey}.${column}: expected a string or null.`,
+    };
+  }
+
+  let normalizedOutputName: string | undefined;
+  if (action !== 'drop') {
+    let resolvedOutputName = column;
+    if (typeof raw.output_name === 'string') {
+      const trimmedOutputName = raw.output_name.trim();
+      if (trimmedOutputName.length === 0) {
+        return {
+          ok: false,
+          error: `Invalid output_name for ${tableKey}.${column}: must not be blank.`,
+        };
+      }
+      if (
+        trimmedOutputName.length > MAX_OUTPUT_COLUMN_NAME_LEN ||
+        !OUTPUT_COLUMN_NAME_REGEX.test(trimmedOutputName)
+      ) {
+        return {
+          ok: false,
+          error: `Invalid output_name "${trimmedOutputName}" for ${tableKey}.${column}: must be a valid identifier (1..=${MAX_OUTPUT_COLUMN_NAME_LEN} ASCII letters, digits, or "_", starting with a letter or "_").`,
+        };
+      }
+      if (trimmedOutputName.toLowerCase().startsWith(RESERVED_OUTPUT_COLUMN_PREFIX)) {
+        return {
+          ok: false,
+          error: `Invalid output_name "${trimmedOutputName}" for ${tableKey}.${column}: cannot use the reserved "${RESERVED_OUTPUT_COLUMN_PREFIX}" metadata column prefix.`,
+        };
+      }
+      resolvedOutputName = trimmedOutputName;
+      if (trimmedOutputName !== column) {
+        normalizedOutputName = trimmedOutputName;
+      }
+    }
+    const outputNameKey = resolvedOutputName.toLowerCase();
+    if (seenOutputNames.has(outputNameKey)) {
+      return {
+        ok: false,
+        error: `Duplicate output column name "${resolvedOutputName}" in table ${tableKey}.`,
+      };
+    }
+    seenOutputNames.add(outputNameKey);
+  }
+
+  if (raw.fk_override !== undefined && typeof raw.fk_override !== 'boolean') {
+    return {
+      ok: false,
+      error: `Invalid fk_override for ${tableKey}.${column}: expected a boolean.`,
+    };
+  }
+
+  if (raw.locked_for_children !== undefined && typeof raw.locked_for_children !== 'boolean') {
+    return {
+      ok: false,
+      error: `Invalid locked_for_children for ${tableKey}.${column}: expected a boolean.`,
+    };
+  }
+
   const paramsRes = validateTransformParams(raw.transform_params, `${tableKey}.${column}`);
   if (!paramsRes.ok) {
     return paramsRes;
@@ -1341,6 +1557,11 @@ function validateColumnRule(
     ...(paramsRes.value !== null ? { transform_params: paramsRes.value } : {}),
     ...(raw.preset_id !== undefined && raw.preset_id !== null ? { preset_id: raw.preset_id } : {}),
     ...(normalizedComment !== undefined ? { comment: normalizedComment } : {}),
+    ...(normalizedOutputName !== undefined ? { output_name: normalizedOutputName } : {}),
+    ...(raw.fk_override !== undefined ? { fk_override: raw.fk_override } : {}),
+    ...(raw.locked_for_children !== undefined
+      ? { locked_for_children: raw.locked_for_children }
+      : {}),
   };
 
   return { ok: true, rule };
@@ -1598,9 +1819,10 @@ function validateTableRule(
   }
 
   const seenColumns = new Set<string>();
+  const seenOutputNames = new Set<string>();
   const columns: PolicyColumnRule[] = [];
   for (let i = 0; i < raw.columns.length; i += 1) {
-    const colResult = validateColumnRule(raw.columns[i], key, i, seenColumns);
+    const colResult = validateColumnRule(raw.columns[i], key, i, seenColumns, seenOutputNames);
     if (!colResult.ok) return colResult;
     columns.push(colResult.rule);
   }

@@ -21,6 +21,7 @@ pub mod models;
 pub mod notifications;
 pub mod oidc;
 pub mod openapi;
+pub mod policy_inheritance;
 pub mod preview;
 pub mod privacy;
 pub mod probes;
@@ -97,6 +98,6 @@ pub use store::{
     validate_pem_ca_certificate, validate_policy_definition, validate_role_slug,
     validate_signup_allowed_domains, validate_signup_domain, validate_sql_ident, validate_username,
 };
-pub use store_memory::InMemoryStore;
 #[cfg(any(test, feature = "test-support"))]
 pub use store_memory::NewClassificationSuggestion;
+pub use store_memory::{InMemoryStore, StoreInitError};

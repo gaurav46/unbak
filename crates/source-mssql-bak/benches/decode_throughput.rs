@@ -21,7 +21,8 @@ use futures::TryStreamExt;
 use ruzstd::encoding::{CompressionLevel, compress_to_vec};
 use source_mssql_bak::{
     BakContainer, CD_FLAG_HAS_LONG_DATA, CD_TAG_PRIMARY, CdRecordScratch, MssqlBakSource,
-    PAGE_SYM_ANCHOR_PREFIX, PageCompressionInfoRef, SliceReader, XpressHuffmanDecoder,
+    PAGE_SYM_ANCHOR_PREFIX, PAGE_SYM_COMPACT_DICT_BIT, PAGE_SYM_DICT_LITERAL,
+    PageCompressionInfoRef, SliceReader, XpressHuffmanDecoder,
     container::{
         CHUNK_HEADER_SIZE, CompressionAlgorithm, DEFAULT_COALESCED_CHUNK_SPAN_BYTES,
         MSSQLBAK_HEADER_SIZE,
@@ -342,6 +343,49 @@ fn build_wide_page_prefix_cd(num_cols: usize) -> (Vec<u8>, Vec<u8>, Vec<bool>) {
     (ci_bytes, data_cd, bit_cols)
 }
 
+fn build_wide_page_dict_cd(num_cols: usize) -> (Vec<u8>, Vec<u8>, Vec<bool>) {
+    // 16 synthetic 32-byte dictionary literals referenced by both compact 1-byte (0x80..=0xFF)
+    // and extended 3-byte (PAGE_SYM_DICT_LITERAL) 0xB symbols.
+    let dict_storage: Vec<[u8; 32]> = (0u8..16)
+        .map(|i| {
+            let mut entry = [b'D'; 32];
+            entry[0] = b'0' + (i / 10);
+            entry[1] = b'0' + (i % 10);
+            entry
+        })
+        .collect();
+    let dict_refs: Vec<&[u8]> = dict_storage.iter().map(<[u8; 32]>::as_slice).collect();
+    let ci_bytes = build_ci_bytes(None, &dict_refs, 1).expect("build wide dict CI");
+
+    let mut data_desc = Vec::with_capacity(num_cols);
+    let mut bit_cols = vec![false; num_cols];
+    let mut sym_storage: Vec<Vec<u8>> = Vec::new();
+
+    for (col, is_bit) in bit_cols.iter_mut().enumerate() {
+        match col % 4 {
+            0 => {
+                data_desc.push(0xB); // PageSymbol
+                let sym_idx = u8::try_from((col / 4) % dict_storage.len()).expect("u8");
+                if ((col / 4) & 1) == 0 {
+                    sym_storage.push(vec![PAGE_SYM_COMPACT_DICT_BIT | sym_idx]);
+                } else {
+                    sym_storage.push(vec![PAGE_SYM_DICT_LITERAL, sym_idx, 0]);
+                }
+            }
+            1 => data_desc.push(0x0),
+            2 => {
+                *is_bit = true;
+                data_desc.push(0x2);
+            }
+            _ => data_desc.push(0x1),
+        }
+    }
+
+    let sym_refs: Vec<&[u8]> = sym_storage.iter().map(Vec::as_slice).collect();
+    let data_cd = build_synthetic_cd(&data_desc, &[], &sym_refs);
+    (ci_bytes, data_cd, bit_cols)
+}
+
 #[expect(clippy::cast_precision_loss, clippy::too_many_lines)]
 fn run_wide_cd_benchmarks() {
     println!("\n=== Wide-CD column lookup benchmark (ROW & PAGE prefix-compressed) ===");
@@ -475,6 +519,74 @@ fn run_wide_cd_benchmarks() {
         let page_narrow_us_per_row = (page_narrow_elapsed * 1_000_000.0) / page_narrow_iters as f64;
         println!(
             "  PAGE {num_cols:4} cols (2 projected):    {page_narrow_us_per_row:10.3} us/row ({page_narrow_iters} rows in {page_narrow_elapsed:.2} s)"
+        );
+
+        // PAGE dictionary-literal wide record: full projection with scratch reuse.
+        let (dict_ci_bytes, dict_data_cd, dict_bits) = build_wide_page_dict_cd(num_cols);
+        let dict_ci = PageCompressionInfoRef::parse_ci_bytes_into(
+            &dict_ci_bytes,
+            &dict_bits,
+            1,
+            1,
+            None,
+            &mut anchor_scratch,
+        )
+        .expect("parse wide dict CI");
+        let mut dict_iters: u64 = 0;
+        let start = Instant::now();
+        while start.elapsed() < WIDE_CD_BENCH_DURATION {
+            let parsed = parse_cd_record_page_into(
+                black_box(&dict_data_cd),
+                &dict_bits,
+                1,
+                1,
+                1,
+                None,
+                &mut row_scratch,
+            )
+            .expect("parse page dict cd");
+            for col in 0..num_cols {
+                black_box(
+                    resolve_page_cd_column_ref(parsed, dict_ci, col, &mut sym_scratch)
+                        .expect("page dict col"),
+                );
+            }
+            dict_iters += 1;
+        }
+        let dict_elapsed = start.elapsed().as_secs_f64();
+        let dict_us_per_row = (dict_elapsed * 1_000_000.0) / dict_iters as f64;
+        println!(
+            "  PAGE-dict {num_cols:4} cols (full):      {dict_us_per_row:10.3} us/row ({dict_iters} rows in {dict_elapsed:.2} s)"
+        );
+
+        // PAGE dictionary-literal wide record: narrow projection (2 early columns: 0 symbol + 2 bit).
+        let mut dict_narrow_iters: u64 = 0;
+        let start = Instant::now();
+        while start.elapsed() < WIDE_CD_BENCH_DURATION {
+            let parsed = parse_cd_record_page_into(
+                black_box(&dict_data_cd),
+                &dict_bits,
+                1,
+                1,
+                1,
+                Some(2),
+                &mut row_scratch,
+            )
+            .expect("parse page dict cd narrow");
+            black_box(
+                resolve_page_cd_column_ref(parsed, dict_ci, 0, &mut sym_scratch)
+                    .expect("page dict col 0"),
+            );
+            black_box(
+                resolve_page_cd_column_ref(parsed, dict_ci, 2, &mut sym_scratch)
+                    .expect("page dict col 2"),
+            );
+            dict_narrow_iters += 1;
+        }
+        let dict_narrow_elapsed = start.elapsed().as_secs_f64();
+        let dict_narrow_us_per_row = (dict_narrow_elapsed * 1_000_000.0) / dict_narrow_iters as f64;
+        println!(
+            "  PAGE-dict {num_cols:4} cols (2 proj):    {dict_narrow_us_per_row:10.3} us/row ({dict_narrow_iters} rows in {dict_narrow_elapsed:.2} s)"
         );
     }
 }

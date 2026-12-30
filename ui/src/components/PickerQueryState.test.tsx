@@ -141,12 +141,14 @@ describe('PickerQueryState', () => {
     );
 
     expect(screen.getByText('No pipelines configured yet.')).toBeInTheDocument();
-    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    const emptyStatus = screen.getByRole('status');
+    expect(emptyStatus).toBeEmptyDOMElement();
+    expect(emptyStatus).toHaveClass('sr-only');
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(screen.queryByText('Ready picker')).not.toBeInTheDocument();
   });
 
-  it('renders children when ready', () => {
+  it('renders children when ready while keeping an empty sr-only role="status" mounted', () => {
     render(
       <PickerQueryState
         isLoading={false}
@@ -159,8 +161,42 @@ describe('PickerQueryState', () => {
 
     expect(screen.getByText('Ready picker')).toBeInTheDocument();
     expect(screen.queryByText('No pipelines configured yet.')).not.toBeInTheDocument();
-    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    const readyStatus = screen.getByRole('status');
+    expect(readyStatus).toBeEmptyDOMElement();
+    expect(readyStatus).toHaveClass('sr-only');
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('reuses the same persistent role="status" node across idle, loading, and ready transitions', () => {
+    const { rerender } = render(
+      <PickerQueryState isLoading={false} loadingLabel="Loading pipelines…">
+        <p>Ready picker</p>
+      </PickerQueryState>,
+    );
+
+    const statusNode = screen.getByRole('status');
+    expect(statusNode).toBeEmptyDOMElement();
+    expect(statusNode).toHaveClass('sr-only');
+
+    rerender(
+      <PickerQueryState isLoading loadingLabel="Loading pipelines…">
+        <p>Ready picker</p>
+      </PickerQueryState>,
+    );
+
+    expect(screen.getByRole('status')).toBe(statusNode);
+    expect(statusNode).not.toHaveClass('sr-only');
+    expect(statusNode).toHaveTextContent('Loading pipelines…');
+
+    rerender(
+      <PickerQueryState isLoading={false} loadingLabel="Loading pipelines…">
+        <p>Ready picker</p>
+      </PickerQueryState>,
+    );
+
+    expect(screen.getByRole('status')).toBe(statusNode);
+    expect(statusNode).toBeEmptyDOMElement();
+    expect(statusNode).toHaveClass('sr-only');
   });
 });
 

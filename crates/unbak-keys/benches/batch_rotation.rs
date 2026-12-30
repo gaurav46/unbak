@@ -112,7 +112,7 @@ async fn run_benchmark() {
     for idx in 0..100_u32 {
         let secret_id = format!("sec-{idx:03}");
         let plaintext = format!("synthetic-secret-payload-{idx:03}").into_bytes();
-        let cipher = if idx % 2 == 0 {
+        let cipher = if idx.is_multiple_of(2) {
             &cipher_old_1
         } else {
             &cipher_old_2

@@ -30,7 +30,69 @@ impl TypeMapper for PostgresTypeMapper {
         "postgres"
     }
 
+    #[expect(clippy::too_many_lines)]
     fn to_logical(&self, native: &NativeType) -> Result<LogicalType, TypeError> {
+        let trimmed = native.name.trim();
+        if let Some(elem_raw) = trimmed.strip_suffix("[]") {
+            let elem_trimmed = elem_raw.trim();
+            if elem_trimmed.is_empty() {
+                return Err(TypeError::InvalidNativeType {
+                    source_kind: self.kind(),
+                    native_type: native.name.clone(),
+                    reason: "array type must specify an element type",
+                });
+            }
+            if elem_trimmed.ends_with("[]")
+                || elem_trimmed.contains("[]")
+                || elem_trimmed.starts_with('_')
+            {
+                return Err(TypeError::Unsupported {
+                    source_kind: self.kind(),
+                    native_type: native.name.clone(),
+                    reason: "multidimensional PostgreSQL arrays are not supported; only 1D arrays are supported",
+                });
+            }
+            let mut elem_native = native.clone();
+            elem_trimmed.clone_into(&mut elem_native.name);
+            let elem = self.to_logical(&elem_native)?;
+            if matches!(elem, LogicalType::List(_)) {
+                return Err(TypeError::Unsupported {
+                    source_kind: self.kind(),
+                    native_type: native.name.clone(),
+                    reason: "multidimensional PostgreSQL arrays are not supported; only 1D arrays are supported",
+                });
+            }
+            return LogicalType::list(elem);
+        }
+
+        if let Some(elem_raw) = trimmed.strip_prefix('_') {
+            if elem_raw.is_empty() {
+                return Err(TypeError::Unsupported {
+                    source_kind: self.kind(),
+                    native_type: native.name.clone(),
+                    reason: "unrecognized or unsupported PostgreSQL type",
+                });
+            }
+            if elem_raw.starts_with('_') || elem_raw.contains("[]") {
+                return Err(TypeError::Unsupported {
+                    source_kind: self.kind(),
+                    native_type: native.name.clone(),
+                    reason: "multidimensional PostgreSQL arrays are not supported; only 1D arrays are supported",
+                });
+            }
+            let mut elem_native = native.clone();
+            elem_raw.clone_into(&mut elem_native.name);
+            let elem = self.to_logical(&elem_native)?;
+            if matches!(elem, LogicalType::List(_)) {
+                return Err(TypeError::Unsupported {
+                    source_kind: self.kind(),
+                    native_type: native.name.clone(),
+                    reason: "multidimensional PostgreSQL arrays are not supported; only 1D arrays are supported",
+                });
+            }
+            return LogicalType::list(elem);
+        }
+
         let parsed = parse_type_name(self.kind(), &native.name)?;
 
         match parsed.base.as_str() {
@@ -100,13 +162,6 @@ impl TypeMapper for PostgresTypeMapper {
                 native_type: native.name.clone(),
                 reason: "PostgreSQL network and locale-dependent money types are not supported",
             }),
-            other if other.ends_with("[]") || other.starts_with('_') => {
-                Err(TypeError::Unsupported {
-                    source_kind: self.kind(),
-                    native_type: native.name.clone(),
-                    reason: "PostgreSQL array types are not supported in LogicalType",
-                })
-            }
             _ => Err(TypeError::Unsupported {
                 source_kind: self.kind(),
                 native_type: native.name.clone(),
@@ -350,6 +405,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[expect(clippy::too_many_lines)]
     fn canonical_postgres_types_map_cleanly() {
         let m = PostgresTypeMapper;
         assert_eq!(m.kind(), "postgres");
@@ -438,6 +494,45 @@ mod tests {
             (NativeType::new("JSONB"), LogicalType::Utf8),
             (NativeType::new("xml"), LogicalType::Utf8),
             (NativeType::new("XML"), LogicalType::Utf8),
+            (
+                NativeType::new("text[]"),
+                LogicalType::List(Box::new(LogicalType::Utf8)),
+            ),
+            (
+                NativeType::new("_text"),
+                LogicalType::List(Box::new(LogicalType::Utf8)),
+            ),
+            (
+                NativeType::new("varchar(64)[]"),
+                LogicalType::List(Box::new(LogicalType::Utf8)),
+            ),
+            (
+                NativeType::new("jsonb[]"),
+                LogicalType::List(Box::new(LogicalType::Utf8)),
+            ),
+            (
+                NativeType::new("_jsonb"),
+                LogicalType::List(Box::new(LogicalType::Utf8)),
+            ),
+            (
+                NativeType::new("int4[]"),
+                LogicalType::List(Box::new(LogicalType::Int32)),
+            ),
+            (
+                NativeType::new("_int4"),
+                LogicalType::List(Box::new(LogicalType::Int32)),
+            ),
+            (
+                NativeType::new("uuid[]"),
+                LogicalType::List(Box::new(LogicalType::Uuid)),
+            ),
+            (
+                NativeType::new("numeric(10, 2)[]"),
+                LogicalType::List(Box::new(LogicalType::Decimal {
+                    precision: 10,
+                    scale: 2,
+                })),
+            ),
         ];
 
         for (native, expected) in cases {
@@ -454,8 +549,11 @@ mod tests {
             NativeType::new("inet"),
             NativeType::new("interval"),
             NativeType::new("timetz"),
-            NativeType::new("int4[]"),
-            NativeType::new("_int4"),
+            NativeType::new("text[][]"),
+            NativeType::new("int4[][][]"),
+            NativeType::new("_text[]"),
+            NativeType::new("inet[]"),
+            NativeType::new("_inet"),
             NativeType::new("unknown_pg_type"),
         ] {
             let err = m.to_logical(&bad).expect_err("must reject unsupported");

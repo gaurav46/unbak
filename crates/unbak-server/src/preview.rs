@@ -23,9 +23,9 @@ use unbak_deid::{
     character_scramble_array, civil_from_days, constant_array, continuous_arrays_partitioned,
     custom_categorical_array, date_shift_array, days_from_civil, evaluate_template_row,
     event_timestamps_sequence_arrays, fake_array_with_options, generalize_array, geo_pair_arrays,
-    mask_csv_array, mask_semi_structured_array, noise_array, null_array, random_number_array,
-    random_timestamp_array, redact_array, regex_mask_array, sequential_integer_array,
-    tokenize_array,
+    mask_csv_array, mask_semi_structured_array, noise_array, null_array, random_boolean_array,
+    random_number_array, random_timestamp_array, redact_array, regex_mask_array,
+    sequential_integer_array, tokenize_array,
 };
 use unbak_keys::derive_hybrid_kek;
 use unbak_policy::{
@@ -3670,6 +3670,7 @@ fn effective_key_name_for_parts(
         | ColumnAction::Categorical
         | ColumnAction::CustomCategorical
         | ColumnAction::RandomNumber
+        | ColumnAction::RandomBoolean
         | ColumnAction::RandomTimestamp
         | ColumnAction::Continuous
         | ColumnAction::EventTimestamps
@@ -3726,6 +3727,8 @@ fn infer_fake_kind(column: &str) -> FakeKind {
         FakeKind::Mrn
     } else if lower.contains("ssn") || lower.contains("social_security") {
         FakeKind::Ssn
+    } else if lower.contains("social_insurance") || has_column_token(&lower, "sin") {
+        FakeKind::Sin
     } else if lower.contains("credit_card")
         || lower.contains("card_number")
         || lower.contains("card_num")
@@ -3733,6 +3736,8 @@ fn infer_fake_kind(column: &str) -> FakeKind {
         || lower.contains("cc_number")
     {
         FakeKind::CreditCard
+    } else if lower.contains("iban") {
+        FakeKind::Iban
     } else if lower == "ip"
         || lower.contains("ip_addr")
         || lower.contains("ip_address")
@@ -3986,6 +3991,17 @@ fn to_policy_scalar_rule(
                 consistent_with: if consistent { consistent_with } else { None },
             }
         }
+        ColumnAction::RandomBoolean => {
+            let consistent = params.and_then(|p| p.consistent).unwrap_or(false);
+            let default_pct = FiniteF64::new(50.0).unwrap_or_else(|| unreachable!());
+            ColumnRule::RandomBoolean {
+                percent_true: params.and_then(|p| p.percent_true).unwrap_or(default_pct),
+                consistent,
+                key_ref: consistent.then_some(key_ref),
+                preserve_nulls: params.and_then(|p| p.preserve_nulls).unwrap_or(true),
+                consistent_with: if consistent { consistent_with } else { None },
+            }
+        }
         ColumnAction::RandomTimestamp => {
             let consistent = params.and_then(|p| p.consistent).unwrap_or(false);
             ColumnRule::RandomTimestamp {
@@ -4127,7 +4143,8 @@ fn to_policy_scalar_rule(
         | ColumnAction::XmlMask
         | ColumnAction::HtmlMask
         | ColumnAction::CsvMask
-        | ColumnAction::RegexMask => ColumnRule::Null,
+        | ColumnAction::RegexMask
+        | ColumnAction::ArrayMap => ColumnRule::Null,
     }
 }
 
@@ -4321,6 +4338,39 @@ fn to_policy_rule_from_parts(
                 .and_then(|p| p.on_no_match)
                 .unwrap_or(NoMatchFallback::Null),
         },
+        ColumnAction::ArrayMap => {
+            let elem_logical = match logical_type {
+                LogicalType::List(inner) => inner.as_ref(),
+                other => other,
+            };
+            let element_rule =
+                params
+                    .and_then(|p| p.element_rule.as_deref())
+                    .map_or(ColumnRule::Null, |sub| {
+                        let sub_key = sub
+                            .key_name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        to_policy_rule_from_parts(
+                            sub.action,
+                            sub.transform_params.as_deref(),
+                            column,
+                            elem_logical,
+                            entity_type,
+                            sub_key,
+                        )
+                    });
+            ColumnRule::ArrayMap {
+                element_rule: Box::new(element_rule),
+                preserve_null_elements: params
+                    .and_then(|p| p.preserve_null_elements)
+                    .unwrap_or(true),
+                on_element_error: params
+                    .and_then(|p| p.on_element_error)
+                    .unwrap_or(ParseErrorFallback::Null),
+            }
+        }
         scalar => to_policy_scalar_rule(scalar, params, column, logical_type, entity_type, key_ref),
     }
 }
@@ -5346,6 +5396,32 @@ fn apply_preview_transform_with_entity_keys(
                 }
             }
         }
+        ColumnRule::RandomBoolean {
+            percent_true,
+            consistent: _,
+            key_ref,
+            preserve_nulls,
+            ..
+        } => {
+            let key =
+                derive_optional_preview_key(policy_id, table_ref, column, key_ref.as_deref())?;
+            let arr = build_typed_array_best_effort(inputs, logical_type);
+            match random_boolean_array(
+                column,
+                arr.as_ref(),
+                *percent_true,
+                *preserve_nulls,
+                entity_type,
+                key.as_ref(),
+                None,
+            ) {
+                Ok(out) => Ok(pair_inputs_and_outputs(inputs, out.as_ref())),
+                Err(err) => {
+                    warnings.push(format!("preview random_boolean failed: {err}"));
+                    Ok(pair_inputs_with_null_outputs(inputs))
+                }
+            }
+        }
         ColumnRule::RandomTimestamp {
             start_timestamp,
             end_timestamp,
@@ -5448,6 +5524,207 @@ fn apply_preview_transform_with_entity_keys(
                     Ok(pair_inputs_with_null_outputs(inputs))
                 }
             }
+        }
+        ColumnRule::ArrayMap {
+            element_rule,
+            preserve_null_elements,
+            on_element_error,
+        } => {
+            let inner_type = match logical_type {
+                LogicalType::List(inner) => inner.as_ref(),
+                other => other,
+            };
+            let mut flat_inputs: Vec<String> = Vec::new();
+            let mut flat_entity_keys: Vec<Option<Sensitive<String>>> = Vec::new();
+            let mut row_slots: Vec<Option<Vec<Option<usize>>>> = Vec::with_capacity(inputs.len());
+
+            for (row_idx, input) in inputs.iter().enumerate() {
+                match serde_json::from_str::<serde_json::Value>(input) {
+                    Ok(serde_json::Value::Array(elems)) => {
+                        let mut slots = Vec::with_capacity(elems.len());
+                        let row_entity_key = entity_keys.get(row_idx).and_then(|opt| opt.as_ref());
+                        let clone_key =
+                            || row_entity_key.map(|s| Sensitive::new(s.expose_secret().clone()));
+                        for elem in elems {
+                            match elem {
+                                serde_json::Value::Null => {
+                                    if !*preserve_null_elements
+                                        && matches!(
+                                            element_rule.as_ref(),
+                                            ColumnRule::Constant { .. }
+                                        )
+                                    {
+                                        let idx = flat_inputs.len();
+                                        flat_inputs.push(String::new());
+                                        flat_entity_keys.push(clone_key());
+                                        slots.push(Some(idx));
+                                    } else {
+                                        slots.push(None);
+                                    }
+                                }
+                                serde_json::Value::String(s) => {
+                                    let idx = flat_inputs.len();
+                                    flat_inputs.push(s);
+                                    flat_entity_keys.push(clone_key());
+                                    slots.push(Some(idx));
+                                }
+                                other => {
+                                    let idx = flat_inputs.len();
+                                    flat_inputs.push(other.to_string());
+                                    flat_entity_keys.push(clone_key());
+                                    slots.push(Some(idx));
+                                }
+                            }
+                        }
+                        row_slots.push(Some(slots));
+                    }
+                    _ => {
+                        warnings.push(format!(
+                            "array_map expects JSON array preview inputs for `{column}`"
+                        ));
+                        row_slots.push(None);
+                    }
+                }
+            }
+
+            let flat_outputs = if flat_inputs.is_empty() {
+                Vec::new()
+            } else {
+                let mut batch_warnings = Vec::new();
+                let batch_res = apply_preview_transform_with_entity_keys(
+                    policy_id,
+                    table_ref,
+                    column,
+                    inner_type,
+                    entity_type,
+                    element_rule.as_ref(),
+                    effective_key_name,
+                    &flat_inputs,
+                    &flat_entity_keys,
+                    &mut batch_warnings,
+                    None,
+                );
+                match batch_res {
+                    Ok(outputs) if batch_warnings.is_empty() => outputs,
+                    _ => {
+                        // Re-evaluate element-by-element so `on_element_error` applies only to
+                        // failing elements and never leaks raw values for other elements.
+                        let mut per_elem_outputs = Vec::with_capacity(flat_inputs.len());
+                        for idx in 0..flat_inputs.len() {
+                            let single_in = std::slice::from_ref(&flat_inputs[idx]);
+                            let single_key = std::slice::from_ref(&flat_entity_keys[idx]);
+                            let mut elem_warnings = Vec::new();
+                            let elem_res = apply_preview_transform_with_entity_keys(
+                                policy_id,
+                                table_ref,
+                                column,
+                                inner_type,
+                                entity_type,
+                                element_rule.as_ref(),
+                                effective_key_name,
+                                single_in,
+                                single_key,
+                                &mut elem_warnings,
+                                None,
+                            );
+                            match elem_res {
+                                Ok(mut pairs) if elem_warnings.is_empty() => {
+                                    if let Some(pair) = pairs.pop() {
+                                        per_elem_outputs.push(pair);
+                                    } else {
+                                        per_elem_outputs.push(PreviewSamplePair {
+                                            input: flat_inputs[idx].clone(),
+                                            output: None,
+                                        });
+                                    }
+                                }
+                                Ok(_) | Err(_) => match on_element_error {
+                                    unbak_policy::ParseErrorFallback::FailRun => {
+                                        warnings.extend(elem_warnings);
+                                        warnings.push(format!(
+                                            "array_map element error at element {idx} triggered `on_element_error: fail_run`"
+                                        ));
+                                        return Ok(pair_inputs_with_null_outputs(inputs));
+                                    }
+                                    unbak_policy::ParseErrorFallback::Null => {
+                                        per_elem_outputs.push(PreviewSamplePair {
+                                            input: flat_inputs[idx].clone(),
+                                            output: None,
+                                        });
+                                    }
+                                    unbak_policy::ParseErrorFallback::Keep => {
+                                        per_elem_outputs.push(PreviewSamplePair {
+                                            input: flat_inputs[idx].clone(),
+                                            output: Some(flat_inputs[idx].clone()),
+                                        });
+                                    }
+                                    unbak_policy::ParseErrorFallback::Redact => {
+                                        per_elem_outputs.push(PreviewSamplePair {
+                                            input: flat_inputs[idx].clone(),
+                                            output: Some(unbak_deid::redact_str(
+                                                &flat_inputs[idx],
+                                                '*',
+                                                0,
+                                            )),
+                                        });
+                                    }
+                                },
+                            }
+                        }
+                        per_elem_outputs
+                    }
+                }
+            };
+
+            let mut pairs = Vec::with_capacity(inputs.len());
+            for (input, slots_opt) in inputs.iter().zip(row_slots) {
+                let output = match slots_opt {
+                    None => None,
+                    Some(slots) => {
+                        let mut out_elems = Vec::with_capacity(slots.len());
+                        for slot in slots {
+                            match slot {
+                                None => out_elems.push(serde_json::Value::Null),
+                                Some(idx) => {
+                                    let val = flat_outputs.get(idx).and_then(|p| p.output.clone());
+                                    match val {
+                                        None => out_elems.push(serde_json::Value::Null),
+                                        Some(s) => {
+                                            let json_val = match inner_type {
+                                                LogicalType::Boolean => match s.as_str() {
+                                                    "true" => serde_json::Value::Bool(true),
+                                                    "false" => serde_json::Value::Bool(false),
+                                                    _ => serde_json::Value::String(s),
+                                                },
+                                                LogicalType::Int16
+                                                | LogicalType::Int32
+                                                | LogicalType::Int64 => s
+                                                    .parse::<i64>()
+                                                    .map(serde_json::Value::from)
+                                                    .unwrap_or(serde_json::Value::String(s)),
+                                                LogicalType::Float32 | LogicalType::Float64 => s
+                                                    .parse::<f64>()
+                                                    .ok()
+                                                    .and_then(serde_json::Number::from_f64)
+                                                    .map(serde_json::Value::Number)
+                                                    .unwrap_or(serde_json::Value::String(s)),
+                                                _ => serde_json::Value::String(s),
+                                            };
+                                            out_elems.push(json_val);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        serde_json::to_string(&serde_json::Value::Array(out_elems)).ok()
+                    }
+                };
+                pairs.push(PreviewSamplePair {
+                    input: input.clone(),
+                    output,
+                });
+            }
+            Ok(pairs)
         }
     }
 }
@@ -5715,6 +5992,63 @@ fn build_typed_array_best_effort(inputs: &[String], logical_type: &LogicalType) 
         | LogicalType::TimestampMicrosecond
         | LogicalType::TimestampNanosecond => build_temporal_array(inputs, logical_type)
             .unwrap_or_else(|| Arc::new(StringArray::from(inputs.to_vec()))),
+        LogicalType::List(elem_type) => {
+            let mut offsets: Vec<i32> = Vec::with_capacity(inputs.len() + 1);
+            let mut flat_strings: Vec<Option<String>> = Vec::new();
+            offsets.push(0);
+            for raw in inputs {
+                if let Ok(serde_json::Value::Array(items)) =
+                    serde_json::from_str::<serde_json::Value>(raw)
+                {
+                    for item in items {
+                        match item {
+                            serde_json::Value::Null => flat_strings.push(None),
+                            serde_json::Value::String(s) => flat_strings.push(Some(s)),
+                            other => flat_strings.push(Some(other.to_string())),
+                        }
+                    }
+                } else {
+                    flat_strings.push(Some(raw.clone()));
+                }
+                offsets.push(i32::try_from(flat_strings.len()).unwrap_or(i32::MAX));
+            }
+            let non_null_strings: Vec<String> = flat_strings
+                .iter()
+                .map(|opt| opt.clone().unwrap_or_default())
+                .collect();
+            let raw_child = if flat_strings.is_empty() {
+                let dt = elem_type.to_arrow_type().unwrap_or(DataType::Utf8);
+                arrow_array::new_empty_array(&dt)
+            } else {
+                build_typed_array_best_effort(&non_null_strings, elem_type)
+            };
+            let child_array: ArrayRef = if flat_strings.iter().any(Option::is_none) {
+                let validity: Vec<bool> = flat_strings.iter().map(Option::is_some).collect();
+                let null_buf = arrow_buffer::NullBuffer::from(validity);
+                match raw_child
+                    .into_data()
+                    .into_builder()
+                    .nulls(Some(null_buf))
+                    .build()
+                {
+                    Ok(data) => arrow_array::make_array(data),
+                    Err(_) => Arc::new(StringArray::from(flat_strings)),
+                }
+            } else {
+                raw_child
+            };
+            let item_field = Arc::new(
+                elem_type
+                    .to_arrow_field("item", true)
+                    .unwrap_or_else(|_| arrow_schema::Field::new("item", DataType::Utf8, true)),
+            );
+            let offset_buf =
+                arrow_buffer::OffsetBuffer::new(arrow_buffer::ScalarBuffer::from(offsets));
+            match arrow_array::ListArray::try_new(item_field, offset_buf, child_array, None) {
+                Ok(list_arr) => Arc::new(list_arr),
+                Err(_) => Arc::new(StringArray::from(inputs.to_vec())),
+            }
+        }
         _ => Arc::new(StringArray::from(inputs.to_vec())),
     }
 }
@@ -5913,16 +6247,33 @@ fn format_array_value(array: &dyn Array, index: usize) -> Option<String> {
                 let (y, m, d) = civil_from_days(days);
                 format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{s:02}Z")
             }),
+        DataType::List(_) => array
+            .as_any()
+            .downcast_ref::<arrow_array::ListArray>()
+            .and_then(|list| {
+                let values = list.values();
+                // Enforce 1D-only list depth (no recursive formatting for nested lists).
+                if matches!(values.data_type(), DataType::List(_)) {
+                    return None;
+                }
+                let offsets = list.offsets();
+                let start = usize::try_from(offsets[index]).ok()?;
+                let end = usize::try_from(offsets[index + 1]).ok()?;
+                let mut items = Vec::with_capacity(end.saturating_sub(start));
+                for j in start..end {
+                    match format_array_value(values.as_ref(), j) {
+                        Some(v) => items.push(serde_json::Value::String(v)),
+                        None => items.push(serde_json::Value::Null),
+                    }
+                }
+                serde_json::to_string(&items).ok()
+            }),
         _ => None,
     }
 }
 
-/// Parse a catalog `logical_type` string into a canonical [`LogicalType`].
-///
-/// Unknown or `"unsupported"` type strings fall back to [`LogicalType::Utf8`] with a warning.
-pub fn parse_logical_type(raw: &str) -> (LogicalType, Option<String>) {
-    let trimmed = raw.trim().to_ascii_lowercase();
-    match trimmed.as_str() {
+fn parse_scalar_logical_type(trimmed: &str, raw: &str) -> (LogicalType, Option<String>) {
+    match trimmed {
         "boolean" | "bool" => (LogicalType::Boolean, None),
         "int8" => (LogicalType::Int8, None),
         "int16" => (LogicalType::Int16, None),
@@ -5970,6 +6321,41 @@ pub fn parse_logical_type(raw: &str) -> (LogicalType, Option<String>) {
             )),
         ),
     }
+}
+
+/// Parse a catalog `logical_type` string into a canonical [`LogicalType`].
+///
+/// Enforces 1D-only lists (`unbak_types::MAX_LIST_DEPTH == 1`) without recursion. Unknown,
+/// nested-list, or `"unsupported"` type strings fall back to [`LogicalType::Utf8`] with a warning.
+pub fn parse_logical_type(raw: &str) -> (LogicalType, Option<String>) {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if (trimmed.starts_with("list<") && trimmed.ends_with('>')) || trimmed.ends_with("[]") {
+        let inner_raw = if let Some(stripped) = trimmed.strip_suffix("[]") {
+            stripped.trim()
+        } else {
+            trimmed["list<".len()..trimmed.len() - 1].trim()
+        };
+        if (inner_raw.starts_with("list<") && inner_raw.ends_with('>')) || inner_raw.ends_with("[]")
+        {
+            return (
+                LogicalType::Utf8,
+                Some(format!(
+                    "Unsupported nested list type `{raw}`; previewing as utf8"
+                )),
+            );
+        }
+        let (inner_ty, inner_warn) = parse_scalar_logical_type(inner_raw, raw);
+        return match LogicalType::list(inner_ty) {
+            Ok(list_ty) => (list_ty, inner_warn),
+            Err(_) => (
+                LogicalType::Utf8,
+                Some(format!(
+                    "Unsupported nested list type `{raw}`; previewing as utf8"
+                )),
+            ),
+        };
+    }
+    parse_scalar_logical_type(trimmed.as_str(), raw)
 }
 
 fn synthesize_json_preview_samples() -> Vec<String> {
@@ -6104,6 +6490,30 @@ pub fn synthesize_preview_samples(
                 "00000000-0000-4000-8000-000000000103".to_owned(),
                 "00000000-0000-4000-8000-000000000104".to_owned(),
                 "00000000-0000-4000-8000-000000000105".to_owned(),
+            ];
+        }
+        LogicalType::List(elem_type) => {
+            if matches!(
+                elem_type.as_ref(),
+                LogicalType::Int8 | LogicalType::Int16 | LogicalType::Int32 | LogicalType::Int64
+            ) {
+                return vec![
+                    "[101, 204, null]".to_owned(),
+                    "[305]".to_owned(),
+                    "[]".to_owned(),
+                ];
+            }
+            if lower.contains("json") || lower.contains("payload") || lower.contains("note") {
+                return vec![
+                    r#"["{\"mrn\":\"MRN-4821\",\"tag\":\"intake\"}", null]"#.to_owned(),
+                    r#"["{\"mrn\":\"MRN-1094\",\"tag\":\"followup\"}"]"#.to_owned(),
+                    "[]".to_owned(),
+                ];
+            }
+            return vec![
+                r#"["alex.rivera@synthetic.invalid", "vip-care", null]"#.to_owned(),
+                r#"["jordan.patel@synthetic.invalid", "follow-up"]"#.to_owned(),
+                "[]".to_owned(),
             ];
         }
         _ => {}
@@ -6307,6 +6717,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 }],
                 rows: Vec::new(),
             },
@@ -6418,6 +6829,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     }],
                     rows: Vec::new(),
                 },
@@ -6484,6 +6896,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 }],
                 rows: Vec::new(),
             },
@@ -6536,6 +6949,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 }],
                 rows: Vec::new(),
             },
@@ -6574,6 +6988,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 }],
                 rows: Vec::new(),
             },
@@ -6630,6 +7045,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     }],
                     rows: Vec::new(),
                 },
@@ -6692,6 +7108,7 @@ mod tests {
             preset_id: None,
             comment: None,
             fk_override: false,
+            locked_for_children: false,
         };
 
         // Too many columns (> MAX_PREVIEW_COLUMNS).
@@ -6810,6 +7227,7 @@ mod tests {
             preset_id: None,
             comment: None,
             fk_override: false,
+            locked_for_children: false,
         };
 
         let req = PolicyPreviewRequest {
@@ -6918,6 +7336,7 @@ mod tests {
                         on_parse_error: Some(ParseErrorFallback::Null),
                         ..Default::default()
                     }),
+                    locked_for_children: false,
                 }],
                 rows: Vec::new(),
             },
@@ -6981,6 +7400,7 @@ mod tests {
                         on_parse_error: Some(ParseErrorFallback::Null),
                         ..Default::default()
                     }),
+                    locked_for_children: false,
                 }],
                 rows: Vec::new(),
             },
@@ -7051,6 +7471,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 }],
                 rows: Vec::new(),
             },
@@ -7107,6 +7528,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 }],
                 rows: Vec::new(),
             },
@@ -7160,6 +7582,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                     PolicyColumnRule {
                         column: "zip_code".to_owned(),
@@ -7172,6 +7595,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                 ],
                 rows: vec![PolicyRowRule {
@@ -7345,6 +7769,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 },
                 PolicyColumnRule {
                     column: "first_name".to_owned(),
@@ -7361,6 +7786,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 },
                 PolicyColumnRule {
                     column: "last_name".to_owned(),
@@ -7377,6 +7803,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 },
                 PolicyColumnRule {
                     column: "state".to_owned(),
@@ -7389,6 +7816,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 },
             ],
             rows: vec![
@@ -7507,6 +7935,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 }],
                 rows: Vec::new(),
             },
@@ -7576,6 +8005,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 }],
                 rows: Vec::new(),
             },
@@ -7657,6 +8087,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 }],
                 rows: Vec::new(),
             },
@@ -7756,6 +8187,7 @@ mod tests {
                 preset_id: None,
                 comment: None,
                 fk_override: false,
+                locked_for_children: false,
             });
         }
 
@@ -7880,6 +8312,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                     PolicyColumnRule {
                         column: "unclassified_col".to_owned(),
@@ -7892,6 +8325,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                     PolicyColumnRule {
                         column: "zip_code".to_owned(),
@@ -7904,6 +8338,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                 ],
                 rows: Vec::new(),
@@ -7964,6 +8399,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                     PolicyColumnRule {
                         column: "zip_code".to_owned(),
@@ -7976,6 +8412,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                 ],
                 rows: vec![
@@ -8120,6 +8557,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 },
                 PolicyColumnRule {
                     column: "zip_code".to_owned(),
@@ -8132,6 +8570,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 },
             ],
             rows: vec![PolicyRowRule {
@@ -8217,6 +8656,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                     PolicyColumnRule {
                         column: "zip_code".to_owned(),
@@ -8229,6 +8669,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                 ],
                 rows: Vec::new(),
@@ -8341,6 +8782,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 }],
                 rows: Vec::new(),
             },
@@ -8387,6 +8829,7 @@ mod tests {
             preset_id: None,
             comment: None,
             fk_override: false,
+            locked_for_children: false,
         };
 
         // Row rule 0: override with no key_name emits conditional override fallback warning
@@ -8551,6 +8994,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                     PolicyColumnRule {
                         column: "last_name".to_owned(),
@@ -8567,6 +9011,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                     PolicyColumnRule {
                         column: "middle_name".to_owned(),
@@ -8583,6 +9028,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                 ],
                 rows: Vec::new(),
@@ -8658,6 +9104,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                     PolicyColumnRule {
                         column: "last_name".to_owned(),
@@ -8674,6 +9121,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                 ],
                 rows: Vec::new(),
@@ -8738,6 +9186,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                     PolicyColumnRule {
                         column: "unused_rule_col".to_owned(),
@@ -8750,6 +9199,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                 ],
                 rows: vec![
@@ -8855,6 +9305,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                     PolicyColumnRule {
                         column: "custom_note".to_owned(),
@@ -8867,6 +9318,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                     PolicyColumnRule {
                         column: "unflagged_note".to_owned(),
@@ -8879,6 +9331,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                     PolicyColumnRule {
                         column: "api_credential".to_owned(),
@@ -8891,6 +9344,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                     PolicyColumnRule {
                         column: "clinical_note".to_owned(),
@@ -8903,6 +9357,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                 ],
                 rows: Vec::new(),
@@ -9032,6 +9487,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                     PolicyColumnRule {
                         column: "status_code".to_owned(),
@@ -9048,6 +9504,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                 ],
                 rows: Vec::new(),
@@ -9159,6 +9616,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     }],
                     rows: Vec::new(),
                 },
@@ -9188,8 +9646,15 @@ mod tests {
         assert_eq!(infer_fake_kind("ssn"), FakeKind::Ssn);
         assert_eq!(infer_fake_kind("patient_ssn"), FakeKind::Ssn);
         assert_eq!(infer_fake_kind("social_security_number"), FakeKind::Ssn);
+        assert_eq!(infer_fake_kind("sin"), FakeKind::Sin);
+        assert_eq!(infer_fake_kind("employee_sin"), FakeKind::Sin);
+        assert_eq!(infer_fake_kind("sin_number"), FakeKind::Sin);
+        assert_eq!(infer_fake_kind("social_insurance_number"), FakeKind::Sin);
         assert_eq!(infer_fake_kind("credit_card"), FakeKind::CreditCard);
         assert_eq!(infer_fake_kind("card_number"), FakeKind::CreditCard);
+        assert_eq!(infer_fake_kind("iban"), FakeKind::Iban);
+        assert_eq!(infer_fake_kind("customer_iban"), FakeKind::Iban);
+        assert_eq!(infer_fake_kind("bank_iban"), FakeKind::Iban);
         assert_eq!(infer_fake_kind("ip_addr"), FakeKind::IpAddress);
         assert_eq!(infer_fake_kind("ip_address"), FakeKind::IpAddress);
         assert_eq!(infer_fake_kind("ipv4"), FakeKind::IpAddress);
@@ -9220,6 +9685,9 @@ mod tests {
         assert_eq!(infer_fake_kind("curly"), FakeKind::FullName);
         assert_eq!(infer_fake_kind("security"), FakeKind::FullName);
         assert_eq!(infer_fake_kind("pharmacy"), FakeKind::FullName);
+        assert_eq!(infer_fake_kind("business"), FakeKind::FullName);
+        assert_eq!(infer_fake_kind("single"), FakeKind::FullName);
+        assert_eq!(infer_fake_kind("using"), FakeKind::FullName);
         assert_eq!(infer_fake_kind("company"), FakeKind::Company);
         assert_eq!(infer_fake_kind("street_address"), FakeKind::Address);
     }
@@ -9244,6 +9712,7 @@ mod tests {
                 preset_id: None,
                 comment: None,
                 fk_override: false,
+                locked_for_children: false,
             }],
             rows: Vec::new(),
         };
@@ -9318,6 +9787,7 @@ mod tests {
                 preset_id: None,
                 comment: None,
                 fk_override: false,
+                locked_for_children: false,
             })
             .collect();
         let wide_req = PolicyPreviewRequest {
@@ -9377,6 +9847,7 @@ mod tests {
                 preset_id: None,
                 comment: None,
                 fk_override: false,
+                locked_for_children: false,
             }],
             rows: Vec::new(),
         };
@@ -9426,14 +9897,15 @@ mod tests {
             shared,
         ));
 
-        let table_rule = PolicyTableRule {
-            mode: crate::models::TableMode::DeIdentify,
-            incremental: None,
-            schema_name: "dbo".to_owned(),
-            table_name: "Employees".to_owned(),
-            entity_type: Some("patient".to_owned()),
-            entity_key_column: None,
-            columns: vec![
+        let table_rule =
+            PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
+                schema_name: "dbo".to_owned(),
+                table_name: "Employees".to_owned(),
+                entity_type: Some("patient".to_owned()),
+                entity_key_column: None,
+                columns: vec![
                 PolicyColumnRule {
                     column: "work_email".to_owned(),
                     output_name: None,
@@ -9454,7 +9926,7 @@ mod tests {
                     comment: None,
 
                     fk_override: false,
-                },
+                 locked_for_children: false, },
                 PolicyColumnRule {
                     column: "first_name".to_owned(),
                     output_name: None,
@@ -9470,7 +9942,7 @@ mod tests {
                     comment: None,
 
                     fk_override: false,
-                },
+                 locked_for_children: false, },
                 PolicyColumnRule {
                     column: "last_name".to_owned(),
                     output_name: None,
@@ -9486,10 +9958,10 @@ mod tests {
                     comment: None,
 
                     fk_override: false,
-                },
+                 locked_for_children: false, },
             ],
-            rows: Vec::new(),
-        };
+                rows: Vec::new(),
+            };
 
         // Preview ONLY `work_email` (which appears before `first_name` and `last_name`).
         let req = PolicyPreviewRequest {
@@ -9688,6 +10160,156 @@ mod tests {
     }
 
     #[test]
+    fn preview_random_boolean_stateless() {
+        use crate::models::TableMode;
+
+        let policy_id = Uuid::new_v4();
+        let table_rule = PolicyTableRule {
+            schema_name: "public".to_owned(),
+            table_name: "patients".to_owned(),
+            mode: TableMode::DeIdentify,
+            incremental: None,
+            entity_type: None,
+            entity_key_column: None,
+            columns: vec![
+                PolicyColumnRule {
+                    column: "is_vip_patient".to_owned(),
+                    output_name: None,
+                    action: ColumnAction::RandomBoolean,
+                    classification: Some(ClassificationLabel::PhiDirect),
+                    key_name: Some("prod-phi-hmac-v2".to_owned()),
+                    entity_type: None,
+                    comment: None,
+                    transform_params: Some(TransformParams {
+                        percent_true: Some(FiniteF64::new(100.0).unwrap()),
+                        consistent: Some(true),
+                        preserve_nulls: Some(true),
+                        ..Default::default()
+                    }),
+                    preset_id: None,
+                    fk_override: false,
+                    locked_for_children: false,
+                },
+                PolicyColumnRule {
+                    column: "is_archived".to_owned(),
+                    output_name: None,
+                    action: ColumnAction::RandomBoolean,
+                    classification: Some(ClassificationLabel::PhiDirect),
+                    key_name: None,
+                    entity_type: None,
+                    comment: None,
+                    transform_params: Some(TransformParams {
+                        percent_true: Some(FiniteF64::new(0.0).unwrap()),
+                        consistent: Some(false),
+                        preserve_nulls: Some(false),
+                        ..Default::default()
+                    }),
+                    preset_id: None,
+                    fk_override: false,
+                    locked_for_children: false,
+                },
+            ],
+            rows: vec![],
+        };
+
+        let mut catalog_columns = BTreeMap::new();
+        for (ordinal, col_name) in ["is_vip_patient", "is_archived"].into_iter().enumerate() {
+            catalog_columns.insert(
+                col_name.to_owned(),
+                CatalogColumnDto {
+                    id: Uuid::new_v4(),
+                    ordinal: u32::try_from(ordinal).unwrap(),
+                    name: col_name.to_owned(),
+                    native_type: "boolean".to_owned(),
+                    logical_type: "boolean".to_owned(),
+                    nullable: true,
+                    is_primary_key: false,
+                    unsupported_reason: None,
+                    classification_label: Some("phi.direct".to_owned()),
+                    description: None,
+                },
+            );
+        }
+
+        let mut column_samples = BTreeMap::new();
+        column_samples.insert(
+            "is_vip_patient".to_owned(),
+            ColumnCachedSamples {
+                source: PreviewSampleSource::Synthetic,
+                values: Sensitive::new(Zeroizing::new(vec![
+                    "true".to_owned(),
+                    "false".to_owned(),
+                    "true".to_owned(),
+                ])),
+            },
+        );
+        column_samples.insert(
+            "is_archived".to_owned(),
+            ColumnCachedSamples {
+                source: PreviewSampleSource::Synthetic,
+                values: Sensitive::new(Zeroizing::new(vec![
+                    "true".to_owned(),
+                    "false".to_owned(),
+                    "true".to_owned(),
+                ])),
+            },
+        );
+
+        let ctx = PolicyPreviewContext {
+            policy_id,
+            environment: PolicyEnvironment::LowerEnv,
+            snapshot_id: None,
+            audit_entry_id: None,
+            catalog_columns,
+            catalog_classifications: BTreeMap::new(),
+            column_samples,
+            table_rows: None,
+        };
+
+        let req = PolicyPreviewRequest {
+            table_rule,
+            column: None,
+            row_rule_index: None,
+            row_filter: None,
+            snapshot_id: None,
+            use_unmasked: false,
+            reason: None,
+        };
+
+        let resp = execute_policy_preview(&req, &ctx).expect("random_boolean preview must succeed");
+
+        let vip = resp
+            .columns
+            .iter()
+            .find(|c| c.column == "is_vip_patient")
+            .unwrap();
+        assert!(
+            vip.warnings.is_empty(),
+            "unexpected warnings: {:?}",
+            vip.warnings
+        );
+        assert_eq!(vip.samples.len(), 3);
+        assert_eq!(vip.samples[0].output.as_deref(), Some("true"));
+        assert_eq!(vip.samples[1].output.as_deref(), Some("true"));
+        assert_eq!(vip.samples[2].output.as_deref(), Some("true"));
+
+        let archived = resp
+            .columns
+            .iter()
+            .find(|c| c.column == "is_archived")
+            .unwrap();
+        assert!(
+            archived.warnings.is_empty(),
+            "unexpected warnings: {:?}",
+            archived.warnings
+        );
+        assert_eq!(archived.samples.len(), 3);
+        assert_eq!(archived.samples[0].output.as_deref(), Some("false"));
+        assert_eq!(archived.samples[1].output.as_deref(), Some("false"));
+        assert_eq!(archived.samples[2].output.as_deref(), Some("false"));
+    }
+
+    #[test]
     fn preview_sequential_integer_and_random_number_stateless() {
         use crate::models::TableMode;
 
@@ -9716,6 +10338,7 @@ mod tests {
                     }),
                     preset_id: None,
                     fk_override: false,
+                    locked_for_children: false,
                 },
                 PolicyColumnRule {
                     column: "risk_score".to_owned(),
@@ -9734,6 +10357,7 @@ mod tests {
                     }),
                     preset_id: None,
                     fk_override: false,
+                    locked_for_children: false,
                 },
             ],
             rows: vec![],
@@ -9899,6 +10523,7 @@ mod tests {
                 }),
                 preset_id: None,
                 fk_override: false,
+                locked_for_children: false,
             }],
             rows: vec![],
         };
@@ -10055,6 +10680,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                     PolicyColumnRule {
                         column: "diagnosis_code".to_owned(),
@@ -10071,6 +10697,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                 ],
                 rows: Vec::new(),
@@ -10229,6 +10856,7 @@ mod tests {
             preset_id: None,
             comment: None,
             fk_override: false,
+            locked_for_children: false,
         };
 
         let req = PolicyPreviewRequest {
@@ -10252,6 +10880,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                     make_col("salary", 30_000.0, 400_000.0),
                     make_col("bonus", 0.0, 100_000.0),
@@ -10453,6 +11082,7 @@ mod tests {
             preset_id: None,
             comment: None,
             fk_override: false,
+            locked_for_children: false,
         };
 
         let req = PolicyPreviewRequest {
@@ -10476,6 +11106,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                     make_stage("admitted_at", 1),
                     make_stage("triage_at", 2),
@@ -10593,6 +11224,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 }],
                 rows: Vec::new(),
             },
@@ -10670,6 +11302,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 }],
                 rows: Vec::new(),
             },
@@ -10733,6 +11366,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                     PolicyColumnRule {
                         column: "home_lon".to_owned(),
@@ -10753,6 +11387,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                 ],
                 rows: Vec::new(),
@@ -10861,6 +11496,7 @@ mod tests {
             preset_id: None,
             comment: None,
             fk_override: false,
+            locked_for_children: false,
         }];
         for c in 0..num_cols {
             let name = format!("metric_{c}");
@@ -10895,6 +11531,7 @@ mod tests {
                 preset_id: None,
                 comment: None,
                 fk_override: false,
+                locked_for_children: false,
             });
         }
         ctx.catalog_columns = catalog;
@@ -11054,6 +11691,7 @@ mod tests {
             preset_id: None,
             comment: None,
             fk_override: false,
+            locked_for_children: false,
         });
 
         let resp = execute_policy_preview(&req, &ctx).expect("isolated preview succeeds");
@@ -11237,6 +11875,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     }],
                     rows: Vec::new(),
                 },
@@ -11278,5 +11917,227 @@ mod tests {
             let out = sample.output.as_deref().expect("output");
             assert!(out.ends_with("@qa.example.test"), "got {out}");
         }
+    }
+
+    #[test]
+    fn array_map_preview_transforms_elements_and_preserves_nulls() {
+        use crate::models::ArrayElementRuleParam;
+
+        let mut ctx = sample_context(PolicyEnvironment::LowerEnv);
+        ctx.catalog_columns.insert(
+            "contact_tags".to_owned(),
+            CatalogColumnDto {
+                id: Uuid::new_v4(),
+                ordinal: 10,
+                name: "contact_tags".to_owned(),
+                native_type: "text[]".to_owned(),
+                logical_type: "list<utf8>".to_owned(),
+                nullable: true,
+                is_primary_key: false,
+                unsupported_reason: None,
+                classification_label: Some("phi.direct".to_owned()),
+                description: None,
+            },
+        );
+        ctx.column_samples.insert(
+            "contact_tags".to_owned(),
+            ColumnCachedSamples {
+                source: PreviewSampleSource::CatalogMasked,
+                values: Sensitive::new(Zeroizing::new(vec![
+                    r#"["Alice-123",null,"Bob-456"]"#.to_owned(),
+                    r#"[]"#.to_owned(),
+                ])),
+            },
+        );
+
+        let req = PolicyPreviewRequest {
+            snapshot_id: None,
+            table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                entity_type: Some("patient".to_owned()),
+                entity_key_column: None,
+                columns: vec![PolicyColumnRule {
+                    column: "contact_tags".to_owned(),
+                    output_name: None,
+                    classification: Some(ClassificationLabel::PhiDirect),
+                    action: ColumnAction::ArrayMap,
+                    entity_type: None,
+                    key_name: None,
+                    transform_params: Some(TransformParams {
+                        element_rule: Some(Box::new(ArrayElementRuleParam {
+                            action: ColumnAction::CharacterScramble,
+                            key_name: None,
+                            transform_params: Some(Box::new(TransformParams {
+                                preserve_case: Some(true),
+                                consistent: Some(true),
+                                ..Default::default()
+                            })),
+                        })),
+                        preserve_null_elements: Some(true),
+                        on_element_error: Some(unbak_policy::ParseErrorFallback::Null),
+                        ..Default::default()
+                    }),
+                    preset_id: None,
+                    comment: None,
+                    fk_override: false,
+                    locked_for_children: false,
+                }],
+                rows: Vec::new(),
+            },
+            column: Some("contact_tags".to_owned()),
+            row_rule_index: None,
+            row_filter: None,
+            use_unmasked: false,
+            reason: None,
+        };
+
+        let col = execute_policy_preview(&req, &ctx)
+            .expect("array_map preview succeeds")
+            .columns
+            .into_iter()
+            .find(|c| c.column == "contact_tags")
+            .expect("contact_tags column");
+        assert_eq!(col.samples.len(), 2);
+
+        let first_out: Vec<Option<String>> =
+            serde_json::from_str(col.samples[0].output.as_deref().expect("first output"))
+                .expect("valid JSON array");
+        assert_eq!(first_out.len(), 3);
+        assert_ne!(first_out[0].as_deref(), Some("Alice-123"));
+        assert_eq!(first_out[1], None);
+        assert_ne!(first_out[2].as_deref(), Some("Bob-456"));
+
+        assert_eq!(col.samples[1].output.as_deref(), Some("[]"));
+    }
+
+    #[test]
+    fn parse_logical_type_rejects_nested_lists_without_recursion() {
+        let (ty1, warn1) = parse_logical_type("list<list<utf8>>");
+        assert_eq!(ty1, LogicalType::Utf8);
+        assert!(warn1.is_some());
+
+        let (ty2, warn2) = parse_logical_type("text[][]");
+        assert_eq!(ty2, LogicalType::Utf8);
+        assert!(warn2.is_some());
+
+        let (ty3, warn3) = parse_logical_type("list<utf8>");
+        assert_eq!(ty3, LogicalType::list(LogicalType::Utf8).unwrap());
+        assert!(warn3.is_none());
+    }
+
+    #[test]
+    fn array_map_preview_honors_on_element_error_per_element() {
+        use crate::models::{ArrayElementRuleParam, PathRuleParam};
+
+        let mut ctx = sample_context(PolicyEnvironment::ProdAnalytics);
+        ctx.catalog_columns.insert(
+            "payloads".to_owned(),
+            CatalogColumnDto {
+                id: Uuid::new_v4(),
+                ordinal: 11,
+                name: "payloads".to_owned(),
+                native_type: "text[]".to_owned(),
+                logical_type: "list<utf8>".to_owned(),
+                nullable: true,
+                is_primary_key: false,
+                unsupported_reason: None,
+                classification_label: Some("phi.direct".to_owned()),
+                description: None,
+            },
+        );
+        ctx.column_samples.insert(
+            "payloads".to_owned(),
+            ColumnCachedSamples {
+                source: PreviewSampleSource::CatalogMasked,
+                values: Sensitive::new(Zeroizing::new(vec![
+                    r#"["{\"mrn\":\"MRN-1001\"}","bad-json"]"#.to_owned(),
+                ])),
+            },
+        );
+
+        let run_with_fallback = |fallback: unbak_policy::ParseErrorFallback| {
+            let req = PolicyPreviewRequest {
+                snapshot_id: None,
+                table_rule: PolicyTableRule {
+                    mode: crate::models::TableMode::DeIdentify,
+                    incremental: None,
+                    schema_name: "dbo".to_owned(),
+                    table_name: "patients".to_owned(),
+                    entity_type: Some("patient".to_owned()),
+                    entity_key_column: None,
+                    columns: vec![PolicyColumnRule {
+                        column: "payloads".to_owned(),
+                        output_name: None,
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        action: ColumnAction::ArrayMap,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: Some(TransformParams {
+                            element_rule: Some(Box::new(ArrayElementRuleParam {
+                                action: ColumnAction::JsonMask,
+                                key_name: None,
+                                transform_params: Some(Box::new(TransformParams {
+                                    path_rules: Some(vec![PathRuleParam {
+                                        path: "$.mrn".to_owned(),
+                                        action: ColumnAction::Redact,
+                                        key_name: None,
+                                        transform_params: Some(Box::new(TransformParams {
+                                            mask_char: Some("*".to_owned()),
+                                            keep_last: Some(0),
+                                            ..Default::default()
+                                        })),
+                                    }]),
+                                    on_parse_error: Some(unbak_policy::ParseErrorFallback::FailRun),
+                                    ..Default::default()
+                                })),
+                            })),
+                            preserve_null_elements: Some(true),
+                            on_element_error: Some(fallback),
+                            ..Default::default()
+                        }),
+                        preset_id: None,
+                        comment: None,
+                        fk_override: false,
+                        locked_for_children: false,
+                    }],
+                    rows: Vec::new(),
+                },
+                column: Some("payloads".to_owned()),
+                row_rule_index: None,
+                row_filter: None,
+                use_unmasked: false,
+                reason: None,
+            };
+            execute_policy_preview(&req, &ctx)
+                .expect("preview succeeds")
+                .columns
+                .into_iter()
+                .find(|c| c.column == "payloads")
+                .expect("payloads col")
+        };
+
+        let keep_col = run_with_fallback(unbak_policy::ParseErrorFallback::Keep);
+        let keep_out: Vec<Option<String>> =
+            serde_json::from_str(keep_col.samples[0].output.as_deref().unwrap()).unwrap();
+        assert!(!keep_out[0].as_deref().unwrap().contains("MRN-1001"));
+        assert_eq!(keep_out[1].as_deref(), Some("bad-json"));
+
+        let redact_col = run_with_fallback(unbak_policy::ParseErrorFallback::Redact);
+        let redact_out: Vec<Option<String>> =
+            serde_json::from_str(redact_col.samples[0].output.as_deref().unwrap()).unwrap();
+        assert!(!redact_out[0].as_deref().unwrap().contains("MRN-1001"));
+        assert_eq!(redact_out[1].as_deref(), Some("***-****"));
+
+        let fail_col = run_with_fallback(unbak_policy::ParseErrorFallback::FailRun);
+        assert!(fail_col.samples[0].output.is_none());
+        assert!(
+            fail_col
+                .warnings
+                .iter()
+                .any(|w| w.contains("on_element_error: fail_run"))
+        );
     }
 }

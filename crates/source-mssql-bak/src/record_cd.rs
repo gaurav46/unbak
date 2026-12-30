@@ -1177,7 +1177,7 @@ mod tests {
     fn pack_cd_nibbles(nibbles: &[u8]) -> Vec<u8> {
         let mut out = vec![0u8; nibbles.len().div_ceil(2)];
         for (i, &n) in nibbles.iter().enumerate() {
-            if i % 2 == 0 {
+            if i.is_multiple_of(2) {
                 out[i / 2] |= n & 0x0f;
             } else {
                 out[i / 2] |= (n & 0x0f) << 4;
@@ -1508,7 +1508,7 @@ mod tests {
         let mut page_longs: Vec<(Vec<u8>, bool)> = Vec::new();
         for (col, nibble) in page_nibbles.iter_mut().enumerate() {
             if col % 8 == 7 {
-                if (col / 8) % 2 == 0 {
+                if (col / 8).is_multiple_of(2) {
                     *nibble = 0xb; // PageSymbol
                     page_longs.push((
                         vec![0x80 | u8::try_from((col / 8) & 0x7f).expect("u8")],
@@ -1572,7 +1572,7 @@ mod tests {
                     CdColumnValue::Short(&(u64::try_from(col).expect("u64")).to_le_bytes())
                 ),
                 _ => {
-                    if (col / 8) % 2 == 0 {
+                    if (col / 8).is_multiple_of(2) {
                         let expected_tok = 0x80 | u8::try_from((col / 8) & 0x7f).expect("u8");
                         assert_eq!(val, CdColumnValue::PageSymbol(&[expected_tok]));
                     } else {

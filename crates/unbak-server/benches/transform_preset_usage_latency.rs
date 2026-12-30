@@ -71,6 +71,7 @@ async fn seed_workspace(dense: bool) -> (Arc<InMemoryStore>, AuthUser, Vec<Uuid>
                 config: json!({}),
                 secret_id: None,
                 ssh_tunnel_secret_id: None,
+                worker_zone: None,
             },
         )
         .await
@@ -85,6 +86,7 @@ async fn seed_workspace(dense: bool) -> (Arc<InMemoryStore>, AuthUser, Vec<Uuid>
                 secret_id: None,
                 ssh_tunnel_secret_id: None,
                 object_store_url: Some("s3://bucket/preset-usage-bench".to_owned()),
+                worker_zone: None,
             },
         )
         .await
@@ -142,7 +144,7 @@ async fn seed_workspace(dense: bool) -> (Arc<InMemoryStore>, AuthUser, Vec<Uuid>
             let mut columns = Vec::with_capacity(COLS_PER_TABLE);
             for c_idx in 0..COLS_PER_TABLE {
                 let attach_preset = uses_preset && (c_idx == 1 || (dense && c_idx == 2));
-                let is_override = attach_preset && (t_idx % 4 == 0);
+                let is_override = attach_preset && t_idx.is_multiple_of(4);
                 columns.push(PolicyColumnRule {
                     column: format!("col_{c_idx:02}"),
                     output_name: None,
@@ -170,6 +172,7 @@ async fn seed_workspace(dense: bool) -> (Arc<InMemoryStore>, AuthUser, Vec<Uuid>
                     preset_id: attach_preset.then_some(assigned_preset),
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 });
             }
 
@@ -219,6 +222,7 @@ async fn seed_workspace(dense: bool) -> (Arc<InMemoryStore>, AuthUser, Vec<Uuid>
                         subsetting: None,
                         virtual_foreign_keys: Vec::new(),
                     },
+                    override_patch: None,
                 },
             )
             .await

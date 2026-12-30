@@ -8,10 +8,12 @@ import { sealSecretForUpdate } from '../lib/secretEnvelope';
 import {
   formatSecretBackendLabel,
   formatSecretPurposeLabel,
+  getSecretBackendMetadata,
   getSecretEditImpactCopy,
   isExternalStorageBackend,
   isServerGeneratedPurpose,
 } from '../lib/secretMetadata';
+import { ExternalSecretRefField } from './ExternalSecretRefField';
 import {
   ActionButton,
   FormErrorSummary,
@@ -21,6 +23,7 @@ import {
   TextInput,
   focusFieldById,
 } from './FormControls';
+import { LiveStatusRegion } from './LiveStatusRegion';
 import { ModalDialog } from './ModalDialog';
 import {
   ConnectionCredentialFields,
@@ -154,6 +157,18 @@ export function EditSecretDialog({
   const purposeLabel = secret ? formatSecretPurposeLabel(secret.purpose) : '';
   const isExternalBackend = secret ? isExternalStorageBackend(secret.storage_backend) : false;
   const isServerGenerated = secret ? isServerGeneratedPurpose(secret.purpose) : false;
+  const nameChanged = Boolean(secret && name.trim() !== secret.name);
+  const externalRefChanged = Boolean(
+    secret && isExternalBackend && externalRef.trim() !== (secret.external_ref ?? ''),
+  );
+  const submitLabel =
+    !secret || isServerGenerated
+      ? 'Save Changes'
+      : isExternalBackend
+        ? nameChanged && !externalRefChanged
+          ? 'Save Changes'
+          : 'Save Reference'
+        : 'Save & Encrypt';
   const isConnectionCredential = secret?.purpose === 'connection_credential';
   const isBackupCert = secret?.purpose === 'backup_cert';
   const isTlsClientCert = secret?.purpose === 'tls_client_cert';
@@ -373,7 +388,9 @@ export function EditSecretDialog({
           ? {
               noValidate: true,
               onSubmit: (e) => void handleSubmit(e),
-              'aria-label': 'Edit envelope-encrypted secret',
+              'aria-label': isExternalBackend
+                ? 'Edit external secret reference'
+                : 'Edit envelope-encrypted secret',
             }
           : undefined
       }
@@ -395,7 +412,7 @@ export function EditSecretDialog({
               pending={isSubmitting}
               pendingLabel={sealing ? 'Encrypting…' : 'Saving…'}
             >
-              {secret && !isServerGenerated ? 'Save & Encrypt' : 'Save Changes'}
+              {submitLabel}
             </ActionButton>
           </div>
         ) : undefined
@@ -422,18 +439,16 @@ export function EditSecretDialog({
       ) : (
         secret && (
           <>
-            {serverChangedSummary && (
-              <div
-                role="status"
-                className="flex items-start gap-2.5 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900"
-              >
-                <Info className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
-                <p>
-                  This secret was updated on the server while you were editing (
-                  {serverChangedSummary}). Your unsaved inputs have been preserved.
-                </p>
-              </div>
-            )}
+            <LiveStatusRegion
+              message={
+                serverChangedSummary
+                  ? `This secret was updated on the server while you were editing (${serverChangedSummary}). Your unsaved inputs have been preserved.`
+                  : null
+              }
+              tone="warning"
+              icon={<Info className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />}
+              className="rounded-lg border-amber-300 px-3 py-3 text-xs font-normal text-amber-900"
+            />
 
             <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600 leading-relaxed">
               {editImpact?.usageSummary ? (
@@ -470,29 +485,28 @@ export function EditSecretDialog({
             </FormField>
 
             {isExternalBackend ? (
-              <FormField
+              <ExternalSecretRefField
+                key={secret.id}
                 id="edit-secret-external-ref"
-                label="External Secret Reference"
+                backend={secret.storage_backend}
+                value={externalRef}
+                onChange={(nextValue) => {
+                  setExternalRef(nextValue);
+                  if (fieldErrors.externalRef) {
+                    setFieldErrors((prev) => ({ ...prev, externalRef: undefined }));
+                  }
+                  if (serverError) setServerError(null);
+                }}
                 error={fieldErrors.externalRef}
-                hint={`Stored in ${formatSecretBackendLabel(secret.storage_backend)}. Update the reference pointer here; secret plaintext is never stored in Unbak.`}
-              >
-                {(controlProps) => (
-                  <TextInput
-                    {...controlProps}
-                    type="text"
-                    required
-                    value={externalRef}
-                    onChange={(e) => {
-                      setExternalRef(e.target.value);
-                      if (fieldErrors.externalRef) {
-                        setFieldErrors((prev) => ({ ...prev, externalRef: undefined }));
-                      }
-                      if (serverError) setServerError(null);
-                    }}
-                    className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-                  />
-                )}
-              </FormField>
+                onClearError={() => {
+                  if (fieldErrors.externalRef) {
+                    setFieldErrors((prev) => ({ ...prev, externalRef: undefined }));
+                  }
+                  if (serverError) setServerError(null);
+                }}
+                disabled={isSubmitting}
+                hint={`Stored in ${formatSecretBackendLabel(secret.storage_backend)}. ${getSecretBackendMetadata(secret.storage_backend).refHelper} Secret plaintext is never stored in Unbak.`}
+              />
             ) : isServerGenerated ? (
               <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
                 Key material for <span className="font-medium text-slate-800">{purposeLabel}</span>{' '}

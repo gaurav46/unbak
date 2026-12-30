@@ -1,6 +1,10 @@
 import { render, screen, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
-import { LinkGroupField, type LinkGroupFieldProps } from './LinkGroupField';
+import {
+  applyLinkGroupInputChange,
+  LinkGroupField,
+  type LinkGroupFieldProps,
+} from './LinkGroupField';
 
 function makeProps(overrides: Partial<LinkGroupFieldProps> = {}): LinkGroupFieldProps {
   return {
@@ -307,4 +311,45 @@ describe('LinkGroupField', () => {
     expect(siblingStatus).toBeEmptyDOMElement();
     expect(screen.queryByTestId('link-group-siblings')).not.toBeInTheDocument();
   });
+});
+
+describe('applyLinkGroupInputChange', () => {
+  it.each(['', '   ', '\t\n'])('commits undefined for blank input %j', (raw) => {
+    const onCommit = vi.fn();
+    const onInvalid = vi.fn();
+
+    applyLinkGroupInputChange(raw, { onCommit, onInvalid });
+
+    expect(onCommit).toHaveBeenCalledTimes(1);
+    expect(onCommit).toHaveBeenCalledWith(undefined);
+    expect(onInvalid).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { raw: 'patient_identity', expected: 'patient_identity' },
+    { raw: '  comp-pair_01  ', expected: 'comp-pair_01' },
+  ])('commits trimmed valid name for $raw', ({ raw, expected }) => {
+    const onCommit = vi.fn();
+    const onInvalid = vi.fn();
+
+    applyLinkGroupInputChange(raw, { onCommit, onInvalid });
+
+    expect(onCommit).toHaveBeenCalledTimes(1);
+    expect(onCommit).toHaveBeenCalledWith(expected);
+    expect(onInvalid).not.toHaveBeenCalled();
+  });
+
+  it.each(['  bad group!  ', 'a'.repeat(65)])(
+    'reports raw untrimmed value to onInvalid for invalid input %j',
+    (raw) => {
+      const onCommit = vi.fn();
+      const onInvalid = vi.fn();
+
+      applyLinkGroupInputChange(raw, { onCommit, onInvalid });
+
+      expect(onInvalid).toHaveBeenCalledTimes(1);
+      expect(onInvalid).toHaveBeenCalledWith(raw);
+      expect(onCommit).not.toHaveBeenCalled();
+    },
+  );
 });

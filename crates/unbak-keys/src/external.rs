@@ -19,16 +19,18 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, PoisonError, RwLock};
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use hmac::{Hmac, KeyInit, Mac};
 use jiff::Timestamp;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::time::Instant;
 use unbak_core::SecretBytes;
 use zeroize::Zeroizing;
 
@@ -48,6 +50,15 @@ const EXTERNAL_STORE_HEALTH_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Maximum byte size for token files read from disk (64 KiB).
 const MAX_TOKEN_FILE_BYTES: u64 = 64 * 1024;
+
+/// Safety refresh margin subtracted from provider token TTLs (clamped to half the TTL for short leases).
+const TOKEN_REFRESH_MARGIN: Duration = Duration::from_mins(1);
+
+/// Conservative fallback TTL used when a provider omits token lifetime fields (effective 30s after margin).
+const DEFAULT_TOKEN_TTL: Duration = Duration::from_mins(1);
+
+/// Upper bound for cached provider token lifetimes (24 hours) to avoid Instant overflow and stale caches.
+const MAX_TOKEN_CACHE_TTL: Duration = Duration::from_hours(24);
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -116,7 +127,7 @@ impl SecretStorageBackend {
         match self {
             Self::InternalEnvelope => "Configure UNBAK_KEK_FILE for internal envelope storage.",
             Self::AwsSecretsManager => {
-                "Set UNBAK_AWS_SECRETS_REGION (or AWS_REGION) with AWS credentials or EKS workload identity."
+                "Set UNBAK_AWS_SECRETS_REGION (or UNBAK_AWS_SECRETS_ENABLED=true with AWS_REGION) and AWS_ACCESS_KEY_ID plus AWS_SECRET_ACCESS_KEY (with optional AWS_SESSION_TOKEN)."
             }
             Self::GcpSecretManager => {
                 "Set UNBAK_GCP_SECRETS_ENABLED=true (or UNBAK_GCP_SECRETS_TOKEN_FILE / Workload Identity)."
@@ -125,7 +136,7 @@ impl SecretStorageBackend {
                 "Set UNBAK_AZURE_KEYVAULT_VAULT_URL (or UNBAK_AZURE_KEYVAULT_ENABLED=true) with Azure Workload Identity or token file."
             }
             Self::HashiCorpVault => {
-                "Set UNBAK_VAULT_ADDR (or VAULT_ADDR) with UNBAK_VAULT_TOKEN_FILE, VAULT_TOKEN, or UNBAK_VAULT_K8S_ROLE."
+                "Set UNBAK_VAULT_ADDR (or UNBAK_VAULT_ENABLED=true with VAULT_ADDR) with UNBAK_VAULT_TOKEN_FILE, UNBAK_VAULT_TOKEN, VAULT_TOKEN, or UNBAK_VAULT_K8S_ROLE."
             }
         }
     }
@@ -479,8 +490,314 @@ async fn read_bounded_body(
     Ok(buf)
 }
 
-fn read_secret_file(path: &Path, context: &'static str) -> Result<Zeroizing<String>> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileFingerprint {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+#[derive(Clone, Copy)]
+enum TokenSource {
+    Static,
+    HttpCache(u64),
+    FileCache(u64),
+}
+
+struct CachedTokenLease {
+    token: Zeroizing<String>,
+    source: TokenSource,
+}
+
+struct CachedTokenEntry {
+    token: Zeroizing<String>,
+    refresh_at: Instant,
+    generation: u64,
+}
+
+#[derive(Default)]
+struct TokenCacheState {
+    entry: Option<CachedTokenEntry>,
+    next_generation: u64,
+}
+
+/// Shared singleflight async cache for HTTP-acquired authentication tokens.
+///
+/// Uses a short-lived `RwLock` for cache hits (never held across `.await`) and a separate
+/// async `Mutex` to coalesce concurrent cache misses into a single refresh request.
+#[derive(Default)]
+struct AsyncTokenCache {
+    state: RwLock<TokenCacheState>,
+    refresh_lock: AsyncMutex<()>,
+}
+
+impl AsyncTokenCache {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn read_valid(&self, now: Instant) -> Option<CachedTokenLease> {
+        let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        guard.entry.as_ref().and_then(|entry| {
+            if now < entry.refresh_at {
+                Some(CachedTokenLease {
+                    token: entry.token.clone(),
+                    source: TokenSource::HttpCache(entry.generation),
+                })
+            } else {
+                None
+            }
+        })
+    }
+
+    async fn get_or_refresh<F, Fut>(&self, fetch: F) -> Result<CachedTokenLease>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<(Zeroizing<String>, Option<Duration>)>>,
+    {
+        if let Some(lease) = self.read_valid(Instant::now()) {
+            return Ok(lease);
+        }
+
+        let _refresh_guard = self.refresh_lock.lock().await;
+        if let Some(lease) = self.read_valid(Instant::now()) {
+            return Ok(lease);
+        }
+
+        let (token, raw_ttl) = fetch().await?;
+        let effective_ttl = compute_cache_ttl(raw_ttl);
+        let refresh_at = Instant::now().checked_add(effective_ttl);
+
+        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        guard.next_generation = guard.next_generation.wrapping_add(1);
+        let generation = guard.next_generation;
+        if let Some(refresh_at) = refresh_at.filter(|_| !effective_ttl.is_zero()) {
+            guard.entry = Some(CachedTokenEntry {
+                token: token.clone(),
+                refresh_at,
+                generation,
+            });
+        } else {
+            guard.entry = None;
+        }
+        drop(guard);
+
+        Ok(CachedTokenLease {
+            token,
+            source: TokenSource::HttpCache(generation),
+        })
+    }
+
+    fn invalidate(&self, generation: u64) {
+        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        if guard
+            .entry
+            .as_ref()
+            .is_some_and(|entry| entry.generation == generation)
+        {
+            guard.entry = None;
+        }
+    }
+}
+
+struct CachedFileTokenEntry {
+    token: Zeroizing<String>,
+    fingerprint: FileFingerprint,
+    generation: u64,
+}
+
+#[derive(Default)]
+struct TokenFileCacheState {
+    entry: Option<CachedFileTokenEntry>,
+    next_generation: u64,
+}
+
+/// Non-blocking singleflight cache for mounted token and JWT files keyed by `(mtime, size)`.
+#[derive(Default)]
+struct TokenFileCache {
+    state: RwLock<TokenFileCacheState>,
+    refresh_lock: AsyncMutex<()>,
+}
+
+impl TokenFileCache {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn read_matching(&self, fp: FileFingerprint) -> Option<CachedTokenLease> {
+        fp.modified?;
+        let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        guard.entry.as_ref().and_then(|entry| {
+            if entry.fingerprint == fp {
+                Some(CachedTokenLease {
+                    token: entry.token.clone(),
+                    source: TokenSource::FileCache(entry.generation),
+                })
+            } else {
+                None
+            }
+        })
+    }
+
+    async fn read_or_cached(&self, path: &Path, context: &'static str) -> Result<CachedTokenLease> {
+        let stat_path = path.to_path_buf();
+        let current_fp = tokio::task::spawn_blocking(move || stat_secret_file(&stat_path, context))
+            .await
+            .map_err(|_| KeyError::Io {
+                context,
+                source: std::io::Error::other("blocking token file stat task failed"),
+            })??;
+
+        if let Some(lease) = self.read_matching(current_fp) {
+            return Ok(lease);
+        }
+
+        let _refresh_guard = self.refresh_lock.lock().await;
+        if let Some(lease) = self.read_matching(current_fp) {
+            return Ok(lease);
+        }
+
+        let read_path = path.to_path_buf();
+        let (token, actual_fp) =
+            tokio::task::spawn_blocking(move || read_secret_file_blocking(&read_path, context))
+                .await
+                .map_err(|_| KeyError::Io {
+                    context,
+                    source: std::io::Error::other("blocking token file read task failed"),
+                })??;
+
+        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        guard.next_generation = guard.next_generation.wrapping_add(1);
+        let generation = guard.next_generation;
+        if actual_fp.modified.is_some() {
+            guard.entry = Some(CachedFileTokenEntry {
+                token: token.clone(),
+                fingerprint: actual_fp,
+                generation,
+            });
+        } else {
+            guard.entry = None;
+        }
+        drop(guard);
+
+        Ok(CachedTokenLease {
+            token,
+            source: TokenSource::FileCache(generation),
+        })
+    }
+
+    fn invalidate(&self, generation: u64) {
+        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        if guard
+            .entry
+            .as_ref()
+            .is_some_and(|entry| entry.generation == generation)
+        {
+            guard.entry = None;
+        }
+    }
+}
+
+/// Combined HTTP and file token caches owned by each external secret store.
+#[derive(Default)]
+struct StoreTokenCaches {
+    http: AsyncTokenCache,
+    file: TokenFileCache,
+}
+
+impl StoreTokenCaches {
+    fn new() -> Self {
+        Self {
+            http: AsyncTokenCache::new(),
+            file: TokenFileCache::new(),
+        }
+    }
+
+    fn invalidate(&self, source: TokenSource) {
+        match source {
+            TokenSource::Static => {}
+            TokenSource::HttpCache(gen_id) => self.http.invalidate(gen_id),
+            TokenSource::FileCache(gen_id) => self.file.invalidate(gen_id),
+        }
+    }
+}
+
+fn compute_cache_ttl(raw_ttl: Option<Duration>) -> Duration {
+    let ttl = raw_ttl
+        .unwrap_or(DEFAULT_TOKEN_TTL)
+        .min(MAX_TOKEN_CACHE_TTL);
+    if ttl.is_zero() {
+        return Duration::ZERO;
+    }
+    let margin = TOKEN_REFRESH_MARGIN.min(ttl / 2);
+    ttl.saturating_sub(margin)
+}
+
+fn deserialize_optional_u64_from_int_or_str<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct OptU64Visitor;
+
+    impl<'de> serde::de::Visitor<'de> for OptU64Visitor {
+        type Value = Option<u64>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("an optional non-negative integer or numeric string")
+        }
+
+        fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2>(self, deserializer: D2) -> std::result::Result<Self::Value, D2::Error>
+        where
+            D2: Deserializer<'de>,
+        {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_u64<E>(self, value: u64) -> std::result::Result<Self::Value, E> {
+            Ok(Some(value))
+        }
+
+        fn visit_i64<E>(self, value: i64) -> std::result::Result<Self::Value, E> {
+            Ok(u64::try_from(value).ok())
+        }
+
+        fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E> {
+            Ok(value.trim().parse::<u64>().ok())
+        }
+    }
+
+    deserializer.deserialize_any(OptU64Visitor)
+}
+
+fn stat_secret_file(path: &Path, context: &'static str) -> Result<FileFingerprint> {
+    let meta = std::fs::metadata(path).map_err(|source| KeyError::Io { context, source })?;
+    Ok(FileFingerprint {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+    })
+}
+
+fn read_secret_file_blocking(
+    path: &Path,
+    context: &'static str,
+) -> Result<(Zeroizing<String>, FileFingerprint)> {
     let file = File::open(path).map_err(|source| KeyError::Io { context, source })?;
+    let meta = file
+        .metadata()
+        .map_err(|source| KeyError::Io { context, source })?;
+    let fingerprint = FileFingerprint {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+    };
     let mut raw = Zeroizing::new(Vec::new());
     file.take(MAX_TOKEN_FILE_BYTES.saturating_add(1))
         .read_to_end(&mut raw)
@@ -491,11 +808,12 @@ fn read_secret_file(path: &Path, context: &'static str) -> Result<Zeroizing<Stri
             reason: format!("token file exceeds {MAX_TOKEN_FILE_BYTES} bytes"),
         });
     }
-    let text =
-        String::from_utf8(std::mem::take(&mut *raw)).map_err(|_| KeyError::InvalidKeyFile {
+    let text = Zeroizing::new(String::from_utf8(std::mem::take(&mut *raw)).map_err(|_| {
+        KeyError::InvalidKeyFile {
             path: path.display().to_string(),
             reason: "token file is not valid UTF-8".to_owned(),
-        })?;
+        }
+    })?);
     let trimmed = Zeroizing::new(text.trim().to_owned());
     if trimmed.is_empty() {
         return Err(KeyError::InvalidKeyFile {
@@ -503,7 +821,7 @@ fn read_secret_file(path: &Path, context: &'static str) -> Result<Zeroizing<Stri
             reason: "token file is empty".to_owned(),
         });
     }
-    Ok(trimmed)
+    Ok((trimmed, fingerprint))
 }
 
 fn read_env_opt(name: &str) -> Option<String> {
@@ -637,7 +955,7 @@ impl AwsSecretsManagerStore {
             .map(String::as_str)
             .ok_or_else(|| KeyError::ExternalAccessDenied {
                 backend: SecretStorageBackend::AwsSecretsManager.as_str(),
-                hint: "AWS_SECRET_ACCESS_KEY is missing; verify IAM credentials or workload identity configuration.".to_owned(),
+                hint: "AWS_SECRET_ACCESS_KEY is missing; set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY (plus optional AWS_SESSION_TOKEN for STS).".to_owned(),
             })?;
         Ok((
             access,
@@ -925,6 +1243,7 @@ pub struct GcpSecretManagerStore {
     config: GcpSecretManagerConfig,
     client: reqwest::Client,
     health_client: reqwest::Client,
+    token_caches: StoreTokenCaches,
 }
 
 impl fmt::Debug for GcpSecretManagerStore {
@@ -945,6 +1264,7 @@ impl GcpSecretManagerStore {
             config,
             client: build_http_client(EXTERNAL_STORE_REQUEST_TIMEOUT)?,
             health_client: build_http_client(EXTERNAL_STORE_HEALTH_TIMEOUT)?,
+            token_caches: StoreTokenCaches::new(),
         })
     }
 
@@ -978,49 +1298,94 @@ impl GcpSecretManagerStore {
         .map(Some)
     }
 
-    async fn bearer_token(&self) -> Result<Zeroizing<String>> {
+    async fn bearer_token(&self) -> Result<CachedTokenLease> {
         let backend = self.backend().as_str();
         if let Some(ref path) = self.config.token_file {
-            return read_secret_file(path, "reading GCP Secret Manager token file");
+            return self
+                .token_caches
+                .file
+                .read_or_cached(path, "reading GCP Secret Manager token file")
+                .await;
         }
         if let Some(ref tok) = self.config.access_token {
-            return Ok(tok.clone());
+            return Ok(CachedTokenLease {
+                token: tok.clone(),
+                source: TokenSource::Static,
+            });
         }
         if let Some(ref meta_url) = self.config.metadata_token_url {
-            let resp = self
-                .client
-                .get(meta_url)
-                .header("Metadata-Flavor", "Google")
-                .send()
-                .await
-                .map_err(|_| KeyError::ExternalAccessDenied {
-                    backend,
-                    hint: "Unable to acquire GCP Workload Identity token from metadata server; configure GKE Workload Identity or UNBAK_GCP_SECRETS_TOKEN_FILE.".to_owned(),
-                })?;
-            if !resp.status().is_success() {
-                return Err(KeyError::ExternalAccessDenied {
-                    backend,
-                    hint: "GCP metadata server denied access token request; verify ServiceAccount Workload Identity binding.".to_owned(),
-                });
-            }
-            let body = read_bounded_body(resp, backend).await?;
-            let parsed: MetadataTokenResponse =
-                serde_json::from_slice(&body).map_err(|_| KeyError::ExternalStoreError {
-                    backend,
-                    reason: "unexpected token payload from GCP metadata server".to_owned(),
-                })?;
-            return Ok(Zeroizing::new(parsed.access_token));
+            return self
+                .token_caches
+                .http
+                .get_or_refresh(|| async {
+                    let resp = self
+                        .client
+                        .get(meta_url)
+                        .header("Metadata-Flavor", "Google")
+                        .send()
+                        .await
+                        .map_err(|_| KeyError::ExternalAccessDenied {
+                            backend,
+                            hint: "Unable to acquire GCP Workload Identity token from metadata server; configure GKE Workload Identity or UNBAK_GCP_SECRETS_TOKEN_FILE.".to_owned(),
+                        })?;
+                    if !resp.status().is_success() {
+                        return Err(KeyError::ExternalAccessDenied {
+                            backend,
+                            hint: "GCP metadata server denied access token request; verify ServiceAccount Workload Identity binding.".to_owned(),
+                        });
+                    }
+                    let body = read_bounded_body(resp, backend).await?;
+                    let parsed: MetadataTokenResponse =
+                        serde_json::from_slice(&body).map_err(|_| KeyError::ExternalStoreError {
+                            backend,
+                            reason: "unexpected token payload from GCP metadata server".to_owned(),
+                        })?;
+                    if parsed.access_token.trim().is_empty() {
+                        return Err(KeyError::ExternalStoreError {
+                            backend,
+                            reason: "GCP metadata server returned an empty access token".to_owned(),
+                        });
+                    }
+                    Ok((
+                        Zeroizing::new(parsed.access_token),
+                        parsed.expires_in.map(Duration::from_secs),
+                    ))
+                })
+                .await;
         }
         Err(KeyError::ExternalAccessDenied {
             backend,
             hint: "Configure GCP Workload Identity or UNBAK_GCP_SECRETS_TOKEN_FILE.".to_owned(),
         })
     }
+
+    async fn fetch_secret_response(
+        &self,
+        url: &str,
+        token: &Zeroizing<String>,
+    ) -> Result<(reqwest::StatusCode, Zeroizing<Vec<u8>>)> {
+        let backend = self.backend().as_str();
+        let resp = self
+            .client
+            .get(url)
+            .bearer_auth(token.as_str())
+            .send()
+            .await
+            .map_err(|err| KeyError::ExternalStoreError {
+                backend,
+                reason: format!("request to Google Cloud Secret Manager failed: {err}"),
+            })?;
+        let status = resp.status();
+        let raw_body = read_bounded_body(resp, backend).await?;
+        Ok((status, raw_body))
+    }
 }
 
 #[derive(Deserialize)]
 struct MetadataTokenResponse {
     access_token: String,
+    #[serde(default, deserialize_with = "deserialize_optional_u64_from_int_or_str")]
+    expires_in: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -1042,7 +1407,6 @@ impl ExternalSecretStore for GcpSecretManagerStore {
     async fn resolve_secret(&self, external_ref: &str) -> Result<SecretBytes> {
         let backend = self.backend().as_str();
         validate_external_ref_syntax(self.backend(), external_ref)?;
-        let token = self.bearer_token().await?;
         let trimmed = external_ref.trim();
         let resource = if trimmed.contains("/versions/") {
             trimmed.to_owned()
@@ -1052,18 +1416,13 @@ impl ExternalSecretStore for GcpSecretManagerStore {
         let base = self.config.endpoint.trim_end_matches('/');
         let url = format!("{base}/v1/{resource}:access");
 
-        let resp = self
-            .client
-            .get(&url)
-            .bearer_auth(token.as_str())
-            .send()
-            .await
-            .map_err(|err| KeyError::ExternalStoreError {
-                backend,
-                reason: format!("request to Google Cloud Secret Manager failed: {err}"),
-            })?;
-        let status = resp.status();
-        let raw_body = read_bounded_body(resp, backend).await?;
+        let mut lease = self.bearer_token().await?;
+        let (mut status, mut raw_body) = self.fetch_secret_response(&url, &lease.token).await?;
+        if status.as_u16() == 401 && !matches!(lease.source, TokenSource::Static) {
+            self.token_caches.invalidate(lease.source);
+            lease = self.bearer_token().await?;
+            (status, raw_body) = self.fetch_secret_response(&url, &lease.token).await?;
+        }
 
         if status.as_u16() == 401 || status.as_u16() == 403 {
             return Err(KeyError::ExternalAccessDenied {
@@ -1164,6 +1523,7 @@ pub struct AzureKeyVaultStore {
     config: AzureKeyVaultConfig,
     client: reqwest::Client,
     health_client: reqwest::Client,
+    token_caches: StoreTokenCaches,
 }
 
 impl fmt::Debug for AzureKeyVaultStore {
@@ -1184,6 +1544,7 @@ impl AzureKeyVaultStore {
             config,
             client: build_http_client(EXTERNAL_STORE_REQUEST_TIMEOUT)?,
             health_client: build_http_client(EXTERNAL_STORE_HEALTH_TIMEOUT)?,
+            token_caches: StoreTokenCaches::new(),
         })
     }
 
@@ -1280,45 +1641,88 @@ impl AzureKeyVaultStore {
         }
     }
 
-    async fn bearer_token(&self) -> Result<Zeroizing<String>> {
+    async fn bearer_token(&self) -> Result<CachedTokenLease> {
         let backend = self.backend().as_str();
         if let Some(ref path) = self.config.token_file {
-            return read_secret_file(path, "reading Azure Key Vault token file");
+            return self
+                .token_caches
+                .file
+                .read_or_cached(path, "reading Azure Key Vault token file")
+                .await;
         }
         if let Some(ref tok) = self.config.access_token {
-            return Ok(tok.clone());
+            return Ok(CachedTokenLease {
+                token: tok.clone(),
+                source: TokenSource::Static,
+            });
         }
         if let Some(ref imds_url) = self.config.imds_token_url {
-            let resp = self
-                .client
-                .get(imds_url)
-                .header("Metadata", "true")
-                .send()
-                .await
-                .map_err(|_| KeyError::ExternalAccessDenied {
-                    backend,
-                    hint: "Unable to acquire Azure Managed Identity token; configure Azure Workload Identity or UNBAK_AZURE_KEYVAULT_TOKEN_FILE.".to_owned(),
-                })?;
-            if !resp.status().is_success() {
-                return Err(KeyError::ExternalAccessDenied {
-                    backend,
-                    hint: "Azure IMDS denied token request; verify managed identity assignment."
-                        .to_owned(),
-                });
-            }
-            let body = read_bounded_body(resp, backend).await?;
-            let parsed: MetadataTokenResponse =
-                serde_json::from_slice(&body).map_err(|_| KeyError::ExternalStoreError {
-                    backend,
-                    reason: "unexpected token payload from Azure IMDS".to_owned(),
-                })?;
-            return Ok(Zeroizing::new(parsed.access_token));
+            return self
+                .token_caches
+                .http
+                .get_or_refresh(|| async {
+                    let resp = self
+                        .client
+                        .get(imds_url)
+                        .header("Metadata", "true")
+                        .send()
+                        .await
+                        .map_err(|_| KeyError::ExternalAccessDenied {
+                            backend,
+                            hint: "Unable to acquire Azure Managed Identity token; configure Azure Workload Identity or UNBAK_AZURE_KEYVAULT_TOKEN_FILE.".to_owned(),
+                        })?;
+                    if !resp.status().is_success() {
+                        return Err(KeyError::ExternalAccessDenied {
+                            backend,
+                            hint: "Azure IMDS denied token request; verify managed identity assignment."
+                                .to_owned(),
+                        });
+                    }
+                    let body = read_bounded_body(resp, backend).await?;
+                    let parsed: MetadataTokenResponse =
+                        serde_json::from_slice(&body).map_err(|_| KeyError::ExternalStoreError {
+                            backend,
+                            reason: "unexpected token payload from Azure IMDS".to_owned(),
+                        })?;
+                    if parsed.access_token.trim().is_empty() {
+                        return Err(KeyError::ExternalStoreError {
+                            backend,
+                            reason: "Azure IMDS returned an empty access token".to_owned(),
+                        });
+                    }
+                    Ok((
+                        Zeroizing::new(parsed.access_token),
+                        parsed.expires_in.map(Duration::from_secs),
+                    ))
+                })
+                .await;
         }
         Err(KeyError::ExternalAccessDenied {
             backend,
             hint: "Configure Azure Workload Identity or UNBAK_AZURE_KEYVAULT_TOKEN_FILE."
                 .to_owned(),
         })
+    }
+
+    async fn fetch_secret_response(
+        &self,
+        url: &str,
+        token: &Zeroizing<String>,
+    ) -> Result<(reqwest::StatusCode, Zeroizing<Vec<u8>>)> {
+        let backend = self.backend().as_str();
+        let resp = self
+            .client
+            .get(url)
+            .bearer_auth(token.as_str())
+            .send()
+            .await
+            .map_err(|err| KeyError::ExternalStoreError {
+                backend,
+                reason: format!("request to Azure Key Vault failed: {err}"),
+            })?;
+        let status = resp.status();
+        let raw_body = read_bounded_body(resp, backend).await?;
+        Ok((status, raw_body))
     }
 }
 
@@ -1337,20 +1741,14 @@ impl ExternalSecretStore for AzureKeyVaultStore {
         let backend = self.backend().as_str();
         validate_external_ref_syntax(self.backend(), external_ref)?;
         let url = self.resolve_secret_url(external_ref)?;
-        let token = self.bearer_token().await?;
 
-        let resp = self
-            .client
-            .get(&url)
-            .bearer_auth(token.as_str())
-            .send()
-            .await
-            .map_err(|err| KeyError::ExternalStoreError {
-                backend,
-                reason: format!("request to Azure Key Vault failed: {err}"),
-            })?;
-        let status = resp.status();
-        let raw_body = read_bounded_body(resp, backend).await?;
+        let mut lease = self.bearer_token().await?;
+        let (mut status, mut raw_body) = self.fetch_secret_response(&url, &lease.token).await?;
+        if status.as_u16() == 401 && !matches!(lease.source, TokenSource::Static) {
+            self.token_caches.invalidate(lease.source);
+            lease = self.bearer_token().await?;
+            (status, raw_body) = self.fetch_secret_response(&url, &lease.token).await?;
+        }
 
         if status.as_u16() == 401 || status.as_u16() == 403 {
             return Err(KeyError::ExternalAccessDenied {
@@ -1479,6 +1877,7 @@ pub struct HashiCorpVaultStore {
     config: HashiCorpVaultConfig,
     client: reqwest::Client,
     health_client: reqwest::Client,
+    token_caches: StoreTokenCaches,
 }
 
 impl fmt::Debug for HashiCorpVaultStore {
@@ -1513,28 +1912,47 @@ impl HashiCorpVaultStore {
             config,
             client: build_http_client(EXTERNAL_STORE_REQUEST_TIMEOUT)?,
             health_client: build_http_client(EXTERNAL_STORE_HEALTH_TIMEOUT)?,
+            token_caches: StoreTokenCaches::new(),
         })
     }
 
-    /// Construct from environment variables (`UNBAK_VAULT_ADDR` or `VAULT_ADDR`).
+    /// Construct from environment variables when `UNBAK_VAULT_ADDR` is set, or when
+    /// `UNBAK_VAULT_ENABLED=true` (or `1`) is set alongside `VAULT_ADDR`.
+    ///
+    /// Ambient `VAULT_ADDR` is ignored unless `UNBAK_VAULT_ENABLED` is explicitly enabled so
+    /// developer workstations and CI hosts exporting `VAULT_ADDR` for unrelated tools do not
+    /// fail startup.
     ///
     /// # Errors
     /// Returns [`KeyError`] if Vault address is configured without valid auth or client init fails.
     pub fn from_env() -> Result<Option<Self>> {
-        let Some(address) = read_env_opt("UNBAK_VAULT_ADDR").or_else(|| read_env_opt("VAULT_ADDR"))
+        Self::from_env_with(read_env_opt)
+    }
+
+    fn from_env_with(get: impl Fn(&str) -> Option<String>) -> Result<Option<Self>> {
+        let explicit_addr = get("UNBAK_VAULT_ADDR");
+        let enabled_flag =
+            get("UNBAK_VAULT_ENABLED").is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
+        let Some((address, addr_env_var)) = explicit_addr
+            .map(|addr| (addr, "UNBAK_VAULT_ADDR"))
+            .or_else(|| {
+                if enabled_flag {
+                    get("VAULT_ADDR").map(|addr| (addr, "VAULT_ADDR"))
+                } else {
+                    None
+                }
+            })
         else {
             return Ok(None);
         };
-        let namespace =
-            read_env_opt("UNBAK_VAULT_NAMESPACE").or_else(|| read_env_opt("VAULT_NAMESPACE"));
-        let kv_version = match read_env_opt("UNBAK_VAULT_KV_VERSION").as_deref() {
+        let namespace = get("UNBAK_VAULT_NAMESPACE").or_else(|| get("VAULT_NAMESPACE"));
+        let kv_version = match get("UNBAK_VAULT_KV_VERSION").as_deref() {
             Some("1") => 1,
             _ => 2,
         };
-        let auth = if let Some(role) = read_env_opt("UNBAK_VAULT_K8S_ROLE") {
-            let mount =
-                read_env_opt("UNBAK_VAULT_K8S_MOUNT").unwrap_or_else(|| "kubernetes".to_owned());
-            let jwt_path = read_env_opt("UNBAK_VAULT_K8S_JWT_PATH").map_or_else(
+        let auth = if let Some(role) = get("UNBAK_VAULT_K8S_ROLE") {
+            let mount = get("UNBAK_VAULT_K8S_MOUNT").unwrap_or_else(|| "kubernetes".to_owned());
+            let jwt_path = get("UNBAK_VAULT_K8S_JWT_PATH").map_or_else(
                 || PathBuf::from("/var/run/secrets/kubernetes.io/serviceaccount/token"),
                 PathBuf::from,
             );
@@ -1543,16 +1961,16 @@ impl HashiCorpVaultStore {
                 role,
                 jwt_path,
             }
-        } else if let Some(token_file) = read_env_opt("UNBAK_VAULT_TOKEN_FILE") {
+        } else if let Some(token_file) = get("UNBAK_VAULT_TOKEN_FILE") {
             HashiCorpVaultAuth::TokenFile(PathBuf::from(token_file))
-        } else if let Some(token) =
-            read_env_opt("UNBAK_VAULT_TOKEN").or_else(|| read_env_opt("VAULT_TOKEN"))
-        {
+        } else if let Some(token) = get("UNBAK_VAULT_TOKEN").or_else(|| get("VAULT_TOKEN")) {
             HashiCorpVaultAuth::Token(Zeroizing::new(token))
         } else {
             return Err(KeyError::ExternalBackendNotConfigured {
                 backend: SecretStorageBackend::HashiCorpVault.as_str(),
-                hint: "UNBAK_VAULT_ADDR is set but no Vault auth is configured; set UNBAK_VAULT_TOKEN_FILE, VAULT_TOKEN, or UNBAK_VAULT_K8S_ROLE.".to_owned(),
+                hint: format!(
+                    "{addr_env_var} is set but no HashiCorp Vault auth is configured; set UNBAK_VAULT_TOKEN_FILE, UNBAK_VAULT_TOKEN, VAULT_TOKEN, or UNBAK_VAULT_K8S_ROLE."
+                ),
             });
         };
 
@@ -1565,83 +1983,132 @@ impl HashiCorpVaultStore {
         .map(Some)
     }
 
-    async fn resolve_vault_token(&self) -> Result<Zeroizing<String>> {
-        let backend = self.backend().as_str();
+    async fn resolve_vault_token(&self) -> Result<CachedTokenLease> {
         match &self.config.auth {
             HashiCorpVaultAuth::TokenFile(path) => {
-                read_secret_file(path, "reading HashiCorp Vault token file")
+                self.token_caches
+                    .file
+                    .read_or_cached(path, "reading HashiCorp Vault token file")
+                    .await
             }
-            HashiCorpVaultAuth::Token(tok) => Ok(tok.clone()),
+            HashiCorpVaultAuth::Token(tok) => Ok(CachedTokenLease {
+                token: tok.clone(),
+                source: TokenSource::Static,
+            }),
             HashiCorpVaultAuth::Kubernetes {
                 mount,
                 role,
                 jwt_path,
             } => {
-                let jwt = read_secret_file(jwt_path, "reading Kubernetes ServiceAccount JWT")?;
-                let mount_trimmed = mount.trim_matches('/');
-                if mount_trimmed.is_empty()
-                    || mount_trimmed.split('/').any(|seg| {
-                        seg.is_empty()
-                            || seg == "."
-                            || seg == ".."
-                            || !seg
-                                .chars()
-                                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-                    })
-                {
-                    return Err(KeyError::InvalidExternalRef {
-                        backend,
-                        reason: "Vault Kubernetes auth mount path contains invalid or traversal segments".to_owned(),
-                    });
-                }
-                let base = self.config.address.trim_end_matches('/');
-                let login_url = format!("{base}/v1/auth/{mount_trimmed}/login");
-                let mut req = self.client.post(&login_url).json(&serde_json::json!({
-                    "role": role,
-                    "jwt": jwt.as_str(),
-                }));
-                if let Some(ref ns) = self.config.namespace {
-                    req = req.header("X-Vault-Namespace", ns);
-                }
-                let resp = req
-                    .send()
+                self.token_caches
+                    .http
+                    .get_or_refresh(|| self.login_kubernetes(mount, role, jwt_path))
                     .await
-                    .map_err(|err| KeyError::ExternalStoreError {
-                        backend,
-                        reason: format!("Vault Kubernetes auth login request failed: {err}"),
-                    })?;
-                let status = resp.status();
-                let raw_body = read_bounded_body(resp, backend).await?;
-                if status.as_u16() == 400 || status.as_u16() == 403 {
-                    return Err(KeyError::ExternalAccessDenied {
-                        backend,
-                        hint: "Vault Kubernetes authentication failed; verify UNBAK_VAULT_K8S_ROLE and ServiceAccount binding.".to_owned(),
-                    });
-                }
-                if !status.is_success() {
-                    return Err(KeyError::ExternalStoreError {
-                        backend,
-                        reason: format!("Vault login returned HTTP {}", status.as_u16()),
-                    });
-                }
-                let parsed: VaultLoginResponse =
-                    serde_json::from_slice(&raw_body).map_err(|_| {
-                        KeyError::ExternalStoreError {
-                            backend,
-                            reason: "Vault login returned an unexpected JSON response".to_owned(),
-                        }
-                    })?;
-                let token = parsed
-                    .auth
-                    .map(|a| a.client_token)
-                    .filter(|t| !t.is_empty())
-                    .ok_or_else(|| KeyError::ExternalStoreError {
-                        backend,
-                        reason: "Vault login response is missing `auth.client_token`".to_owned(),
-                    })?;
-                Ok(Zeroizing::new(token))
             }
         }
+    }
+
+    async fn login_kubernetes(
+        &self,
+        mount: &str,
+        role: &str,
+        jwt_path: &Path,
+    ) -> Result<(Zeroizing<String>, Option<Duration>)> {
+        let backend = self.backend().as_str();
+        let jwt_lease = self
+            .token_caches
+            .file
+            .read_or_cached(jwt_path, "reading Kubernetes ServiceAccount JWT")
+            .await?;
+        let mount_trimmed = mount.trim_matches('/');
+        if mount_trimmed.is_empty()
+            || mount_trimmed.split('/').any(|seg| {
+                seg.is_empty()
+                    || seg == "."
+                    || seg == ".."
+                    || !seg
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            })
+        {
+            return Err(KeyError::InvalidExternalRef {
+                backend,
+                reason: "Vault Kubernetes auth mount path contains invalid or traversal segments"
+                    .to_owned(),
+            });
+        }
+        let base = self.config.address.trim_end_matches('/');
+        let login_url = format!("{base}/v1/auth/{mount_trimmed}/login");
+        let mut req = self.client.post(&login_url).json(&serde_json::json!({
+            "role": role,
+            "jwt": jwt_lease.token.as_str(),
+        }));
+        if let Some(ref ns) = self.config.namespace {
+            req = req.header("X-Vault-Namespace", ns);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|err| KeyError::ExternalStoreError {
+                backend,
+                reason: format!("Vault Kubernetes auth login request failed: {err}"),
+            })?;
+        let status = resp.status();
+        let raw_body = read_bounded_body(resp, backend).await?;
+        if status.as_u16() == 400 || status.as_u16() == 403 {
+            self.token_caches.invalidate(jwt_lease.source);
+            return Err(KeyError::ExternalAccessDenied {
+                backend,
+                hint: "Vault Kubernetes authentication failed; verify UNBAK_VAULT_K8S_ROLE and ServiceAccount binding.".to_owned(),
+            });
+        }
+        if !status.is_success() {
+            return Err(KeyError::ExternalStoreError {
+                backend,
+                reason: format!("Vault login returned HTTP {}", status.as_u16()),
+            });
+        }
+        let parsed: VaultLoginResponse =
+            serde_json::from_slice(&raw_body).map_err(|_| KeyError::ExternalStoreError {
+                backend,
+                reason: "Vault login returned an unexpected JSON response".to_owned(),
+            })?;
+        let auth = parsed.auth.ok_or_else(|| KeyError::ExternalStoreError {
+            backend,
+            reason: "Vault login response is missing `auth.client_token`".to_owned(),
+        })?;
+        if auth.client_token.is_empty() {
+            return Err(KeyError::ExternalStoreError {
+                backend,
+                reason: "Vault login response is missing `auth.client_token`".to_owned(),
+            });
+        }
+        Ok((
+            Zeroizing::new(auth.client_token),
+            auth.lease_duration.map(Duration::from_secs),
+        ))
+    }
+
+    async fn fetch_secret_response(
+        &self,
+        url: &str,
+        token: &Zeroizing<String>,
+    ) -> Result<(reqwest::StatusCode, Zeroizing<Vec<u8>>)> {
+        let backend = self.backend().as_str();
+        let mut req = self.client.get(url).header("X-Vault-Token", token.as_str());
+        if let Some(ref ns) = self.config.namespace {
+            req = req.header("X-Vault-Namespace", ns);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|err| KeyError::ExternalStoreError {
+                backend,
+                reason: format!("request to HashiCorp Vault failed: {err}"),
+            })?;
+        let status = resp.status();
+        let raw_body = read_bounded_body(resp, backend).await?;
+        Ok((status, raw_body))
     }
 
     fn build_secret_url(&self, path_part: &str) -> String {
@@ -1671,6 +2138,8 @@ struct VaultLoginResponse {
 #[derive(Deserialize)]
 struct VaultLoginAuth {
     client_token: String,
+    #[serde(default, deserialize_with = "deserialize_optional_u64_from_int_or_str")]
+    lease_duration: Option<u64>,
 }
 
 #[async_trait]
@@ -1687,25 +2156,14 @@ impl ExternalSecretStore for HashiCorpVaultStore {
             None => (external_ref.trim(), None),
         };
         let url = self.build_secret_url(path_part);
-        let token = self.resolve_vault_token().await?;
 
-        let mut req = self
-            .client
-            .get(&url)
-            .header("X-Vault-Token", token.as_str());
-        if let Some(ref ns) = self.config.namespace {
-            req = req.header("X-Vault-Namespace", ns);
+        let mut lease = self.resolve_vault_token().await?;
+        let (mut status, mut raw_body) = self.fetch_secret_response(&url, &lease.token).await?;
+        if status.as_u16() == 403 && !matches!(lease.source, TokenSource::Static) {
+            self.token_caches.invalidate(lease.source);
+            lease = self.resolve_vault_token().await?;
+            (status, raw_body) = self.fetch_secret_response(&url, &lease.token).await?;
         }
-
-        let resp = req
-            .send()
-            .await
-            .map_err(|err| KeyError::ExternalStoreError {
-                backend,
-                reason: format!("request to HashiCorp Vault failed: {err}"),
-            })?;
-        let status = resp.status();
-        let raw_body = read_bounded_body(resp, backend).await?;
 
         if status.as_u16() == 403 {
             return Err(KeyError::ExternalAccessDenied {
@@ -2201,5 +2659,815 @@ mod tests {
             .await
             .expect_err("unconfigured backend must error");
         assert!(matches!(err, KeyError::ExternalBackendNotConfigured { .. }));
+
+        let aws_status = statuses
+            .iter()
+            .find(|s| s.backend == SecretStorageBackend::AwsSecretsManager)
+            .expect("aws status");
+        let aws_msg = aws_status.message.as_deref().expect("aws hint");
+        assert!(aws_msg.contains("UNBAK_AWS_SECRETS_REGION"));
+        assert!(aws_msg.contains("UNBAK_AWS_SECRETS_ENABLED=true"));
+        assert!(aws_msg.contains("AWS_REGION"));
+        assert!(aws_msg.contains("AWS_ACCESS_KEY_ID"));
+        assert!(aws_msg.contains("AWS_SECRET_ACCESS_KEY"));
+        assert!(aws_msg.contains("AWS_SESSION_TOKEN"));
+        assert!(!aws_msg.to_ascii_lowercase().contains("workload identity"));
+
+        let vault_status = statuses
+            .iter()
+            .find(|s| s.backend == SecretStorageBackend::HashiCorpVault)
+            .expect("vault status");
+        let vault_msg = vault_status.message.as_deref().expect("vault hint");
+        assert!(vault_msg.contains("UNBAK_VAULT_ADDR"));
+        assert!(vault_msg.contains("UNBAK_VAULT_ENABLED=true"));
+        assert!(vault_msg.contains("VAULT_ADDR"));
+        assert!(vault_msg.contains("UNBAK_VAULT_TOKEN_FILE"));
+        assert!(vault_msg.contains("UNBAK_VAULT_TOKEN"));
+        assert!(vault_msg.contains("VAULT_TOKEN"));
+        assert!(vault_msg.contains("UNBAK_VAULT_K8S_ROLE"));
+    }
+
+    #[test]
+    fn vault_from_env_gates_ambient_vault_addr_behind_opt_in_and_names_activating_var() {
+        let env_from = |pairs: &[(&str, &str)]| {
+            let map: BTreeMap<String, String> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            move |name: &str| map.get(name).cloned()
+        };
+
+        // 1. Ambient VAULT_ADDR alone is ignored without UNBAK_VAULT_ENABLED=true.
+        let ambient_only = HashiCorpVaultStore::from_env_with(env_from(&[(
+            "VAULT_ADDR",
+            "https://vault.example.com:8200",
+        )]))
+        .expect("ambient VAULT_ADDR alone must not error");
+        assert!(ambient_only.is_none());
+
+        // 2. UNBAK_VAULT_ENABLED=false with VAULT_ADDR is also ignored.
+        let disabled = HashiCorpVaultStore::from_env_with(env_from(&[
+            ("VAULT_ADDR", "https://vault.example.com:8200"),
+            ("UNBAK_VAULT_ENABLED", "false"),
+        ]))
+        .expect("disabled UNBAK_VAULT_ENABLED must not error");
+        assert!(disabled.is_none());
+
+        // 3. Explicit UNBAK_VAULT_ADDR without auth fails closed naming UNBAK_VAULT_ADDR and all auth vars.
+        let Err(err) = HashiCorpVaultStore::from_env_with(env_from(&[(
+            "UNBAK_VAULT_ADDR",
+            "https://vault.example.com:8200",
+        )])) else {
+            panic!("UNBAK_VAULT_ADDR without auth must fail");
+        };
+        match err {
+            KeyError::ExternalBackendNotConfigured { backend, hint } => {
+                assert_eq!(backend, "hashicorp_vault");
+                assert!(hint.contains("UNBAK_VAULT_ADDR"));
+                assert!(hint.contains("HashiCorp Vault"));
+                assert!(hint.contains("UNBAK_VAULT_TOKEN_FILE"));
+                assert!(hint.contains("UNBAK_VAULT_TOKEN"));
+                assert!(hint.contains("VAULT_TOKEN"));
+                assert!(hint.contains("UNBAK_VAULT_K8S_ROLE"));
+            }
+            other => panic!("unexpected error variant: {other:?}"),
+        }
+
+        // 4. UNBAK_VAULT_ENABLED=true (case-insensitive or "1") with VAULT_ADDR and no auth fails naming VAULT_ADDR.
+        for enabled_val in ["true", "TRUE", "1"] {
+            let Err(err) = HashiCorpVaultStore::from_env_with(env_from(&[
+                ("UNBAK_VAULT_ENABLED", enabled_val),
+                ("VAULT_ADDR", "https://vault.example.com:8200"),
+            ])) else {
+                panic!("enabled={enabled_val} with VAULT_ADDR and no auth must fail");
+            };
+            match err {
+                KeyError::ExternalBackendNotConfigured { backend, hint } => {
+                    assert_eq!(backend, "hashicorp_vault");
+                    assert!(hint.contains("VAULT_ADDR"));
+                    assert!(!hint.contains("UNBAK_VAULT_ADDR is set"));
+                    assert!(hint.contains("HashiCorp Vault"));
+                    assert!(hint.contains("UNBAK_VAULT_TOKEN_FILE"));
+                    assert!(hint.contains("UNBAK_VAULT_TOKEN"));
+                    assert!(hint.contains("VAULT_TOKEN"));
+                    assert!(hint.contains("UNBAK_VAULT_K8S_ROLE"));
+                }
+                other => panic!("unexpected error variant for {enabled_val}: {other:?}"),
+            }
+        }
+
+        // 5. Explicit UNBAK_VAULT_ADDR with auth succeeds.
+        let explicit_ok = HashiCorpVaultStore::from_env_with(env_from(&[
+            ("UNBAK_VAULT_ADDR", "https://vault.example.com:8200"),
+            ("UNBAK_VAULT_TOKEN", "hvs.synthetic-token"),
+        ]))
+        .expect("explicit UNBAK_VAULT_ADDR with token must succeed");
+        assert!(explicit_ok.is_some());
+
+        // 6. UNBAK_VAULT_ENABLED=true + VAULT_ADDR + VAULT_TOKEN succeeds.
+        let opted_in_ok = HashiCorpVaultStore::from_env_with(env_from(&[
+            ("UNBAK_VAULT_ENABLED", "true"),
+            ("VAULT_ADDR", "https://vault.example.com:8200"),
+            ("VAULT_TOKEN", "hvs.synthetic-token"),
+        ]))
+        .expect("opted-in VAULT_ADDR with token must succeed");
+        assert!(opted_in_ok.is_some());
+    }
+
+    async fn read_http_request(sock: &mut tokio::net::TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut header_end = None;
+        let mut content_len = 0_usize;
+        loop {
+            let n = sock.read(&mut tmp).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if header_end.is_none()
+                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                let end = pos + 4;
+                header_end = Some(end);
+                let headers = String::from_utf8_lossy(&buf[..end]);
+                for line in headers.lines() {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse::<usize>().unwrap_or(0);
+                    }
+                }
+            }
+            if let Some(end) = header_end
+                && buf.len() >= end + content_len
+            {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    async fn spawn_multi_mock_http_server<F>(handler: F) -> (String, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(String) -> (&'static str, String, Option<Duration>) + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+        let addr = listener.local_addr().expect("addr");
+        let handler = Arc::new(handler);
+        let handle = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let req = read_http_request(&mut sock).await;
+                    let (status_line, body, delay) = handler(req);
+                    if let Some(d) = delay {
+                        tokio::time::sleep(d).await;
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn gcp_metadata_token_cache_coalesces_sequential_and_concurrent_requests() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let auth_calls = Arc::new(AtomicUsize::new(0));
+        let secret_calls = Arc::new(AtomicUsize::new(0));
+        let auth_calls_srv = Arc::clone(&auth_calls);
+        let secret_calls_srv = Arc::clone(&secret_calls);
+        let gcp_b64 = B64.encode(b"gcp-cached-secret");
+
+        let (base_url, server_handle) = spawn_multi_mock_http_server(move |req| {
+            if req.starts_with("GET /token ") {
+                auth_calls_srv.fetch_add(1, Ordering::SeqCst);
+                (
+                    "200 OK",
+                    serde_json::json!({
+                        "access_token": "synthetic-gcp-tok-1",
+                        "expires_in": 3600
+                    })
+                    .to_string(),
+                    Some(Duration::from_millis(20)),
+                )
+            } else {
+                secret_calls_srv.fetch_add(1, Ordering::SeqCst);
+                if req.contains("authorization: Bearer synthetic-gcp-tok-1")
+                    || req.contains("Authorization: Bearer synthetic-gcp-tok-1")
+                {
+                    (
+                        "200 OK",
+                        serde_json::json!({ "payload": { "data": gcp_b64 } }).to_string(),
+                        None,
+                    )
+                } else {
+                    (
+                        "401 Unauthorized",
+                        r#"{"error":"bad token"}"#.to_owned(),
+                        None,
+                    )
+                }
+            }
+        })
+        .await;
+
+        let seq_store = GcpSecretManagerStore::new(GcpSecretManagerConfig {
+            endpoint: base_url.clone(),
+            token_file: None,
+            access_token: None,
+            metadata_token_url: Some(format!("{base_url}/token")),
+        })
+        .expect("gcp store");
+
+        for _ in 0..4 {
+            let val = seq_store
+                .resolve_secret("projects/demo-proj/secrets/pg-cred")
+                .await
+                .expect("resolve gcp");
+            assert_eq!(val.expose_secret(), b"gcp-cached-secret");
+        }
+        assert_eq!(auth_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(secret_calls.load(Ordering::SeqCst), 4);
+        assert!(!format!("{seq_store:?}").contains("synthetic-gcp-tok-1"));
+
+        // Concurrent burst on a fresh store must coalesce into 1 auth call.
+        auth_calls.store(0, Ordering::SeqCst);
+        secret_calls.store(0, Ordering::SeqCst);
+        let conc_store = Arc::new(
+            GcpSecretManagerStore::new(GcpSecretManagerConfig {
+                endpoint: base_url.clone(),
+                token_file: None,
+                access_token: None,
+                metadata_token_url: Some(format!("{base_url}/token")),
+            })
+            .expect("gcp store"),
+        );
+        let futs = (0..12).map(|_| {
+            let s = Arc::clone(&conc_store);
+            async move { s.resolve_secret("projects/demo-proj/secrets/pg-cred").await }
+        });
+        let results = futures::future::try_join_all(futs)
+            .await
+            .expect("concurrent gcp");
+        assert_eq!(results.len(), 12);
+        assert_eq!(auth_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(secret_calls.load(Ordering::SeqCst), 12);
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn azure_imds_token_cache_parses_string_expires_in_and_coalesces_requests() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let auth_calls = Arc::new(AtomicUsize::new(0));
+        let secret_calls = Arc::new(AtomicUsize::new(0));
+        let auth_calls_srv = Arc::clone(&auth_calls);
+        let secret_calls_srv = Arc::clone(&secret_calls);
+
+        let (base_url, server_handle) = spawn_multi_mock_http_server(move |req| {
+            if req.starts_with("GET /imds ") {
+                auth_calls_srv.fetch_add(1, Ordering::SeqCst);
+                (
+                    "200 OK",
+                    serde_json::json!({
+                        "access_token": "synthetic-az-tok-1",
+                        "expires_in": "3599"
+                    })
+                    .to_string(),
+                    Some(Duration::from_millis(20)),
+                )
+            } else {
+                secret_calls_srv.fetch_add(1, Ordering::SeqCst);
+                if req.contains("authorization: Bearer synthetic-az-tok-1")
+                    || req.contains("Authorization: Bearer synthetic-az-tok-1")
+                {
+                    (
+                        "200 OK",
+                        serde_json::json!({ "value": "azure-cached-secret" }).to_string(),
+                        None,
+                    )
+                } else {
+                    (
+                        "401 Unauthorized",
+                        r#"{"error":"bad token"}"#.to_owned(),
+                        None,
+                    )
+                }
+            }
+        })
+        .await;
+
+        let seq_store = AzureKeyVaultStore::new(AzureKeyVaultConfig {
+            default_vault_url: None,
+            endpoint_override: Some(base_url.clone()),
+            token_file: None,
+            access_token: None,
+            imds_token_url: Some(format!("{base_url}/imds")),
+        })
+        .expect("azure store");
+
+        for _ in 0..4 {
+            let val = seq_store
+                .resolve_secret("https://prod-vault.vault.azure.net/secrets/pg-cred")
+                .await
+                .expect("resolve azure");
+            assert_eq!(val.expose_secret(), b"azure-cached-secret");
+        }
+        assert_eq!(auth_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(secret_calls.load(Ordering::SeqCst), 4);
+
+        auth_calls.store(0, Ordering::SeqCst);
+        secret_calls.store(0, Ordering::SeqCst);
+        let conc_store = Arc::new(
+            AzureKeyVaultStore::new(AzureKeyVaultConfig {
+                default_vault_url: None,
+                endpoint_override: Some(base_url.clone()),
+                token_file: None,
+                access_token: None,
+                imds_token_url: Some(format!("{base_url}/imds")),
+            })
+            .expect("azure store"),
+        );
+        let futs = (0..12).map(|_| {
+            let s = Arc::clone(&conc_store);
+            async move {
+                s.resolve_secret("https://prod-vault.vault.azure.net/secrets/pg-cred")
+                    .await
+            }
+        });
+        let results = futures::future::try_join_all(futs)
+            .await
+            .expect("concurrent azure");
+        assert_eq!(results.len(), 12);
+        assert_eq!(auth_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(secret_calls.load(Ordering::SeqCst), 12);
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn vault_kubernetes_auth_caches_client_token_across_bursts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let jwt_path =
+            std::env::temp_dir().join(format!("unbak-vault-k8s-jwt-{}.txt", std::process::id()));
+        std::fs::write(&jwt_path, "synthetic-k8s-jwt-token\n").expect("write jwt");
+
+        let login_calls = Arc::new(AtomicUsize::new(0));
+        let secret_calls = Arc::new(AtomicUsize::new(0));
+        let login_calls_srv = Arc::clone(&login_calls);
+        let secret_calls_srv = Arc::clone(&secret_calls);
+
+        let (base_url, server_handle) = spawn_multi_mock_http_server(move |req| {
+            if req.starts_with("POST /v1/auth/kubernetes/login ") {
+                login_calls_srv.fetch_add(1, Ordering::SeqCst);
+                (
+                    "200 OK",
+                    serde_json::json!({
+                        "auth": {
+                            "client_token": "hvs.synthetic-k8s-tok",
+                            "lease_duration": 3600
+                        }
+                    })
+                    .to_string(),
+                    Some(Duration::from_millis(20)),
+                )
+            } else {
+                secret_calls_srv.fetch_add(1, Ordering::SeqCst);
+                if req.contains("x-vault-token: hvs.synthetic-k8s-tok")
+                    || req.contains("X-Vault-Token: hvs.synthetic-k8s-tok")
+                {
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "data": { "data": { "cred": "vault-cached-val" } }
+                        })
+                        .to_string(),
+                        None,
+                    )
+                } else {
+                    (
+                        "403 Forbidden",
+                        r#"{"errors":["permission denied"]}"#.to_owned(),
+                        None,
+                    )
+                }
+            }
+        })
+        .await;
+
+        let make_store = || {
+            HashiCorpVaultStore::new(HashiCorpVaultConfig {
+                address: base_url.clone(),
+                namespace: None,
+                kv_version: 2,
+                auth: HashiCorpVaultAuth::Kubernetes {
+                    mount: "kubernetes".to_owned(),
+                    role: "unbak-reader".to_owned(),
+                    jwt_path: jwt_path.clone(),
+                },
+            })
+            .expect("vault store")
+        };
+
+        let seq_store = make_store();
+        for _ in 0..4 {
+            let val = seq_store
+                .resolve_secret("secret/prod/pg#cred")
+                .await
+                .expect("resolve vault");
+            assert_eq!(val.expose_secret(), b"vault-cached-val");
+        }
+        assert_eq!(login_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(secret_calls.load(Ordering::SeqCst), 4);
+
+        login_calls.store(0, Ordering::SeqCst);
+        secret_calls.store(0, Ordering::SeqCst);
+        let conc_store = Arc::new(make_store());
+        let futs = (0..12).map(|_| {
+            let s = Arc::clone(&conc_store);
+            async move { s.resolve_secret("secret/prod/pg#cred").await }
+        });
+        let results = futures::future::try_join_all(futs)
+            .await
+            .expect("concurrent vault");
+        assert_eq!(results.len(), 12);
+        assert_eq!(login_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(secret_calls.load(Ordering::SeqCst), 12);
+
+        server_handle.abort();
+        let _ = std::fs::remove_file(&jwt_path);
+    }
+
+    #[tokio::test]
+    async fn token_cache_refreshes_after_expiry_and_respects_generation_invalidation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Verify TTL margin calculations (60s margin for long leases, half TTL for short leases,
+        // conservative 30s effective fallback when omitted, 0s for zero TTL).
+        assert_eq!(
+            compute_cache_ttl(Some(Duration::from_hours(1))),
+            Duration::from_mins(59)
+        );
+        assert_eq!(
+            compute_cache_ttl(Some(Duration::from_mins(2))),
+            Duration::from_mins(1)
+        );
+        assert_eq!(
+            compute_cache_ttl(Some(Duration::from_secs(10))),
+            Duration::from_secs(5)
+        );
+        assert_eq!(compute_cache_ttl(None), Duration::from_secs(30));
+        assert_eq!(compute_cache_ttl(Some(Duration::ZERO)), Duration::ZERO);
+
+        let cache = AsyncTokenCache::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        // 80ms raw TTL => 40ms effective cache TTL after half-TTL margin.
+        let lease1 = cache
+            .get_or_refresh(|| {
+                let c = Arc::clone(&calls);
+                async move {
+                    let n = c.fetch_add(1, Ordering::SeqCst) + 1;
+                    Ok((
+                        Zeroizing::new(format!("tok-{n}")),
+                        Some(Duration::from_millis(80)),
+                    ))
+                }
+            })
+            .await
+            .expect("first fetch");
+        assert_eq!(lease1.token.as_str(), "tok-1");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Immediate follow-up hits cache.
+        let lease1_hit = cache
+            .get_or_refresh(|| async {
+                Ok((
+                    Zeroizing::new("unexpected".to_owned()),
+                    Some(Duration::from_millis(80)),
+                ))
+            })
+            .await
+            .expect("cache hit");
+        assert_eq!(lease1_hit.token.as_str(), "tok-1");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Wait past the 40ms effective TTL: refreshes cleanly.
+        tokio::time::sleep(Duration::from_millis(55)).await;
+        let lease2 = cache
+            .get_or_refresh(|| {
+                let c = Arc::clone(&calls);
+                async move {
+                    let n = c.fetch_add(1, Ordering::SeqCst) + 1;
+                    Ok((
+                        Zeroizing::new(format!("tok-{n}")),
+                        Some(Duration::from_secs(120)),
+                    ))
+                }
+            })
+            .await
+            .expect("second fetch");
+        assert_eq!(lease2.token.as_str(), "tok-2");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Invalidating stale generation 1 must NOT evict generation 2.
+        if let TokenSource::HttpCache(gen1) = lease1.source {
+            cache.invalidate(gen1);
+        }
+        let lease2_still_cached = cache
+            .get_or_refresh(|| async { Ok((Zeroizing::new("unexpected".to_owned()), None)) })
+            .await
+            .expect("gen2 still cached");
+        assert_eq!(lease2_still_cached.token.as_str(), "tok-2");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn gcp_401_invalidates_cache_and_retries_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let gcp_auth = Arc::new(AtomicUsize::new(0));
+        let gcp_sec = Arc::new(AtomicUsize::new(0));
+        let gcp_auth_srv = Arc::clone(&gcp_auth);
+        let gcp_sec_srv = Arc::clone(&gcp_sec);
+        let gcp_b64 = B64.encode(b"gcp-after-retry");
+
+        let (gcp_url, gcp_srv) = spawn_multi_mock_http_server(move |req| {
+            if req.starts_with("GET /token ") {
+                let n = gcp_auth_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                (
+                    "200 OK",
+                    serde_json::json!({ "access_token": format!("gcp-tok-{n}"), "expires_in": 3600 })
+                        .to_string(),
+                    None,
+                )
+            } else {
+                gcp_sec_srv.fetch_add(1, Ordering::SeqCst);
+                if req.contains("Bearer gcp-tok-2") {
+                    (
+                        "200 OK",
+                        serde_json::json!({ "payload": { "data": gcp_b64 } }).to_string(),
+                        None,
+                    )
+                } else {
+                    ("401 Unauthorized", r#"{"error":"revoked"}"#.to_owned(), None)
+                }
+            }
+        })
+        .await;
+
+        let gcp = GcpSecretManagerStore::new(GcpSecretManagerConfig {
+            endpoint: gcp_url.clone(),
+            token_file: None,
+            access_token: None,
+            metadata_token_url: Some(format!("{gcp_url}/token")),
+        })
+        .expect("gcp store");
+        let val = gcp
+            .resolve_secret("projects/demo-proj/secrets/pg-cred")
+            .await
+            .expect("gcp retry succeeds");
+        assert_eq!(val.expose_secret(), b"gcp-after-retry");
+        assert_eq!(gcp_auth.load(Ordering::SeqCst), 2);
+        assert_eq!(gcp_sec.load(Ordering::SeqCst), 2);
+        gcp_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn azure_401_invalidates_cache_and_retries_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let az_auth = Arc::new(AtomicUsize::new(0));
+        let az_sec = Arc::new(AtomicUsize::new(0));
+        let az_auth_srv = Arc::clone(&az_auth);
+        let az_sec_srv = Arc::clone(&az_sec);
+
+        let (az_url, az_srv) = spawn_multi_mock_http_server(move |req| {
+            if req.starts_with("GET /imds ") {
+                let n = az_auth_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                (
+                    "200 OK",
+                    serde_json::json!({ "access_token": format!("az-tok-{n}"), "expires_in": "3600" })
+                        .to_string(),
+                    None,
+                )
+            } else {
+                az_sec_srv.fetch_add(1, Ordering::SeqCst);
+                if req.contains("Bearer az-tok-2") {
+                    ("200 OK", serde_json::json!({ "value": "az-after-retry" }).to_string(), None)
+                } else {
+                    ("401 Unauthorized", r#"{"error":"revoked"}"#.to_owned(), None)
+                }
+            }
+        })
+        .await;
+
+        let az = AzureKeyVaultStore::new(AzureKeyVaultConfig {
+            default_vault_url: None,
+            endpoint_override: Some(az_url.clone()),
+            token_file: None,
+            access_token: None,
+            imds_token_url: Some(format!("{az_url}/imds")),
+        })
+        .expect("azure store");
+        let val = az
+            .resolve_secret("https://prod-vault.vault.azure.net/secrets/pg-cred")
+            .await
+            .expect("azure retry succeeds");
+        assert_eq!(val.expose_secret(), b"az-after-retry");
+        assert_eq!(az_auth.load(Ordering::SeqCst), 2);
+        assert_eq!(az_sec.load(Ordering::SeqCst), 2);
+        az_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn vault_403_invalidates_cache_and_retries_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let jwt_path =
+            std::env::temp_dir().join(format!("unbak-vault-403-jwt-{}.txt", std::process::id()));
+        std::fs::write(&jwt_path, "synthetic-jwt\n").expect("write jwt");
+        let v_login = Arc::new(AtomicUsize::new(0));
+        let v_sec = Arc::new(AtomicUsize::new(0));
+        let v_login_srv = Arc::clone(&v_login);
+        let v_sec_srv = Arc::clone(&v_sec);
+
+        let (v_url, v_srv) = spawn_multi_mock_http_server(move |req| {
+            if req.starts_with("POST /v1/auth/kubernetes/login ") {
+                let n = v_login_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                (
+                    "200 OK",
+                    serde_json::json!({
+                        "auth": { "client_token": format!("hvs.tok-{n}"), "lease_duration": 3600 }
+                    })
+                    .to_string(),
+                    None,
+                )
+            } else {
+                v_sec_srv.fetch_add(1, Ordering::SeqCst);
+                if req.contains("hvs.tok-2") {
+                    (
+                        "200 OK",
+                        serde_json::json!({ "data": { "data": { "cred": "vault-after-retry" } } })
+                            .to_string(),
+                        None,
+                    )
+                } else {
+                    (
+                        "403 Forbidden",
+                        r#"{"errors":["revoked"]}"#.to_owned(),
+                        None,
+                    )
+                }
+            }
+        })
+        .await;
+
+        let vault = HashiCorpVaultStore::new(HashiCorpVaultConfig {
+            address: v_url,
+            namespace: None,
+            kv_version: 2,
+            auth: HashiCorpVaultAuth::Kubernetes {
+                mount: "kubernetes".to_owned(),
+                role: "unbak-reader".to_owned(),
+                jwt_path: jwt_path.clone(),
+            },
+        })
+        .expect("vault store");
+        let val = vault
+            .resolve_secret("secret/prod/pg#cred")
+            .await
+            .expect("vault retry succeeds");
+        assert_eq!(val.expose_secret(), b"vault-after-retry");
+        assert_eq!(v_login.load(Ordering::SeqCst), 2);
+        assert_eq!(v_sec.load(Ordering::SeqCst), 2);
+        v_srv.abort();
+        let _ = std::fs::remove_file(&jwt_path);
+    }
+
+    #[tokio::test]
+    async fn failed_auth_refresh_does_not_cache_errors_or_wedge_callers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let auth_calls = Arc::new(AtomicUsize::new(0));
+        let auth_calls_srv = Arc::clone(&auth_calls);
+        let gcp_b64 = B64.encode(b"gcp-recovered");
+
+        let (base_url, server_handle) = spawn_multi_mock_http_server(move |req| {
+            if req.starts_with("GET /token ") {
+                let n = auth_calls_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    (
+                        "500 Internal Server Error",
+                        r#"{"error":"transient"}"#.to_owned(),
+                        None,
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        serde_json::json!({ "access_token": "gcp-tok-ok", "expires_in": 3600 })
+                            .to_string(),
+                        None,
+                    )
+                }
+            } else {
+                (
+                    "200 OK",
+                    serde_json::json!({ "payload": { "data": gcp_b64 } }).to_string(),
+                    None,
+                )
+            }
+        })
+        .await;
+
+        let store = GcpSecretManagerStore::new(GcpSecretManagerConfig {
+            endpoint: base_url.clone(),
+            token_file: None,
+            access_token: None,
+            metadata_token_url: Some(format!("{base_url}/token")),
+        })
+        .expect("gcp store");
+
+        let err = store
+            .resolve_secret("projects/demo-proj/secrets/pg-cred")
+            .await
+            .expect_err("first call must fail");
+        assert!(matches!(err, KeyError::ExternalAccessDenied { .. }));
+
+        let val = store
+            .resolve_secret("projects/demo-proj/secrets/pg-cred")
+            .await
+            .expect("second call must recover immediately");
+        assert_eq!(val.expose_secret(), b"gcp-recovered");
+        assert_eq!(auth_calls.load(Ordering::SeqCst), 2);
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn token_file_rotation_reloads_on_disk_update_without_blocking() {
+        let token_path =
+            std::env::temp_dir().join(format!("unbak-gcp-token-rotate-{}.txt", std::process::id()));
+        std::fs::write(&token_path, "file-tok-v1\n").expect("write initial token");
+
+        let (base_url, server_handle) = spawn_multi_mock_http_server(move |req| {
+            let payload_val = if req.contains("Bearer file-tok-v2-rotated") {
+                "secret-v2"
+            } else if req.contains("Bearer file-tok-v1") {
+                "secret-v1"
+            } else {
+                return (
+                    "401 Unauthorized",
+                    r#"{"error":"unknown"}"#.to_owned(),
+                    None,
+                );
+            };
+            let b64 = B64.encode(payload_val.as_bytes());
+            (
+                "200 OK",
+                serde_json::json!({ "payload": { "data": b64 } }).to_string(),
+                None,
+            )
+        })
+        .await;
+
+        let store = GcpSecretManagerStore::new(GcpSecretManagerConfig {
+            endpoint: base_url,
+            token_file: Some(token_path.clone()),
+            access_token: None,
+            metadata_token_url: None,
+        })
+        .expect("gcp store");
+
+        let v1 = store
+            .resolve_secret("projects/demo-proj/secrets/pg-cred")
+            .await
+            .expect("initial file token");
+        assert_eq!(v1.expose_secret(), b"secret-v1");
+
+        // Second call hits file cache.
+        let v1_cached = store
+            .resolve_secret("projects/demo-proj/secrets/pg-cred")
+            .await
+            .expect("cached file token");
+        assert_eq!(v1_cached.expose_secret(), b"secret-v1");
+
+        // Rotate token file on disk with different length and updated mtime.
+        std::fs::write(&token_path, "file-tok-v2-rotated\n").expect("write rotated token");
+        let v2 = store
+            .resolve_secret("projects/demo-proj/secrets/pg-cred")
+            .await
+            .expect("rotated file token");
+        assert_eq!(v2.expose_secret(), b"secret-v2");
+
+        server_handle.abort();
+        let _ = std::fs::remove_file(&token_path);
     }
 }

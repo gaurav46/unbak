@@ -1879,6 +1879,7 @@ async fn secret_purpose_allowlist_rejects_non_credential_secrets_across_crud_pro
                 object_store_url: None,
                 secret_id: Some(tok_secret_id),
                 ssh_tunnel_secret_id: None,
+                worker_zone: None,
             },
             vec![],
         )
@@ -1890,6 +1891,7 @@ async fn secret_purpose_allowlist_rejects_non_credential_secrets_across_crud_pro
             unbak_server::models::LeaseProbeJobRequest {
                 worker_id: "worker-purpose-guard".to_owned(),
                 lease_ttl_secs: Some(30),
+                zone: None,
             },
             jiff::Timestamp::now(),
         )
@@ -4077,6 +4079,7 @@ async fn concurrent_probes_filter_unrelated_broadcast_wakeups() {
                 unbak_server::models::LeaseProbeJobRequest {
                     worker_id: format!("worker-probe-{idx}"),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 jiff::Timestamp::now(),
             )
@@ -4094,7 +4097,7 @@ async fn concurrent_probes_filter_unrelated_broadcast_wakeups() {
     for (idx, leased) in &leased_jobs {
         let worker_id = format!("worker-probe-{idx}");
         let job_id = leased.job.id;
-        if idx % 2 == 0 {
+        if idx.is_multiple_of(2) {
             let steps = vec![unbak_server::models::ProbeStepResult {
                 name: "Worker verification".to_owned(),
                 status: ProbeStepStatus::Pass,
@@ -4157,7 +4160,7 @@ async fn concurrent_probes_filter_unrelated_broadcast_wakeups() {
             .expect("missing response for leased job");
         let expected_worker = format!("worker-probe-{idx}");
         assert_eq!(resp.worker_id.as_deref(), Some(expected_worker.as_str()));
-        if idx % 2 == 0 {
+        if idx.is_multiple_of(2) {
             assert!(resp.ok, "expected even probe {idx} to succeed");
             assert_eq!(resp.status, ProbeStepStatus::Pass);
             assert!(

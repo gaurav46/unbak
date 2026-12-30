@@ -103,7 +103,13 @@ import type {
   PipelineTimelineResponse,
   PipelineUsageRollup,
   PlannedReadMode,
+  Policy,
+  PolicyColumnOrigin,
   PolicyColumnRule,
+  PolicyInheritanceConflict,
+  PolicyInheritanceStatusResponse,
+  SyncPolicyWithParentRequest,
+  SyncPolicyWithParentResponse,
   TableMode,
   TableSyncStatus,
   PolicyDefinition,
@@ -661,6 +667,7 @@ function createDefaultMockWorkers(): WorkerStatus[] {
   return [
     {
       worker_id: 'worker-prod-east-1',
+      zone: 'us-east-vpc',
       status: 'online',
       first_seen_at: new Date(now - (4 * 3600 + 18 * 60) * 1000).toISOString(),
       last_seen_at: new Date(now - 2_000).toISOString(),
@@ -672,6 +679,7 @@ function createDefaultMockWorkers(): WorkerStatus[] {
     },
     {
       worker_id: 'worker-prod-east-2',
+      zone: null,
       status: 'online',
       first_seen_at: new Date(now - (4 * 3600 + 12 * 60) * 1000).toISOString(),
       last_seen_at: new Date(now - 1_000).toISOString(),
@@ -2234,6 +2242,178 @@ function findVersion(policyId: string, v: number) {
   return pv;
 }
 
+function latestApprovedVersionOf(policyId: string): number | null {
+  const approvedVersions = state.policyVersions
+    .filter((v) => v.policy_id === policyId && v.state === 'approved')
+    .map((v) => v.version);
+  return approvedVersions.length > 0 ? Math.max(...approvedVersions) : null;
+}
+
+function mockColumnRulesEqual(a: PolicyColumnRule, b: PolicyColumnRule): boolean {
+  return (
+    a.action === b.action &&
+    (a.key_name ?? null) === (b.key_name ?? null) &&
+    (a.preset_id ?? null) === (b.preset_id ?? null) &&
+    (a.output_name ?? null) === (b.output_name ?? null) &&
+    (a.comment ?? null) === (b.comment ?? null) &&
+    (a.classification ?? null) === (b.classification ?? null) &&
+    JSON.stringify(a.transform_params ?? null) === JSON.stringify(b.transform_params ?? null)
+  );
+}
+
+function computeMockPolicyInheritance(policy: Policy): PolicyInheritanceStatusResponse {
+  if (!policy.parent_policy_id) {
+    return {
+      policy_id: policy.id,
+      parent_policy_id: null,
+      parent_policy_name: null,
+      inherited_parent_version: null,
+      parent_latest_approved_version: null,
+      parent_update_available: false,
+      pending_new_parent_rules: 0,
+      pending_updated_parent_rules: 0,
+      local_override_count: 0,
+      parent_definition: null,
+      column_origins: [],
+    };
+  }
+  const parent = state.policies.find((p) => p.id === policy.parent_policy_id) ?? null;
+  const parentLatestApproved = parent ? latestApprovedVersionOf(parent.id) : null;
+  const inheritedVer = policy.inherited_parent_version ?? null;
+  const parentUpdateAvailable =
+    parentLatestApproved !== null && inheritedVer !== null && parentLatestApproved > inheritedVer;
+
+  const baseParentDef =
+    parent && inheritedVer !== null
+      ? (state.policyVersions.find((v) => v.policy_id === parent.id && v.version === inheritedVer)
+          ?.definition ?? null)
+      : null;
+  const latestParentDef =
+    parent && parentLatestApproved !== null
+      ? (state.policyVersions.find(
+          (v) => v.policy_id === parent.id && v.version === parentLatestApproved,
+        )?.definition ?? null)
+      : null;
+  const childDef =
+    policy.latest_version > 0
+      ? (state.policyVersions.find(
+          (v) => v.policy_id === policy.id && v.version === policy.latest_version,
+        )?.definition ?? null)
+      : null;
+
+  const colKey = (s: string, t: string, c: string) => `${s}.${t}.${c}`;
+  const baseParentCols = new Map<string, PolicyColumnRule>();
+  for (const t of baseParentDef?.tables ?? []) {
+    for (const c of t.columns) {
+      baseParentCols.set(colKey(t.schema_name, t.table_name, c.column), c);
+    }
+  }
+
+  let pendingNewParentRules = 0;
+  let pendingUpdatedParentRules = 0;
+  if (parentUpdateAvailable && latestParentDef) {
+    for (const t of latestParentDef.tables) {
+      for (const c of t.columns) {
+        const k = colKey(t.schema_name, t.table_name, c.column);
+        const baseCol = baseParentCols.get(k);
+        if (!baseCol) {
+          pendingNewParentRules += 1;
+        } else if (!mockColumnRulesEqual(baseCol, c)) {
+          pendingUpdatedParentRules += 1;
+        }
+      }
+    }
+  }
+
+  const columnOrigins: PolicyColumnOrigin[] = [];
+  let localOverrideCount = 0;
+  for (const t of childDef?.tables ?? []) {
+    for (const c of t.columns) {
+      const k = colKey(t.schema_name, t.table_name, c.column);
+      const baseCol = baseParentCols.get(k) ?? null;
+      let origin: PolicyColumnOrigin['origin'];
+      if (!baseCol) {
+        origin = 'child_only';
+        localOverrideCount += 1;
+      } else if (baseCol.locked_for_children) {
+        origin = 'locked_by_parent';
+      } else if (!mockColumnRulesEqual(baseCol, c)) {
+        origin = 'overridden';
+        localOverrideCount += 1;
+      } else {
+        origin = 'inherited';
+      }
+      columnOrigins.push({
+        schema_name: t.schema_name,
+        table_name: t.table_name,
+        column: c.column,
+        origin,
+        parent_rule: baseCol,
+        introduced_in_parent_version: null,
+      });
+    }
+  }
+
+  return {
+    policy_id: policy.id,
+    parent_policy_id: policy.parent_policy_id,
+    parent_policy_name: parent?.name ?? null,
+    inherited_parent_version: inheritedVer,
+    parent_latest_approved_version: parentLatestApproved,
+    parent_update_available: parentUpdateAvailable,
+    pending_new_parent_rules: pendingNewParentRules,
+    pending_updated_parent_rules: pendingUpdatedParentRules,
+    local_override_count: localOverrideCount,
+    parent_definition: baseParentDef,
+    column_origins: columnOrigins,
+  };
+}
+
+function decorateMockPolicy(policy: Policy): Policy {
+  const latestApproved = latestApprovedVersionOf(policy.id);
+  if (!policy.parent_policy_id) {
+    return {
+      ...policy,
+      latest_approved_version: latestApproved,
+      parent_policy_id: null,
+      parent_policy_name: null,
+      inherited_parent_version: null,
+      parent_latest_approved_version: null,
+      parent_update_available: false,
+    };
+  }
+  const status = computeMockPolicyInheritance(policy);
+  return {
+    ...policy,
+    latest_approved_version: latestApproved,
+    parent_policy_id: status.parent_policy_id,
+    parent_policy_name: status.parent_policy_name,
+    inherited_parent_version: status.inherited_parent_version,
+    parent_latest_approved_version: status.parent_latest_approved_version,
+    parent_update_available: status.parent_update_available,
+  };
+}
+
+function decorateMockPipeline(pipeline: Pipeline): Pipeline {
+  const policy = state.policies.find((p) => p.id === pipeline.policy_id);
+  const decoratedPolicy = policy ? decorateMockPolicy(policy) : null;
+  let parentPolicyUpdateAvailable = Boolean(decoratedPolicy?.parent_update_available);
+  if (!parentPolicyUpdateAvailable && pipeline.parent_pipeline_id) {
+    const parentPipe = state.pipelines.find((p) => p.id === pipeline.parent_pipeline_id);
+    if (parentPipe) {
+      const parentPolicyLatest = latestApprovedVersionOf(parentPipe.policy_id);
+      if (parentPolicyLatest !== null && parentPolicyLatest > parentPipe.policy_version) {
+        parentPolicyUpdateAvailable = true;
+      }
+    }
+  }
+  return {
+    ...pipeline,
+    parent_pipeline_id: pipeline.parent_pipeline_id ?? null,
+    parent_policy_update_available: parentPolicyUpdateAvailable,
+  };
+}
+
 function parseVersion(raw: string | undefined): number {
   const v = Number(raw);
   if (!Number.isInteger(v) || v < 1) throw validation('version must be a positive integer');
@@ -2709,15 +2889,48 @@ function advanceRun(run: Run): 'committed' | 'progressed' | 'unchanged' {
         },
       ];
     }
+    const dlqActive = !isClearOnly && run.dead_letter_policy?.mode === 'quarantine_continue';
+    const partRejected = dlqActive && idx === 1 ? 31 : dlqActive && idx === 3 ? 11 : 0;
+    const partReason = idx === 1 ? 'Transform: invalid date format' : 'Sink: UTF-8 encoding error';
+    const partPrefix = (
+      run.dead_letter_policy?.uri_prefix ?? 's3://clinical-dlq-prod/unbak'
+    ).replace(/\/+$/, '');
+    const partArtifact =
+      partRejected > 0
+        ? [
+            {
+              uri: `${partPrefix}/run-${run.id.slice(0, 8)}/part-${String(idx + 1).padStart(2, '0')}-dlq.parquet.enc`,
+              row_count: partRejected,
+              byte_size: idx === 1 ? 14_540 : 5_939,
+              key_id: run.dead_letter_policy?.encryption_key_id ?? 'dlq-kek',
+              key_version: run.dead_letter_policy?.encryption_key_version ?? 3,
+            },
+          ]
+        : [];
+    const partReasons = partRejected > 0 ? { [partReason]: partRejected } : {};
+
+    next.rows_rejected = partRejected;
+    next.rejection_reasons = partReasons;
+    next.dead_letter_artifacts = partArtifact;
     next.write_manifest = {
       partition_id: next.partition_id,
       rows_in: rows,
       rows_out: rowsOut,
       bytes_written: bytesWritten,
       artifact_ids: isClearOnly ? [] : [`part-${next.partition_id}`],
+      rows_rejected: partRejected,
+      rejection_reasons: partReasons,
+      dead_letter_artifacts: partArtifact,
     };
     run.rows_in += rows;
     run.rows_out += rowsOut;
+    run.rows_rejected = (run.rows_rejected ?? 0) + partRejected;
+    if (partRejected > 0) {
+      run.rejection_reasons = {
+        ...(run.rejection_reasons ?? {}),
+        [partReason]: ((run.rejection_reasons ?? {})[partReason] ?? 0) + partRejected,
+      };
+    }
     run.bytes_written += bytesWritten;
     run.partitions_total = run.partitions.length;
     run.partitions_completed = run.partitions.filter((p) => p.status === 'completed').length;
@@ -2794,6 +3007,9 @@ function advanceRun(run: Run): 'committed' | 'progressed' | 'unchanged' {
     key_versions: run.key_versions,
     rows_in: run.rows_in,
     rows_out: run.rows_out,
+    rows_rejected: run.rows_rejected ?? 0,
+    rejection_reasons: run.rejection_reasons ?? {},
+    dead_letter_artifacts: run.partitions.flatMap((p) => p.dead_letter_artifacts ?? []),
     leak_scan_passed: true,
     fuzzy_pages_measured: 0,
     snapshot_hash: 'sha256:synthetic-snapshot',
@@ -4245,6 +4461,11 @@ export const handlers: HttpHandler[] = [
     '/users/invitations',
     async ({ request, caller }) => {
       requirePermission(caller, 'users:manage');
+      if (state.oidcConfig.enabled && state.oidcConfig.require_sso_auth) {
+        throw forbidden(
+          'local user invitations are disabled because SSO authentication is required',
+        );
+      }
       const body = await jsonBody<CreateUserInvitationRequest>(request);
       const email = body.email?.trim().toLowerCase() ?? '';
       if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
@@ -4329,6 +4550,9 @@ export const handlers: HttpHandler[] = [
   ),
   route('post', '/users/invitations/{id}/resend', async ({ params, caller }) => {
     requirePermission(caller, 'users:manage');
+    if (state.oidcConfig.enabled && state.oidcConfig.require_sso_auth) {
+      throw forbidden('local user invitations are disabled because SSO authentication is required');
+    }
     const id = params.id ?? '';
     const inv = state.invitations.find((item) => item.id === id);
     if (!inv) throw notFound('invitation', id);
@@ -4384,6 +4608,11 @@ export const handlers: HttpHandler[] = [
     'get',
     '/invitations/{token}',
     ({ params }) => {
+      if (state.oidcConfig.enabled && state.oidcConfig.require_sso_auth) {
+        throw forbidden(
+          'local invitation activation is disabled because SSO authentication is required',
+        );
+      }
       const token = params.token ?? '';
       const inv = state.invitations.find((item) => item.raw_token === token);
       if (!inv) throw notFound('invitation', 'token');
@@ -4409,6 +4638,11 @@ export const handlers: HttpHandler[] = [
     'post',
     '/invitations/{token}/accept',
     async ({ params, request }) => {
+      if (state.oidcConfig.enabled && state.oidcConfig.require_sso_auth) {
+        throw forbidden(
+          'local invitation activation is disabled because SSO authentication is required',
+        );
+      }
       const token = params.token ?? '';
       const inv = state.invitations.find((item) => item.raw_token === token);
       if (!inv) throw notFound('invitation', 'token');
@@ -4668,7 +4902,9 @@ export const handlers: HttpHandler[] = [
     'get',
     '/auth/password-reset/status',
     () => ({
-      smtp_configured: state.smtpSettings.configured,
+      smtp_configured:
+        state.smtpSettings.configured &&
+        !(state.oidcConfig.enabled && state.oidcConfig.require_sso_auth),
     }),
     { public: true },
   ),
@@ -4676,6 +4912,9 @@ export const handlers: HttpHandler[] = [
     'post',
     '/auth/password-reset/request',
     async ({ request }) => {
+      if (state.oidcConfig.enabled && state.oidcConfig.require_sso_auth) {
+        throw forbidden('local password reset is disabled because SSO authentication is required');
+      }
       const body = await jsonBody<RequestPasswordResetRequest>(request);
       const identifier = body.identifier?.trim().toLowerCase() ?? '';
       if (!identifier) {
@@ -4729,6 +4968,9 @@ export const handlers: HttpHandler[] = [
     'get',
     '/auth/password-reset/{token}',
     ({ params }) => {
+      if (state.oidcConfig.enabled && state.oidcConfig.require_sso_auth) {
+        throw forbidden('local password reset is disabled because SSO authentication is required');
+      }
       const token = params.token ?? '';
       const reset = state.passwordResets.find((item) => item.raw_token === token);
       if (!reset) throw notFound('password_reset', 'token');
@@ -4749,6 +4991,9 @@ export const handlers: HttpHandler[] = [
     'post',
     '/auth/password-reset/{token}/confirm',
     async ({ params, request }) => {
+      if (state.oidcConfig.enabled && state.oidcConfig.require_sso_auth) {
+        throw forbidden('local password reset is disabled because SSO authentication is required');
+      }
       const token = params.token ?? '';
       const reset = state.passwordResets.find((item) => item.raw_token === token);
       if (!reset) throw notFound('password_reset', 'token');
@@ -6418,6 +6663,7 @@ export const handlers: HttpHandler[] = [
         config: body.config ?? {},
         secret_id: body.secret_id ?? null,
         ssh_tunnel_secret_id: body.ssh_tunnel_secret_id ?? null,
+        worker_zone: body.worker_zone?.trim().toLowerCase() || null,
         created_by: caller.id,
         created_at: new Date().toISOString(),
       };
@@ -6479,6 +6725,9 @@ export const handlers: HttpHandler[] = [
       } else {
         existing.ssh_tunnel_secret_id = null;
       }
+    }
+    if ('worker_zone' in body) {
+      existing.worker_zone = body.worker_zone?.trim().toLowerCase() || null;
     }
     await appendMockAuditEntry(state, {
       actor_id: caller.id,
@@ -6626,6 +6875,7 @@ export const handlers: HttpHandler[] = [
         object_store_url: body.object_store_url ?? null,
         secret_id: body.secret_id ?? null,
         ssh_tunnel_secret_id: body.ssh_tunnel_secret_id ?? null,
+        worker_zone: body.worker_zone?.trim().toLowerCase() || null,
         created_by: caller.id,
         created_at: new Date().toISOString(),
       };
@@ -6697,6 +6947,9 @@ export const handlers: HttpHandler[] = [
       } else {
         existing.ssh_tunnel_secret_id = null;
       }
+    }
+    if ('worker_zone' in body) {
+      existing.worker_zone = body.worker_zone?.trim().toLowerCase() || null;
     }
     await appendMockAuditEntry(state, {
       actor_id: caller.id,
@@ -7460,7 +7713,7 @@ export const handlers: HttpHandler[] = [
     const snapshot = state.snapshots.find((s) => s.id === id);
     const catalog = state.catalogs.get(id);
     if (!snapshot || !catalog) throw notFound('snapshot', id);
-    return { snapshot, tables: catalog.tables };
+    return { snapshot, tables: catalog.tables, json_schemas: catalog.json_schemas ?? [] };
   }),
 
   // --- classifications ------------------------------------------------------------------------
@@ -7932,16 +8185,7 @@ export const handlers: HttpHandler[] = [
     const matching = includeArchived
       ? state.policies
       : state.policies.filter((p) => !p.archived_at);
-    return matching.map((policy) => {
-      const approvedVersions = state.policyVersions
-        .filter((v) => v.policy_id === policy.id && v.state === 'approved')
-        .map((v) => v.version);
-      const latestApproved = approvedVersions.length > 0 ? Math.max(...approvedVersions) : null;
-      return {
-        ...policy,
-        latest_approved_version: latestApproved,
-      };
-    });
+    return matching.map((policy) => decorateMockPolicy(policy));
   }),
   route(
     'post',
@@ -8066,10 +8310,36 @@ export const handlers: HttpHandler[] = [
       const targetMode = body.target_mode ?? source.target_mode;
       const targetDesc = body.description ?? source.description;
       const copyRules = body.copy_rules ?? true;
+      const isLinkedChild = body.inheritance_mode === 'linked_child';
+
+      if (isLinkedChild) {
+        if (source.archived_at) {
+          throw conflict(`cannot create linked child from archived policy \`${source.name}\``);
+        }
+        if (source.parent_policy_id) {
+          throw validation('nested child policies (depth > 1) are not supported');
+        }
+      }
 
       let copiedDef = null;
       let copiedFromVersion: number | null = null;
-      if (copyRules) {
+      if (isLinkedChild) {
+        const approvedVersions = state.policyVersions
+          .filter((v) => v.policy_id === source.id && v.state === 'approved')
+          .map((v) => v.version);
+        const latestApproved = approvedVersions.length > 0 ? Math.max(...approvedVersions) : null;
+        const verNum = body.source_version ?? latestApproved;
+        if (verNum === null) {
+          throw conflict(
+            `parent policy \`${source.name}\` must have an approved version before creating a linked child`,
+          );
+        }
+        const pv = findVersion(source.id, verNum);
+        const problem = validatePolicyDefinition(targetEnv, pv.definition);
+        if (problem) throw validation(problem);
+        copiedDef = structuredClone(pv.definition);
+        copiedFromVersion = verNum;
+      } else if (copyRules) {
         const verNum =
           body.source_version ?? (source.latest_version > 0 ? source.latest_version : null);
         if (verNum !== null) {
@@ -8097,7 +8367,7 @@ export const handlers: HttpHandler[] = [
           finalized_at: null,
         });
       }
-      const cloned = {
+      const cloned: Policy = {
         id: newPolicyId,
         name: body.name,
         description: targetDesc,
@@ -8107,6 +8377,8 @@ export const handlers: HttpHandler[] = [
         sink_id: targetSinkId,
         latest_version: copiedDef ? 1 : 0,
         latest_version_state: copiedDef ? ('draft' as const) : null,
+        parent_policy_id: isLinkedChild ? source.id : null,
+        inherited_parent_version: isLinkedChild ? copiedFromVersion : null,
         created_by: caller.id,
         created_at: now,
         archived_at: null,
@@ -8124,6 +8396,7 @@ export const handlers: HttpHandler[] = [
           source_policy_id: source.id,
           source_version: copiedFromVersion,
           copy_rules: copyRules,
+          inheritance_mode: isLinkedChild ? 'linked_child' : 'detached',
         },
       });
       emitMockEvent(caller, {
@@ -8134,10 +8407,136 @@ export const handlers: HttpHandler[] = [
         summary: `${caller.username} cloned policy "${cloned.name}"`,
         severity: 'success',
       });
-      return cloned;
+      return decorateMockPolicy(cloned);
     },
     { status: 201 },
   ),
+  route('get', '/policies/{id}/inheritance', ({ params, caller }) => {
+    requirePermission(caller, 'catalog:read');
+    const policy = findPolicy(params.id ?? '');
+    return computeMockPolicyInheritance(policy);
+  }),
+  route(
+    'post',
+    '/policies/{id}/sync-parent',
+    async ({ request, params, caller }) => {
+      requirePermission(caller, 'policies:author');
+      const policy = findPolicy(params.id ?? '');
+      if (policy.archived_at) throw conflict('cannot sync an archived policy');
+      if (!policy.parent_policy_id) throw validation('policy is not linked to a parent policy');
+      const parent = findPolicy(policy.parent_policy_id);
+      const body = await jsonBody<SyncPolicyWithParentRequest>(request).catch(
+        (): SyncPolicyWithParentRequest => ({}),
+      );
+      const latestParentApproved = latestApprovedVersionOf(parent.id);
+      const targetParentVersion = body.parent_version ?? latestParentApproved;
+      if (targetParentVersion === null) {
+        throw conflict(`parent policy \`${parent.name}\` has no approved version`);
+      }
+      const fromParentVersion = policy.inherited_parent_version ?? targetParentVersion;
+      const baseParentDef =
+        policy.inherited_parent_version !== null && policy.inherited_parent_version !== undefined
+          ? findVersion(parent.id, policy.inherited_parent_version).definition
+          : { tables: [] };
+      const targetParentDef = findVersion(parent.id, targetParentVersion).definition;
+      const childDef =
+        policy.latest_version > 0
+          ? findVersion(policy.id, policy.latest_version).definition
+          : { tables: [] };
+
+      const mergedTables = structuredClone(targetParentDef.tables);
+      const conflicts: PolicyInheritanceConflict[] = [];
+      let addedParentRules = 0;
+      let updatedParentRules = 0;
+      let keptOverrides = 0;
+
+      const colKey = (s: string, t: string, c: string) => `${s}.${t}.${c}`;
+      const baseCols = new Map<string, PolicyColumnRule>();
+      for (const t of baseParentDef.tables) {
+        for (const c of t.columns) baseCols.set(colKey(t.schema_name, t.table_name, c.column), c);
+      }
+      const childCols = new Map<string, PolicyColumnRule>();
+      for (const t of childDef.tables) {
+        for (const c of t.columns) childCols.set(colKey(t.schema_name, t.table_name, c.column), c);
+      }
+
+      for (const t of mergedTables) {
+        for (let i = 0; i < t.columns.length; i += 1) {
+          const targetCol = t.columns[i];
+          if (!targetCol) continue;
+          const k = colKey(t.schema_name, t.table_name, targetCol.column);
+          const baseCol = baseCols.get(k);
+          const childCol = childCols.get(k);
+          const childOverrode =
+            childCol !== undefined && (!baseCol || !mockColumnRulesEqual(childCol, baseCol));
+          if (!baseCol) {
+            addedParentRules += 1;
+          } else if (!mockColumnRulesEqual(baseCol, targetCol)) {
+            updatedParentRules += 1;
+          }
+          if (childOverrode && childCol) {
+            if (targetCol.locked_for_children) {
+              conflicts.push({
+                kind: 'locked_by_parent',
+                schema_name: t.schema_name,
+                table_name: t.table_name,
+                column: targetCol.column,
+                message: `Parent locked ${t.schema_name}.${t.table_name}.${targetCol.column}; local override was replaced with the mandatory parent rule.`,
+              });
+            } else {
+              t.columns[i] = { ...structuredClone(childCol), locked_for_children: false };
+              keptOverrides += 1;
+            }
+          }
+        }
+      }
+
+      const mergedDef: PolicyDefinition = {
+        ...structuredClone(childDef),
+        tables: mergedTables,
+      };
+      const nextVersionNum = policy.latest_version + 1;
+      const now = new Date().toISOString();
+      const newVersion = {
+        id: nextMockId(MOCK_ID_KIND.policyVersion),
+        policy_id: policy.id,
+        version: nextVersionNum,
+        definition: mergedDef,
+        definition_hash: definitionHash(mergedDef),
+        state: 'draft' as const,
+        author_id: caller.id,
+        created_at: now,
+        submitted_at: null,
+        finalized_at: null,
+      };
+      state.policyVersions.push(newVersion);
+      policy.latest_version = nextVersionNum;
+      policy.latest_version_state = 'draft';
+      policy.inherited_parent_version = targetParentVersion;
+
+      const response: SyncPolicyWithParentResponse = {
+        policy: decorateMockPolicy(policy),
+        version: newVersion,
+        from_parent_version: fromParentVersion,
+        to_parent_version: targetParentVersion,
+        added_parent_rules: addedParentRules,
+        updated_parent_rules: updatedParentRules,
+        kept_overrides: keptOverrides,
+        conflicts,
+      };
+      return response;
+    },
+    { status: 201 },
+  ),
+  route('post', '/policies/{id}/detach', ({ params, caller }) => {
+    requirePermission(caller, 'policies:author');
+    const policy = findPolicy(params.id ?? '');
+    if (policy.archived_at) throw conflict('cannot detach an archived policy');
+    if (!policy.parent_policy_id) throw validation('policy is not linked to a parent policy');
+    policy.parent_policy_id = null;
+    policy.inherited_parent_version = null;
+    return decorateMockPolicy(policy);
+  }),
   route('post', '/policies/{id}/archive', async ({ params, caller }) => {
     requirePermission(caller, 'policies:author');
     const policy = findPolicy(params.id ?? '');
@@ -11187,7 +11586,7 @@ export const handlers: HttpHandler[] = [
   route('get', '/pipelines', ({ request, caller }) => {
     requirePermission(caller, 'catalog:read');
     const url = new URL(request.url);
-    return filterMockPipelines(url);
+    return filterMockPipelines(url).map((p) => decorateMockPipeline(p));
   }),
   route('get', '/pipelines/health-summary', ({ request, caller }) => {
     requirePermission(caller, 'catalog:read');
@@ -11971,6 +12370,7 @@ export const handlers: HttpHandler[] = [
           body.include_destination_metadata_columns ??
           Boolean(source.include_destination_metadata_columns),
         tags: resolveMockPipelineTags(state, body.tag_ids ?? source.tags.map((t) => t.id)),
+        parent_pipeline_id: body.link_to_parent ? sourceId : null,
         created_by: caller.id,
         created_at: new Date().toISOString(),
       };
@@ -12200,7 +12600,9 @@ export const handlers: HttpHandler[] = [
         destination_namespace_format: destFormat,
         destination_table_prefix: destPrefix,
         include_destination_metadata_columns: Boolean(body.include_destination_metadata_columns),
+        dead_letter_policy: body.dead_letter_policy ?? { mode: 'fail_partition' },
         tags: resolveMockPipelineTags(state, body.tag_ids ?? []),
+        worker_zone: body.worker_zone?.trim().toLowerCase() || null,
         created_by: caller.id,
         created_at: new Date().toISOString(),
       };
@@ -12550,8 +12952,14 @@ export const handlers: HttpHandler[] = [
     if (body.include_destination_metadata_columns !== undefined) {
       existing.include_destination_metadata_columns = body.include_destination_metadata_columns;
     }
+    if (body.dead_letter_policy !== undefined) {
+      existing.dead_letter_policy = body.dead_letter_policy ?? { mode: 'fail_partition' };
+    }
     if (body.tag_ids !== undefined) {
       existing.tags = resolveMockPipelineTags(state, body.tag_ids);
+    }
+    if ('worker_zone' in body) {
+      existing.worker_zone = body.worker_zone?.trim().toLowerCase() || null;
     }
 
     await appendMockAuditEntry(state, {
@@ -13945,6 +14353,7 @@ export const handlers: HttpHandler[] = [
         include_destination_metadata_columns: Boolean(
           pipeline.include_destination_metadata_columns,
         ),
+        dead_letter_policy: pipeline.dead_letter_policy ?? { mode: 'fail_partition' },
         destination_targets: destinationTargets,
         ...(rawSelected !== null ? { selected_tables: [...rawSelected] } : {}),
         policy_tables_total: policyTablesTotal,
@@ -13952,6 +14361,8 @@ export const handlers: HttpHandler[] = [
         partitions,
         rows_in: 0,
         rows_out: 0,
+        rows_rejected: 0,
+        rejection_reasons: {},
         bytes_written: 0,
         key_versions: Object.fromEntries([...keyNames].map((k) => [k as string, 3])),
         triggered_by: caller.id,
@@ -14559,6 +14970,7 @@ export const handlers: HttpHandler[] = [
     return {
       ...state.signupSettings,
       allowed_domains: [...state.signupSettings.allowed_domains],
+      overridden_by_sso: Boolean(state.oidcConfig.enabled && state.oidcConfig.require_sso_auth),
     };
   }),
   route('put', '/settings/signup', async ({ request, caller }) => {
@@ -14610,11 +15022,13 @@ export const handlers: HttpHandler[] = [
         `high-risk role \`${defaultRole}\` cannot be assigned as the default self-service signup role`,
       );
     }
+    const overriddenBySso = Boolean(state.oidcConfig.enabled && state.oidcConfig.require_sso_auth);
     state.signupSettings = {
       enabled: Boolean(body.enabled),
       allowed_domains: deduped,
       default_role: roleRec.name,
       updated_at: new Date().toISOString(),
+      overridden_by_sso: overriddenBySso,
     };
     await appendMockAuditEntry(state, {
       actor_id: caller.id,
@@ -14631,6 +15045,7 @@ export const handlers: HttpHandler[] = [
     return {
       ...state.signupSettings,
       allowed_domains: [...state.signupSettings.allowed_domains],
+      overridden_by_sso: overriddenBySso,
     };
   }),
   route('get', '/notifications/smtp', ({ caller }) => {
@@ -16575,6 +16990,49 @@ function mockTransformSamples(
         const delta = (gridKm / 111.32) * (u - 0.5);
         return { input, output: (base + delta).toFixed(6) };
       }
+      case 'array_map': {
+        const elemRule = params?.element_rule;
+        if (!elemRule) return { input, output: null };
+        const preserveNulls = params?.preserve_null_elements !== false;
+        const innerType = lt.startsWith('list<') && lt.endsWith('>') ? lt.slice(5, -1) : 'utf8';
+        try {
+          const parsed: unknown = JSON.parse(input);
+          if (!Array.isArray(parsed)) return { input, output: null };
+          const out = parsed.map((el) => {
+            if (el === null) {
+              if (preserveNulls || elemRule.action !== 'constant') return null;
+              const res = mockTransformSamples(
+                policyId,
+                tableRef,
+                column,
+                elemRule.action,
+                innerType,
+                entityType,
+                elemRule.key_name ?? keyName,
+                [''],
+                elemRule.transform_params ?? null,
+              );
+              return res[0]?.output ?? null;
+            }
+            const strVal = typeof el === 'string' ? el : JSON.stringify(el);
+            const res = mockTransformSamples(
+              policyId,
+              tableRef,
+              column,
+              elemRule.action,
+              innerType,
+              entityType,
+              elemRule.key_name ?? keyName,
+              [strVal],
+              elemRule.transform_params ?? null,
+            );
+            return res[0]?.output ?? null;
+          });
+          return { input, output: JSON.stringify(out) };
+        } catch {
+          return { input, output: null };
+        }
+      }
       case 'custom_categorical': {
         const entries = params?.values ?? [];
         if (entries.length === 0) return { input, output: null };
@@ -16615,6 +17073,24 @@ function mockTransformSamples(
         const decimals = input.includes('.') ? (input.split('.')[1]?.length ?? 2) : 0;
         const formatted = decimals > 0 ? rawVal.toFixed(decimals) : String(Math.floor(rawVal));
         return { input, output: formatted };
+      }
+      case 'random_boolean': {
+        const pct = params?.percent_true ?? 50;
+        if (!Number.isFinite(pct) || pct < 0 || pct > 100) {
+          return { input, output: null };
+        }
+        if (pct <= 0) {
+          return { input, output: 'false' };
+        }
+        if (pct >= 100) {
+          return { input, output: 'true' };
+        }
+        const consistent = Boolean(params?.consistent);
+        const seed = consistent
+          ? `${policyId}|${keyName}|${tableRef}|${column}|${input}`
+          : `${policyId}|${tableRef}|${column}|${input}|row-${idx}`;
+        const u = Number.parseInt(deterministicHex(seed, 8), 16) / 0x100000000;
+        return { input, output: u < pct / 100 ? 'true' : 'false' };
       }
       case 'random_timestamp': {
         const startLit = parseTemporalLiteral(params?.start_timestamp ?? '');

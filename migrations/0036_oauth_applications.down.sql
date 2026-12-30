@@ -1,4 +1,4 @@
--- 0033_oauth_applications.down.sql
+-- 0036_oauth_applications.down.sql
 -- Revert workspace-owned OAuth2 applications and api_tokens.oauth_application_id.
 
 DROP INDEX IF EXISTS idx_api_tokens_oauth_application_id;
@@ -9,7 +9,7 @@ ALTER TABLE api_tokens
 DO $$
 BEGIN
     IF EXISTS (SELECT 1 FROM api_tokens WHERE oauth_application_id IS NOT NULL) THEN
-        RAISE EXCEPTION 'cannot roll back 0033_oauth_applications while OAuth2 application tokens still exist';
+        RAISE EXCEPTION 'cannot roll back 0036_oauth_applications while OAuth2 application tokens still exist';
     END IF;
 END $$;
 

@@ -1054,6 +1054,7 @@ impl DiscoveryLeaseClient for RecordingDiscoveryClient {
             created_at: jiff::Timestamp::now(),
             started_at: Some(jiff::Timestamp::now()),
             finished_at: None,
+            worker_zone: None,
         })
     }
 
@@ -1087,6 +1088,7 @@ impl DiscoveryLeaseClient for RecordingDiscoveryClient {
                 created_at: now,
                 started_at: Some(now),
                 finished_at: Some(now),
+                worker_zone: None,
             },
             snapshot: SourceSnapshot {
                 id: snap_id,
@@ -1126,6 +1128,7 @@ impl DiscoveryLeaseClient for RecordingDiscoveryClient {
             created_at: jiff::Timestamp::now(),
             started_at: Some(jiff::Timestamp::now()),
             finished_at: Some(jiff::Timestamp::now()),
+            worker_zone: None,
         })
     }
 }
@@ -1152,6 +1155,7 @@ async fn process_leased_discovery_sends_heartbeats_during_wide_table_classificat
         created_at: now,
         latest_snapshot_id: None,
         is_sample: false,
+        worker_zone: None,
     };
     let leased = unbak_server::models::LeasedDiscoveryJob {
         job: DiscoveryJob {
@@ -1169,6 +1173,7 @@ async fn process_leased_discovery_sends_heartbeats_during_wide_table_classificat
             created_at: now,
             started_at: Some(now),
             finished_at: None,
+            worker_zone: None,
         },
         connection: conn,
         custom_rule_packs: Vec::new(),
@@ -1373,6 +1378,7 @@ async fn discover_and_classify_source_aborts_on_cancellation_during_wide_classif
         created_at: jiff::Timestamp::now(),
         latest_snapshot_id: None,
         is_sample: false,
+        worker_zone: None,
     };
 
     let cancel_trigger = cancel.clone();
@@ -1423,6 +1429,7 @@ async fn discover_and_classify_source_releases_byte_budget_sequentially_per_tabl
         created_at: jiff::Timestamp::now(),
         latest_snapshot_id: None,
         is_sample: false,
+        worker_zone: None,
     };
 
     // Measure exact single-table peak ByteBudget consumption first.
@@ -1569,6 +1576,7 @@ async fn discover_and_classify_source_runs_tables_concurrently_with_deterministi
         created_at: jiff::Timestamp::now(),
         latest_snapshot_id: None,
         is_sample: false,
+        worker_zone: None,
     };
 
     let sample_delay = std::time::Duration::from_millis(20);
@@ -1797,6 +1805,7 @@ async fn discover_and_classify_source_cancels_siblings_and_releases_permits_on_m
         created_at: jiff::Timestamp::now(),
         latest_snapshot_id: None,
         is_sample: false,
+        worker_zone: None,
     };
 
     let err = tokio::time::timeout(
@@ -1840,6 +1849,7 @@ async fn discover_and_classify_source_completes_multi_batch_tables_under_tight_s
         created_at: jiff::Timestamp::now(),
         latest_snapshot_id: None,
         is_sample: false,
+        worker_zone: None,
     };
 
     // Build a single multi-batch table (4 batches x 64 rows = 256 rows) to measure exact peak.

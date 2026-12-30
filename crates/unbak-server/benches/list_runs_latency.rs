@@ -77,10 +77,14 @@ async fn run_benchmark() {
                 wave_index: None,
                 attempt_history: Vec::new(),
                 memory_limit_bytes: None,
+                rows_rejected: 0,
+                rejection_reasons: BTreeMap::new(),
+                dead_letter_artifacts: Vec::new(),
+                dead_letter_policy: None,
             });
         }
         let run_ts = base_ts + SignedDuration::from_secs(i64::from(run_idx));
-        let pipe_id = if run_idx % 5 == 0 {
+        let pipe_id = if run_idx.is_multiple_of(5) {
             other_pipeline_id
         } else {
             pipeline.id
@@ -102,6 +106,8 @@ async fn run_benchmark() {
                 key_versions: BTreeMap::new(),
                 rows_in: 256,
                 rows_out: 256,
+                rows_rejected: 0,
+                rejection_reasons: BTreeMap::new(),
                 bytes_written: 4_096,
                 triggered_by: op.id(),
                 started_at: run_ts,
@@ -119,6 +125,7 @@ async fn run_benchmark() {
                 destination_namespace_format: None,
                 destination_table_prefix: None,
                 include_destination_metadata_columns: false,
+                dead_letter_policy: None,
                 destination_targets: Vec::new(),
                 selected_tables: None,
                 policy_tables_total: None,
@@ -127,6 +134,7 @@ async fn run_benchmark() {
                 diagnostic_logging: false,
                 diagnostic_expires_at: None,
                 diagnostic_reason: None,
+                worker_zone: None,
             })
             .expect("seed historical run");
     }
@@ -257,7 +265,7 @@ async fn run_high_history_benchmark() {
             target_run_id = hist_run_id;
         }
         let run_ts = base_ts + SignedDuration::from_secs(i64::from(run_idx));
-        let status = if run_idx % 4 == 0 {
+        let status = if run_idx.is_multiple_of(4) {
             RunStatus::Failed
         } else {
             RunStatus::Committed
@@ -279,6 +287,8 @@ async fn run_high_history_benchmark() {
                 key_versions: BTreeMap::new(),
                 rows_in: 64,
                 rows_out: 64,
+                rows_rejected: 0,
+                rejection_reasons: BTreeMap::new(),
                 bytes_written: 1_024,
                 triggered_by: op.id(),
                 started_at: run_ts,
@@ -296,6 +306,7 @@ async fn run_high_history_benchmark() {
                 destination_namespace_format: None,
                 destination_table_prefix: None,
                 include_destination_metadata_columns: false,
+                dead_letter_policy: None,
                 destination_targets: Vec::new(),
                 selected_tables: None,
                 policy_tables_total: None,
@@ -304,6 +315,7 @@ async fn run_high_history_benchmark() {
                 diagnostic_logging: false,
                 diagnostic_expires_at: None,
                 diagnostic_reason: None,
+                worker_zone: None,
             })
             .expect("seed high-history run");
     }

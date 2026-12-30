@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
 import type { SecretRef } from '../api/types';
 import * as secretEnvelope from '../lib/secretEnvelope';
+import { EXTERNAL_SECRET_BACKENDS } from '../lib/secretMetadata';
 import { server } from '../mocks/server';
 import { EditSecretDialog } from './EditSecretDialog';
 
@@ -1134,6 +1135,328 @@ describe('EditSecretDialog', () => {
     );
     expect(within(tokenDialog).getByText(/key material for/i)).toHaveTextContent(
       /Key material for Tokenization key is generated on the server and cannot be overwritten manually\./i,
+    );
+  });
+
+  it('keeps an empty role="status" node mounted before server changes and populates the same node when the secret updates externally', () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    const { rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <EditSecretDialog secret={CONNECTION_CRED_SECRET} onClose={vi.fn()} onUpdated={vi.fn()} />
+      </QueryClientProvider>,
+    );
+
+    const dialog = screen.getByRole('dialog');
+    const statusNode = within(dialog).getByRole('status');
+    expect(statusNode).toBeEmptyDOMElement();
+
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <EditSecretDialog
+          secret={{ ...CONNECTION_CRED_SECRET, version: 2 }}
+          onClose={vi.fn()}
+          onUpdated={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    expect(within(dialog).getByRole('status')).toBe(statusNode);
+    expect(statusNode).toHaveTextContent(
+      /this secret was updated on the server while you were editing \(version is now v2\)/i,
+    );
+  });
+
+  it('renders provider placeholder, spellCheck=false, Test Reference, and backend-aware labels for all four external backends', async () => {
+    const user = userEvent.setup();
+    const capturedValidateBodies: Array<Record<string, unknown>> = [];
+
+    server.use(
+      http.post(`${API_BASE}/keys/validate-external-ref`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        capturedValidateBodies.push(body);
+        return HttpResponse.json({
+          storage_backend: body.storage_backend,
+          valid: true,
+          syntax_valid: true,
+          readable: true,
+          message: `Verified in ${String(body.storage_backend)}.`,
+          hint: null,
+        });
+      }),
+    );
+
+    for (const backend of EXTERNAL_SECRET_BACKENDS) {
+      const externalSecret: SecretRef = {
+        id: `sec-ext-${backend.value}`,
+        name: `prod-${backend.value}-cred`,
+        purpose: 'connection_credential',
+        kek_id: `external:${backend.value}`,
+        storage_backend: backend.value,
+        external_ref: backend.refPlaceholder,
+        algorithm: 'external-ref',
+        version: 3,
+        created_by: 'u-admin',
+        created_at: '2026-04-01T00:00:00Z',
+        rotated_at: null,
+        used_by: [],
+      };
+
+      const { unmount } = render(<EditSecretHarness initialSecret={externalSecret} />);
+      const dialog = screen.getByRole('dialog');
+
+      expect(
+        within(dialog).getByRole('form', { name: 'Edit external secret reference' }),
+      ).toBeInTheDocument();
+      expect(within(dialog).getByRole('button', { name: 'Save Reference' })).toBeInTheDocument();
+      expect(
+        within(dialog).queryByRole('button', { name: /save & encrypt/i }),
+      ).not.toBeInTheDocument();
+
+      const refInput = within(dialog).getByLabelText(/^external secret reference$/i);
+      expect(refInput).toHaveAttribute('placeholder', backend.refPlaceholder);
+      expect(refInput).toHaveAttribute('spellcheck', 'false');
+      expect(within(dialog).getByText(new RegExp(backend.label, 'i'))).toBeInTheDocument();
+
+      await user.click(within(dialog).getByRole('button', { name: /test reference/i }));
+      expect(await within(dialog).findByTestId('external-ref-validation-banner')).toHaveTextContent(
+        `Verified in ${backend.value}.`,
+      );
+
+      unmount();
+    }
+
+    expect(capturedValidateBodies).toHaveLength(EXTERNAL_SECRET_BACKENDS.length);
+    for (const [idx, backend] of EXTERNAL_SECRET_BACKENDS.entries()) {
+      expect(capturedValidateBodies[idx]).toEqual({
+        storage_backend: backend.value,
+        external_ref: backend.refPlaceholder,
+      });
+    }
+  });
+
+  it('uses Save Changes when only the external secret name changes and Save Reference when the reference changes', async () => {
+    const user = userEvent.setup();
+    const awsSecret: SecretRef = {
+      id: 'sec-ext-aws-rename',
+      name: 'prod-clinical-db-cred',
+      purpose: 'connection_credential',
+      kek_id: 'external:aws_secrets_manager',
+      storage_backend: 'aws_secrets_manager',
+      external_ref: 'arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/db-cred',
+      algorithm: 'external-ref',
+      version: 3,
+      created_by: 'u-admin',
+      created_at: '2026-04-01T00:00:00Z',
+      rotated_at: null,
+      used_by: [],
+    };
+
+    render(<EditSecretHarness initialSecret={awsSecret} />);
+    const dialog = screen.getByRole('dialog');
+
+    // Initial state displays Save Reference.
+    expect(within(dialog).getByRole('button', { name: 'Save Reference' })).toBeInTheDocument();
+
+    // Changing only the name switches the primary label to Save Changes.
+    const nameInput = within(dialog).getByLabelText(/secret name/i);
+    await user.clear(nameInput);
+    await user.paste('prod-clinical-db-cred-v2');
+    expect(within(dialog).getByRole('button', { name: 'Save Changes' })).toBeInTheDocument();
+
+    // Changing the external reference switches the primary label back to Save Reference.
+    const refInput = within(dialog).getByLabelText(/^external secret reference$/i);
+    await user.clear(refInput);
+    await user.paste('arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/db-cred-v2');
+    expect(within(dialog).getByRole('button', { name: 'Save Reference' })).toBeInTheDocument();
+  });
+
+  it('clears prior validation banners on edit and discards stale in-flight Test Reference responses', async () => {
+    const user = userEvent.setup();
+    const resolvers: Array<(res: Response) => void> = [];
+    const awsSecret: SecretRef = {
+      id: 'sec-ext-aws-race',
+      name: 'prod-clinical-db-cred',
+      purpose: 'connection_credential',
+      kek_id: 'external:aws_secrets_manager',
+      storage_backend: 'aws_secrets_manager',
+      external_ref: 'arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/db-cred',
+      algorithm: 'external-ref',
+      version: 3,
+      created_by: 'u-admin',
+      created_at: '2026-04-01T00:00:00Z',
+      rotated_at: null,
+      used_by: [],
+    };
+
+    server.use(
+      http.post(`${API_BASE}/keys/validate-external-ref`, () => {
+        return new Promise<Response>((resolve) => {
+          resolvers.push(resolve);
+        });
+      }),
+    );
+
+    render(<EditSecretHarness initialSecret={awsSecret} />);
+    const dialog = screen.getByRole('dialog');
+    const refInput = within(dialog).getByLabelText(/^external secret reference$/i);
+    const testBtn = within(dialog).getByRole('button', { name: /test reference/i });
+
+    // Start first Test Reference request.
+    await user.click(testBtn);
+    await waitFor(() => {
+      expect(resolvers).toHaveLength(1);
+    });
+    expect(testBtn).toHaveAttribute('aria-busy', 'true');
+
+    // Edit externalRef while first request is still in flight -> clears pending state and invalidates request #1.
+    await user.clear(refInput);
+    await user.paste('arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/db-cred-new');
+    expect(testBtn).not.toHaveAttribute('aria-busy');
+
+    // Resolve stale request #1 -> must be ignored (no banner shown).
+    resolvers[0]!(
+      HttpResponse.json({
+        storage_backend: 'aws_secrets_manager',
+        valid: true,
+        syntax_valid: true,
+        readable: true,
+        message: 'Stale response from old ARN.',
+        hint: null,
+      }),
+    );
+    await Promise.resolve();
+    expect(within(dialog).queryByTestId('external-ref-validation-banner')).not.toBeInTheDocument();
+
+    // Run Test Reference for the new ARN and verify banner appears, then disappears on subsequent edit.
+    await user.click(testBtn);
+    await waitFor(() => {
+      expect(resolvers).toHaveLength(2);
+    });
+    resolvers[1]!(
+      HttpResponse.json({
+        storage_backend: 'aws_secrets_manager',
+        valid: true,
+        syntax_valid: true,
+        readable: true,
+        message: 'Verified new ARN.',
+        hint: null,
+      }),
+    );
+    expect(await within(dialog).findByTestId('external-ref-validation-banner')).toHaveTextContent(
+      'Verified new ARN.',
+    );
+
+    await user.type(refInput, '-v2');
+    expect(within(dialog).queryByTestId('external-ref-validation-banner')).not.toBeInTheDocument();
+
+    // Start request #3 and close the dialog before it resolves -> stale response is discarded on unmount.
+    await user.click(testBtn);
+    await waitFor(() => {
+      expect(resolvers).toHaveLength(3);
+    });
+    await user.click(within(dialog).getByRole('button', { name: /^cancel$/i }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    resolvers[2]!(
+      HttpResponse.json({
+        storage_backend: 'aws_secrets_manager',
+        valid: true,
+        syntax_valid: true,
+        readable: true,
+        message: 'Response after dialog closed.',
+        hint: null,
+      }),
+    );
+    await Promise.resolve();
+
+    // Reopen dialog -> clean state with no stale banner.
+    await user.click(screen.getByRole('button', { name: /reopen edit modal/i }));
+    const reopened = screen.getByRole('dialog');
+    expect(
+      within(reopened).queryByTestId('external-ref-validation-banner'),
+    ).not.toBeInTheDocument();
+  });
+
+  it('allows non-blocking Save Reference during emergency rotations even when Test Reference returns a warning', async () => {
+    const user = userEvent.setup();
+    const sealSpy = vi.spyOn(secretEnvelope, 'sealSecretForUpdate');
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    const onUpdated = vi.fn();
+    const awsSecret: SecretRef = {
+      id: 'sec-ext-aws-emergency',
+      name: 'prod-clinical-db-cred',
+      purpose: 'connection_credential',
+      kek_id: 'external:aws_secrets_manager',
+      storage_backend: 'aws_secrets_manager',
+      external_ref: 'arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/db-cred',
+      algorithm: 'external-ref',
+      version: 3,
+      created_by: 'u-admin',
+      created_at: '2026-04-01T00:00:00Z',
+      rotated_at: null,
+      used_by: [],
+    };
+
+    server.use(
+      http.post(`${API_BASE}/keys/validate-external-ref`, () =>
+        HttpResponse.json({
+          storage_backend: 'aws_secrets_manager',
+          valid: false,
+          syntax_valid: true,
+          readable: false,
+          message: 'Remote secret manager endpoint temporarily unreachable.',
+          hint: 'You can still save the reference during emergency rotation.',
+        }),
+      ),
+      http.patch(`${API_BASE}/keys/:id`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        capturedBodies.push(body);
+        return HttpResponse.json({
+          ...awsSecret,
+          external_ref:
+            typeof body.external_ref === 'string' ? body.external_ref : awsSecret.external_ref,
+          version: 4,
+          rotated_at: new Date().toISOString(),
+        });
+      }),
+    );
+
+    render(<EditSecretHarness initialSecret={awsSecret} onUpdated={onUpdated} />);
+    const dialog = screen.getByRole('dialog');
+
+    const refInput = within(dialog).getByLabelText(/^external secret reference$/i);
+    await user.clear(refInput);
+    const emergencyArn =
+      'arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/db-cred-emergency';
+    await user.paste(emergencyArn);
+
+    await user.click(within(dialog).getByRole('button', { name: /test reference/i }));
+    expect(await within(dialog).findByTestId('external-ref-validation-banner')).toHaveTextContent(
+      /remote secret manager endpoint temporarily unreachable/i,
+    );
+
+    await user.click(within(dialog).getByLabelText(/update reason/i));
+    await user.paste('Emergency credential failover');
+    await user.click(within(dialog).getByRole('button', { name: 'Save Reference' }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+
+    expect(sealSpy).not.toHaveBeenCalled();
+    expect(capturedBodies).toHaveLength(1);
+    expect(capturedBodies[0]).toMatchObject({
+      name: null,
+      external_ref: emergencyArn,
+      pqc_encrypted_secret: null,
+      reason: 'Emergency credential failover',
+    });
+    expect(onUpdated).toHaveBeenCalledWith(
+      expect.objectContaining({ version: 4, external_ref: emergencyArn }),
+      true,
     );
   });
 });

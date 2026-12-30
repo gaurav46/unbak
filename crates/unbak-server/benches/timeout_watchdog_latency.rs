@@ -90,6 +90,10 @@ fn make_partition(
         finished_at: is_completed.then(|| started_at + SignedDuration::from_secs(1)),
         attempt_history,
         memory_limit_bytes: None,
+        rows_rejected: 0,
+        rejection_reasons: BTreeMap::new(),
+        dead_letter_artifacts: Vec::new(),
+        dead_letter_policy: None,
     }
 }
 
@@ -138,6 +142,8 @@ fn make_active_run(
         key_versions: BTreeMap::new(),
         rows_in: 0,
         rows_out: 0,
+        rows_rejected: 0,
+        rejection_reasons: BTreeMap::new(),
         bytes_written: 0,
         triggered_by,
         started_at: base_ts,
@@ -154,6 +160,7 @@ fn make_active_run(
         destination_namespace_format: None,
         destination_table_prefix: None,
         include_destination_metadata_columns: false,
+        dead_letter_policy: None,
         destination_targets: Vec::new(),
         selected_tables: None,
         policy_tables_total: None,
@@ -163,6 +170,7 @@ fn make_active_run(
         diagnostic_logging: false,
         diagnostic_expires_at: None,
         diagnostic_reason: None,
+        worker_zone: None,
     }
 }
 
@@ -207,8 +215,10 @@ async fn setup_seeded_store(
                 destination_namespace_format: None,
                 destination_table_prefix: None,
                 include_destination_metadata_columns: None,
+                dead_letter_policy: None,
                 tag_ids: None,
                 memory_limit_bytes: None,
+                worker_zone: None,
             },
         )
         .await
