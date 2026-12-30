@@ -1,18 +1,15 @@
-import { useRef } from 'react';
+import { useRef, useState } from 'react';
 import {
   BookOpen,
-  Check,
   Circle,
   CircleDot,
   CircleExclamationPoint,
   ClipboardList,
-  Copy,
   Database,
   KeyRound,
   Network,
   ShieldCheck,
 } from 'lucide-react';
-import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import {
   getConnectorSetupGuide,
   type GuideSection,
@@ -20,7 +17,8 @@ import {
   type SetupGuideContext,
 } from '../lib/connectorSetupGuides';
 import type { GuideSectionId } from '../lib/connectorSetupGuideState';
-import { useCopyFeedback } from '../lib/useCopyFeedback';
+import type { CopyFeedbackStatus } from '../lib/useCopyFeedback';
+import { CopyButton } from './FormControls';
 import { ScrollableRegion } from './ScrollableRegion';
 
 function SectionIcon({
@@ -52,45 +50,21 @@ function SectionIcon({
 }
 
 function GuideSnippetBlock({ snippet }: { snippet: GuideSnippet }) {
-  const announce = useLiveAnnounce();
-  const { status, copy } = useCopyFeedback({
-    allowExecCommandFallback: true,
-    resetStatusOnTimeout: true,
-    onSuccess: () => announce(`Copied ${snippet.label}`),
-    onError: () => announce(`Failed to copy ${snippet.label}`),
-  });
-  const isCopied = status === 'copied';
-  const isFailed = status === 'failed';
+  const [copyStatus, setCopyStatus] = useState<CopyFeedbackStatus>('idle');
+  const isFailed = copyStatus === 'failed';
 
   return (
     <div className="space-y-1.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="text-[11px] font-medium text-slate-600">{snippet.label}</span>
-        <button
-          type="button"
-          onClick={() => void copy(snippet.code, snippet.id)}
-          aria-label={
-            isCopied
-              ? `Copied ${snippet.label}`
-              : isFailed
-                ? `Failed to copy ${snippet.label}`
-                : snippet.copyAriaLabel
-          }
-          className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium focus-ring-visible transition-colors ${
-            isFailed
-              ? 'border-rose-400 bg-rose-50 text-rose-700 hover:bg-rose-100'
-              : 'border-outline bg-slate-50 text-slate-700 hover:bg-slate-100'
-          }`}
-        >
-          {isCopied ? (
-            <Check className="h-3 w-3 text-emerald-700" aria-hidden="true" />
-          ) : isFailed ? (
-            <CircleExclamationPoint className="h-3 w-3 text-rose-700" aria-hidden="true" />
-          ) : (
-            <Copy className="h-3 w-3 text-slate-500" aria-hidden="true" />
-          )}
-          <span>{isCopied ? 'Copied' : isFailed ? 'Copy failed' : 'Copy'}</span>
-        </button>
+        <CopyButton
+          value={snippet.code}
+          copyKey={snippet.id}
+          itemLabel={snippet.label}
+          ariaLabel={snippet.copyAriaLabel}
+          surface="subtle"
+          onStatusChange={setCopyStatus}
+        />
       </div>
       <ScrollableRegion
         axis="x"

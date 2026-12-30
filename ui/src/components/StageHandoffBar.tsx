@@ -4,7 +4,7 @@ import {
   type GovernanceStageCompletion,
   type GovernanceStageId,
 } from '../lib/governanceStages';
-import { ActionButton } from './FormControls';
+import { ActionButton, CompactPillButton } from './FormControls';
 import { ScrollableRegion } from './ScrollableRegion';
 import { StepStatusIndicator } from './StepStatusIndicator';
 
@@ -49,10 +49,13 @@ export function StageHandoffBar({
       data-testid="stage-handoff-bar"
       className={`rounded-xl border border-slate-200 bg-white px-4 py-2.5 shadow-xs flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 print:hidden ${className ?? ''}`}
     >
-      <ScrollableRegion ariaLabel="Governance workflow stages" className="min-w-0 flex-1">
+      <ScrollableRegion
+        ariaLabel="Governance workflow stages"
+        className="min-w-0 basis-full sm:basis-0 sm:flex-1"
+      >
         <ol
           aria-label="Governance workflow stages"
-          className="relative flex items-center gap-1.5 sm:gap-2 text-xs whitespace-nowrap"
+          className="relative flex items-center gap-1.5 sm:gap-2 py-1 px-0.5 text-xs whitespace-nowrap"
         >
           {GOVERNANCE_STAGES.map((stage, index) => {
             const isActive = stage.id === activeStage;
@@ -75,7 +78,7 @@ export function StageHandoffBar({
                     aria-current="step"
                     data-stage-id={stage.id}
                     data-stage-status={stageStatus}
-                    className="inline-flex items-center gap-1.5 rounded-full bg-indigo-100 px-2.5 py-0.5 font-semibold text-indigo-800"
+                    className="inline-flex min-h-6 items-center gap-1.5 rounded-full bg-indigo-100 px-2.5 py-1 leading-4 font-semibold text-indigo-800"
                   >
                     {isCompleted ? (
                       <Check className="h-3.5 w-3.5 text-indigo-600 shrink-0" aria-hidden="true" />
@@ -94,12 +97,13 @@ export function StageHandoffBar({
                     />
                   </span>
                 ) : onSelectStage ? (
-                  <button
-                    type="button"
+                  <CompactPillButton
+                    tone="ghost"
+                    shape="pill"
                     onClick={() => onSelectStage(stage.id)}
                     data-stage-id={stage.id}
                     data-stage-status={stageStatus}
-                    className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 font-medium transition-colors hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 ${
+                    className={`text-xs leading-4 ${
                       isCompleted ? 'text-slate-700' : 'text-slate-500'
                     }`}
                   >
@@ -120,12 +124,12 @@ export function StageHandoffBar({
                       prefix=", "
                       showVisual={false}
                     />
-                  </button>
+                  </CompactPillButton>
                 ) : (
                   <span
                     data-stage-id={stage.id}
                     data-stage-status={stageStatus}
-                    className={`inline-flex items-center gap-1.5 font-medium ${
+                    className={`inline-flex min-h-6 items-center gap-1.5 py-1 leading-4 font-medium ${
                       isCompleted ? 'text-slate-600' : 'text-slate-500'
                     }`}
                   >

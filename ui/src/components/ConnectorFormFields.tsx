@@ -1,11 +1,8 @@
 import { useRef, useState, type ReactNode, type RefObject } from 'react';
 import {
-  Check,
   ChevronDown,
   ChevronRight,
   CircleCheck,
-  CircleExclamationPoint,
-  Copy,
   Info,
   Lock,
   ShieldCheck,
@@ -13,7 +10,6 @@ import {
 } from 'lucide-react';
 import type { SecretRef, WorkerStatus } from '../api/types';
 import { WorkerZoneSelector } from './WorkerZoneSelector';
-import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import {
   ALL_CONNECTOR_SECRET_PURPOSES,
   PG_SSL_MODES,
@@ -41,9 +37,16 @@ import {
 } from '../lib/connectorFormState';
 import { formatSecretPurposeLabel } from '../lib/secretMetadata';
 import { S3_SCHEME_RE, parseAzureUri } from '../lib/storageUri';
-import { useCopyFeedback } from '../lib/useCopyFeedback';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
-import { FieldError, FormField, OutlinedButton, Select, TextArea, TextInput } from './FormControls';
+import {
+  CopyButton,
+  FieldError,
+  FormField,
+  OutlinedButton,
+  Select,
+  TextArea,
+  TextInput,
+} from './FormControls';
 import { useDisclosureProps } from './useDisclosureProps';
 import { LiveStatusRegion } from './LiveStatusRegion';
 import { QueryBackedSelect, type PickerQueryStatus } from './PickerQueryState';
@@ -312,14 +315,6 @@ function SshTunnelSection({
   const scanHost = value.sshTunnelHost.trim() || '<host>';
   const scanPort = value.sshTunnelPort.trim() || '22';
   const sshKeyscanCommand = `ssh-keyscan -p ${scanPort} ${scanHost} | ssh-keygen -lf -`;
-  const announce = useLiveAnnounce();
-  const { status: copyCommandStatus, copy: copyKeyscanCommand } = useCopyFeedback({
-    allowExecCommandFallback: true,
-    resetStatusOnTimeout: true,
-    onSuccess: () => announce('Copied ssh-keyscan command'),
-    onError: () => announce('Failed to copy ssh-keyscan command'),
-  });
-  const isCopyFailed = copyCommandStatus === 'failed';
   const fingerprintHelperId = `${idPrefix}-ssh-tunnel-fingerprint-helper`;
 
   return (
@@ -464,37 +459,12 @@ function SshTunnelSection({
                   {sshKeyscanCommand}
                 </code>
               </div>
-              <button
-                type="button"
-                onClick={() => void copyKeyscanCommand(sshKeyscanCommand)}
-                aria-label={
-                  copyCommandStatus === 'copied'
-                    ? 'Copied ssh-keyscan command'
-                    : isCopyFailed
-                      ? 'Failed to copy ssh-keyscan command'
-                      : 'Copy ssh-keyscan command'
-                }
-                className={`inline-flex shrink-0 items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium focus-ring-visible transition-colors ${
-                  isCopyFailed
-                    ? 'border-rose-400 bg-rose-50 text-rose-700 hover:bg-rose-100'
-                    : 'border-outline bg-white text-slate-700 hover:bg-slate-50'
-                }`}
-              >
-                {copyCommandStatus === 'copied' ? (
-                  <Check className="h-3 w-3 text-emerald-700" aria-hidden="true" />
-                ) : isCopyFailed ? (
-                  <CircleExclamationPoint className="h-3 w-3 text-rose-700" aria-hidden="true" />
-                ) : (
-                  <Copy className="h-3 w-3 text-slate-500" aria-hidden="true" />
-                )}
-                <span>
-                  {copyCommandStatus === 'copied'
-                    ? 'Copied'
-                    : isCopyFailed
-                      ? 'Copy failed'
-                      : 'Copy'}
-                </span>
-              </button>
+              <CopyButton
+                value={sshKeyscanCommand}
+                itemLabel="ssh-keyscan command"
+                surface="white"
+                className="shrink-0"
+              />
             </div>
           </div>
 

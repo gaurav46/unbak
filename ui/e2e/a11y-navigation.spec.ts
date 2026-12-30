@@ -1,5 +1,14 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page } from '@playwright/test';
+import {
+  auditStageHandoffBarTargets,
+  expectMinTargetBox,
+  expectNonIntersectingSpacingCircles,
+  expectZeroTargetSizeViolations,
+  setAuditTheme,
+  TARGET_SIZE_VIEWPORTS,
+  type LabeledTargetBox,
+} from './helpers/targetSizeAudit';
 
 const PASSWORD = 'demo-password';
 
@@ -478,30 +487,7 @@ test.describe('Accessibility: skip link, document titles, landmarks, and live an
   test('Account Settings permissions disclosure meets 24px target-size in Light and Dark themes with desktop account menu closed and open', async ({
     page,
   }) => {
-    async function expectZeroTargetSizeViolations(context: string) {
-      const results = await new AxeBuilder({ page }).withRules(['target-size']).analyze();
-      const summary = results.violations.map((v) => ({
-        id: v.id,
-        nodes: v.nodes.map((n) => ({
-          target: n.target,
-          html: n.html,
-          failureSummary: n.failureSummary,
-        })),
-      }));
-      expect(summary, `Expected zero target-size violations on ${context}`).toEqual([]);
-    }
-
-    async function setDesktopTheme(theme: 'Light' | 'Dark') {
-      const themeGroup = page.getByRole('group', { name: 'Theme' });
-      await themeGroup.getByRole('button', { name: theme, exact: true }).click();
-      if (theme === 'Dark') {
-        await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
-      } else {
-        await expect(page.locator('html')).not.toHaveAttribute('data-theme', 'dark');
-      }
-    }
-
-    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.setViewportSize(TARGET_SIZE_VIEWPORTS.desktop);
     await page.goto('/');
     await signIn(page, 'casey.admin');
 
@@ -519,20 +505,122 @@ test.describe('Accessibility: skip link, document titles, landmarks, and live an
     await expect(permissionsBtn).toBeVisible();
 
     for (const theme of ['Light', 'Dark'] as const) {
-      await setDesktopTheme(theme);
+      await setAuditTheme(page, theme);
 
-      const box = await permissionsBtn.boundingBox();
-      expect(box, `Expected bounding box for permissions disclosure (${theme})`).not.toBeNull();
-      expect(box!.height).toBeGreaterThanOrEqual(24);
+      await expectMinTargetBox(permissionsBtn, `permissions disclosure (${theme})`);
 
-      await expectZeroTargetSizeViolations(`Account Settings (${theme}, menu closed)`);
+      await expectZeroTargetSizeViolations(page, `Account Settings (${theme}, menu closed)`);
 
       await desktopMenuBtn.click();
       await expect(page.getByRole('menu', { name: /^account menu$/i })).toBeVisible();
-      await expectZeroTargetSizeViolations(`Account Settings (${theme}, menu open)`);
+      await expectZeroTargetSizeViolations(page, `Account Settings (${theme}, menu open)`);
 
       await page.keyboard.press('Escape');
       await expect(page.getByRole('menu', { name: /^account menu$/i })).toBeHidden();
+    }
+  });
+
+  test('governance routes, Add Sink copy buttons, pipeline usage badges, and pipeline checkboxes meet WCAG 2.2 SC 2.5.8 in Light and Dark themes', async ({
+    page,
+  }) => {
+    test.slow();
+    await page.setViewportSize(TARGET_SIZE_VIEWPORTS.desktop);
+    await page.goto('/');
+    await signIn(page, 'casey.admin');
+
+    const primaryNav = page.getByRole('navigation', { name: 'Primary navigation' });
+    const governanceRoutes = [
+      {
+        route: '/connections',
+        navLabel: /connections & snapshots/i,
+        title: 'Connections & Snapshots - unbak',
+      },
+      {
+        route: '/classifications',
+        navLabel: /classification queue/i,
+        title: 'Classification Queue - unbak',
+      },
+      { route: '/policies', navLabel: /policy editor/i, title: 'Policy Editor - unbak' },
+      {
+        route: '/approvals',
+        navLabel: /approvals \(four-eyes\)/i,
+        title: 'Approvals (Four-Eyes) - unbak',
+      },
+      { route: '/pipelines', navLabel: /pipelines & runs/i, title: 'Pipelines & Runs - unbak' },
+    ] as const;
+
+    for (const theme of ['Light', 'Dark'] as const) {
+      await setAuditTheme(page, theme);
+
+      for (const spec of governanceRoutes) {
+        await primaryNav.getByRole('link', { name: spec.navLabel }).click();
+        await expect(page).toHaveTitle(spec.title);
+        await page.waitForLoadState('networkidle');
+
+        const ctx = `${spec.route} (1280x800, ${theme})`;
+        await auditStageHandoffBarTargets(page, ctx);
+        await expectZeroTargetSizeViolations(page, ctx);
+
+        if (spec.route === '/connections') {
+          const usageBadges = page.getByRole('button', { name: /^View \d+ pipelines? using /i });
+          const badgeCount = await usageBadges.count();
+          expect(badgeCount, `Expected pipeline usage badges on ${ctx}`).toBeGreaterThan(0);
+          for (let i = 0; i < badgeCount; i += 1) {
+            await expectMinTargetBox(usageBadges.nth(i), `${ctx} pipeline usage badge #${i + 1}`);
+          }
+
+          const sinksSection = page.getByRole('region', { name: /target sinks/i });
+          await sinksSection.getByRole('button', { name: /add sink/i }).click();
+          const sinkForm = sinksSection.getByRole('form', { name: /register target sink/i });
+          await expect(sinkForm).toBeVisible();
+
+          // Enable SSH tunnel so the bastion ssh-keyscan CopyButton renders alongside guide CopyButtons.
+          await sinkForm.getByLabel(/ssh tunnel method/i).selectOption('ssh_key');
+          const keyscanCopyBtn = sinkForm.getByRole('button', {
+            name: /copy ssh-keyscan command/i,
+          });
+          const keyscanBox = await expectMinTargetBox(
+            keyscanCopyBtn,
+            `${ctx} Add Sink ssh-keyscan Copy button`,
+          );
+
+          const guideCopyButtons = sinksSection
+            .getByRole('complementary', { name: /setup guide/i })
+            .getByRole('button', { name: /^copy /i });
+          const guideCopyCount = await guideCopyButtons.count();
+          expect(guideCopyCount, `Expected setup guide Copy buttons on ${ctx}`).toBeGreaterThan(0);
+
+          const copyTargets: LabeledTargetBox[] = [{ label: 'ssh-keyscan-copy', box: keyscanBox }];
+          for (let i = 0; i < guideCopyCount; i += 1) {
+            const box = await expectMinTargetBox(
+              guideCopyButtons.nth(i),
+              `${ctx} Add Sink guide Copy button #${i + 1}`,
+            );
+            copyTargets.push({ label: `guide-copy-${i}`, box });
+          }
+          expectNonIntersectingSpacingCircles(copyTargets, `${ctx} Add Sink copy buttons`);
+          await expectZeroTargetSizeViolations(page, `${ctx} Add Sink form`);
+
+          await sinkForm.getByRole('button', { name: /^cancel$/i }).click();
+          const discardDialog = page.getByRole('dialog', { name: /unsaved sink changes/i });
+          await expect(discardDialog).toBeVisible();
+          await discardDialog.getByRole('button', { name: /discard changes/i }).click();
+          await expect(sinkForm).toHaveCount(0);
+        }
+
+        if (spec.route === '/pipelines') {
+          const firstCheckbox = page.getByRole('checkbox', { name: /^Select pipeline /i }).first();
+          await expect(firstCheckbox).toBeVisible();
+          const checkboxWrapper = firstCheckbox.locator('xpath=ancestor::label[1]');
+          await expectMinTargetBox(checkboxWrapper, `${ctx} pipeline selection checkbox wrapper`);
+
+          const wasChecked = await firstCheckbox.isChecked();
+          await checkboxWrapper.click();
+          await expect(firstCheckbox).toBeChecked({ checked: !wasChecked });
+          await checkboxWrapper.click();
+          await expect(firstCheckbox).toBeChecked({ checked: wasChecked });
+        }
+      }
     }
   });
 });
