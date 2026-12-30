@@ -2,6 +2,7 @@ import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it } from 'vitest';
+import { API_BASE } from '../../api/client';
 import { server } from '../../mocks/server';
 import { renderAppAs } from '../../test/renderApp';
 
@@ -155,7 +156,7 @@ describe('UserManagementScreen — Groups tab & Users group filter', () => {
     await openGroupsTab(user);
 
     server.use(
-      http.delete('/api/groups/:groupId/members/:userId', () =>
+      http.delete(`${API_BASE}/groups/:groupId/members/:userId`, () =>
         HttpResponse.json({ message: 'Cannot remove member' }, { status: 500 }),
       ),
     );
