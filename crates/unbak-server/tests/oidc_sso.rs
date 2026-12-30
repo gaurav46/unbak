@@ -21,10 +21,12 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tower::ServiceExt as _;
-use unbak_server::models::{LoginResponse, OidcAdminConfigResponse, OidcStatusResponse, Role};
+use unbak_server::models::{
+    LoginResponse, OidcAdminConfigResponse, OidcStatusResponse, Role, UpdateUserRequest,
+};
 use unbak_server::{
-    AppState, InMemoryStore, MetadataStore, NewUser, OIDC_TX_COOKIE_NAME, OidcConfig, OidcEnvInput,
-    OidcRuntime, PQC_TOKEN_PREFIX, build_router, hash_password_async, secret_string,
+    AppState, AuthUser, InMemoryStore, MetadataStore, NewUser, OIDC_TX_COOKIE_NAME, OidcConfig,
+    OidcEnvInput, OidcRuntime, PQC_TOKEN_PREFIX, build_router, hash_password_async, secret_string,
 };
 
 struct MockAuthCode {
@@ -541,14 +543,64 @@ async fn oidc_full_pkce_login_syncs_roles_issues_pqc_token_and_writes_audit() {
     );
 }
 
+fn assert_oidc_error_redirect(
+    resp: &axum::response::Response,
+    expected_code: &str,
+    expected_return_to: Option<&str>,
+    expect_clear_cookie: bool,
+) {
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(
+        resp.headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let location = resp
+        .headers()
+        .get(header::LOCATION)
+        .expect("redirect location")
+        .to_str()
+        .expect("utf8 location");
+    assert!(
+        location.starts_with("/auth/oidc/callback?"),
+        "unexpected redirect location: {location}"
+    );
+    let parsed = reqwest::Url::parse(&format!("https://placeholder.invalid{location}"))
+        .expect("parse redirect location");
+    let query_map: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+    assert_eq!(
+        query_map.get("error_code").map(String::as_str),
+        Some(expected_code)
+    );
+    assert_eq!(
+        query_map.get("return_to").map(String::as_str),
+        expected_return_to
+    );
+    assert!(!query_map.contains_key("error"));
+    assert!(!query_map.contains_key("error_description"));
+
+    let set_cookie = resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok());
+    if expect_clear_cookie {
+        let cookie_str = set_cookie.expect("expected Set-Cookie clearing tx cookie");
+        assert!(cookie_str.starts_with(&format!("{OIDC_TX_COOKIE_NAME}=;")));
+        assert!(cookie_str.contains("Max-Age=0"));
+    } else {
+        assert!(set_cookie.is_none());
+    }
+}
+
 #[tokio::test]
-async fn oidc_rejects_invalid_state_nonce_pkce_and_signature_with_401_and_audit() {
+async fn oidc_rejects_invalid_state_nonce_pkce_and_signature_with_error_redirect_and_audit() {
     let (issuer, idp) = spawn_mock_idp().await;
     let store = Arc::new(InMemoryStore::new());
     let oidc = build_oidc_runtime(&issuer, false);
     let app = build_router(AppState::new(store.clone()).with_oidc(oidc));
 
-    // 1. Invalid state returns 401.
+    // 1. Invalid state redirects with session_expired and clears tx cookie.
     let bad_state = app
         .clone()
         .oneshot(
@@ -559,11 +611,11 @@ async fn oidc_rejects_invalid_state_nonce_pkce_and_signature_with_401_and_audit(
         )
         .await
         .expect("bad state");
-    assert_eq!(bad_state.status(), StatusCode::UNAUTHORIZED);
+    assert_oidc_error_redirect(&bad_state, "session_expired", None, true);
 
-    // 2. Invalid nonce returns 401.
+    // 2. Invalid nonce redirects with provider_error, preserves return_to, and clears tx cookie.
     *idp.next_override_nonce.lock().expect("lock") = Some("wrong-nonce".to_owned());
-    let (code, state, cookie) = run_authorize_and_idp(&app, None).await;
+    let (code, state, cookie) = run_authorize_and_idp(&app, Some("/pipelines")).await;
     let bad_nonce = app
         .clone()
         .oneshot(
@@ -574,10 +626,10 @@ async fn oidc_rejects_invalid_state_nonce_pkce_and_signature_with_401_and_audit(
         )
         .await
         .expect("bad nonce");
-    assert_eq!(bad_nonce.status(), StatusCode::UNAUTHORIZED);
+    assert_oidc_error_redirect(&bad_nonce, "provider_error", Some("/pipelines"), true);
     *idp.next_override_nonce.lock().expect("lock") = None;
 
-    // 3. Invalid ID token signature returns 401.
+    // 3. Invalid ID token signature redirects with provider_error.
     *idp.next_tamper_signature.lock().expect("lock") = true;
     let (code, state, cookie) = run_authorize_and_idp(&app, None).await;
     let bad_sig = app
@@ -590,10 +642,10 @@ async fn oidc_rejects_invalid_state_nonce_pkce_and_signature_with_401_and_audit(
         )
         .await
         .expect("bad sig");
-    assert_eq!(bad_sig.status(), StatusCode::UNAUTHORIZED);
+    assert_oidc_error_redirect(&bad_sig, "provider_error", None, true);
     *idp.next_tamper_signature.lock().expect("lock") = false;
 
-    // 4. PKCE verifier rejection at token endpoint returns 401.
+    // 4. PKCE verifier rejection at token endpoint redirects with provider_error.
     *idp.reject_pkce.lock().expect("lock") = true;
     let (code, state, cookie) = run_authorize_and_idp(&app, None).await;
     let bad_pkce = app
@@ -606,7 +658,7 @@ async fn oidc_rejects_invalid_state_nonce_pkce_and_signature_with_401_and_audit(
         )
         .await
         .expect("bad pkce");
-    assert_eq!(bad_pkce.status(), StatusCode::UNAUTHORIZED);
+    assert_oidc_error_redirect(&bad_pkce, "provider_error", None, true);
 
     // All 4 rejections must be recorded in the hash-chained audit log as `auth.oidc.login` rejected.
     let audit = store.list_audit(Default::default()).await.expect("audit");
@@ -616,6 +668,208 @@ async fn oidc_rejects_invalid_state_nonce_pkce_and_signature_with_401_and_audit(
         .filter(|e| e.action == "auth.oidc.login" && e.metadata["outcome"] == "rejected")
         .collect();
     assert_eq!(rejected.len(), 4);
+}
+
+#[tokio::test]
+async fn oidc_authorize_redirects_on_disabled_and_discovery_failure() {
+    // 1. OIDC disabled on authorize and callback redirects with sso_disabled.
+    let store = Arc::new(InMemoryStore::new());
+    let disabled_app = build_router(AppState::new(store.clone()));
+
+    let auth_disabled = disabled_app
+        .clone()
+        .oneshot(
+            Request::get("/api/auth/oidc/authorize?return_to=%2Fpolicies")
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("authorize disabled");
+    assert_oidc_error_redirect(&auth_disabled, "sso_disabled", Some("/policies"), false);
+
+    // Open redirect return_to is dropped on error redirects.
+    let open_redirect = disabled_app
+        .clone()
+        .oneshot(
+            Request::get("/api/auth/oidc/authorize?return_to=//evil.example")
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("open redirect");
+    assert_oidc_error_redirect(&open_redirect, "sso_disabled", None, false);
+
+    let cb_disabled = disabled_app
+        .clone()
+        .oneshot(
+            Request::get("/api/auth/oidc/callback?code=x&state=y")
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("callback disabled");
+    assert_oidc_error_redirect(&cb_disabled, "sso_disabled", None, true);
+
+    // 2. Discovery failure on authorize redirects with provider_error and writes rejected audit.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let dead_port = listener.local_addr().expect("addr").port();
+    drop(listener);
+    let broken_oidc = build_oidc_runtime(&format!("http://127.0.0.1:{dead_port}"), false);
+    let broken_app = build_router(AppState::new(store.clone()).with_oidc(broken_oidc));
+
+    let discovery_fail = broken_app
+        .oneshot(
+            Request::get("/api/auth/oidc/authorize?return_to=%2Fusers")
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("discovery fail");
+    assert_oidc_error_redirect(&discovery_fail, "provider_error", Some("/users"), false);
+
+    let audit = store.list_audit(Default::default()).await.expect("audit");
+    assert!(
+        audit
+            .entries
+            .iter()
+            .any(|e| e.action == "auth.oidc.login" && e.metadata["outcome"] == "rejected")
+    );
+}
+
+#[tokio::test]
+async fn oidc_callback_maps_consent_cookie_role_and_deactivated_errors() {
+    let (issuer, idp) = spawn_mock_idp().await;
+    let store = Arc::new(InMemoryStore::new());
+    let oidc = build_oidc_runtime(&issuer, false);
+    let app = build_router(AppState::new(store.clone()).with_oidc(oidc));
+
+    // 1. IdP error=access_denied -> consent_canceled, return_to preserved, tx cookie cleared.
+    let (_code, state, cookie) = run_authorize_and_idp(&app, Some("/catalog")).await;
+    let denied = app
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/api/auth/oidc/callback?error=access_denied&error_description=user+clicked+cancel&state={state}"
+            ))
+            .header(header::COOKIE, &cookie)
+            .body(axum::body::Body::empty())
+            .expect("req"),
+        )
+        .await
+        .expect("denied");
+    assert_oidc_error_redirect(&denied, "consent_canceled", Some("/catalog"), true);
+
+    // 2. Missing transaction cookie -> session_expired, tx cookie cleared.
+    let (code, state, _cookie) = run_authorize_and_idp(&app, Some("/catalog")).await;
+    let missing_cookie = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/auth/oidc/callback?code={code}&state={state}"))
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("missing cookie");
+    assert_oidc_error_redirect(&missing_cookie, "session_expired", None, true);
+
+    // 3. Unmapped IdP groups -> role_mapping_missing, return_to preserved, tx cookie cleared.
+    *idp.next_groups.lock().expect("lock") = vec!["unmapped-team".to_owned()];
+    let (code, state, cookie) = run_authorize_and_idp(&app, Some("/policies")).await;
+    let no_role = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/auth/oidc/callback?code={code}&state={state}"))
+                .header(header::COOKIE, &cookie)
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("no role");
+    assert_oidc_error_redirect(&no_role, "role_mapping_missing", Some("/policies"), true);
+    *idp.next_groups.lock().expect("lock") = vec!["corp-admins".to_owned()];
+
+    // 4. Deactivated OIDC user -> account_disabled, return_to preserved, tx cookie cleared.
+    let (code, state, cookie) = run_authorize_and_idp(&app, None).await;
+    let ok_cb = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/auth/oidc/callback?code={code}&state={state}"))
+                .header(header::COOKIE, &cookie)
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("first login");
+    assert_eq!(ok_cb.status(), StatusCode::FOUND);
+    let users = store.list_users().await.expect("list users");
+    let oidc_user = users.into_iter().next().expect("provisioned oidc user");
+    let admin_hash = hash_password_async(secret_string("admin-pass-12345"))
+        .await
+        .expect("hash");
+    let admin = store
+        .create_user(NewUser {
+            username: "local-admin".to_owned(),
+            display_name: "Local Admin".to_owned(),
+            password_hash: admin_hash,
+            roles: vec![Role::Admin],
+        })
+        .await
+        .expect("create admin");
+    store
+        .update_user(
+            &AuthUser::interactive(admin),
+            oidc_user.id,
+            UpdateUserRequest {
+                display_name: None,
+                email: None,
+                active: Some(false),
+                roles: None,
+                permission_overrides: None,
+            },
+        )
+        .await
+        .expect("deactivate oidc user");
+
+    let (code, state, cookie) = run_authorize_and_idp(&app, Some("/users")).await;
+    let disabled_user_cb = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/auth/oidc/callback?code={code}&state={state}"))
+                .header(header::COOKIE, &cookie)
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("disabled user cb");
+    assert_oidc_error_redirect(&disabled_user_cb, "account_disabled", Some("/users"), true);
+
+    // 5. POST /api/auth/oidc/exchange continues to return structured JSON 401 on invalid code.
+    let bad_exchange = app
+        .oneshot(
+            Request::post("/api/auth/oidc/exchange")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    r#"{"code":"invalid-exchange-code"}"#,
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("bad exchange");
+    assert_eq!(bad_exchange.status(), StatusCode::UNAUTHORIZED);
+    let body_bytes = axum::body::to_bytes(bad_exchange.into_body(), 16_384)
+        .await
+        .expect("body");
+    let body_json: Value = serde_json::from_slice(&body_bytes).expect("json error envelope");
+    assert_eq!(body_json["error"]["code"], "unauthorized");
+
+    // All 4 callback rejections must be audited.
+    let audit = store.list_audit(Default::default()).await.expect("audit");
+    let rejected_count = audit
+        .entries
+        .iter()
+        .filter(|e| e.action == "auth.oidc.login" && e.metadata["outcome"] == "rejected")
+        .count();
+    assert_eq!(rejected_count, 4);
 }
 
 #[tokio::test]

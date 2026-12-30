@@ -105,7 +105,10 @@ use crate::notifications::{
     replay_notification_delivery, send_test_notification, send_transactional_email,
     test_notification_channel_draft, test_workspace_smtp_settings,
 };
-use crate::oidc::{OIDC_TX_COOKIE_NAME, OidcRuntime, extract_cookie_value};
+use crate::oidc::{
+    OIDC_TX_COOKIE_NAME, OidcErrorCode, OidcRuntime, clear_tx_cookie_header_for_secure,
+    extract_cookie_value, sanitize_return_to,
+};
 use crate::openapi::openapi_json_bytes;
 use crate::probes::{
     ProbePolicy, finalize_response_with_meta, partial_leased_timeout_response_for_target,
@@ -2039,27 +2042,128 @@ async fn get_oidc_admin_config(
     }
 }
 
+fn build_oidc_error_redirect(
+    public_url: Option<&str>,
+    error_code: OidcErrorCode,
+    return_to: Option<&str>,
+    clear_cookie: Option<&str>,
+) -> Response {
+    let base = public_url.unwrap_or("").trim_end_matches('/');
+    let mut callback_url = format!("{base}/auth/oidc/callback");
+    if let Ok(mut serializer) = reqwest::Url::parse("https://placeholder.invalid") {
+        {
+            let mut pairs = serializer.query_pairs_mut();
+            pairs.append_pair("error_code", error_code.as_str());
+            if let Some(safe_return_to) = sanitize_return_to(return_to) {
+                pairs.append_pair("return_to", &safe_return_to);
+            }
+        }
+        if let Some(q) = serializer.query() {
+            callback_url.push('?');
+            callback_url.push_str(q);
+        }
+    } else {
+        callback_url.push_str("?error_code=");
+        callback_url.push_str(error_code.as_str());
+    }
+
+    let location = HeaderValue::from_str(&callback_url).unwrap_or_else(|_| {
+        HeaderValue::from_static("/auth/oidc/callback?error_code=provider_error")
+    });
+
+    let mut resp = StatusCode::FOUND.into_response();
+    resp.headers_mut().insert(header::LOCATION, location);
+    if let Some(cookie_header) = clear_cookie
+        && let Ok(val) = HeaderValue::from_str(cookie_header)
+    {
+        resp.headers_mut().insert(header::SET_COOKIE, val);
+    }
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+fn classify_idp_error(idp_error: &str) -> OidcErrorCode {
+    if idp_error.trim().eq_ignore_ascii_case("access_denied") {
+        OidcErrorCode::ConsentCanceled
+    } else {
+        OidcErrorCode::ProviderError
+    }
+}
+
+fn classify_authorize_error(err: &ServerError) -> OidcErrorCode {
+    match err {
+        ServerError::TooManyRequests(_) => OidcErrorCode::RateLimited,
+        _ => OidcErrorCode::ProviderError,
+    }
+}
+
+fn classify_upsert_error(err: &ServerError) -> OidcErrorCode {
+    match err {
+        ServerError::Unauthorized(msg) if msg.contains("deactivated") => {
+            OidcErrorCode::AccountDisabled
+        }
+        ServerError::TooManyRequests(_) => OidcErrorCode::RateLimited,
+        _ => OidcErrorCode::ProviderError,
+    }
+}
+
 async fn oidc_authorize(
     State(state): State<AppState>,
-    ApiQuery(query): ApiQuery<OidcAuthorizeQuery>,
-) -> Result<Response> {
-    let oidc = state.oidc.as_ref().ok_or_else(|| ServerError::NotFound {
-        resource: "oidc",
-        id: "sso".to_owned(),
-    })?;
-    let redirect = oidc.begin_authorize(query.return_to.as_deref()).await?;
+    query: Result<ApiQuery<OidcAuthorizeQuery>>,
+) -> Response {
+    let return_to = query
+        .ok()
+        .and_then(|ApiQuery(q)| sanitize_return_to(q.return_to.as_deref()));
+    let Some(oidc) = state.oidc.as_ref() else {
+        return build_oidc_error_redirect(
+            state.public_url.as_deref(),
+            OidcErrorCode::SsoDisabled,
+            return_to.as_deref(),
+            None,
+        );
+    };
 
-    let location = HeaderValue::from_str(&redirect.authorize_url)
-        .map_err(|_| ServerError::Internal("invalid OIDC authorize redirect header".to_owned()))?;
-    let set_cookie = HeaderValue::from_str(&redirect.set_cookie_header)
-        .map_err(|_| ServerError::Internal("invalid OIDC transaction cookie header".to_owned()))?;
+    let redirect = match oidc.begin_authorize(return_to.as_deref()).await {
+        Ok(r) => r,
+        Err(err) => {
+            let code = classify_authorize_error(&err);
+            append_oidc_rejected_audit(&state, &oidc.config.issuer_url, &err.to_string(), None)
+                .await;
+            return build_oidc_error_redirect(
+                state.public_url.as_deref(),
+                code,
+                return_to.as_deref(),
+                None,
+            );
+        }
+    };
+
+    let (Ok(location), Ok(set_cookie)) = (
+        HeaderValue::from_str(&redirect.authorize_url),
+        HeaderValue::from_str(&redirect.set_cookie_header),
+    ) else {
+        append_oidc_rejected_audit(
+            &state,
+            &oidc.config.issuer_url,
+            "invalid OIDC authorize redirect or cookie header",
+            None,
+        )
+        .await;
+        return build_oidc_error_redirect(
+            state.public_url.as_deref(),
+            OidcErrorCode::ProviderError,
+            return_to.as_deref(),
+            None,
+        );
+    };
 
     let mut resp = StatusCode::FOUND.into_response();
     resp.headers_mut().insert(header::LOCATION, location);
     resp.headers_mut().insert(header::SET_COOKIE, set_cookie);
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok(resp)
+    resp
 }
 
 async fn append_oidc_rejected_audit(
@@ -2096,12 +2200,37 @@ async fn oidc_callback(
     State(state): State<AppState>,
     headers: HeaderMap,
     OptionalConnectInfo(connect_info): OptionalConnectInfo,
-    ApiQuery(query): ApiQuery<OidcCallbackQuery>,
-) -> Result<Response> {
-    let oidc = state.oidc.as_ref().ok_or_else(|| ServerError::NotFound {
-        resource: "oidc",
-        id: "sso".to_owned(),
-    })?;
+    query: Result<ApiQuery<OidcCallbackQuery>>,
+) -> Response {
+    let Some(oidc) = state.oidc.as_ref() else {
+        let clear_cookie = clear_tx_cookie_header_for_secure(false);
+        return build_oidc_error_redirect(
+            state.public_url.as_deref(),
+            OidcErrorCode::SsoDisabled,
+            None,
+            Some(&clear_cookie),
+        );
+    };
+    let clear_cookie = oidc.clear_tx_cookie_header();
+
+    let ApiQuery(query) = match query {
+        Ok(q) => q,
+        Err(err) => {
+            append_oidc_rejected_audit(&state, &oidc.config.issuer_url, &err.to_string(), None)
+                .await;
+            return build_oidc_error_redirect(
+                state.public_url.as_deref(),
+                OidcErrorCode::ProviderError,
+                None,
+                Some(&clear_cookie),
+            );
+        }
+    };
+
+    let tx_cookie = headers
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| extract_cookie_value(raw, OIDC_TX_COOKIE_NAME));
 
     if let Some(idp_error) = query.error.as_deref() {
         let detail = query
@@ -2112,23 +2241,30 @@ async fn oidc_callback(
                 || format!("identity provider rejected sign-in ({idp_error})"),
                 |desc| format!("identity provider rejected sign-in ({idp_error}: {desc})"),
             );
+        let return_to = oidc.take_return_to_for_error(query.state.as_deref(), tx_cookie);
         append_oidc_rejected_audit(&state, &oidc.config.issuer_url, &detail, None).await;
-        return Err(ServerError::Unauthorized(detail));
+        return build_oidc_error_redirect(
+            state.public_url.as_deref(),
+            classify_idp_error(idp_error),
+            return_to.as_deref(),
+            Some(&clear_cookie),
+        );
     }
 
     let code = query.code.as_deref().unwrap_or("");
     let state_param = query.state.as_deref().unwrap_or("");
-    let tx_cookie = headers
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|raw| extract_cookie_value(raw, OIDC_TX_COOKIE_NAME));
 
     let verified = match oidc.verify_callback(code, state_param, tx_cookie).await {
         Ok(v) => v,
-        Err(err) => {
-            append_oidc_rejected_audit(&state, &oidc.config.issuer_url, &err.to_string(), None)
+        Err(failure) => {
+            append_oidc_rejected_audit(&state, &oidc.config.issuer_url, &failure.detail, None)
                 .await;
-            return Err(err);
+            return build_oidc_error_redirect(
+                state.public_url.as_deref(),
+                failure.code,
+                failure.return_to.as_deref(),
+                Some(&clear_cookie),
+            );
         }
     };
 
@@ -2139,6 +2275,7 @@ async fn oidc_callback(
     {
         Ok(u) => u,
         Err(err) => {
+            let err_code = classify_upsert_error(&err);
             append_oidc_rejected_audit(
                 &state,
                 &oidc.config.issuer_url,
@@ -2146,21 +2283,61 @@ async fn oidc_callback(
                 Some(&verified.user_upsert.subject),
             )
             .await;
-            return Err(err);
+            return build_oidc_error_redirect(
+                state.public_url.as_deref(),
+                err_code,
+                verified.return_to.as_deref(),
+                Some(&clear_cookie),
+            );
         }
     };
 
     let ttl_hours = i64::try_from(oidc.config.session_ttl_hours).unwrap_or(8);
     let expires_at = Timestamp::now() + SignedDuration::from_hours(ttl_hours);
     let session_meta = extract_session_client_metadata(&headers, connect_info);
-    let token = state
+    let token = match state
         .store
         .mint_pqc_session_token_with_metadata(user.id, "oidc_session", expires_at, session_meta)
-        .await?;
+        .await
+    {
+        Ok(t) => t,
+        Err(err) => {
+            append_oidc_rejected_audit(
+                &state,
+                &oidc.config.issuer_url,
+                &err.to_string(),
+                Some(&verified.user_upsert.subject),
+            )
+            .await;
+            return build_oidc_error_redirect(
+                state.public_url.as_deref(),
+                classify_authorize_error(&err),
+                verified.return_to.as_deref(),
+                Some(&clear_cookie),
+            );
+        }
+    };
 
-    let refreshed_user = state.store.get_user(user.id).await?;
+    let refreshed_user = match state.store.get_user(user.id).await {
+        Ok(u) => u,
+        Err(err) => {
+            append_oidc_rejected_audit(
+                &state,
+                &oidc.config.issuer_url,
+                &err.to_string(),
+                Some(&verified.user_upsert.subject),
+            )
+            .await;
+            return build_oidc_error_redirect(
+                state.public_url.as_deref(),
+                OidcErrorCode::ProviderError,
+                verified.return_to.as_deref(),
+                Some(&clear_cookie),
+            );
+        }
+    };
     let primary_role = AuthUser::interactive(refreshed_user.clone()).primary_role_label();
-    state
+    if let Err(err) = state
         .store
         .append_audit(AuditEvent {
             actor_id: Some(refreshed_user.id),
@@ -2179,7 +2356,22 @@ async fn oidc_callback(
             }),
             ..Default::default()
         })
-        .await?;
+        .await
+    {
+        append_oidc_rejected_audit(
+            &state,
+            &oidc.config.issuer_url,
+            &err.to_string(),
+            Some(&verified.user_upsert.subject),
+        )
+        .await;
+        return build_oidc_error_redirect(
+            state.public_url.as_deref(),
+            OidcErrorCode::ProviderError,
+            verified.return_to.as_deref(),
+            Some(&clear_cookie),
+        );
+    }
 
     let login_response = LoginResponse {
         access_token: token.expose_secret().as_str().to_owned(),
@@ -2190,36 +2382,72 @@ async fn oidc_callback(
         user: refreshed_user,
     };
 
-    let exchange_code = oidc.store_exchange_code(login_response)?;
+    let exchange_code = match oidc.store_exchange_code(login_response) {
+        Ok(c) => c,
+        Err(err) => {
+            append_oidc_rejected_audit(
+                &state,
+                &oidc.config.issuer_url,
+                &err.to_string(),
+                Some(&verified.user_upsert.subject),
+            )
+            .await;
+            return build_oidc_error_redirect(
+                state.public_url.as_deref(),
+                classify_authorize_error(&err),
+                verified.return_to.as_deref(),
+                Some(&clear_cookie),
+            );
+        }
+    };
     let mut callback_url = format!(
         "{}/auth/oidc/callback",
-        state.public_url.as_deref().unwrap_or("")
+        state
+            .public_url
+            .as_deref()
+            .unwrap_or("")
+            .trim_end_matches('/')
     );
-    let mut serializer = reqwest::Url::parse("https://placeholder.invalid")
-        .map_err(|_| ServerError::Internal("failed to build OIDC callback query".to_owned()))?;
-    {
-        let mut pairs = serializer.query_pairs_mut();
-        pairs.append_pair("code", &exchange_code);
-        if let Some(ref return_to) = verified.return_to {
-            pairs.append_pair("return_to", return_to);
+    if let Ok(mut serializer) = reqwest::Url::parse("https://placeholder.invalid") {
+        {
+            let mut pairs = serializer.query_pairs_mut();
+            pairs.append_pair("code", &exchange_code);
+            if let Some(ref return_to) = verified.return_to {
+                pairs.append_pair("return_to", return_to);
+            }
+        }
+        if let Some(q) = serializer.query() {
+            callback_url.push('?');
+            callback_url.push_str(q);
         }
     }
-    if let Some(q) = serializer.query() {
-        callback_url.push('?');
-        callback_url.push_str(q);
-    }
 
-    let location = HeaderValue::from_str(&callback_url)
-        .map_err(|_| ServerError::Internal("invalid OIDC callback redirect URL".to_owned()))?;
-    let clear_cookie = HeaderValue::from_str(&oidc.clear_tx_cookie_header())
-        .map_err(|_| ServerError::Internal("invalid clear-cookie header".to_owned()))?;
+    let (Ok(location), Ok(clear_cookie_header)) = (
+        HeaderValue::from_str(&callback_url),
+        HeaderValue::from_str(&clear_cookie),
+    ) else {
+        append_oidc_rejected_audit(
+            &state,
+            &oidc.config.issuer_url,
+            "invalid OIDC callback redirect URL or clear-cookie header",
+            Some(&verified.user_upsert.subject),
+        )
+        .await;
+        return build_oidc_error_redirect(
+            state.public_url.as_deref(),
+            OidcErrorCode::ProviderError,
+            verified.return_to.as_deref(),
+            Some(&clear_cookie),
+        );
+    };
 
     let mut resp = StatusCode::FOUND.into_response();
     resp.headers_mut().insert(header::LOCATION, location);
-    resp.headers_mut().insert(header::SET_COOKIE, clear_cookie);
+    resp.headers_mut()
+        .insert(header::SET_COOKIE, clear_cookie_header);
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok(resp)
+    resp
 }
 
 async fn oidc_exchange(

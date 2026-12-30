@@ -356,6 +356,56 @@ struct PendingExchange {
     expires_at: Instant,
 }
 
+/// Closed set of typed OIDC browser-redirect error codes safe to expose in `/auth/oidc/callback`
+/// query parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OidcErrorCode {
+    /// OIDC SSO is disabled on the server.
+    SsoDisabled,
+    /// The user canceled consent or the identity provider returned `access_denied`.
+    ConsentCanceled,
+    /// The OIDC transaction `state` or CSRF cookie was missing, mismatched, or expired.
+    SessionExpired,
+    /// The matched Unbak user account is deactivated.
+    AccountDisabled,
+    /// None of the user's IdP groups matched a configured Unbak RBAC role.
+    RoleMappingMissing,
+    /// Too many OIDC transactions or exchanges are currently in flight.
+    RateLimited,
+    /// Discovery, token exchange, JWKS/ID-token verification, or provider communication failed.
+    ProviderError,
+}
+
+impl OidcErrorCode {
+    /// Stable snake_case query parameter value for `/auth/oidc/callback?error_code=...`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SsoDisabled => "sso_disabled",
+            Self::ConsentCanceled => "consent_canceled",
+            Self::SessionExpired => "session_expired",
+            Self::AccountDisabled => "account_disabled",
+            Self::RoleMappingMissing => "role_mapping_missing",
+            Self::RateLimited => "rate_limited",
+            Self::ProviderError => "provider_error",
+        }
+    }
+}
+
+/// Structured failure returned by [`OidcRuntime::verify_callback`].
+///
+/// Separates the safe, closed [`OidcErrorCode`] exposed to the browser from the full server-side
+/// diagnostic `detail` recorded in the audit log.
+#[derive(Debug)]
+pub struct OidcCallbackFailure {
+    /// Closed typed error code safe to expose in redirect query parameters.
+    pub code: OidcErrorCode,
+    /// Full server-side diagnostic detail for audit logging (never reflected to the browser).
+    pub detail: String,
+    /// Validated relative `return_to` path recovered from the matched transaction, if any.
+    pub return_to: Option<String>,
+}
+
 /// Outcome of a verified OIDC callback before session minting.
 #[derive(Debug, Clone)]
 pub struct VerifiedOidcCallback {
@@ -478,48 +528,74 @@ impl OidcRuntime {
     /// and map IdP groups to Unbak RBAC roles.
     ///
     /// # Errors
-    /// Returns [`ServerError::Unauthorized`] for any invalid state, cookie, PKCE/token exchange
-    /// rejection, signature failure, claim mismatch, or empty role mapping.
+    /// Returns [`OidcCallbackFailure`] with a closed [`OidcErrorCode`] for browser redirects,
+    /// full server-side diagnostic detail for audit logging, and any validated `return_to` path
+    /// recovered after verifying the transaction CSRF cookie.
     pub async fn verify_callback(
         &self,
         code: &str,
         state: &str,
         tx_cookie: Option<&str>,
-    ) -> Result<VerifiedOidcCallback> {
+    ) -> std::result::Result<VerifiedOidcCallback, OidcCallbackFailure> {
         if code.trim().is_empty() || state.trim().is_empty() {
-            return Err(ServerError::Unauthorized(
-                "missing OIDC authorization code or state".to_owned(),
-            ));
+            return Err(OidcCallbackFailure {
+                code: OidcErrorCode::SessionExpired,
+                detail: "missing OIDC authorization code or state".to_owned(),
+                return_to: None,
+            });
         }
 
         let pending = {
-            let mut guard = self
-                .pending_txs
-                .lock()
-                .map_err(|_| ServerError::Internal("OIDC transaction lock poisoned".to_owned()))?;
+            let mut guard = self.pending_txs.lock().map_err(|_| OidcCallbackFailure {
+                code: OidcErrorCode::ProviderError,
+                detail: "OIDC transaction lock poisoned".to_owned(),
+                return_to: None,
+            })?;
             let now = Instant::now();
             guard.retain(|_, tx| tx.expires_at > now);
             guard.remove(state)
         }
-        .ok_or_else(|| {
-            ServerError::Unauthorized("invalid or expired OIDC state parameter".to_owned())
+        .ok_or_else(|| OidcCallbackFailure {
+            code: OidcErrorCode::SessionExpired,
+            detail: "invalid or expired OIDC state parameter".to_owned(),
+            return_to: None,
         })?;
 
-        let cookie_val = tx_cookie.ok_or_else(|| {
-            ServerError::Unauthorized("missing OIDC transaction cookie".to_owned())
-        })?;
+        let Some(cookie_val) = tx_cookie else {
+            return Err(OidcCallbackFailure {
+                code: OidcErrorCode::SessionExpired,
+                detail: "missing OIDC transaction cookie".to_owned(),
+                return_to: None,
+            });
+        };
         let actual_cookie_hash = sha256_bytes(cookie_val.as_bytes());
         if !bool::from(actual_cookie_hash.ct_eq(&pending.tx_cookie_hash)) {
-            return Err(ServerError::Unauthorized(
-                "OIDC transaction cookie mismatch".to_owned(),
-            ));
+            return Err(OidcCallbackFailure {
+                code: OidcErrorCode::SessionExpired,
+                detail: "OIDC transaction cookie mismatch".to_owned(),
+                return_to: None,
+            });
         }
 
-        let discovery = self.get_discovery().await?;
+        let return_to = pending.return_to.clone();
+        let fail_provider = |err: ServerError| OidcCallbackFailure {
+            code: match err {
+                ServerError::TooManyRequests(_) => OidcErrorCode::RateLimited,
+                _ => OidcErrorCode::ProviderError,
+            },
+            detail: err.to_string(),
+            return_to: return_to.clone(),
+        };
+
+        let discovery = self.get_discovery().await.map_err(&fail_provider)?;
 
         // Exchange authorization code + PKCE code_verifier at the IdP token endpoint.
-        let mut form_encoder = reqwest::Url::parse("https://placeholder.invalid")
-            .map_err(|_| ServerError::Internal("failed to initialize form encoder".to_owned()))?;
+        let mut form_encoder =
+            reqwest::Url::parse("https://placeholder.invalid").map_err(|_| {
+                fail_provider(ServerError::Internal(
+                    "failed to initialize form encoder".to_owned(),
+                ))
+            })?;
         {
             let mut pairs = form_encoder.query_pairs_mut();
             pairs.append_pair("grant_type", "authorization_code");
@@ -548,30 +624,38 @@ impl OidcRuntime {
             .send()
             .await
             .map_err(|err| {
-                ServerError::Unauthorized(format!("OIDC token exchange request failed: {err}"))
+                fail_provider(ServerError::Unauthorized(format!(
+                    "OIDC token exchange request failed: {}",
+                    err.without_url()
+                )))
             })?;
 
         if !token_resp.status().is_success() {
-            return Err(ServerError::Unauthorized(format!(
+            return Err(fail_provider(ServerError::Unauthorized(format!(
                 "OIDC token endpoint rejected authorization code (HTTP {})",
                 token_resp.status().as_u16()
-            )));
+            ))));
         }
 
         let token_body: Value =
-            read_bounded_json(token_resp, MAX_OIDC_JSON_BYTES, "OIDC token response").await?;
+            read_bounded_json(token_resp, MAX_OIDC_JSON_BYTES, "OIDC token response")
+                .await
+                .map_err(&fail_provider)?;
 
         let id_token = token_body
             .get("id_token")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
-                ServerError::Unauthorized("OIDC token response did not include id_token".to_owned())
+                fail_provider(ServerError::Unauthorized(
+                    "OIDC token response did not include id_token".to_owned(),
+                ))
             })?;
 
         let claims = self
             .verify_id_token(id_token, &discovery.jwks_uri, &pending.nonce)
-            .await?;
+            .await
+            .map_err(&fail_provider)?;
 
         let subject = claims
             .get("sub")
@@ -579,7 +663,9 @@ impl OidcRuntime {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
-                ServerError::Unauthorized("OIDC ID token missing non-empty `sub` claim".to_owned())
+                fail_provider(ServerError::Unauthorized(
+                    "OIDC ID token missing non-empty `sub` claim".to_owned(),
+                ))
             })?
             .to_owned();
 
@@ -610,9 +696,11 @@ impl OidcRuntime {
         let groups = extract_groups_claim(&claims, &self.config.groups_claim);
         let mapped_roles = self.config.resolve_roles_for_groups(&groups);
         if mapped_roles.is_empty() {
-            return Err(ServerError::Unauthorized(
-                "no IdP groups matched any configured unbak RBAC role".to_owned(),
-            ));
+            return Err(OidcCallbackFailure {
+                code: OidcErrorCode::RoleMappingMissing,
+                detail: "no IdP groups matched any configured unbak RBAC role".to_owned(),
+                return_to,
+            });
         }
 
         Ok(VerifiedOidcCallback {
@@ -625,8 +713,31 @@ impl OidcRuntime {
                 roles: mapped_roles,
             },
             groups,
-            return_to: pending.return_to,
+            return_to,
         })
+    }
+
+    /// Consume a pending OIDC transaction for an IdP-reported callback error (`?error=...`) when
+    /// both `state` and the browser-bound CSRF cookie match, returning its validated `return_to`.
+    #[must_use]
+    pub fn take_return_to_for_error(
+        &self,
+        state: Option<&str>,
+        tx_cookie: Option<&str>,
+    ) -> Option<String> {
+        let state_val = state.map(str::trim).filter(|s| !s.is_empty())?;
+        let cookie_val = tx_cookie?;
+        let actual_cookie_hash = sha256_bytes(cookie_val.as_bytes());
+        let mut guard = self.pending_txs.lock().ok()?;
+        let now = Instant::now();
+        guard.retain(|_, tx| tx.expires_at > now);
+        let matches = guard
+            .get(state_val)
+            .is_some_and(|tx| bool::from(actual_cookie_hash.ct_eq(&tx.tx_cookie_hash)));
+        if !matches {
+            return None;
+        }
+        guard.remove(state_val).and_then(|tx| tx.return_to)
     }
 
     /// Store a minted [`LoginResponse`] behind a short-lived, single-use exchange code so raw
@@ -682,7 +793,7 @@ impl OidcRuntime {
     /// Build a `Set-Cookie` header that clears the OIDC transaction cookie.
     #[must_use]
     pub fn clear_tx_cookie_header(&self) -> String {
-        build_tx_cookie_header("", self.config.cookie_secure, 0)
+        clear_tx_cookie_header_for_secure(self.config.cookie_secure)
     }
 
     async fn get_discovery(&self) -> Result<DiscoveryDocument> {
@@ -878,6 +989,12 @@ pub fn sanitize_return_to(raw: Option<&str>) -> Option<String> {
         return None;
     }
     Some(value.to_owned())
+}
+
+/// Build a `Set-Cookie` header that clears the OIDC transaction cookie for the given `Secure` flag.
+#[must_use]
+pub fn clear_tx_cookie_header_for_secure(secure: bool) -> String {
+    build_tx_cookie_header("", secure, 0)
 }
 
 fn build_tx_cookie_header(value: &str, secure: bool, max_age: u64) -> String {
@@ -1463,5 +1580,28 @@ mod tests {
         assert_eq!(sanitize_return_to(Some("//evil.example.com")), None);
         assert_eq!(sanitize_return_to(Some("https://evil.example.com")), None);
         assert_eq!(sanitize_return_to(Some("/ok\r\nSet-Cookie: a=b")), None);
+    }
+
+    #[test]
+    fn oidc_error_codes_and_clear_cookie_header_are_stable() {
+        assert_eq!(OidcErrorCode::SsoDisabled.as_str(), "sso_disabled");
+        assert_eq!(OidcErrorCode::ConsentCanceled.as_str(), "consent_canceled");
+        assert_eq!(OidcErrorCode::SessionExpired.as_str(), "session_expired");
+        assert_eq!(OidcErrorCode::AccountDisabled.as_str(), "account_disabled");
+        assert_eq!(
+            OidcErrorCode::RoleMappingMissing.as_str(),
+            "role_mapping_missing"
+        );
+        assert_eq!(OidcErrorCode::RateLimited.as_str(), "rate_limited");
+        assert_eq!(OidcErrorCode::ProviderError.as_str(), "provider_error");
+
+        let cleared_insecure = clear_tx_cookie_header_for_secure(false);
+        assert!(cleared_insecure.starts_with(&format!("{OIDC_TX_COOKIE_NAME}=;")));
+        assert!(cleared_insecure.contains("Max-Age=0"));
+        assert!(!cleared_insecure.contains("Secure"));
+
+        let cleared_secure = clear_tx_cookie_header_for_secure(true);
+        assert!(cleared_secure.contains("Max-Age=0"));
+        assert!(cleared_secure.contains("; Secure"));
     }
 }
