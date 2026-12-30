@@ -5577,6 +5577,7 @@ pub fn validate_transform_params(
         CustomCategorical,
         SequentialInteger,
         RandomNumber,
+        RandomBoolean,
         RandomTimestamp,
         Template,
         Algebraic,
@@ -5607,6 +5608,7 @@ pub fn validate_transform_params(
         ColumnAction::CustomCategorical => Some(ParamGroup::CustomCategorical),
         ColumnAction::SequentialInteger => Some(ParamGroup::SequentialInteger),
         ColumnAction::RandomNumber => Some(ParamGroup::RandomNumber),
+        ColumnAction::RandomBoolean => Some(ParamGroup::RandomBoolean),
         ColumnAction::RandomTimestamp => Some(ParamGroup::RandomTimestamp),
         ColumnAction::Template => Some(ParamGroup::Template),
         ColumnAction::Algebraic => Some(ParamGroup::Algebraic),
@@ -5635,7 +5637,7 @@ pub fn validate_transform_params(
         (false, false, true) => Some("email_domain"),
         (false, false, false) => None,
     };
-    let set_groups: [(ParamGroup, Option<&'static str>); 23] = [
+    let set_groups: [(ParamGroup, Option<&'static str>); 24] = [
         (
             ParamGroup::Redact,
             (params.mask_char.is_some() || params.keep_last.is_some())
@@ -5770,6 +5772,10 @@ pub fn validate_transform_params(
             (params.start_timestamp.is_some() || params.end_timestamp.is_some())
                 .then_some("start_timestamp/end_timestamp"),
         ),
+        (
+            ParamGroup::RandomBoolean,
+            params.percent_true.is_some().then_some("percent_true"),
+        ),
     ];
 
     let wrong_field = match allowed_group {
@@ -5809,6 +5815,7 @@ pub fn validate_transform_params(
                             | ParamGroup::Categorical
                             | ParamGroup::CustomCategorical
                             | ParamGroup::RandomNumber
+                            | ParamGroup::RandomBoolean
                             | ParamGroup::RandomTimestamp
                             | ParamGroup::Continuous
                             | ParamGroup::EventTimestamps
@@ -5825,6 +5832,7 @@ pub fn validate_transform_params(
                             | ParamGroup::Categorical
                             | ParamGroup::CustomCategorical
                             | ParamGroup::RandomNumber
+                            | ParamGroup::RandomBoolean
                             | ParamGroup::RandomTimestamp
                             | ParamGroup::DateShift
                             | ParamGroup::Fake
@@ -5842,6 +5850,7 @@ pub fn validate_transform_params(
                             | ParamGroup::Constant
                             | ParamGroup::SequentialInteger
                             | ParamGroup::RandomNumber
+                            | ParamGroup::RandomBoolean
                             | ParamGroup::RandomTimestamp
                             | ParamGroup::Template
                             | ParamGroup::Continuous
@@ -5883,6 +5892,16 @@ pub fn validate_transform_params(
                 max.get()
             )));
         }
+    }
+
+    if action == ColumnAction::RandomBoolean
+        && let Some(percent_true) = params.percent_true
+        && !(0.0..=100.0).contains(&percent_true.get())
+    {
+        return Err(ServerError::Validation(format!(
+            "{target_desc} `random_boolean` requires `percent_true` in 0.0..=100.0 (got {})",
+            percent_true.get()
+        )));
     }
 
     if action == ColumnAction::RandomTimestamp {
@@ -5982,6 +6001,7 @@ pub fn validate_transform_params(
                 | ColumnAction::Categorical
                 | ColumnAction::CustomCategorical
                 | ColumnAction::RandomNumber
+                | ColumnAction::RandomBoolean
                 | ColumnAction::RandomTimestamp
                 | ColumnAction::Continuous
                 | ColumnAction::EventTimestamps
@@ -6580,6 +6600,7 @@ const fn semi_structured_leaf_action(
         ColumnAction::CustomCategorical => SemiStructuredLeafAction::CustomCategorical,
         ColumnAction::SequentialInteger => SemiStructuredLeafAction::SequentialInteger,
         ColumnAction::RandomNumber => SemiStructuredLeafAction::RandomNumber,
+        ColumnAction::RandomBoolean => SemiStructuredLeafAction::RandomBoolean,
         ColumnAction::RandomTimestamp => SemiStructuredLeafAction::RandomTimestamp,
         ColumnAction::Template | ColumnAction::Algebraic | ColumnAction::CrossTableSum => {
             SemiStructuredLeafAction::Template
@@ -9274,6 +9295,7 @@ pub const fn action_supports_key_name_with_params(
         | ColumnAction::Categorical
         | ColumnAction::CustomCategorical
         | ColumnAction::RandomNumber
+        | ColumnAction::RandomBoolean
         | ColumnAction::RandomTimestamp
         | ColumnAction::Continuous
         | ColumnAction::EventTimestamps
@@ -9492,6 +9514,7 @@ pub fn action_supports_consistent_with(
         | ColumnAction::Categorical
         | ColumnAction::CustomCategorical
         | ColumnAction::RandomNumber
+        | ColumnAction::RandomBoolean
         | ColumnAction::RandomTimestamp
         | ColumnAction::Continuous
         | ColumnAction::EventTimestamps
@@ -12642,6 +12665,7 @@ mod tests {
             scale: None,
             min: None,
             max: None,
+            percent_true: None,
             value: None,
             preserve_nulls: None,
             values: None,

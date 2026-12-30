@@ -72,6 +72,12 @@ pub const DOMAIN_RANDOM_NUMBER: &[u8] = b"unbak:random-number:v1";
 /// Domain-separation tag for cross-column keyed deterministic random number generation (`consistent_with`).
 pub const DOMAIN_RANDOM_NUMBER_REF: &[u8] = b"unbak:random-number-ref:v1";
 
+/// Domain-separation tag for keyed deterministic random boolean generation.
+pub const DOMAIN_RANDOM_BOOLEAN: &[u8] = b"unbak:random-boolean:v1";
+
+/// Domain-separation tag for cross-column keyed deterministic random boolean generation (`consistent_with`).
+pub const DOMAIN_RANDOM_BOOLEAN_REF: &[u8] = b"unbak:random-boolean-ref:v1";
+
 /// Domain-separation tag for keyed deterministic bounded random timestamp generation.
 pub const DOMAIN_RANDOM_TIMESTAMP: &[u8] = b"unbak:random-timestamp:v1";
 

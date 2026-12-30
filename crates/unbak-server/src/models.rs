@@ -2928,6 +2928,8 @@ pub enum ColumnAction {
     SequentialInteger,
     /// Data-free bounded uniform random number generator (`min`, `max`, optional keyed consistency).
     RandomNumber,
+    /// Data-free random boolean generator (`percent_true`, optional keyed consistency).
+    RandomBoolean,
     /// Data-free bounded uniform random timestamp generator (`start_timestamp`, `end_timestamp`, optional keyed consistency).
     RandomTimestamp,
     /// DAG-ordered Liquid-subset text template generator referencing already-transformed sibling columns.
@@ -2946,7 +2948,7 @@ pub enum ColumnAction {
 
 impl ColumnAction {
     /// Exhaustive, canonical ordering of all [`ColumnAction`] variants.
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 30] = [
         Self::Keep,
         Self::Drop,
         Self::Null,
@@ -2969,6 +2971,7 @@ impl ColumnAction {
         Self::CustomCategorical,
         Self::SequentialInteger,
         Self::RandomNumber,
+        Self::RandomBoolean,
         Self::RandomTimestamp,
         Self::Template,
         Self::Algebraic,
@@ -3003,6 +3006,7 @@ impl ColumnAction {
             Self::CustomCategorical => "custom_categorical",
             Self::SequentialInteger => "sequential_integer",
             Self::RandomNumber => "random_number",
+            Self::RandomBoolean => "random_boolean",
             Self::RandomTimestamp => "random_timestamp",
             Self::Template => "template",
             Self::Algebraic => "algebraic",
@@ -3270,6 +3274,9 @@ pub struct TransformParams {
     /// Optional upper clamp bound for `noise`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max: Option<FiniteF64>,
+    /// Percentage probability (`0.0..=100.0`, default: `50.0`) of emitting `true` for `random_boolean`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent_true: Option<FiniteF64>,
     /// Fixed typed literal value for `constant`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
@@ -3414,6 +3421,7 @@ impl TransformParams {
             && self.scale.is_none()
             && self.min.is_none()
             && self.max.is_none()
+            && self.percent_true.is_none()
             && self.value.is_none()
             && self.preserve_nulls.is_none()
             && self.values.is_none()
@@ -9374,13 +9382,14 @@ mod tests {
                 ColumnAction::CustomCategorical => 19,
                 ColumnAction::SequentialInteger => 20,
                 ColumnAction::RandomNumber => 21,
-                ColumnAction::RandomTimestamp => 22,
-                ColumnAction::Template => 23,
-                ColumnAction::Algebraic => 24,
-                ColumnAction::CrossTableSum => 25,
-                ColumnAction::Continuous => 26,
-                ColumnAction::EventTimestamps => 27,
-                ColumnAction::Geo => 28,
+                ColumnAction::RandomBoolean => 22,
+                ColumnAction::RandomTimestamp => 23,
+                ColumnAction::Template => 24,
+                ColumnAction::Algebraic => 25,
+                ColumnAction::CrossTableSum => 26,
+                ColumnAction::Continuous => 27,
+                ColumnAction::EventTimestamps => 28,
+                ColumnAction::Geo => 29,
             }
         }
 
