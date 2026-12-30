@@ -18037,10 +18037,10 @@ impl InMemoryStore {
             let Some(parent) = guard.policies.get(&fp.parent_id) else {
                 return false;
             };
-            if parent.latest_approved_version != fp.parent_latest_approved_version {
-                return false;
-            }
             if req_parent_version.is_none() {
+                if parent.latest_approved_version != fp.parent_latest_approved_version {
+                    return false;
+                }
                 let current_latest_approved = guard
                     .policy_versions
                     .range((fp.parent_id, 0)..=(fp.parent_id, u32::MAX))
@@ -78084,6 +78084,75 @@ mod tests {
             .expect("sync retries after concurrent child version");
         assert_eq!(synced_after_child_edit.version.version, 4);
 
+        // 2b. Concurrent approval of a newer parent version (v3) while syncing to an explicitly
+        // pinned `parent_version: Some(2)` retires v2; Phase 3 still catches the `Approved ->
+        // Retired` transition on `target_parent_pv` without pinning `parent.latest_approved_version`.
+        let mut parent_v3_def = parent_v2_def.clone();
+        parent_v3_def.tables.push(PolicyTableRule {
+            schema_name: "dbo".to_owned(),
+            table_name: "invoices".to_owned(),
+            mode: TableMode::DeIdentify,
+            incremental: None,
+            entity_type: None,
+            entity_key_column: None,
+            columns: vec![PolicyColumnRule {
+                column: "invoice_id".to_owned(),
+                output_name: None,
+                classification: Some(ClassificationLabel::Public),
+                action: ColumnAction::Keep,
+                entity_type: None,
+                key_name: None,
+                transform_params: None,
+                preset_id: None,
+                comment: None,
+                fk_override: false,
+                locked_for_children: false,
+            }],
+            rows: Vec::new(),
+        });
+        let retired_err = store
+            .sync_policy_with_parent_inner(
+                &steward,
+                child.id,
+                SyncPolicyWithParentRequest {
+                    parent_version: Some(2),
+                },
+                || async {
+                    let pv3 = store
+                        .create_policy_version(
+                            &steward,
+                            parent.id,
+                            CreatePolicyVersionRequest {
+                                definition: parent_v3_def.clone(),
+                                override_patch: None,
+                            },
+                        )
+                        .await
+                        .expect("concurrent parent v3");
+                    store
+                        .submit_policy_version(&steward, parent.id, pv3.version)
+                        .await
+                        .expect("submit concurrent parent v3");
+                    store
+                        .approve_policy_version(
+                            &approver,
+                            parent.id,
+                            pv3.version,
+                            ApprovalDecisionRequest {
+                                comment: "concurrent approve parent v3".to_owned(),
+                            },
+                        )
+                        .await
+                        .expect("approve concurrent parent v3");
+                },
+            )
+            .await
+            .expect_err("pinned sync must detect that approving v3 retired v2");
+        assert!(
+            matches!(retired_err, ServerError::Validation(ref msg) if msg.contains("Retired")),
+            "expected Validation error mentioning Retired for pinned v2, got {retired_err:?}"
+        );
+
         // 3. Concurrent LowerEnv classification review to PhiDirect during Phase 2 -> retries
         // and rejects keeping col_a in LowerEnv.
         let lower_env_err = store
@@ -78091,7 +78160,7 @@ mod tests {
                 &steward,
                 child.id,
                 SyncPolicyWithParentRequest {
-                    parent_version: Some(2),
+                    parent_version: Some(3),
                 },
                 || async {
                     store
@@ -78135,7 +78204,7 @@ mod tests {
                 &steward,
                 child.id,
                 SyncPolicyWithParentRequest {
-                    parent_version: Some(2),
+                    parent_version: Some(3),
                 },
                 || async {
                     store
