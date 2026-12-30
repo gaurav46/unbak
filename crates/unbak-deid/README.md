@@ -6,7 +6,7 @@ Arrow-native deterministic de-identification engine for unbak
 ## Purpose
 
 Implements `unbak_core::Transform` via [`DeidTransform`](src/transform.rs) operating directly on
-Arrow `RecordBatch`es with 17 de-identification techniques:
+Arrow `RecordBatch`es with 19 de-identification techniques:
 
 1. **Deterministic Tokenization** (`tokenize.rs`): domain-separated, `u32` big-endian
    length-prefixed `HMAC-SHA256` via `hmac_sha256_framed` / `FramedHmacPrefix` (`DOMAIN_TOKENIZE`
@@ -20,13 +20,14 @@ Arrow `RecordBatch`es with 17 de-identification techniques:
    `entity_key_column`), or by an optional `link_group` via `fake_array_with_link_group` and
    `DOMAIN_FAKE_LINKED` so correlated columns share a synthetic persona, covering all 22
    `FakeKind` generators: `FirstName`, `LastName`, `FullName`, `Email` (RFC 2606
-   `@synthetic.invalid`), `UniqueEmail`, `Phone` (NANP `555-01xx`), `Address`, `Mrn`
-   (`SYN-MRN-...`), `City`, `Company`, `Ssn` (non-issued SSA `900..=999` area range), `CreditCard`
-   (Luhn-valid 16-digit test BIN `400000...`), `IpAddress` (RFC 5737 documentation IPv4
-   `TEST-NET-1/2/3`), `Url` (RFC 2606 `https://*.example/...`), `Hostname` (RFC 2606 `*.example`),
-   `MacAddress` (locally administered unicast MAC-48), `Uuid` (RFC 4122 v4), `State` (2-letter US
-   postal code), `Zip` (5-digit US ZIP), `Country` (ISO 3166-1 country name), `Iban` (ISO 13616
-   mod-97 valid European IBAN), and `Sin` (Luhn-valid Canadian SIN `NNN-NNN-NNN`).
+   `@synthetic.invalid`), `UniqueEmail` (deterministic RFC 4122 v4 UUID `{uuid}@{domain}` safe for
+   `UNIQUE` constraints), `Phone` (NANP `555-01xx`), `Address`, `Mrn` (`SYN-MRN-...`), `City`,
+   `Company`, `Ssn` (non-issued SSA `900..=999` area range), `CreditCard` (Luhn-valid 16-digit test
+   BIN `400000...`), `IpAddress` (RFC 5737 documentation IPv4 `TEST-NET-1/2/3`), `Url` (RFC 2606
+   `https://*.example/...`), `Hostname` (RFC 2606 `*.example`), `MacAddress` (locally administered
+   unicast MAC-48), `Uuid` (RFC 4122 v4), `State` (2-letter US postal code), `Zip` (5-digit US
+   ZIP), `Country` (ISO 3166-1 country name), `Iban` (ISO 13616 mod-97 valid European IBAN), and
+   `Sin` (Luhn-valid Canadian SIN `NNN-NNN-NNN`).
 3. **Per-Entity Date Shift** (`date_shift.rs`): domain-separated, `u32` big-endian length-prefixed
    `HMAC-SHA256` via `hmac_sha256_framed` / `FramedHmacPrefix` (`DOMAIN_DATE_SHIFT` over
    `[entity_type, ENTITY_KEY_PRESENT_TAG, entity_key]`, or `ENTITY_KEY_ABSENT_TAG` when the key is
@@ -137,13 +138,28 @@ Arrow `RecordBatch`es with 17 de-identification techniques:
     unkeyed CSPRNG or keyed HMAC-SHA256 (`DOMAIN_CONTINUOUS` / `DOMAIN_CONTINUOUS_LINKED` /
     `DOMAIN_CONTINUOUS_REF` / `DOMAIN_CONTINUOUS_LINKED_REF`, optionally seeded by
     `consistent_with`).
+18. **Bounded Random Timestamp Generation** (`random_timestamp.rs`): `random_timestamp_array` emits
+    data-free uniform timestamps strictly inside `[start_timestamp, end_timestamp)` across
+    `Date32`, `Time64Nanosecond`, `TimestampMicrosecond`, and `TimestampNanosecond` columns
+    (preserving input Arrow timezone metadata verbatim and honoring `preserve_nulls`), supporting
+    both unkeyed counter-mode `HMAC-SHA256` CSPRNG (`consistent == false`) and keyed deterministic
+    `HMAC-SHA256` (`DOMAIN_RANDOM_TIMESTAMP` / `DOMAIN_RANDOM_TIMESTAMP_REF`, optionally seeded by
+    `consistent_with`).
+19. **Density-Aware Geographic Coordinate Synthesis** (`geo.rs`): two-pass `GeoProfiler` /
+    `GeoProfile` (charging grid cell allocations against `ByteBudget`, default
+    `DEFAULT_GEO_PROFILER_BUDGET_BYTES`) and `geo_pair_arrays` resample paired `(lat, lon)`
+    coordinates uniformly within their `grid_size_km` x `grid_size_km` grid cell when
+    `count >= min_cell_count`, or from the nearest qualifying cell by Haversine distance when
+    sparse (clamping latitude to `[-90.0, 90.0]`, wrapping longitude into `[-180.0, 180.0]`, and
+    returning `DeidError::GeoNoQualifyingCells` when zero cells qualify), using unkeyed CSPRNG or
+    keyed `HMAC-SHA256` (`DOMAIN_GEO` / `DOMAIN_GEO_REF`, optionally seeded by `consistent_with`).
 
 Also enforces compiled `RowRule::ExcludeWhen` row filtering, `RowRule::ConditionalColumn` per-row
 overrides, `consistent_with` / `consistency_key_column` reference-column seeding across
 `character_scramble`, `date_shift`, `fake`, `noise`, `categorical`, `custom_categorical`,
-`random_number`, `continuous`, and `event_timestamps`, cross-table sum aggregate injection
-(`AGGREGATE_INJECTED_METADATA_KEY`), and automatic dropping of hidden helper columns
-(`CompiledTablePlan::hidden_columns`).
+`random_number`, `random_timestamp`, `continuous`, `event_timestamps`, and `geo`, cross-table sum
+aggregate injection (`AGGREGATE_INJECTED_METADATA_KEY`), and automatic dropping of hidden helper
+columns (`CompiledTablePlan::hidden_columns`).
 
 ## Feature Gates
 

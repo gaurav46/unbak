@@ -152,6 +152,13 @@ if [ "$check_rust" -eq 1 ] || [ "$check_workflows" -eq 1 ]; then
 fi
 
 if [ "$check_rust" -eq 1 ]; then
+    echo "pre-push: running default-feature binary cargo check..."
+    if ! cargo check --locked --bin unbak --bin unbak-server --bin unbak-worker; then
+        echo "pre-push: default-feature binary cargo check failed." >&2
+        echo "Fix feature guards or compilation errors and re-run: cargo check --locked --bin unbak --bin unbak-server --bin unbak-worker" >&2
+        exit 1
+    fi
+
     echo "pre-push: running cargo clippy..."
     if ! cargo clippy --workspace --all-targets --all-features --locked -- -D warnings; then
         echo "pre-push: cargo clippy failed." >&2

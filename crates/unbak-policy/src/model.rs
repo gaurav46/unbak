@@ -210,15 +210,6 @@ impl GeoRole {
             Self::Longitude => "longitude",
         }
     }
-
-    /// Return the paired counterpart role (`Latitude` ↔ `Longitude`).
-    #[must_use]
-    pub const fn opposite(self) -> Self {
-        match self {
-            Self::Latitude => Self::Longitude,
-            Self::Longitude => Self::Latitude,
-        }
-    }
 }
 
 /// Validate and normalize a [`ColumnRule::Geo`] `geo_group` identifier.
