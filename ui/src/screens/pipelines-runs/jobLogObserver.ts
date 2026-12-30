@@ -1,3 +1,5 @@
+import { useEffect } from 'react';
+
 type JobLogRenderObserver = (component: 'JobLogPanel' | 'JobLogList') => void;
 let jobLogRenderObserver: JobLogRenderObserver | null = null;
 
@@ -11,9 +13,9 @@ export function setJobLogRenderObserver(observer: JobLogRenderObserver | null): 
 }
 
 function useTestJobLogRenderObserver(component: 'JobLogPanel' | 'JobLogList'): void {
-  if (jobLogRenderObserver) {
-    jobLogRenderObserver(component);
-  }
+  useEffect(() => {
+    jobLogRenderObserver?.(component);
+  });
 }
 
 export const useJobLogRenderObserver: (component: 'JobLogPanel' | 'JobLogList') => void =
