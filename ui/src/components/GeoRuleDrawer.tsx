@@ -1,5 +1,13 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
-import { LinkHorizontal, MapPin, RefreshCw, ShieldCheck, X } from 'lucide-react';
+import {
+  Info,
+  LinkHorizontal,
+  MapPin,
+  RefreshCw,
+  ShieldCheck,
+  TriangleExclamationPoint,
+  X,
+} from 'lucide-react';
 import { previewPolicyColumns } from '../api/hooks';
 import type {
   CatalogTable,
@@ -12,7 +20,7 @@ import type {
   PolicyTableRule,
   TransformParams,
 } from '../api/types';
-import { isNumericColumnType } from '../lib/algebraicParser';
+import { useOptionalSession } from '../context/SessionContext';
 import {
   DEFAULT_GEO_GRID_SIZE_KM,
   DEFAULT_GEO_MIN_CELL_COUNT,
@@ -22,6 +30,7 @@ import {
   MIN_LOWER_ENV_GEO_CELL_COUNT,
   validateGeoGroupName,
 } from '../lib/transformParams';
+import { useTokenizationKeyPicker } from '../lib/useTokenizationKeyPicker';
 import {
   ActionButton,
   Checkbox,
@@ -35,6 +44,7 @@ import {
   TextInput,
 } from './FormControls';
 import { LiveStatusRegion } from './LiveStatusRegion';
+import { QueryBackedSelect } from './PickerQueryState';
 import { ScrollableRegion } from './ScrollableRegion';
 import { SlideOverDrawer } from './SlideOverDrawer';
 import { UnsavedChangesDialog } from './UnsavedChangesDialog';
@@ -75,6 +85,13 @@ const INITIAL_PREVIEW: PreviewState = {
 
 const PREVIEW_DEBOUNCE_MS = 280;
 
+const GEO_COMPATIBLE_TYPE_RE = /^(float32|float64|decimal(?:128)?(?:\s*\([^)]*\))?)$/i;
+
+function isGeoCompatibleColumnType(typeName: string | null | undefined): boolean {
+  if (!typeName) return false;
+  return GEO_COMPATIBLE_TYPE_RE.test(typeName.trim());
+}
+
 function inferRoleFromColumnName(colName: string): GeoRole {
   const lower = colName.toLowerCase();
   if (lower.includes('lon') || lower.includes('lng')) {
@@ -95,24 +112,23 @@ function inferPairedSibling(
   currentCol: string,
   role: GeoRole,
   candidates: readonly string[],
+  occupiedColumns: ReadonlySet<string>,
 ): string {
+  const available = candidates.filter((c) => c !== currentCol && !occupiedColumns.has(c));
+  const pool = available.length > 0 ? available : candidates.filter((c) => c !== currentCol);
   const targetTokens = role === 'latitude' ? ['lon', 'lng', 'longitude'] : ['lat', 'latitude'];
   const prefix = inferGeoGroupFromColumnName(currentCol).toLowerCase();
-  const exactPrefixMatch = candidates.find((c) => {
+  const exactPrefixMatch = pool.find((c) => {
     const lower = c.toLowerCase();
-    return (
-      lower !== currentCol.toLowerCase() &&
-      lower.startsWith(prefix) &&
-      targetTokens.some((tok) => lower.includes(tok))
-    );
+    return lower.startsWith(prefix) && targetTokens.some((tok) => lower.includes(tok));
   });
   if (exactPrefixMatch) return exactPrefixMatch;
 
-  const tokenMatch = candidates.find((c) => {
+  const tokenMatch = pool.find((c) => {
     const lower = c.toLowerCase();
-    return lower !== currentCol.toLowerCase() && targetTokens.some((tok) => lower.includes(tok));
+    return targetTokens.some((tok) => lower.includes(tok));
   });
-  return tokenMatch ?? candidates.find((c) => c !== currentCol) ?? '';
+  return tokenMatch ?? pool[0] ?? '';
 }
 
 function formatCoordPair(lat: string | null | undefined, lon: string | null | undefined): string {
@@ -143,6 +159,12 @@ export function GeoRuleDrawer({
   const consistentWithId = useId();
   const preserveNullsId = useId();
 
+  const session = useOptionalSession();
+  const canReadKeys = session ? session.hasPermission('keys:read') : false;
+  const { tokenizationKeys, keysQueryStatus } = useTokenizationKeyPicker({
+    enabled: canReadKeys,
+  });
+
   const initialParams = columnRule.transform_params ?? null;
   const initialRole: GeoRole =
     initialParams?.role === 'latitude' || initialParams?.role === 'longitude'
@@ -150,50 +172,62 @@ export function GeoRuleDrawer({
       : inferRoleFromColumnName(columnRule.column);
   const initialGroup =
     initialParams?.geo_group?.trim() || inferGeoGroupFromColumnName(columnRule.column);
+  const initialKeyName = columnRule.key_name?.trim() ?? '';
 
-  // Discover candidate sibling columns in the same table (preferring numeric columns).
-  const candidateSiblings = useMemo(() => {
-    const typeByCol = new Map<string, string>();
+  // Discover candidate sibling columns in the same table (strictly Float32, Float64, or Decimal when catalog types are present).
+  const { candidateSiblings, typeByCol } = useMemo(() => {
+    const types = new Map<string, string>();
     if (catalogTable) {
       for (const col of catalogTable.columns) {
-        typeByCol.set(col.name, col.logical_type);
+        types.set(col.name, col.logical_type);
       }
     }
-    const numericCols: string[] = [];
-    const fallbackCols: string[] = [];
+    const eligible: string[] = [];
     for (const col of tableRule.columns) {
       if (col.column === columnRule.column) continue;
-      const logicalType = typeByCol.get(col.column);
-      if (!logicalType || isNumericColumnType(logicalType)) {
-        numericCols.push(col.column);
-      } else {
-        fallbackCols.push(col.column);
+      const logicalType = types.get(col.column);
+      if (!logicalType || isGeoCompatibleColumnType(logicalType)) {
+        eligible.push(col.column);
       }
     }
-    return numericCols.length > 0 ? numericCols : fallbackCols;
+    return { candidateSiblings: eligible, typeByCol: types };
   }, [catalogTable, columnRule.column, tableRule.columns]);
 
-  const existingPairedColumn = useMemo(() => {
+  // Existing geo sibling currently linked to this column in the same geo_group.
+  const previousLinkedSibling = useMemo(() => {
+    if (columnRule.action !== 'geo') return null;
     const existingGroup = initialParams?.geo_group?.trim();
-    if (existingGroup) {
-      const oppositeRole: GeoRole = initialRole === 'latitude' ? 'longitude' : 'latitude';
-      const linked = tableRule.columns.find(
-        (c) =>
-          c.column !== columnRule.column &&
-          c.action === 'geo' &&
-          c.transform_params?.geo_group?.trim() === existingGroup &&
-          c.transform_params?.role === oppositeRole,
-      );
-      if (linked) return linked.column;
-    }
-    return inferPairedSibling(columnRule.column, initialRole, candidateSiblings);
+    if (!existingGroup) return null;
+    const oppositeRole: GeoRole = initialRole === 'latitude' ? 'longitude' : 'latitude';
+    const linked = tableRule.columns.find(
+      (c) =>
+        c.column !== columnRule.column &&
+        c.action === 'geo' &&
+        c.transform_params?.geo_group?.trim() === existingGroup &&
+        c.transform_params?.role === oppositeRole,
+    );
+    return linked?.column ?? null;
   }, [
-    candidateSiblings,
+    columnRule.action,
     columnRule.column,
     initialParams?.geo_group,
     initialRole,
     tableRule.columns,
   ]);
+
+  const existingPairedColumn = useMemo(() => {
+    if (previousLinkedSibling && candidateSiblings.includes(previousLinkedSibling)) {
+      return previousLinkedSibling;
+    }
+    const occupied = new Set<string>();
+    for (const col of tableRule.columns) {
+      if (col.column === columnRule.column || col.column === previousLinkedSibling) continue;
+      if (col.action === 'geo' && col.transform_params?.geo_group?.trim()) {
+        occupied.add(col.column);
+      }
+    }
+    return inferPairedSibling(columnRule.column, initialRole, candidateSiblings, occupied);
+  }, [candidateSiblings, columnRule.column, initialRole, previousLinkedSibling, tableRule.columns]);
 
   const [role, setRole] = useState<GeoRole>(initialRole);
   const [pairedColumn, setPairedColumn] = useState<string>(existingPairedColumn);
@@ -205,7 +239,7 @@ export function GeoRuleDrawer({
     String(initialParams?.min_cell_count ?? DEFAULT_GEO_MIN_CELL_COUNT),
   );
   const [consistent, setConsistent] = useState<boolean>(Boolean(initialParams?.consistent));
-  const [keyName, setKeyName] = useState<string>(columnRule.key_name?.trim() || 'geo-hmac-v1');
+  const [keyName, setKeyName] = useState<string>(initialKeyName);
   const [consistentWith, setConsistentWith] = useState<string>(
     initialParams?.consistent_with?.trim() || '',
   );
@@ -218,6 +252,18 @@ export function GeoRuleDrawer({
 
   const parsedGridSize = Number(gridSizeInput);
   const parsedMinCell = Number(minCellInput);
+  const trimmedKeyName = keyName.trim();
+  const isUnregisteredKey =
+    canReadKeys &&
+    !keysQueryStatus?.isLoading &&
+    !keysQueryStatus?.error &&
+    trimmedKeyName.length > 0 &&
+    !tokenizationKeys.some((k) => k.name === trimmedKeyName);
+
+  const unlinkedPreviousSibling =
+    previousLinkedSibling && pairedColumn && pairedColumn !== previousLinkedSibling
+      ? previousLinkedSibling
+      : null;
 
   const effectiveClassification =
     catalogClassifications?.get(columnRule.column) ?? columnRule.classification ?? null;
@@ -236,6 +282,8 @@ export function GeoRuleDrawer({
     pairedClassification === 'phi.direct' ||
     pairedClassification === 'free_text_possible_phi';
   const hasSecret = effectiveClassification === 'secret' || pairedClassification === 'secret';
+  const isLowerEnvSafe =
+    !hasSecret && (!hasPhiDirect || parsedMinCell >= MIN_LOWER_ENV_GEO_CELL_COUNT);
 
   const {
     pairedColumnError,
@@ -246,12 +294,48 @@ export function GeoRuleDrawer({
     secretColumnError,
     firstValidationError,
   } = useMemo(() => {
-    const nextPairedColumnError = !pairedColumn
-      ? `Select a paired ${role === 'latitude' ? 'longitude' : 'latitude'} column in ${tableRule.table_name}.`
-      : pairedColumn === columnRule.column
-        ? 'Latitude and longitude must be distinct columns.'
-        : null;
-    const nextGeoGroupError = validateGeoGroupName(geoGroup);
+    let nextPairedColumnError: string | null = null;
+    if (candidateSiblings.length === 0) {
+      nextPairedColumnError = `No compatible Float32, Float64, or Decimal sibling columns exist in ${tableRule.table_name}.`;
+    } else if (!pairedColumn) {
+      nextPairedColumnError = `Select a paired ${role === 'latitude' ? 'longitude' : 'latitude'} column in ${tableRule.table_name}.`;
+    } else if (pairedColumn === columnRule.column) {
+      nextPairedColumnError = 'Latitude and longitude must be distinct columns.';
+    } else if (pairedColumn !== previousLinkedSibling && pairedRule?.action === 'geo') {
+      const otherGroup = pairedRule.transform_params?.geo_group?.trim();
+      if (otherGroup) {
+        const otherPartner = tableRule.columns.find(
+          (c) =>
+            c.column !== columnRule.column &&
+            c.column !== pairedColumn &&
+            c.column !== previousLinkedSibling &&
+            c.action === 'geo' &&
+            c.transform_params?.geo_group?.trim() === otherGroup,
+        );
+        if (otherPartner) {
+          nextPairedColumnError = `Column ${pairedColumn} is already paired with ${otherPartner.column} in geo group "${otherGroup}". Unlink that pair first or choose another column.`;
+        }
+      }
+    }
+
+    const trimmedGroup = geoGroup.trim();
+    let nextGeoGroupError = validateGeoGroupName(geoGroup);
+    if (!nextGeoGroupError && trimmedGroup) {
+      const conflictingCols = tableRule.columns
+        .filter(
+          (c) =>
+            c.column !== columnRule.column &&
+            c.column !== pairedColumn &&
+            c.column !== previousLinkedSibling &&
+            c.action === 'geo' &&
+            c.transform_params?.geo_group?.trim() === trimmedGroup,
+        )
+        .map((c) => c.column);
+      if (conflictingCols.length > 0) {
+        nextGeoGroupError = `Geo group "${trimmedGroup}" is already used by ${conflictingCols.join(', ')} in ${tableRule.table_name}.`;
+      }
+    }
+
     const nextGridSizeError =
       !Number.isFinite(parsedGridSize) ||
       parsedGridSize < MIN_GEO_GRID_SIZE_KM ||
@@ -273,10 +357,18 @@ export function GeoRuleDrawer({
         ? `Lower-env requires minimum records per cell >= ${MIN_LOWER_ENV_GEO_CELL_COUNT} on direct PHI columns.`
         : null;
     const nextMinCellError = nextMinCellRangeError ?? nextMinCellPhiError;
-    const nextKeyNameError =
-      consistent && !keyName.trim()
-        ? 'Provide a key name when consistent deterministic mode is enabled.'
-        : null;
+
+    let nextKeyNameError: string | null = null;
+    if (consistent) {
+      if (!trimmedKeyName) {
+        nextKeyNameError = canReadKeys
+          ? 'Select a registered tokenization key when consistent deterministic mode is enabled.'
+          : 'Selecting a tokenization key requires the keys:read permission.';
+      } else if (isUnregisteredKey) {
+        nextKeyNameError = `Key "${trimmedKeyName}" is not a registered workspace tokenization key. Select a registered key.`;
+      }
+    }
+
     const nextFirstValidationError =
       nextPairedColumnError ??
       nextGeoGroupError ??
@@ -296,18 +388,24 @@ export function GeoRuleDrawer({
       firstValidationError: nextFirstValidationError,
     };
   }, [
+    canReadKeys,
+    candidateSiblings.length,
     columnRule.column,
     consistent,
     environment,
     geoGroup,
     hasPhiDirect,
     hasSecret,
-    keyName,
+    isUnregisteredKey,
     pairedColumn,
+    pairedRule,
     parsedGridSize,
     parsedMinCell,
+    previousLinkedSibling,
     role,
+    tableRule.columns,
     tableRule.table_name,
+    trimmedKeyName,
   ]);
 
   const isDirty = useMemo(() => {
@@ -318,29 +416,29 @@ export function GeoRuleDrawer({
       gridSizeInput !== String(initialParams?.grid_size_km ?? DEFAULT_GEO_GRID_SIZE_KM) ||
       minCellInput !== String(initialParams?.min_cell_count ?? DEFAULT_GEO_MIN_CELL_COUNT) ||
       consistent !== Boolean(initialParams?.consistent) ||
-      keyName.trim() !== (columnRule.key_name?.trim() || 'geo-hmac-v1') ||
+      trimmedKeyName !== initialKeyName ||
       consistentWith.trim() !== (initialParams?.consistent_with?.trim() || '') ||
       preserveNulls !== (initialParams?.preserve_nulls !== false)
     );
   }, [
-    columnRule.key_name,
     consistent,
     consistentWith,
     existingPairedColumn,
     geoGroup,
     gridSizeInput,
     initialGroup,
+    initialKeyName,
     initialParams?.consistent,
     initialParams?.consistent_with,
     initialParams?.grid_size_km,
     initialParams?.min_cell_count,
     initialParams?.preserve_nulls,
     initialRole,
-    keyName,
     minCellInput,
     pairedColumn,
     preserveNulls,
     role,
+    trimmedKeyName,
   ]);
 
   const buildPairUpdates = useCallback((): GeoColumnPairUpdate[] => {
@@ -354,7 +452,7 @@ export function GeoRuleDrawer({
       preserve_nulls: preserveNulls,
       ...(consistent && consistentWith.trim() ? { consistent_with: consistentWith.trim() } : {}),
     };
-    const nextKey = consistent ? keyName.trim() : null;
+    const nextKey = consistent ? trimmedKeyName : null;
 
     const updates: GeoColumnPairUpdate[] = [
       {
@@ -382,18 +480,33 @@ export function GeoRuleDrawer({
         },
       });
     }
+    if (
+      unlinkedPreviousSibling &&
+      unlinkedPreviousSibling !== columnRule.column &&
+      unlinkedPreviousSibling !== pairedColumn
+    ) {
+      updates.push({
+        column: unlinkedPreviousSibling,
+        patch: {
+          action: 'keep',
+          key_name: null,
+          transform_params: null,
+        },
+      });
+    }
     return updates;
   }, [
     columnRule.column,
     consistent,
     consistentWith,
     geoGroup,
-    keyName,
     pairedColumn,
     parsedGridSize,
     parsedMinCell,
     preserveNulls,
     role,
+    trimmedKeyName,
+    unlinkedPreviousSibling,
   ]);
 
   const previewRequest = useMemo<PolicyPreviewRequest | null>(() => {
@@ -567,7 +680,7 @@ export function GeoRuleDrawer({
                 </h3>
                 <span className="inline-flex items-center gap-1 rounded-full bg-primary-container/60 px-2.5 py-0.5 text-[11px] font-medium text-on-primary-container">
                   <LinkHorizontal className="h-3 w-3" aria-hidden="true" />
-                  Syncs both columns on save
+                  Syncs paired columns on save
                 </span>
               </div>
 
@@ -599,25 +712,57 @@ export function GeoRuleDrawer({
                   labelClassName="mb-1 text-on-surface"
                   error={pairedColumnError}
                   errorLive="polite"
+                  hint="Only Float32, Float64, and Decimal columns are eligible."
+                  hintClassName="text-[11px] text-on-surface-variant"
                 >
                   {(controlProps) => (
                     <Select
                       {...controlProps}
                       value={pairedColumn}
-                      disabled={!editable}
+                      disabled={!editable || candidateSiblings.length === 0}
                       className="w-full rounded-md px-3 py-2 font-mono text-xs"
                       onChange={(e) => setPairedColumn(e.target.value)}
                     >
-                      <option value="">Select column…</option>
-                      {candidateSiblings.map((colName) => (
-                        <option key={colName} value={colName}>
-                          {colName}
-                        </option>
-                      ))}
+                      <option value="">
+                        {candidateSiblings.length === 0
+                          ? 'No compatible float/decimal columns'
+                          : 'Select column…'}
+                      </option>
+                      {candidateSiblings.map((colName) => {
+                        const colType = typeByCol.get(colName);
+                        return (
+                          <option key={colName} value={colName}>
+                            {colType ? `${colName} (${colType})` : colName}
+                          </option>
+                        );
+                      })}
                     </Select>
                   )}
                 </FormField>
               </div>
+
+              {unlinkedPreviousSibling && (
+                <div
+                  role="note"
+                  className="flex items-start gap-2.5 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900"
+                >
+                  <TriangleExclamationPoint
+                    className="mt-0.5 h-4 w-4 shrink-0 text-amber-700"
+                    aria-hidden="true"
+                  />
+                  <span>
+                    Re-pairing will unlink previous sibling{' '}
+                    <span className="rounded border border-amber-200 bg-white/80 px-1 py-0.5 font-mono text-[11px] font-medium">
+                      {unlinkedPreviousSibling}
+                    </span>{' '}
+                    back to{' '}
+                    <span className="rounded border border-amber-200 bg-white/80 px-1 py-0.5 font-medium">
+                      Keep
+                    </span>{' '}
+                    on apply so no orphaned Geo column remains.
+                  </span>
+                </div>
+              )}
 
               <FormField
                 label="Geo group name"
@@ -704,7 +849,7 @@ export function GeoRuleDrawer({
 
               {secretColumnError ? (
                 <FormErrorSummary error={secretColumnError} />
-              ) : !firstValidationError ? (
+              ) : !firstValidationError && isLowerEnvSafe ? (
                 <div className="flex items-start gap-2.5 rounded-lg border border-primary/25 bg-primary-container/35 px-3.5 py-2.5 text-xs text-on-primary-container">
                   <ShieldCheck
                     className="mt-0.5 h-4 w-4 shrink-0 text-primary"
@@ -713,6 +858,15 @@ export function GeoRuleDrawer({
                   <span>
                     Lower-env safe: sparse cells with fewer than {parsedMinCell} records resample
                     from the nearest qualifying {parsedGridSize} km grid.
+                  </span>
+                </div>
+              ) : !firstValidationError ? (
+                <div className="flex items-start gap-2.5 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
+                  <Info className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+                  <span>
+                    {hasSecret
+                      ? 'Not lower-env safe: Geo coordinate resampling is not allowed on secret columns in lower-env policies.'
+                      : `Not lower-env safe: direct PHI columns require at least ${MIN_LOWER_ENV_GEO_CELL_COUNT} records per cell in lower-env policies.`}
                   </span>
                 </div>
               ) : null}
@@ -754,21 +908,59 @@ export function GeoRuleDrawer({
               {consistent && (
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <FormField
-                    label="Key name"
+                    label="Tokenization key"
                     labelClassName="mb-1 text-on-surface"
                     error={keyNameError}
                     errorLive="polite"
+                    hint={
+                      canReadKeys
+                        ? tokenizationKeys.length === 0 &&
+                          !keysQueryStatus?.isLoading &&
+                          !keysQueryStatus?.error
+                          ? 'No registered tokenization keys exist in this workspace.'
+                          : 'Registered workspace tokenization key'
+                        : trimmedKeyName
+                          ? 'Read-only: requires keys:read permission to change tokenization keys.'
+                          : 'Requires keys:read permission to browse and select tokenization keys.'
+                    }
+                    hintClassName="text-[11px] text-on-surface-variant"
                   >
-                    {(controlProps) => (
-                      <TextInput
-                        {...controlProps}
-                        value={keyName}
-                        disabled={!editable}
-                        placeholder="geo-hmac-v1"
-                        className="w-full rounded-md px-3 py-2 font-mono text-xs"
-                        onChange={(e) => setKeyName(e.target.value)}
-                      />
-                    )}
+                    {(controlProps) =>
+                      canReadKeys ? (
+                        <QueryBackedSelect
+                          {...controlProps}
+                          value={keyName}
+                          disabled={!editable}
+                          isLoading={keysQueryStatus?.isLoading}
+                          error={keysQueryStatus?.error}
+                          isFetching={keysQueryStatus?.isFetching}
+                          onRetry={keysQueryStatus?.onRetry}
+                          loadingLabel="Loading tokenization keys…"
+                          errorTitle="Could not load tokenization keys"
+                          className="w-full rounded-md px-3 py-2 font-mono text-xs"
+                          onChange={(e) => setKeyName(e.target.value)}
+                        >
+                          <option value="">Select tokenization key…</option>
+                          {isUnregisteredKey && (
+                            <option value={trimmedKeyName}>{trimmedKeyName} (unregistered)</option>
+                          )}
+                          {tokenizationKeys.map((k) => (
+                            <option key={k.id} value={k.name}>
+                              {k.name} (v{k.version})
+                            </option>
+                          ))}
+                        </QueryBackedSelect>
+                      ) : (
+                        <TextInput
+                          {...controlProps}
+                          value={keyName}
+                          readOnly
+                          disabled
+                          placeholder="Requires keys:read permission"
+                          className="w-full rounded-md px-3 py-2 font-mono text-xs"
+                        />
+                      )
+                    }
                   </FormField>
                   <div>
                     <label

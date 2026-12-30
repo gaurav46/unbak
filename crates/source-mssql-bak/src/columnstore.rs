@@ -2557,9 +2557,9 @@ mod tests {
         let bin_runs: &[(u64, u32)] = &[(1, 5), (0, 88), (2, 33), (1, 124)];
         let total_rows = 250usize;
 
-        let val_valid: Vec<bool> = (0..total_rows).map(|i| i % 11 != 0).collect();
-        let utf8_valid: Vec<bool> = (0..total_rows).map(|i| i % 9 != 0).collect();
-        let bin_valid: Vec<bool> = (0..total_rows).map(|i| i % 13 != 0).collect();
+        let val_valid: Vec<bool> = (0..total_rows).map(|i| !i.is_multiple_of(11)).collect();
+        let utf8_valid: Vec<bool> = (0..total_rows).map(|i| !i.is_multiple_of(9)).collect();
+        let bin_valid: Vec<bool> = (0..total_rows).map(|i| !i.is_multiple_of(13)).collect();
 
         let utf8_dict = ColumnstoreDictionary::from_utf8([
             String::new(),

@@ -23,9 +23,9 @@ use unbak_deid::{
     character_scramble_array, civil_from_days, constant_array, continuous_arrays_partitioned,
     custom_categorical_array, date_shift_array, days_from_civil, evaluate_template_row,
     event_timestamps_sequence_arrays, fake_array_with_options, generalize_array, geo_pair_arrays,
-    mask_csv_array, mask_semi_structured_array, noise_array, null_array, random_number_array,
-    random_timestamp_array, redact_array, regex_mask_array, sequential_integer_array,
-    tokenize_array,
+    mask_csv_array, mask_semi_structured_array, noise_array, null_array, random_boolean_array,
+    random_number_array, random_timestamp_array, redact_array, regex_mask_array,
+    sequential_integer_array, tokenize_array,
 };
 use unbak_keys::derive_hybrid_kek;
 use unbak_policy::{
@@ -3670,6 +3670,7 @@ fn effective_key_name_for_parts(
         | ColumnAction::Categorical
         | ColumnAction::CustomCategorical
         | ColumnAction::RandomNumber
+        | ColumnAction::RandomBoolean
         | ColumnAction::RandomTimestamp
         | ColumnAction::Continuous
         | ColumnAction::EventTimestamps
@@ -3726,6 +3727,8 @@ fn infer_fake_kind(column: &str) -> FakeKind {
         FakeKind::Mrn
     } else if lower.contains("ssn") || lower.contains("social_security") {
         FakeKind::Ssn
+    } else if lower.contains("social_insurance") || has_column_token(&lower, "sin") {
+        FakeKind::Sin
     } else if lower.contains("credit_card")
         || lower.contains("card_number")
         || lower.contains("card_num")
@@ -3733,6 +3736,8 @@ fn infer_fake_kind(column: &str) -> FakeKind {
         || lower.contains("cc_number")
     {
         FakeKind::CreditCard
+    } else if lower.contains("iban") {
+        FakeKind::Iban
     } else if lower == "ip"
         || lower.contains("ip_addr")
         || lower.contains("ip_address")
@@ -3980,6 +3985,17 @@ fn to_policy_scalar_rule(
             ColumnRule::RandomNumber {
                 min: params.and_then(|p| p.min).unwrap_or(default_min),
                 max: params.and_then(|p| p.max).unwrap_or(default_max),
+                consistent,
+                key_ref: consistent.then_some(key_ref),
+                preserve_nulls: params.and_then(|p| p.preserve_nulls).unwrap_or(true),
+                consistent_with: if consistent { consistent_with } else { None },
+            }
+        }
+        ColumnAction::RandomBoolean => {
+            let consistent = params.and_then(|p| p.consistent).unwrap_or(false);
+            let default_pct = FiniteF64::new(50.0).unwrap_or_else(|| unreachable!());
+            ColumnRule::RandomBoolean {
+                percent_true: params.and_then(|p| p.percent_true).unwrap_or(default_pct),
                 consistent,
                 key_ref: consistent.then_some(key_ref),
                 preserve_nulls: params.and_then(|p| p.preserve_nulls).unwrap_or(true),
@@ -5342,6 +5358,32 @@ fn apply_preview_transform_with_entity_keys(
                 Ok(out) => Ok(pair_inputs_and_outputs(inputs, out.as_ref())),
                 Err(err) => {
                     warnings.push(format!("preview random_number failed: {err}"));
+                    Ok(pair_inputs_with_null_outputs(inputs))
+                }
+            }
+        }
+        ColumnRule::RandomBoolean {
+            percent_true,
+            consistent: _,
+            key_ref,
+            preserve_nulls,
+            ..
+        } => {
+            let key =
+                derive_optional_preview_key(policy_id, table_ref, column, key_ref.as_deref())?;
+            let arr = build_typed_array_best_effort(inputs, logical_type);
+            match random_boolean_array(
+                column,
+                arr.as_ref(),
+                *percent_true,
+                *preserve_nulls,
+                entity_type,
+                key.as_ref(),
+                None,
+            ) {
+                Ok(out) => Ok(pair_inputs_and_outputs(inputs, out.as_ref())),
+                Err(err) => {
+                    warnings.push(format!("preview random_boolean failed: {err}"));
                     Ok(pair_inputs_with_null_outputs(inputs))
                 }
             }
@@ -9188,8 +9230,15 @@ mod tests {
         assert_eq!(infer_fake_kind("ssn"), FakeKind::Ssn);
         assert_eq!(infer_fake_kind("patient_ssn"), FakeKind::Ssn);
         assert_eq!(infer_fake_kind("social_security_number"), FakeKind::Ssn);
+        assert_eq!(infer_fake_kind("sin"), FakeKind::Sin);
+        assert_eq!(infer_fake_kind("employee_sin"), FakeKind::Sin);
+        assert_eq!(infer_fake_kind("sin_number"), FakeKind::Sin);
+        assert_eq!(infer_fake_kind("social_insurance_number"), FakeKind::Sin);
         assert_eq!(infer_fake_kind("credit_card"), FakeKind::CreditCard);
         assert_eq!(infer_fake_kind("card_number"), FakeKind::CreditCard);
+        assert_eq!(infer_fake_kind("iban"), FakeKind::Iban);
+        assert_eq!(infer_fake_kind("customer_iban"), FakeKind::Iban);
+        assert_eq!(infer_fake_kind("bank_iban"), FakeKind::Iban);
         assert_eq!(infer_fake_kind("ip_addr"), FakeKind::IpAddress);
         assert_eq!(infer_fake_kind("ip_address"), FakeKind::IpAddress);
         assert_eq!(infer_fake_kind("ipv4"), FakeKind::IpAddress);
@@ -9220,6 +9269,9 @@ mod tests {
         assert_eq!(infer_fake_kind("curly"), FakeKind::FullName);
         assert_eq!(infer_fake_kind("security"), FakeKind::FullName);
         assert_eq!(infer_fake_kind("pharmacy"), FakeKind::FullName);
+        assert_eq!(infer_fake_kind("business"), FakeKind::FullName);
+        assert_eq!(infer_fake_kind("single"), FakeKind::FullName);
+        assert_eq!(infer_fake_kind("using"), FakeKind::FullName);
         assert_eq!(infer_fake_kind("company"), FakeKind::Company);
         assert_eq!(infer_fake_kind("street_address"), FakeKind::Address);
     }
@@ -9685,6 +9737,154 @@ mod tests {
             assert_eq!(&pair.input, expected_input);
             assert_eq!(pair.output, None);
         }
+    }
+
+    #[test]
+    fn preview_random_boolean_stateless() {
+        use crate::models::TableMode;
+
+        let policy_id = Uuid::new_v4();
+        let table_rule = PolicyTableRule {
+            schema_name: "public".to_owned(),
+            table_name: "patients".to_owned(),
+            mode: TableMode::DeIdentify,
+            incremental: None,
+            entity_type: None,
+            entity_key_column: None,
+            columns: vec![
+                PolicyColumnRule {
+                    column: "is_vip_patient".to_owned(),
+                    output_name: None,
+                    action: ColumnAction::RandomBoolean,
+                    classification: Some(ClassificationLabel::PhiDirect),
+                    key_name: Some("prod-phi-hmac-v2".to_owned()),
+                    entity_type: None,
+                    comment: None,
+                    transform_params: Some(TransformParams {
+                        percent_true: Some(FiniteF64::new(100.0).unwrap()),
+                        consistent: Some(true),
+                        preserve_nulls: Some(true),
+                        ..Default::default()
+                    }),
+                    preset_id: None,
+                    fk_override: false,
+                },
+                PolicyColumnRule {
+                    column: "is_archived".to_owned(),
+                    output_name: None,
+                    action: ColumnAction::RandomBoolean,
+                    classification: Some(ClassificationLabel::PhiDirect),
+                    key_name: None,
+                    entity_type: None,
+                    comment: None,
+                    transform_params: Some(TransformParams {
+                        percent_true: Some(FiniteF64::new(0.0).unwrap()),
+                        consistent: Some(false),
+                        preserve_nulls: Some(false),
+                        ..Default::default()
+                    }),
+                    preset_id: None,
+                    fk_override: false,
+                },
+            ],
+            rows: vec![],
+        };
+
+        let mut catalog_columns = BTreeMap::new();
+        for (ordinal, col_name) in ["is_vip_patient", "is_archived"].into_iter().enumerate() {
+            catalog_columns.insert(
+                col_name.to_owned(),
+                CatalogColumnDto {
+                    id: Uuid::new_v4(),
+                    ordinal: u32::try_from(ordinal).unwrap(),
+                    name: col_name.to_owned(),
+                    native_type: "boolean".to_owned(),
+                    logical_type: "boolean".to_owned(),
+                    nullable: true,
+                    is_primary_key: false,
+                    unsupported_reason: None,
+                    classification_label: Some("phi.direct".to_owned()),
+                    description: None,
+                },
+            );
+        }
+
+        let mut column_samples = BTreeMap::new();
+        column_samples.insert(
+            "is_vip_patient".to_owned(),
+            ColumnCachedSamples {
+                source: PreviewSampleSource::Synthetic,
+                values: Sensitive::new(Zeroizing::new(vec![
+                    "true".to_owned(),
+                    "false".to_owned(),
+                    "true".to_owned(),
+                ])),
+            },
+        );
+        column_samples.insert(
+            "is_archived".to_owned(),
+            ColumnCachedSamples {
+                source: PreviewSampleSource::Synthetic,
+                values: Sensitive::new(Zeroizing::new(vec![
+                    "true".to_owned(),
+                    "false".to_owned(),
+                    "true".to_owned(),
+                ])),
+            },
+        );
+
+        let ctx = PolicyPreviewContext {
+            policy_id,
+            environment: PolicyEnvironment::LowerEnv,
+            snapshot_id: None,
+            audit_entry_id: None,
+            catalog_columns,
+            catalog_classifications: BTreeMap::new(),
+            column_samples,
+            table_rows: None,
+        };
+
+        let req = PolicyPreviewRequest {
+            table_rule,
+            column: None,
+            row_rule_index: None,
+            row_filter: None,
+            snapshot_id: None,
+            use_unmasked: false,
+            reason: None,
+        };
+
+        let resp = execute_policy_preview(&req, &ctx).expect("random_boolean preview must succeed");
+
+        let vip = resp
+            .columns
+            .iter()
+            .find(|c| c.column == "is_vip_patient")
+            .unwrap();
+        assert!(
+            vip.warnings.is_empty(),
+            "unexpected warnings: {:?}",
+            vip.warnings
+        );
+        assert_eq!(vip.samples.len(), 3);
+        assert_eq!(vip.samples[0].output.as_deref(), Some("true"));
+        assert_eq!(vip.samples[1].output.as_deref(), Some("true"));
+        assert_eq!(vip.samples[2].output.as_deref(), Some("true"));
+
+        let archived = resp
+            .columns
+            .iter()
+            .find(|c| c.column == "is_archived")
+            .unwrap();
+        assert!(
+            archived.warnings.is_empty(),
+            "unexpected warnings: {:?}",
+            archived.warnings
+        );
+        assert_eq!(archived.samples.len(), 3);
+        assert_eq!(archived.samples[0].output.as_deref(), Some("false"));
+        assert_eq!(archived.samples[1].output.as_deref(), Some("false"));
+        assert_eq!(archived.samples[2].output.as_deref(), Some("false"));
     }
 
     #[test]

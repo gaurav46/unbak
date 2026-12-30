@@ -13206,7 +13206,11 @@ mod tests {
         let mut uncomp_off = 0u64;
         let mut payload_off = 0usize;
         for i in 0..32usize {
-            let uncomp_len = if i % 3 == 0 { 32 * 1024 } else { 64 * 1024 };
+            let uncomp_len = if i.is_multiple_of(3) {
+                32 * 1024
+            } else {
+                64 * 1024
+            };
             let payload_len = 8 * 1024 + (i % 5) * 6 * 1024;
             chunks.push(CompressedChunkDesc {
                 index: i,
@@ -13217,7 +13221,7 @@ mod tests {
                 uncompressed_len: uncomp_len,
             });
             uncomp_off += uncomp_len as u64;
-            payload_off += payload_len + if i % 4 == 0 { 16 * 1024 } else { 0 };
+            payload_off += payload_len + if i.is_multiple_of(4) { 16 * 1024 } else { 0 };
         }
 
         // Fragmented MQDA spans:
@@ -13798,7 +13802,7 @@ mod tests {
                     mtf_off: base_off + PAGE_SIZE as u64,
                     chunk_range: i..(i + 1),
                 });
-                if i + 1 < num_chunks && i % 5 == 0 {
+                if i + 1 < num_chunks && i.is_multiple_of(5) {
                     pages.push(SelectiveTargetPage {
                         mtf_off: base_off + (chunk_len - 4096) as u64,
                         chunk_range: i..(i + 2),

@@ -3951,6 +3951,11 @@ export const handlers: HttpHandler[] = [
     '/users/invitations',
     async ({ request, caller }) => {
       requirePermission(caller, 'users:manage');
+      if (state.oidcConfig.enabled && state.oidcConfig.require_sso_auth) {
+        throw forbidden(
+          'local user invitations are disabled because SSO authentication is required',
+        );
+      }
       const body = await jsonBody<CreateUserInvitationRequest>(request);
       const email = body.email?.trim().toLowerCase() ?? '';
       if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
@@ -4035,6 +4040,9 @@ export const handlers: HttpHandler[] = [
   ),
   route('post', '/users/invitations/{id}/resend', async ({ params, caller }) => {
     requirePermission(caller, 'users:manage');
+    if (state.oidcConfig.enabled && state.oidcConfig.require_sso_auth) {
+      throw forbidden('local user invitations are disabled because SSO authentication is required');
+    }
     const id = params.id ?? '';
     const inv = state.invitations.find((item) => item.id === id);
     if (!inv) throw notFound('invitation', id);
@@ -4090,6 +4098,11 @@ export const handlers: HttpHandler[] = [
     'get',
     '/invitations/{token}',
     ({ params }) => {
+      if (state.oidcConfig.enabled && state.oidcConfig.require_sso_auth) {
+        throw forbidden(
+          'local invitation activation is disabled because SSO authentication is required',
+        );
+      }
       const token = params.token ?? '';
       const inv = state.invitations.find((item) => item.raw_token === token);
       if (!inv) throw notFound('invitation', 'token');
@@ -4115,6 +4128,11 @@ export const handlers: HttpHandler[] = [
     'post',
     '/invitations/{token}/accept',
     async ({ params, request }) => {
+      if (state.oidcConfig.enabled && state.oidcConfig.require_sso_auth) {
+        throw forbidden(
+          'local invitation activation is disabled because SSO authentication is required',
+        );
+      }
       const token = params.token ?? '';
       const inv = state.invitations.find((item) => item.raw_token === token);
       if (!inv) throw notFound('invitation', 'token');
@@ -4376,7 +4394,9 @@ export const handlers: HttpHandler[] = [
     'get',
     '/auth/password-reset/status',
     () => ({
-      smtp_configured: state.smtpSettings.configured,
+      smtp_configured:
+        state.smtpSettings.configured &&
+        !(state.oidcConfig.enabled && state.oidcConfig.require_sso_auth),
     }),
     { public: true },
   ),
@@ -4384,6 +4404,9 @@ export const handlers: HttpHandler[] = [
     'post',
     '/auth/password-reset/request',
     async ({ request }) => {
+      if (state.oidcConfig.enabled && state.oidcConfig.require_sso_auth) {
+        throw forbidden('local password reset is disabled because SSO authentication is required');
+      }
       const body = await jsonBody<RequestPasswordResetRequest>(request);
       const identifier = body.identifier?.trim().toLowerCase() ?? '';
       if (!identifier) {
@@ -4437,6 +4460,9 @@ export const handlers: HttpHandler[] = [
     'get',
     '/auth/password-reset/{token}',
     ({ params }) => {
+      if (state.oidcConfig.enabled && state.oidcConfig.require_sso_auth) {
+        throw forbidden('local password reset is disabled because SSO authentication is required');
+      }
       const token = params.token ?? '';
       const reset = state.passwordResets.find((item) => item.raw_token === token);
       if (!reset) throw notFound('password_reset', 'token');
@@ -4457,6 +4483,9 @@ export const handlers: HttpHandler[] = [
     'post',
     '/auth/password-reset/{token}/confirm',
     async ({ params, request }) => {
+      if (state.oidcConfig.enabled && state.oidcConfig.require_sso_auth) {
+        throw forbidden('local password reset is disabled because SSO authentication is required');
+      }
       const token = params.token ?? '';
       const reset = state.passwordResets.find((item) => item.raw_token === token);
       if (!reset) throw notFound('password_reset', 'token');
@@ -14387,6 +14416,7 @@ export const handlers: HttpHandler[] = [
     return {
       ...state.signupSettings,
       allowed_domains: [...state.signupSettings.allowed_domains],
+      overridden_by_sso: Boolean(state.oidcConfig.enabled && state.oidcConfig.require_sso_auth),
     };
   }),
   route('put', '/settings/signup', async ({ request, caller }) => {
@@ -14438,11 +14468,13 @@ export const handlers: HttpHandler[] = [
         `high-risk role \`${defaultRole}\` cannot be assigned as the default self-service signup role`,
       );
     }
+    const overriddenBySso = Boolean(state.oidcConfig.enabled && state.oidcConfig.require_sso_auth);
     state.signupSettings = {
       enabled: Boolean(body.enabled),
       allowed_domains: deduped,
       default_role: roleRec.name,
       updated_at: new Date().toISOString(),
+      overridden_by_sso: overriddenBySso,
     };
     await appendMockAuditEntry(state, {
       actor_id: caller.id,
@@ -14459,6 +14491,7 @@ export const handlers: HttpHandler[] = [
     return {
       ...state.signupSettings,
       allowed_domains: [...state.signupSettings.allowed_domains],
+      overridden_by_sso: overriddenBySso,
     };
   }),
   route('get', '/notifications/smtp', ({ caller }) => {
@@ -16443,6 +16476,24 @@ function mockTransformSamples(
         const decimals = input.includes('.') ? (input.split('.')[1]?.length ?? 2) : 0;
         const formatted = decimals > 0 ? rawVal.toFixed(decimals) : String(Math.floor(rawVal));
         return { input, output: formatted };
+      }
+      case 'random_boolean': {
+        const pct = params?.percent_true ?? 50;
+        if (!Number.isFinite(pct) || pct < 0 || pct > 100) {
+          return { input, output: null };
+        }
+        if (pct <= 0) {
+          return { input, output: 'false' };
+        }
+        if (pct >= 100) {
+          return { input, output: 'true' };
+        }
+        const consistent = Boolean(params?.consistent);
+        const seed = consistent
+          ? `${policyId}|${keyName}|${tableRef}|${column}|${input}`
+          : `${policyId}|${tableRef}|${column}|${input}|row-${idx}`;
+        const u = Number.parseInt(deterministicHex(seed, 8), 16) / 0x100000000;
+        return { input, output: u < pct / 100 ? 'true' : 'false' };
       }
       case 'random_timestamp': {
         const startLit = parseTemporalLiteral(params?.start_timestamp ?? '');

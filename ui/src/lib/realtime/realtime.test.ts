@@ -124,6 +124,7 @@ function makeUser(overrides: Partial<UserProfile> = {}): UserProfile {
     active: true,
     active_sessions: 1,
     provisioning_source: 'local',
+    auth_source: 'local',
     created_at: '2026-12-01T00:00:00Z',
     ...overrides,
   };

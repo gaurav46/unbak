@@ -8,6 +8,7 @@ import { validateEmailDomain, validateRandomTimestampBounds } from '../lib/trans
 import type {
   ApprovalRecord,
   AuditEntry,
+  AuthSource,
   CatalogColumn,
   CatalogTable,
   ClassificationLabel,
@@ -424,6 +425,8 @@ export interface MockUser {
   active: boolean;
   provisioning_source: ProvisioningSource;
   scim_external_id?: string | null;
+  auth_source?: AuthSource;
+  sso_issuer?: string | null;
   created_at: string;
   password: string;
 }
@@ -488,6 +491,8 @@ export function toProfile(u: MockUser, state?: MockState): UserProfile {
     active_sessions: activeSessions,
     provisioning_source: u.provisioning_source,
     scim_external_id: u.scim_external_id ?? null,
+    auth_source: u.auth_source ?? 'local',
+    ...(u.sso_issuer ? { sso_issuer: u.sso_issuer } : {}),
     created_at: u.created_at,
   };
 }
@@ -1633,6 +1638,7 @@ export function validateTransformParams(
     params.find !== undefined || params.replace !== undefined || params.use_regex !== undefined;
   const hasNoiseOnly = params.noise_mode !== undefined || params.scale !== undefined;
   const hasRangeBounds = params.min !== undefined || params.max !== undefined;
+  const hasRandomBoolean = params.percent_true !== undefined;
   const hasRandomTimestamp =
     params.start_timestamp !== undefined || params.end_timestamp !== undefined;
   const hasConstantOnly = params.value !== undefined;
@@ -1695,11 +1701,12 @@ export function validateTransformParams(
     action !== 'continuous' &&
     action !== 'custom_categorical' &&
     action !== 'random_number' &&
+    action !== 'random_boolean' &&
     action !== 'random_timestamp' &&
     action !== 'event_timestamps' &&
     action !== 'geo'
   ) {
-    return `${context}: \`consistent\` parameter is only valid for \`character_scramble\`, \`noise\`, \`categorical\`, \`continuous\`, \`custom_categorical\`, \`random_number\`, \`random_timestamp\`, \`event_timestamps\`, or \`geo\`, not \`${action}\``;
+    return `${context}: \`consistent\` parameter is only valid for \`character_scramble\`, \`noise\`, \`categorical\`, \`continuous\`, \`custom_categorical\`, \`random_number\`, \`random_boolean\`, \`random_timestamp\`, \`event_timestamps\`, or \`geo\`, not \`${action}\``;
   }
   if (hasRegexMask && action !== 'regex_mask') {
     return `${context}: regex_mask parameters (\`regex_rules\`, \`replace_all\`, \`on_no_match\`) are only valid for action \`regex_mask\`, not \`${action}\``;
@@ -1718,6 +1725,9 @@ export function validateTransformParams(
   ) {
     return `${context}: range parameters (\`min\`, \`max\`) are only valid for \`noise\`, \`random_number\`, or \`continuous\`, not \`${action}\``;
   }
+  if (hasRandomBoolean && action !== 'random_boolean') {
+    return `${context}: random_boolean parameter (\`percent_true\`) is only valid for action \`random_boolean\`, not \`${action}\``;
+  }
   if (hasRandomTimestamp && action !== 'random_timestamp') {
     return `${context}: random_timestamp parameters (\`start_timestamp\`, \`end_timestamp\`) are only valid for action \`random_timestamp\`, not \`${action}\``;
   }
@@ -1733,6 +1743,7 @@ export function validateTransformParams(
     action !== 'constant' &&
     action !== 'sequential_integer' &&
     action !== 'random_number' &&
+    action !== 'random_boolean' &&
     action !== 'random_timestamp' &&
     action !== 'template' &&
     action !== 'algebraic' &&
@@ -1741,7 +1752,7 @@ export function validateTransformParams(
     action !== 'event_timestamps' &&
     action !== 'geo'
   ) {
-    return `${context}: \`preserve_nulls\` parameter is only valid for \`noise\`, \`constant\`, \`sequential_integer\`, \`random_number\`, \`random_timestamp\`, \`template\`, \`algebraic\`, \`cross_table_sum\`, \`continuous\`, \`event_timestamps\`, or \`geo\`, not \`${action}\``;
+    return `${context}: \`preserve_nulls\` parameter is only valid for \`noise\`, \`constant\`, \`sequential_integer\`, \`random_number\`, \`random_boolean\`, \`random_timestamp\`, \`template\`, \`algebraic\`, \`cross_table_sum\`, \`continuous\`, \`event_timestamps\`, or \`geo\`, not \`${action}\``;
   }
   if (hasTemplateOnly && action !== 'template') {
     return `${context}: template parameters (\`template\`, \`on_null_reference\`) are only valid for action \`template\`, not \`${action}\``;
@@ -1823,6 +1834,20 @@ export function validateTransformParams(
     }
     if (params.min >= params.max) {
       return `${context}: \`random_number\` min (${params.min}) must be strictly less than max (${params.max})`;
+    }
+  }
+  if (
+    action === 'random_boolean' &&
+    params.percent_true !== undefined &&
+    params.percent_true !== null
+  ) {
+    if (
+      typeof params.percent_true !== 'number' ||
+      !Number.isFinite(params.percent_true) ||
+      params.percent_true < 0 ||
+      params.percent_true > 100
+    ) {
+      return `${context}: \`random_boolean\` percent_true must be a finite number between 0 and 100`;
     }
   }
   if (action === 'random_timestamp') {
@@ -3569,6 +3594,7 @@ export function createInitialMockState(): MockState {
       allowed_domains: [],
       default_role: 'viewer',
       updated_at: null,
+      overridden_by_sso: false,
     },
     auditCount: 0,
   };

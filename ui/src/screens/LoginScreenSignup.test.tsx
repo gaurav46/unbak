@@ -1,3 +1,4 @@
+import { focusManager } from '@tanstack/react-query';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
@@ -6,6 +7,7 @@ import { App } from '../App';
 import { API_BASE } from '../api/client';
 import { server } from '../mocks/server';
 
+const OIDC_STATUS_URL = `${API_BASE}/auth/oidc/status`;
 const SIGNUP_STATUS_URL = `${API_BASE}/auth/signup/status`;
 const SIGNUP_SETTINGS_URL = `${API_BASE}/settings/signup`;
 
@@ -121,5 +123,102 @@ describe('LoginScreen self-service signup', () => {
 
     await user.click(screen.getByRole('button', { name: /back to sign in/i }));
     expect(screen.getByRole('form', { name: /sign in/i })).toBeInTheDocument();
+  });
+
+  it('automatically retries transient 503 on signup status and renders Create account without reload', async () => {
+    let signupStatusCalls = 0;
+
+    server.use(
+      http.get(SIGNUP_STATUS_URL, () => {
+        signupStatusCalls += 1;
+        if (signupStatusCalls === 1) {
+          return new HttpResponse('Service Unavailable', {
+            status: 503,
+            headers: { 'Content-Type': 'text/plain' },
+          });
+        }
+        return HttpResponse.json({ enabled: true });
+      }),
+    );
+
+    render(<App />);
+
+    expect(await screen.findByRole('button', { name: /create account/i })).toBeInTheDocument();
+    expect(signupStatusCalls).toBe(2);
+  });
+
+  it('shows an inline error banner with Retry when signup status fails persistently and recovers on Retry without retrying 4xx', async () => {
+    const user = userEvent.setup();
+    let signupStatusCalls = 0;
+    let failing = true;
+
+    server.use(
+      http.get(SIGNUP_STATUS_URL, () => {
+        signupStatusCalls += 1;
+        if (failing) {
+          return HttpResponse.json(
+            { error: { code: 'forbidden', message: 'Signup status check rejected' } },
+            { status: 403 },
+          );
+        }
+        return HttpResponse.json({ enabled: true });
+      }),
+    );
+
+    render(<App />);
+
+    const statusRegion = await screen.findByRole('region', { name: /sign-in security status/i });
+    await waitFor(() => {
+      expect(statusRegion).toHaveTextContent(/encrypted sign-in active/i);
+    });
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(/unable to check account registration availability/i);
+    expect(alert).toHaveTextContent(/signup status check rejected/i);
+    expect(signupStatusCalls).toBe(1);
+
+    failing = false;
+    await user.click(within(alert).getByRole('button', { name: /^retry$/i }));
+
+    expect(await screen.findByRole('button', { name: /create account/i })).toBeInTheDocument();
+    expect(
+      screen.queryByText(/unable to check account registration availability/i),
+    ).not.toBeInTheDocument();
+    expect(signupStatusCalls).toBe(2);
+  });
+
+  it('never renders the local signup form when require_sso_auth becomes true even if signupOpen was already toggled', async () => {
+    const user = userEvent.setup();
+    let requireSso = false;
+
+    server.use(
+      http.get(OIDC_STATUS_URL, () =>
+        HttpResponse.json({
+          enabled: true,
+          provider_label: 'Okta',
+          require_sso_auth: requireSso,
+        }),
+      ),
+      http.get(SIGNUP_STATUS_URL, () => HttpResponse.json({ enabled: true })),
+    );
+
+    render(<App />);
+
+    const createAccountBtn = await screen.findByRole('button', { name: /create account/i });
+    await user.click(createAccountBtn);
+    expect(screen.getByRole('form', { name: /create account/i })).toBeInTheDocument();
+
+    // Workspace enables SSO-only policy while the user has the signup form open.
+    requireSso = true;
+    focusManager.setFocused(false);
+    focusManager.setFocused(true);
+
+    expect(
+      await screen.findByRole('button', { name: /sign in with sso \(okta\)/i }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('form', { name: /create account/i })).not.toBeInTheDocument();
+    expect(
+      screen.getByText(/local password sign-in is disabled by your workspace sso policy/i),
+    ).toBeInTheDocument();
   });
 });

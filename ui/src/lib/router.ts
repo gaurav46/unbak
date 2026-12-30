@@ -61,7 +61,13 @@ export interface AppRoute {
 export type PublicAuthRoute =
   | { kind: 'invite'; token: string }
   | { kind: 'password-reset'; token: string }
-  | { kind: 'oidc-callback'; code: string | null; returnTo: string | null; error: string | null }
+  | {
+      kind: 'oidc-callback';
+      code: string | null;
+      returnTo: string | null;
+      errorCode: string | null;
+      error: string | null;
+    }
   | null;
 
 function sanitizeRelativeReturnTo(raw: string | null): string | null {
@@ -72,6 +78,7 @@ function sanitizeRelativeReturnTo(raw: string | null): string | null {
     trimmed.length > 512 ||
     !trimmed.startsWith('/') ||
     trimmed.startsWith('//') ||
+    trimmed.startsWith('/auth/') ||
     trimmed.includes('\\') ||
     hasControlChars(trimmed)
   ) {
@@ -105,8 +112,9 @@ export function parsePublicAuthRoute(pathname: string, search = ''): PublicAuthR
     const params = new URLSearchParams(search);
     const code = params.get('code')?.trim() || null;
     const returnTo = sanitizeRelativeReturnTo(params.get('return_to'));
+    const errorCode = params.get('error_code')?.trim() || null;
     const error = params.get('error')?.trim() || null;
-    return { kind: 'oidc-callback', code, returnTo, error };
+    return { kind: 'oidc-callback', code, returnTo, errorCode, error };
   }
   return null;
 }

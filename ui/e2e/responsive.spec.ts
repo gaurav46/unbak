@@ -461,4 +461,234 @@ test.describe('multi-device responsiveness (iPhone, iPad, Mac, Apple TV / 4K)', 
       `Copy curl button right (${copyCurlBox!.x + copyCurlBox!.width}) overflows parent right (${parentBox!.x + parentBox!.width})`,
     ).toBeLessThanOrEqual(parentBox!.x + parentBox!.width + 1);
   });
+
+  test('320x800 and 1280x800 reflow on /usage: filter controls stay readable, unclipped, and >= 24x24px', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 320, height: 800 });
+    await page.goto('/');
+
+    await page.getByLabel('Username').fill('casey.admin');
+    await page.getByLabel('Password').fill(PASSWORD);
+    await page.getByRole('button', { name: /^sign in$/i }).click();
+    await expect(page.getByRole('region', { name: /signed-in user/i })).toContainText(
+      'casey.admin',
+    );
+
+    await navigateToPrimaryScreen(page, /data usage/i, true);
+    await expect(page.getByRole('heading', { name: 'Data Usage', level: 1 })).toBeVisible();
+    await page.waitForLoadState('networkidle');
+
+    const filtersSection = page.locator('section[aria-label="Usage filters"]');
+    const dateRangeGroup = filtersSection.getByRole('group', { name: 'Date range' });
+    const searchInput = filtersSection.getByTestId('usage-search-input');
+    const pipelineFilter = filtersSection.getByTestId('usage-pipeline-filter');
+    const breakdownGroup = filtersSection.getByRole('group', { name: 'Breakdown grouping' });
+    const byPipelineBtn = filtersSection.getByTestId('usage-view-pipeline');
+    const byTableBtn = filtersSection.getByTestId('usage-view-table');
+
+    const assertFilterGeometry = async (viewportLabel: string, viewportWidth: number) => {
+      await assertNoHorizontalOverflow(page, `${viewportLabel} /usage`);
+
+      const [
+        sectionBox,
+        dateRangeBox,
+        searchBox,
+        pipelineBox,
+        breakdownBox,
+        byPipelineBox,
+        byTableBox,
+      ] = await Promise.all([
+        filtersSection.boundingBox(),
+        dateRangeGroup.boundingBox(),
+        searchInput.boundingBox(),
+        pipelineFilter.boundingBox(),
+        breakdownGroup.boundingBox(),
+        byPipelineBtn.boundingBox(),
+        byTableBtn.boundingBox(),
+      ]);
+
+      expect(sectionBox, `${viewportLabel}: Usage filters section box`).not.toBeNull();
+      expect(dateRangeBox, `${viewportLabel}: Date range group box`).not.toBeNull();
+      expect(searchBox, `${viewportLabel}: Search input box`).not.toBeNull();
+      expect(pipelineBox, `${viewportLabel}: Pipeline filter box`).not.toBeNull();
+      expect(breakdownBox, `${viewportLabel}: Breakdown grouping box`).not.toBeNull();
+      expect(byPipelineBox, `${viewportLabel}: By pipeline button box`).not.toBeNull();
+      expect(byTableBox, `${viewportLabel}: By table button box`).not.toBeNull();
+
+      // Verify all controls remain contained inside the Usage filters section and viewport.
+      for (const [label, box] of [
+        ['usage-search-input', searchBox!],
+        ['usage-pipeline-filter', pipelineBox!],
+        ['Breakdown grouping', breakdownBox!],
+        ['usage-view-pipeline', byPipelineBox!],
+        ['usage-view-table', byTableBox!],
+      ] as const) {
+        expect(
+          box.x,
+          `${viewportLabel}: ${label} left (${box.x}) overflows section left (${sectionBox!.x})`,
+        ).toBeGreaterThanOrEqual(sectionBox!.x - 1);
+        expect(
+          box.x,
+          `${viewportLabel}: ${label} left (${box.x}) overflows viewport left (0)`,
+        ).toBeGreaterThanOrEqual(0);
+        expect(
+          box.x + box.width,
+          `${viewportLabel}: ${label} right (${box.x + box.width}) overflows section right (${sectionBox!.x + sectionBox!.width})`,
+        ).toBeLessThanOrEqual(sectionBox!.x + sectionBox!.width + 1);
+        expect(
+          box.x + box.width,
+          `${viewportLabel}: ${label} right (${box.x + box.width}) overflows viewport (${viewportWidth})`,
+        ).toBeLessThanOrEqual(viewportWidth + 1);
+      }
+
+      // WCAG 2.2 SC 2.5.8 Target Size (Minimum): >= 24x24 CSS pixels.
+      expect(pipelineBox!.width, `${viewportLabel}: pipeline filter width`).toBeGreaterThanOrEqual(
+        24,
+      );
+      expect(
+        pipelineBox!.height,
+        `${viewportLabel}: pipeline filter height`,
+      ).toBeGreaterThanOrEqual(24);
+      expect(searchBox!.height, `${viewportLabel}: search input height`).toBeGreaterThanOrEqual(24);
+
+      // Search input must retain readable inner text width (excluding horizontal padding/border).
+      const searchInnerWidth = await searchInput.evaluate((el) => {
+        const style = getComputedStyle(el);
+        return (
+          el.clientWidth -
+          Number.parseFloat(style.paddingLeft) -
+          Number.parseFloat(style.paddingRight)
+        );
+      });
+      expect(
+        searchInnerWidth,
+        `${viewportLabel}: search input inner text width (${searchInnerWidth}px) should remain readable`,
+      ).toBeGreaterThanOrEqual(120);
+
+      return { sectionBox: sectionBox!, dateRangeBox: dateRangeBox!, searchBox: searchBox! };
+    };
+
+    // 320x800 (WCAG 2.2 SC 1.4.10 Reflow): filter controls wrap below Date range onto full-width row.
+    const mobileEmpty = await assertFilterGeometry('320x800 (empty search)', 320);
+    expect(
+      mobileEmpty.searchBox.y,
+      '320x800: search input should wrap onto a row below the Date range group',
+    ).toBeGreaterThanOrEqual(mobileEmpty.dateRangeBox.y + mobileEmpty.dateRangeBox.height - 1);
+
+    // Also verify readable search width when text is entered and the side-by-side clear button renders.
+    await searchInput.fill('claims');
+    await expect(filtersSection.getByRole('button', { name: 'Clear search filter' })).toBeVisible();
+    await assertFilterGeometry('320x800 (active search)', 320);
+
+    // 1280x800 (desktop): filter controls stay contained and align on the desktop toolbar row.
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.waitForLoadState('networkidle');
+    const desktopMetrics = await assertFilterGeometry('1280x800 (desktop)', 1280);
+    expect(
+      Math.abs(desktopMetrics.searchBox.y - desktopMetrics.dateRangeBox.y),
+      '1280x800: search input should align with Date range on the desktop toolbar row',
+    ).toBeLessThanOrEqual(12);
+  });
+
+  for (const viewport of [
+    { name: '320x800', width: 320, height: 800 },
+    { name: '390x844', width: 390, height: 844 },
+  ]) {
+    test(`${viewport.name} reflow on /policies: table sidebar rows keep 16px checkboxes, readable table names, and non-overlapping virtualized rows`, async ({
+      page,
+    }) => {
+      await page.setViewportSize({ width: viewport.width, height: viewport.height });
+      await page.goto('/');
+
+      await page.getByLabel('Username').fill('casey.admin');
+      await page.getByLabel('Password').fill(PASSWORD);
+      await page.getByRole('button', { name: /^sign in$/i }).click();
+      await expect(page.getByRole('region', { name: /signed-in user/i })).toContainText(
+        'casey.admin',
+      );
+
+      await navigateToPrimaryScreen(page, /policy editor/i, true);
+      await expect(page.getByRole('heading', { name: 'Policy Editor', level: 1 })).toBeVisible();
+      await page.waitForLoadState('networkidle');
+
+      await assertNoHorizontalOverflow(page, `${viewport.name} /policies`);
+
+      const filteredTablesRegion = page.getByRole('region', { name: 'Filtered tables' });
+      const patientsButton = filteredTablesRegion.getByRole('button', { name: 'dbo.Patients' });
+      await expect(patientsButton).toBeVisible();
+
+      const patientsBox = await patientsButton.boundingBox();
+      expect(patientsBox, 'dbo.Patients button should have a bounding box').not.toBeNull();
+      expect(
+        patientsBox!.width,
+        `dbo.Patients button width (${patientsBox!.width}) should not be crushed at ${viewport.name}`,
+      ).toBeGreaterThanOrEqual(80);
+      expect(
+        patientsBox!.height,
+        `dbo.Patients button height (${patientsBox!.height}) should not collapse into single-character vertical stacking`,
+      ).toBeLessThanOrEqual(48);
+
+      const patientsCheckbox = filteredTablesRegion.getByRole('checkbox', {
+        name: 'Select table dbo.Patients',
+      });
+      await expect(patientsCheckbox).toBeVisible();
+      const patientsCheckboxBox = await patientsCheckbox.boundingBox();
+      expect(
+        patientsCheckboxBox,
+        'dbo.Patients checkbox should have a bounding box',
+      ).not.toBeNull();
+      expect(patientsCheckboxBox!.width).toBeGreaterThanOrEqual(15.5);
+      expect(patientsCheckboxBox!.height).toBeGreaterThanOrEqual(15.5);
+
+      const rows = filteredTablesRegion.locator('ul[role="list"] > li');
+      const rowCount = await rows.count();
+      expect(rowCount).toBeGreaterThanOrEqual(4);
+
+      const rowBoxes: { index: number; y: number; height: number }[] = [];
+      for (let i = 0; i < rowCount; i++) {
+        const row = rows.nth(i);
+        const rowBox = await row.boundingBox();
+        expect(rowBox, `Sidebar row ${i} should have a bounding box`).not.toBeNull();
+        rowBoxes.push({ index: i, y: rowBox!.y, height: rowBox!.height });
+
+        const rowOverflow = await row.evaluate((el) => ({
+          scrollWidth: el.scrollWidth,
+          clientWidth: el.clientWidth,
+        }));
+        expect(
+          rowOverflow.scrollWidth,
+          `Sidebar row ${i} overflowed horizontally: scrollWidth=${rowOverflow.scrollWidth} > clientWidth=${rowOverflow.clientWidth}`,
+        ).toBeLessThanOrEqual(rowOverflow.clientWidth + 1);
+
+        const rowCheckbox = row.locator('input[type="checkbox"]');
+        if ((await rowCheckbox.count()) > 0) {
+          const cbBox = await rowCheckbox.first().boundingBox();
+          expect(cbBox, `Sidebar row ${i} checkbox should have a bounding box`).not.toBeNull();
+          expect(cbBox!.width).toBeGreaterThanOrEqual(15.5);
+          expect(cbBox!.height).toBeGreaterThanOrEqual(15.5);
+        }
+
+        const rowSwitch = row.getByRole('switch');
+        if ((await rowSwitch.count()) > 0) {
+          const switchBox = await rowSwitch.first().boundingBox();
+          expect(switchBox, `Sidebar row ${i} switch should have a bounding box`).not.toBeNull();
+          expect(
+            switchBox!.x + switchBox!.width,
+            `Sidebar row ${i} switch right (${switchBox!.x + switchBox!.width}) overflows row right (${rowBox!.x + rowBox!.width})`,
+          ).toBeLessThanOrEqual(rowBox!.x + rowBox!.width + 1);
+        }
+      }
+
+      rowBoxes.sort((a, b) => a.y - b.y);
+      for (let i = 1; i < rowBoxes.length; i++) {
+        const prev = rowBoxes[i - 1]!;
+        const curr = rowBoxes[i]!;
+        expect(
+          curr.y,
+          `Virtualized sidebar row ${curr.index} (y=${curr.y}) overlaps previous row ${prev.index} (bottom=${prev.y + prev.height})`,
+        ).toBeGreaterThanOrEqual(prev.y + prev.height - 1);
+      }
+    });
+  }
 });

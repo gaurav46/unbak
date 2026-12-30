@@ -80,7 +80,7 @@ async fn run_benchmark() {
             });
         }
         let run_ts = base_ts + SignedDuration::from_secs(i64::from(run_idx));
-        let pipe_id = if run_idx % 5 == 0 {
+        let pipe_id = if run_idx.is_multiple_of(5) {
             other_pipeline_id
         } else {
             pipeline.id
@@ -257,7 +257,7 @@ async fn run_high_history_benchmark() {
             target_run_id = hist_run_id;
         }
         let run_ts = base_ts + SignedDuration::from_secs(i64::from(run_idx));
-        let status = if run_idx % 4 == 0 {
+        let status = if run_idx.is_multiple_of(4) {
             RunStatus::Failed
         } else {
             RunStatus::Committed

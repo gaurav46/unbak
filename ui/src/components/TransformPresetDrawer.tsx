@@ -56,6 +56,7 @@ import type {
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
 import { ActionGuardrailField } from './ActionGuardrailField';
+import { StatusIndicator } from './StatusIndicator';
 import { diffPathRules } from '../lib/policyDiff';
 import {
   formatLowerEnvBlockedHint,
@@ -131,7 +132,11 @@ import {
   LeafTransformParamsEditor,
   type TableColumnOption,
 } from './LeafTransformParamsEditor';
-import { LinkGroupField, type LinkGroupSiblingInfo } from './LinkGroupField';
+import {
+  applyLinkGroupInputChange,
+  LinkGroupField,
+  type LinkGroupSiblingInfo,
+} from './LinkGroupField';
 import { LoadingStatus } from './LiveStatusRegion';
 import {
   buildNumericTransformParams,
@@ -167,6 +172,9 @@ export interface ConditionalOverrideDrawerConfig {
 }
 
 const EMPTY_STRING_LIST: string[] = [];
+const NON_GEO_COLUMN_ACTIONS: readonly ColumnAction[] = POLICY_COLUMN_ACTIONS.filter(
+  (action) => action !== 'geo',
+);
 
 export interface TransformPresetDrawerProps {
   policyId: string;
@@ -183,6 +191,12 @@ export interface TransformPresetDrawerProps {
   onClose: () => void;
   /** Optional navigation handler to open the top-level Transform Presets screen (`/presets`). */
   onManagePresets?: () => void;
+  /**
+   * Optional handoff callback invoked when the user switches the column action to `geo`.
+   * When omitted (or in conditional row-override mode), `geo` is hidden because paired
+   * latitude/longitude editing requires `GeoRuleDrawer`.
+   */
+  onRequestGeoEditor?: () => void;
   /** Optional fallback element to focus on close when the original trigger is unavailable. */
   returnFocusRef?: RefObject<HTMLElement | null>;
   /** When provided, opens the drawer in conditional row override mode. */
@@ -367,6 +381,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   onUpdateColumn,
   onClose,
   onManagePresets,
+  onRequestGeoEditor,
   returnFocusRef,
   conditionalOverride,
   docked = false,
@@ -480,7 +495,12 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     return Array.from(byName.values());
   }, [catalogColumns, catalogClassifications, tableRule.columns]);
 
-  const availableActions = isOverrideMode ? POLICY_ROW_OVERRIDE_ACTIONS : POLICY_COLUMN_ACTIONS;
+  const canHandOffToGeo = !isOverrideMode && Boolean(onRequestGeoEditor);
+  const availableActions = isOverrideMode
+    ? POLICY_ROW_OVERRIDE_ACTIONS
+    : canHandOffToGeo
+      ? POLICY_COLUMN_ACTIONS
+      : NON_GEO_COLUMN_ACTIONS;
   const lowerEnvForbiddenActions = useMemo(
     () => getLowerEnvForbiddenActions(environment, effectiveRule.classification),
     [environment, effectiveRule.classification],
@@ -501,8 +521,13 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     ? getLowerEnvForbiddenActionReason(effectiveRule.action, effectiveRule.classification)
     : null;
   const availablePresets = useMemo(
-    () => (isOverrideMode ? presets.filter((p) => p.action !== 'drop') : presets),
-    [isOverrideMode, presets],
+    () =>
+      isOverrideMode
+        ? presets.filter((p) => p.action !== 'drop' && p.action !== 'geo')
+        : canHandOffToGeo
+          ? presets
+          : presets.filter((p) => p.action !== 'geo'),
+    [canHandOffToGeo, isOverrideMode, presets],
   );
   const blockedPresetReasons = useMemo(() => {
     const map = new Map<string, string>();
@@ -698,8 +723,15 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
 
   const [continuousDraftError, setContinuousDraftError] = useState<string | null>(null);
 
-  const supportsLinkGroup =
-    effectiveRule.action === 'fake' || effectiveRule.action === 'continuous';
+  const linkGroupAction =
+    effectiveRule.action === 'fake' || effectiveRule.action === 'continuous'
+      ? effectiveRule.action
+      : null;
+  const supportsLinkGroup = linkGroupAction !== null;
+  const commitLinkGroup = (nextLinkGroup: string | undefined) => {
+    clearInvalidLinkGroupDraft();
+    updateParams({ ...params, link_group: nextLinkGroup });
+  };
   const activeLinkGroup = supportsLinkGroup ? params?.link_group?.trim() || null : null;
   const activeSequenceGroup =
     effectiveRule.action === 'event_timestamps' &&
@@ -1289,6 +1321,12 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       return;
     }
     const nextAction = chosen.action;
+    if (nextAction === 'geo') {
+      if (canHandOffToGeo && onRequestGeoEditor) {
+        onRequestGeoEditor();
+      }
+      return;
+    }
     const nextTransformParams = applyPresetTransformParams(
       nextAction,
       chosen.transform_params,
@@ -1312,6 +1350,12 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     clearNumericDrafts();
     clearInvalidLinkGroupDraft();
     clearCsvDrafts();
+    if (nextAction === 'geo') {
+      if (canHandOffToGeo && onRequestGeoEditor) {
+        onRequestGeoEditor();
+      }
+      return;
+    }
     const patch = applyRuleActionChange(effectiveRule, nextAction, {
       environment,
       classification: effectiveRule.classification,
@@ -1994,15 +2038,14 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                     : 'text-emerald-700'
               }`}
             >
-              <span
-                className={`h-2 w-2 rounded-full ${
+              <StatusIndicator
+                tone={
                   previewStatus === 'error'
-                    ? 'bg-amber-600'
+                    ? 'warning'
                     : previewStatus === 'updating'
-                      ? 'bg-indigo-500 animate-pulse'
-                      : 'bg-emerald-500'
-                }`}
-                aria-hidden="true"
+                      ? 'active'
+                      : 'live'
+                }
               />
               {previewStatus === 'error'
                 ? 'Preview paused on error'
@@ -2137,10 +2180,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                         data-testid="compiler-check-loading-badge"
                         className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-700"
                       >
-                        <span
-                          className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse"
-                          aria-hidden="true"
-                        />
+                        <StatusIndicator tone="warning" size="sm" />
                         Checking…
                       </span>
                     ) : previewError ? (
@@ -2175,21 +2215,11 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                         Compiler check passed
                       </span>
                     ) : (
-                      <span
-                        className="h-2 w-2 rounded-full bg-amber-400 animate-pulse"
-                        aria-hidden="true"
-                      />
+                      <StatusIndicator tone="warning" />
                     )
                   ) : (
-                    <span
-                      className={`h-2 w-2 rounded-full ${
-                        isPreviewLoading
-                          ? 'bg-amber-400 animate-pulse'
-                          : previewError
-                            ? 'bg-rose-500'
-                            : 'bg-emerald-500'
-                      }`}
-                      aria-hidden="true"
+                    <StatusIndicator
+                      tone={isPreviewLoading ? 'warning' : previewError ? 'error' : 'live'}
                     />
                   )}
                 </div>
@@ -3108,75 +3138,33 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
           continuousSummary={
             (docked ? dockedPreviewColumnResult : previewColumnResult)?.continuous_summary ?? null
           }
-          extraContinuousContent={
-            <LinkGroupField
-              id={linkGroupInputId}
-              datalistId={linkGroupDatalistId}
-              action="continuous"
-              value={linkGroupInputValue}
-              activeLinkGroup={activeLinkGroup}
-              existingLinkGroups={existingLinkGroups}
-              error={linkGroupError}
-              disabled={!editable}
-              siblings={siblingLinkedColumns}
-              tableLabel={`${tableRule.schema_name}.${tableRule.table_name}`}
-              onChange={(raw) => {
-                const trimmed = raw.trim();
-                if (!trimmed) {
-                  clearInvalidLinkGroupDraft();
-                  updateParams({ ...params, link_group: undefined });
-                  return;
+          extraLinkGroupContent={
+            linkGroupAction ? (
+              <LinkGroupField
+                id={linkGroupInputId}
+                datalistId={linkGroupDatalistId}
+                action={linkGroupAction}
+                value={linkGroupInputValue}
+                activeLinkGroup={activeLinkGroup}
+                existingLinkGroups={existingLinkGroups}
+                error={linkGroupError}
+                disabled={!editable}
+                siblings={siblingLinkedColumns}
+                tableLabel={`${tableRule.schema_name}.${tableRule.table_name}`}
+                onChange={(raw) =>
+                  applyLinkGroupInputChange(raw, {
+                    onCommit: commitLinkGroup,
+                    onInvalid: (value) => {
+                      setInvalidLinkGroupDraft({
+                        source: draftSourceKey,
+                        value,
+                      });
+                    },
+                  })
                 }
-                if (validateLinkGroupName(trimmed) === null) {
-                  clearInvalidLinkGroupDraft();
-                  updateParams({ ...params, link_group: trimmed });
-                } else {
-                  setInvalidLinkGroupDraft({
-                    source: draftSourceKey,
-                    value: raw,
-                  });
-                }
-              }}
-              onClear={() => {
-                clearInvalidLinkGroupDraft();
-                updateParams({ ...params, link_group: undefined });
-              }}
-            />
-          }
-          extraFakeContent={
-            <LinkGroupField
-              id={linkGroupInputId}
-              datalistId={linkGroupDatalistId}
-              action="fake"
-              value={linkGroupInputValue}
-              activeLinkGroup={activeLinkGroup}
-              existingLinkGroups={existingLinkGroups}
-              error={linkGroupError}
-              disabled={!editable}
-              siblings={siblingLinkedColumns}
-              tableLabel={`${tableRule.schema_name}.${tableRule.table_name}`}
-              onChange={(raw) => {
-                const trimmed = raw.trim();
-                if (!trimmed) {
-                  clearInvalidLinkGroupDraft();
-                  updateParams({ ...params, link_group: undefined });
-                  return;
-                }
-                if (validateLinkGroupName(trimmed) === null) {
-                  clearInvalidLinkGroupDraft();
-                  updateParams({ ...params, link_group: trimmed });
-                } else {
-                  setInvalidLinkGroupDraft({
-                    source: draftSourceKey,
-                    value: raw,
-                  });
-                }
-              }}
-              onClear={() => {
-                clearInvalidLinkGroupDraft();
-                updateParams({ ...params, link_group: undefined });
-              }}
-            />
+                onClear={() => commitLinkGroup(undefined)}
+              />
+            ) : undefined
           }
         />
       )}

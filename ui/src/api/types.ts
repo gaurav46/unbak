@@ -15,6 +15,7 @@ export type RuntimeEnvironmentSettingsResponse = Schemas['RuntimeEnvironmentSett
 export type UpdateRuntimeEnvironmentSettingRequest =
   Schemas['UpdateRuntimeEnvironmentSettingRequest'];
 export type ProvisioningSource = Schemas['ProvisioningSource'];
+export type AuthSource = Schemas['AuthSource'];
 export type UserProfile = Schemas['UserProfile'];
 export type CreateScimTokenRequest = Schemas['CreateScimTokenRequest'];
 export type ScimTokenSummary = Schemas['ScimTokenSummary'];

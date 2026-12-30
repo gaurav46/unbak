@@ -1903,6 +1903,8 @@ mod tests {
             active_sessions: 1,
             provisioning_source: crate::models::ProvisioningSource::Local,
             scim_external_id: None,
+            auth_source: crate::models::AuthSource::Local,
+            sso_issuer: None,
             created_at: Timestamp::now(),
         })
     }

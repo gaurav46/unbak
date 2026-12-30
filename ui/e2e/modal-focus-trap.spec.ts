@@ -40,7 +40,7 @@ test.describe('ModalDialog keyboard focus trap and restoration', () => {
 
     const secretNameInput = createDialog.getByLabel(/secret name/i);
     const bodyRegion = createDialog.getByRole('region', {
-      name: /create envelope-encrypted key or secret/i,
+      name: /create key or secret/i,
     });
     const closeBtn = createDialog.getByRole('button', { name: /close dialog/i });
     const submitBtn = createDialog.getByRole('button', { name: /generate key/i });
