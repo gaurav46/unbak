@@ -526,3 +526,64 @@ describe('ESLint disclosure aria-controls guardrails', () => {
     expect(violations).toEqual([]);
   });
 });
+
+describe('ESLint hover-only badge span title guardrails', () => {
+  async function lintBadgeTitles(code: string, relativePath = 'src/components/SsoIdentity.tsx') {
+    const results = await sharedEslint.lintText(code, {
+      filePath: resolve(UI_ROOT, relativePath),
+    });
+    return results.flatMap((result) =>
+      result.messages.filter((msg) => msg.ruleId === 'no-restricted-syntax'),
+    );
+  }
+
+  it('rejects hover-only title attributes on non-focusable rounded-full badge spans', async () => {
+    const violations = await lintBadgeTitles(`
+      export function BadBadges({ issuer, active }: { issuer: string; active: boolean }) {
+        return (
+          <div>
+            <span title={\`SSO (\${issuer})\`} className="rounded-full bg-indigo-50 px-2 py-0.5 text-xs">
+              SSO
+            </span>
+            <span
+              title="Dynamic pill badge"
+              className={\`inline-flex items-center rounded-full px-2 py-0.5 \${active ? 'bg-emerald-50' : 'bg-slate-100'}\`}
+            >
+              Active
+            </span>
+          </div>
+        );
+      }
+    `);
+
+    expect(violations).toHaveLength(2);
+    for (const v of violations) {
+      expect(v.message).toContain('rounded-full');
+      expect(v.message).toContain('WCAG 2.2 SC 2.1.1');
+    }
+  });
+
+  it('allows rounded-full badges without title, truncated pills/spans, and role=img/group status indicators', async () => {
+    const violations = await lintBadgeTitles(`
+      export function GoodElements({ label }: { label: string }) {
+        return (
+          <div>
+            <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-xs">SSO</span>
+            <span title={label} className="max-w-[180px] truncate rounded-full px-2 py-0.5 text-xs">
+              {label}
+            </span>
+            <span title={label} className="font-mono text-xs truncate">
+              {label}
+            </span>
+            <span role="img" aria-label="Healthy" title="Healthy" className="h-2 w-2 rounded-full" />
+            <span role="group" aria-label="Live" title="Live" className="rounded-full px-2 py-0.5">
+              Live
+            </span>
+          </div>
+        );
+      }
+    `);
+
+    expect(violations).toEqual([]);
+  });
+});

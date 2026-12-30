@@ -51,6 +51,7 @@ import type {
 import { AsyncSection } from '../../components/AsyncSection';
 import { DetailPopover } from '../../components/DetailPopover';
 import { EmptyState } from '../../components/EmptyState';
+import { SsoBadge, SsoIssuerNote } from '../../components/SsoIdentity';
 import {
   ActionButton,
   Checkbox,
@@ -1157,16 +1158,7 @@ export function UsersTab({
                             >
                               {u.active ? 'Active' : 'Inactive'}
                             </span>
-                            {u.auth_source === 'oidc' && (
-                              <span
-                                title={
-                                  u.sso_issuer ? `SSO (${u.sso_issuer})` : 'SSO-managed account'
-                                }
-                                className="rounded-full bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-xs font-semibold text-indigo-800"
-                              >
-                                SSO
-                              </span>
-                            )}
+                            {u.auth_source === 'oidc' && <SsoBadge />}
                             {isSelf && (
                               <span className="rounded-full bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-xs font-semibold text-indigo-800">
                                 You
@@ -1221,6 +1213,9 @@ export function UsersTab({
                             {u.permissions.length} effective permissions · {u.active_sessions}{' '}
                             active session(s) · Created {formatTimestamp(u.created_at)}
                           </div>
+                          {u.auth_source === 'oidc' && (
+                            <SsoIssuerNote issuer={u.sso_issuer} variant="card" />
+                          )}
                         </div>
 
                         {rowPendingAction ? (

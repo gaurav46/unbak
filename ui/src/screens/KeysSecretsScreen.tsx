@@ -133,6 +133,7 @@ function UsageChip({ usage, onNavigate, onBeforeNavigate }: UsageChipProps) {
   if (usage.resource_kind === 'probe_job') {
     return (
       <span
+        // eslint-disable-next-line no-restricted-syntax -- pre-existing non-SSO badge title pending migration
         title="Transient connection test job — no dedicated screen"
         className="inline-flex items-center rounded-full border border-slate-200 bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-600 whitespace-nowrap"
       >

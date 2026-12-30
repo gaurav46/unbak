@@ -3762,6 +3762,20 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
             sso_issuer: 'https://acme.okta.com/oauth2/default',
             created_at: '2026-11-02T09:00:00Z',
           },
+          {
+            id: '00000000-0000-4000-8001-000000000102',
+            username: 'samir.patel',
+            display_name: 'Samir Patel',
+            email: 'samir@acme.io',
+            roles: ['operator'],
+            permission_overrides: [],
+            permissions: ['catalog:read'],
+            active: true,
+            active_sessions: 0,
+            auth_source: 'oidc',
+            sso_issuer: null,
+            created_at: '2026-11-03T09:00:00Z',
+          },
         ]),
       ),
     );
@@ -3770,12 +3784,25 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     renderAppAs('casey.admin', 'users');
 
     const ssoCard = await screen.findByRole('article', { name: /user priya\.nair/i });
+    const ssoNoIssuerCard = screen.getByRole('article', { name: /user samir\.patel/i });
     const localCard = screen.getByRole('article', { name: /user casey\.admin/i });
 
-    // SSO card displays the SSO badge; local card does not.
+    // SSO card displays the SSO badge without hover-only title and renders sso_issuer inline.
     const ssoBadge = within(ssoCard).getByText(/^SSO$/);
-    expect(ssoBadge).toHaveAttribute('title', 'SSO (https://acme.okta.com/oauth2/default)');
+    expect(ssoBadge).not.toHaveAttribute('title');
+    expect(ssoBadge).not.toHaveAttribute('tabindex');
+    const issuerLine = within(ssoCard).getByText(/sso issuer:/i);
+    expect(issuerLine).toHaveTextContent('https://acme.okta.com/oauth2/default');
+    expect(issuerLine).toHaveClass('wrap-anywhere');
+
+    // OIDC user with no sso_issuer renders the SSO pill without title or empty issuer label.
+    const ssoNoIssuerBadge = within(ssoNoIssuerCard).getByText(/^SSO$/);
+    expect(ssoNoIssuerBadge).not.toHaveAttribute('title');
+    expect(within(ssoNoIssuerCard).queryByText(/sso issuer:/i)).not.toBeInTheDocument();
+
+    // Local user card displays neither the SSO badge nor an issuer label.
     expect(within(localCard).queryByText(/^SSO$/)).not.toBeInTheDocument();
+    expect(within(localCard).queryByText(/sso issuer:/i)).not.toBeInTheDocument();
 
     // Auth source filter narrows list accurately to SSO, Local, and back to All auth sources.
     const authSourceSelect = screen.getByLabelText(/filter by auth source/i);
