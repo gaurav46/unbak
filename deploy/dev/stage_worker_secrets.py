@@ -8,10 +8,10 @@ worker's non-root user and mode 0400:
 * `kek.json`: a copy of the dev KEK keyring (the `unbak_kek` compose secret). Compose bind-mounts
   secret files with their host owner and mode, and the worker runs with every capability dropped,
   so it could not read `.dev-secrets/kek.json` (mode 0400, owned by you) directly.
-* `password`: a copy of the bootstrap admin password (the `admin_password` compose secret), which
-  `unbak-worker --username ... --password-file` exchanges via `POST /api/auth/login` and uses to
-  re-authenticate automatically on HTTP 401 (after `unbak-server` restarts or 12-hour session
-  expiry).
+* `password`: a copy of the bootstrap worker service account password (the `worker_password` compose
+  secret), which `unbak-worker --username ... --password-file` exchanges via `POST /api/auth/login`
+  and uses to re-authenticate automatically on HTTP 401 (after `unbak-server` restarts or 12-hour
+  session expiry).
 
 Any stale `token` file left in `--output-dir` from older static-token Compose volumes is removed.
 Neither the password nor the KEK is ever printed. Standard library only.
@@ -31,7 +31,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--password-file",
         required=True,
         type=Path,
-        help="file holding the admin password",
+        help="file holding the worker service account password",
     )
     parser.add_argument(
         "--kek-file", required=True, type=Path, help="dev KEK keyring to copy"

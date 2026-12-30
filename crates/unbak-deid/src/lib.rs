@@ -40,6 +40,7 @@ pub mod noise;
 mod numeric_clamp;
 mod path_automaton;
 pub mod random_number;
+mod random_sampler;
 pub mod random_timestamp;
 pub mod redact;
 pub mod regex_mask;

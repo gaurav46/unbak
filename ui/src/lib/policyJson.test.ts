@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import type { PolicyDefinition, PolicyExport } from '../api/types';
-import { formatPolicyExportJson, parsePolicyImportJson, policyExportFilename } from './policyJson';
+import type { PolicyColumnRule, PolicyDefinition, PolicyExport } from '../api/types';
+import {
+  ALLOWED_TRANSFORM_PARAM_KEYS,
+  formatPolicyExportJson,
+  parsePolicyImportJson,
+  policyExportFilename,
+} from './policyJson';
 
 const SAMPLE_DEFINITION: PolicyDefinition = {
   tables: [
@@ -1071,5 +1076,557 @@ describe('parsePolicyImportJson', () => {
       }),
     );
     expect(outOfScope.ok).toBe(false);
+  });
+
+  it('preserves geo transform_params on export/import round-trip and rejects invalid geo values', () => {
+    const geoDefinition: PolicyDefinition = {
+      tables: [
+        {
+          schema_name: 'dbo',
+          table_name: 'Locations',
+          columns: [
+            {
+              column: 'home_lat',
+              action: 'geo',
+              classification: 'phi.quasi',
+              key_name: 'geo-key',
+              transform_params: {
+                role: 'latitude',
+                geo_group: 'home_coords',
+                grid_size_km: 5,
+                min_cell_count: 15,
+                consistent: true,
+                preserve_nulls: true,
+              },
+            },
+            {
+              column: 'home_lon',
+              action: 'geo',
+              classification: 'phi.quasi',
+              key_name: 'geo-key',
+              transform_params: {
+                role: 'longitude',
+                geo_group: 'home_coords',
+                grid_size_km: 5,
+                min_cell_count: 15,
+                consistent: true,
+                preserve_nulls: true,
+              },
+            },
+          ],
+          rows: [],
+        },
+      ],
+    };
+
+    const exportedJson = formatPolicyExportJson(SAMPLE_EXPORT, geoDefinition);
+    const roundTripped = parsePolicyImportJson(exportedJson);
+    expect(roundTripped).toEqual({
+      ok: true,
+      definition: geoDefinition,
+    });
+
+    const trimmedGroup = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'Locations',
+            columns: [
+              {
+                column: 'home_lat',
+                action: 'geo',
+                transform_params: {
+                  role: 'latitude',
+                  geo_group: '  home_coords  ',
+                  grid_size_km: 0.01,
+                  min_cell_count: 1,
+                },
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    expect(trimmedGroup.ok).toBe(true);
+    if (trimmedGroup.ok) {
+      expect(trimmedGroup.definition.tables[0]?.columns[0]?.transform_params).toEqual({
+        role: 'latitude',
+        geo_group: 'home_coords',
+        grid_size_km: 0.01,
+        min_cell_count: 1,
+      });
+    }
+
+    const rejectedCases: Array<{ params: Record<string, unknown>; expectedError: RegExp }> = [
+      {
+        params: { role: 'altitude', geo_group: 'home_coords' },
+        expectedError: /invalid transform_params\.role/i,
+      },
+      {
+        params: { role: 123, geo_group: 'home_coords' },
+        expectedError: /invalid transform_params\.role/i,
+      },
+      {
+        params: { role: 'latitude', geo_group: 42 },
+        expectedError: /invalid transform_params\.geo_group.*expected a string/i,
+      },
+      {
+        params: { role: 'latitude', geo_group: '   ' },
+        expectedError: /invalid transform_params\.geo_group/i,
+      },
+      {
+        params: { role: 'latitude', geo_group: 'bad group!' },
+        expectedError: /invalid transform_params\.geo_group/i,
+      },
+      {
+        params: { role: 'latitude', geo_group: 'g'.repeat(65) },
+        expectedError: /invalid transform_params\.geo_group/i,
+      },
+      {
+        params: { role: 'latitude', geo_group: 'home_coords', grid_size_km: 0.005 },
+        expectedError: /invalid transform_params\.grid_size_km/i,
+      },
+      {
+        params: { role: 'latitude', geo_group: 'home_coords', grid_size_km: 1001 },
+        expectedError: /invalid transform_params\.grid_size_km/i,
+      },
+      {
+        params: { role: 'latitude', geo_group: 'home_coords', grid_size_km: '5' },
+        expectedError: /invalid transform_params\.grid_size_km/i,
+      },
+      {
+        params: { role: 'latitude', geo_group: 'home_coords', min_cell_count: 0 },
+        expectedError: /invalid transform_params\.min_cell_count/i,
+      },
+      {
+        params: { role: 'latitude', geo_group: 'home_coords', min_cell_count: 100_001 },
+        expectedError: /invalid transform_params\.min_cell_count/i,
+      },
+      {
+        params: { role: 'latitude', geo_group: 'home_coords', min_cell_count: 15.5 },
+        expectedError: /invalid transform_params\.min_cell_count/i,
+      },
+    ];
+
+    for (const { params, expectedError } of rejectedCases) {
+      const res = parsePolicyImportJson(
+        JSON.stringify({
+          tables: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Locations',
+              columns: [{ column: 'home_lat', action: 'geo', transform_params: params }],
+            },
+          ],
+        }),
+      );
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.error).toMatch(expectedError);
+      }
+    }
+  });
+
+  it('validates and preserves output_name and fk_override on import', () => {
+    const valid = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'Encounters',
+            columns: [
+              {
+                column: 'patient_id',
+                action: 'tokenize',
+                output_name: '  pat_token_id  ',
+                fk_override: true,
+              },
+              {
+                column: 'encounter_id',
+                action: 'keep',
+                output_name: 'encounter_id',
+                fk_override: false,
+              },
+              {
+                column: 'legacy_code',
+                action: 'drop',
+                output_name: 'pat_token_id',
+              },
+              {
+                column: 'reused_name',
+                action: 'keep',
+                output_name: 'legacy_code',
+              },
+            ],
+          },
+        ],
+      }),
+    );
+
+    expect(valid.ok).toBe(true);
+    if (valid.ok) {
+      const cols = valid.definition.tables[0]?.columns ?? [];
+      expect(cols[0]?.output_name).toBe('pat_token_id');
+      expect(cols[0]?.fk_override).toBe(true);
+      expect('output_name' in (cols[1] ?? {})).toBe(false);
+      expect(cols[1]?.fk_override).toBe(false);
+      expect('output_name' in (cols[2] ?? {})).toBe(false);
+      expect(cols[3]?.output_name).toBe('legacy_code');
+    }
+
+    const rejectedColumns: Array<{ columns: unknown[]; expectedError: RegExp }> = [
+      {
+        columns: [{ column: 'patient_id', action: 'keep', output_name: 123 }],
+        expectedError: /invalid output_name for dbo\.Encounters\.patient_id.*string or null/i,
+      },
+      {
+        columns: [{ column: 'patient_id', action: 'keep', output_name: '   ' }],
+        expectedError: /invalid output_name for dbo\.Encounters\.patient_id.*must not be blank/i,
+      },
+      {
+        columns: [{ column: 'patient_id', action: 'keep', output_name: '1bad_ident' }],
+        expectedError: /invalid output_name "1bad_ident".*valid identifier/i,
+      },
+      {
+        columns: [{ column: 'patient_id', action: 'keep', output_name: 'bad-ident' }],
+        expectedError: /invalid output_name "bad-ident".*valid identifier/i,
+      },
+      {
+        columns: [{ column: 'patient_id', action: 'keep', output_name: 'a'.repeat(129) }],
+        expectedError: /valid identifier/i,
+      },
+      {
+        columns: [{ column: 'patient_id', action: 'keep', output_name: '_UNBAK_run_id' }],
+        expectedError: /reserved "_unbak_" metadata column prefix/i,
+      },
+      {
+        columns: [
+          { column: 'patient_id', action: 'keep', output_name: 'shared_alias' },
+          { column: 'member_id', action: 'keep', output_name: 'SHARED_ALIAS' },
+        ],
+        expectedError: /duplicate output column name "SHARED_ALIAS" in table dbo\.Encounters/i,
+      },
+      {
+        columns: [
+          { column: 'patient_id', action: 'keep' },
+          { column: 'member_id', action: 'keep', output_name: 'PATIENT_ID' },
+        ],
+        expectedError: /duplicate output column name "PATIENT_ID" in table dbo\.Encounters/i,
+      },
+      {
+        columns: [{ column: 'patient_id', action: 'keep', fk_override: 'true' }],
+        expectedError: /invalid fk_override for dbo\.Encounters\.patient_id.*expected a boolean/i,
+      },
+      {
+        columns: [{ column: 'patient_id', action: 'keep', fk_override: null }],
+        expectedError: /invalid fk_override for dbo\.Encounters\.patient_id.*expected a boolean/i,
+      },
+    ];
+
+    for (const { columns, expectedError } of rejectedColumns) {
+      const res = parsePolicyImportJson(
+        JSON.stringify({
+          tables: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Encounters',
+              columns,
+            },
+          ],
+        }),
+      );
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.error).toMatch(expectedError);
+      }
+    }
+  });
+
+  it('round-trips every ALLOWED_TRANSFORM_PARAM_KEYS key and every PolicyColumnRule field without dropping any', () => {
+    const ALL_POLICY_COLUMN_RULE_FIELDS: Record<keyof Required<PolicyColumnRule>, true> = {
+      column: true,
+      action: true,
+      classification: true,
+      entity_type: true,
+      key_name: true,
+      transform_params: true,
+      preset_id: true,
+      comment: true,
+      output_name: true,
+      fk_override: true,
+    };
+
+    const fullDefinition: PolicyDefinition = {
+      tables: [
+        {
+          schema_name: 'dbo',
+          table_name: 'ExhaustiveRoundTrip',
+          columns: [
+            {
+              column: 'redact_col',
+              action: 'redact',
+              classification: 'phi.direct',
+              entity_type: 'patient',
+              key_name: 'primary-key',
+              preset_id: '00000000-0000-4000-8000-000000000001',
+              comment: 'Redacted column with alias and fk_override',
+              output_name: 'redacted_alias',
+              fk_override: true,
+              transform_params: {
+                mask_char: '#',
+                keep_last: 4,
+                format_preserving: true,
+              },
+            },
+            {
+              column: 'fake_email_col',
+              action: 'fake',
+              classification: 'phi.direct',
+              transform_params: {
+                kind: 'unique_email',
+                link_group: 'contact_group',
+                email_domain: 'qa.example.test',
+              },
+            },
+            {
+              column: 'geo_lat_col',
+              action: 'geo',
+              classification: 'phi.quasi',
+              transform_params: {
+                role: 'latitude',
+                geo_group: 'clinic_geo',
+                grid_size_km: 4.9,
+                min_cell_count: 15,
+              },
+            },
+            {
+              column: 'date_shift_col',
+              action: 'date_shift',
+              classification: 'phi.quasi',
+              transform_params: {
+                max_days: 90,
+                generalize_over_89: true,
+              },
+            },
+            {
+              column: 'generalize_col',
+              action: 'generalize',
+              classification: 'phi.quasi',
+              transform_params: {
+                mode: { bucket: 10 },
+              },
+            },
+            {
+              column: 'cast_col',
+              action: 'cast',
+              classification: 'public',
+              transform_params: {
+                target_type: { decimal: { precision: 10, scale: 2 } },
+              },
+            },
+            {
+              column: 'json_mask_col',
+              action: 'json_mask',
+              classification: 'pii',
+              transform_params: {
+                path_rules: [{ path: '$.ssn', action: 'redact' }],
+                on_parse_error: 'redact',
+              },
+            },
+            {
+              column: 'scramble_col',
+              action: 'character_scramble',
+              classification: 'pii',
+              transform_params: {
+                preserve_case: true,
+                consistent: true,
+                consistent_with: 'redact_col',
+              },
+            },
+            {
+              column: 'regex_mask_col',
+              action: 'regex_mask',
+              classification: 'pii',
+              transform_params: {
+                regex_rules: [{ pattern: '(\\d{4})', groups: [{ action: 'redact' }] }],
+                replace_all: true,
+                on_no_match: 'keep',
+              },
+            },
+            {
+              column: 'find_replace_col',
+              action: 'find_and_replace',
+              classification: 'pii',
+              transform_params: {
+                find: 'secret',
+                replace: 'masked',
+                use_regex: false,
+              },
+            },
+            {
+              column: 'noise_col',
+              action: 'noise',
+              classification: 'phi.quasi',
+              transform_params: {
+                noise_mode: 'additive',
+                scale: 2.5,
+                min: 0,
+                max: 100,
+              },
+            },
+            {
+              column: 'random_ts_col',
+              action: 'random_timestamp',
+              classification: 'phi.quasi',
+              transform_params: {
+                start_timestamp: '2020-01-01T00:00:00Z',
+                end_timestamp: '2025-12-31T23:59:59Z',
+              },
+            },
+            {
+              column: 'constant_col',
+              action: 'constant',
+              classification: 'public',
+              transform_params: {
+                value: 'REDACTED',
+                preserve_nulls: true,
+              },
+            },
+            {
+              column: 'custom_cat_col',
+              action: 'custom_categorical',
+              classification: 'public',
+              transform_params: {
+                values: [{ value: 'A', weight: 1 }],
+              },
+            },
+            {
+              column: 'cat_dp_col',
+              action: 'categorical',
+              classification: 'phi.direct',
+              transform_params: {
+                max_categories: 50,
+                partition_by: ['region'],
+                max_partitions: 100,
+                differential_privacy: true,
+                dp_epsilon: 1.0,
+                dp_min_category_count: 15,
+              },
+            },
+            {
+              column: 'seq_int_col',
+              action: 'sequential_integer',
+              classification: 'public',
+              transform_params: {
+                start: 1000,
+                step: 5,
+              },
+            },
+            {
+              column: 'template_col',
+              action: 'template',
+              classification: 'public',
+              transform_params: {
+                template: '{{redact_col}}-suffix',
+                on_null_reference: 'propagate_null',
+              },
+            },
+            {
+              column: 'continuous_col',
+              action: 'continuous',
+              classification: 'phi.quasi',
+              transform_params: {
+                differential_privacy: true,
+                epsilon: 1.5,
+                min_partition_size: 20,
+              },
+            },
+            {
+              column: 'algebraic_col',
+              action: 'algebraic',
+              classification: 'public',
+              transform_params: {
+                expression: 'noise_col * 2',
+                algebraic_on_null: 'propagate_null',
+                on_divide_by_zero: 'null',
+              },
+            },
+            {
+              column: 'cross_table_sum_col',
+              action: 'cross_table_sum',
+              classification: 'public',
+              transform_params: {
+                child_table: 'dbo.Claims',
+                child_column: 'amount',
+                child_key_columns: ['patient_id'],
+                parent_key_columns: ['redact_col'],
+                foreign_key_name: 'fk_claims_patient',
+                on_empty_group: 'zero',
+              },
+            },
+            {
+              column: 'csv_mask_col',
+              action: 'csv_mask',
+              classification: 'pii',
+              transform_params: {
+                delimiter: ',',
+                quote_char: '"',
+                preserve_quotes: true,
+                index_rules: [{ index: 0, action: 'redact' }],
+                default_rule: { action: 'keep' },
+              },
+            },
+            {
+              column: 'event_ts_col',
+              action: 'event_timestamps',
+              classification: 'phi.quasi',
+              transform_params: {
+                sequence_group: 'visit_timeline',
+                sequence_order: 1,
+              },
+            },
+            {
+              column: 'array_map_col',
+              action: 'array_map',
+              classification: 'pii',
+              transform_params: {
+                element_rule: { action: 'redact' },
+                preserve_null_elements: true,
+                on_element_error: 'null',
+              },
+            },
+          ],
+          rows: [],
+        },
+      ],
+    };
+
+    const exercisedParamKeys = new Set<string>();
+    const exercisedRuleFields = new Set<string>();
+    for (const col of fullDefinition.tables[0]!.columns) {
+      for (const field of Object.keys(col)) {
+        exercisedRuleFields.add(field);
+      }
+      if (col.transform_params) {
+        for (const key of Object.keys(col.transform_params)) {
+          exercisedParamKeys.add(key);
+        }
+      }
+    }
+
+    expect(Array.from(exercisedParamKeys).sort()).toEqual(
+      Array.from(ALLOWED_TRANSFORM_PARAM_KEYS).sort(),
+    );
+    expect(Array.from(exercisedRuleFields).sort()).toEqual(
+      Object.keys(ALL_POLICY_COLUMN_RULE_FIELDS).sort(),
+    );
+
+    const exportedJson = formatPolicyExportJson(SAMPLE_EXPORT, fullDefinition);
+    const imported = parsePolicyImportJson(exportedJson);
+    expect(imported).toEqual({
+      ok: true,
+      definition: fullDefinition,
+    });
   });
 });
