@@ -4553,6 +4553,17 @@ enum ScheduledCommitStep {
     NeedsReplan,
 }
 
+struct ScheduledRunCommitInput<'a> {
+    pipeline_id: Uuid,
+    pipeline_snapshot: &'a Pipeline,
+    policy_version: &'a PolicyVersion,
+    scheduled_for: Timestamp,
+    advanced: AdvancedScheduleTick,
+    now: Timestamp,
+    snapshot_id: Option<Uuid>,
+    precomputed_plan: Option<(RunPlanFingerprint, Result<PrecomputedRunPlan>)>,
+}
+
 #[derive(Clone, Copy)]
 enum ScheduledBatchMode {
     Deferred,
@@ -7363,6 +7374,78 @@ impl StoreInner {
         Some((pipeline_id, input, fingerprint))
     }
 
+    fn commit_scheduled_run_locked(
+        &mut self,
+        input: ScheduledRunCommitInput<'_>,
+        audit_permit: ReservedAuditSlot<'_>,
+    ) -> Result<ScheduledCommitStep> {
+        let ScheduledRunCommitInput {
+            pipeline_id,
+            pipeline_snapshot,
+            policy_version,
+            scheduled_for,
+            advanced,
+            now,
+            snapshot_id,
+            precomputed_plan,
+        } = input;
+
+        let blocking_drift_ids = self.blocking_schema_change_ids(pipeline_snapshot, policy_version);
+        if !blocking_drift_ids.is_empty() {
+            return Ok(ScheduledCommitStep::Outcome(
+                self.skip_scheduled_pipeline(
+                    pipeline_id,
+                    scheduled_for,
+                    advanced.updated_schedules,
+                    advanced.next_pipeline_slot,
+                    ScheduledSkipReason::SchemaDriftBlocked {
+                        drift_policy: pipeline_snapshot.drift_policy,
+                        blocking_schema_change_ids: blocking_drift_ids,
+                    },
+                    audit_permit,
+                )
+                .map(Box::new),
+            ));
+        }
+
+        let Some(conn_kind) = self
+            .connections
+            .get(&pipeline_snapshot.connection_id)
+            .map(|conn| conn.kind.clone())
+        else {
+            return Ok(ScheduledCommitStep::Outcome(None));
+        };
+        let effective_snapshot_id = snapshot_id
+            .or_else(|| self.latest_snapshot_id_for_connection(pipeline_snapshot.connection_id));
+        let Some((fingerprint, plan_res)) = precomputed_plan else {
+            return Ok(ScheduledCommitStep::NeedsReplan);
+        };
+        if !fingerprint.matches(
+            self,
+            pipeline_snapshot.connection_id,
+            &conn_kind,
+            policy_version,
+            effective_snapshot_id,
+        ) {
+            return Ok(ScheduledCommitStep::NeedsReplan);
+        }
+        let precomputed = plan_res?;
+        self.start_scheduled_run_for_pipeline(
+            pipeline_id,
+            pipeline_snapshot,
+            policy_version,
+            scheduled_for,
+            advanced.updated_schedules,
+            &advanced.due_indices,
+            advanced.next_pipeline_slot,
+            now,
+            snapshot_id,
+            precomputed,
+            audit_permit,
+        )
+        .map(|opt| ScheduledCommitStep::Outcome(opt.map(Box::new)))
+    }
+
     fn resolve_deferred_pipeline_locked(
         &mut self,
         pipeline_id: Uuid,
@@ -7419,10 +7502,6 @@ impl StoreInner {
             });
             return Ok(ScheduledCommitStep::Outcome(None));
         }
-        let updated_schedules = advanced.updated_schedules;
-        let due_indices = advanced.due_indices;
-        let next_slot = advanced.next_pipeline_slot;
-
         match job {
             Some(j) if j.status == DiscoveryJobStatus::Completed => {
                 let Some(pv) = self.resolve_approved_policy_version(&pipeline_snapshot) else {
@@ -7430,8 +7509,8 @@ impl StoreInner {
                         self.skip_scheduled_pipeline(
                             pipeline_id,
                             scheduled_for,
-                            updated_schedules,
-                            next_slot,
+                            advanced.updated_schedules,
+                            advanced.next_pipeline_slot,
                             ScheduledSkipReason::PolicyNotApproved,
                             audit_permit,
                         )
@@ -7445,8 +7524,8 @@ impl StoreInner {
                         self.skip_scheduled_pipeline(
                             pipeline_id,
                             scheduled_for,
-                            updated_schedules,
-                            next_slot,
+                            advanced.updated_schedules,
+                            advanced.next_pipeline_slot,
                             ScheduledSkipReason::ActiveRunOverlap {
                                 active_run_id: active_id,
                             },
@@ -7455,68 +7534,27 @@ impl StoreInner {
                         .map(Box::new),
                     ));
                 }
-                let blocking_drift_ids = self.blocking_schema_change_ids(&pipeline_snapshot, &pv);
-                if !blocking_drift_ids.is_empty() {
-                    return Ok(ScheduledCommitStep::Outcome(
-                        self.skip_scheduled_pipeline(
-                            pipeline_id,
-                            scheduled_for,
-                            updated_schedules,
-                            next_slot,
-                            ScheduledSkipReason::SchemaDriftBlocked {
-                                drift_policy: pipeline_snapshot.drift_policy,
-                                blocking_schema_change_ids: blocking_drift_ids,
-                            },
-                            audit_permit,
-                        )
-                        .map(Box::new),
-                    ));
-                }
-                let Some(conn_kind) = self
-                    .connections
-                    .get(&pipeline_snapshot.connection_id)
-                    .map(|conn| conn.kind.clone())
-                else {
-                    return Ok(ScheduledCommitStep::Outcome(None));
-                };
-                let effective_snapshot_id = j.snapshot_id.or_else(|| {
-                    self.latest_snapshot_id_for_connection(pipeline_snapshot.connection_id)
-                });
-                let Some((fingerprint, plan_res)) = precomputed_plan else {
-                    return Ok(ScheduledCommitStep::NeedsReplan);
-                };
-                if !fingerprint.matches(
-                    self,
-                    pipeline_snapshot.connection_id,
-                    &conn_kind,
-                    &pv,
-                    effective_snapshot_id,
-                ) {
-                    return Ok(ScheduledCommitStep::NeedsReplan);
-                }
-                let precomputed = plan_res?;
-                self.start_scheduled_run_for_pipeline(
-                    pipeline_id,
-                    &pipeline_snapshot,
-                    &pv,
-                    scheduled_for,
-                    updated_schedules,
-                    &due_indices,
-                    next_slot,
-                    now,
-                    j.snapshot_id,
-                    precomputed,
+                self.commit_scheduled_run_locked(
+                    ScheduledRunCommitInput {
+                        pipeline_id,
+                        pipeline_snapshot: &pipeline_snapshot,
+                        policy_version: &pv,
+                        scheduled_for,
+                        advanced,
+                        now,
+                        snapshot_id: j.snapshot_id,
+                        precomputed_plan,
+                    },
                     audit_permit,
                 )
-                .map(|opt| ScheduledCommitStep::Outcome(opt.map(Box::new)))
             }
             Some(j) if j.status == DiscoveryJobStatus::Cancelled => {
                 Ok(ScheduledCommitStep::Outcome(
                     self.skip_scheduled_pipeline(
                         pipeline_id,
                         scheduled_for,
-                        updated_schedules,
-                        next_slot,
+                        advanced.updated_schedules,
+                        advanced.next_pipeline_slot,
                         ScheduledSkipReason::FreshnessCheckCancelled {
                             discovery_job_id: job_id,
                         },
@@ -7543,8 +7581,8 @@ impl StoreInner {
                     self.skip_scheduled_pipeline(
                         pipeline_id,
                         scheduled_for,
-                        updated_schedules,
-                        next_slot,
+                        advanced.updated_schedules,
+                        advanced.next_pipeline_slot,
                         reason,
                         audit_permit,
                     )
@@ -7555,8 +7593,8 @@ impl StoreInner {
                 self.skip_scheduled_pipeline(
                     pipeline_id,
                     scheduled_for,
-                    updated_schedules,
-                    next_slot,
+                    advanced.updated_schedules,
+                    advanced.next_pipeline_slot,
                     ScheduledSkipReason::FreshnessCheckFailed {
                         discovery_job_id: job_id,
                     },
@@ -7602,9 +7640,6 @@ impl StoreInner {
             return Ok(ScheduledCommitStep::Outcome(None));
         }
         let scheduled_for = advanced.earliest_due;
-        let updated_schedules = advanced.updated_schedules;
-        let due_indices = advanced.due_indices;
-        let next_slot = advanced.next_pipeline_slot;
 
         // Governance check: bound policy must be active (not archived) and version Approved.
         let Some(pv) = self.resolve_approved_policy_version(&pipeline_snapshot) else {
@@ -7612,8 +7647,8 @@ impl StoreInner {
                 self.skip_scheduled_pipeline(
                     pipeline_id,
                     scheduled_for,
-                    updated_schedules,
-                    next_slot,
+                    advanced.updated_schedules,
+                    advanced.next_pipeline_slot,
                     ScheduledSkipReason::PolicyNotApproved,
                     audit_permit,
                 )
@@ -7627,8 +7662,8 @@ impl StoreInner {
                 self.skip_scheduled_pipeline(
                     pipeline_id,
                     scheduled_for,
-                    updated_schedules,
-                    next_slot,
+                    advanced.updated_schedules,
+                    advanced.next_pipeline_slot,
                     ScheduledSkipReason::ActiveRunOverlap {
                         active_run_id: active_id,
                     },
@@ -7672,8 +7707,8 @@ impl StoreInner {
                 self.skip_scheduled_pipeline(
                     pipeline_id,
                     scheduled_for,
-                    updated_schedules,
-                    next_slot,
+                    advanced.updated_schedules,
+                    advanced.next_pipeline_slot,
                     ScheduledSkipReason::DiscoveryQueueFull,
                     audit_permit,
                 )
@@ -7689,8 +7724,8 @@ impl StoreInner {
                     self.skip_scheduled_pipeline(
                         pipeline_id,
                         scheduled_for,
-                        updated_schedules,
-                        next_slot,
+                        advanced.updated_schedules,
+                        advanced.next_pipeline_slot,
                         ScheduledSkipReason::DiscoveryQueueFull,
                         audit_permit,
                     )
@@ -7725,61 +7760,19 @@ impl StoreInner {
             return Ok(ScheduledCommitStep::Outcome(outcome.map(Box::new)));
         }
 
-        let blocking_drift_ids = self.blocking_schema_change_ids(&pipeline_snapshot, &pv);
-        if !blocking_drift_ids.is_empty() {
-            return Ok(ScheduledCommitStep::Outcome(
-                self.skip_scheduled_pipeline(
-                    pipeline_id,
-                    scheduled_for,
-                    updated_schedules,
-                    next_slot,
-                    ScheduledSkipReason::SchemaDriftBlocked {
-                        drift_policy: pipeline_snapshot.drift_policy,
-                        blocking_schema_change_ids: blocking_drift_ids,
-                    },
-                    audit_permit,
-                )
-                .map(Box::new),
-            ));
-        }
-
-        let Some(conn_kind) = self
-            .connections
-            .get(&pipeline_snapshot.connection_id)
-            .map(|conn| conn.kind.clone())
-        else {
-            return Ok(ScheduledCommitStep::Outcome(None));
-        };
-        let snapshot_id = latest_snapshot.map(|s| s.id);
-        let effective_snapshot_id = snapshot_id
-            .or_else(|| self.latest_snapshot_id_for_connection(pipeline_snapshot.connection_id));
-        let Some((fingerprint, plan_res)) = precomputed_plan else {
-            return Ok(ScheduledCommitStep::NeedsReplan);
-        };
-        if !fingerprint.matches(
-            self,
-            pipeline_snapshot.connection_id,
-            &conn_kind,
-            &pv,
-            effective_snapshot_id,
-        ) {
-            return Ok(ScheduledCommitStep::NeedsReplan);
-        }
-        let precomputed = plan_res?;
-        self.start_scheduled_run_for_pipeline(
-            pipeline_id,
-            &pipeline_snapshot,
-            &pv,
-            scheduled_for,
-            updated_schedules,
-            &due_indices,
-            next_slot,
-            now,
-            snapshot_id,
-            precomputed,
+        self.commit_scheduled_run_locked(
+            ScheduledRunCommitInput {
+                pipeline_id,
+                pipeline_snapshot: &pipeline_snapshot,
+                policy_version: &pv,
+                scheduled_for,
+                advanced,
+                now,
+                snapshot_id: latest_snapshot.map(|s| s.id),
+                precomputed_plan,
+            },
             audit_permit,
         )
-        .map(|opt| ScheduledCommitStep::Outcome(opt.map(Box::new)))
     }
 
     fn record_partition_status_transition(
@@ -71465,7 +71458,7 @@ mod tests {
         let writes_before = store.inner_write_lock_count();
 
         let outcomes = tokio::time::timeout(
-            Duration::from_secs(60),
+            Duration::from_mins(1),
             store.evaluate_scheduled_pipelines(now),
         )
         .await

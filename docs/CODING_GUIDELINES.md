@@ -46,8 +46,14 @@ process, review and the DCO, see [CONTRIBUTING.md](../CONTRIBUTING.md).
 - Library crates **must not** call `std::env::var` (it is a disallowed method in `clippy.toml`).
   Binaries (`unbak-cli`, `unbak-server`, `unbak-worker`) parse flags with `clap` and pass typed
   configuration down.
-- The one reviewed exception is `unbak-keys` reading the *path* in `UNBAK_KEK_FILE`, marked with
-  `#[expect(clippy::disallowed_methods)]` and a comment. Copy that pattern only with a reviewer's agreement.
+- The two reviewed exceptions are in `unbak-keys`, both marked with
+  `#[expect(clippy::disallowed_methods)]` and a comment:
+  1. `FileKekProvider::from_env` (`crates/unbak-keys/src/kek.rs`) reading the *path* in
+     `UNBAK_KEK_FILE`.
+  2. `read_env_opt` (`crates/unbak-keys/src/external.rs`) reading operator configuration
+     environment variables for external secret store backends (`UNBAK_AWS_SECRETS_*`,
+     `UNBAK_GCP_SECRETS_*`, `UNBAK_AZURE_KEYVAULT_*`, `UNBAK_VAULT_*`).
+  Copy that pattern only with a reviewer's agreement.
 - Tests and benches may read `UNBAK_TESTDATA_CACHE` (the synthetic factory cache) and `HOME`.
 - Logging uses `tracing` with `RUST_LOG` (`EnvFilter`), set up only in binaries.
 

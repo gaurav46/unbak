@@ -21,7 +21,7 @@
 | `ci.yml` · **internal-terms** | PR from this repo, push, merge queue, manual | Runs `.github/scripts/check_internal_terms.py`: fails if any tracked file or commit message matches the secret pattern (printing matching file names only), fails closed on invalid regexes or `git`/`grep` errors, and skips when `INTERNAL_TERMS_REGEX` is unset | When the secret is set |
 | `release.yml` | `v*` tag, manual dry-run | Validates manifest versions in `prepare`, builds release binaries (`cargo-zigbuild` with glibc `2.36` ceiling for Linux `x86_64`/`aarch64`, `cargo-zigbuild` for Windows, native `cargo build` for macOS), cross-target Rust CycloneDX SBOMs (`cargo-cyclonedx --target all`), and the validated `unbak-<version>.tgz` Helm chart archive (`package-helm`) in parallel, packages the pre-built Linux `amd64`/`arm64` binaries into read-only multi-arch OCI container archives + per-architecture (`linux/amd64`, `linux/arm64`) SPDX SBOMs (`syft`) via `Dockerfile.release` without QEMU (`build-containers`), gates GHCR container (`publish-containers`) and OCI Helm chart (`publish-helm-oci`) promotion behind all builds, and publishes flat release archives + `unbak-<version>.tgz` + all seven SBOMs with unified `SHA256SUMS`, keyless `cosign` signatures, and SLSA provenance | Yes |
 | `nightly.yml` | daily, manual | Discovers components and fuzz targets via `.github/scripts/detect_fuzz_targets.py`, then runs new advisories (root and `fuzz/`), the full Docker integration and factory matrix (caching `~/.cache/unbak-testdata/p0` keyed on `testdata/factory/**` with a separate `--release` Rust cache), workspace release benchmarks (`benchmarks` job running `cargo bench --workspace --benches --all-features --locked` with a `nightly-benchmarks` Rust cache), and a parallel `fail-fast: false` 10-minute fuzz campaign per discovered target via `.github/actions/run-fuzz-target/action.yml` (`--target x86_64-unknown-linux-gnu`) using the same pinned dated nightly toolchain (`nightly-2026-12-24`) as `ci.yml`, uploading crash inputs as `fuzz-crashes-<target>` (30-day retention) | Yes |
-| `cache-prune.yml` | every 6 h, manual, after `CI` push on `main` | Runs `.github/scripts/prune_main_caches.py` with job-scoped `actions: write` permission to delete superseded `refs/heads/main` caches (retaining newest 2 `v0-rust-rust-workspace-*`, newest 2 `v0-rust-integration-full-*`, newest 2 `v0-rust-nightly-benchmarks-*`, newest 2 `v0-rust-fuzz-*`, newest 2 `codeql-overlay-base-database-*`, latest `index-ci-containers-builder` revision, and `buildkit-blob-1-*` blobs accessed during or after the latest successful `main` container build) while protecting other Nightly, Playwright, Node, and `unbak-testdata-p0` caches; emits `::warning::` on HTTP 404 delete responses, and `::error::` with exit code 1 on non-404 HTTP, `URLError`, and `TimeoutError` delete failures | Yes |
+| `cache-prune.yml` | every 6 h, manual, after `CI` push on `main` | Runs `.github/scripts/prune_main_caches.py` with job-scoped `actions: write` and `pull-requests: read` permissions to delete all caches for verified closed/merged pull requests (`refs/pull/<N>/merge`) and superseded `refs/heads/main` caches (retaining newest 2 `v0-rust-rust-workspace-*`, newest 2 `v0-rust-integration-full-*`, newest 2 `v0-rust-nightly-benchmarks-*`, newest 2 `v0-rust-fuzz-*`, newest 2 `codeql-overlay-base-database-*`, newest 2 `node-cache-Linux-x64-npm-*`, latest `index-ci-containers-builder` revision, and `buildkit-blob-1-*` blobs accessed during or after the latest successful `main` container build) while protecting other Nightly, Playwright, and `unbak-testdata-p0` caches and unmanaged keys; emits `::warning::` on PR state lookup failures (keeping those caches) and HTTP 404 delete responses, and `::error::` with exit code 1 on non-404 HTTP, `URLError`, and `TimeoutError` delete failures | Yes |
 | `codeql.yml` | PR, push, weekly | CodeQL for workflows, Rust and TypeScript | When `ENABLE_CODE_SCANNING=true` |
 | `scorecard.yml` | push, weekly | OpenSSF Scorecard supply-chain checks, published to the Security tab with `fail_on_publish_error: true` and `if: always()` upload steps (`actions/upload-artifact` and `github/codeql-action/upload-sarif`) | When `ENABLE_CODE_SCANNING=true` |
 | `dependency-review.yml` | PR | Blocks new vulnerable (≥ moderate) or non-allow-listed-licence dependencies | When `ENABLE_CODE_SCANNING=true` |
@@ -110,24 +110,29 @@ CI never hangs waiting for an unavailable runner.
   This lets `Build unbak-worker container` resolve the cached `builder` stage from either the
   remote GHA cache (when `unbak-server` hits remote cache) or the local BuildKit daemon (when
   `unbak-server` compiles locally) without a second `mode=max` export.
-- **Main cache pruning (`cache-prune.yml`)**: Runs every 6 hours, on manual `workflow_dispatch`
+- **Main and closed-PR cache pruning (`cache-prune.yml`)**: Runs every 6 hours, on manual `workflow_dispatch`
   (with an optional `dry_run` input), and after completed (`success` or `failure`) `push` runs of
-  `CI` on `main` (never on pull requests). Top-level permissions remain `contents: read`, with `actions: write` scoped to
-  the `prune-main-caches` job. `.github/scripts/prune_main_caches.py` prunes superseded entries on
-  `refs/heads/main` only: it keeps the newest 2 `v0-rust-rust-workspace-*` entries, the newest 2
-  `v0-rust-integration-full-*` entries (bounding nightly `integration-full` caches while keeping a
-  warm fallback when `cache-on-failure: true` saves a failed run's cache), the newest 2
-  `v0-rust-nightly-benchmarks-*` entries (bounding nightly `benchmarks` caches while keeping a
-  warm fallback when `cache-on-failure: true` saves a failed run's cache), the newest 2
-  `v0-rust-fuzz-*` entries (bounding storage after intentional dated nightly bumps or
-  `fuzz/Cargo.lock` updates), the newest 2 `codeql-overlay-base-database-*` entries, the latest
-  revision of the active CI BuildKit index (`index-ci-containers-builder`, deleting older revisions
-  and removing retired `index-ci-containers`, `index-ci-unbak-server`, and `index-ci-unbak-worker`
-  entries only after the active index exists), and any `buildkit-blob-1-*` blob accessed or created
-  during or after the latest successful `main` container build (skipping blob pruning if the active
-  index or the build cutoff timestamp is missing). Other long-lived caches (`nightly`, `playwright`,
-  `node-cache`, and `unbak-testdata-p0`) and all unmanaged keys are explicitly protected from
-  deletion. When deleting entries, `prune_main_caches.py` emits `::warning::` on HTTP 404 delete
+  `CI` on `main` (never on pull requests). Top-level permissions remain `contents: read`, with `actions: write` and
+  `pull-requests: read` scoped to the `prune-main-caches` job. `.github/scripts/prune_main_caches.py`
+  prunes all caches on verified closed/merged pull request refs (`refs/pull/<N>/merge`, querying
+  `GET /repos/{repo}/pulls/{number}` for each unique PR number and keeping caches with a `::warning::`
+  if the lookup fails; enabled by default and toggleable via `--no-prune-closed-pr-caches`) while
+  keeping caches for open pull requests and other non-target refs. On `refs/heads/main`, it keeps the
+  newest 2 `v0-rust-rust-workspace-*` entries, the newest 2 `v0-rust-integration-full-*` entries
+  (bounding nightly `integration-full` caches while keeping a warm fallback when
+  `cache-on-failure: true` saves a failed run's cache), the newest 2 `v0-rust-nightly-benchmarks-*`
+  entries (bounding nightly `benchmarks` caches while keeping a warm fallback when
+  `cache-on-failure: true` saves a failed run's cache), the newest 2 `v0-rust-fuzz-*` entries
+  (bounding storage after intentional dated nightly bumps or `fuzz/Cargo.lock` updates), the newest 2
+  `codeql-overlay-base-database-*` entries, the newest 2 `node-cache-Linux-x64-npm-*` entries
+  (configurable via `--npm-keep`), the latest revision of the active CI BuildKit index
+  (`index-ci-containers-builder`, deleting older revisions and removing retired `index-ci-containers`,
+  `index-ci-unbak-server`, and `index-ci-unbak-worker` entries only after the active index exists),
+  and any `buildkit-blob-1-*` blob accessed or created during or after the latest successful `main`
+  container build (skipping blob pruning if the active index or the build cutoff timestamp is
+  missing). Other long-lived caches (`nightly`, `playwright`, and `unbak-testdata-p0`) and all
+  unmanaged keys (including other `node-cache-*` keys) on `refs/heads/main` are explicitly protected
+  from deletion. When deleting entries, `prune_main_caches.py` emits `::warning::` on HTTP 404 delete
   responses (already deleted), but emits `::error::` and exits with code 1 on non-404 HTTP,
   `URLError`, and `TimeoutError` failures.
 - **Security on a public repo**: `select_runner.py` always routes fork PRs to `ubuntu-latest` and

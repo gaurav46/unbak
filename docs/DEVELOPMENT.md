@@ -183,7 +183,9 @@ from the file so it never appears in shell history):
 jq -n --arg p "$(cat .dev-secrets/admin-password)" '{username:"admin",password:$p}' | curl -fsS -H 'content-type: application/json' -d @- http://127.0.0.1:8080/api/auth/login
 ```
 
-Server flags (19): `--bind` (default `127.0.0.1:8080`), `--cors-origin` (repeatable),
+Server flags (23): `--bind` (default `127.0.0.1:8080`), `--metrics-bind` (optional socket address
+for the dedicated Prometheus `/metrics` scrape listener, e.g. `127.0.0.1:9464`; falls back to
+`UNBAK_METRICS_BIND` when omitted and disabled by default), `--cors-origin` (repeatable),
 `--public-url` (optional public console origin such as `https://console.example.com` used to build
 absolute links in invitation and password-reset emails; falls back to `UNBAK_PUBLIC_URL` when
 omitted, treats blank env values as unset, and fails closed on malformed origins),
@@ -209,16 +211,27 @@ while user invitations fall back to manual link delivery), `--smtp-port` (defaul
 STARTTLS; use `465` for implicit TLS), `--smtp-tls-mode` (`starttls` default or `tls`),
 `--smtp-username` (optional SMTP auth username; requires `--smtp-host`), `--smtp-password-file`
 (optional path to SMTP relay password file, encrypted at rest in `unbak-keys` under purpose
-`smtp_credential`; requires `--smtp-host`), and `--seed-sample-dataset` (default `false`; seeds the
+`smtp_credential`; requires `--smtp-host`), `--seed-sample-dataset` (default `false`; seeds the
 built-in synthetic
 healthcare sample dataset — source connection, target sink, discovered snapshot, 4 catalog tables,
-and 5 masked classification suggestions — at startup). Passing only one flag from any bootstrap
-pair or the `--smtp-host` / `--smtp-from` pair (or passing `--smtp-username` or
-`--smtp-password-file` without `--smtp-host`) returns a CLI argument error.
+and 5 masked classification suggestions — at startup), `--signup-enabled` (default `false`; enables
+opt-in self-service account registration on the sign-in screen, requiring at least one
+`--signup-allowed-domain` or `UNBAK_SIGNUP_ALLOWED_EMAIL_DOMAINS`; falls back to
+`UNBAK_SIGNUP_ENABLED` when omitted), `--signup-allowed-domain` (repeatable; allowed corporate email
+domain for self-service signup; falls back to comma-separated `UNBAK_SIGNUP_ALLOWED_EMAIL_DOMAINS`
+when omitted), and `--signup-default-role` (default `viewer`; non-high-risk RBAC role slug assigned
+to self-registered users; falls back to `UNBAK_SIGNUP_DEFAULT_ROLE` when omitted). Passing only one
+flag from any bootstrap pair or the `--smtp-host` / `--smtp-from` pair (or passing `--smtp-username`
+or `--smtp-password-file` without `--smtp-host`) returns a CLI argument error.
 Omitting all bootstrap flags starts `InMemoryStore` with zero users and logs a startup warning.
 `unbak-server` loads `UNBAK_KEK_FILE` via `InMemoryStore::try_from_env()` /
 `FileKekProvider::from_env()`, falling back to `EphemeralKekProvider` only when `UNBAK_KEK_FILE` is
 unset and failing closed at startup if configured and unreadable or invalid (permissions/format).
+`unbak-server` also reads `UNBAK_OIDC_*` (plus legacy `UNBAK_COOKIE_SECURE` and
+`UNBAK_SESSION_TTL_HOURS` fallbacks) for OIDC SSO configuration, and both `unbak-server` and
+`unbak-worker` load optional external secret store backends via
+`ExternalSecretStoreRegistry::from_env()` from `UNBAK_AWS_SECRETS_*`, `UNBAK_GCP_SECRETS_*`,
+`UNBAK_AZURE_KEYVAULT_*`, and `UNBAK_VAULT_*`.
 Logging defaults to `unbak_server=info,warn` and can be overridden via `RUST_LOG`.
 
 ### 5.3 A worker
@@ -340,9 +353,10 @@ Instead of running the server, worker and UI natively (§5.2 to §5.4), you can 
 as well. The `app` profile builds and runs the server and a sandboxed worker, and the `ui` profile
 adds the Vite dev server with the mocks off, proxying `/api` to that server. `ui` needs `app`.
 
-They need three **dev-only** files in `.dev-secrets/` — the KEK keyring `kek.json` (§5.6), the
-bootstrap admin password `admin-password`, and the bootstrap approver password `approver-password`
-(both password files as in §5.2) — plus the local `.dev-backups/` directory (git-ignored,
+They need four **dev-only** files in `.dev-secrets/` — the KEK keyring `kek.json` (§5.6), the
+bootstrap admin password `admin-password`, the bootstrap approver password `approver-password`, and
+the dedicated worker service account password `worker-password` (password files as in §5.2–§5.3) —
+plus the local `.dev-backups/` directory (git-ignored,
 overridable via `UNBAK_BACKUPS_DIR`; mounted read-only into `unbak-worker` as in §5.3). Create them
 as shown in [deploy/README.md §1](../deploy/README.md#1-local-development-stack-docker-compose) (at
 minimum `mkdir -p .dev-backups` before first startup so Docker does not auto-create it as `root`),
@@ -358,9 +372,10 @@ curl -fsS http://127.0.0.1:8080/healthz
 ```
 
 The first start compiles the server and worker (a few minutes) in a one-shot `unbak-build`
-container, into a Docker volume rather than your `target/`. The server bootstraps the `admin` and
-`approver` users from `admin-password` and `approver-password`. A one-shot `worker-secrets` container stages copies of the KEK and the
-bootstrap admin password (mode `0400`, owned by the worker's uid, and clearing any stale `token`
+container, into a Docker volume rather than your `target/`. The server bootstraps the `admin`,
+`approver`, and `worker` users from `admin-password`, `approver-password`, and `worker-password`. A
+one-shot `worker-secrets` container stages copies of the KEK and the dedicated worker service
+account password (mode `0400`, owned by the worker's uid, and clearing any stale `token`
 file from older volumes) so there is no token to create by hand. The worker runs the built binary
 as a non-root user with a read-only filesystem, no capabilities, and `restart: unless-stopped`,
 authenticating in credential mode (`--username` and `--password-file`). The UI is on
@@ -605,7 +620,7 @@ git config core.hooksPath .githooks
 The hooks run automatically during normal Git workflows:
 - `pre-commit`: checks staged Rust formatting (`cargo fmt --all --check` for workspace and `fuzz/`), `ui/` formatting and lint (`npm run format:check && npm run lint`), `docs/deck/unbak-plan.html` freshness when `docs/deck/source/` is staged, `deploy/dev` Python unit tests (`python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v`) when `deploy/dev/*.py` files are staged, doc-sync contracts (`python3 .github/scripts/check_doc_sync.py`) when watched code, docs, or `.github/CODEOWNERS` are staged, and offline Markdown links (`lychee --offline --no-progress`, required) when `.md` files are staged.
 - `commit-msg`: verifies non-merge commits include a DCO `Signed-off-by:` trailer (`git commit -s`).
-- `pre-push`: runs path-scoped static checks before pushing — `python3 .github/scripts/check_ignored_tests.py` when Rust or workflow/script files change (requires only `python3`, without PyYAML, for Rust-only pushes); workspace `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo deny --all-features --locked check`, and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked`; `fuzz/` `cargo clippy` and `cargo deny` (including when root `Cargo.toml`/`Cargo.lock`, `rust-toolchain.toml`, `clippy.toml`, `crates/*/Cargo.toml`, or fuzz path-dependent crates change); non-mutating UI OpenAPI schema verification against `ui/src/api/generated/schema.ts` when `ui/src/api/openapi.json`, `ui/src/api/generated/schema.ts`, `ui/package.json`, or `ui/package-lock.json` change (remediate with `(cd ui && npm run gen:api)`), `(cd ui && npm run check:unused)`, and `(cd ui && npm run typecheck)`; `python3 .github/scripts/check_release_version.py` when `Cargo.toml`, `deploy/helm/unbak/Chart.yaml`, `ui/package.json`, `ui/package-lock.json`, `.github/scripts/check_release_version.py`, or workflow files change (requires only `python3` for manifest-only changes); `.github/scripts/` workflow and container-pin policy checks and unit tests when `.github/workflows/*`, `.github/actions/*`, `.github/dependabot.yml`, `.github/scripts/*`, `.githooks/*`, `Dockerfile`, `Dockerfile.release`, or `deploy/docker-compose.yml` change (requires `python3` and PyYAML); `python3 .github/scripts/check_toolchain_sync.py` when `rust-toolchain.toml`, `Cargo.toml`, `Dockerfile`, `deploy/docker-compose.yml`, `migrations/*`, `.github/workflows/*`, or `.github/scripts/*` change (requires `python3` and PyYAML); `docker compose -f deploy/docker-compose.yml --profile app --profile ui config --quiet` when `deploy/docker-compose.yml` changes (requires Docker with the Compose v2 plugin); and `python3 deploy/helm/verify_render.py` when `deploy/helm/*`, `crates/unbak-server/src/main.rs`, or `crates/unbak-worker/src/main.rs` change (requires `python3`, PyYAML, and `helm`/`HELM_BIN`).
+- `pre-push`: runs path-scoped static checks before pushing — `python3 .github/scripts/check_ignored_tests.py` when Rust or workflow/script files change (requires only `python3`, without PyYAML, for Rust-only pushes); workspace `cargo check --locked --bin unbak --bin unbak-server --bin unbak-worker`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo deny --all-features --locked check`, and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked`; `fuzz/` `cargo clippy` and `cargo deny` (including when root `Cargo.toml`/`Cargo.lock`, `rust-toolchain.toml`, `clippy.toml`, `crates/*/Cargo.toml`, or fuzz path-dependent crates change); non-mutating UI OpenAPI schema verification against `ui/src/api/generated/schema.ts` when `ui/src/api/openapi.json`, `ui/src/api/generated/schema.ts`, `ui/package.json`, or `ui/package-lock.json` change (remediate with `(cd ui && npm run gen:api)`), `(cd ui && npm run check:unused)`, and `(cd ui && npm run typecheck)`; `python3 .github/scripts/check_release_version.py` when `Cargo.toml`, `deploy/helm/unbak/Chart.yaml`, `ui/package.json`, `ui/package-lock.json`, `.github/scripts/check_release_version.py`, or workflow files change (requires only `python3` for manifest-only changes); `.github/scripts/` workflow and container-pin policy checks and unit tests when `.github/workflows/*`, `.github/actions/*`, `.github/dependabot.yml`, `.github/scripts/*`, `.githooks/*`, `Dockerfile`, `Dockerfile.release`, or `deploy/docker-compose.yml` change (requires `python3` and PyYAML); `python3 .github/scripts/check_toolchain_sync.py` when `rust-toolchain.toml`, `Cargo.toml`, `Dockerfile`, `deploy/docker-compose.yml`, `migrations/*`, `.github/workflows/*`, or `.github/scripts/*` change (requires `python3` and PyYAML); `docker compose -f deploy/docker-compose.yml --profile app --profile ui config --quiet` when `deploy/docker-compose.yml` changes (requires Docker with the Compose v2 plugin); and `python3 deploy/helm/verify_render.py` when `deploy/helm/*`, `crates/unbak-server/src/main.rs`, or `crates/unbak-worker/src/main.rs` change (requires `python3`, PyYAML, and `helm`/`HELM_BIN`).
 
 Run the canonical CI-enforced checks in [AGENTS.md](../AGENTS.md#checks-before-every-pr) and
 [ci.md#pre-pr-verification-commands](ci.md#pre-pr-verification-commands) (Rust fmt/clippy/test/doc,
