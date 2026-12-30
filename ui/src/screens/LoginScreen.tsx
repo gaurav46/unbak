@@ -17,8 +17,10 @@ import {
   TriangleExclamationPoint,
   UserPlus,
 } from 'lucide-react';
-import { buildApiUrl, errorMessage } from '../api/client';
+import { errorMessage } from '../api/client';
 import {
+  buildSsoAuthorizeUrl,
+  formatSsoSignInLabel,
   useOidcStatus,
   usePasswordResetStatus,
   useRequestPasswordReset,
@@ -134,7 +136,6 @@ export function LoginScreen({
   const oidcEnabled = oidcStatus?.enabled ?? false;
   const requireSsoAuth = Boolean(oidcEnabled && oidcStatus?.require_sso_auth);
   const signupEnabled = !requireSsoAuth && signupStatusQuery.data?.enabled === true;
-
   const documentTitle =
     forgotPasswordOpen && !requireSsoAuth
       ? 'Reset password'
@@ -142,10 +143,7 @@ export function LoginScreen({
         ? 'Create account'
         : 'Sign in';
   useDocumentTitle(documentTitle);
-  const ssoProviderLabel = oidcStatus?.provider_label?.trim() || null;
-  const ssoButtonLabel = ssoProviderLabel
-    ? `Sign in with SSO (${ssoProviderLabel})`
-    : 'Sign in with SSO';
+  const ssoButtonLabel = formatSsoSignInLabel(oidcStatus?.provider_label);
 
   const handleSsoSignIn = () => {
     const preservedPath =
@@ -154,12 +152,7 @@ export function LoginScreen({
         : window.location.pathname !== '/' && !window.location.pathname.startsWith('/auth/')
           ? `${window.location.pathname}${window.location.search}`
           : undefined;
-    const authorizeUrl = buildApiUrl(
-      '/auth/oidc/authorize',
-      undefined,
-      preservedPath ? { return_to: preservedPath } : undefined,
-    );
-    window.location.assign(authorizeUrl);
+    window.location.assign(buildSsoAuthorizeUrl(preservedPath));
   };
 
   const getDraftSnapshot = useCallback(
