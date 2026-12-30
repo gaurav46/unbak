@@ -36,6 +36,7 @@ import type { PickerQueryStatus } from './PickerQueryState';
 import { QueryErrorBanner } from './QueryErrorBanner';
 import { TablePreviewGrid, type PreviewDisplayMode } from './TablePreviewGrid';
 import { TransformPresetDrawer } from './TransformPresetDrawer';
+import { useDisclosureProps } from './useDisclosureProps';
 import { MAX_PREVIEW_COLUMNS, useTablePreview } from './useTablePreview';
 
 export interface TablePreviewPanelProps {
@@ -63,11 +64,13 @@ export interface TablePreviewPanelProps {
 }
 
 interface UnmaskReasonFormProps {
+  id: string;
   onSubmitReason: (reason: string) => void;
   onCancel: () => void;
 }
 
 const UnmaskReasonForm = memo(function UnmaskReasonForm({
+  id,
   onSubmitReason,
   onCancel,
 }: UnmaskReasonFormProps) {
@@ -89,6 +92,7 @@ const UnmaskReasonForm = memo(function UnmaskReasonForm({
 
   return (
     <form
+      id={id}
       data-testid="table-preview-unmask-form"
       onSubmit={handleSubmit}
       className="rounded-lg border border-amber-300 bg-amber-50/70 p-3 space-y-2.5"
@@ -164,6 +168,7 @@ export function TablePreviewPanel({
   const effectiveUnmaskedReason = canUnmask ? unmaskedReason : null;
   const isUnmasked = effectiveUnmaskedReason !== null;
   const isUnmaskFormVisible = showUnmaskForm && !isUnmasked && canUnmask;
+  const unmaskDisclosure = useDisclosureProps({ open: isUnmaskFormVisible });
   const tableRef = `${tableRule.schema_name}.${tableRule.table_name}`;
 
   const armUnmaskSubmitFocusRestore = useDismissFocusRestore({
@@ -446,10 +451,10 @@ export function TablePreviewPanel({
               </div>
             ) : canUnmask ? (
               <OutlinedButton
+                {...unmaskDisclosure.triggerProps}
                 ref={unmaskButtonRef}
                 type="button"
                 data-testid="table-preview-unmask-btn"
-                aria-expanded={showUnmaskForm}
                 onClick={() => {
                   setShowUnmaskForm((prev) => !prev);
                 }}
@@ -474,6 +479,7 @@ export function TablePreviewPanel({
         {/* Audited Unmask Reason Form */}
         {isUnmaskFormVisible && (
           <UnmaskReasonForm
+            id={unmaskDisclosure.panelProps.id}
             onSubmitReason={handleSubmitUnmaskReason}
             onCancel={handleCancelUnmaskForm}
           />

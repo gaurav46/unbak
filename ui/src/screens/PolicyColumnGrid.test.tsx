@@ -1380,4 +1380,36 @@ describe('PolicyColumnGrid FK row heights and formatted inherited action labels'
       screen.queryByRole('button', { name: 'Reset output name for AcctBalAmt' }),
     ).not.toBeInTheDocument();
   });
+
+  it('wires aria-haspopup="dialog", conditional aria-controls, and matching dialog id on the column comment trigger', async () => {
+    const user = userEvent.setup();
+    render(
+      <ColumnGridHarness
+        initialRules={[
+          { column: 'patient_id', action: 'keep', classification: 'public' },
+          { column: 'mrn', action: 'tokenize', classification: 'phi.direct' },
+        ]}
+      />,
+    );
+
+    const mrnBtn = screen.getByRole('button', { name: /add comment for dbo\.Patients\.mrn/i });
+    expect(mrnBtn).toHaveAttribute('aria-haspopup', 'dialog');
+    expect(mrnBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(mrnBtn).not.toHaveAttribute('aria-controls');
+
+    await user.click(mrnBtn);
+    expect(mrnBtn).toHaveAttribute('aria-expanded', 'true');
+    const dialogId = mrnBtn.getAttribute('aria-controls');
+    expect(dialogId).toBeTruthy();
+
+    const dialog = document.getElementById(dialogId!);
+    expect(dialog).toBeInTheDocument();
+    expect(dialog).toHaveAttribute('role', 'dialog');
+    expect(dialog).toHaveAttribute('data-testid', 'column-comment-popover');
+
+    await user.keyboard('{Escape}');
+    expect(mrnBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(mrnBtn).not.toHaveAttribute('aria-controls');
+    expect(document.getElementById(dialogId!)).toBeNull();
+  });
 });
