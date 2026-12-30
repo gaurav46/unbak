@@ -211,6 +211,7 @@ export function AppShell({
   const [changePasswordOrigin, setChangePasswordOrigin] = useState<'desktop' | 'mobile' | null>(
     null,
   );
+  const isSsoUser = user.auth_source === 'oidc';
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [commandPaletteOrigin, setCommandPaletteOrigin] = useState<'desktop' | 'header' | null>(
     null,
@@ -747,9 +748,23 @@ export function AppShell({
                     {desktopMenuOpen && (
                       <div className="absolute right-0 top-full mt-2 z-40 w-60 rounded-xl border border-outline bg-white shadow-lg p-1.5">
                         <div className="border-b border-slate-200 px-2.5 py-2 mb-1 space-y-1.5">
-                          <p className="text-xs font-semibold text-on-surface truncate">
-                            {user.username}
-                          </p>
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <p className="text-xs font-semibold text-on-surface truncate">
+                              {user.username}
+                            </p>
+                            {isSsoUser && (
+                              <span
+                                title={
+                                  user.sso_issuer
+                                    ? `SSO (${user.sso_issuer})`
+                                    : 'SSO-managed account'
+                                }
+                                className="shrink-0 rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-800"
+                              >
+                                SSO
+                              </span>
+                            )}
+                          </div>
                           <ul aria-label="Roles" className="flex flex-wrap items-center gap-1">
                             {user.roles.map((role) => (
                               <li
@@ -760,6 +775,11 @@ export function AppShell({
                               </li>
                             ))}
                           </ul>
+                          {isSsoUser && (
+                            <p className="text-[11px] leading-snug text-on-surface-variant">
+                              Sign-in credentials are managed by your SSO identity provider.
+                            </p>
+                          )}
                         </div>
                         <div
                           ref={desktopMenuPanelRef}
@@ -792,22 +812,24 @@ export function AppShell({
                             />
                             Account &amp; API Tokens
                           </a>
-                          <button
-                            type="button"
-                            role="menuitem"
-                            onClick={() => {
-                              closeDesktopMenu();
-                              setChangePasswordOrigin('desktop');
-                              setChangePasswordOpen(true);
-                            }}
-                            className="w-full inline-flex h-9 items-center gap-2 rounded-lg px-2.5 text-xs font-medium text-on-surface hover:bg-surface-container whitespace-nowrap"
-                          >
-                            <KeyRound
-                              className="h-3.5 w-3.5 text-on-surface-variant"
-                              aria-hidden="true"
-                            />
-                            Change password
-                          </button>
+                          {!isSsoUser && (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => {
+                                closeDesktopMenu();
+                                setChangePasswordOrigin('desktop');
+                                setChangePasswordOpen(true);
+                              }}
+                              className="w-full inline-flex h-9 items-center gap-2 rounded-lg px-2.5 text-xs font-medium text-on-surface hover:bg-surface-container whitespace-nowrap"
+                            >
+                              <KeyRound
+                                className="h-3.5 w-3.5 text-on-surface-variant"
+                                aria-hidden="true"
+                              />
+                              Change password
+                            </button>
+                          )}
                           <button
                             type="button"
                             role="menuitem"
@@ -850,9 +872,19 @@ export function AppShell({
                     className="sm:hidden absolute right-0 top-full mt-2 z-40 w-64 max-w-[calc(100vw-1.75rem)] rounded-xl border border-outline bg-white shadow-lg p-3 space-y-3 focus-ring-visible"
                   >
                     <div className="space-y-2 border-b border-slate-200 pb-2.5">
-                      <div className="flex items-center gap-2 text-sm text-on-surface">
+                      <div className="flex items-center gap-2 text-sm text-on-surface min-w-0">
                         <UserAvatar size="md" className="shrink-0" />
                         <span className="font-medium truncate">{user.username}</span>
+                        {isSsoUser && (
+                          <span
+                            title={
+                              user.sso_issuer ? `SSO (${user.sso_issuer})` : 'SSO-managed account'
+                            }
+                            className="shrink-0 rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-800"
+                          >
+                            SSO
+                          </span>
+                        )}
                       </div>
                       <ul aria-label="Roles" className="flex flex-wrap items-center gap-1">
                         {user.roles.map((role) => (
@@ -864,6 +896,11 @@ export function AppShell({
                           </li>
                         ))}
                       </ul>
+                      {isSsoUser && (
+                        <p className="text-[11px] leading-snug text-on-surface-variant">
+                          Sign-in credentials are managed by your SSO identity provider.
+                        </p>
+                      )}
                     </div>
 
                     <div className="border-b border-slate-200 pb-2.5">
@@ -893,18 +930,23 @@ export function AppShell({
                     </div>
 
                     <div className="space-y-1">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setMobileMenuOpen(false);
-                          setChangePasswordOrigin('mobile');
-                          setChangePasswordOpen(true);
-                        }}
-                        className="w-full inline-flex h-10 items-center gap-2 rounded-lg px-2.5 text-xs font-medium text-on-surface hover:bg-surface-container whitespace-nowrap"
-                      >
-                        <KeyRound className="h-4 w-4 text-on-surface-variant" aria-hidden="true" />
-                        Change password
-                      </button>
+                      {!isSsoUser && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMobileMenuOpen(false);
+                            setChangePasswordOrigin('mobile');
+                            setChangePasswordOpen(true);
+                          }}
+                          className="w-full inline-flex h-10 items-center gap-2 rounded-lg px-2.5 text-xs font-medium text-on-surface hover:bg-surface-container whitespace-nowrap"
+                        >
+                          <KeyRound
+                            className="h-4 w-4 text-on-surface-variant"
+                            aria-hidden="true"
+                          />
+                          Change password
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => {
@@ -971,7 +1013,7 @@ export function AppShell({
         </main>
       </div>
 
-      {changePasswordOpen && (
+      {changePasswordOpen && !isSsoUser && (
         <DialogErrorBoundary
           title="Unable to open Change Password"
           chunkDescription="This dialog could not be loaded after a brief network interruption. Your current screen and session are still intact."

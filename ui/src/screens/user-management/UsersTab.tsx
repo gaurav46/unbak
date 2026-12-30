@@ -37,6 +37,7 @@ import {
   useUsers,
 } from '../../api/hooks';
 import type {
+  AuthSource,
   Permission,
   PermissionInfo,
   PermissionOverride,
@@ -116,10 +117,12 @@ function matchesUserFilters(
   search: string,
   statusFilter: 'all' | 'active' | 'inactive',
   roleFilter: string,
+  authSourceFilter: 'all' | AuthSource,
 ): boolean {
   if (statusFilter === 'active' && !user.active) return false;
   if (statusFilter === 'inactive' && user.active) return false;
   if (roleFilter !== 'all' && !user.roles.includes(roleFilter)) return false;
+  if (authSourceFilter !== 'all' && user.auth_source !== authSourceFilter) return false;
   const q = search.trim().toLowerCase();
   if (!q) return true;
   return (
@@ -192,6 +195,7 @@ export function UsersTab({
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'inactive'>('all');
   const [roleFilter, setRoleFilter] = useState<string>('all');
+  const [authSourceFilter, setAuthSourceFilter] = useState<'all' | AuthSource>('all');
   const [isRetryingRoleFilter, setIsRetryingRoleFilter] = useState(false);
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [showInviteForm, setShowInviteForm] = useState(false);
@@ -262,8 +266,11 @@ export function UsersTab({
     rolesQuery.error || rolesQuery.isLoading || !roleFilterExistsInCatalog ? 'all' : roleFilter;
 
   const filteredUsers = useMemo(
-    () => users.filter((u) => matchesUserFilters(u, search, statusFilter, effectiveRoleFilter)),
-    [users, search, statusFilter, effectiveRoleFilter],
+    () =>
+      users.filter((u) =>
+        matchesUserFilters(u, search, statusFilter, effectiveRoleFilter, authSourceFilter),
+      ),
+    [users, search, statusFilter, effectiveRoleFilter, authSourceFilter],
   );
 
   const liveEditingUser = editingUserId
@@ -361,36 +368,46 @@ export function UsersTab({
     nextSearch: string,
     nextStatus: 'all' | 'active' | 'inactive',
     nextRole: string,
+    nextAuthSource: 'all' | AuthSource,
   ) => {
     if (
       editingUser &&
       !isEditingDirty &&
-      !matchesUserFilters(editingUser, nextSearch, nextStatus, nextRole)
+      !matchesUserFilters(editingUser, nextSearch, nextStatus, nextRole, nextAuthSource)
     ) {
       setEditingUserId(null);
     }
   };
 
   const handleSearchChange = (nextSearch: string) => {
-    closeCleanEditorIfFilteredOut(nextSearch, statusFilter, effectiveRoleFilter);
+    closeCleanEditorIfFilteredOut(nextSearch, statusFilter, effectiveRoleFilter, authSourceFilter);
     setSearch(nextSearch);
     notifyFilterChange('debounced');
   };
 
   const handleStatusFilterChange = (nextStatus: 'all' | 'active' | 'inactive') => {
-    closeCleanEditorIfFilteredOut(search, nextStatus, effectiveRoleFilter);
+    closeCleanEditorIfFilteredOut(search, nextStatus, effectiveRoleFilter, authSourceFilter);
     setStatusFilter(nextStatus);
     notifyFilterChange('immediate');
   };
 
   const handleRoleFilterChange = (nextRole: string) => {
-    closeCleanEditorIfFilteredOut(search, statusFilter, nextRole);
+    closeCleanEditorIfFilteredOut(search, statusFilter, nextRole, authSourceFilter);
     setRoleFilter(nextRole);
     notifyFilterChange('immediate');
   };
 
+  const handleAuthSourceFilterChange = (nextAuthSource: 'all' | AuthSource) => {
+    closeCleanEditorIfFilteredOut(search, statusFilter, effectiveRoleFilter, nextAuthSource);
+    setAuthSourceFilter(nextAuthSource);
+    notifyFilterChange('immediate');
+  };
+
   const hasActiveFilters = Boolean(
-    search.trim() || statusFilter !== 'all' || effectiveRoleFilter !== 'all',
+    search.trim() ||
+    statusFilter !== 'all' ||
+    effectiveRoleFilter !== 'all' ||
+    authSourceFilter !== 'all',
   );
   const showRoleFilterErrorControls = Boolean(rolesQuery.error || isRetryingRoleFilter);
   const hasPausedRoleFilter = Boolean(showRoleFilterErrorControls && roleFilter !== 'all');
@@ -419,6 +436,7 @@ export function UsersTab({
     setSearch('');
     setStatusFilter('all');
     setRoleFilter('all');
+    setAuthSourceFilter('all');
     notifyFilterChange('immediate');
   };
 
@@ -709,6 +727,18 @@ export function UsersTab({
                               </option>
                             ))}
                         </Select>
+                        <Select
+                          aria-label="Filter by auth source"
+                          value={authSourceFilter}
+                          onChange={(e) =>
+                            handleAuthSourceFilterChange(e.target.value as 'all' | AuthSource)
+                          }
+                          className="rounded-lg px-3 py-2 text-sm"
+                        >
+                          <option value="all">All auth sources</option>
+                          <option value="local">Local</option>
+                          <option value="oidc">SSO</option>
+                        </Select>
                         {showRoleFilterErrorControls && (
                           <div
                             data-testid="role-filter-error-controls"
@@ -926,7 +956,7 @@ export function UsersTab({
                     aria-label={`User ${u.username}`}
                     data-selected={isSelected ? 'true' : undefined}
                     data-pinned={isPinned ? 'true' : undefined}
-                    className={`rounded-xl bg-white overflow-hidden transition-colors ${
+                    className={`rounded-xl bg-white transition-colors ${
                       isPinned
                         ? 'border-2 border-indigo-500/70'
                         : isSelected
@@ -937,7 +967,7 @@ export function UsersTab({
                     {isPinned && (
                       <div
                         data-testid="pinned-editing-user-banner"
-                        className="bg-slate-50 px-4 py-2 flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 text-xs"
+                        className="rounded-t-[10px] bg-slate-50 px-4 py-2 flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 text-xs"
                       >
                         <div className="flex items-center gap-1.5 text-slate-600 font-medium">
                           <Pin
@@ -1003,6 +1033,16 @@ export function UsersTab({
                             >
                               {u.active ? 'Active' : 'Inactive'}
                             </span>
+                            {u.auth_source === 'oidc' && (
+                              <span
+                                title={
+                                  u.sso_issuer ? `SSO (${u.sso_issuer})` : 'SSO-managed account'
+                                }
+                                className="rounded-full bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-xs font-semibold text-indigo-800"
+                              >
+                                SSO
+                              </span>
+                            )}
                             {isSelf && (
                               <span className="rounded-full bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-xs font-semibold text-indigo-800">
                                 You
@@ -1099,6 +1139,7 @@ export function UsersTab({
                                   else moreTriggerRefs.current.delete(u.id);
                                 }}
                                 onResetPassword={() => {
+                                  if (u.auth_source === 'oidc') return;
                                   guardAction(() => {
                                     setEditingUserId(null);
                                     setIsEditingDirty(false);
@@ -1242,7 +1283,7 @@ export function UsersTab({
               }
               description={
                 hasActiveFilters
-                  ? 'Adjust your search term, status, or role filter, or reset filters to view all user accounts.'
+                  ? 'Adjust your search term, status, role, or auth source filter, or reset filters to view all user accounts.'
                   : 'Create a local user account to grant console access.'
               }
               action={
@@ -1302,6 +1343,8 @@ function UserRowActionMenu({
     handleMenuKeyDown,
   } = useMenuButton({ onTriggerRef: triggerRef });
 
+  const isSso = user.auth_source === 'oidc';
+
   const runItem = (action: () => void) => {
     close();
     action();
@@ -1331,16 +1374,23 @@ function UserRowActionMenu({
           tabIndex={-1}
           aria-label={`More actions for ${user.username}`}
           onKeyDown={handleMenuKeyDown}
-          className="absolute right-0 top-full z-20 mt-1.5 w-48 rounded-xl border border-slate-200 bg-white py-1.5 shadow-lg"
+          className="absolute right-0 top-full z-20 mt-1.5 w-60 rounded-xl border border-slate-200 bg-white py-1.5 shadow-lg"
         >
-          <button
+          <SoftDisabledButton
             type="button"
             role="menuitem"
+            disabled={isSso}
+            disabledReason={isSso ? 'Password is managed by your SSO identity provider' : undefined}
             onClick={() => runItem(onResetPassword)}
-            className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 focus:bg-indigo-50/70 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary"
+            className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 focus:bg-indigo-50/70 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary aria-disabled:hover:bg-transparent"
           >
-            Reset password
-          </button>
+            <span className="block">Reset password</span>
+            {isSso && (
+              <span className="mt-0.5 block text-[11px] font-normal text-slate-500">
+                Managed by SSO identity provider
+              </span>
+            )}
+          </SoftDisabledButton>
           <button
             type="button"
             role="menuitem"
@@ -2434,6 +2484,11 @@ function EditUserAccessPanel({
                 </>
               );
             })()
+          )}
+          {user.auth_source === 'oidc' && (
+            <p className="mt-2 text-[11px] text-slate-600">
+              SSO-managed account: identity provider groups synchronize assigned roles on sign-in.
+            </p>
           )}
           {isSelf && (
             <p className="mt-2 text-[11px] text-slate-600">

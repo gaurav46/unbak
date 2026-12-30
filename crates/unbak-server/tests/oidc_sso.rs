@@ -21,7 +21,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tower::ServiceExt as _;
-use unbak_server::models::{LoginResponse, OidcAdminConfigResponse, OidcStatusResponse, Role};
+use unbak_server::models::{
+    AuthSource, LoginResponse, OidcAdminConfigResponse, OidcStatusResponse, Role, UserProfile,
+};
 use unbak_server::{
     AppState, InMemoryStore, MetadataStore, NewUser, OIDC_TX_COOKIE_NAME, OidcConfig, OidcEnvInput,
     OidcRuntime, PQC_TOKEN_PREFIX, build_router, hash_password_async, secret_string,
@@ -790,6 +792,90 @@ async fn oidc_provisioned_user_cannot_bypass_sso_via_password_reset_or_local_log
         .expect("bytes");
     let admin_login: LoginResponse =
         serde_json::from_slice(&admin_login_bytes).expect("admin login json");
+
+    // Verify auth provenance on login responses, GET /api/auth/me, and GET /api/users.
+    assert_eq!(oidc_login.user.auth_source, AuthSource::Oidc);
+    assert_eq!(oidc_login.user.sso_issuer.as_deref(), Some(issuer.as_str()));
+    assert_eq!(admin_login.user.auth_source, AuthSource::Local);
+    assert_eq!(admin_login.user.sso_issuer, None);
+
+    let oidc_me_resp = app
+        .clone()
+        .oneshot(
+            Request::get("/api/auth/me")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", oidc_login.access_token),
+                )
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("oidc /api/auth/me");
+    assert_eq!(oidc_me_resp.status(), StatusCode::OK);
+    let oidc_me_bytes = axum::body::to_bytes(oidc_me_resp.into_body(), usize::MAX)
+        .await
+        .expect("bytes");
+    let oidc_me_raw = String::from_utf8(oidc_me_bytes.to_vec()).expect("utf8");
+    assert!(
+        !oidc_me_raw.contains("idp-sub-"),
+        "raw OIDC subject identifier must never be exposed on UserProfile"
+    );
+    let oidc_me: UserProfile = serde_json::from_str(&oidc_me_raw).expect("parse oidc me");
+    assert_eq!(oidc_me.auth_source, AuthSource::Oidc);
+    assert_eq!(oidc_me.sso_issuer.as_deref(), Some(issuer.as_str()));
+
+    let local_me_resp = app
+        .clone()
+        .oneshot(
+            Request::get("/api/auth/me")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", admin_login.access_token),
+                )
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("local /api/auth/me");
+    assert_eq!(local_me_resp.status(), StatusCode::OK);
+    let local_me_bytes = axum::body::to_bytes(local_me_resp.into_body(), usize::MAX)
+        .await
+        .expect("bytes");
+    let local_me_val: Value = serde_json::from_slice(&local_me_bytes).expect("parse local me val");
+    assert_eq!(local_me_val["auth_source"], "local");
+    assert!(local_me_val.get("sso_issuer").is_none());
+
+    let users_resp = app
+        .clone()
+        .oneshot(
+            Request::get("/api/users")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", admin_login.access_token),
+                )
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("GET /api/users");
+    assert_eq!(users_resp.status(), StatusCode::OK);
+    let users_bytes = axum::body::to_bytes(users_resp.into_body(), usize::MAX)
+        .await
+        .expect("bytes");
+    let users_list: Vec<UserProfile> = serde_json::from_slice(&users_bytes).expect("parse users");
+    let listed_oidc = users_list
+        .iter()
+        .find(|u| u.id == oidc_user_id)
+        .expect("OIDC user present in GET /api/users");
+    assert_eq!(listed_oidc.auth_source, AuthSource::Oidc);
+    assert_eq!(listed_oidc.sso_issuer.as_deref(), Some(issuer.as_str()));
+    let listed_local = users_list
+        .iter()
+        .find(|u| u.id == admin_login.user.id)
+        .expect("local admin present in GET /api/users");
+    assert_eq!(listed_local.auth_source, AuthSource::Local);
+    assert_eq!(listed_local.sso_issuer, None);
 
     // Configure SMTP so POST /api/auth/password-reset/request runs its user lookup path.
     let smtp_resp = app

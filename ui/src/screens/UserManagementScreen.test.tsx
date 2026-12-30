@@ -3389,6 +3389,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
             permissions: ['catalog:read', 'samples:unmask'],
             active: true,
             active_sessions: 1,
+            auth_source: 'local',
             created_at: '2026-04-01T00:00:00Z',
           },
         ]),
@@ -3502,6 +3503,115 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     await user.click(closeBtn);
     expect(
       within(alexCard).getByRole('button', { name: 'Edit access for alex.steward' }),
+    ).toBeInTheDocument();
+  });
+
+  it('displays SSO badges, filters by auth source, soft-disables Reset password for SSO users, and notes SSO role sync in the editor', async () => {
+    server.use(
+      http.get(`${API_BASE}/users`, () =>
+        HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8001-000000000006',
+            username: 'casey.admin',
+            display_name: 'Casey Morales',
+            email: 'casey.admin@unbak.example.com',
+            roles: ['admin'],
+            permission_overrides: [],
+            permissions: [
+              'catalog:read',
+              'users:manage',
+              'roles:manage',
+              'audit:read',
+              'keys:read',
+            ],
+            active: true,
+            active_sessions: 1,
+            auth_source: 'local',
+            created_at: '2026-11-01T09:00:00Z',
+          },
+          {
+            id: '00000000-0000-4000-8001-000000000101',
+            username: 'priya.nair',
+            display_name: 'Priya Nair',
+            email: 'priya@acme.io',
+            roles: ['operator'],
+            permission_overrides: [],
+            permissions: ['catalog:read', 'runs:execute'],
+            active: true,
+            active_sessions: 1,
+            auth_source: 'oidc',
+            sso_issuer: 'https://acme.okta.com/oauth2/default',
+            created_at: '2026-11-02T09:00:00Z',
+          },
+        ]),
+      ),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'users');
+
+    const ssoCard = await screen.findByRole('article', { name: /user priya\.nair/i });
+    const localCard = screen.getByRole('article', { name: /user casey\.admin/i });
+
+    // SSO card displays the SSO badge; local card does not.
+    const ssoBadge = within(ssoCard).getByText(/^SSO$/);
+    expect(ssoBadge).toHaveAttribute('title', 'SSO (https://acme.okta.com/oauth2/default)');
+    expect(within(localCard).queryByText(/^SSO$/)).not.toBeInTheDocument();
+
+    // Auth source filter narrows list accurately to SSO, Local, and back to All auth sources.
+    const authSourceSelect = screen.getByLabelText(/filter by auth source/i);
+    await user.selectOptions(authSourceSelect, 'oidc');
+    expect(screen.getByRole('article', { name: /user priya\.nair/i })).toBeInTheDocument();
+    expect(screen.queryByRole('article', { name: /user casey\.admin/i })).not.toBeInTheDocument();
+
+    await user.selectOptions(authSourceSelect, 'local');
+    expect(screen.getByRole('article', { name: /user casey\.admin/i })).toBeInTheDocument();
+    expect(screen.queryByRole('article', { name: /user priya\.nair/i })).not.toBeInTheDocument();
+
+    await user.selectOptions(authSourceSelect, 'all');
+    const ssoCardAfter = screen.getByRole('article', { name: /user priya\.nair/i });
+    const localCardAfter = screen.getByRole('article', { name: /user casey\.admin/i });
+
+    // More menu for SSO user soft-disables Reset password with accessible explanation.
+    await user.click(
+      within(ssoCardAfter).getByRole('button', { name: /more actions for priya\.nair/i }),
+    );
+    const ssoMenu = screen.getByRole('menu', { name: /more actions for priya\.nair/i });
+    const ssoResetItem = within(ssoMenu).getByRole('menuitem', { name: /reset password/i });
+    expect(ssoResetItem).not.toBeDisabled();
+    expect(ssoResetItem).toHaveAttribute('aria-disabled', 'true');
+    expect(ssoResetItem).toHaveAttribute('aria-describedby');
+    expect(ssoResetItem).toHaveAccessibleDescription(
+      'Password is managed by your SSO identity provider',
+    );
+    expect(ssoResetItem).toHaveTextContent(/managed by sso identity provider/i);
+
+    await user.click(ssoResetItem);
+    expect(
+      within(ssoCardAfter).queryByRole('form', { name: /reset password/i }),
+    ).not.toBeInTheDocument();
+    await user.keyboard('{Escape}');
+
+    // More menu for local user keeps Reset password enabled.
+    await user.click(
+      within(localCardAfter).getByRole('button', { name: /more actions for casey\.admin/i }),
+    );
+    const localMenu = screen.getByRole('menu', { name: /more actions for casey\.admin/i });
+    const localResetItem = within(localMenu).getByRole('menuitem', { name: /reset password/i });
+    expect(localResetItem).not.toHaveAttribute('aria-disabled', 'true');
+    await user.keyboard('{Escape}');
+
+    // Edit panel for SSO user notes that IdP groups sync roles on sign-in.
+    await user.click(
+      within(ssoCardAfter).getByRole('button', { name: /edit access for priya\.nair/i }),
+    );
+    const editForm = within(ssoCardAfter).getByRole('form', {
+      name: /edit access for priya\.nair/i,
+    });
+    expect(
+      within(editForm).getByText(
+        /sso-managed account: identity provider groups synchronize assigned roles on sign-in\./i,
+      ),
     ).toBeInTheDocument();
   });
 });

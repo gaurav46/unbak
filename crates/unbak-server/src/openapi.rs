@@ -3288,10 +3288,17 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "AuthSource",
+        json!({
+            "type": "string",
+            "enum": ["local", "oidc"]
+        }),
+    );
+    add(
         "UserProfile",
         json!({
             "type": "object",
-            "required": ["id", "username", "display_name", "roles", "permissions", "permission_overrides", "active", "active_sessions", "created_at"],
+            "required": ["id", "username", "display_name", "roles", "permissions", "permission_overrides", "active", "active_sessions", "auth_source", "created_at"],
             "properties": {
                 "id": { "type": "string", "format": "uuid" },
                 "username": { "type": "string" },
@@ -3302,6 +3309,8 @@ fn build_schemas() -> Value {
                 "permission_overrides": { "type": "array", "items": ref_schema("PermissionOverride") },
                 "active": { "type": "boolean" },
                 "active_sessions": { "type": "integer", "minimum": 0 },
+                "auth_source": ref_schema("AuthSource"),
+                "sso_issuer": { "type": ["string", "null"] },
                 "created_at": { "type": "string", "format": "date-time" }
             }
         }),

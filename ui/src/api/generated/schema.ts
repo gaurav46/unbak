@@ -2810,6 +2810,8 @@ export interface components {
             pqc_signatures_valid: boolean;
             signed_entries: number;
         };
+        /** @enum {string} */
+        AuthSource: "local" | "oidc";
         BulkPipelineScheduleError: {
             code: string;
             message: string;
@@ -5613,6 +5615,7 @@ export interface components {
         UserProfile: {
             active: boolean;
             active_sessions: number;
+            auth_source: components["schemas"]["AuthSource"];
             /** Format: date-time */
             created_at: string;
             display_name: string;
@@ -5623,6 +5626,7 @@ export interface components {
             permission_overrides: components["schemas"]["PermissionOverride"][];
             permissions: components["schemas"]["Permission"][];
             roles: string[];
+            sso_issuer?: string | null;
             username: string;
         };
         ValidateExternalSecretRefRequest: {
