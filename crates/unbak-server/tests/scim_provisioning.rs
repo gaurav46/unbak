@@ -1349,3 +1349,762 @@ async fn scim_mutations_record_pqc_signed_audit_trail_and_activity_feed() {
         "plaintext SCIM token leaked into audit log!"
     );
 }
+
+#[tokio::test]
+async fn scim_indexed_filters_pagination_duplicate_emails_and_service_account_exclusion() {
+    let fx = setup_fixture().await;
+    let (_tok_meta, scim_token) = create_scim_token(&fx.app, &fx.admin_token, "Filter IdP").await;
+
+    // Seed a local service account that must NEVER be returned even on exact indexed lookups.
+    let svc_user = fx
+        .store
+        .create_user(NewUser {
+            username: "svc.indexed@example.com".to_owned(),
+            display_name: "Indexed Service Account".to_owned(),
+            password_hash: "$argon2id$placeholder".to_owned(),
+            roles: vec![Role::Viewer],
+        })
+        .await
+        .expect("create svc user");
+    fx.store
+        .mark_service_account(svc_user.id)
+        .await
+        .expect("mark svc");
+
+    // Provision two SCIM users sharing the same email address (case-differing) plus a third user.
+    let (st, _, u1) = send_scim(
+        &fx.app,
+        Method::POST,
+        "/scim/v2/Users",
+        Some(&scim_token),
+        Some(json!({
+            "userName": "Alice.One@Example.com",
+            "displayName": "Alice Alpha",
+            "externalId": "Ext-User-001",
+            "emails": [{ "value": "Shared.Team@Example.com", "primary": true }],
+            "active": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let u1_id = u1["id"].as_str().expect("u1 id").to_owned();
+
+    let (st, _, u2) = send_scim(
+        &fx.app,
+        Method::POST,
+        "/scim/v2/Users",
+        Some(&scim_token),
+        Some(json!({
+            "userName": "Alice.Two@Example.com",
+            "displayName": "Alice Beta",
+            "externalId": "Ext-User-002",
+            "emails": [{ "value": "shared.team@example.com", "primary": true }],
+            "active": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let u2_id = u2["id"].as_str().expect("u2 id").to_owned();
+
+    let (st, _, _u3) = send_scim(
+        &fx.app,
+        Method::POST,
+        "/scim/v2/Users",
+        Some(&scim_token),
+        Some(json!({
+            "userName": "bob.three@example.com",
+            "displayName": "Bob Gamma",
+            "externalId": "Ext-User-003",
+            "emails": [{ "value": "bob.three@example.com", "primary": true }],
+            "active": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Service account excluded even on exact indexed userName eq lookup.
+    let (st, _, res) = send_scim(
+        &fx.app,
+        Method::GET,
+        "/scim/v2/Users?filter=userName%20eq%20%22SVC.INDEXED%40EXAMPLE.COM%22",
+        Some(&scim_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res["totalResults"], 0);
+    assert_eq!(res["itemsPerPage"], 0);
+
+    // Duplicate email returns both users in deterministic order (case-insensitive eq).
+    let (st, _, dup_res) = send_scim(
+        &fx.app,
+        Method::GET,
+        "/scim/v2/Users?filter=emails.value%20eq%20%22SHARED.TEAM%40EXAMPLE.COM%22",
+        Some(&scim_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(dup_res["totalResults"], 2);
+    assert_eq!(dup_res["itemsPerPage"], 2);
+    let dup_ids: Vec<&str> = dup_res["Resources"]
+        .as_array()
+        .expect("array")
+        .iter()
+        .map(|r| r["id"].as_str().expect("id"))
+        .collect();
+    assert!(dup_ids.contains(&u1_id.as_str()));
+    assert!(dup_ids.contains(&u2_id.as_str()));
+
+    // Multi-clause `and` filter combining indexed `emails.value eq` with `active eq true`.
+    let (st, _, and_res) = send_scim(
+        &fx.app,
+        Method::GET,
+        "/scim/v2/Users?filter=emails.value%20eq%20%22shared.team%40example.com%22%20and%20active%20eq%20true",
+        Some(&scim_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(and_res["totalResults"], 1);
+    assert_eq!(and_res["Resources"][0]["id"], u1_id);
+
+    // Case-insensitive `sw` and `co` multi-clause filter.
+    let (st, _, sw_co_res) = send_scim(
+        &fx.app,
+        Method::GET,
+        "/scim/v2/Users?filter=userName%20sw%20%22ALICE.%22%20and%20displayName%20co%20%22BETA%22",
+        Some(&scim_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sw_co_res["totalResults"], 1);
+    assert_eq!(sw_co_res["Resources"][0]["id"], u2_id);
+
+    // Unsupported attribute returns empty result even when paired with an indexed Eq clause.
+    let (st, _, unsup_res) = send_scim(
+        &fx.app,
+        Method::GET,
+        "/scim/v2/Users?filter=userName%20eq%20%22alice.one%40example.com%22%20and%20title%20eq%20%22Engineer%22",
+        Some(&scim_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(unsup_res["totalResults"], 0);
+    assert_eq!(unsup_res["itemsPerPage"], 0);
+
+    // `count=0` returns exact totalResults with zero materialized records.
+    let (st, _, zero_res) = send_scim(
+        &fx.app,
+        Method::GET,
+        "/scim/v2/Users?count=0",
+        Some(&scim_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(zero_res["totalResults"], 5); // admin + viewer + 3 SCIM users (excluding service account)
+    assert_eq!(zero_res["itemsPerPage"], 0);
+    assert_eq!(zero_res["Resources"].as_array().expect("arr").len(), 0);
+
+    // Out-of-range startIndex returns exact totalResults with zero items.
+    let (st, _, oor_res) = send_scim(
+        &fx.app,
+        Method::GET,
+        "/scim/v2/Users?startIndex=999&count=10",
+        Some(&scim_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(oor_res["totalResults"], 5);
+    assert_eq!(oor_res["startIndex"], 999);
+    assert_eq!(oor_res["itemsPerPage"], 0);
+    assert_eq!(oor_res["Resources"].as_array().expect("arr").len(), 0);
+
+    // Groups: case-insensitive eq/co/sw, unsupported attribute, count=0, out-of-range startIndex.
+    let (st, _, g1) = send_scim(
+        &fx.app,
+        Method::POST,
+        "/scim/v2/Groups",
+        Some(&scim_token),
+        Some(json!({
+            "displayName": "Platform-Ops",
+            "externalId": "Grp-Ext-Alpha",
+            "members": [{ "value": u1_id }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let g1_id = g1["id"].as_str().expect("g1 id").to_owned();
+
+    let (st, _, _) = send_scim(
+        &fx.app,
+        Method::POST,
+        "/scim/v2/Groups",
+        Some(&scim_token),
+        Some(json!({
+            "displayName": "Platform-Security",
+            "externalId": "Grp-Ext-Beta",
+            "members": [{ "value": u2_id }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _, g_eq) = send_scim(
+        &fx.app,
+        Method::GET,
+        "/scim/v2/Groups?filter=displayName%20eq%20%22platform-ops%22%20and%20externalId%20eq%20%22grp-ext-alpha%22",
+        Some(&scim_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(g_eq["totalResults"], 1);
+    assert_eq!(g_eq["Resources"][0]["id"], g1_id);
+
+    let (st, _, g_sw) = send_scim(
+        &fx.app,
+        Method::GET,
+        "/scim/v2/Groups?filter=displayName%20sw%20%22PLATFORM-%22%20and%20externalId%20co%20%22BETA%22",
+        Some(&scim_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(g_sw["totalResults"], 1);
+    assert_eq!(g_sw["Resources"][0]["displayName"], "Platform-Security");
+
+    let (st, _, g_unsup) = send_scim(
+        &fx.app,
+        Method::GET,
+        "/scim/v2/Groups?filter=unknownAttr%20eq%20%22foo%22",
+        Some(&scim_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(g_unsup["totalResults"], 0);
+
+    let (st, _, g_zero) = send_scim(
+        &fx.app,
+        Method::GET,
+        "/scim/v2/Groups?count=0",
+        Some(&scim_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(g_zero["totalResults"], 2);
+    assert_eq!(g_zero["itemsPerPage"], 0);
+
+    let (st, _, g_oor) = send_scim(
+        &fx.app,
+        Method::GET,
+        "/scim/v2/Groups?startIndex=50&count=10",
+        Some(&scim_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(g_oor["totalResults"], 2);
+    assert_eq!(g_oor["itemsPerPage"], 0);
+}
+
+#[tokio::test]
+async fn scim_index_consistency_across_renames_patches_deletes_and_failed_rollbacks() {
+    let fx = setup_fixture().await;
+    let (_tok_meta, scim_token) = create_scim_token(&fx.app, &fx.admin_token, "Mut IdP").await;
+
+    // 1. Create a SCIM user, then rename username/email/externalId via PUT and verify old keys miss.
+    let (st, _, u) = send_scim(
+        &fx.app,
+        Method::POST,
+        "/scim/v2/Users",
+        Some(&scim_token),
+        Some(json!({
+            "userName": "old.name@example.com",
+            "displayName": "Old Name",
+            "externalId": "ext-old-1",
+            "emails": [{ "value": "old.email@example.com", "primary": true }],
+            "active": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let uid: Uuid = u["id"].as_str().expect("id").parse().expect("uuid");
+
+    let (st, _, _) = send_scim(
+        &fx.app,
+        Method::PUT,
+        &format!("/scim/v2/Users/{uid}"),
+        Some(&scim_token),
+        Some(json!({
+            "userName": "new.name@example.com",
+            "displayName": "New Name",
+            "externalId": "ext-new-1",
+            "emails": [{ "value": "new.email@example.com", "primary": true }],
+            "active": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    for stale_filter in [
+        "userName%20eq%20%22old.name%40example.com%22",
+        "emails.value%20eq%20%22old.email%40example.com%22",
+        "externalId%20eq%20%22ext-old-1%22",
+    ] {
+        let (st, _, res) = send_scim(
+            &fx.app,
+            Method::GET,
+            &format!("/scim/v2/Users?filter={stale_filter}"),
+            Some(&scim_token),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            res["totalResults"], 0,
+            "stale filter should miss: {stale_filter}"
+        );
+    }
+    for fresh_filter in [
+        "userName%20eq%20%22NEW.NAME%40EXAMPLE.COM%22",
+        "emails.value%20eq%20%22NEW.EMAIL%40EXAMPLE.COM%22",
+        "externalId%20eq%20%22EXT-NEW-1%22",
+    ] {
+        let (st, _, res) = send_scim(
+            &fx.app,
+            Method::GET,
+            &format!("/scim/v2/Users?filter={fresh_filter}"),
+            Some(&scim_token),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            res["totalResults"], 1,
+            "fresh filter should hit: {fresh_filter}"
+        );
+        assert_eq!(res["Resources"][0]["id"], uid.to_string());
+    }
+
+    // 2. Admin update_user email change keeps users_by_email_lower in sync.
+    let admin_actor =
+        AuthUser::interactive(fx.store.get_user(fx.admin_id).await.expect("admin profile"));
+    fx.store
+        .update_user(
+            &admin_actor,
+            uid,
+            UpdateUserRequest {
+                display_name: None,
+                email: Some("admin.updated@example.com".to_owned()),
+                roles: None,
+                permission_overrides: None,
+                active: None,
+            },
+        )
+        .await
+        .expect("admin email update");
+
+    let (st, _, old_em) = send_scim(
+        &fx.app,
+        Method::GET,
+        "/scim/v2/Users?filter=emails.value%20eq%20%22new.email%40example.com%22",
+        Some(&scim_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(old_em["totalResults"], 0);
+
+    let (st, _, new_em) = send_scim(
+        &fx.app,
+        Method::GET,
+        "/scim/v2/Users?filter=emails.value%20eq%20%22admin.updated%40example.com%22",
+        Some(&scim_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(new_em["totalResults"], 1);
+    assert_eq!(new_em["Resources"][0]["id"], uid.to_string());
+
+    // 3. Group create, PUT rename, PATCH rename/membership, and rollback on last-admin failure.
+    let (st, _, grp) = send_scim(
+        &fx.app,
+        Method::POST,
+        "/scim/v2/Groups",
+        Some(&scim_token),
+        Some(json!({
+            "displayName": "SCIM-Admins",
+            "externalId": "grp-admins-v1",
+            "members": [{ "value": uid.to_string() }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let gid: Uuid = grp["id"].as_str().expect("gid").parse().expect("uuid");
+
+    // Verify user's `groups` projection comes from scim_group_ids_by_user index.
+    let (st, _, u_res) = send_scim(
+        &fx.app,
+        Method::GET,
+        "/scim/v2/Users?filter=userName%20eq%20%22new.name%40example.com%22",
+        Some(&scim_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        u_res["Resources"][0]["groups"].as_array().expect("g").len(),
+        1
+    );
+    assert_eq!(u_res["Resources"][0]["groups"][0]["value"], gid.to_string());
+
+    // Map SCIM-Admins -> admin so `uid` gains admin role via SCIM, then demote local admin so `uid`
+    // is the sole active administrator (triggering last-admin rollback on group mutations).
+    let (st, _) = send_api(
+        &fx.app,
+        Method::PUT,
+        &format!("/api/scim/groups/{gid}/mapping"),
+        Some(&fx.admin_token),
+        Some(json!({ "mapped_role": "admin" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Demote local admin using a second admin actor (uid) so uid becomes the sole active admin.
+    let uid_actor = AuthUser::interactive(fx.store.get_user(uid).await.expect("uid profile"));
+    fx.store
+        .update_user(
+            &uid_actor,
+            fx.admin_id,
+            UpdateUserRequest {
+                display_name: None,
+                email: None,
+                roles: Some(vec!["viewer".to_owned()]),
+                permission_overrides: None,
+                active: None,
+            },
+        )
+        .await
+        .expect("demote local admin");
+
+    // Failed PUT (replace) rollback must restore displayName, externalId, and membership indexes.
+    let (st, _, _) = send_scim(
+        &fx.app,
+        Method::PUT,
+        &format!("/scim/v2/Groups/{gid}"),
+        Some(&scim_token),
+        Some(json!({
+            "displayName": "SCIM-Admins-Rolled-Back-Put",
+            "externalId": "grp-admins-rollback-put",
+            "members": []
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    let (st, _, rolled_miss) = send_scim(
+        &fx.app,
+        Method::GET,
+        "/scim/v2/Groups?filter=displayName%20eq%20%22SCIM-Admins-Rolled-Back-Put%22",
+        Some(&scim_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rolled_miss["totalResults"], 0);
+
+    let (st, _, orig_hit) = send_scim(
+        &fx.app,
+        Method::GET,
+        "/scim/v2/Groups?filter=displayName%20eq%20%22SCIM-Admins%22%20and%20externalId%20eq%20%22grp-admins-v1%22",
+        Some(&scim_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(orig_hit["totalResults"], 1);
+    assert_eq!(orig_hit["Resources"][0]["id"], gid.to_string());
+
+    // Failed PATCH rollback must also restore displayName and membership indexes.
+    let (st, _, _) = send_scim(
+        &fx.app,
+        Method::PATCH,
+        &format!("/scim/v2/Groups/{gid}"),
+        Some(&scim_token),
+        Some(json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [
+                { "op": "replace", "path": "displayName", "value": "SCIM-Admins-Rolled-Back-Patch" },
+                { "op": "remove", "path": format!("members[value eq \"{uid}\"]") }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    let (st, _, patch_miss) = send_scim(
+        &fx.app,
+        Method::GET,
+        "/scim/v2/Groups?filter=displayName%20eq%20%22SCIM-Admins-Rolled-Back-Patch%22",
+        Some(&scim_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(patch_miss["totalResults"], 0);
+
+    // Failed DELETE rollback must restore group indexes and user membership index.
+    let (st, _, _) = send_scim(
+        &fx.app,
+        Method::DELETE,
+        &format!("/scim/v2/Groups/{gid}"),
+        Some(&scim_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    let (st, _, del_rollback_hit) = send_scim(
+        &fx.app,
+        Method::GET,
+        "/scim/v2/Groups?filter=externalId%20eq%20%22grp-admins-v1%22",
+        Some(&scim_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(del_rollback_hit["totalResults"], 1);
+
+    let (st, _, u_still_in_grp) = send_scim(
+        &fx.app,
+        Method::GET,
+        "/scim/v2/Users?filter=userName%20eq%20%22new.name%40example.com%22",
+        Some(&scim_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        u_still_in_grp["Resources"][0]["groups"]
+            .as_array()
+            .expect("groups")
+            .len(),
+        1
+    );
+
+    // Restore local admin, then verify successful group DELETE and user delete clean all indexes.
+    fx.store
+        .update_user(
+            &uid_actor,
+            fx.admin_id,
+            UpdateUserRequest {
+                display_name: None,
+                email: None,
+                roles: Some(vec!["admin".to_owned()]),
+                permission_overrides: None,
+                active: None,
+            },
+        )
+        .await
+        .expect("restore local admin");
+
+    let (st, _, _) = send_scim(
+        &fx.app,
+        Method::DELETE,
+        &format!("/scim/v2/Groups/{gid}"),
+        Some(&scim_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    let (st, _, g_gone) = send_scim(
+        &fx.app,
+        Method::GET,
+        "/scim/v2/Groups?filter=displayName%20eq%20%22SCIM-Admins%22",
+        Some(&scim_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(g_gone["totalResults"], 0);
+
+    // Re-create a group with uid, then delete_user via admin API and verify indexes are purged.
+    let (st, _, grp2) = send_scim(
+        &fx.app,
+        Method::POST,
+        "/scim/v2/Groups",
+        Some(&scim_token),
+        Some(json!({
+            "displayName": "Temp-Group",
+            "members": [{ "value": uid.to_string() }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let gid2 = grp2["id"].as_str().expect("gid2");
+
+    let admin_actor_restored = AuthUser::interactive(
+        fx.store
+            .get_user(fx.admin_id)
+            .await
+            .expect("admin restored"),
+    );
+    fx.store
+        .delete_user(&admin_actor_restored, uid)
+        .await
+        .expect("delete user");
+
+    let (st, _, u_gone) = send_scim(
+        &fx.app,
+        Method::GET,
+        "/scim/v2/Users?filter=userName%20eq%20%22new.name%40example.com%22",
+        Some(&scim_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(u_gone["totalResults"], 0);
+
+    let (st, _, grp2_after) = send_scim(
+        &fx.app,
+        Method::GET,
+        &format!("/scim/v2/Groups/{gid2}"),
+        Some(&scim_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(grp2_after["members"].as_array().expect("members").len(), 0);
+}
+
+#[tokio::test]
+async fn scim_large_directory_2000_users_200_groups_indexed_queries_and_pagination() {
+    let fx = setup_fixture().await;
+    let (_tok_meta, scim_token) = create_scim_token(&fx.app, &fx.admin_token, "Scale IdP").await;
+    let caller = fx
+        .store
+        .authenticate_scim_token(&unbak_server::hash_bearer_token(&secret_string(
+            &scim_token,
+        )))
+        .await
+        .expect("auth scim");
+
+    let mut user_ids = Vec::with_capacity(2_000);
+    for i in 0..2_000usize {
+        let u = fx
+            .store
+            .create_user(NewUser {
+                username: format!("scale.user.{i:04}@example.com"),
+                display_name: format!("Scale User {i:04}"),
+                password_hash: "$argon2id$placeholder".to_owned(),
+                roles: vec![Role::Viewer],
+            })
+            .await
+            .expect("create user");
+        user_ids.push(u.id);
+    }
+    for g in 0..200usize {
+        let members: Vec<Uuid> = (0..25).map(|m| user_ids[(g * 10 + m) % 2_000]).collect();
+        fx.store
+            .scim_create_group(
+                &caller,
+                unbak_server::models::ScimGroupWriteInput {
+                    display_name: format!("scale-group-{g:04}"),
+                    external_id: Some(format!("scale-ext-{g:04}")),
+                    member_ids: members,
+                },
+            )
+            .await
+            .expect("create group");
+    }
+
+    // Indexed userName eq lookup
+    let (st, _, u_eq) = send_scim(
+        &fx.app,
+        Method::GET,
+        "/scim/v2/Users?filter=userName%20eq%20%22SCALE.USER.1234%40EXAMPLE.COM%22",
+        Some(&scim_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(u_eq["totalResults"], 1);
+    assert_eq!(u_eq["itemsPerPage"], 1);
+    assert_eq!(u_eq["Resources"][0]["id"], user_ids[1234].to_string());
+    assert!(
+        !u_eq["Resources"][0]["groups"]
+            .as_array()
+            .expect("groups")
+            .is_empty()
+    );
+
+    // Indexed displayName eq lookup
+    let (st, _, g_eq) = send_scim(
+        &fx.app,
+        Method::GET,
+        "/scim/v2/Groups?filter=displayName%20eq%20%22SCALE-GROUP-0123%22",
+        Some(&scim_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(g_eq["totalResults"], 1);
+    assert_eq!(g_eq["itemsPerPage"], 1);
+    assert_eq!(g_eq["Resources"][0]["displayName"], "scale-group-0123");
+    assert_eq!(
+        g_eq["Resources"][0]["members"].as_array().expect("m").len(),
+        25
+    );
+
+    // Paginated Users list
+    let (st, _, u_page1) = send_scim(
+        &fx.app,
+        Method::GET,
+        "/scim/v2/Users?startIndex=1&count=25",
+        Some(&scim_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(u_page1["totalResults"], 2_002); // 2,000 + admin + viewer
+    assert_eq!(u_page1["startIndex"], 1);
+    assert_eq!(u_page1["itemsPerPage"], 25);
+
+    let (st, _, u_page2) = send_scim(
+        &fx.app,
+        Method::GET,
+        "/scim/v2/Users?startIndex=26&count=25",
+        Some(&scim_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(u_page2["totalResults"], 2_002);
+    assert_eq!(u_page2["startIndex"], 26);
+    assert_eq!(u_page2["itemsPerPage"], 25);
+    assert_ne!(u_page1["Resources"][0]["id"], u_page2["Resources"][0]["id"]);
+
+    // Paginated Groups list
+    let (st, _, g_page) = send_scim(
+        &fx.app,
+        Method::GET,
+        "/scim/v2/Groups?startIndex=51&count=25",
+        Some(&scim_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(g_page["totalResults"], 200);
+    assert_eq!(g_page["startIndex"], 51);
+    assert_eq!(g_page["itemsPerPage"], 25);
+    assert_eq!(g_page["Resources"][0]["displayName"], "scale-group-0050");
+}

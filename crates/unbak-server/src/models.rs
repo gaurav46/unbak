@@ -2137,11 +2137,54 @@ pub struct ScimGroupMemberRef {
     pub display_name: String,
 }
 
-/// Full SCIM user representation stored and returned by store methods.
+/// Supported SCIM 2.0 filter comparison operators (`eq`, `co`, `sw`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScimFilterOp {
+    /// Case-insensitive exact equality (`eq`).
+    Eq,
+    /// Case-insensitive substring containment (`co`).
+    Co,
+    /// Case-insensitive prefix match (`sw`).
+    Sw,
+}
+
+/// A single parsed SCIM 2.0 filter clause (`attr op value`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScimFilterClause {
+    /// Lowercased SCIM attribute path (e.g. `username`, `emails.value`, `externalid`).
+    pub attr: String,
+    /// Comparison operator.
+    pub op: ScimFilterOp,
+    /// Unquoted comparison value.
+    pub value: String,
+}
+
+/// Paginated SCIM 2.0 store query result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScimListPage<T> {
+    /// Materialized records for the requested `[offset..offset + limit]` slice.
+    pub items: Vec<T>,
+    /// Total number of matching records before pagination.
+    pub total: usize,
+}
+
+/// Lightweight SCIM user representation stored and returned by store methods.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScimUserRecord {
-    /// Underlying user profile.
-    pub profile: UserProfile,
+    /// Unique user UUID.
+    pub id: Uuid,
+    /// SCIM `userName`.
+    pub username: String,
+    /// Human-readable display name.
+    pub display_name: String,
+    /// Optional contact email.
+    pub email: Option<String>,
+    /// Whether the account is active.
+    pub active: bool,
+    /// Optional IdP `externalId`.
+    pub scim_external_id: Option<String>,
+    /// Account creation timestamp.
+    pub created_at: Timestamp,
     /// SCIM groups this user currently belongs to.
     pub groups: Vec<ScimGroupRef>,
 }

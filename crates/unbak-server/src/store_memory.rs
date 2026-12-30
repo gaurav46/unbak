@@ -125,28 +125,29 @@ use crate::models::{
     RunDestinationTarget, RunListResponse, RunLogEntry, RunLogLevel, RunLogMode, RunLogsResponse,
     RunPartition, RunStatus, RuntimeEnvironmentSettingOverride, ScheduledTickOutcome, SchemaChange,
     SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary,
-    ScimActivityEntry, ScimGroupMemberRef, ScimGroupMutationResult, ScimGroupPatchInput,
-    ScimGroupRecord, ScimGroupRef, ScimGroupSummary, ScimGroupWriteInput, ScimTokenAuth,
-    ScimTokenSummary, ScimUserCreateInput, ScimUserMutationResult, ScimUserPatchInput,
-    ScimUserRecord, SecretRef, SecretUsageRef, SeedSampleDatasetResponse, SetGroupRolesRequest,
-    SetTableWatermarkRequest, SinkPolicyTablesEntry, SinkRecord, SourceSnapshot,
-    StartPostJobRequest, StartRunRequest, SuggestionStatus, SyncPolicyWithParentRequest,
-    SyncPolicyWithParentResponse, TableMode, TableSyncStatus, TableUsageRollup, TableWatermark,
-    TableWatermarkListResponse, TargetMode, TimeoutWatchdogOutcome, TransformParams,
-    TransformPresetExportBundle, TransformPresetOccurrence, TransformPresetRecord,
-    TransformPresetUsage, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateGroupRequest,
-    UpdateNotificationChannelRequest, UpdateOAuthApplicationRequest, UpdatePipelineRequest,
-    UpdatePipelineScheduleRequest, UpdatePipelineTagRequest, UpdatePolicyRequest,
-    UpdateRoleRequest, UpdateScimGroupMappingRequest, UpdateSecretRequest, UpdateSinkRequest,
-    UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSignupSettingsRequest,
-    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UsageExportResult, UsageExportRow,
-    UsageSummaryResponse, UserGroupRecord, UserGroupSummary, UserInvitation, UserProfile,
-    ValidateExternalSecretRefRequest, ValidateExternalSecretRefResponse,
-    ValidateInvitationResponse, ValidatePasswordResetResponse, WorkerActivityKind,
-    WorkerFleetStatus, WorkerFleetSummary, WorkerFleetTransition, WorkerHealthStatus,
-    WorkerMemoryTelemetry, WorkerStatus, WorkspacePipelineHealthSummaryResponse,
-    WorkspaceSignupSettings, WorkspaceSmtpSettings, normalize_optional_worker_zone,
+    ScimActivityEntry, ScimFilterClause, ScimFilterOp, ScimGroupMemberRef, ScimGroupMutationResult,
+    ScimGroupPatchInput, ScimGroupRecord, ScimGroupRef, ScimGroupSummary, ScimGroupWriteInput,
+    ScimListPage, ScimTokenAuth, ScimTokenSummary, ScimUserCreateInput, ScimUserMutationResult,
+    ScimUserPatchInput, ScimUserRecord, SecretRef, SecretUsageRef, SeedSampleDatasetResponse,
+    SetGroupRolesRequest, SetTableWatermarkRequest, SinkPolicyTablesEntry, SinkRecord,
+    SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus,
+    SyncPolicyWithParentRequest, SyncPolicyWithParentResponse, TableMode, TableSyncStatus,
+    TableUsageRollup, TableWatermark, TableWatermarkListResponse, TargetMode,
+    TimeoutWatchdogOutcome, TransformParams, TransformPresetExportBundle,
+    TransformPresetOccurrence, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
+    UpdateGroupRequest, UpdateNotificationChannelRequest, UpdateOAuthApplicationRequest,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePipelineTagRequest,
+    UpdatePolicyRequest, UpdateRoleRequest, UpdateScimGroupMappingRequest, UpdateSecretRequest,
+    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
+    UpdateWorkspaceSignupSettingsRequest, UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest,
+    UsageExportResult, UsageExportRow, UsageSummaryResponse, UserGroupRecord, UserGroupSummary,
+    UserInvitation, UserProfile, ValidateExternalSecretRefRequest,
+    ValidateExternalSecretRefResponse, ValidateInvitationResponse, ValidatePasswordResetResponse,
+    WorkerActivityKind, WorkerFleetStatus, WorkerFleetSummary, WorkerFleetTransition,
+    WorkerHealthStatus, WorkerMemoryTelemetry, WorkerStatus,
+    WorkspacePipelineHealthSummaryResponse, WorkspaceSignupSettings, WorkspaceSmtpSettings,
+    normalize_optional_worker_zone,
 };
 use crate::notifications::ResolvedEventScope;
 use crate::policy_inheritance::{
@@ -4570,6 +4571,43 @@ fn classify_pipeline_health_in_state(
     PipelineHealthStatus::Healthy
 }
 
+fn scim_match_str(candidate: Option<&str>, clause: &ScimFilterClause) -> bool {
+    let Some(cand) = candidate else {
+        return false;
+    };
+    match clause.op {
+        ScimFilterOp::Eq => cand.eq_ignore_ascii_case(&clause.value),
+        ScimFilterOp::Co => cand
+            .to_ascii_lowercase()
+            .contains(&clause.value.to_ascii_lowercase()),
+        ScimFilterOp::Sw => cand
+            .to_ascii_lowercase()
+            .starts_with(&clause.value.to_ascii_lowercase()),
+    }
+}
+
+fn scim_match_user(user: &StoredUser, clause: &ScimFilterClause) -> bool {
+    match clause.attr.as_str() {
+        "username" => scim_match_str(Some(user.username.as_str()), clause),
+        "externalid" => scim_match_str(user.scim_external_id.as_deref(), clause),
+        "displayname" => scim_match_str(Some(user.display_name.as_str()), clause),
+        "emails.value" => scim_match_str(user.email.as_deref(), clause),
+        "active" => {
+            let expected = clause.value.eq_ignore_ascii_case("true");
+            user.active == expected
+        }
+        _ => false,
+    }
+}
+
+fn scim_match_group(group: &StoredScimGroup, clause: &ScimFilterClause) -> bool {
+    match clause.attr.as_str() {
+        "displayname" => scim_match_str(Some(group.display_name.as_str()), clause),
+        "externalid" => scim_match_str(group.external_id.as_deref(), clause),
+        _ => false,
+    }
+}
+
 struct StoreInner {
     roles: BTreeMap<Uuid, StoredRole>,
     role_ids_by_name: HashMap<String, Uuid>,
@@ -4580,6 +4618,9 @@ struct StoreInner {
     users: BTreeMap<Uuid, StoredUser>,
     users_by_role: HashMap<String, HashSet<Uuid>>,
     users_by_oidc_subject: HashMap<(String, String), Uuid>,
+    users_by_username_lower: HashMap<String, BTreeSet<Uuid>>,
+    users_by_email_lower: HashMap<String, BTreeSet<Uuid>>,
+    users_by_scim_external_id_lower: HashMap<String, BTreeSet<Uuid>>,
     user_invitations: BTreeMap<Uuid, StoredUserInvitation>,
     password_resets: BTreeMap<Uuid, StoredPasswordReset>,
     tokens_by_hash: HashMap<TokenHashKey, StoredToken>,
@@ -4592,6 +4633,9 @@ struct StoreInner {
     scim_tokens: BTreeMap<Uuid, StoredScimToken>,
     scim_token_ids_by_hash: HashMap<TokenHashKey, Uuid>,
     scim_groups: BTreeMap<Uuid, StoredScimGroup>,
+    scim_group_ids_by_user: HashMap<Uuid, BTreeSet<Uuid>>,
+    scim_groups_by_display_name_lower: HashMap<String, BTreeSet<Uuid>>,
+    scim_groups_by_external_id_lower: HashMap<String, BTreeSet<Uuid>>,
     secrets: BTreeMap<Uuid, StoredSecret>,
     secrets_by_name: HashMap<String, Uuid>,
     connections: BTreeMap<Uuid, Connection>,
@@ -5078,6 +5122,9 @@ impl StoreInner {
             users: BTreeMap::new(),
             users_by_role: HashMap::new(),
             users_by_oidc_subject: HashMap::new(),
+            users_by_username_lower: HashMap::new(),
+            users_by_email_lower: HashMap::new(),
+            users_by_scim_external_id_lower: HashMap::new(),
             user_invitations: BTreeMap::new(),
             password_resets: BTreeMap::new(),
             tokens_by_hash: HashMap::new(),
@@ -5090,6 +5137,9 @@ impl StoreInner {
             scim_tokens: BTreeMap::new(),
             scim_token_ids_by_hash: HashMap::new(),
             scim_groups: BTreeMap::new(),
+            scim_group_ids_by_user: HashMap::new(),
+            scim_groups_by_display_name_lower: HashMap::new(),
+            scim_groups_by_external_id_lower: HashMap::new(),
             secrets: BTreeMap::new(),
             secrets_by_name: HashMap::new(),
             connections: BTreeMap::new(),
@@ -5483,11 +5533,196 @@ impl StoreInner {
         }
     }
 
+    fn insert_lower_uuid_index(map: &mut HashMap<String, BTreeSet<Uuid>>, raw_key: &str, id: Uuid) {
+        map.entry(raw_key.to_ascii_lowercase())
+            .or_default()
+            .insert(id);
+    }
+
+    fn remove_lower_uuid_index(map: &mut HashMap<String, BTreeSet<Uuid>>, raw_key: &str, id: Uuid) {
+        let key = raw_key.to_ascii_lowercase();
+        if let Some(set) = map.get_mut(&key) {
+            set.remove(&id);
+            if set.is_empty() {
+                map.remove(&key);
+            }
+        }
+    }
+
+    fn index_user_scim_fields(&mut self, user: &StoredUser) {
+        self.index_user_scim_fields_parts(
+            user.id,
+            &user.username,
+            user.email.as_deref(),
+            user.scim_external_id.as_deref(),
+        );
+    }
+
+    fn index_user_scim_fields_parts(
+        &mut self,
+        user_id: Uuid,
+        username: &str,
+        email: Option<&str>,
+        scim_external_id: Option<&str>,
+    ) {
+        Self::insert_lower_uuid_index(&mut self.users_by_username_lower, username, user_id);
+        if let Some(em) = email {
+            Self::insert_lower_uuid_index(&mut self.users_by_email_lower, em, user_id);
+        }
+        if let Some(ext) = scim_external_id {
+            Self::insert_lower_uuid_index(&mut self.users_by_scim_external_id_lower, ext, user_id);
+        }
+    }
+
+    fn unindex_user_scim_fields(
+        &mut self,
+        user_id: Uuid,
+        username: &str,
+        email: Option<&str>,
+        scim_external_id: Option<&str>,
+    ) {
+        Self::remove_lower_uuid_index(&mut self.users_by_username_lower, username, user_id);
+        if let Some(em) = email {
+            Self::remove_lower_uuid_index(&mut self.users_by_email_lower, em, user_id);
+        }
+        if let Some(ext) = scim_external_id {
+            Self::remove_lower_uuid_index(&mut self.users_by_scim_external_id_lower, ext, user_id);
+        }
+    }
+
+    fn update_user_email_index(
+        &mut self,
+        user_id: Uuid,
+        old_email: Option<&str>,
+        new_email: Option<&str>,
+    ) {
+        if let Some(old) = old_email {
+            Self::remove_lower_uuid_index(&mut self.users_by_email_lower, old, user_id);
+        }
+        if let Some(new) = new_email {
+            Self::insert_lower_uuid_index(&mut self.users_by_email_lower, new, user_id);
+        }
+    }
+
+    fn index_scim_group(&mut self, group: &StoredScimGroup) {
+        self.index_scim_group_parts(
+            group.id,
+            &group.display_name,
+            group.external_id.as_deref(),
+            &group.member_ids,
+        );
+    }
+
+    fn index_scim_group_parts(
+        &mut self,
+        group_id: Uuid,
+        display_name: &str,
+        external_id: Option<&str>,
+        member_ids: &BTreeSet<Uuid>,
+    ) {
+        Self::insert_lower_uuid_index(
+            &mut self.scim_groups_by_display_name_lower,
+            display_name,
+            group_id,
+        );
+        if let Some(ext) = external_id {
+            Self::insert_lower_uuid_index(
+                &mut self.scim_groups_by_external_id_lower,
+                ext,
+                group_id,
+            );
+        }
+        for &uid in member_ids {
+            self.scim_group_ids_by_user
+                .entry(uid)
+                .or_default()
+                .insert(group_id);
+        }
+    }
+
+    fn unindex_scim_group(
+        &mut self,
+        group_id: Uuid,
+        display_name: &str,
+        external_id: Option<&str>,
+        member_ids: &BTreeSet<Uuid>,
+    ) {
+        Self::remove_lower_uuid_index(
+            &mut self.scim_groups_by_display_name_lower,
+            display_name,
+            group_id,
+        );
+        if let Some(ext) = external_id {
+            Self::remove_lower_uuid_index(
+                &mut self.scim_groups_by_external_id_lower,
+                ext,
+                group_id,
+            );
+        }
+        for &uid in member_ids {
+            if let Some(set) = self.scim_group_ids_by_user.get_mut(&uid) {
+                set.remove(&group_id);
+                if set.is_empty() {
+                    self.scim_group_ids_by_user.remove(&uid);
+                }
+            }
+        }
+    }
+
+    fn insert_scim_group(&mut self, group: StoredScimGroup) {
+        self.index_scim_group(&group);
+        self.scim_groups.insert(group.id, group);
+    }
+
+    fn remove_scim_group(&mut self, group_id: Uuid) -> Option<StoredScimGroup> {
+        let removed = self.scim_groups.remove(&group_id)?;
+        self.unindex_scim_group(
+            group_id,
+            &removed.display_name,
+            removed.external_id.as_deref(),
+            &removed.member_ids,
+        );
+        Some(removed)
+    }
+
+    fn update_scim_group_fields(
+        &mut self,
+        group_id: Uuid,
+        display_name: String,
+        external_id: Option<String>,
+        member_ids: BTreeSet<Uuid>,
+        updated_at: Timestamp,
+    ) -> Result<()> {
+        let (old_dn, old_ext, old_members) = {
+            let group = self.scim_groups.get(&group_id).ok_or_else(|| {
+                ServerError::Internal("SCIM group vanished during update".to_owned())
+            })?;
+            (
+                group.display_name.clone(),
+                group.external_id.clone(),
+                group.member_ids.clone(),
+            )
+        };
+        self.unindex_scim_group(group_id, &old_dn, old_ext.as_deref(), &old_members);
+        self.index_scim_group_parts(group_id, &display_name, external_id.as_deref(), &member_ids);
+        {
+            let group = self.scim_groups.get_mut(&group_id).ok_or_else(|| {
+                ServerError::Internal("SCIM group vanished during update".to_owned())
+            })?;
+            group.display_name = display_name;
+            group.external_id = external_id;
+            group.member_ids = member_ids;
+            group.updated_at = updated_at;
+        }
+        Ok(())
+    }
+
     fn insert_user(&mut self, user: StoredUser) {
         self.index_user_roles(user.id, &user.roles);
         if let Some(ref key) = user.oidc_subject {
             self.users_by_oidc_subject.insert(key.clone(), user.id);
         }
+        self.index_user_scim_fields(&user);
         self.users.insert(user.id, user);
     }
 
@@ -5497,10 +5732,23 @@ impl StoreInner {
         if let Some(ref key) = removed.oidc_subject {
             self.users_by_oidc_subject.remove(key);
         }
+        self.unindex_user_scim_fields(
+            user_id,
+            &removed.username,
+            removed.email.as_deref(),
+            removed.scim_external_id.as_deref(),
+        );
         if let Some(group_ids) = self.group_ids_by_user.remove(&user_id) {
             for gid in group_ids {
                 if let Some(group) = self.groups.get_mut(&gid) {
                     group.members.remove(&user_id);
+                }
+            }
+        }
+        if let Some(scim_group_ids) = self.scim_group_ids_by_user.remove(&user_id) {
+            for gid in scim_group_ids {
+                if let Some(group) = self.scim_groups.get_mut(&gid) {
+                    group.member_ids.remove(&user_id);
                 }
             }
         }
@@ -5979,16 +6227,28 @@ impl StoreInner {
 
     fn scim_user_record(&self, user: &StoredUser) -> ScimUserRecord {
         let groups: Vec<ScimGroupRef> = self
-            .scim_groups
-            .values()
-            .filter(|g| g.member_ids.contains(&user.id))
-            .map(|g| ScimGroupRef {
-                id: g.id,
-                display_name: g.display_name.clone(),
+            .scim_group_ids_by_user
+            .get(&user.id)
+            .map(|group_ids| {
+                group_ids
+                    .iter()
+                    .filter_map(|gid| {
+                        self.scim_groups.get(gid).map(|g| ScimGroupRef {
+                            id: g.id,
+                            display_name: g.display_name.clone(),
+                        })
+                    })
+                    .collect()
             })
-            .collect();
+            .unwrap_or_default();
         ScimUserRecord {
-            profile: self.user_profile(user),
+            id: user.id,
+            username: user.username.clone(),
+            display_name: user.display_name.clone(),
+            email: user.email.clone(),
+            active: user.active,
+            scim_external_id: user.scim_external_id.clone(),
+            created_at: user.created_at,
             groups,
         }
     }
@@ -18679,7 +18939,7 @@ impl MetadataStore for InMemoryStore {
 
         let user_id = if let Some(&existing_id) = guard.users_by_oidc_subject.get(&key) {
             let prev_perms = guard.user_with_effective_permissions(existing_id)?.1;
-            let old_roles = {
+            let (old_roles, email_change) = {
                 let existing = guard.users.get_mut(&existing_id).ok_or_else(|| {
                     ServerError::Internal("OIDC user index out of sync with user table".to_owned())
                 })?;
@@ -18693,11 +18953,22 @@ impl MetadataStore for InMemoryStore {
                 if !input.display_name.trim().is_empty() {
                     existing.display_name = input.display_name.trim().to_owned();
                 }
-                if let Some(ref email) = input.email {
-                    existing.email = Some(email.trim().to_owned());
-                }
-                prev
+                let email_change = if let Some(ref email) = input.email {
+                    let next_email = Some(email.trim().to_owned());
+                    let prev_email = std::mem::replace(&mut existing.email, next_email.clone());
+                    Some((prev_email, next_email))
+                } else {
+                    None
+                };
+                (prev, email_change)
             };
+            if let Some((old_email, new_email)) = email_change {
+                guard.update_user_email_index(
+                    existing_id,
+                    old_email.as_deref(),
+                    new_email.as_deref(),
+                );
+            }
             guard.reindex_user_roles(existing_id, &old_roles);
             guard.reconcile_oidc_group_memberships(existing_id, &matched_group_ids);
             let next_perms = guard.user_with_effective_permissions(existing_id)?.1;
@@ -34413,13 +34684,16 @@ impl MetadataStore for InMemoryStore {
                     None => None,
                 };
 
-                let old_roles = if let Some(u) = guard.users.get_mut(&user_id) {
+                let (old_roles, email_change) = if let Some(u) = guard.users.get_mut(&user_id) {
                     if let Some(dn) = req.display_name {
                         u.display_name = dn.trim().to_owned();
                     }
-                    if let Some(next_email) = normalized_email {
-                        u.email = next_email;
-                    }
+                    let email_change = if let Some(next_email) = normalized_email {
+                        let prev_email = std::mem::replace(&mut u.email, next_email.clone());
+                        Some((prev_email, next_email))
+                    } else {
+                        None
+                    };
                     u.active = next_active;
                     let replaced_roles = if req.roles.is_some() {
                         let prev = std::mem::replace(&mut u.roles, next_roles);
@@ -34429,10 +34703,17 @@ impl MetadataStore for InMemoryStore {
                         None
                     };
                     u.permission_overrides = next_overrides;
-                    replaced_roles
+                    (replaced_roles, email_change)
                 } else {
-                    None
+                    (None, None)
                 };
+                if let Some((old_email, new_email)) = email_change {
+                    guard.update_user_email_index(
+                        user_id,
+                        old_email.as_deref(),
+                        new_email.as_deref(),
+                    );
+                }
                 if let Some(old_roles) = old_roles {
                     guard.reindex_user_roles(user_id, &old_roles);
                 }
@@ -34732,9 +35013,6 @@ impl MetadataStore for InMemoryStore {
 
             let revoked = guard.revoke_all_user_tokens_count_locked(user_id);
             guard.remove_user_personal_tokens_locked(user_id);
-            for group in guard.scim_groups.values_mut() {
-                group.member_ids.remove(&user_id);
-            }
             guard.remove_user(user_id);
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
@@ -34945,16 +35223,75 @@ impl MetadataStore for InMemoryStore {
         })
     }
 
-    async fn scim_list_users(&self) -> Result<Vec<ScimUserRecord>> {
+    async fn scim_list_users(
+        &self,
+        filters: &[ScimFilterClause],
+        offset: usize,
+        limit: usize,
+    ) -> Result<ScimListPage<ScimUserRecord>> {
         let guard = self.read()?;
-        let mut users: Vec<ScimUserRecord> = guard
-            .users
-            .values()
-            .filter(|u| !u.is_service_account)
+        let mut candidate_set: Option<&BTreeSet<Uuid>> = None;
+        for clause in filters {
+            if clause.op != ScimFilterOp::Eq {
+                continue;
+            }
+            let indexed = match clause.attr.as_str() {
+                "username" => Some(
+                    guard
+                        .users_by_username_lower
+                        .get(&clause.value.to_ascii_lowercase()),
+                ),
+                "emails.value" => Some(
+                    guard
+                        .users_by_email_lower
+                        .get(&clause.value.to_ascii_lowercase()),
+                ),
+                "externalid" => Some(
+                    guard
+                        .users_by_scim_external_id_lower
+                        .get(&clause.value.to_ascii_lowercase()),
+                ),
+                _ => None,
+            };
+            if let Some(lookup) = indexed {
+                let Some(ids) = lookup else {
+                    return Ok(ScimListPage {
+                        items: Vec::new(),
+                        total: 0,
+                    });
+                };
+                if candidate_set.is_none_or(|cur| ids.len() < cur.len()) {
+                    candidate_set = Some(ids);
+                }
+            }
+        }
+
+        let mut matched: Vec<&StoredUser> = match candidate_set {
+            Some(ids) => ids
+                .iter()
+                .filter_map(|id| guard.users.get(id))
+                .filter(|u| !u.is_service_account && filters.iter().all(|c| scim_match_user(u, c)))
+                .collect(),
+            None => guard
+                .users
+                .values()
+                .filter(|u| !u.is_service_account && filters.iter().all(|c| scim_match_user(u, c)))
+                .collect(),
+        };
+        matched.sort_by_key(|u| (u.created_at, u.id));
+        let total = matched.len();
+        if limit == 0 || offset >= total {
+            return Ok(ScimListPage {
+                items: Vec::new(),
+                total,
+            });
+        }
+        let end = offset.saturating_add(limit).min(total);
+        let items = matched[offset..end]
+            .iter()
             .map(|u| guard.scim_user_record(u))
             .collect();
-        users.sort_by_key(|a| a.profile.created_at);
-        Ok(users)
+        Ok(ScimListPage { items, total })
     }
 
     async fn scim_get_user(&self, user_id: Uuid) -> Result<ScimUserRecord> {
@@ -35140,10 +35477,13 @@ impl MetadataStore for InMemoryStore {
                 }
             }
 
-            let target_username = {
+            let (old_username, old_email, old_ext, target_username, new_email, new_ext) = {
                 let user = guard.users.get_mut(&user_id).ok_or_else(|| {
                     ServerError::Internal("user vanished during SCIM update".to_owned())
                 })?;
+                let old_un = user.username.clone();
+                let old_em = user.email.clone();
+                let old_ex = user.scim_external_id.clone();
                 if let Some(un) = next_username {
                     user.username = un;
                 }
@@ -35161,8 +35501,27 @@ impl MetadataStore for InMemoryStore {
                         .filter(|e| !e.is_empty());
                 }
                 user.active = next_active;
-                user.username.clone()
+                (
+                    old_un,
+                    old_em,
+                    old_ex,
+                    user.username.clone(),
+                    user.email.clone(),
+                    user.scim_external_id.clone(),
+                )
             };
+            guard.unindex_user_scim_fields(
+                user_id,
+                &old_username,
+                old_email.as_deref(),
+                old_ext.as_deref(),
+            );
+            guard.index_user_scim_fields_parts(
+                user_id,
+                &target_username,
+                new_email.as_deref(),
+                new_ext.as_deref(),
+            );
 
             let mut revoked_sessions = 0u32;
             let mut revoked_api_tokens = 0u32;
@@ -35323,15 +35682,74 @@ impl MetadataStore for InMemoryStore {
         .await
     }
 
-    async fn scim_list_groups(&self) -> Result<Vec<ScimGroupRecord>> {
+    async fn scim_list_groups(
+        &self,
+        filters: &[ScimFilterClause],
+        offset: usize,
+        limit: usize,
+    ) -> Result<ScimListPage<ScimGroupRecord>> {
         let guard = self.read()?;
-        let mut groups: Vec<ScimGroupRecord> = guard
-            .scim_groups
-            .values()
+        let mut candidate_set: Option<&BTreeSet<Uuid>> = None;
+        for clause in filters {
+            if clause.op != ScimFilterOp::Eq {
+                continue;
+            }
+            let indexed = match clause.attr.as_str() {
+                "displayname" => Some(
+                    guard
+                        .scim_groups_by_display_name_lower
+                        .get(&clause.value.to_ascii_lowercase()),
+                ),
+                "externalid" => Some(
+                    guard
+                        .scim_groups_by_external_id_lower
+                        .get(&clause.value.to_ascii_lowercase()),
+                ),
+                _ => None,
+            };
+            if let Some(lookup) = indexed {
+                let Some(ids) = lookup else {
+                    return Ok(ScimListPage {
+                        items: Vec::new(),
+                        total: 0,
+                    });
+                };
+                if candidate_set.is_none_or(|cur| ids.len() < cur.len()) {
+                    candidate_set = Some(ids);
+                }
+            }
+        }
+
+        let mut matched: Vec<&StoredScimGroup> = match candidate_set {
+            Some(ids) => ids
+                .iter()
+                .filter_map(|id| guard.scim_groups.get(id))
+                .filter(|g| filters.iter().all(|c| scim_match_group(g, c)))
+                .collect(),
+            None => guard
+                .scim_groups
+                .values()
+                .filter(|g| filters.iter().all(|c| scim_match_group(g, c)))
+                .collect(),
+        };
+        matched.sort_by(|a, b| {
+            a.display_name
+                .cmp(&b.display_name)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let total = matched.len();
+        if limit == 0 || offset >= total {
+            return Ok(ScimListPage {
+                items: Vec::new(),
+                total,
+            });
+        }
+        let end = offset.saturating_add(limit).min(total);
+        let items = matched[offset..end]
+            .iter()
             .map(|g| guard.scim_group_record(g))
             .collect();
-        groups.sort_by(|a, b| a.display_name.cmp(&b.display_name));
-        Ok(groups)
+        Ok(ScimListPage { items, total })
     }
 
     async fn list_scim_group_summaries(&self) -> Result<Vec<ScimGroupSummary>> {
@@ -35419,10 +35837,16 @@ impl MetadataStore for InMemoryStore {
                 created_at: now,
                 updated_at: now,
             };
-            guard.scim_groups.insert(group_id, stored);
+            guard.insert_scim_group(stored);
 
             let affected: Vec<Uuid> = member_ids.iter().copied().collect();
-            let changed = guard.sync_scim_roles_for_users(&affected)?;
+            let changed = match guard.sync_scim_roles_for_users(&affected) {
+                Ok(c) => c,
+                Err(err) => {
+                    guard.remove_scim_group(group_id);
+                    return Err(err);
+                }
+            };
             let record = {
                 let g = guard.scim_groups.get(&group_id).ok_or_else(|| {
                     ServerError::Internal("SCIM group vanished after create".to_owned())
@@ -35537,26 +35961,25 @@ impl MetadataStore for InMemoryStore {
                 .map(|g| g.updated_at)
                 .unwrap_or_else(Timestamp::now);
 
-            {
-                let group = guard.scim_groups.get_mut(&group_id).ok_or_else(|| {
-                    ServerError::Internal("SCIM group vanished during replace".to_owned())
-                })?;
-                group.display_name = display_name.clone();
-                group.external_id = external_id;
-                group.member_ids = next_members.clone();
-                group.updated_at = Timestamp::now();
-            }
+            guard.update_scim_group_fields(
+                group_id,
+                display_name.clone(),
+                external_id,
+                next_members.clone(),
+                Timestamp::now(),
+            )?;
 
             let affected: Vec<Uuid> = prev_members.union(&next_members).copied().collect();
             let changed = match guard.sync_scim_roles_for_users(&affected) {
                 Ok(c) => c,
                 Err(err) => {
-                    if let Some(group) = guard.scim_groups.get_mut(&group_id) {
-                        group.display_name = prev_display_name;
-                        group.external_id = prev_external_id;
-                        group.member_ids = prev_members;
-                        group.updated_at = prev_updated_at;
-                    }
+                    let _ = guard.update_scim_group_fields(
+                        group_id,
+                        prev_display_name,
+                        prev_external_id,
+                        prev_members,
+                        prev_updated_at,
+                    );
                     return Err(err);
                 }
             };
@@ -35678,26 +36101,25 @@ impl MetadataStore for InMemoryStore {
                 }
             }
 
-            {
-                let group = guard.scim_groups.get_mut(&group_id).ok_or_else(|| {
-                    ServerError::Internal("SCIM group vanished during patch".to_owned())
-                })?;
-                group.display_name = next_display_name.clone();
-                group.external_id = next_external_id;
-                group.member_ids = next_members.clone();
-                group.updated_at = Timestamp::now();
-            }
+            guard.update_scim_group_fields(
+                group_id,
+                next_display_name.clone(),
+                next_external_id,
+                next_members.clone(),
+                Timestamp::now(),
+            )?;
 
             let affected: Vec<Uuid> = prev_members.union(&next_members).copied().collect();
             let changed = match guard.sync_scim_roles_for_users(&affected) {
                 Ok(c) => c,
                 Err(err) => {
-                    if let Some(group) = guard.scim_groups.get_mut(&group_id) {
-                        group.display_name = prev_display_name;
-                        group.external_id = prev_external_id;
-                        group.member_ids = prev_members;
-                        group.updated_at = prev_updated_at;
-                    }
+                    let _ = guard.update_scim_group_fields(
+                        group_id,
+                        prev_display_name,
+                        prev_external_id,
+                        prev_members,
+                        prev_updated_at,
+                    );
                     return Err(err);
                 }
             };
@@ -35787,7 +36209,7 @@ impl MetadataStore for InMemoryStore {
         group_id: Uuid,
     ) -> Result<ScimGroupMutationResult> {
         self.audited_write(|guard| {
-            let removed_group = guard.scim_groups.remove(&group_id).ok_or_else(|| {
+            let removed_group = guard.remove_scim_group(group_id).ok_or_else(|| {
                 ServerError::NotFound {
                     resource: "scim_group",
                     id: group_id.to_string(),
@@ -35798,7 +36220,7 @@ impl MetadataStore for InMemoryStore {
             let changed = match guard.sync_scim_roles_for_users(&former_members) {
                 Ok(c) => c,
                 Err(err) => {
-                    guard.scim_groups.insert(group_id, removed_group);
+                    guard.insert_scim_group(removed_group);
                     return Err(err);
                 }
             };

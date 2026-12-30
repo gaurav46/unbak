@@ -81,9 +81,9 @@ use crate::models::{
     RunLogLevel, RunLogMode, RunLogsResponse, RunPartition, RunStatus,
     RuntimeEnvironmentSettingOverride, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
     SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary, ScimActivityEntry,
-    ScimGroupMutationResult, ScimGroupPatchInput, ScimGroupRecord, ScimGroupSummary,
-    ScimGroupWriteInput, ScimTokenAuth, ScimTokenSummary, ScimUserCreateInput,
-    ScimUserMutationResult, ScimUserPatchInput, ScimUserRecord, SecretRef,
+    ScimFilterClause, ScimGroupMutationResult, ScimGroupPatchInput, ScimGroupRecord,
+    ScimGroupSummary, ScimGroupWriteInput, ScimListPage, ScimTokenAuth, ScimTokenSummary,
+    ScimUserCreateInput, ScimUserMutationResult, ScimUserPatchInput, ScimUserRecord, SecretRef,
     SeedSampleDatasetResponse, SetGroupRolesRequest, SetTableWatermarkRequest,
     SinkPolicyTablesEntry, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
     SuggestionStatus, TableWatermark, TableWatermarkListResponse, TimeoutWatchdogOutcome,
@@ -4547,8 +4547,14 @@ pub trait MetadataStore: Send + Sync {
     /// Authenticate a raw SCIM bearer token by SHA-256 hash, updating `last_used_at`.
     async fn authenticate_scim_token(&self, token_hash: &[u8; 32]) -> Result<ScimTokenAuth>;
 
-    /// List all users for SCIM `/scim/v2/Users` (excluding local service accounts).
-    async fn scim_list_users(&self) -> Result<Vec<ScimUserRecord>>;
+    /// List users for SCIM `/scim/v2/Users` (excluding local service accounts) with pushed-down
+    /// filter evaluation and pagination.
+    async fn scim_list_users(
+        &self,
+        filters: &[ScimFilterClause],
+        offset: usize,
+        limit: usize,
+    ) -> Result<ScimListPage<ScimUserRecord>>;
 
     /// Fetch a single user for SCIM `GET /scim/v2/Users/{id}`.
     async fn scim_get_user(&self, user_id: Uuid) -> Result<ScimUserRecord>;
@@ -4580,8 +4586,13 @@ pub trait MetadataStore: Send + Sync {
         user_id: Uuid,
     ) -> Result<ScimUserMutationResult>;
 
-    /// List all SCIM groups for `/scim/v2/Groups`.
-    async fn scim_list_groups(&self) -> Result<Vec<ScimGroupRecord>>;
+    /// List SCIM groups for `/scim/v2/Groups` with pushed-down filter evaluation and pagination.
+    async fn scim_list_groups(
+        &self,
+        filters: &[ScimFilterClause],
+        offset: usize,
+        limit: usize,
+    ) -> Result<ScimListPage<ScimGroupRecord>>;
 
     /// List SCIM group summaries for the admin console `GET /api/scim/groups`.
     async fn list_scim_group_summaries(&self) -> Result<Vec<ScimGroupSummary>>;

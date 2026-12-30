@@ -23,8 +23,8 @@ use crate::auth::{hash_bearer_token, secret_string};
 use crate::error::ServerError;
 use crate::events::{EventSeverity, RealtimeEventDraft, RealtimeEventKind};
 use crate::models::{
-    ScimGroupPatchInput, ScimGroupRecord, ScimGroupWriteInput, ScimTokenAuth, ScimUserCreateInput,
-    ScimUserPatchInput, ScimUserRecord,
+    ScimFilterClause, ScimFilterOp, ScimGroupPatchInput, ScimGroupRecord, ScimGroupWriteInput,
+    ScimTokenAuth, ScimUserCreateInput, ScimUserPatchInput, ScimUserRecord,
 };
 
 /// RFC 7644 SCIM JSON media type.
@@ -505,34 +505,21 @@ async fn list_scim_users(
     State(state): State<AppState>,
     Query(query): Query<ScimListQuery>,
 ) -> std::result::Result<Response, ScimError> {
-    let filter = match query.filter.as_deref() {
+    let filters = match query.filter.as_deref() {
         Some(raw) if !raw.trim().is_empty() => {
             let clauses = parse_scim_filter(raw)?;
             validate_user_filter_clauses(&clauses)?;
-            Some(clauses)
+            clauses
         }
-        _ => None,
+        _ => Vec::new(),
     };
-    let all_users = state.store.scim_list_users().await?;
-    let filtered: Vec<ScimUserRecord> = all_users
-        .into_iter()
-        .filter(|u| match &filter {
-            Some(clauses) => clauses.iter().all(|c| match_user_filter(u, c)),
-            None => true,
-        })
-        .collect();
-    let total = filtered.len();
     let (start_index, count) = normalize_pagination(query.start_index, query.count);
     let offset = start_index.saturating_sub(1);
-    let resources: Vec<Value> = filtered
-        .into_iter()
-        .skip(offset)
-        .take(count)
-        .map(|u| format_scim_user(&u))
-        .collect();
+    let page = state.store.scim_list_users(&filters, offset, count).await?;
+    let resources: Vec<Value> = page.items.iter().map(format_scim_user).collect();
     let envelope = ScimListEnvelope {
         schemas: vec![SCHEMA_LIST_RESPONSE],
-        total_results: total,
+        total_results: page.total,
         start_index,
         items_per_page: resources.len(),
         resources,
@@ -586,9 +573,9 @@ async fn create_scim_user(
         &state,
         RealtimeEventKind::UserCreated,
         "user",
-        created.profile.id.to_string(),
-        format!("SCIM provisioned user @{}", created.profile.username),
-        Some(vec![created.profile.id]),
+        created.id.to_string(),
+        format!("SCIM provisioned user @{}", created.username),
+        Some(vec![created.id]),
         EventSeverity::Info,
     );
     Ok(scim_json_response(
@@ -678,30 +665,20 @@ async fn list_scim_groups(
     State(state): State<AppState>,
     Query(query): Query<ScimListQuery>,
 ) -> std::result::Result<Response, ScimError> {
-    let filter = match query.filter.as_deref() {
-        Some(raw) if !raw.trim().is_empty() => Some(parse_scim_filter(raw)?),
-        _ => None,
+    let filters = match query.filter.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => parse_scim_filter(raw)?,
+        _ => Vec::new(),
     };
-    let all_groups = state.store.scim_list_groups().await?;
-    let filtered: Vec<ScimGroupRecord> = all_groups
-        .into_iter()
-        .filter(|g| match &filter {
-            Some(clauses) => clauses.iter().all(|c| match_group_filter(g, c)),
-            None => true,
-        })
-        .collect();
-    let total = filtered.len();
     let (start_index, count) = normalize_pagination(query.start_index, query.count);
     let offset = start_index.saturating_sub(1);
-    let resources: Vec<Value> = filtered
-        .into_iter()
-        .skip(offset)
-        .take(count)
-        .map(|g| format_scim_group(&g))
-        .collect();
+    let page = state
+        .store
+        .scim_list_groups(&filters, offset, count)
+        .await?;
+    let resources: Vec<Value> = page.items.iter().map(format_scim_group).collect();
     let envelope = ScimListEnvelope {
         schemas: vec![SCHEMA_LIST_RESPONSE],
-        total_results: total,
+        total_results: page.total,
         start_index,
         items_per_page: resources.len(),
         resources,
@@ -865,8 +842,7 @@ async fn delete_scim_group(
 // ---------------------------------------------------------------------------
 
 fn format_scim_user(record: &ScimUserRecord) -> Value {
-    let u = &record.profile;
-    let emails: Vec<Value> = u
+    let emails: Vec<Value> = record
         .email
         .as_ref()
         .map(|email| {
@@ -890,22 +866,25 @@ fn format_scim_user(record: &ScimUserRecord) -> Value {
         .collect();
     let mut obj = serde_json::Map::new();
     obj.insert("schemas".to_owned(), json!([SCHEMA_USER]));
-    obj.insert("id".to_owned(), json!(u.id.to_string()));
-    if let Some(ref ext) = u.scim_external_id {
+    obj.insert("id".to_owned(), json!(record.id.to_string()));
+    if let Some(ref ext) = record.scim_external_id {
         obj.insert("externalId".to_owned(), json!(ext));
     }
-    obj.insert("userName".to_owned(), json!(u.username));
-    obj.insert("displayName".to_owned(), json!(u.display_name));
-    obj.insert("name".to_owned(), json!({ "formatted": u.display_name }));
+    obj.insert("userName".to_owned(), json!(record.username));
+    obj.insert("displayName".to_owned(), json!(record.display_name));
+    obj.insert(
+        "name".to_owned(),
+        json!({ "formatted": record.display_name }),
+    );
     obj.insert("emails".to_owned(), Value::Array(emails));
-    obj.insert("active".to_owned(), json!(u.active));
+    obj.insert("active".to_owned(), json!(record.active));
     obj.insert("groups".to_owned(), Value::Array(groups));
     obj.insert(
         "meta".to_owned(),
         json!({
             "resourceType": "User",
-            "created": u.created_at.to_string(),
-            "location": format!("/scim/v2/Users/{}", u.id)
+            "created": record.created_at.to_string(),
+            "location": format!("/scim/v2/Users/{}", record.id)
         }),
     );
     Value::Object(obj)
@@ -1435,7 +1414,7 @@ fn extract_member_uuid_from_path_filter(path: &str) -> std::result::Result<Uuid,
             "empty members filter path",
         )
     })?;
-    if clause.attr != "value" || clause.op != FilterOp::Eq {
+    if clause.attr != "value" || clause.op != ScimFilterOp::Eq {
         return Err(ScimError::new(
             StatusCode::BAD_REQUEST,
             Some("invalidPath"),
@@ -1451,21 +1430,7 @@ fn extract_member_uuid_from_path_filter(path: &str) -> std::result::Result<Uuid,
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FilterOp {
-    Eq,
-    Co,
-    Sw,
-}
-
-#[derive(Debug, Clone)]
-struct FilterClause {
-    attr: String,
-    op: FilterOp,
-    value: String,
-}
-
-fn parse_scim_filter(raw: &str) -> std::result::Result<Vec<FilterClause>, ScimError> {
+fn parse_scim_filter(raw: &str) -> std::result::Result<Vec<ScimFilterClause>, ScimError> {
     if raw.len() > MAX_FILTER_LEN {
         return Err(ScimError::new(
             StatusCode::BAD_REQUEST,
@@ -1509,9 +1474,9 @@ fn parse_scim_filter(raw: &str) -> std::result::Result<Vec<FilterClause>, ScimEr
                 )
             })?;
         let op = match op_str.as_str() {
-            "eq" => FilterOp::Eq,
-            "co" => FilterOp::Co,
-            "sw" => FilterOp::Sw,
+            "eq" => ScimFilterOp::Eq,
+            "co" => ScimFilterOp::Co,
+            "sw" => ScimFilterOp::Sw,
             other => {
                 return Err(ScimError::new(
                     StatusCode::BAD_REQUEST,
@@ -1528,7 +1493,7 @@ fn parse_scim_filter(raw: &str) -> std::result::Result<Vec<FilterClause>, ScimEr
             )
         })?;
         let value = unquote_scim_value(rest)?;
-        clauses.push(FilterClause { attr, op, value });
+        clauses.push(ScimFilterClause { attr, op, value });
     }
     if clauses.is_empty() {
         return Err(ScimError::new(
@@ -1593,25 +1558,12 @@ fn unquote_scim_value(raw: &str) -> std::result::Result<String, ScimError> {
     }
 }
 
-fn match_str(candidate: Option<&str>, clause: &FilterClause) -> bool {
-    let Some(cand) = candidate else {
-        return false;
-    };
-    match clause.op {
-        FilterOp::Eq => cand.eq_ignore_ascii_case(&clause.value),
-        FilterOp::Co => cand
-            .to_ascii_lowercase()
-            .contains(&clause.value.to_ascii_lowercase()),
-        FilterOp::Sw => cand
-            .to_ascii_lowercase()
-            .starts_with(&clause.value.to_ascii_lowercase()),
-    }
-}
-
-fn validate_user_filter_clauses(clauses: &[FilterClause]) -> std::result::Result<(), ScimError> {
+fn validate_user_filter_clauses(
+    clauses: &[ScimFilterClause],
+) -> std::result::Result<(), ScimError> {
     for clause in clauses {
         if clause.attr == "active"
-            && (clause.op != FilterOp::Eq
+            && (clause.op != ScimFilterOp::Eq
                 || (!clause.value.eq_ignore_ascii_case("true")
                     && !clause.value.eq_ignore_ascii_case("false")))
         {
@@ -1625,28 +1577,6 @@ fn validate_user_filter_clauses(clauses: &[FilterClause]) -> std::result::Result
     Ok(())
 }
 
-fn match_user_filter(record: &ScimUserRecord, clause: &FilterClause) -> bool {
-    match clause.attr.as_str() {
-        "username" => match_str(Some(record.profile.username.as_str()), clause),
-        "externalid" => match_str(record.profile.scim_external_id.as_deref(), clause),
-        "displayname" => match_str(Some(record.profile.display_name.as_str()), clause),
-        "emails.value" => match_str(record.profile.email.as_deref(), clause),
-        "active" => {
-            let expected = clause.value.eq_ignore_ascii_case("true");
-            record.profile.active == expected
-        }
-        _ => false,
-    }
-}
-
-fn match_group_filter(record: &ScimGroupRecord, clause: &FilterClause) -> bool {
-    match clause.attr.as_str() {
-        "displayname" => match_str(Some(record.display_name.as_str()), clause),
-        "externalid" => match_str(record.external_id.as_deref(), clause),
-        _ => false,
-    }
-}
-
 fn normalize_pagination(start_index: Option<usize>, count: Option<usize>) -> (usize, usize) {
     let start = start_index.unwrap_or(1).max(1);
     let cnt = count.unwrap_or(DEFAULT_PAGE_COUNT).min(MAX_PAGE_COUNT);
@@ -1654,17 +1584,17 @@ fn normalize_pagination(start_index: Option<usize>, count: Option<usize>) -> (us
 }
 
 fn emit_scim_user_mutation_event(state: &AppState, user: &ScimUserRecord, revoked_sessions: u32) {
-    if !user.profile.active {
+    if !user.active {
         emit_scim_event(
             state,
             RealtimeEventKind::UserSessionsRevoked,
             "user",
-            user.profile.id.to_string(),
+            user.id.to_string(),
             format!(
                 "SCIM deactivated @{} and revoked {} active session(s)",
-                user.profile.username, revoked_sessions
+                user.username, revoked_sessions
             ),
-            Some(vec![user.profile.id]),
+            Some(vec![user.id]),
             EventSeverity::Warning,
         );
     } else {
@@ -1672,9 +1602,9 @@ fn emit_scim_user_mutation_event(state: &AppState, user: &ScimUserRecord, revoke
             state,
             RealtimeEventKind::UserUpdated,
             "user",
-            user.profile.id.to_string(),
-            format!("SCIM updated user @{}", user.profile.username),
-            Some(vec![user.profile.id]),
+            user.id.to_string(),
+            format!("SCIM updated user @{}", user.username),
+            Some(vec![user.id]),
             EventSeverity::Info,
         );
     }
