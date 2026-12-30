@@ -409,4 +409,115 @@ describe('JsonDocumentViewModal', () => {
     expect(liveStatus).toHaveTextContent('Showing row 1 of 1.');
     expect(liveStatus.textContent).not.toBe(firstText);
   });
+
+  it('generates distinct aria-controls IDs for paths containing literal _2e_ vs dot separators', () => {
+    const collidingPathSchema: JsonColumnSchema = {
+      ...DISCOVERED_SCHEMA,
+      nodes: [
+        DISCOVERED_SCHEMA.nodes[0]!,
+        {
+          path: '$.a',
+          parent_path: '$',
+          key: 'a',
+          depth: 1,
+          value_types: ['object'],
+          present_count: 10,
+          frequency: 1,
+          is_leaf: false,
+          masked_samples: [],
+          sensitivity_hint: null,
+        },
+        {
+          path: '$.a.b',
+          parent_path: '$.a',
+          key: 'b',
+          depth: 2,
+          value_types: ['object'],
+          present_count: 10,
+          frequency: 1,
+          is_leaf: false,
+          masked_samples: [],
+          sensitivity_hint: null,
+        },
+        {
+          path: '$.a.b.v',
+          parent_path: '$.a.b',
+          key: 'v',
+          depth: 3,
+          value_types: ['string'],
+          present_count: 10,
+          frequency: 1,
+          is_leaf: true,
+          masked_samples: ['***'],
+          sensitivity_hint: null,
+        },
+        {
+          path: '$.a_2e_b',
+          parent_path: '$',
+          key: 'a_2e_b',
+          depth: 1,
+          value_types: ['object'],
+          present_count: 10,
+          frequency: 1,
+          is_leaf: false,
+          masked_samples: [],
+          sensitivity_hint: null,
+        },
+        {
+          path: '$.a_2e_b.v',
+          parent_path: '$.a_2e_b',
+          key: 'v',
+          depth: 2,
+          value_types: ['string'],
+          present_count: 10,
+          frequency: 1,
+          is_leaf: true,
+          masked_samples: ['***'],
+          sensitivity_hint: null,
+        },
+      ],
+      sample_documents: [{ a: { b: { v: '***' } }, a_2e_b: { v: '***' } }],
+    };
+
+    renderModal({ jsonSchema: collidingPathSchema, pathRules: [] });
+    const dialog = screen.getByRole('dialog');
+
+    const tree = within(dialog).getByTestId('doc-view-tree');
+    const nestedBBtn = within(tree).getByRole('button', { name: /^b/i });
+    const literalBtn = within(tree).getByRole('button', { name: /^a_2e_b/i });
+    const nestedBControlsId = nestedBBtn.getAttribute('aria-controls');
+    const literalControlsId = literalBtn.getAttribute('aria-controls');
+
+    expect(nestedBControlsId).toBeTruthy();
+    expect(literalControlsId).toBeTruthy();
+    expect(nestedBControlsId).not.toBe(literalControlsId);
+    expect(document.getElementById(nestedBControlsId!)).toBeInTheDocument();
+    expect(document.getElementById(literalControlsId!)).toBeInTheDocument();
+  });
+
+  it('announces updated Masked count when draftRules change during the search debounce window', () => {
+    vi.useFakeTimers();
+    renderModal();
+    const dialog = screen.getByRole('dialog');
+    const liveStatus = within(dialog).getByRole('status');
+
+    fireEvent.click(within(dialog).getByTestId('doc-view-filter-masked'));
+    expect(liveStatus).toHaveTextContent('1 matching field.');
+
+    // Start typing a search query under the Masked filter
+    const searchInput = within(dialog).getByTestId('doc-view-field-search');
+    fireEvent.change(searchInput, { target: { value: 'patient' } });
+
+    // Remove the only masked rule before the 250ms debounce timer fires
+    act(() => {
+      vi.advanceTimersByTime(100);
+    });
+    fireEvent.click(within(dialog).getByTestId('inspector-remove-rule'));
+
+    // When the debounce timer finishes, it should announce the updated count (0), not stale (1)
+    act(() => {
+      vi.advanceTimersByTime(150);
+    });
+    expect(liveStatus).toHaveTextContent('0 matching fields.');
+  });
 });

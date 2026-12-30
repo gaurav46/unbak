@@ -91,10 +91,7 @@ function primaryValueTypeLabel(node: JsonSchemaNode): string {
 const SEARCH_ANNOUNCE_DEBOUNCE_MS = 250;
 
 function encodeTreeNodeIdSegment(path: string): string {
-  return encodeURIComponent(path).replace(
-    /[^A-Za-z0-9_-]/g,
-    (ch) => `_${ch.charCodeAt(0).toString(16)}_`,
-  );
+  return path.replace(/[^A-Za-z0-9-]/g, (ch) => `_${ch.charCodeAt(0).toString(16)}_`);
 }
 
 function formatFilterResultStatus(count: number): string {
@@ -425,6 +422,11 @@ export function JsonDocumentViewModal({
   };
 
   const matchingLeafCount = countMatchingLeaves(normalizedQuery, fieldFilter, viewMode);
+  const latestMatchingLeafCountRef = useRef<number>(matchingLeafCount);
+
+  useEffect(() => {
+    latestMatchingLeafCountRef.current = matchingLeafCount;
+  }, [matchingLeafCount]);
 
   const handleViewModeChange = (nextMode: ViewMode) => {
     clearPendingSearchAnnouncement();
@@ -434,11 +436,9 @@ export function JsonDocumentViewModal({
   const handleSearchQueryChange = (nextQuery: string) => {
     setSearchQuery(nextQuery);
     clearPendingSearchAnnouncement();
-    const nextNormalizedQuery = nextQuery.trim().toLowerCase();
     searchAnnounceTimerRef.current = window.setTimeout(() => {
       searchAnnounceTimerRef.current = null;
-      const nextCount = countMatchingLeaves(nextNormalizedQuery, fieldFilter, viewMode);
-      announceStatus(formatFilterResultStatus(nextCount));
+      announceStatus(formatFilterResultStatus(latestMatchingLeafCountRef.current));
     }, SEARCH_ANNOUNCE_DEBOUNCE_MS);
   };
 
