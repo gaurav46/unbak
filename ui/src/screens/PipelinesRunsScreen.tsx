@@ -25,7 +25,6 @@ import {
   Pencil,
   Play,
   Plus,
-  RefreshCw,
   ScanSearch,
   Search,
   Sparkles,
