@@ -704,14 +704,18 @@ export function InviteUserForm({
         </span>
       </div>
 
-      {requireSsoAuth && (
-        <div
-          role="status"
-          className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900"
-        >
-          Local user invitations are disabled because SSO authentication is required.
-        </div>
-      )}
+      <div
+        role="status"
+        className={
+          requireSsoAuth
+            ? 'rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900'
+            : 'sr-only'
+        }
+      >
+        {requireSsoAuth
+          ? 'Local user invitations are disabled because SSO authentication is required.'
+          : null}
+      </div>
 
       {!requireSsoAuth && !smtpConfigured && (
         <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">

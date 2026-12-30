@@ -350,23 +350,29 @@ export function SignupSettingsCard({
             />
           )}
 
-          {overriddenBySso && (
-            <div
-              role="status"
-              data-testid="signup-sso-override-banner"
-              className="flex items-start gap-2.5 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900"
-            >
-              <TriangleExclamationPoint
-                className="mt-0.5 h-4 w-4 shrink-0 text-amber-700"
-                aria-hidden="true"
-              />
-              <p>
-                <span className="font-semibold">SSO-only mode is active.</span> Public self-service
-                signup is currently blocked while SSO authentication is required. You can still save
-                changes here to pre-stage your policy and allowed domains.
-              </p>
-            </div>
-          )}
+          <div
+            role="status"
+            data-testid={overriddenBySso ? 'signup-sso-override-banner' : undefined}
+            className={
+              overriddenBySso
+                ? 'flex items-start gap-2.5 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900'
+                : 'sr-only'
+            }
+          >
+            {overriddenBySso ? (
+              <>
+                <TriangleExclamationPoint
+                  className="mt-0.5 h-4 w-4 shrink-0 text-amber-700"
+                  aria-hidden="true"
+                />
+                <p>
+                  <span className="font-semibold">SSO-only mode is active.</span> Public
+                  self-service signup is currently blocked while SSO authentication is required. You
+                  can still save changes here to pre-stage your policy and allowed domains.
+                </p>
+              </>
+            ) : null}
+          </div>
 
           <form
             noValidate

@@ -899,29 +899,35 @@ export function UsersTab({
                       </div>
                     </div>
 
-                    {requireSsoAuth && (
-                      <div
-                        role="status"
-                        aria-label="Single Sign-On required"
-                        className="mt-3 flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-950"
-                      >
-                        <KeyRound
-                          className="mt-0.5 h-4 w-4 shrink-0 text-amber-700"
-                          aria-hidden="true"
-                        />
-                        <p className="leading-relaxed">
-                          <span className="font-semibold">Single Sign-On (SSO) is required.</span>{' '}
-                          Local user invitations and invitation resends are disabled — users sign in
-                          through{' '}
-                          {ssoProviderLabel ? (
-                            <span className="font-medium">{ssoProviderLabel}</span>
-                          ) : (
-                            'your identity provider'
-                          )}
-                          . You can still revoke legacy pending invitations below.
-                        </p>
-                      </div>
-                    )}
+                    <div
+                      role="status"
+                      aria-label={requireSsoAuth ? 'Single Sign-On required' : undefined}
+                      className={
+                        requireSsoAuth
+                          ? 'mt-3 flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-950'
+                          : 'sr-only'
+                      }
+                    >
+                      {requireSsoAuth ? (
+                        <>
+                          <KeyRound
+                            className="mt-0.5 h-4 w-4 shrink-0 text-amber-700"
+                            aria-hidden="true"
+                          />
+                          <p className="leading-relaxed">
+                            <span className="font-semibold">Single Sign-On (SSO) is required.</span>{' '}
+                            Local user invitations and invitation resends are disabled — users sign
+                            in through{' '}
+                            {ssoProviderLabel ? (
+                              <span className="font-medium">{ssoProviderLabel}</span>
+                            ) : (
+                              'your identity provider'
+                            )}
+                            . You can still revoke legacy pending invitations below.
+                          </p>
+                        </>
+                      ) : null}
+                    </div>
 
                     <LiveStatusRegion
                       message={feedback?.text ?? null}
