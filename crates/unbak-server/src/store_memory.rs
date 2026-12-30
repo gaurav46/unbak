@@ -11868,6 +11868,56 @@ impl InMemoryStore {
         Ok(())
     }
 
+    /// Deterministically backdate a SCIM token's expiry timestamp for offline tests.
+    ///
+    /// # Errors
+    /// Returns [`ServerError::Internal`] if the store lock is poisoned.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn expire_scim_token_for_test(&self, token_id: Uuid) -> Result<()> {
+        let mut guard = self.write()?;
+        if let Some(tok) = guard.scim_tokens.get_mut(&token_id) {
+            tok.expires_at = Some(
+                Timestamp::now()
+                    .checked_sub(SignedDuration::from_secs(60))
+                    .unwrap_or(Timestamp::UNIX_EPOCH),
+            );
+        }
+        Ok(())
+    }
+
+    /// Deterministically backdate a SCIM token's `last_used_at` timestamp for offline tests.
+    ///
+    /// # Errors
+    /// Returns [`ServerError::Internal`] if the store lock is poisoned.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn backdate_scim_token_last_used_for_test(
+        &self,
+        token_id: Uuid,
+        secs_ago: i64,
+    ) -> Result<()> {
+        let mut guard = self.write()?;
+        if let Some(tok) = guard.scim_tokens.get_mut(&token_id) {
+            tok.last_used_at = Some(
+                Timestamp::now()
+                    .checked_sub(SignedDuration::from_secs(secs_ago))
+                    .unwrap_or(Timestamp::UNIX_EPOCH),
+            );
+        }
+        Ok(())
+    }
+
+    /// Acquire and hold the global `StoreInner` read lock for concurrency tests.
+    ///
+    /// # Errors
+    /// Returns [`ServerError::Internal`] if the store lock is poisoned.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn hold_read_lock_for_test(&self) -> Result<impl Drop + '_> {
+        self.read()
+    }
+
     /// Create a fresh empty store resolving the ADR 0008 [`KekProvider`] from `UNBAK_KEK_FILE`
     /// and any explicitly configured external secret store backends from environment variables.
     ///
@@ -12552,8 +12602,8 @@ impl InMemoryStore {
         self.token_auth_count.load(Ordering::Relaxed)
     }
 
-    /// Return the number of throttled `last_used_at` writes persisted for personal API tokens on
-    /// this store instance (shared across clones).
+    /// Return the number of throttled `last_used_at` writes persisted for personal API, session,
+    /// and SCIM tokens on this store instance (shared across clones).
     #[cfg(any(test, feature = "test-support"))]
     pub fn token_last_used_write_count(&self) -> usize {
         self.token_last_used_write_count.load(Ordering::Relaxed)
@@ -34918,31 +34968,54 @@ impl MetadataStore for InMemoryStore {
     }
 
     async fn authenticate_scim_token(&self, token_hash: &[u8; 32]) -> Result<ScimTokenAuth> {
-        let mut guard = self.write()?;
         let now = Timestamp::now();
-        let token_id = *guard
-            .scim_token_ids_by_hash
-            .get(&TokenHashKey(*token_hash))
-            .ok_or_else(|| {
+        let (auth, needs_touch) = {
+            let guard = self.read()?;
+            let token_id = *guard
+                .scim_token_ids_by_hash
+                .get(&TokenHashKey(*token_hash))
+                .ok_or_else(|| {
+                    ServerError::Unauthorized("invalid or revoked SCIM bearer token".to_owned())
+                })?;
+            let tok = guard.scim_tokens.get(&token_id).ok_or_else(|| {
                 ServerError::Unauthorized("invalid or revoked SCIM bearer token".to_owned())
             })?;
-        let tok = guard.scim_tokens.get_mut(&token_id).ok_or_else(|| {
-            ServerError::Unauthorized("invalid or revoked SCIM bearer token".to_owned())
-        })?;
-        if tok.revoked_at.is_some()
-            || tok.expires_at.is_some_and(|exp| exp <= now)
-            || !token_hashes_equal(&tok.token_hash, token_hash)
+            if tok.revoked_at.is_some()
+                || tok.expires_at.is_some_and(|exp| exp <= now)
+                || !token_hashes_equal(&tok.token_hash, token_hash)
+            {
+                return Err(ServerError::Unauthorized(
+                    "invalid, expired, or revoked SCIM bearer token".to_owned(),
+                ));
+            }
+            let needs_touch = tok.last_used_at.is_none_or(|prev| {
+                now.as_second() - prev.as_second() >= API_TOKEN_LAST_USED_THROTTLE_SECS
+            });
+            let auth = ScimTokenAuth {
+                token_id: tok.id,
+                token_name: tok.name.clone(),
+                token_prefix: tok.token_prefix.clone(),
+            };
+            (auth, needs_touch)
+        };
+
+        // Best-effort, non-blocking throttled timestamp update: never block or fail auth.
+        if needs_touch
+            && let Ok(mut wguard) = self.inner.try_write()
+            && let Some(tok) = wguard.scim_tokens.get_mut(&auth.token_id)
+            && tok.revoked_at.is_none()
+            && tok.expires_at.is_none_or(|exp| exp > now)
+            && tok.last_used_at.is_none_or(|prev| {
+                now.as_second() - prev.as_second() >= API_TOKEN_LAST_USED_THROTTLE_SECS
+            })
         {
-            return Err(ServerError::Unauthorized(
-                "invalid, expired, or revoked SCIM bearer token".to_owned(),
-            ));
+            tok.last_used_at = Some(now);
+            #[cfg(any(test, feature = "test-support"))]
+            self.token_last_used_write_count
+                .fetch_add(1, Ordering::Relaxed);
         }
-        tok.last_used_at = Some(now);
-        Ok(ScimTokenAuth {
-            token_id: tok.id,
-            token_name: tok.name.clone(),
-            token_prefix: tok.token_prefix.clone(),
-        })
+
+        Ok(auth)
     }
 
     async fn scim_list_users(&self) -> Result<Vec<ScimUserRecord>> {

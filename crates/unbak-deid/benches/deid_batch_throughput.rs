@@ -19,6 +19,7 @@ use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Instant;
 
+use arrow_array::builder::{ListBuilder, StringBuilder};
 use arrow_array::{
     Date32Array, Decimal128Array, FixedSizeBinaryArray, Float64Array, Int64Array, RecordBatch,
     StringArray,
@@ -4402,6 +4403,9 @@ email_domain: None, },
 
         // 19. Geo Pass 1 profiling and Pass 2 resampling (dense, repeated keys, sparse/all-null preserved).
         run_geo_benches(&keys).await;
+
+        // 20. ArrayMap vectorized happy path vs single-element error recovery (bisection).
+        run_array_map_error_recovery_benches(&keys).await;
     });
 }
 
@@ -4613,4 +4617,148 @@ async fn run_geo_benches(keys: &EnvelopeKeyProvider) {
         t.finalize_categorical_profiles().expect("finalize geo");
         bench_scenario(label, &t, apply_batch);
     }
+}
+
+fn build_array_map_json_batch(
+    rows: usize,
+    elems_per_row: usize,
+    malformed_elem_idx: Option<usize>,
+) -> (TableMeta, RecordBatch) {
+    let table_id = TableId::new("dbo", "array_map_bench");
+    let meta = TableMeta {
+        id: table_id,
+        columns: vec![
+            col_meta(0, "patient_id", LogicalType::Int64, false),
+            col_meta(
+                1,
+                "payloads",
+                LogicalType::list(LogicalType::Utf8).expect("list type"),
+                true,
+            ),
+        ],
+        primary_key: vec!["patient_id".to_owned()],
+        foreign_keys: vec![],
+        estimated_rows: Some(rows as u64),
+        estimated_bytes: None,
+    };
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("patient_id", DataType::Int64, false),
+        Field::new(
+            "payloads",
+            DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+            true,
+        ),
+    ]));
+
+    let ids: Vec<i64> = (0..rows)
+        .map(|i| i64::try_from(100_000 + i).expect("i64"))
+        .collect();
+    let mut builder = ListBuilder::new(StringBuilder::new());
+    let mut flat_idx = 0_usize;
+    for row_idx in 0..rows {
+        for elem_idx in 0..elems_per_row {
+            if malformed_elem_idx == Some(flat_idx) {
+                builder.values().append_value("not-valid-json");
+            } else {
+                builder.values().append_value(format!(
+                    r#"{{"mrn":"MRN-{row_idx:05}-{elem_idx}","dept":"cardiology"}}"#
+                ));
+            }
+            flat_idx += 1;
+        }
+        builder.append(true);
+    }
+
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![Arc::new(Int64Array::from(ids)), Arc::new(builder.finish())],
+    )
+    .expect("array_map bench batch");
+
+    (meta, batch)
+}
+
+async fn build_array_map_json_transform(
+    meta: &TableMeta,
+    keys: &EnvelopeKeyProvider,
+    on_element_error: ParseErrorFallback,
+) -> DeidTransform {
+    let table_id = meta.id.clone();
+    let policy = PolicySpec {
+        virtual_foreign_keys: Vec::new(),
+        subsetting: None,
+        id: "pol-bench-array-map".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![TablePolicy {
+            incremental: None,
+            mode: unbak_policy::TableMode::DeIdentify,
+            table: table_id.clone(),
+            columns: vec![
+                ColumnPolicy::new("patient_id", ColumnRule::Keep),
+                ColumnPolicy::new(
+                    "payloads",
+                    ColumnRule::ArrayMap {
+                        element_rule: Box::new(ColumnRule::JsonMask {
+                            path_rules: vec![PathMaskRule {
+                                path: "$.mrn".to_owned(),
+                                rule: Box::new(ColumnRule::Redact {
+                                    mask_char: '*',
+                                    keep_last: 0,
+                                }),
+                            }],
+                            on_parse_error: ParseErrorFallback::FailRun,
+                        }),
+                        preserve_null_elements: true,
+                        on_element_error,
+                    },
+                ),
+            ],
+            row_rules: vec![],
+            entity_binding: Some(EntityBinding {
+                table: table_id,
+                primary_entity: EntityType::Patient,
+                key_column: "patient_id".to_owned(),
+                link_entity: None,
+            }),
+            extra_entity_keys: BTreeMap::new(),
+        }],
+    };
+
+    let classifications = BTreeMap::from([
+        ("patient_id".to_owned(), ClassificationLabel::Public),
+        ("payloads".to_owned(), ClassificationLabel::PhiDirect),
+    ]);
+
+    let plan =
+        PolicyCompiler::compile(&policy, meta, &classifications).expect("compile array_map policy");
+    DeidTransform::from_plan(plan, keys)
+        .await
+        .expect("build array_map transform")
+}
+
+async fn run_array_map_error_recovery_benches(keys: &EnvelopeKeyProvider) {
+    // 1,024 rows x 4 JSON elements = 4,096 flattened elements.
+    let elems_per_row = 4;
+    let total_elems = SEMI_STRUCTURED_ROWS_PER_BATCH * elems_per_row;
+    let (meta_clean, batch_clean) =
+        build_array_map_json_batch(SEMI_STRUCTURED_ROWS_PER_BATCH, elems_per_row, None);
+    let (meta_single_err, batch_single_err) = build_array_map_json_batch(
+        SEMI_STRUCTURED_ROWS_PER_BATCH,
+        elems_per_row,
+        Some(total_elems / 2 + 13),
+    );
+
+    let t_clean = build_array_map_json_transform(&meta_clean, keys, ParseErrorFallback::Null).await;
+    bench_scenario("array_map_json_4096elems_clean", &t_clean, &batch_clean);
+
+    let t_single_err =
+        build_array_map_json_transform(&meta_single_err, keys, ParseErrorFallback::Null).await;
+    bench_scenario(
+        "array_map_json_4096elems_single_error_null",
+        &t_single_err,
+        &batch_single_err,
+    );
 }
