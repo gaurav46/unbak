@@ -30,6 +30,7 @@ import { DialogErrorBoundary } from './DialogErrorBoundary';
 import { LiveStatusRegion } from './LiveStatusRegion';
 import { hasOpenModalDialog, ModalDialog } from './ModalDialog';
 import { RealtimeHeaderControls, RealtimeToastStack } from './RealtimeNotifications';
+import { SsoBadge, SsoIssuerNote } from './SsoIdentity';
 import { ThemeSwitcher } from './ThemeSwitcher';
 import { UserAvatar } from './UserAvatar';
 import { WorkerFleetHeaderControl } from './WorkerFleetStatus';
@@ -752,18 +753,7 @@ export function AppShell({
                             <p className="text-xs font-semibold text-on-surface truncate">
                               {user.username}
                             </p>
-                            {isSsoUser && (
-                              <span
-                                title={
-                                  user.sso_issuer
-                                    ? `SSO (${user.sso_issuer})`
-                                    : 'SSO-managed account'
-                                }
-                                className="shrink-0 rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-800"
-                              >
-                                SSO
-                              </span>
-                            )}
+                            {isSsoUser && <SsoBadge size="compact" />}
                           </div>
                           <ul aria-label="Roles" className="flex flex-wrap items-center gap-1">
                             {user.roles.map((role) => (
@@ -775,11 +765,7 @@ export function AppShell({
                               </li>
                             ))}
                           </ul>
-                          {isSsoUser && (
-                            <p className="text-[11px] leading-snug text-on-surface-variant">
-                              Sign-in credentials are managed by your SSO identity provider.
-                            </p>
-                          )}
+                          {isSsoUser && <SsoIssuerNote issuer={user.sso_issuer} variant="menu" />}
                         </div>
                         <div
                           ref={desktopMenuPanelRef}
@@ -875,16 +861,7 @@ export function AppShell({
                       <div className="flex items-center gap-2 text-sm text-on-surface min-w-0">
                         <UserAvatar size="md" className="shrink-0" />
                         <span className="font-medium truncate">{user.username}</span>
-                        {isSsoUser && (
-                          <span
-                            title={
-                              user.sso_issuer ? `SSO (${user.sso_issuer})` : 'SSO-managed account'
-                            }
-                            className="shrink-0 rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-800"
-                          >
-                            SSO
-                          </span>
-                        )}
+                        {isSsoUser && <SsoBadge size="compact" />}
                       </div>
                       <ul aria-label="Roles" className="flex flex-wrap items-center gap-1">
                         {user.roles.map((role) => (
@@ -896,11 +873,7 @@ export function AppShell({
                           </li>
                         ))}
                       </ul>
-                      {isSsoUser && (
-                        <p className="text-[11px] leading-snug text-on-surface-variant">
-                          Sign-in credentials are managed by your SSO identity provider.
-                        </p>
-                      )}
+                      {isSsoUser && <SsoIssuerNote issuer={user.sso_issuer} variant="menu" />}
                     </div>
 
                     <div className="border-b border-slate-200 pb-2.5">

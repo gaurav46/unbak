@@ -295,6 +295,7 @@ function TokenScopesBadge({
   if (!scopes) {
     return (
       <span
+        // eslint-disable-next-line no-restricted-syntax -- pre-existing non-SSO badge title pending migration
         title="Inherits all live effective permissions"
         className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium whitespace-nowrap ${
           isInactive
@@ -316,6 +317,7 @@ function TokenScopesBadge({
   if (scopes.length === 1) {
     return (
       <span
+        // eslint-disable-next-line no-restricted-syntax -- pre-existing non-SSO badge title pending migration
         title={scopes[0]}
         className={`inline-flex items-center rounded-full border border-outline-variant bg-surface-container-low px-2.5 py-0.5 font-mono text-xs whitespace-nowrap ${
           isInactive ? 'text-slate-500' : 'text-on-surface'
