@@ -6,7 +6,7 @@ Arrow-native deterministic de-identification engine for unbak
 ## Purpose
 
 Implements `unbak_core::Transform` via [`DeidTransform`](src/transform.rs) operating directly on
-Arrow `RecordBatch`es with 20 de-identification techniques:
+Arrow `RecordBatch`es with 21 de-identification techniques:
 
 1. **Deterministic Tokenization** (`tokenize.rs`): domain-separated, `u32` big-endian
    length-prefixed `HMAC-SHA256` via `hmac_sha256_framed` / `FramedHmacPrefix` (`DOMAIN_TOKENIZE`
@@ -159,6 +159,12 @@ Arrow `RecordBatch`es with 20 de-identification techniques:
     scalar leaves (honoring `preserve_nulls`), supporting both unkeyed counter-mode `HMAC-SHA256`
     CSPRNG (`consistent == false`) and keyed deterministic `HMAC-SHA256` (`DOMAIN_RANDOM_BOOLEAN`
     / `DOMAIN_RANDOM_BOOLEAN_REF`, optionally seeded by `consistent_with`).
+21. **Vectorized List Element Mapping** (`array_map.rs`): flattens 1D Arrow `ListArray` columns
+    into contiguous child values, broadcasts row-level entity/consistency helper columns via a
+    single Arrow `take` under `ByteBudget` accounting, dispatches a precompiled single-pass
+    `element_rule` with per-element `on_element_error` isolation, and reconstructs the output
+    `ListArray` preserving list offsets, row nulls, empty arrays, and optionally null elements
+    (`preserve_null_elements`).
 
 Also enforces compiled `RowRule::ExcludeWhen` row filtering, `RowRule::ConditionalColumn` per-row
 overrides, `consistent_with` / `consistency_key_column` reference-column seeding across
