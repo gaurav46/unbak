@@ -17,10 +17,12 @@ import {
   useUpdateOAuthApplication,
 } from '../../api/hooks';
 import type { OAuthApplicationSummary, Permission, PermissionInfo } from '../../api/types';
+import { DetailPopover } from '../../components/DetailPopover';
 import { EmptyState } from '../../components/EmptyState';
 import {
   ActionButton,
   Checkbox,
+  CopyButton,
   CheckboxGroup,
   focusFirstCheckbox,
   FormField,
@@ -33,7 +35,7 @@ import { ModalDialog } from '../../components/ModalDialog';
 import { QueryErrorBanner } from '../../components/QueryErrorBanner';
 import { ScrollableRegion } from '../../components/ScrollableRegion';
 import { formatRelativeTime, formatRowActionLabel, formatTimestamp } from '../../lib/format';
-import { useCopyFeedback } from '../../lib/useCopyFeedback';
+import { useFilteredResultAnnouncement } from '../../lib/useFilteredResultAnnouncement';
 import { useDismissFocusRestore } from '../../lib/useDismissFocusRestore';
 import { groupPermissions, InlineErrorAlert, type FeedbackMessage } from './shared';
 
@@ -111,6 +113,7 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
 
   const createButtonRef = useRef<HTMLButtonElement>(null);
   const nameInputRef = useRef<HTMLInputElement>(null);
+  const tableScrollRef = useRef<HTMLDivElement | null>(null);
   const ttlInputRef = useRef<HTMLInputElement>(null);
   const scopesGroupRef = useRef<HTMLFieldSetElement>(null);
   const rotateOverlapSelectRef = useRef<HTMLSelectElement>(null);
@@ -120,6 +123,7 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
   const rotateTitleId = useId();
   const revokeTitleId = useId();
   const searchInputId = useId();
+  const tablePopoverResetKey = `${search}|${statusFilter}`;
   const scopesErrorId = useId();
 
   const armBannerDismissFocus = useDismissFocusRestore({
@@ -128,11 +132,6 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
   });
 
   const isEditorPending = createApp.isPending || updateApp.isPending;
-
-  const { copiedKey, copy } = useCopyFeedback<'client-id' | 'client-secret' | 'curl'>({
-    resetMs: 1800,
-    allowExecCommandFallback: true,
-  });
 
   const callerPermSet = useMemo(() => new Set<Permission>(callerPermissions), [callerPermissions]);
 
@@ -164,6 +163,16 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
       );
     });
   }, [apps, search, statusFilter]);
+
+  const { notifyFilterChange } = useFilteredResultAnnouncement({
+    filteredCount: filteredApps.length,
+    totalCount: apps.length,
+    singularLabel: 'application',
+    pluralLabel: 'applications',
+    emptyMessage: 'No OAuth2 applications match the current filters.',
+    isLoading: appsQuery.isLoading,
+    isError: appsQuery.isError,
+  });
 
   const closeEditorModal = () => {
     if (isEditorPending) return;
@@ -348,14 +357,18 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
 
   return (
     <div className="space-y-4">
-      <LiveStatusRegion message={feedback?.text ?? null} className="sr-only" />
+      <LiveStatusRegion
+        message={feedback?.text ?? null}
+        tone={feedback?.kind === 'err' ? 'error' : 'success'}
+        className="sr-only"
+      />
 
       {/* Toolbar */}
       <section
         aria-label="OAuth2 applications toolbar"
         className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-3.5 shadow-sm"
       >
-        <div className="flex min-w-[260px] flex-1 flex-wrap items-center gap-2.5">
+        <div className="flex min-w-0 w-full flex-wrap items-center gap-2.5 sm:min-w-[260px] sm:flex-1">
           <div className="relative w-full sm:w-72">
             <Search
               className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-400"
@@ -365,7 +378,10 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
               id={searchInputId}
               type="search"
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => {
+                setSearch(e.target.value);
+                notifyFilterChange('debounced');
+              }}
               placeholder="Search application name or client ID…"
               aria-label="Search application name or client ID"
               className="w-full py-1.5 pr-3 pl-8 text-xs"
@@ -374,7 +390,10 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
           <Select
             aria-label="Filter by status"
             value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value as 'all' | 'active' | 'revoked')}
+            onChange={(e) => {
+              setStatusFilter(e.target.value as 'all' | 'active' | 'revoked');
+              notifyFilterChange('immediate');
+            }}
             className="w-auto py-1.5 text-xs"
           >
             <option value="all">All statuses</option>
@@ -441,14 +460,13 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
                 <div className="text-[11px] font-medium text-slate-500">Client ID</div>
                 <div className="truncate font-mono text-xs text-slate-900">{revealed.clientId}</div>
               </div>
-              <OutlinedButton
-                type="button"
-                size="sm"
-                onClick={() => void copy(revealed.clientId, 'client-id')}
+              <CopyButton
+                value={revealed.clientId}
+                itemLabel="Client ID"
+                onCopySuccess={() => setFeedback(null)}
+                onCopyError={(message) => setFeedback({ kind: 'err', text: message })}
                 className="shrink-0"
-              >
-                {copiedKey === 'client-id' ? 'Copied' : 'Copy'}
-              </OutlinedButton>
+              />
             </div>
 
             <div className="flex items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-white px-3 py-2">
@@ -458,14 +476,13 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
                   {revealed.clientSecret}
                 </div>
               </div>
-              <OutlinedButton
-                type="button"
-                size="sm"
-                onClick={() => void copy(revealed.clientSecret, 'client-secret')}
+              <CopyButton
+                value={revealed.clientSecret}
+                itemLabel="Client Secret"
+                onCopySuccess={() => setFeedback(null)}
+                onCopyError={(message) => setFeedback({ kind: 'err', text: message })}
                 className="shrink-0"
-              >
-                {copiedKey === 'client-secret' ? 'Copied' : 'Copy'}
-              </OutlinedButton>
+              />
             </div>
           </div>
 
@@ -480,14 +497,13 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
                 </pre>
               </ScrollableRegion>
             </div>
-            <OutlinedButton
-              type="button"
-              size="sm"
-              onClick={() => void copy(curlCommand, 'curl')}
+            <CopyButton
+              value={curlCommand}
+              itemLabel="curl command"
+              onCopySuccess={() => setFeedback(null)}
+              onCopyError={(message) => setFeedback({ kind: 'err', text: message })}
               className="mt-1 shrink-0"
-            >
-              {copiedKey === 'curl' ? 'Copied' : 'Copy'}
-            </OutlinedButton>
+            />
           </div>
         </section>
       )}
@@ -534,7 +550,11 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
               />
             </div>
           ) : (
-            <ScrollableRegion axis="x" ariaLabel="Workspace OAuth2 applications table">
+            <ScrollableRegion
+              ref={tableScrollRef}
+              axis="x"
+              ariaLabel="Workspace OAuth2 applications table"
+            >
               <table className="w-full border-collapse text-left">
                 <thead>
                   <tr className="border-b border-slate-200 bg-slate-50/70 text-[11px] font-semibold tracking-wider text-slate-500 uppercase">
@@ -569,12 +589,16 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
                         <td className="py-3.5 pr-3 pl-5 whitespace-nowrap">
                           <div className="font-semibold text-slate-900">{app.name}</div>
                           {app.description && (
-                            <div
-                              title={app.description}
-                              className="max-w-[200px] truncate text-[11px] text-slate-500"
+                            <DetailPopover
+                              heading="Description"
+                              content={app.description}
+                              ariaLabel={`Full description for ${app.name}`}
+                              scrollContainerRef={tableScrollRef}
+                              resetKey={tablePopoverResetKey}
+                              triggerClassName="block max-w-[200px] truncate text-left text-[11px] text-slate-500 hover:text-slate-800 underline decoration-dotted decoration-slate-400 underline-offset-2 cursor-pointer"
                             >
                               {app.description}
-                            </div>
+                            </DetailPopover>
                           )}
                         </td>
                         <td className="px-3 py-3.5 font-mono whitespace-nowrap text-slate-700">
@@ -588,9 +612,16 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
                         </td>
                         <td className="px-3 py-3.5 whitespace-nowrap text-slate-600">
                           {app.last_used_at ? (
-                            <span title={formatTimestamp(app.last_used_at)}>
+                            <DetailPopover
+                              heading="Last used"
+                              content={formatTimestamp(app.last_used_at)}
+                              ariaLabel={`Exact last used timestamp for ${app.name}`}
+                              scrollContainerRef={tableScrollRef}
+                              resetKey={tablePopoverResetKey}
+                              triggerClassName="inline-flex items-center rounded-xs text-slate-600 hover:text-slate-900 underline decoration-dotted decoration-slate-400 underline-offset-2 cursor-pointer"
+                            >
                               {formatRelativeTime(app.last_used_at)}
-                            </span>
+                            </DetailPopover>
                           ) : (
                             'Never'
                           )}

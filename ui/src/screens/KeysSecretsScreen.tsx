@@ -951,12 +951,17 @@ export function KeysSecretsScreen({
                             </td>
                             <td className="px-3 py-3 whitespace-nowrap">
                               <div className="inline-flex items-center gap-1.5">
-                                <code
-                                  className="font-mono text-[11px] text-slate-700"
-                                  title={secret.id}
+                                <DetailPopover
+                                  heading="Secret ID"
+                                  content={secret.id}
+                                  ariaLabel={`Secret ID for ${secret.name}`}
+                                  contentMonospace
+                                  scrollContainerRef={tableScrollRef}
+                                  resetKey={tablePopoverResetKey}
+                                  triggerClassName="inline-flex items-center rounded-xs font-mono text-[11px] text-slate-700 hover:text-slate-900 underline decoration-dotted decoration-slate-400 underline-offset-2 cursor-pointer"
                                 >
-                                  {truncateSecretId(secret.id)}
-                                </code>
+                                  <code className="font-mono">{truncateSecretId(secret.id)}</code>
+                                </DetailPopover>
                                 <button
                                   type="button"
                                   onClick={() => void handleCopySecretId(secret)}
