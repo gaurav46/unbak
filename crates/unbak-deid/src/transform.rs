@@ -4521,7 +4521,7 @@ mod tests {
         let ids: Vec<String> = (0..rows).map(|i| format!("PAT-{i:04}")).collect();
         // Rows 0 and 5 are VIP (2 sparse rows).
         let tags: Vec<&str> = (0..rows)
-            .map(|i| if i % 5 == 0 { "VIP" } else { "STD" })
+            .map(|i| if i.is_multiple_of(5) { "VIP" } else { "STD" })
             .collect();
         let admits: Vec<i32> = (0..rows)
             .map(|i| 19_500 + i32::try_from(i).expect("i32"))
@@ -6041,7 +6041,7 @@ mod tests {
                 LogicalType::Utf8,
                 false,
             ));
-            let rule = if idx % 5 == 0 {
+            let rule = if idx.is_multiple_of(5) {
                 ColumnRule::Redact {
                     mask_char: '*',
                     keep_last: 2,
@@ -6132,12 +6132,12 @@ mod tests {
                 .as_any()
                 .downcast_ref::<StringArray>()
                 .expect("utf8");
-            let expected_r0 = if idx % 5 == 0 {
+            let expected_r0 = if idx.is_multiple_of(5) {
                 format!("**_{idx:02}")
             } else {
                 format!("r0_{idx:02}")
             };
-            let expected_r1 = if idx % 5 == 0 {
+            let expected_r1 = if idx.is_multiple_of(5) {
                 format!("**_{idx:02}")
             } else {
                 format!("r1_{idx:02}")
@@ -6922,7 +6922,7 @@ mod tests {
         // Mix of buckets 0..5 plus NULL predicates every 6th row.
         let buckets: Vec<Option<i64>> = (0..rows)
             .map(|i| {
-                if i % 6 == 0 {
+                if i.is_multiple_of(6) {
                     None
                 } else {
                     Some(i64::try_from(i % 6).expect("i64"))
@@ -6931,7 +6931,7 @@ mod tests {
             .collect();
         let vals: Vec<Option<String>> = (0..rows)
             .map(|i| {
-                if i % 7 == 0 {
+                if i.is_multiple_of(7) {
                     None
                 } else {
                     Some(format!("VAL-{i:04}-XYZ"))
@@ -6940,7 +6940,7 @@ mod tests {
             .collect();
         let dates: Vec<Option<i32>> = (0..rows)
             .map(|i| {
-                if i % 9 == 0 {
+                if i.is_multiple_of(9) {
                     None
                 } else {
                     Some(19_000 + i32::try_from(i).expect("i32"))
@@ -9989,9 +9989,9 @@ email_domain: None,
             let mut bonuses = Vec::with_capacity(n);
             for i in 0..n {
                 emp_ids.push(offset + i as i64);
-                let is_eng = i % 2 == 0;
+                let is_eng = i.is_multiple_of(2);
                 depts.push(if is_eng { "Engineering" } else { "Support" });
-                if i % 25 == 0 {
+                if i.is_multiple_of(25) {
                     salaries.push(None);
                     bonuses.push(None);
                 } else {
@@ -10048,8 +10048,8 @@ email_domain: None,
         let mut eng_s = Vec::new();
         let mut eng_b = Vec::new();
         let mut sup_s = Vec::new();
-        for i in 0..400 {
-            if i % 25 == 0 {
+        for i in 0..400usize {
+            if i.is_multiple_of(25) {
                 assert!(s1.is_null(i));
                 assert!(b_out.is_null(i));
                 continue;
@@ -10061,7 +10061,7 @@ email_domain: None,
             let bv = b_out.value(i) as f64 / 100.0;
             assert!((30_000.0..=300_000.0).contains(&sv));
             assert!((0.0..=80_000.0).contains(&bv));
-            if i % 2 == 0 {
+            if i.is_multiple_of(2) {
                 eng_s.push(sv);
                 eng_b.push(bv);
             } else {

@@ -11640,7 +11640,7 @@ impl InMemoryStore {
         let mut target_pv = None;
 
         for i in 0..num_pipelines {
-            let env = if i % 2 == 0 {
+            let env = if i.is_multiple_of(2) {
                 PolicyEnvironment::ProdAnalytics
             } else {
                 PolicyEnvironment::LowerEnv
@@ -38175,7 +38175,7 @@ mod tests {
                 .await
                 .expect("lease")
                 .expect("partition");
-            let edges_for_partition = if idx % 2 == 0 {
+            let edges_for_partition = if idx.is_multiple_of(2) {
                 reverse_edges.clone()
             } else {
                 forward_edges.clone()
@@ -40978,7 +40978,7 @@ mod tests {
             for idx in 0..7u32 {
                 let run_id = Uuid::new_v4();
                 let ts = base_ts + SignedDuration::from_secs(i64::from(idx));
-                let pipe_id = if idx % 3 == 0 {
+                let pipe_id = if idx.is_multiple_of(3) {
                     other_pipeline_id
                 } else {
                     pipeline.id
@@ -43236,7 +43236,7 @@ mod tests {
             } else {
                 0.50 + ((i % 50) as f64) * 0.01
             };
-            let suggested_label = if i % 3 == 0 {
+            let suggested_label = if i.is_multiple_of(3) {
                 ClassificationLabel::PhiDirect
             } else if i % 3 == 1 {
                 ClassificationLabel::Pii
@@ -43469,12 +43469,12 @@ mod tests {
             } else {
                 "dbo.beta".to_owned()
             };
-            let suggested_label = if i % 2 == 0 {
+            let suggested_label = if i.is_multiple_of(2) {
                 ClassificationLabel::Pii
             } else {
                 ClassificationLabel::Confidential
             };
-            let score = if i % 4 == 0 { 0.90 } else { 0.60 };
+            let score = if i.is_multiple_of(4) { 0.90 } else { 0.60 };
             store
                 .register_classification_suggestion(NewClassificationSuggestion {
                     snapshot_id: snap.id,
@@ -51891,7 +51891,7 @@ mod tests {
             let entries: Vec<PushPartitionLogItem> = (0..MAX_RUN_LOG_BATCH_ENTRIES)
                 .map(|i| PushPartitionLogItem {
                     timestamp: Some(t0),
-                    level: if i % 50 == 0 {
+                    level: if i.is_multiple_of(50) {
                         RunLogLevel::Warn
                     } else {
                         RunLogLevel::Info
@@ -56685,7 +56685,7 @@ mod tests {
         {
             let mut guard = store.write().expect("write 500 changes");
             for i in 0..500u128 {
-                let is_breaking = i % 2 == 0;
+                let is_breaking = i.is_multiple_of(2);
                 let severity = if is_breaking {
                     SchemaChangeSeverity::Breaking
                 } else {
@@ -56693,7 +56693,7 @@ mod tests {
                 };
                 // Half target tables near the end of the 500-table policy (worst case for linear scan),
                 // half target unreferenced tables.
-                let (tbl, col, affected) = if i % 4 == 0 {
+                let (tbl, col, affected) = if i.is_multiple_of(4) {
                     (
                         format!("tbl_{:04}", 400 + (i % 100)),
                         Some("col_09"),
@@ -60938,7 +60938,7 @@ mod tests {
             let mut cols = Vec::with_capacity(COLS_PER_TABLE);
             for c in 0..COLS_PER_TABLE {
                 let col_id = Uuid::new_v4();
-                if t % 10 == 0 && c % 10 == 0 {
+                if t.is_multiple_of(10) && c.is_multiple_of(10) {
                     classified_col_ids.push(col_id);
                 }
                 cols.push((col_id, format!("col_{c:02}"), None));
@@ -62972,7 +62972,7 @@ mod tests {
                 let mut by_run = BTreeSet::new();
 
                 for table_idx in 0..num_tables {
-                    let schema = if table_idx % 2 == 0 {
+                    let schema = if table_idx.is_multiple_of(2) {
                         "dbo"
                     } else {
                         "analytics"
@@ -76235,7 +76235,7 @@ mod tests {
                 };
                 // Even runs have 3 distinct tables (3 export rows each); odd runs have 0 completed
                 // partitions (1 fallback export row each). Total = 4*3 + 4*1 = 16 rows.
-                if i % 2 == 0 {
+                if i.is_multiple_of(2) {
                     let mut rollup = RunTableUsageRollup::default();
                     rollup.record("analytics", "events", 10, 10, 100);
                     rollup.record("dbo", "accounts", 20, 20, 200);

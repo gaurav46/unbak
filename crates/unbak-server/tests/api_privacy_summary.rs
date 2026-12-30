@@ -1259,13 +1259,13 @@ async fn list_classifications_http_pagination_clamping_and_filters() {
             .register_classification_suggestion(NewClassificationSuggestion {
                 snapshot_id: snapshot.id,
                 column_id: col.id,
-                table_ref: if i % 2 == 0 {
+                table_ref: if i.is_multiple_of(2) {
                     "dbo.patients".to_owned()
                 } else {
                     "dbo.claims".to_owned()
                 },
                 column_name: col.name.clone(),
-                suggested_label: if i % 2 == 0 {
+                suggested_label: if i.is_multiple_of(2) {
                     ClassificationLabel::PhiDirect
                 } else {
                     ClassificationLabel::Pii

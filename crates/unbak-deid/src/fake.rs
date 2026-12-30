@@ -337,7 +337,7 @@ fn luhn_check_digit(digits: &[u8]) -> u8 {
         let mut val = u32::from(d);
         // Walking right-to-left from the payload digit immediately preceding the check digit,
         // even reverse indices (0, 2, 4, ...) are doubled.
-        if rev_idx % 2 == 0 {
+        if rev_idx.is_multiple_of(2) {
             val *= 2;
             if val > 9 {
                 val -= 9;
