@@ -758,4 +758,55 @@ test.describe('multi-device responsiveness (iPhone, iPad, Mac, Apple TV / 4K)', 
       ).toBeGreaterThanOrEqual(prev.y + prev.height - 1);
     }
   });
+
+  test('320x568 reflow on /system?tab=settings: sr-only labels stay contained without document overflow', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 320, height: 568 });
+    await page.goto('/');
+
+    await page.getByLabel('Username').fill('casey.admin');
+    await page.getByLabel('Password').fill(PASSWORD);
+    await page.getByRole('button', { name: /^sign in$/i }).click();
+    await expect(page.getByRole('region', { name: /signed-in user/i })).toContainText(
+      'casey.admin',
+    );
+
+    await navigateToPrimaryScreen(page, /system status/i, true);
+    await expect(page.getByRole('heading', { name: 'System Status', level: 1 })).toBeVisible();
+
+    const settingsTab = page.getByTestId('system-tab-settings');
+    await expect(settingsTab).toBeVisible();
+    await settingsTab.click();
+    await expect(page).toHaveURL(/\/system\?tab=settings/);
+
+    const tableRegion = page.getByRole('region', { name: 'Runtime environment settings table' });
+    await expect(tableRegion).toBeVisible();
+    await page.waitForLoadState('networkidle');
+
+    await assertNoHorizontalOverflow(page, '320x568 /system?tab=settings');
+
+    const scrollMetrics = await page.evaluate(() => {
+      window.scrollTo(400, 0);
+      return {
+        scrollWidth: document.documentElement.scrollWidth,
+        scrollX: window.scrollX,
+      };
+    });
+    expect(scrollMetrics.scrollWidth).toBeLessThanOrEqual(320);
+    expect(scrollMetrics.scrollX).toBe(0);
+
+    const regionMetrics = await tableRegion.evaluate((el) => ({
+      scrollWidth: el.scrollWidth,
+      clientWidth: el.clientWidth,
+    }));
+    expect(
+      regionMetrics.scrollWidth,
+      `Expected table region to scroll internally (${regionMetrics.scrollWidth}px vs ${regionMetrics.clientWidth}px)`,
+    ).toBeGreaterThan(regionMetrics.clientWidth);
+
+    const restartLabels = tableRegion.locator('.sr-only', { hasText: 'Restart required' });
+    expect(await restartLabels.count()).toBeGreaterThan(0);
+    await expect(restartLabels.first()).toHaveText('Restart required');
+  });
 });
