@@ -160,14 +160,14 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
   const [hasSignedOutOrSwitched, setHasSignedOutOrSwitched] = useState<boolean>(false);
   const [expiredSession, setExpiredSession] = useState<{
     userId: string;
-    screen: ScreenId;
+    route: AppRoute;
   } | null>(null);
   if (trackedUserId !== nextUserId) {
     const leavingSignedInSession = trackedUserId !== null;
     setTrackedUserId(nextUserId);
     if (leavingSignedInSession && nextUserId === null && sessionEndKind === 'involuntary') {
       setHasSignedOutOrSwitched(false);
-      setExpiredSession({ userId: trackedUserId, screen: activeScreen });
+      setExpiredSession({ userId: trackedUserId, route: activeRoute });
       setPublicRoute(null);
       setPreservePublicRouteOnSignOut(false);
     } else if (leavingSignedInSession) {
@@ -369,8 +369,8 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
       >
         <Suspense fallback={<ScreenLoadingFallback />}>
           <LoginScreen
-            preservedScreen={
-              sessionEndKind === 'involuntary' ? (expiredSession?.screen ?? null) : null
+            preservedRoute={
+              sessionEndKind === 'involuntary' ? (expiredSession?.route ?? null) : null
             }
             focusHeadingOnMount={focusSignInHeading}
           />
