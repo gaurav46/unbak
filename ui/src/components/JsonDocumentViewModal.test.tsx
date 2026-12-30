@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import type { JsonColumnSchema, PathRuleParam } from '../api/types';
 import { JsonDocumentViewModal } from './JsonDocumentViewModal';
@@ -212,7 +212,26 @@ describe('JsonDocumentViewModal', () => {
     renderModal({ pathRules: sixtyFourRules });
     const dialog = screen.getByRole('dialog');
 
-    expect(within(dialog).getByTestId('doc-view-add-manual-rule')).toBeDisabled();
+    const manualBtn = within(dialog).getByTestId('doc-view-add-manual-rule');
+    expect(manualBtn).not.toBeDisabled();
+    expect(manualBtn).toHaveAttribute('aria-disabled', 'true');
+    const describedById = manualBtn.getAttribute('aria-describedby');
+    expect(describedById).toBeTruthy();
+    expect(document.getElementById(describedById!)).toHaveTextContent(
+      /maximum of 64 jsonpath rules reached/i,
+    );
+
+    // Focus opens the dismissible reason tooltip; Escape closes it; click is blocked.
+    act(() => {
+      manualBtn.focus();
+    });
+    expect(manualBtn).toHaveFocus();
+    expect(screen.getByRole('tooltip')).toHaveTextContent(/maximum of 64 jsonpath rules reached/i);
+    fireEvent.keyDown(manualBtn, { key: 'Escape' });
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+
+    fireEvent.click(manualBtn);
+    expect(within(dialog).getByTestId('doc-view-apply-button')).toHaveTextContent('Apply 64 rules');
     expect(within(dialog).getByTestId('inspector-max-rules-warning')).toBeInTheDocument();
 
     const hybridTab = within(dialog).getByTestId('doc-view-tab-hybrid');
@@ -230,5 +249,60 @@ describe('JsonDocumentViewModal', () => {
     fireEvent.keyDown(singleTab, { key: 'ArrowLeft' });
     expect(hybridTab).toHaveAttribute('aria-selected', 'true');
     expect(tabPanel.getAttribute('aria-labelledby')).toBe(hybridTab.id);
+  });
+
+  it('avoids dangling htmlFor labels when inspecting read-only paths', () => {
+    renderModal();
+    const dialog = screen.getByRole('dialog');
+
+    fireEvent.click(within(dialog).getByTestId('doc-tree-node-$.visit.department'));
+    expect(within(dialog).getByTestId('inspector-jsonpath')).toHaveTextContent(
+      '$.visit.department',
+    );
+    for (const label of Array.from(dialog.querySelectorAll('label[for]'))) {
+      const targetId = label.getAttribute('for');
+      expect(targetId).toBeTruthy();
+      expect(document.getElementById(targetId!)).not.toBeNull();
+    }
+  });
+
+  it('shows inline JSONPath validation errors and exposes Apply disabledReason on invalid manual paths', () => {
+    const { onApplyRules } = renderModal({ jsonSchema: null, pathRules: [] });
+    const dialog = screen.getByRole('dialog');
+
+    // Add a manual rule and enter an invalid JSONPath missing the leading $.
+    fireEvent.click(within(dialog).getByTestId('doc-view-add-manual-rule'));
+    const pathInput = within(dialog).getByLabelText('JSONPath');
+    fireEvent.change(pathInput, { target: { value: 'patient.ssn' } });
+
+    expect(pathInput).toHaveAttribute('aria-invalid', 'true');
+    const pathDescribedBy = pathInput.getAttribute('aria-describedby');
+    expect(pathDescribedBy).toBeTruthy();
+    const errorEl = document.getElementById(pathDescribedBy!);
+    expect(errorEl).toHaveAttribute('aria-live', 'polite');
+    expect(errorEl).toHaveTextContent(/jsonpath must start with \$/i);
+    expect(errorEl).toHaveTextContent(/\$\.patient\.ssn/);
+
+    // Apply button is soft-disabled with a focusable, Escape-dismissible reason tooltip.
+    const applyBtn = within(dialog).getByTestId('doc-view-apply-button');
+    expect(applyBtn).not.toBeDisabled();
+    expect(applyBtn).toHaveAttribute('aria-disabled', 'true');
+    act(() => {
+      applyBtn.focus();
+    });
+    expect(applyBtn).toHaveFocus();
+    expect(screen.getByRole('tooltip')).toHaveTextContent(/every path starts with \$/i);
+    fireEvent.keyDown(applyBtn, { key: 'Escape' });
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+
+    fireEvent.click(applyBtn);
+    expect(onApplyRules).not.toHaveBeenCalled();
+
+    // Fixing the JSONPath clears the error and re-enables Apply.
+    fireEvent.change(pathInput, { target: { value: '$.patient.notes' } });
+    expect(pathInput).not.toHaveAttribute('aria-invalid');
+    expect(applyBtn).not.toHaveAttribute('aria-disabled');
+    fireEvent.click(applyBtn);
+    expect(onApplyRules).toHaveBeenCalledTimes(1);
   });
 });
