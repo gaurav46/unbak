@@ -1460,9 +1460,10 @@ export function TransformPresetsScreen({
 
               {/* Policy Usage Audit */}
               <div className="p-5 space-y-5">
-                {selectedUsageDetailQuery.isLoading ? (
-                  <LoadingStatus>Loading policy usage audit…</LoadingStatus>
-                ) : selectedUsageDetailQuery.isError ? (
+                <LoadingStatus active={selectedUsageDetailQuery.isLoading}>
+                  Loading policy usage audit…
+                </LoadingStatus>
+                {selectedUsageDetailQuery.isLoading ? null : selectedUsageDetailQuery.isError ? (
                   <QueryErrorBanner
                     tone="warning"
                     compact
@@ -1984,14 +1985,14 @@ export function TransformPresetsScreen({
               <h3 id={deleteTitleId} className="text-base font-semibold text-slate-900">
                 Delete preset &ldquo;{deleteTarget?.name}&rdquo;?
               </h3>
+              <LoadingStatus active={usageQuery.isLoading} className="mt-2">
+                Loading policy usage audit…
+              </LoadingStatus>
               {usageQuery.isLoading ? (
-                <div className="space-y-2">
-                  <p className="text-sm text-amber-800">
-                    Policy usage is currently unverified while the usage audit is loading. Existing
-                    policy snapshots remain unaffected.
-                  </p>
-                  <LoadingStatus>Loading policy usage audit…</LoadingStatus>
-                </div>
+                <p className="text-sm text-amber-800">
+                  Policy usage is currently unverified while the usage audit is loading. Existing
+                  policy snapshots remain unaffected.
+                </p>
               ) : usageQuery.isError ? (
                 <div className="space-y-2">
                   <p className="text-sm text-amber-800">

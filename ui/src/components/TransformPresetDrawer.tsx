@@ -2193,6 +2193,13 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                 </div>
               </div>
 
+              <LoadingStatus
+                active={!previewError && !previewColumnResult}
+                as="p"
+                className="text-xs text-slate-500"
+              >
+                Loading sample preview…
+              </LoadingStatus>
               {previewError ? (
                 <p role="alert" className="text-xs text-rose-700">
                   {errorMessage(previewError)}
@@ -2595,11 +2602,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                       })()}
                   </div>
                 )
-              ) : (
-                <LoadingStatus as="p" className="text-xs text-slate-500">
-                  Loading sample preview…
-                </LoadingStatus>
-              )}
+              ) : null}
             </div>
           </div>
         )}

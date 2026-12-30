@@ -322,28 +322,28 @@ export function ClearDestinationModal({
                         : 'border-slate-200'
                     }`}
                   >
-                    {isLoadingPolicyTables ? (
-                      <div className="px-3 py-2.5 space-y-1.5">
-                        {initialRequestedTables.length > 0 && (
-                          <p className="text-[11px] text-slate-600">
-                            Requested {initialRequestedTables.length === 1 ? 'table' : 'tables'}:{' '}
-                            <span className="font-mono font-medium text-slate-900">
-                              {initialRequestedTables.join(', ')}
-                            </span>
-                          </p>
-                        )}
-                        <LoadingStatus
-                          as="p"
-                          className="flex items-center gap-1.5 text-xs text-slate-500"
-                        >
-                          <LoaderCircle
-                            className="h-3.5 w-3.5 shrink-0 animate-spin text-slate-500"
-                            aria-hidden="true"
-                          />
-                          <span>Loading policy tables…</span>
-                        </LoadingStatus>
-                      </div>
-                    ) : displayTables.length === 0 ? (
+                    <div className={isLoadingPolicyTables ? 'px-3 py-2.5 space-y-1.5' : undefined}>
+                      {isLoadingPolicyTables && initialRequestedTables.length > 0 && (
+                        <p className="text-[11px] text-slate-600">
+                          Requested {initialRequestedTables.length === 1 ? 'table' : 'tables'}:{' '}
+                          <span className="font-mono font-medium text-slate-900">
+                            {initialRequestedTables.join(', ')}
+                          </span>
+                        </p>
+                      )}
+                      <LoadingStatus
+                        active={isLoadingPolicyTables}
+                        as="p"
+                        className="flex items-center gap-1.5 text-xs text-slate-500"
+                      >
+                        <LoaderCircle
+                          className="h-3.5 w-3.5 shrink-0 animate-spin text-slate-500"
+                          aria-hidden="true"
+                        />
+                        <span>Loading policy tables…</span>
+                      </LoadingStatus>
+                    </div>
+                    {isLoadingPolicyTables ? null : displayTables.length === 0 ? (
                       <p className="px-3 py-2.5 text-xs text-slate-500">
                         No policy tables available for this pipeline.
                       </p>

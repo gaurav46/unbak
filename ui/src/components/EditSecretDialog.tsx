@@ -21,6 +21,7 @@ import {
   TextInput,
   focusFieldById,
 } from './FormControls';
+import { LiveStatusRegion } from './LiveStatusRegion';
 import { ModalDialog } from './ModalDialog';
 import {
   ConnectionCredentialFields,
@@ -422,18 +423,16 @@ export function EditSecretDialog({
       ) : (
         secret && (
           <>
-            {serverChangedSummary && (
-              <div
-                role="status"
-                className="flex items-start gap-2.5 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900"
-              >
-                <Info className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
-                <p>
-                  This secret was updated on the server while you were editing (
-                  {serverChangedSummary}). Your unsaved inputs have been preserved.
-                </p>
-              </div>
-            )}
+            <LiveStatusRegion
+              message={
+                serverChangedSummary
+                  ? `This secret was updated on the server while you were editing (${serverChangedSummary}). Your unsaved inputs have been preserved.`
+                  : null
+              }
+              tone="warning"
+              icon={<Info className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />}
+              className="rounded-lg border-amber-300 px-3 py-3 text-xs font-normal text-amber-900"
+            />
 
             <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600 leading-relaxed">
               {editImpact?.usageSummary ? (

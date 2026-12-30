@@ -325,11 +325,13 @@ export function RunOptionsModal({
                 </option>
               ))}
             </Select>
-            {snapshotsQuery.isLoading && !snapshotsBannerError && (
-              <LoadingStatus as="p" className="text-[11px] text-slate-500">
-                Loading snapshots…
-              </LoadingStatus>
-            )}
+            <LoadingStatus
+              active={snapshotsQuery.isLoading && !snapshotsBannerError}
+              as="p"
+              className="text-[11px] text-slate-500"
+            >
+              Loading snapshots…
+            </LoadingStatus>
             {!snapshotsQuery.isLoading && !snapshotsBannerError && !hasSnapshots && (
               <p className="text-[11px] text-slate-500">
                 No discovered snapshots yet. The run will use the latest available snapshot.
@@ -429,11 +431,13 @@ export function RunOptionsModal({
               </p>
             )}
 
-            {policyVersionQuery.isLoading && !policyBannerError && (
-              <LoadingStatus as="p" className="text-[11px] text-slate-500">
-                Loading policy tables…
-              </LoadingStatus>
-            )}
+            <LoadingStatus
+              active={policyVersionQuery.isLoading && !policyBannerError}
+              as="p"
+              className="text-[11px] text-slate-500"
+            >
+              Loading policy tables…
+            </LoadingStatus>
 
             {Boolean(policyBannerError) &&
               (isLockedToRequestedTables ? (

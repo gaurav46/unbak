@@ -255,6 +255,36 @@ describe('RunTimelinePanel', () => {
     expect(screen.getByTestId('timeline-commit-row')).toHaveTextContent('inferred');
   });
 
+  it('keeps an empty role="status" node mounted for non-historical runs and populates the same node for historical fallback runs', () => {
+    const { rerender } = render(<RunTimelinePanel run={buildFixtureRun()} />);
+
+    const statusNode = screen.getByRole('status');
+    expect(statusNode).toBeEmptyDOMElement();
+    expect(screen.queryByTestId('timeline-historical-notice')).not.toBeInTheDocument();
+
+    const basePart = buildFixtureRun().partitions[0]!;
+    const historical = buildFixtureRun({
+      wave_order: undefined,
+      commit_started_at: undefined,
+      commit_finished_at: undefined,
+      post_job_started_at: undefined,
+      post_job_results: [],
+      partitions: [
+        {
+          ...basePart,
+          wave_index: undefined,
+          attempt_history: undefined,
+        },
+      ],
+    });
+
+    rerender(<RunTimelinePanel run={historical} />);
+
+    expect(screen.getByRole('status')).toBe(statusNode);
+    expect(statusNode).toHaveTextContent(/historical run without recorded wave/i);
+    expect(screen.getByTestId('timeline-historical-notice')).toBeInTheDocument();
+  });
+
   it('collapses tables by default and virtualizes smoothly when run has 500 partitions', () => {
     const manyPartitions: RunPartition[] = Array.from({ length: 500 }, (_, i) => ({
       id: `p-${i}`,

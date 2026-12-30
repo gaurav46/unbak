@@ -789,6 +789,13 @@ export function InviteUserForm({
           fieldErrors.roles ? 'border-rose-600 ring-2 ring-rose-600/20' : 'border-slate-200'
         }`}
       >
+        <LoadingStatus
+          active={!rolesError && rolesLoading}
+          as="p"
+          className="pt-1 text-xs text-slate-600"
+        >
+          Loading roles…
+        </LoadingStatus>
         {rolesError ? (
           <QueryErrorBanner
             error={rolesError}
@@ -800,11 +807,7 @@ export function InviteUserForm({
             className="mt-1"
             testId="invite-user-roles-error-banner"
           />
-        ) : rolesLoading ? (
-          <LoadingStatus as="p" className="pt-1 text-xs text-slate-600">
-            Loading roles…
-          </LoadingStatus>
-        ) : (
+        ) : rolesLoading ? null : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
             {roles.map((role) => {
               const missingPerms = missingGrantablePermissions(

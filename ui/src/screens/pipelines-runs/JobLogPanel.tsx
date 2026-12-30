@@ -722,6 +722,13 @@ export const JobLogPanel = memo(function JobLogPanel({
         </div>
       )}
 
+      <LoadingStatus
+        active={!isDiagnosticExpiredView && logsQuery.isLoading}
+        as="p"
+        className="py-4 text-xs text-slate-500"
+      >
+        Loading job logs…
+      </LoadingStatus>
       {isDiagnosticExpiredView ? (
         <EmptyState
           testId="diagnostic-logs-expired-empty-state"
@@ -735,11 +742,7 @@ export const JobLogPanel = memo(function JobLogPanel({
             variant: 'primary',
           }}
         />
-      ) : logsQuery.isLoading ? (
-        <LoadingStatus as="p" className="py-4 text-xs text-slate-500">
-          Loading job logs…
-        </LoadingStatus>
-      ) : logsQuery.error ? (
+      ) : logsQuery.isLoading ? null : logsQuery.error ? (
         <QueryErrorBanner
           error={logsQuery.error}
           title="Unable to load job logs."

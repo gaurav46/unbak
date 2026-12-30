@@ -1613,6 +1613,20 @@ export function IncrementalTableModeConfig({
         data-testid="watermark-status-strip"
         className="-mx-4 -mb-4 mt-3 px-4 py-3 bg-slate-50 border-t border-slate-200 rounded-b-xl focus-ring-visible"
       >
+        <LoadingStatus active={isPipelinesLoading} className="sr-only">
+          Loading bound pipelines…
+        </LoadingStatus>
+        <LoadingStatus
+          active={
+            !isPipelinesLoading &&
+            !isPipelinesError &&
+            Boolean(activePipeline) &&
+            isWatermarksLoading
+          }
+          className="sr-only"
+        >
+          Loading committed watermark…
+        </LoadingStatus>
         <div className="flex flex-wrap items-center justify-between gap-3">
           {isPipelinesLoading ? (
             <div
@@ -1623,7 +1637,6 @@ export function IncrementalTableModeConfig({
                 <SkeletonBlock className="h-4 w-56 max-w-full" />
                 <SkeletonBlock className="h-4 w-24 shrink-0 hidden sm:block" />
               </div>
-              <LoadingStatus className="sr-only">Loading bound pipelines…</LoadingStatus>
             </div>
           ) : isPipelinesError ? (
             <QueryErrorBanner
@@ -1674,7 +1687,6 @@ export function IncrementalTableModeConfig({
                       <SkeletonBlock className="h-4 w-56 max-w-full" />
                       <SkeletonBlock className="h-4 w-24 shrink-0 hidden sm:block" />
                     </div>
-                    <LoadingStatus className="sr-only">Loading committed watermark…</LoadingStatus>
                   </div>
                 ) : isWatermarksError ? (
                   <QueryErrorBanner

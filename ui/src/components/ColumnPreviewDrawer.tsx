@@ -161,18 +161,17 @@ export function ColumnPreviewDrawer({
         </div>
       }
     >
-      {isLoading && (
-        <LoadingStatus
-          data-testid="column-preview-loading"
-          className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600"
-        >
-          <span
-            className="inline-block h-2 w-2 animate-pulse rounded-full bg-indigo-600"
-            aria-hidden="true"
-          />
-          Updating preview…
-        </LoadingStatus>
-      )}
+      <LoadingStatus
+        active={isLoading}
+        testId="column-preview-loading"
+        className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600"
+      >
+        <span
+          className="inline-block h-2 w-2 animate-pulse rounded-full bg-indigo-600"
+          aria-hidden="true"
+        />
+        Updating preview…
+      </LoadingStatus>
 
       {Boolean(error) && (
         <QueryErrorBanner

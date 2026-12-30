@@ -222,11 +222,10 @@ export function SignupSettingsCard({
         </p>
       </div>
 
-      {signupQuery.isLoading ? (
-        <LoadingStatus as="p" className="text-xs text-slate-600">
-          Loading self-service registration policy…
-        </LoadingStatus>
-      ) : signupQuery.isError ? (
+      <LoadingStatus active={signupQuery.isLoading} as="p" className="text-xs text-slate-600">
+        Loading self-service registration policy…
+      </LoadingStatus>
+      {signupQuery.isLoading ? null : signupQuery.isError ? (
         <QueryErrorBanner
           error={signupQuery.error}
           title="Unable to load self-service registration policy."
