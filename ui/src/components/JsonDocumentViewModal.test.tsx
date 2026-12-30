@@ -574,8 +574,19 @@ describe('JsonDocumentViewModal', () => {
   });
 
   it('does not recompile JSONPath rules or rebuild formatted preview nodes on selection, collapse, search, or filter updates', () => {
-    const compileSpy = vi.spyOn(jsonDocumentPreview, 'compileJsonPathRuleMatcher');
-    const parseSpy = vi.spyOn(jsonDocumentPreview, 'parseJsonPathSegments');
+    const originalCompile = jsonDocumentPreview.compileJsonPathRuleMatcher;
+    const findMatchingRuleSpy = vi.fn();
+    const compileSpy = vi
+      .spyOn(jsonDocumentPreview, 'compileJsonPathRuleMatcher')
+      .mockImplementation((rules) => {
+        const compiled = originalCompile(rules);
+        return {
+          findMatchingRule: (normalizedTargetPath: string) => {
+            findMatchingRuleSpy(normalizedTargetPath);
+            return compiled.findMatchingRule(normalizedTargetPath);
+          },
+        };
+      });
     const previewSpy = vi.spyOn(jsonDocumentPreview, 'evaluateJsonMaskPreview');
     const stringifySpy = vi.spyOn(JSON, 'stringify');
 
@@ -592,18 +603,19 @@ describe('JsonDocumentViewModal', () => {
     const dialog = screen.getByRole('dialog');
 
     expect(compileSpy).toHaveBeenCalledTimes(1);
+    expect(findMatchingRuleSpy).toHaveBeenCalled();
     expect(previewSpy).toHaveBeenCalledTimes(1);
     expect(stringifySpy).toHaveBeenCalled();
 
     compileSpy.mockClear();
-    parseSpy.mockClear();
+    findMatchingRuleSpy.mockClear();
     previewSpy.mockClear();
     stringifySpy.mockClear();
 
     // Selecting a leaf node does not recompile rules or rebuild formatted previews.
     fireEvent.click(within(dialog).getByTestId('doc-tree-node-$.patient.email'));
     expect(compileSpy).not.toHaveBeenCalled();
-    expect(parseSpy).not.toHaveBeenCalled();
+    expect(findMatchingRuleSpy).not.toHaveBeenCalled();
     expect(previewSpy).not.toHaveBeenCalled();
     expect(stringifySpy).not.toHaveBeenCalled();
 
@@ -612,7 +624,7 @@ describe('JsonDocumentViewModal', () => {
     fireEvent.click(patientContainerBtn);
     fireEvent.click(patientContainerBtn);
     expect(compileSpy).not.toHaveBeenCalled();
-    expect(parseSpy).not.toHaveBeenCalled();
+    expect(findMatchingRuleSpy).not.toHaveBeenCalled();
     expect(previewSpy).not.toHaveBeenCalled();
     expect(stringifySpy).not.toHaveBeenCalled();
 
@@ -626,7 +638,7 @@ describe('JsonDocumentViewModal', () => {
       target: { value: '' },
     });
     expect(compileSpy).not.toHaveBeenCalled();
-    expect(parseSpy).not.toHaveBeenCalled();
+    expect(findMatchingRuleSpy).not.toHaveBeenCalled();
     expect(previewSpy).not.toHaveBeenCalled();
     expect(stringifySpy).not.toHaveBeenCalled();
 
@@ -636,6 +648,7 @@ describe('JsonDocumentViewModal', () => {
       target: { value: 'null' },
     });
     expect(compileSpy).toHaveBeenCalledTimes(1);
+    expect(findMatchingRuleSpy).toHaveBeenCalled();
     expect(previewSpy).toHaveBeenCalledTimes(1);
     expect(stringifySpy).toHaveBeenCalled();
   });
