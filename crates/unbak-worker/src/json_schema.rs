@@ -6,7 +6,8 @@
 //! passed through [`SampleMasker`] before leaving the worker so `unbak-server` never receives raw
 //! unmasked PHI, PII, or secrets.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use arrow_array::{Array, LargeStringArray, RecordBatch, StringArray};
 use arrow_schema::DataType;
@@ -36,6 +37,13 @@ const MAX_SAMPLE_ARRAY_ITEMS: usize = 16;
 /// Overhead estimate in bytes for a single [`NodeAccum`] entry in the in-memory `BTreeMap`.
 const NODE_ACCUM_BASE_BYTES: usize = 128;
 
+/// Maximum number of raw object keys cached per column for key sanitization.
+const MAX_KEY_SANITIZATION_CACHE_ENTRIES: usize = MAX_JSON_SCHEMA_PATHS_PER_COLUMN * 4;
+
+/// Per-column cache mapping raw object key to `(sanitized_override, sensitivity_hint)`.
+/// `None` for the first element means the sanitized key equals the raw key.
+type SanitizedKeyCache = HashMap<String, (Option<String>, Option<&'static str>)>;
+
 #[derive(Debug, Default)]
 struct NodeAccum {
     key: String,
@@ -43,6 +51,7 @@ struct NodeAccum {
     depth: u32,
     value_types: BTreeSet<JsonValueKind>,
     present_count: u32,
+    last_seen_row: u32,
     is_leaf: bool,
     masked_samples: Vec<String>,
     sensitivity_hint: Option<String>,
@@ -115,6 +124,7 @@ fn extract_column_json_schema(
     );
 
     let mut nodes: BTreeMap<String, NodeAccum> = BTreeMap::new();
+    let mut key_cache: SanitizedKeyCache = HashMap::new();
     let mut sample_documents: Vec<Value> = Vec::new();
     let mut col_permits: Vec<BudgetPermit> = Vec::new();
     let mut sampled_rows: u32 = 0;
@@ -163,7 +173,7 @@ fn extract_column_json_schema(
                 continue;
             }
 
-            // Account transient serde_json DOM + per-row visited-set allocations in ByteBudget.
+            // Account transient serde_json DOM scratch allocations in ByteBudget.
             let cell_scratch_bytes = trimmed.len().saturating_mul(4).max(256);
             let Ok(Some(_cell_permit)) = budget.try_acquire(cell_scratch_bytes) else {
                 truncated = true;
@@ -180,7 +190,6 @@ fn extract_column_json_schema(
             }
 
             sampled_rows = sampled_rows.saturating_add(1);
-            let mut visited_in_row: BTreeSet<String> = BTreeSet::new();
             let capture_doc =
                 sample_documents.len() < MAX_JSON_SCHEMA_SAMPLE_ROWS && !budget_exhausted;
             let masked_doc = visit_json_value(
@@ -190,21 +199,17 @@ fn extract_column_json_schema(
                 None,
                 None,
                 0,
+                sampled_rows,
                 column_label,
                 masker,
                 budget,
                 &mut col_permits,
                 &mut nodes,
-                &mut visited_in_row,
+                &mut key_cache,
                 &mut truncated,
                 &mut budget_exhausted,
                 capture_doc,
             );
-            for path in visited_in_row {
-                if let Some(acc) = nodes.get_mut(&path) {
-                    acc.present_count = acc.present_count.saturating_add(1);
-                }
-            }
             if capture_doc && let Some(doc) = masked_doc {
                 let doc_bytes = serde_json::to_vec(&doc)
                     .map_or(MAX_JSON_SCHEMA_COLUMN_BYTES, |v| v.len())
@@ -284,12 +289,13 @@ fn visit_json_value(
     key_hint: Option<&str>,
     parent_path: Option<&str>,
     depth: usize,
+    current_row: u32,
     column_label: Option<ClassificationLabel>,
     masker: &SampleMasker,
     budget: &ByteBudget,
     col_permits: &mut Vec<BudgetPermit>,
     nodes: &mut BTreeMap<String, NodeAccum>,
-    visited_in_row: &mut BTreeSet<String>,
+    key_cache: &mut SanitizedKeyCache,
     truncated: &mut bool,
     budget_exhausted: &mut bool,
     capture_doc: bool,
@@ -309,80 +315,87 @@ fn visit_json_value(
         truncate_utf8_bytes(key, MAX_JSON_SCHEMA_LEAF_BYTES)
     };
 
-    let node_exists = nodes.contains_key(path);
-    let can_record_node =
-        node_exists || (nodes.len() < MAX_JSON_SCHEMA_PATHS_PER_COLUMN && !*budget_exhausted);
-    if can_record_node {
-        let mut insert_allowed = node_exists;
-        if !node_exists {
-            let est_bytes = path
-                .len()
-                .saturating_add(bounded_key.len())
-                .saturating_add(parent_path.map_or(0, str::len))
-                .saturating_add(NODE_ACCUM_BASE_BYTES);
-            match budget.try_acquire(est_bytes) {
-                Ok(Some(permit)) => {
-                    col_permits.push(permit);
-                    insert_allowed = true;
-                }
-                Ok(None) | Err(_) => {
-                    *truncated = true;
-                    *budget_exhausted = true;
-                }
-            }
+    if let Some(acc) = nodes.get_mut(path) {
+        update_node_accum(acc, kind, is_primitive_leaf, current_row);
+        if is_primitive_leaf {
+            return visit_primitive_leaf(
+                value,
+                bounded_key,
+                key_hint,
+                column_label,
+                masker,
+                Some(acc),
+                capture_doc,
+            );
         }
-        if insert_allowed {
-            let depth_u32 = u32::try_from(depth).unwrap_or(u32::MAX);
-            let acc = nodes.entry(path.to_owned()).or_insert_with(|| NodeAccum {
-                key: bounded_key.to_owned(),
-                parent_path: parent_path.map(str::to_owned),
-                depth: depth_u32,
-                value_types: BTreeSet::new(),
-                present_count: 0,
-                is_leaf: is_primitive_leaf,
-                masked_samples: Vec::new(),
-                sensitivity_hint: key_hint
-                    .map(str::to_owned)
-                    .or_else(|| key_sensitivity_hint(bounded_key)),
-            });
-            acc.value_types.insert(kind);
-            if is_primitive_leaf {
-                acc.is_leaf = true;
+    } else if nodes.len() < MAX_JSON_SCHEMA_PATHS_PER_COLUMN && !*budget_exhausted {
+        let est_bytes = path
+            .len()
+            .saturating_add(bounded_key.len())
+            .saturating_add(parent_path.map_or(0, str::len))
+            .saturating_add(NODE_ACCUM_BASE_BYTES);
+        match budget.try_acquire(est_bytes) {
+            Ok(Some(permit)) => {
+                col_permits.push(permit);
+                let depth_u32 = u32::try_from(depth).unwrap_or(u32::MAX);
+                let acc = nodes.entry(path.to_owned()).or_insert_with(|| NodeAccum {
+                    key: bounded_key.to_owned(),
+                    parent_path: parent_path.map(str::to_owned),
+                    depth: depth_u32,
+                    value_types: BTreeSet::new(),
+                    present_count: 0,
+                    last_seen_row: 0,
+                    is_leaf: is_primitive_leaf,
+                    masked_samples: Vec::new(),
+                    sensitivity_hint: key_hint
+                        .or_else(|| key_sensitivity_hint(bounded_key))
+                        .map(str::to_owned),
+                });
+                update_node_accum(acc, kind, is_primitive_leaf, current_row);
+                if is_primitive_leaf {
+                    return visit_primitive_leaf(
+                        value,
+                        bounded_key,
+                        key_hint,
+                        column_label,
+                        masker,
+                        Some(acc),
+                        capture_doc,
+                    );
+                }
             }
-            visited_in_row.insert(path.to_owned());
+            Ok(None) | Err(_) => {
+                *truncated = true;
+                *budget_exhausted = true;
+                if is_primitive_leaf {
+                    return visit_primitive_leaf(
+                        value,
+                        bounded_key,
+                        key_hint,
+                        column_label,
+                        masker,
+                        None,
+                        capture_doc,
+                    );
+                }
+            }
         }
     } else {
         *truncated = true;
+        if is_primitive_leaf {
+            return visit_primitive_leaf(
+                value,
+                bounded_key,
+                key_hint,
+                column_label,
+                masker,
+                None,
+                capture_doc,
+            );
+        }
     }
 
     match value {
-        Value::Null => capture_doc.then_some(Value::Null),
-        Value::String(s) => {
-            let masked = mask_json_leaf(s, bounded_key, key_hint, column_label, masker);
-            if let Some(acc) = nodes.get_mut(path) {
-                if acc.sensitivity_hint.is_none() {
-                    acc.sensitivity_hint = masked_pattern_sensitivity_hint(&masked);
-                }
-                push_unique_sample(&mut acc.masked_samples, &masked);
-            }
-            capture_doc.then_some(Value::String(masked))
-        }
-        Value::Number(n) => {
-            let raw = n.to_string();
-            let masked = mask_json_leaf(&raw, bounded_key, key_hint, column_label, masker);
-            if let Some(acc) = nodes.get_mut(path) {
-                push_unique_sample(&mut acc.masked_samples, &masked);
-            }
-            capture_doc.then_some(Value::String(masked))
-        }
-        Value::Bool(b) => {
-            let raw = if *b { "true" } else { "false" };
-            let masked = mask_json_leaf(raw, bounded_key, key_hint, column_label, masker);
-            if let Some(acc) = nodes.get_mut(path) {
-                push_unique_sample(&mut acc.masked_samples, &masked);
-            }
-            capture_doc.then_some(Value::String(masked))
-        }
         Value::Object(map) => {
             if depth >= MAX_JSON_SCHEMA_DEPTH {
                 if !map.is_empty() {
@@ -400,7 +413,7 @@ fn visit_json_value(
                     break;
                 }
                 let (safe_key, child_key_hint) =
-                    sanitize_json_object_key(raw_child_key, column_label, masker);
+                    sanitize_json_object_key_cached(raw_child_key, column_label, masker, key_cache);
                 let child_path = format_child_field_path(path, &safe_key);
                 if child_path.len() > MAX_JSON_SCHEMA_PATH_BYTES {
                     *truncated = true;
@@ -410,21 +423,22 @@ fn visit_json_value(
                     child_val,
                     &child_path,
                     &safe_key,
-                    child_key_hint.as_deref(),
+                    child_key_hint,
                     Some(path),
                     depth.saturating_add(1),
+                    current_row,
                     column_label,
                     masker,
                     budget,
                     col_permits,
                     nodes,
-                    visited_in_row,
+                    key_cache,
                     truncated,
                     budget_exhausted,
                     capture_doc,
                 );
                 if let (Some(out), Some(val)) = (masked_map.as_mut(), masked_child) {
-                    out.insert(safe_key, val);
+                    out.insert(safe_key.into_owned(), val);
                 }
             }
             masked_map.map(Value::Object)
@@ -460,12 +474,13 @@ fn visit_json_value(
                     None,
                     Some(path),
                     depth.saturating_add(1),
+                    current_row,
                     column_label,
                     masker,
                     budget,
                     col_permits,
                     nodes,
-                    visited_in_row,
+                    key_cache,
                     truncated,
                     budget_exhausted,
                     capture_doc,
@@ -476,7 +491,116 @@ fn visit_json_value(
             }
             masked_items.map(Value::Array)
         }
+        Value::Null | Value::String(_) | Value::Number(_) | Value::Bool(_) => None,
     }
+}
+
+fn update_node_accum(
+    acc: &mut NodeAccum,
+    kind: JsonValueKind,
+    is_primitive_leaf: bool,
+    current_row: u32,
+) {
+    acc.value_types.insert(kind);
+    if is_primitive_leaf {
+        acc.is_leaf = true;
+    }
+    if acc.last_seen_row != current_row {
+        acc.last_seen_row = current_row;
+        acc.present_count = acc.present_count.saturating_add(1);
+    }
+}
+
+fn visit_primitive_leaf(
+    value: &Value,
+    bounded_key: &str,
+    key_hint: Option<&str>,
+    column_label: Option<ClassificationLabel>,
+    masker: &SampleMasker,
+    acc: Option<&mut NodeAccum>,
+    capture_doc: bool,
+) -> Option<Value> {
+    match value {
+        Value::Null => capture_doc.then_some(Value::Null),
+        Value::String(s) => {
+            let needs_mask = capture_doc
+                || acc.as_ref().is_some_and(|node| {
+                    node.masked_samples.len() < MAX_JSON_SCHEMA_LEAF_SAMPLES
+                        || node.sensitivity_hint.is_none()
+                });
+            if !needs_mask {
+                return None;
+            }
+            let masked = mask_json_leaf(s, bounded_key, key_hint, column_label, masker);
+            if let Some(node) = acc {
+                if node.sensitivity_hint.is_none() {
+                    node.sensitivity_hint =
+                        masked_pattern_sensitivity_hint(&masked).map(str::to_owned);
+                }
+                push_unique_sample(&mut node.masked_samples, &masked);
+            }
+            capture_doc.then_some(Value::String(masked))
+        }
+        Value::Number(n) => {
+            let needs_mask = capture_doc
+                || acc
+                    .as_ref()
+                    .is_some_and(|node| node.masked_samples.len() < MAX_JSON_SCHEMA_LEAF_SAMPLES);
+            if !needs_mask {
+                return None;
+            }
+            let raw = n.to_string();
+            let masked = mask_json_leaf(&raw, bounded_key, key_hint, column_label, masker);
+            if let Some(node) = acc {
+                push_unique_sample(&mut node.masked_samples, &masked);
+            }
+            capture_doc.then_some(Value::String(masked))
+        }
+        Value::Bool(b) => {
+            let needs_mask = capture_doc
+                || acc
+                    .as_ref()
+                    .is_some_and(|node| node.masked_samples.len() < MAX_JSON_SCHEMA_LEAF_SAMPLES);
+            if !needs_mask {
+                return None;
+            }
+            let raw = if *b { "true" } else { "false" };
+            let masked = mask_json_leaf(raw, bounded_key, key_hint, column_label, masker);
+            if let Some(node) = acc {
+                push_unique_sample(&mut node.masked_samples, &masked);
+            }
+            capture_doc.then_some(Value::String(masked))
+        }
+        Value::Object(_) | Value::Array(_) => None,
+    }
+}
+
+fn sanitize_json_object_key_cached<'a>(
+    raw_key: &'a str,
+    column_label: Option<ClassificationLabel>,
+    masker: &SampleMasker,
+    key_cache: &mut SanitizedKeyCache,
+) -> (Cow<'a, str>, Option<&'static str>) {
+    if let Some((cached_safe, cached_hint)) = key_cache.get(raw_key) {
+        let safe_key = match cached_safe {
+            Some(sanitized) => Cow::Owned(sanitized.clone()),
+            None => Cow::Borrowed(raw_key),
+        };
+        return (safe_key, *cached_hint);
+    }
+
+    let (safe_key, hint) = sanitize_json_object_key(raw_key, column_label, masker);
+    if key_cache.len() < MAX_KEY_SANITIZATION_CACHE_ENTRIES
+        && raw_key.len() <= MAX_JSON_SCHEMA_PATH_BYTES
+    {
+        let cached_safe = if safe_key == raw_key {
+            None
+        } else {
+            Some(safe_key.clone())
+        };
+        key_cache.insert(raw_key.to_owned(), (cached_safe, hint));
+    }
+    (Cow::Owned(safe_key), hint)
 }
 
 fn json_value_kind(value: &Value) -> JsonValueKind {
@@ -494,7 +618,7 @@ fn sanitize_json_object_key(
     raw_key: &str,
     column_label: Option<ClassificationLabel>,
     masker: &SampleMasker,
-) -> (String, Option<String>) {
+) -> (String, Option<&'static str>) {
     let trimmed = raw_key.trim();
     let has_direct_phi_token = |token: &str| {
         is_valid_ssn(token, true)
@@ -513,7 +637,7 @@ fn sanitize_json_object_key(
     let (sanitized, hint) = if is_jwt(trimmed) || is_pem_material(trimmed) {
         (
             masker.mask_value(&Sensitive::new(raw_key), ClassificationLabel::Secret),
-            Some("secret".to_owned()),
+            Some("secret"),
         )
     } else if has_direct_phi_token(trimmed)
         || contains_free_text_phi_token(trimmed, true)
@@ -526,13 +650,13 @@ fn sanitize_json_object_key(
         };
         (
             masker.mask_value(&Sensitive::new(raw_key), label),
-            Some("phi.direct".to_owned()),
+            Some("phi.direct"),
         )
     } else if is_valid_us_zip(trimmed) || looks_like_iso_date_key(trimmed) || split_has_quasi_phi {
         // Redact date/zip-shaped map keys completely so raw identifiers never persist in metadata.
         (
             masker.mask_value(&Sensitive::new(raw_key), ClassificationLabel::Secret),
-            Some("phi.quasi".to_owned()),
+            Some("phi.quasi"),
         )
     } else {
         (raw_key.to_owned(), key_sensitivity_hint(raw_key))
@@ -593,10 +717,8 @@ fn resolve_leaf_mask_label(
     if matches!(column_label, Some(ClassificationLabel::Secret)) {
         return ClassificationLabel::Secret;
     }
-    let resolved_hint = key_hint
-        .map(str::to_owned)
-        .or_else(|| key_sensitivity_hint(key));
-    match resolved_hint.as_deref() {
+    let resolved_hint = key_hint.or_else(|| key_sensitivity_hint(key));
+    match resolved_hint {
         Some("secret") => ClassificationLabel::Secret,
         Some("phi.quasi") if matches!(column_label, None | Some(ClassificationLabel::PhiQuasi)) => {
             ClassificationLabel::PhiQuasi
@@ -605,7 +727,7 @@ fn resolve_leaf_mask_label(
     }
 }
 
-fn key_sensitivity_hint(key: &str) -> Option<String> {
+fn key_sensitivity_hint(key: &str) -> Option<&'static str> {
     let lower = key.to_ascii_lowercase();
     if lower == "$" || lower == "[*]" {
         return None;
@@ -619,7 +741,7 @@ fn key_sensitivity_hint(key: &str) -> Option<String> {
         || lower.contains("private_key")
         || lower.contains("credential")
     {
-        return Some("secret".to_owned());
+        return Some("secret");
     }
     if lower.contains("ssn")
         || lower.contains("social_security")
@@ -641,7 +763,7 @@ fn key_sensitivity_hint(key: &str) -> Option<String> {
         || lower.contains("street")
         || lower.contains("npi")
     {
-        return Some("phi.direct".to_owned());
+        return Some("phi.direct");
     }
     if lower.contains("dob")
         || lower.contains("birth")
@@ -649,21 +771,21 @@ fn key_sensitivity_hint(key: &str) -> Option<String> {
         || lower.contains("postal")
         || lower.contains("date")
     {
-        return Some("phi.quasi".to_owned());
+        return Some("phi.quasi");
     }
     None
 }
 
-fn masked_pattern_sensitivity_hint(masked: &str) -> Option<String> {
+fn masked_pattern_sensitivity_hint(masked: &str) -> Option<&'static str> {
     if masked.starts_with("***-**-")
         || masked.starts_with("***-***-")
         || masked.starts_with("****-****-****-")
         || masked.contains("@***.invalid")
     {
-        return Some("phi.direct".to_owned());
+        return Some("phi.direct");
     }
     if masked.ends_with("-**-**") || (masked.len() == 5 && masked.ends_with("**")) {
-        return Some("phi.quasi".to_owned());
+        return Some("phi.quasi");
     }
     None
 }
@@ -961,5 +1083,195 @@ mod tests {
             "exhausted ByteBudget should skip parsing without allocating outside budget"
         );
         assert_eq!(tiny_budget.stats().in_use, 0);
+    }
+
+    #[test]
+    fn rows_beyond_sample_row_cap_still_update_counts_and_respect_caps() {
+        let schema = Arc::new(Schema::new(vec![Field::new("doc", DataType::Utf8, true)]));
+        let total_rows = MAX_JSON_SCHEMA_SAMPLE_ROWS + 40;
+        let rows: Vec<Option<String>> = (0..total_rows)
+            .map(|i| {
+                Some(format!(
+                    r#"{{"patient":{{"ssn":"900-{:02}-{:04}","age":{},"active":{}}}}}"#,
+                    (i % 89) + 10,
+                    1000 + i,
+                    20 + (i % 60),
+                    i % 2 == 0,
+                ))
+            })
+            .collect();
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(StringArray::from(rows))])
+            .expect("record batch");
+
+        let budget = test_budget();
+        let extracted = extract_table_json_schemas(
+            "clinical.patients",
+            &[col_meta("doc", "jsonb", 0)],
+            &[batch],
+            &BTreeMap::new(),
+            &SampleMasker::new(),
+            &budget,
+            MAX_DISCOVERY_JSON_SCHEMAS_BYTES,
+        );
+        assert_eq!(extracted.len(), 1);
+        let col = &extracted[0];
+        let expected_rows = u32::try_from(total_rows).expect("fits u32");
+        assert_eq!(col.sampled_rows, expected_rows);
+        assert_eq!(col.sample_documents.len(), MAX_JSON_SCHEMA_SAMPLE_ROWS);
+        assert_eq!(budget.stats().in_use, 0, "all permits released");
+
+        let by_path: BTreeMap<&str, &JsonSchemaNodeDto> =
+            col.nodes.iter().map(|n| (n.path.as_str(), n)).collect();
+        for path in ["$.patient.ssn", "$.patient.age", "$.patient.active"] {
+            let node = by_path.get(path).expect("expected node");
+            assert_eq!(node.present_count, expected_rows);
+            assert!((node.frequency - 1.0).abs() < f64::EPSILON);
+            assert!(node.masked_samples.len() <= MAX_JSON_SCHEMA_LEAF_SAMPLES);
+            assert!(!node.masked_samples.is_empty());
+        }
+        assert_eq!(
+            by_path["$.patient.ssn"].sensitivity_hint.as_deref(),
+            Some("phi.direct")
+        );
+
+        let serialized = serde_json::to_string(col).expect("serialize");
+        assert!(
+            !serialized.contains("900-10-1000"),
+            "raw synthetic SSN leaked into metadata"
+        );
+    }
+
+    #[test]
+    fn discovers_late_string_sensitivity_after_sample_caps_are_full() {
+        let schema = Arc::new(Schema::new(vec![Field::new("doc", DataType::Utf8, true)]));
+        let mut rows: Vec<Option<String>> = (0..(MAX_JSON_SCHEMA_SAMPLE_ROWS + 15))
+            .map(|i| Some(format!(r#"{{"note":"neutral-entry-{i}"}}"#)))
+            .collect();
+        // Row beyond MAX_JSON_SCHEMA_SAMPLE_ROWS and MAX_JSON_SCHEMA_LEAF_SAMPLES introduces PHI.
+        rows.push(Some(r#"{"note":"900-12-6789"}"#.to_owned()));
+
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(StringArray::from(rows))])
+            .expect("record batch");
+
+        let budget = test_budget();
+        let extracted = extract_table_json_schemas(
+            "clinical.notes",
+            &[col_meta("doc", "jsonb", 0)],
+            &[batch],
+            &BTreeMap::new(),
+            &SampleMasker::new(),
+            &budget,
+            MAX_DISCOVERY_JSON_SCHEMAS_BYTES,
+        );
+        assert_eq!(extracted.len(), 1);
+        let col = &extracted[0];
+        let note = col
+            .nodes
+            .iter()
+            .find(|n| n.path == "$.note")
+            .expect("note node");
+        assert_eq!(
+            note.sensitivity_hint.as_deref(),
+            Some("phi.direct"),
+            "late PHI value must still populate sensitivity_hint after sample caps fill"
+        );
+        assert_eq!(note.masked_samples.len(), MAX_JSON_SCHEMA_LEAF_SAMPLES);
+        assert_eq!(budget.stats().in_use, 0, "all permits released");
+
+        let serialized = serde_json::to_string(col).expect("serialize");
+        assert!(
+            !serialized.contains("900-12-6789"),
+            "raw synthetic SSN leaked into metadata"
+        );
+    }
+
+    #[test]
+    fn deduplicates_array_element_present_count_per_row_beyond_sample_cap() {
+        let schema = Arc::new(Schema::new(vec![Field::new("doc", DataType::Utf8, true)]));
+        let total_rows = MAX_JSON_SCHEMA_SAMPLE_ROWS + 20;
+        let rows: Vec<Option<String>> = (0..total_rows)
+            .map(|i| {
+                if i % 2 == 0 {
+                    Some(format!(
+                        r#"{{"items":[{{"code":"A{i}"}},{{"code":"B{i}"}},{{"code":"C{i}"}}]}}"#
+                    ))
+                } else {
+                    Some(r#"{"items":[]}"#.to_owned())
+                }
+            })
+            .collect();
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(StringArray::from(rows))])
+            .expect("record batch");
+
+        let budget = test_budget();
+        let extracted = extract_table_json_schemas(
+            "clinical.orders",
+            &[col_meta("doc", "jsonb", 0)],
+            &[batch],
+            &BTreeMap::new(),
+            &SampleMasker::new(),
+            &budget,
+            MAX_DISCOVERY_JSON_SCHEMAS_BYTES,
+        );
+        assert_eq!(extracted.len(), 1);
+        let col = &extracted[0];
+        let by_path: BTreeMap<&str, &JsonSchemaNodeDto> =
+            col.nodes.iter().map(|n| (n.path.as_str(), n)).collect();
+
+        let expected_present = u32::try_from(total_rows / 2).expect("fits u32");
+        let code_node = by_path.get("$.items[*].code").expect("code node");
+        assert_eq!(
+            code_node.present_count, expected_present,
+            "multiple array elements in one row must count once per row"
+        );
+        assert!((code_node.frequency - 0.5).abs() < f64::EPSILON);
+        assert_eq!(budget.stats().in_use, 0, "all permits released");
+    }
+
+    #[test]
+    fn handles_high_cardinality_object_keys_beyond_cache_cap_and_masks_phi_keys() {
+        let schema = Arc::new(Schema::new(vec![Field::new("doc", DataType::Utf8, true)]));
+        // Generate more unique keys than MAX_KEY_SANITIZATION_CACHE_ENTRIES across rows within
+        // MAX_JSON_SCHEMA_SAMPLE_ROWS so capture_doc remains active when PHI keys arrive after
+        // the cache fills.
+        let mut rows: Vec<Option<String>> = Vec::new();
+        let keys_per_row = 32;
+        let filler_rows = (MAX_KEY_SANITIZATION_CACHE_ENTRIES / keys_per_row) + 2;
+        for row_idx in 0..filler_rows {
+            let pairs: Vec<String> = (0..keys_per_row)
+                .map(|k| format!("\"dyn_{row_idx}_{k}\":{k}"))
+                .collect();
+            rows.push(Some(format!("{{{}}}", pairs.join(","))));
+        }
+        rows.push(Some(
+            r#"{"900-48-4312":"val","late@example.org":"val","1984-05-19":"val"}"#.to_owned(),
+        ));
+
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(StringArray::from(rows))])
+            .expect("record batch");
+
+        let budget = test_budget();
+        let extracted = extract_table_json_schemas(
+            "clinical.dynamic_maps",
+            &[col_meta("doc", "jsonb", 0)],
+            &[batch],
+            &BTreeMap::new(),
+            &SampleMasker::new(),
+            &budget,
+            MAX_DISCOVERY_JSON_SCHEMAS_BYTES,
+        );
+        assert_eq!(extracted.len(), 1);
+        let col = &extracted[0];
+        assert!(col.truncated);
+        assert!(col.nodes.len() <= MAX_JSON_SCHEMA_PATHS_PER_COLUMN);
+        assert_eq!(budget.stats().in_use, 0, "all permits released");
+
+        let serialized = serde_json::to_string(col).expect("serialize");
+        for forbidden in ["900-48-4312", "late@example.org", "1984-05-19"] {
+            assert!(
+                !serialized.contains(forbidden),
+                "raw PHI-shaped key leaked after key cache cap was reached"
+            );
+        }
     }
 }
