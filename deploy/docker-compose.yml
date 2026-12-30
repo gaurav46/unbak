@@ -65,6 +65,7 @@ services:
       - ../migrations/0030_diagnostic_run_logs.up.sql:/docker-entrypoint-initdb.d/0030_diagnostic_run_logs.up.sql:ro
       - ../migrations/0031_pipeline_destination_metadata_columns.up.sql:/docker-entrypoint-initdb.d/0031_pipeline_destination_metadata_columns.up.sql:ro
       - ../migrations/0032_external_secret_stores.up.sql:/docker-entrypoint-initdb.d/0032_external_secret_stores.up.sql:ro
+      - ../migrations/0033_scim_provisioning.up.sql:/docker-entrypoint-initdb.d/0033_scim_provisioning.up.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${UNBAK_PG_USER:-unbak_dev} -d ${UNBAK_PG_DB:-unbak}"]
       interval: 5s

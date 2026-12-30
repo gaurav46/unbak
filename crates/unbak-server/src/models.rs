@@ -703,6 +703,31 @@ impl SystemStatusResponse {
     }
 }
 
+/// Provisioning origin of a user account.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProvisioningSource {
+    /// Locally created or invited user account.
+    #[default]
+    Local,
+    /// Just-in-time user provisioned via OIDC sign-in.
+    Oidc,
+    /// Directory-provisioned user managed via SCIM 2.0 (`/scim/v2/Users`).
+    Scim,
+}
+
+impl ProvisioningSource {
+    /// Stable lowercase identifier string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Oidc => "oidc",
+            Self::Scim => "scim",
+        }
+    }
+}
+
 /// Public user profile (never contains password hash or bearer token).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UserProfile {
@@ -728,6 +753,12 @@ pub struct UserProfile {
     /// Count of non-revoked, unexpired active bearer sessions for this user.
     #[serde(default)]
     pub active_sessions: u32,
+    /// Provisioning source (`local`, `oidc`, or `scim`).
+    #[serde(default)]
+    pub provisioning_source: ProvisioningSource,
+    /// Optional SCIM 2.0 `externalId` assigned by the identity provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scim_external_id: Option<String>,
     /// Account creation timestamp.
     pub created_at: Timestamp,
 }
@@ -1517,6 +1548,238 @@ pub struct RevokeApiTokenResponse {
     pub revoked_at: Timestamp,
     /// Updated lifecycle status (`revoked`).
     pub status: ApiTokenStatus,
+}
+
+/// Request body for `POST /api/scim/tokens` to generate a scoped SCIM 2.0 bearer token.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreateScimTokenRequest {
+    /// Human-readable label for the token (e.g. `"IdP Production"` or `"Rotation Token"`).
+    pub name: String,
+}
+
+/// Persisted metadata summary for a SCIM 2.0 bearer token (never contains plaintext or SHA-256 hash).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScimTokenSummary {
+    /// Unique SCIM token identifier.
+    pub id: Uuid,
+    /// Human-readable token label.
+    pub name: String,
+    /// Non-sensitive display prefix (e.g. `scim_live_8f2a...`).
+    pub token_prefix: String,
+    /// Creation timestamp in UTC.
+    pub created_at: Timestamp,
+    /// Last UTC timestamp when this token authenticated a `/scim/v2/*` request (`None` = never used).
+    pub last_used_at: Option<Timestamp>,
+    /// Revocation timestamp in UTC, if revoked.
+    pub revoked_at: Option<Timestamp>,
+    /// Whether the token is currently active (`revoked_at.is_none()`).
+    pub active: bool,
+}
+
+/// One-time response returned by `POST /api/scim/tokens`.
+///
+/// Custom [`fmt::Debug`] redacts `bearer_token` so cleartext secrets cannot reach logs.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreateScimTokenResponse {
+    /// Persisted SCIM token metadata.
+    pub token: ScimTokenSummary,
+    /// Plaintext SCIM bearer token (`scim_live_...`), revealed once at creation time.
+    pub bearer_token: String,
+    /// Token type (`"Bearer"`).
+    pub token_type: String,
+}
+
+impl fmt::Debug for CreateScimTokenResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreateScimTokenResponse")
+            .field("token", &self.token)
+            .field("bearer_token", &"<redacted>")
+            .field("token_type", &self.token_type)
+            .finish()
+    }
+}
+
+/// Summary of a synced SCIM 2.0 group and its mapped unbak RBAC role.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScimGroupSummary {
+    /// Unique SCIM group identifier.
+    pub id: Uuid,
+    /// Identity provider group display name (e.g. `unbak-approvers`).
+    pub display_name: String,
+    /// Optional identity provider `externalId`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
+    /// Current count of member users in this SCIM group.
+    pub member_count: u32,
+    /// Mapped unbak RBAC role slug (or `None` when unmapped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mapped_role: Option<String>,
+    /// Group creation timestamp.
+    pub created_at: Timestamp,
+    /// Last group update timestamp.
+    pub updated_at: Timestamp,
+}
+
+/// Request body for `PUT /api/scim/groups/{id}/mapping`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateScimGroupMappingRequest {
+    /// Target unbak RBAC role slug, or `None` to clear the mapping.
+    #[serde(default)]
+    pub mapped_role: Option<String>,
+}
+
+/// Recent SCIM lifecycle activity entry derived from the tamper-evident audit log.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScimActivityEntry {
+    /// Monotonic audit log sequence number.
+    pub seq: u64,
+    /// UTC timestamp when the SCIM event occurred.
+    pub timestamp: Timestamp,
+    /// Audit action identifier (e.g. `scim.user.deactivated`).
+    pub action: String,
+    /// Human-readable event label (e.g. `"User deactivated"`).
+    pub event_label: String,
+    /// Target user or group identifier/name.
+    pub target: String,
+    /// Concise outcome summary (e.g. `"Account disabled, 2 active sessions revoked"`).
+    pub outcome: String,
+    /// Actor label (SCIM token name/prefix or admin username).
+    pub actor: String,
+}
+
+/// Authenticated SCIM bearer token metadata returned by [`crate::store::MetadataStore::authenticate_scim_token`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScimTokenAuth {
+    /// Unique SCIM token ID.
+    pub token_id: Uuid,
+    /// Human-readable token name.
+    pub token_name: String,
+    /// Non-sensitive token prefix for audit metadata.
+    pub token_prefix: String,
+}
+
+/// Lightweight SCIM group membership reference attached to a SCIM user record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScimGroupRef {
+    /// SCIM group UUID.
+    pub id: Uuid,
+    /// SCIM group display name.
+    pub display_name: String,
+}
+
+/// Lightweight SCIM user reference attached to a SCIM group record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScimGroupMemberRef {
+    /// Member user UUID.
+    pub user_id: Uuid,
+    /// Member login username.
+    pub username: String,
+    /// Member display name.
+    pub display_name: String,
+}
+
+/// Full SCIM user representation stored and returned by store methods.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScimUserRecord {
+    /// Underlying user profile.
+    pub profile: UserProfile,
+    /// SCIM groups this user currently belongs to.
+    pub groups: Vec<ScimGroupRef>,
+}
+
+/// Full SCIM group representation stored and returned by store methods.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScimGroupRecord {
+    /// Unique group UUID.
+    pub id: Uuid,
+    /// Group display name.
+    pub display_name: String,
+    /// Optional IdP `externalId`.
+    pub external_id: Option<String>,
+    /// Mapped unbak RBAC role slug.
+    pub mapped_role: Option<String>,
+    /// Current members of the group.
+    pub members: Vec<ScimGroupMemberRef>,
+    /// Creation timestamp.
+    pub created_at: Timestamp,
+    /// Last modification timestamp.
+    pub updated_at: Timestamp,
+}
+
+/// Input payload for creating a SCIM user via `POST /scim/v2/Users`.
+#[derive(Debug, Clone)]
+pub struct ScimUserCreateInput {
+    /// SCIM `userName` (often an email address).
+    pub username: String,
+    /// Human-readable display name.
+    pub display_name: String,
+    /// Optional contact email.
+    pub email: Option<String>,
+    /// Optional IdP `externalId`.
+    pub external_id: Option<String>,
+    /// Initial active state (defaults to `true`).
+    pub active: bool,
+}
+
+/// Input payload for replacing or patching a SCIM user.
+#[derive(Debug, Clone, Default)]
+pub struct ScimUserPatchInput {
+    /// Updated `userName`, if provided.
+    pub username: Option<String>,
+    /// Updated `displayName`, if provided.
+    pub display_name: Option<String>,
+    /// Updated `email` (`Some(None)` clears email).
+    pub email: Option<Option<String>>,
+    /// Updated `externalId` (`Some(None)` clears externalId).
+    pub external_id: Option<Option<String>>,
+    /// Updated `active` state, if provided.
+    pub active: Option<bool>,
+}
+
+/// Result of a SCIM user update or deactivation, including revoked credential counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScimUserMutationResult {
+    /// Updated SCIM user record.
+    pub user: ScimUserRecord,
+    /// Number of interactive bearer sessions revoked by this mutation.
+    pub revoked_sessions: u32,
+    /// Number of personal API tokens revoked by this mutation.
+    pub revoked_api_tokens: u32,
+}
+
+/// Input payload for creating or replacing a SCIM group.
+#[derive(Debug, Clone)]
+pub struct ScimGroupWriteInput {
+    /// Group display name.
+    pub display_name: String,
+    /// Optional IdP `externalId`.
+    pub external_id: Option<String>,
+    /// Member user UUIDs.
+    pub member_ids: Vec<Uuid>,
+}
+
+/// Input payload for patching a SCIM group via `PATCH /scim/v2/Groups/{id}`.
+#[derive(Debug, Clone, Default)]
+pub struct ScimGroupPatchInput {
+    /// Updated display name, if provided.
+    pub display_name: Option<String>,
+    /// Updated `externalId`, if provided.
+    pub external_id: Option<Option<String>>,
+    /// Full replacement of member IDs, if a `replace` operation targeted `members`.
+    pub replace_members: Option<Vec<Uuid>>,
+    /// Member IDs to add.
+    pub add_members: Vec<Uuid>,
+    /// Member IDs to remove.
+    pub remove_members: Vec<Uuid>,
+}
+
+/// Result of a SCIM group mutation including affected user IDs for live notifications.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScimGroupMutationResult {
+    /// Updated SCIM group record (or final state before deletion).
+    pub group: ScimGroupRecord,
+    /// User IDs whose effective roles were updated by this mutation.
+    pub affected_user_ids: Vec<Uuid>,
 }
 
 /// Request body for `POST /api/auth/change-password` (self-service for any authenticated active user).
@@ -9210,6 +9473,8 @@ mod tests {
                 permission_overrides: vec![],
                 active: true,
                 active_sessions: 1,
+                provisioning_source: ProvisioningSource::Local,
+                scim_external_id: None,
                 created_at: now,
             },
         };

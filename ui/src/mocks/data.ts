@@ -34,10 +34,14 @@ import type {
   PolicyVersion,
   PqcKeySummary,
   PqcPublicKeysResponse,
+  ProvisioningSource,
   RoleRecord,
   Run,
   RunLogEntry,
   SchemaChange,
+  ScimActivityEntry,
+  ScimGroupSummary,
+  ScimTokenSummary,
   SecretRef,
   SinkRecord,
   SourceSnapshot,
@@ -418,11 +422,20 @@ export interface MockUser {
   roles: string[];
   permission_overrides: PermissionOverride[];
   active: boolean;
+  provisioning_source: ProvisioningSource;
+  scim_external_id?: string | null;
   created_at: string;
   password: string;
 }
 
-function seedUser(n: number, username: string, displayName: string, roles: string[]): MockUser {
+function seedUser(
+  n: number,
+  username: string,
+  displayName: string,
+  roles: string[],
+  provisioningSource: ProvisioningSource = 'local',
+  scimExternalId: string | null = null,
+): MockUser {
   return {
     id: mockId(ID.user, n),
     username,
@@ -431,6 +444,8 @@ function seedUser(n: number, username: string, displayName: string, roles: strin
     roles,
     permission_overrides: [],
     active: true,
+    provisioning_source: provisioningSource,
+    scim_external_id: scimExternalId,
     created_at: '2026-11-01T09:00:00Z',
     password: MOCK_PASSWORD,
   };
@@ -440,7 +455,7 @@ export const MOCK_USERS: readonly MockUser[] = [
   seedUser(1, 'pat.viewer', 'Pat Rivera', ['viewer']),
   seedUser(2, 'alex.steward', 'Alex Chen', ['data_steward']),
   seedUser(3, 'morgan.approver', 'Morgan Patel', ['approver']),
-  seedUser(4, 'jordan.approver', 'Jordan Ellis', ['approver']),
+  seedUser(4, 'jordan.approver', 'Jordan Ellis', ['approver'], 'scim', 'idp-usr-004'),
   seedUser(5, 'riley.operator', 'Riley Brooks', ['operator']),
   seedUser(6, 'casey.admin', 'Casey Morales', ['admin']),
 ];
@@ -471,6 +486,8 @@ export function toProfile(u: MockUser, state?: MockState): UserProfile {
     permission_overrides: u.permission_overrides.map((ov) => ({ ...ov })),
     active: u.active,
     active_sessions: activeSessions,
+    provisioning_source: u.provisioning_source,
+    scim_external_id: u.scim_external_id ?? null,
     created_at: u.created_at,
   };
 }
@@ -1212,6 +1229,9 @@ export interface MockState {
   tokens: Map<string, string>;
   sessions: Map<string, MockInteractiveSession>;
   personalTokens: MockPersonalApiToken[];
+  scimTokens: ScimTokenSummary[];
+  scimGroups: ScimGroupSummary[];
+  scimActivity: ScimActivityEntry[];
   pqc: MockPqcKeyRuntime | null;
   pqcInit: Promise<MockPqcKeyRuntime> | null;
   auditEntries: AuditEntry[];
@@ -3400,6 +3420,93 @@ export function createInitialMockState(): MockState {
     tokens: initialTokens,
     sessions: new Map(),
     personalTokens: seededPersonalTokens,
+    scimTokens: [
+      {
+        id: '00000000-0000-4000-8910-000000000001',
+        name: 'IdP Production',
+        token_prefix: 'scim_live_8f2a...',
+        created_at: '2026-12-10T14:20:00Z',
+        last_used_at: '2026-12-30T04:40:00Z',
+        revoked_at: null,
+        active: true,
+      },
+      {
+        id: '00000000-0000-4000-8910-000000000002',
+        name: 'Rotation Token',
+        token_prefix: 'scim_live_c4e9...',
+        created_at: '2026-12-28T09:15:00Z',
+        last_used_at: null,
+        revoked_at: null,
+        active: true,
+      },
+    ],
+    scimGroups: [
+      {
+        id: '00000000-0000-4000-8920-000000000001',
+        display_name: 'unbak-admins',
+        external_id: 'idp-grp-admins',
+        member_count: 1,
+        mapped_role: 'admin',
+        created_at: '2026-12-10T14:25:00Z',
+        updated_at: '2026-12-29T18:00:00Z',
+      },
+      {
+        id: '00000000-0000-4000-8920-000000000002',
+        display_name: 'unbak-approvers',
+        external_id: 'idp-grp-approvers',
+        member_count: 2,
+        mapped_role: 'approver',
+        created_at: '2026-12-10T14:26:00Z',
+        updated_at: '2026-12-30T04:10:00Z',
+      },
+      {
+        id: '00000000-0000-4000-8920-000000000003',
+        display_name: 'unbak-operators',
+        external_id: 'idp-grp-operators',
+        member_count: 1,
+        mapped_role: 'operator',
+        created_at: '2026-12-10T14:27:00Z',
+        updated_at: '2026-12-27T11:30:00Z',
+      },
+      {
+        id: '00000000-0000-4000-8920-000000000004',
+        display_name: 'unbak-viewers',
+        external_id: 'idp-grp-viewers',
+        member_count: 1,
+        mapped_role: null,
+        created_at: '2026-12-12T10:00:00Z',
+        updated_at: '2026-12-20T16:45:00Z',
+      },
+    ],
+    scimActivity: [
+      {
+        seq: 104,
+        timestamp: '2026-12-30T04:40:00Z',
+        action: 'scim.user.deactivated',
+        event_label: 'User deactivated',
+        target: 'sam.contractor@unbak.example.com',
+        outcome: 'Account disabled, 2 active sessions revoked',
+        actor: 'scim:IdP Production',
+      },
+      {
+        seq: 103,
+        timestamp: '2026-12-30T04:10:00Z',
+        action: 'scim.group.member_added',
+        event_label: 'Group member added',
+        target: 'jordan.approver@unbak.example.com',
+        outcome: 'Added to unbak-approvers (role: approver)',
+        actor: 'scim:IdP Production',
+      },
+      {
+        seq: 102,
+        timestamp: '2026-12-29T18:00:00Z',
+        action: 'scim.user.created',
+        event_label: 'User provisioned',
+        target: 'jordan.approver@unbak.example.com',
+        outcome: 'Provisioned via SCIM 2.0',
+        actor: 'scim:IdP Production',
+      },
+    ],
     pqc: null,
     pqcInit: null,
     auditEntries: [],

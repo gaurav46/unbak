@@ -45,11 +45,13 @@ import type {
   CreatePipelineTagRequest,
   CreatePolicyRequest,
   CreateRoleRequest,
+  CreateScimTokenRequest,
   CreateSecretRequest,
   CreateSinkRequest,
   CreateTransformPresetRequest,
   CreateUserInvitationRequest,
   CreateUserRequest,
+  UpdateScimGroupMappingRequest,
   ImportTransformPresetsRequest,
   Pipeline,
   PipelineHealthStatus,
@@ -2559,6 +2561,73 @@ export function useRevokeUserSessions() {
       void queryClient.invalidateQueries({ queryKey: ['users'] });
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
     },
+  });
+}
+
+export function useScimTokens(enabled = true) {
+  return useQuery({
+    queryKey: ['scim', 'tokens'],
+    enabled,
+    queryFn: ({ signal }) => apiCall('get', '/scim/tokens', { signal }),
+  });
+}
+
+export function useCreateScimToken() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: CreateScimTokenRequest) => apiCall('post', '/scim/tokens', { body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['scim', 'tokens'] });
+      void queryClient.invalidateQueries({ queryKey: ['scim', 'activity'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useRevokeScimToken() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (tokenId: string) =>
+      apiCall('delete', '/scim/tokens/{id}', { path: { id: tokenId } }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['scim', 'tokens'] });
+      void queryClient.invalidateQueries({ queryKey: ['scim', 'activity'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useScimGroups(enabled = true) {
+  return useQuery({
+    queryKey: ['scim', 'groups'],
+    enabled,
+    queryFn: ({ signal }) => apiCall('get', '/scim/groups', { signal }),
+  });
+}
+
+export function useUpdateScimGroupMapping() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ groupId, mapped_role }: { groupId: string } & UpdateScimGroupMappingRequest) =>
+      apiCall('put', '/scim/groups/{id}/mapping', {
+        path: { id: groupId },
+        body: { mapped_role },
+      }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['scim', 'groups'] });
+      void queryClient.invalidateQueries({ queryKey: ['scim', 'activity'] });
+      void queryClient.invalidateQueries({ queryKey: ['users'] });
+      void queryClient.invalidateQueries({ queryKey: ['roles'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useScimActivity(limit = 25, enabled = true) {
+  return useQuery({
+    queryKey: ['scim', 'activity', limit],
+    enabled,
+    queryFn: ({ signal }) => apiCall('get', '/scim/activity', { query: { limit }, signal }),
   });
 }
 

@@ -9,6 +9,7 @@ import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
 import type { AccessTab } from '../lib/router';
 import { OidcStatusCard } from './user-management/OidcStatusCard';
 import { RolesTab } from './user-management/RolesTab';
+import { ScimProvisioningTab } from './user-management/ScimProvisioningTab';
 import { UsersTab } from './user-management/UsersTab';
 
 export interface UserManagementScreenProps {
@@ -44,6 +45,7 @@ export function UserManagementScreen({
     const tabs: TabItem<AccessTab>[] = [];
     if (canManageUsers) tabs.push({ id: 'users', label: 'Users' });
     if (canManageRoles) tabs.push({ id: 'roles', label: 'Roles & Permissions' });
+    if (canManageUsers) tabs.push({ id: 'scim', label: 'SCIM Provisioning' });
     return tabs;
   }, [canManageUsers, canManageRoles]);
 
@@ -132,6 +134,9 @@ export function UserManagementScreen({
                       onRequestNavigation={onRequestNavigation}
                     />
                   );
+                }
+                if (tabId === 'scim' && canManageUsers) {
+                  return <ScimProvisioningTab />;
                 }
                 return null;
               }}

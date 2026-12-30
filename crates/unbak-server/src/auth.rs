@@ -746,6 +746,8 @@ mod tests {
             permission_overrides: vec![],
             active: true,
             active_sessions: 0,
+            provisioning_source: crate::models::ProvisioningSource::Local,
+            scim_external_id: None,
             created_at: Timestamp::now(),
         });
         assert_eq!(user.primary_role_label(), "viewer");

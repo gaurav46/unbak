@@ -1026,7 +1026,9 @@ function AuthenticatedWorkspaceContent({
           {activeScreen === 'users' && (
             <UserManagementScreen
               selectedTab={
-                route.params.tab === 'users' || route.params.tab === 'roles'
+                route.params.tab === 'users' ||
+                route.params.tab === 'roles' ||
+                route.params.tab === 'scim'
                   ? route.params.tab
                   : null
               }

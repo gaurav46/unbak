@@ -43,9 +43,9 @@ use crate::models::{
     ConfirmPasswordResetResponse, Connection, ConnectionOverview, CreateApiTokenRequest,
     CreateApiTokenResponse, CreateClassificationRulePackRequest, CreateConnectionRequest,
     CreateNotificationChannelRequest, CreatePipelineRequest, CreatePipelineTagRequest,
-    CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest,
-    CreateSinkRequest, CreateTransformPresetRequest, CreateUserInvitationRequest,
-    DeleteClassificationRulePackResponse, DeleteConnectionResponse,
+    CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateScimTokenRequest,
+    CreateScimTokenResponse, CreateSecretRequest, CreateSinkRequest, CreateTransformPresetRequest,
+    CreateUserInvitationRequest, DeleteClassificationRulePackResponse, DeleteConnectionResponse,
     DeleteNotificationChannelResponse, DeletePipelineResponse, DeletePipelineTagResponse,
     DeleteRoleResponse, DeleteSampleDatasetResponse, DeleteSecretResponse, DeleteSinkResponse,
     DeleteTransformPresetResponse, DeleteUserResponse, DiscoveryJob, DocEntry, DryRunResponse,
@@ -70,20 +70,23 @@ use crate::models::{
     RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogMode,
     RunLogsResponse, RunPartition, RunStatus, RuntimeEnvironmentSettingOverride,
     ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
-    SchemaChangesSummary, SecretRef, SeedSampleDatasetResponse, SetTableWatermarkRequest,
-    SinkPolicyTablesEntry, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
-    SuggestionStatus, TableWatermark, TableWatermarkListResponse, TimeoutWatchdogOutcome,
-    TransformParams, TransformPresetExportBundle, TransformPresetRecord, TransformPresetUsage,
-    UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
-    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
-    UpdatePipelineScheduleRequest, UpdatePipelineTagRequest, UpdatePolicyRequest,
-    UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest,
-    UpdateUserRequest, UpdateWorkspaceSignupSettingsRequest, UpdateWorkspaceSmtpSettingsRequest,
-    UpsertDocRequest, UsageExportResult, UsageSummaryResponse, UserInvitation, UserProfile,
-    ValidateInvitationResponse, ValidatePasswordResetResponse, WebhookCustomHeader,
-    WebhookPayloadProperty, WorkerActivityKind, WorkerFleetSummary, WorkerFleetTransition,
-    WorkerMemoryTelemetry, WorkerStatus, WorkspacePipelineHealthSummaryResponse,
-    WorkspaceSignupSettings, WorkspaceSmtpSettings,
+    SchemaChangesSummary, ScimActivityEntry, ScimGroupMutationResult, ScimGroupPatchInput,
+    ScimGroupRecord, ScimGroupSummary, ScimGroupWriteInput, ScimTokenAuth, ScimTokenSummary,
+    ScimUserCreateInput, ScimUserMutationResult, ScimUserPatchInput, ScimUserRecord, SecretRef,
+    SeedSampleDatasetResponse, SetTableWatermarkRequest, SinkPolicyTablesEntry, SinkRecord,
+    SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TableWatermark,
+    TableWatermarkListResponse, TimeoutWatchdogOutcome, TransformParams,
+    TransformPresetExportBundle, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
+    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
+    UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest,
+    UpdateScimGroupMappingRequest, UpdateSecretRequest, UpdateSinkRequest,
+    UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSignupSettingsRequest,
+    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UsageExportResult, UsageSummaryResponse,
+    UserInvitation, UserProfile, ValidateInvitationResponse, ValidatePasswordResetResponse,
+    WebhookCustomHeader, WebhookPayloadProperty, WorkerActivityKind, WorkerFleetSummary,
+    WorkerFleetTransition, WorkerMemoryTelemetry, WorkerStatus,
+    WorkspacePipelineHealthSummaryResponse, WorkspaceSignupSettings, WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
 
@@ -3921,6 +3924,106 @@ pub trait MetadataStore: Send + Sync {
     /// exception in ADR 0012, audited with `high_risk: true`). Returns [`ServerError::Forbidden`]
     /// if the target holds any permission outside the allowed set.
     async fn delete_user(&self, actor: &AuthUser, user_id: Uuid) -> Result<DeleteUserResponse>;
+
+    /// Create a scoped SCIM 2.0 bearer token (stored as SHA-256 hash), returning plaintext once.
+    async fn create_scim_token(
+        &self,
+        actor: &AuthUser,
+        req: CreateScimTokenRequest,
+    ) -> Result<CreateScimTokenResponse>;
+
+    /// List all SCIM 2.0 bearer tokens (metadata only; never hashes or plaintext).
+    async fn list_scim_tokens(&self) -> Result<Vec<ScimTokenSummary>>;
+
+    /// Revoke a SCIM 2.0 bearer token by ID and record a PQC-signed audit entry.
+    async fn revoke_scim_token(&self, actor: &AuthUser, token_id: Uuid)
+    -> Result<ScimTokenSummary>;
+
+    /// Authenticate a raw SCIM bearer token by SHA-256 hash, updating `last_used_at`.
+    async fn authenticate_scim_token(&self, token_hash: &[u8; 32]) -> Result<ScimTokenAuth>;
+
+    /// List all users for SCIM `/scim/v2/Users` (excluding local service accounts).
+    async fn scim_list_users(&self) -> Result<Vec<ScimUserRecord>>;
+
+    /// Fetch a single user for SCIM `GET /scim/v2/Users/{id}`.
+    async fn scim_get_user(&self, user_id: Uuid) -> Result<ScimUserRecord>;
+
+    /// Provision a new SCIM user via `POST /scim/v2/Users` and record a PQC-signed audit entry.
+    async fn scim_create_user(
+        &self,
+        caller: &ScimTokenAuth,
+        input: ScimUserCreateInput,
+    ) -> Result<ScimUserRecord>;
+
+    /// Replace or patch a SCIM user via `PUT` or `PATCH /scim/v2/Users/{id}`.
+    ///
+    /// Automatically revokes all active sessions and personal API tokens whenever `active`
+    /// transitions to `false`, and rejects service accounts or last-admin deactivation.
+    async fn scim_update_user(
+        &self,
+        caller: &ScimTokenAuth,
+        user_id: Uuid,
+        patch: ScimUserPatchInput,
+        is_replace: bool,
+    ) -> Result<ScimUserMutationResult>;
+
+    /// Deactivate a SCIM user via `DELETE /scim/v2/Users/{id}`, revoking all active sessions
+    /// and personal API tokens and recording a PQC-signed audit entry.
+    async fn scim_deactivate_user(
+        &self,
+        caller: &ScimTokenAuth,
+        user_id: Uuid,
+    ) -> Result<ScimUserMutationResult>;
+
+    /// List all SCIM groups for `/scim/v2/Groups`.
+    async fn scim_list_groups(&self) -> Result<Vec<ScimGroupRecord>>;
+
+    /// List SCIM group summaries for the admin console `GET /api/scim/groups`.
+    async fn list_scim_group_summaries(&self) -> Result<Vec<ScimGroupSummary>>;
+
+    /// Fetch a single SCIM group for `GET /scim/v2/Groups/{id}`.
+    async fn scim_get_group(&self, group_id: Uuid) -> Result<ScimGroupRecord>;
+
+    /// Create a SCIM group via `POST /scim/v2/Groups` and sync member roles immediately.
+    async fn scim_create_group(
+        &self,
+        caller: &ScimTokenAuth,
+        input: ScimGroupWriteInput,
+    ) -> Result<ScimGroupMutationResult>;
+
+    /// Replace a SCIM group via `PUT /scim/v2/Groups/{id}` and sync member roles immediately.
+    async fn scim_replace_group(
+        &self,
+        caller: &ScimTokenAuth,
+        group_id: Uuid,
+        input: ScimGroupWriteInput,
+    ) -> Result<ScimGroupMutationResult>;
+
+    /// Patch a SCIM group via `PATCH /scim/v2/Groups/{id}` and sync member roles immediately.
+    async fn scim_patch_group(
+        &self,
+        caller: &ScimTokenAuth,
+        group_id: Uuid,
+        patch: ScimGroupPatchInput,
+    ) -> Result<ScimGroupMutationResult>;
+
+    /// Delete a SCIM group via `DELETE /scim/v2/Groups/{id}` and recompute former member roles.
+    async fn scim_delete_group(
+        &self,
+        caller: &ScimTokenAuth,
+        group_id: Uuid,
+    ) -> Result<ScimGroupMutationResult>;
+
+    /// Update the unbak RBAC role mapped to a synced SCIM group and immediately sync all members.
+    async fn update_scim_group_mapping(
+        &self,
+        actor: &AuthUser,
+        group_id: Uuid,
+        req: UpdateScimGroupMappingRequest,
+    ) -> Result<(ScimGroupSummary, Vec<Uuid>)>;
+
+    /// List recent SCIM lifecycle activity entries from the tamper-evident audit log.
+    async fn list_scim_activity(&self, limit: usize) -> Result<Vec<ScimActivityEntry>>;
 
     /// List all built-in and custom RBAC roles with assigned permissions and user counts.
     async fn list_roles(&self) -> Result<Vec<RoleRecord>>;

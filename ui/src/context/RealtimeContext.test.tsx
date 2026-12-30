@@ -505,6 +505,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
             permissions: ['catalog:read', 'audit:read'],
             active: true,
             active_sessions: 1,
+            provisioning_source: 'local',
             created_at: viewer.created_at,
           },
         ],
@@ -559,6 +560,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     const downgradedAdmin = {
       ...admin,
       active_sessions: 1,
+      provisioning_source: 'local' as const,
       roles: ['viewer'],
       permissions: ['catalog:read' as const],
     };

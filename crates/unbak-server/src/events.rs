@@ -1901,6 +1901,8 @@ mod tests {
             permission_overrides: vec![],
             active: true,
             active_sessions: 1,
+            provisioning_source: crate::models::ProvisioningSource::Local,
+            scim_external_id: None,
             created_at: Timestamp::now(),
         })
     }

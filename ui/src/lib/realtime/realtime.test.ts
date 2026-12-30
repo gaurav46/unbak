@@ -123,6 +123,7 @@ function makeUser(overrides: Partial<UserProfile> = {}): UserProfile {
     permissions: ['catalog:read'],
     active: true,
     active_sessions: 1,
+    provisioning_source: 'local',
     created_at: '2026-12-01T00:00:00Z',
     ...overrides,
   };
