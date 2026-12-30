@@ -2815,6 +2815,20 @@ where
     }
 }
 
+/// Startup initialization failure returned by [`InMemoryStore::try_from_env`].
+///
+/// Separates KEK provider errors (`UNBAK_KEK_FILE`) from external secret store backend
+/// initialization errors so operators receive accurate remediation context.
+#[derive(Debug, thiserror::Error)]
+pub enum StoreInitError {
+    /// Failed to initialize the metadata store KEK provider from `UNBAK_KEK_FILE`.
+    #[error("failed to initialize metadata store KEK provider from UNBAK_KEK_FILE: {0}")]
+    KekProvider(#[source] KeyError),
+    /// Failed to initialize one or more external secret store backends from environment variables.
+    #[error("failed to initialize external secret store backends from environment: {0}")]
+    ExternalSecretStores(#[source] KeyError),
+}
+
 fn try_default_kek_provider() -> unbak_keys::Result<Arc<dyn KekProvider>> {
     resolve_kek_provider_with(FileKekProvider::from_env)
 }
@@ -10637,19 +10651,22 @@ impl InMemoryStore {
         Ok(())
     }
 
-    /// Create a fresh empty store resolving the ADR 0008 [`KekProvider`] from `UNBAK_KEK_FILE`.
+    /// Create a fresh empty store resolving the ADR 0008 [`KekProvider`] from `UNBAK_KEK_FILE`
+    /// and any explicitly configured external secret store backends from environment variables.
     ///
     /// Falls back to an ephemeral in-memory KEK provider only when `UNBAK_KEK_FILE` is unset or
-    /// empty/whitespace-only. Any other error (such as insecure Unix file permissions, missing
-    /// file, or malformed key material) fails closed.
+    /// empty/whitespace-only. Any other KEK error (such as insecure Unix file permissions, missing
+    /// file, or malformed key material) or invalid external secret store configuration fails
+    /// closed.
     ///
     /// # Errors
-    /// Returns any non-[`KeyError::MissingEnvVar`] error from [`FileKekProvider::from_env`],
-    /// including [`KeyError::InsecurePermissions`], [`KeyError::InvalidKeyFile`],
-    /// [`KeyError::InvalidKekLength`], and [`KeyError::Io`].
-    pub fn try_from_env() -> unbak_keys::Result<Self> {
-        let kek_provider = try_default_kek_provider()?;
-        let external_secret_stores = ExternalSecretStoreRegistry::from_env()?;
+    /// Returns [`StoreInitError::KekProvider`] for any non-[`KeyError::MissingEnvVar`] error from
+    /// [`FileKekProvider::from_env`], or [`StoreInitError::ExternalSecretStores`] if an explicitly
+    /// configured external secret store backend fails initialization.
+    pub fn try_from_env() -> std::result::Result<Self, StoreInitError> {
+        let kek_provider = try_default_kek_provider().map_err(StoreInitError::KekProvider)?;
+        let external_secret_stores = ExternalSecretStoreRegistry::from_env()
+            .map_err(StoreInitError::ExternalSecretStores)?;
         Ok(Self::with_limits_kek_and_external_stores(
             Argon2Limiter::default(),
             MAX_CONCURRENT_AUDIT_VERIFICATIONS,

@@ -116,7 +116,7 @@ impl SecretStorageBackend {
         match self {
             Self::InternalEnvelope => "Configure UNBAK_KEK_FILE for internal envelope storage.",
             Self::AwsSecretsManager => {
-                "Set UNBAK_AWS_SECRETS_REGION (or AWS_REGION) with AWS credentials or EKS workload identity."
+                "Set UNBAK_AWS_SECRETS_REGION (or UNBAK_AWS_SECRETS_ENABLED=true with AWS_REGION) and AWS_ACCESS_KEY_ID plus AWS_SECRET_ACCESS_KEY (with optional AWS_SESSION_TOKEN)."
             }
             Self::GcpSecretManager => {
                 "Set UNBAK_GCP_SECRETS_ENABLED=true (or UNBAK_GCP_SECRETS_TOKEN_FILE / Workload Identity)."
@@ -125,7 +125,7 @@ impl SecretStorageBackend {
                 "Set UNBAK_AZURE_KEYVAULT_VAULT_URL (or UNBAK_AZURE_KEYVAULT_ENABLED=true) with Azure Workload Identity or token file."
             }
             Self::HashiCorpVault => {
-                "Set UNBAK_VAULT_ADDR (or VAULT_ADDR) with UNBAK_VAULT_TOKEN_FILE, VAULT_TOKEN, or UNBAK_VAULT_K8S_ROLE."
+                "Set UNBAK_VAULT_ADDR (or UNBAK_VAULT_ENABLED=true with VAULT_ADDR) with UNBAK_VAULT_TOKEN_FILE, UNBAK_VAULT_TOKEN, VAULT_TOKEN, or UNBAK_VAULT_K8S_ROLE."
             }
         }
     }
@@ -637,7 +637,7 @@ impl AwsSecretsManagerStore {
             .map(String::as_str)
             .ok_or_else(|| KeyError::ExternalAccessDenied {
                 backend: SecretStorageBackend::AwsSecretsManager.as_str(),
-                hint: "AWS_SECRET_ACCESS_KEY is missing; verify IAM credentials or workload identity configuration.".to_owned(),
+                hint: "AWS_SECRET_ACCESS_KEY is missing; set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY (plus optional AWS_SESSION_TOKEN for STS).".to_owned(),
             })?;
         Ok((
             access,
@@ -1516,25 +1516,43 @@ impl HashiCorpVaultStore {
         })
     }
 
-    /// Construct from environment variables (`UNBAK_VAULT_ADDR` or `VAULT_ADDR`).
+    /// Construct from environment variables when `UNBAK_VAULT_ADDR` is set, or when
+    /// `UNBAK_VAULT_ENABLED=true` (or `1`) is set alongside `VAULT_ADDR`.
+    ///
+    /// Ambient `VAULT_ADDR` is ignored unless `UNBAK_VAULT_ENABLED` is explicitly enabled so
+    /// developer workstations and CI hosts exporting `VAULT_ADDR` for unrelated tools do not
+    /// fail startup.
     ///
     /// # Errors
     /// Returns [`KeyError`] if Vault address is configured without valid auth or client init fails.
     pub fn from_env() -> Result<Option<Self>> {
-        let Some(address) = read_env_opt("UNBAK_VAULT_ADDR").or_else(|| read_env_opt("VAULT_ADDR"))
+        Self::from_env_with(read_env_opt)
+    }
+
+    fn from_env_with(get: impl Fn(&str) -> Option<String>) -> Result<Option<Self>> {
+        let explicit_addr = get("UNBAK_VAULT_ADDR");
+        let enabled_flag =
+            get("UNBAK_VAULT_ENABLED").is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
+        let Some((address, addr_env_var)) = explicit_addr
+            .map(|addr| (addr, "UNBAK_VAULT_ADDR"))
+            .or_else(|| {
+                if enabled_flag {
+                    get("VAULT_ADDR").map(|addr| (addr, "VAULT_ADDR"))
+                } else {
+                    None
+                }
+            })
         else {
             return Ok(None);
         };
-        let namespace =
-            read_env_opt("UNBAK_VAULT_NAMESPACE").or_else(|| read_env_opt("VAULT_NAMESPACE"));
-        let kv_version = match read_env_opt("UNBAK_VAULT_KV_VERSION").as_deref() {
+        let namespace = get("UNBAK_VAULT_NAMESPACE").or_else(|| get("VAULT_NAMESPACE"));
+        let kv_version = match get("UNBAK_VAULT_KV_VERSION").as_deref() {
             Some("1") => 1,
             _ => 2,
         };
-        let auth = if let Some(role) = read_env_opt("UNBAK_VAULT_K8S_ROLE") {
-            let mount =
-                read_env_opt("UNBAK_VAULT_K8S_MOUNT").unwrap_or_else(|| "kubernetes".to_owned());
-            let jwt_path = read_env_opt("UNBAK_VAULT_K8S_JWT_PATH").map_or_else(
+        let auth = if let Some(role) = get("UNBAK_VAULT_K8S_ROLE") {
+            let mount = get("UNBAK_VAULT_K8S_MOUNT").unwrap_or_else(|| "kubernetes".to_owned());
+            let jwt_path = get("UNBAK_VAULT_K8S_JWT_PATH").map_or_else(
                 || PathBuf::from("/var/run/secrets/kubernetes.io/serviceaccount/token"),
                 PathBuf::from,
             );
@@ -1543,16 +1561,16 @@ impl HashiCorpVaultStore {
                 role,
                 jwt_path,
             }
-        } else if let Some(token_file) = read_env_opt("UNBAK_VAULT_TOKEN_FILE") {
+        } else if let Some(token_file) = get("UNBAK_VAULT_TOKEN_FILE") {
             HashiCorpVaultAuth::TokenFile(PathBuf::from(token_file))
-        } else if let Some(token) =
-            read_env_opt("UNBAK_VAULT_TOKEN").or_else(|| read_env_opt("VAULT_TOKEN"))
-        {
+        } else if let Some(token) = get("UNBAK_VAULT_TOKEN").or_else(|| get("VAULT_TOKEN")) {
             HashiCorpVaultAuth::Token(Zeroizing::new(token))
         } else {
             return Err(KeyError::ExternalBackendNotConfigured {
                 backend: SecretStorageBackend::HashiCorpVault.as_str(),
-                hint: "UNBAK_VAULT_ADDR is set but no Vault auth is configured; set UNBAK_VAULT_TOKEN_FILE, VAULT_TOKEN, or UNBAK_VAULT_K8S_ROLE.".to_owned(),
+                hint: format!(
+                    "{addr_env_var} is set but no HashiCorp Vault auth is configured; set UNBAK_VAULT_TOKEN_FILE, UNBAK_VAULT_TOKEN, VAULT_TOKEN, or UNBAK_VAULT_K8S_ROLE."
+                ),
             });
         };
 
@@ -2201,5 +2219,118 @@ mod tests {
             .await
             .expect_err("unconfigured backend must error");
         assert!(matches!(err, KeyError::ExternalBackendNotConfigured { .. }));
+
+        let aws_status = statuses
+            .iter()
+            .find(|s| s.backend == SecretStorageBackend::AwsSecretsManager)
+            .expect("aws status");
+        let aws_msg = aws_status.message.as_deref().expect("aws hint");
+        assert!(aws_msg.contains("UNBAK_AWS_SECRETS_REGION"));
+        assert!(aws_msg.contains("UNBAK_AWS_SECRETS_ENABLED=true"));
+        assert!(aws_msg.contains("AWS_REGION"));
+        assert!(aws_msg.contains("AWS_ACCESS_KEY_ID"));
+        assert!(aws_msg.contains("AWS_SECRET_ACCESS_KEY"));
+        assert!(aws_msg.contains("AWS_SESSION_TOKEN"));
+        assert!(!aws_msg.to_ascii_lowercase().contains("workload identity"));
+
+        let vault_status = statuses
+            .iter()
+            .find(|s| s.backend == SecretStorageBackend::HashiCorpVault)
+            .expect("vault status");
+        let vault_msg = vault_status.message.as_deref().expect("vault hint");
+        assert!(vault_msg.contains("UNBAK_VAULT_ADDR"));
+        assert!(vault_msg.contains("UNBAK_VAULT_ENABLED=true"));
+        assert!(vault_msg.contains("VAULT_ADDR"));
+        assert!(vault_msg.contains("UNBAK_VAULT_TOKEN_FILE"));
+        assert!(vault_msg.contains("UNBAK_VAULT_TOKEN"));
+        assert!(vault_msg.contains("VAULT_TOKEN"));
+        assert!(vault_msg.contains("UNBAK_VAULT_K8S_ROLE"));
+    }
+
+    #[test]
+    fn vault_from_env_gates_ambient_vault_addr_behind_opt_in_and_names_activating_var() {
+        let env_from = |pairs: &[(&str, &str)]| {
+            let map: BTreeMap<String, String> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            move |name: &str| map.get(name).cloned()
+        };
+
+        // 1. Ambient VAULT_ADDR alone is ignored without UNBAK_VAULT_ENABLED=true.
+        let ambient_only = HashiCorpVaultStore::from_env_with(env_from(&[(
+            "VAULT_ADDR",
+            "https://vault.example.com:8200",
+        )]))
+        .expect("ambient VAULT_ADDR alone must not error");
+        assert!(ambient_only.is_none());
+
+        // 2. UNBAK_VAULT_ENABLED=false with VAULT_ADDR is also ignored.
+        let disabled = HashiCorpVaultStore::from_env_with(env_from(&[
+            ("VAULT_ADDR", "https://vault.example.com:8200"),
+            ("UNBAK_VAULT_ENABLED", "false"),
+        ]))
+        .expect("disabled UNBAK_VAULT_ENABLED must not error");
+        assert!(disabled.is_none());
+
+        // 3. Explicit UNBAK_VAULT_ADDR without auth fails closed naming UNBAK_VAULT_ADDR and all auth vars.
+        let Err(err) = HashiCorpVaultStore::from_env_with(env_from(&[(
+            "UNBAK_VAULT_ADDR",
+            "https://vault.example.com:8200",
+        )])) else {
+            panic!("UNBAK_VAULT_ADDR without auth must fail");
+        };
+        match err {
+            KeyError::ExternalBackendNotConfigured { backend, hint } => {
+                assert_eq!(backend, "hashicorp_vault");
+                assert!(hint.contains("UNBAK_VAULT_ADDR"));
+                assert!(hint.contains("HashiCorp Vault"));
+                assert!(hint.contains("UNBAK_VAULT_TOKEN_FILE"));
+                assert!(hint.contains("UNBAK_VAULT_TOKEN"));
+                assert!(hint.contains("VAULT_TOKEN"));
+                assert!(hint.contains("UNBAK_VAULT_K8S_ROLE"));
+            }
+            other => panic!("unexpected error variant: {other:?}"),
+        }
+
+        // 4. UNBAK_VAULT_ENABLED=true (case-insensitive or "1") with VAULT_ADDR and no auth fails naming VAULT_ADDR.
+        for enabled_val in ["true", "TRUE", "1"] {
+            let Err(err) = HashiCorpVaultStore::from_env_with(env_from(&[
+                ("UNBAK_VAULT_ENABLED", enabled_val),
+                ("VAULT_ADDR", "https://vault.example.com:8200"),
+            ])) else {
+                panic!("enabled={enabled_val} with VAULT_ADDR and no auth must fail");
+            };
+            match err {
+                KeyError::ExternalBackendNotConfigured { backend, hint } => {
+                    assert_eq!(backend, "hashicorp_vault");
+                    assert!(hint.contains("VAULT_ADDR"));
+                    assert!(!hint.contains("UNBAK_VAULT_ADDR is set"));
+                    assert!(hint.contains("HashiCorp Vault"));
+                    assert!(hint.contains("UNBAK_VAULT_TOKEN_FILE"));
+                    assert!(hint.contains("UNBAK_VAULT_TOKEN"));
+                    assert!(hint.contains("VAULT_TOKEN"));
+                    assert!(hint.contains("UNBAK_VAULT_K8S_ROLE"));
+                }
+                other => panic!("unexpected error variant for {enabled_val}: {other:?}"),
+            }
+        }
+
+        // 5. Explicit UNBAK_VAULT_ADDR with auth succeeds.
+        let explicit_ok = HashiCorpVaultStore::from_env_with(env_from(&[
+            ("UNBAK_VAULT_ADDR", "https://vault.example.com:8200"),
+            ("UNBAK_VAULT_TOKEN", "hvs.synthetic-token"),
+        ]))
+        .expect("explicit UNBAK_VAULT_ADDR with token must succeed");
+        assert!(explicit_ok.is_some());
+
+        // 6. UNBAK_VAULT_ENABLED=true + VAULT_ADDR + VAULT_TOKEN succeeds.
+        let opted_in_ok = HashiCorpVaultStore::from_env_with(env_from(&[
+            ("UNBAK_VAULT_ENABLED", "true"),
+            ("VAULT_ADDR", "https://vault.example.com:8200"),
+            ("VAULT_TOKEN", "hvs.synthetic-token"),
+        ]))
+        .expect("opted-in VAULT_ADDR with token must succeed");
+        assert!(opted_in_ok.is_some());
     }
 }
