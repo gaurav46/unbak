@@ -43,6 +43,7 @@ import type { RealtimeConnectionState } from '../lib/realtime/types';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { useHoverFocusTooltip } from '../lib/useHoverFocusTooltip';
 import { refreshLiveClock, useLiveClock } from '../lib/useLiveClock';
+import { StatusIndicator, type StatusIndicatorTone } from './StatusIndicator';
 import { observeElementRectWithFallback } from '../lib/virtualizer';
 import { LoadingStatus } from './LiveStatusRegion';
 import { OutlinedButton } from './FormControls';
@@ -234,46 +235,40 @@ function formatUpdatedAgo(updatedAtMs: number, nowMs: number): string {
 function getLiveModeMeta(
   connectionState: RealtimeConnectionState,
   hasActiveRun: boolean,
-): { label: string; dotClass: string; pulse: boolean } {
+): { label: string; tone: StatusIndicatorTone } {
   if (connectionState === 'connected') {
     return {
       label: 'Live updates active',
-      dotClass: 'bg-emerald-600',
-      pulse: true,
+      tone: 'live',
     };
   }
   if (connectionState === 'syncing') {
     return {
       label: 'Syncing live updates',
-      dotClass: 'bg-indigo-600',
-      pulse: true,
+      tone: 'active',
     };
   }
   if (connectionState === 'sync_failed') {
     return {
       label: 'Sync incomplete',
-      dotClass: 'bg-amber-500',
-      pulse: false,
+      tone: 'warning',
     };
   }
   if (hasActiveRun) {
     return {
       label: 'Polling active runs',
-      dotClass: 'bg-amber-600',
-      pulse: true,
+      tone: 'warning',
     };
   }
   if (connectionState === 'connecting' || connectionState === 'reconnecting') {
     return {
       label: 'Reconnecting live updates',
-      dotClass: 'bg-amber-500',
-      pulse: false,
+      tone: 'warning',
     };
   }
   return {
     label: 'Live updates offline',
-    dotClass: 'bg-slate-400',
-    pulse: false,
+    tone: 'neutral',
   };
 }
 
@@ -1623,17 +1618,11 @@ export function PipelineSyncStatusPanel({
                 className="flex flex-wrap items-center gap-3"
               >
                 <div className="flex items-center gap-2 text-xs text-slate-600">
-                  <span className="relative flex h-2 w-2 shrink-0" aria-hidden="true">
-                    {liveMode.pulse && (
-                      <span
-                        className={`animate-ping absolute inline-flex h-full w-full rounded-full opacity-60 ${liveMode.dotClass}`}
-                      />
-                    )}
-                    <span
-                      className={`relative inline-flex rounded-full h-2 w-2 ${liveMode.dotClass}`}
-                    />
-                  </span>
-                  <span className="font-medium text-slate-700">{liveMode.label}</span>
+                  <StatusIndicator
+                    tone={liveMode.tone}
+                    label={liveMode.label}
+                    labelClassName="font-medium text-slate-700"
+                  />
                   {activeUpdatedAt > 0 && <UpdatedAgoBadge updatedAtMs={activeUpdatedAt} />}
                 </div>
                 <button

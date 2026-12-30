@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Prune superseded GitHub Actions caches on refs/heads/main.
+"""Prune superseded GitHub Actions caches on refs/heads/main and closed PR refs.
 
-Retention policy (applied exclusively to caches scoped to ``refs/heads/main``):
+Retention policy (applied to caches scoped to ``refs/heads/main``):
 - Keep the newest 2 ``v0-rust-rust-workspace-*`` entries.
 - Keep the newest 2 ``v0-rust-integration-full-*`` entries.
 - Keep the newest 2 ``v0-rust-nightly-benchmarks-*`` entries.
 - Keep the newest 2 ``v0-rust-fuzz-*`` entries.
 - Keep the newest 2 ``codeql-overlay-base-database-*`` entries.
+- Keep the newest 2 ``node-cache-Linux-x64-npm-*`` entries.
 - Keep the latest ``index-ci-containers-builder`` revision (deleting older
   revisions and retired ``index-ci-containers``, ``index-ci-unbak-server``, and
   ``index-ci-unbak-worker`` indexes once the active index exists).
@@ -14,7 +15,15 @@ Retention policy (applied exclusively to caches scoped to ``refs/heads/main``):
   latest successful ``main`` container build; delete older blobs only when the
   active index and a valid build start cutoff exist.
 - Never delete other protected caches (``nightly``, ``playwright``,
-  ``node-cache``, ``unbak-testdata-p0``) or any unmanaged key.
+  ``unbak-testdata-p0``) or any unmanaged key (including other ``node-cache-*``
+  keys) on ``refs/heads/main``.
+
+Closed pull request policy (enabled by default; disable with
+``--no-prune-closed-pr-caches``):
+- Delete every cache entry scoped to ``refs/pull/<number>/merge`` when the
+  GitHub Pull Requests API confirms ``state == "closed"``.
+- Keep caches for open pull requests, pull requests whose state lookup fails,
+  and all other non-target refs.
 """
 
 from __future__ import annotations
@@ -27,7 +36,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -40,6 +49,7 @@ DEFAULT_INTEGRATION_FULL_KEEP = 2
 DEFAULT_NIGHTLY_BENCHMARKS_KEEP = 2
 DEFAULT_FUZZ_KEEP = 2
 DEFAULT_CODEQL_KEEP = 2
+DEFAULT_NPM_KEEP = 2
 API_VERSION = "2022-11-28"
 PER_PAGE = 100
 MAX_CACHE_PAGES = 20
@@ -48,12 +58,14 @@ REQUEST_TIMEOUT_SECONDS = 15
 
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 ISO_FRAC_RE = re.compile(r"(\.\d+)")
+PR_MERGE_REF_RE = re.compile(r"^refs/pull/([1-9]\d*)/merge$")
 
 RUST_WORKSPACE_PREFIX = "v0-rust-rust-workspace-"
 RUST_INTEGRATION_FULL_PREFIX = "v0-rust-integration-full-"
 RUST_NIGHTLY_BENCHMARKS_PREFIX = "v0-rust-nightly-benchmarks-"
 RUST_FUZZ_PREFIX = "v0-rust-fuzz-"
 CODEQL_OVERLAY_PREFIX = "codeql-overlay-base-database-"
+NPM_CACHE_PREFIX = "node-cache-Linux-x64-npm-"
 BUILDKIT_INDEX_KEYS = ("index-ci-containers-builder",)
 BUILDKIT_LEGACY_INDEX_KEYS = (
     "index-ci-containers",
@@ -66,7 +78,6 @@ CONTAINER_JOB_PREFIX = "Containers · build"
 PROTECTED_KEY_TOKENS = (
     "nightly",
     "playwright",
-    "node-cache",
     "unbak-testdata-p0",
 )
 
@@ -121,6 +132,14 @@ def parse_iso_timestamp(value: str) -> datetime:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc)
+
+
+def extract_pr_number(ref: str) -> int | None:
+    """Return the pull request number for ``refs/pull/<number>/merge``, or None."""
+    match = PR_MERGE_REF_RE.match(ref)
+    if match is None:
+        return None
+    return int(match.group(1))
 
 
 def is_protected_cache_key(key: str) -> bool:
@@ -216,6 +235,8 @@ def plan_prune(
     nightly_benchmarks_keep: int = DEFAULT_NIGHTLY_BENCHMARKS_KEEP,
     fuzz_keep: int = DEFAULT_FUZZ_KEEP,
     codeql_keep: int = DEFAULT_CODEQL_KEEP,
+    npm_keep: int = DEFAULT_NPM_KEEP,
+    closed_pr_numbers: Collection[int] = (),
     buildkit_cutoff: datetime | None = None,
 ) -> PrunePlan:
     """Compute which cache entries to keep and which superseded entries to delete."""
@@ -229,14 +250,19 @@ def plan_prune(
         raise ValueError("fuzz_keep must be >= 1")
     if codeql_keep < 1:
         raise ValueError("codeql_keep must be >= 1")
+    if npm_keep < 1:
+        raise ValueError("npm_keep must be >= 1")
 
+    closed_prs = frozenset(closed_pr_numbers)
     plan = PrunePlan()
 
+    closed_pr_entries: list[CacheEntry] = []
     rust_entries: list[CacheEntry] = []
     integration_full_entries: list[CacheEntry] = []
     nightly_benchmarks_entries: list[CacheEntry] = []
     fuzz_entries: list[CacheEntry] = []
     codeql_entries: list[CacheEntry] = []
+    npm_entries: list[CacheEntry] = []
     buildkit_indexes_by_scope: dict[str, list[CacheEntry]] = {
         prefix: [] for prefix in BUILDKIT_INDEX_KEYS
     }
@@ -245,7 +271,11 @@ def plan_prune(
 
     for entry in entries:
         if entry.ref != target_ref:
-            plan.keep.append(entry)
+            pr_number = extract_pr_number(entry.ref)
+            if pr_number is not None and pr_number in closed_prs:
+                closed_pr_entries.append(entry)
+            else:
+                plan.keep.append(entry)
             continue
         if is_protected_cache_key(entry.key):
             plan.keep.append(entry)
@@ -261,6 +291,8 @@ def plan_prune(
             fuzz_entries.append(entry)
         elif entry.key.startswith(CODEQL_OVERLAY_PREFIX):
             codeql_entries.append(entry)
+        elif entry.key.startswith(NPM_CACHE_PREFIX):
+            npm_entries.append(entry)
         elif (scope := buildkit_index_scope(entry.key)) is not None:
             buildkit_indexes_by_scope[scope].append(entry)
         elif is_legacy_buildkit_index_key(entry.key):
@@ -269,6 +301,9 @@ def plan_prune(
             buildkit_blobs.append(entry)
         else:
             plan.keep.append(entry)
+
+    # 0. Delete all caches belonging to verified closed pull requests.
+    plan.delete.extend(_sort_newest_first(closed_pr_entries))
 
     # 1. Keep newest N v0-rust-rust-workspace-* entries.
     sorted_rust = _sort_newest_first(rust_entries)
@@ -295,7 +330,12 @@ def plan_prune(
     plan.keep.extend(sorted_codeql[:codeql_keep])
     plan.delete.extend(sorted_codeql[codeql_keep:])
 
-    # 6. Keep latest revision for the active CI BuildKit index; delete older
+    # 6. Keep newest N node-cache-Linux-x64-npm-* entries.
+    sorted_npm = _sort_newest_first(npm_entries)
+    plan.keep.extend(sorted_npm[:npm_keep])
+    plan.delete.extend(sorted_npm[npm_keep:])
+
+    # 7. Keep latest revision for the active CI BuildKit index; delete older
     #    revisions and retired legacy indexes only after the active index
     #    exists on target_ref.
     missing_scopes: list[str] = []
@@ -318,7 +358,7 @@ def plan_prune(
                 f"Missing active BuildKit index(es) ({missing_list}) on target ref; skipping legacy index and BuildKit blob pruning."
             )
 
-    # 7. Keep buildkit-blob-1-* entries accessed or created at/after the latest
+    # 8. Keep buildkit-blob-1-* entries accessed or created at/after the latest
     #    successful main container build start.
     if buildkit_blobs:
         if not all_active_indexes_present:
@@ -384,23 +424,23 @@ def list_caches(
     repo: str,
     token: str,
     *,
-    ref: str = DEFAULT_REF,
+    ref: str | None = DEFAULT_REF,
     fetcher: JsonFetcher = _default_fetch_json,
     timeout: int = REQUEST_TIMEOUT_SECONDS,
 ) -> list[CacheEntry]:
-    """List all GitHub Actions caches for a given ref across paginated responses."""
+    """List GitHub Actions caches across paginated responses, optionally filtered by ref."""
     base = api_url.rstrip("/")
     raw_caches: list[Mapping[str, Any]] = []
     for page in range(1, MAX_CACHE_PAGES + 1):
-        query = urllib.parse.urlencode(
-            {
-                "ref": ref,
-                "per_page": PER_PAGE,
-                "page": page,
-                "sort": "last_accessed_at",
-                "direction": "desc",
-            }
-        )
+        params: dict[str, Any] = {
+            "per_page": PER_PAGE,
+            "page": page,
+            "sort": "last_accessed_at",
+            "direction": "desc",
+        }
+        if ref is not None:
+            params["ref"] = ref
+        query = urllib.parse.urlencode(params)
         url = f"{base}/repos/{repo}/actions/caches?{query}"
         payload = fetcher(url, token, timeout)
         page_items = payload.get("actions_caches")
@@ -415,6 +455,46 @@ def list_caches(
         if isinstance(total_count, int) and len(raw_caches) >= total_count:
             break
     return parse_cache_entries(raw_caches)
+
+
+def find_closed_pr_numbers(
+    api_url: str,
+    repo: str,
+    token: str,
+    entries: Sequence[CacheEntry],
+    *,
+    target_ref: str = DEFAULT_REF,
+    fetcher: JsonFetcher = _default_fetch_json,
+    timeout: int = REQUEST_TIMEOUT_SECONDS,
+) -> tuple[set[int], list[str]]:
+    """Query pull request state for unique ``refs/pull/<N>/merge`` refs and return closed PR numbers."""
+    pr_numbers = sorted(
+        {
+            pr_number
+            for entry in entries
+            if entry.ref != target_ref and (pr_number := extract_pr_number(entry.ref)) is not None
+        }
+    )
+    base = api_url.rstrip("/")
+    closed_pr_numbers: set[int] = set()
+    warnings: list[str] = []
+    for pr_number in pr_numbers:
+        pr_url = f"{base}/repos/{repo}/pulls/{pr_number}"
+        try:
+            payload = fetcher(pr_url, token, timeout)
+        except urllib.error.HTTPError as exc:
+            warnings.append(
+                f"Failed to resolve state for PR #{pr_number} (HTTP {exc.code}); keeping its caches."
+            )
+            continue
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, ValueError) as exc:
+            warnings.append(
+                f"Failed to resolve state for PR #{pr_number} ({exc}); keeping its caches."
+            )
+            continue
+        if payload.get("state") == "closed":
+            closed_pr_numbers.add(pr_number)
+    return closed_pr_numbers, warnings
 
 
 def find_latest_main_container_build_start(
@@ -494,13 +574,15 @@ def prune_main_caches(
     nightly_benchmarks_keep: int = DEFAULT_NIGHTLY_BENCHMARKS_KEEP,
     fuzz_keep: int = DEFAULT_FUZZ_KEEP,
     codeql_keep: int = DEFAULT_CODEQL_KEEP,
+    npm_keep: int = DEFAULT_NPM_KEEP,
+    prune_closed_pr_caches: bool = True,
     buildkit_cutoff: datetime | None = None,
     dry_run: bool = False,
     fetcher: JsonFetcher = _default_fetch_json,
     deleter: CacheDeleter = _default_delete_request,
     timeout: int = REQUEST_TIMEOUT_SECONDS,
 ) -> tuple[PrunePlan, list[int], list[str], list[str]]:
-    """Query main caches, plan pruning, and execute deletions unless dry_run is True.
+    """Query caches, plan pruning, and execute deletions unless dry_run is True.
 
     Returns ``(plan, deleted_ids, warnings, errors)``.
     """
@@ -512,17 +594,32 @@ def prune_main_caches(
         raise ValueError(f"unsupported API URL scheme: {api_url!r}")
 
     clean_token = token.strip()
+    list_ref = None if prune_closed_pr_caches else ref
     entries = list_caches(
         api_url,
         repo,
         clean_token,
-        ref=ref,
+        ref=list_ref,
         fetcher=fetcher,
         timeout=timeout,
     )
 
     warnings: list[str] = []
     errors: list[str] = []
+
+    closed_pr_numbers: set[int] = set()
+    if prune_closed_pr_caches:
+        closed_pr_numbers, pr_warnings = find_closed_pr_numbers(
+            api_url,
+            repo,
+            clean_token,
+            entries,
+            target_ref=ref,
+            fetcher=fetcher,
+            timeout=timeout,
+        )
+        warnings.extend(pr_warnings)
+
     resolved_cutoff = buildkit_cutoff
     present_scopes = {
         scope
@@ -553,6 +650,8 @@ def prune_main_caches(
         nightly_benchmarks_keep=nightly_benchmarks_keep,
         fuzz_keep=fuzz_keep,
         codeql_keep=codeql_keep,
+        npm_keep=npm_keep,
+        closed_pr_numbers=closed_pr_numbers,
         buildkit_cutoff=resolved_cutoff,
     )
     warnings.extend(plan.skipped_reasons)
@@ -630,6 +729,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=f"Number of newest codeql-overlay-base-database-* caches to retain (default: {DEFAULT_CODEQL_KEEP}).",
     )
     parser.add_argument(
+        "--npm-keep",
+        type=int,
+        default=DEFAULT_NPM_KEEP,
+        help=f"Number of newest {NPM_CACHE_PREFIX}* caches to retain (default: {DEFAULT_NPM_KEEP}).",
+    )
+    parser.add_argument(
+        "--prune-closed-pr-caches",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Delete all caches scoped to verified closed pull request refs (default: enabled).",
+    )
+    parser.add_argument(
         "--buildkit-cutoff",
         default=None,
         help="Optional ISO-8601 UTC timestamp override for retaining buildkit-blob-1-* entries.",
@@ -677,6 +788,8 @@ def main(
             nightly_benchmarks_keep=args.nightly_benchmarks_keep,
             fuzz_keep=args.fuzz_keep,
             codeql_keep=args.codeql_keep,
+            npm_keep=args.npm_keep,
+            prune_closed_pr_caches=args.prune_closed_pr_caches,
             buildkit_cutoff=cutoff,
             dry_run=dry_run,
             fetcher=fetcher,
@@ -700,7 +813,7 @@ def main(
     for entry in plan.delete:
         verb = "would delete" if dry_run else "delete"
         print(
-            f"  - {verb}: id={entry.id} key={entry.key} "
+            f"  - {verb}: id={entry.id} key={entry.key} ref={entry.ref} "
             f"size={_format_mib(entry.size_in_bytes)} "
             f"created={entry.created_at.isoformat()} accessed={entry.last_accessed_at.isoformat()}"
         )

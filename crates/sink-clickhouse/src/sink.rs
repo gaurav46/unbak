@@ -43,7 +43,7 @@ pub const DEFAULT_BATCH_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_TARGET_INSERT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Default HTTP request timeout for ClickHouse operations (60 seconds).
-pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_mins(1);
 
 /// Default `non_replicated_deduplication_window` attached to standalone `MergeTree` stage tables
 /// so retried batches with the same `insert_deduplication_token` are ignored idempotently.

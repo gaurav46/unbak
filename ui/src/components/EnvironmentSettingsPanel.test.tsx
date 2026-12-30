@@ -7,11 +7,15 @@ import { API_BASE } from '../api/client';
 import type { RuntimeEnvironmentSettingEntry } from '../api/types';
 import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
 import { SessionProvider } from '../context/SessionContext';
+import type { WorkspaceDirtyGuard } from '../lib/dirtyGuard';
 import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
-import { EnvironmentSettingsPanel } from './EnvironmentSettingsPanel';
+import {
+  EnvironmentSettingsPanel,
+  type EnvironmentSettingsPanelProps,
+} from './EnvironmentSettingsPanel';
 
-function renderPanel(username = 'casey.admin') {
+function renderPanel(username = 'casey.admin', props?: EnvironmentSettingsPanelProps) {
   const session = issueMockSession(username);
   const queryClient = new QueryClient({
     defaultOptions: {
@@ -25,7 +29,7 @@ function renderPanel(username = 'casey.admin') {
       <SessionProvider initialSession={session}>
         <LiveAnnouncerProvider>
           <main id="main-content" tabIndex={-1}>
-            <EnvironmentSettingsPanel />
+            <EnvironmentSettingsPanel {...props} />
           </main>
         </LiveAnnouncerProvider>
       </SessionProvider>
@@ -497,5 +501,236 @@ describe('EnvironmentSettingsPanel accessibility', () => {
         vi.advanceTimersByTime(300);
       });
     }).not.toThrow();
+  });
+
+  it('hides filter controls and empty-filter table on initial load error, then recovers on retry', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/system/settings`, () =>
+        HttpResponse.json(
+          { error: { code: 'internal', message: 'Control plane unavailable' } },
+          { status: 503 },
+        ),
+      ),
+    );
+
+    renderPanel();
+
+    expect(await screen.findByText('Unable to load runtime environment settings.')).toBeVisible();
+    expect(screen.getByText(/control plane unavailable/i)).toBeVisible();
+    expect(
+      screen.queryByLabelText(/filter settings by key or description/i),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/filter settings by category/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole('switch', { name: /overrides only/i })).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/no runtime settings match your current filters/i),
+    ).not.toBeInTheDocument();
+
+    server.resetHandlers();
+    await user.click(screen.getByRole('button', { name: /retry/i }));
+
+    expect(await screen.findByTestId('setting-row-public_url')).toBeVisible();
+    expect(screen.getByLabelText(/filter settings by key or description/i)).toBeVisible();
+  });
+
+  it('keeps cached rows visible below QueryErrorBanner when a background refresh fails', async () => {
+    const user = userEvent.setup();
+    renderPanel();
+
+    expect(await screen.findByTestId('setting-row-public_url')).toBeVisible();
+
+    server.use(
+      http.get(`${API_BASE}/system/settings`, () =>
+        HttpResponse.json(
+          { error: { code: 'internal', message: 'Temporary refresh outage' } },
+          { status: 503 },
+        ),
+      ),
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Refresh environment settings' }));
+
+    expect(await screen.findByText('Unable to load runtime environment settings.')).toBeVisible();
+    expect(screen.getByTestId('setting-row-public_url')).toBeVisible();
+    expect(screen.getByLabelText(/filter settings by key or description/i)).toBeVisible();
+  });
+
+  it('registers a dirty guard only when draft differs, routes row switches through onRequestNavigation, and disables Save & continue for probe_allow_loopback', async () => {
+    const user = userEvent.setup();
+    let activeGuard: WorkspaceDirtyGuard | null = null;
+    const onRegisterDirtyGuard = vi.fn((guard: WorkspaceDirtyGuard | null) => {
+      activeGuard = guard;
+    });
+    const pendingActions: (() => void)[] = [];
+    const onRequestNavigation = vi.fn((action: () => void) => {
+      if (activeGuard) {
+        pendingActions.push(action);
+        return false;
+      }
+      action();
+      return true;
+    });
+
+    renderPanel('casey.admin', { onRegisterDirtyGuard, onRequestNavigation });
+
+    const publicUrlRow = await screen.findByTestId('setting-row-public_url');
+    const auditRow = screen.getByTestId('setting-row-audit_export_max_bytes');
+    const loopbackRow = screen.getByTestId('setting-row-probe_allow_loopback');
+
+    // Editing without changing value does not register a dirty guard or prompt on row switch.
+    await user.click(within(publicUrlRow).getByRole('button', { name: 'Edit public_url' }));
+    expect(activeGuard).toBeNull();
+
+    await user.click(within(auditRow).getByRole('button', { name: 'Edit audit_export_max_bytes' }));
+    expect(onRequestNavigation).not.toHaveBeenCalled();
+    expect(within(auditRow).getByLabelText('Edit audit_export_max_bytes')).toBeVisible();
+
+    // Changing the draft registers a dirty guard and blocks row-to-row switch via onRequestNavigation.
+    const auditInput = within(auditRow).getByLabelText('Edit audit_export_max_bytes');
+    await user.clear(auditInput);
+    await user.type(auditInput, '20971520');
+
+    expect(activeGuard).not.toBeNull();
+    expect(activeGuard!.title).toBe('Unsaved environment setting changes');
+    expect(activeGuard!.canSave).toBe(true);
+
+    await user.click(within(publicUrlRow).getByRole('button', { name: 'Edit public_url' }));
+    expect(onRequestNavigation).toHaveBeenCalledTimes(1);
+    // Still editing audit_export_max_bytes until user discards or saves.
+    expect(within(auditRow).getByLabelText('Edit audit_export_max_bytes')).toHaveValue(20971520);
+
+    // Discarding clears the draft and lets the queued row switch open public_url.
+    act(() => {
+      activeGuard?.discard();
+      pendingActions.shift()?.();
+    });
+    expect(within(publicUrlRow).getByLabelText('Edit public_url')).toBeVisible();
+    expect(activeGuard).toBeNull();
+
+    // Editing probe_allow_loopback to true disables Save & continue in the dirty guard.
+    await user.click(
+      within(loopbackRow).getByRole('button', { name: 'Edit probe_allow_loopback' }),
+    );
+    await user.selectOptions(
+      within(loopbackRow).getByLabelText('Edit probe_allow_loopback'),
+      'true',
+    );
+
+    expect(activeGuard).not.toBeNull();
+    expect(activeGuard!.canSave).toBe(false);
+    expect(activeGuard!.saveDisabledReason).toMatch(/dev-only security dialog/i);
+    await expect(activeGuard!.save()).rejects.toThrow(/dev-only security dialog/i);
+  });
+
+  it('tracks concurrent row resets independently and disables Edit on resetting rows', async () => {
+    const user = userEvent.setup();
+    const publicUrlOverridden: RuntimeEnvironmentSettingEntry = {
+      key: 'public_url',
+      category: 'network',
+      description: 'Canonical public origin.',
+      value_type: 'string',
+      reload_mode: 'live',
+      dev_only: false,
+      default_value: null,
+      startup_value: null,
+      effective_value: 'https://console.example.com',
+      source: 'override',
+    };
+    const auditOverridden: RuntimeEnvironmentSettingEntry = {
+      key: 'audit_export_max_bytes',
+      category: 'audit',
+      description: 'Maximum audit export size.',
+      value_type: 'integer',
+      unit: 'bytes',
+      reload_mode: 'live',
+      dev_only: false,
+      default_value: 5242880,
+      startup_value: null,
+      effective_value: 10485760,
+      source: 'override',
+    };
+
+    let currentPublicUrl: RuntimeEnvironmentSettingEntry = publicUrlOverridden;
+    let currentAudit: RuntimeEnvironmentSettingEntry = auditOverridden;
+
+    let resolveFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      resolveFirst = resolve;
+    });
+    let resolveSecond!: () => void;
+    const secondGate = new Promise<void>((resolve) => {
+      resolveSecond = resolve;
+    });
+
+    server.use(
+      http.get(`${API_BASE}/system/settings`, () =>
+        HttpResponse.json({ settings: [currentPublicUrl, currentAudit] }),
+      ),
+      http.delete(`${API_BASE}/system/settings/public_url`, async () => {
+        await firstGate;
+        currentPublicUrl = { ...publicUrlOverridden, effective_value: null, source: 'default' };
+        return HttpResponse.json(currentPublicUrl);
+      }),
+      http.delete(`${API_BASE}/system/settings/audit_export_max_bytes`, async () => {
+        await secondGate;
+        currentAudit = { ...auditOverridden, effective_value: 5242880, source: 'default' };
+        return HttpResponse.json(currentAudit);
+      }),
+    );
+
+    renderPanel();
+
+    const publicUrlRow = await screen.findByTestId('setting-row-public_url');
+    const auditRow = screen.getByTestId('setting-row-audit_export_max_bytes');
+
+    // Start resetting both rows concurrently.
+    await user.click(within(publicUrlRow).getByRole('button', { name: 'Reset public_url' }));
+    await user.click(
+      within(auditRow).getByRole('button', { name: 'Reset audit_export_max_bytes' }),
+    );
+
+    await waitFor(() => {
+      expect(
+        within(publicUrlRow).getByRole('button', { name: 'Resetting public_url' }),
+      ).toHaveAttribute('aria-busy', 'true');
+      expect(
+        within(auditRow).getByRole('button', { name: 'Resetting audit_export_max_bytes' }),
+      ).toHaveAttribute('aria-busy', 'true');
+    });
+
+    // Edit buttons on resetting rows are disabled while their reset is in flight.
+    expect(within(publicUrlRow).getByRole('button', { name: 'Edit public_url' })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
+    expect(
+      within(auditRow).getByRole('button', { name: 'Edit audit_export_max_bytes' }),
+    ).toHaveAttribute('aria-disabled', 'true');
+
+    // Resolving row A must NOT clear row B's resetting spinner.
+    resolveFirst();
+    await waitFor(() => {
+      expect(
+        within(publicUrlRow).queryByRole('button', { name: /reset.*public_url/i }),
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      within(auditRow).getByRole('button', { name: 'Resetting audit_export_max_bytes' }),
+    ).toHaveAttribute('aria-busy', 'true');
+    expect(
+      within(auditRow).getByRole('button', { name: 'Edit audit_export_max_bytes' }),
+    ).toHaveAttribute('aria-disabled', 'true');
+
+    // Resolving row B finishes its reset cleanly.
+    resolveSecond();
+    await waitFor(() => {
+      expect(
+        within(auditRow).queryByRole('button', { name: /reset.*audit_export_max_bytes/i }),
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      within(auditRow).getByRole('button', { name: 'Edit audit_export_max_bytes' }),
+    ).not.toHaveAttribute('aria-disabled', 'true');
   });
 });
