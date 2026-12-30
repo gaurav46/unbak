@@ -5392,6 +5392,12 @@ describe('TransformPresetDrawer', () => {
     await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
     const dialog = screen.getByRole('dialog');
 
+    const alert = within(dialog).getByRole('alert');
+    expect(alert).toHaveTextContent('At least one category value is required before saving.');
+    expect(
+      within(alert).queryByRole('button', { name: /load default categories/i }),
+    ).not.toBeInTheDocument();
+
     const loadDefaultsBtn = within(dialog).getByRole('button', {
       name: /load default categories/i,
     });

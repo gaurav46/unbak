@@ -519,6 +519,7 @@ export function CreatePipelineForm({
           <span className="font-medium text-slate-700">Schema-drift gate</span>
           <Select
             value={driftPolicy}
+            aria-describedby="create-pipeline-drift-policy-help"
             onChange={(e) => setDriftPolicy(e.target.value as DriftPolicy | '')}
             className="mt-1 w-full rounded-md px-2 py-1"
           >
@@ -530,7 +531,7 @@ export function CreatePipelineForm({
             ))}
           </Select>
         </label>
-        <p className="mt-1 text-[11px] text-slate-500">
+        <p id="create-pipeline-drift-policy-help" className="mt-1 text-[11px] text-slate-500">
           Controls whether unresolved schema drift warns or blocks future runs.
         </p>
       </div>

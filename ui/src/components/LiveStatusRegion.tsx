@@ -24,7 +24,7 @@ export interface LiveStatusRegionProps {
   variant?: LiveStatusVariant;
   /** Optional custom leading icon, or `null` to omit the icon. Defaults to tone icon for `'banner'`/`'compact'` and none for `'inline'`. */
   icon?: ReactNode | null;
-  /** Optional rich body content rendered below the concise announced message and outside `role="status"`. */
+  /** Optional rich body content rendered below the concise announced message and outside `role="status"`/`role="alert"`. */
   children?: ReactNode;
   /** Optional inline next-step action button rendered beside Dismiss. */
   action?: LiveStatusAction;
@@ -46,9 +46,9 @@ export interface LiveStatusRegionProps {
   className?: string;
   /** Optional `data-testid` applied to the persistent `role="status"` container. */
   testId?: string;
-  /** Optional `data-testid` applied to the outer polite banner wrapper only when visible. */
+  /** Optional `data-testid` applied to the outer banner wrapper only when visible. */
   bannerTestId?: string;
-  /** Optional `data-testid` applied to the `role="alert"` error banner. */
+  /** Optional `data-testid` applied to the `role="alert"` error message node. */
   alertTestId?: string;
   /** Optional ref forwarded to the persistent `role="status"` element for focus handoff. */
   statusRef?: Ref<HTMLDivElement>;
@@ -395,9 +395,7 @@ export function LiveStatusRegion({
 
       {alertMessage && (
         <div
-          id={isError ? id : undefined}
-          role="alert"
-          data-testid={alertTestId}
+          data-testid={bannerTestId}
           className={mergeLiveStatusClasses(
             [
               'w-full',
@@ -419,9 +417,25 @@ export function LiveStatusRegion({
             className,
           )}
         >
-          <div className="flex items-center gap-2.5 min-w-0">
+          <div
+            className={
+              hasRichBody
+                ? 'flex items-start gap-2.5 min-w-0 flex-1'
+                : 'flex items-center gap-2.5 min-w-0'
+            }
+          >
             {icon === null ? null : icon !== undefined ? icon : <ToneIcon tone="error" />}
-            <span className="wrap-break-word">{alertMessage}</span>
+            <div className="min-w-0 flex-1">
+              <div
+                id={isError ? id : undefined}
+                role="alert"
+                data-testid={alertTestId}
+                className="min-w-0 wrap-break-word"
+              >
+                {alertMessage}
+              </div>
+              {children && <div className="mt-1">{children}</div>}
+            </div>
           </div>
           {(action || actionSlot || onDismiss) && (
             <div className="flex flex-wrap items-center gap-2 shrink-0">
