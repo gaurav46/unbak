@@ -1161,35 +1161,78 @@ describe('PolicyColumnGrid FK row heights and formatted inherited action labels'
     const row0 = grid.querySelector('[data-index="0"]') as HTMLElement;
     expect(row0.style.height).toBe('72px');
 
-    // Inherited action pill displays formatted label without font-mono and formatted tooltip.
+    // Inherited action pill displays formatted label without font-mono and exposes details via keyboard DetailPopover.
     const pillLabel = screen.getByText('Character Scramble');
     expect(pillLabel).toBeInTheDocument();
     expect(screen.queryByText('character_scramble')).toBeNull();
-    const pillContainer = pillLabel.parentElement as HTMLElement;
-    expect(pillContainer.className).not.toContain('font-mono');
-    expect(pillContainer).toHaveAttribute(
-      'title',
+    const pillButton = pillLabel.closest('button') as HTMLButtonElement;
+    expect(pillButton).toBeInTheDocument();
+    expect(pillButton.className).not.toContain('font-mono');
+    expect(pillButton).not.toHaveAttribute('title');
+    expect(pillButton).toHaveAccessibleName(
+      'Character Scramble inherited action details for dbo.Orders.customer_id',
+    );
+    pillButton.focus();
+    await user.keyboard('{Enter}');
+    const actionDialog = screen.getByRole('dialog', {
+      name: 'Inherited action details for dbo.Orders.customer_id',
+    });
+    expect(actionDialog).toHaveTextContent(
       'Character Scramble — synced with dbo.Customers.customer_id',
     );
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('dialog', {
+        name: 'Inherited action details for dbo.Orders.customer_id',
+      }),
+    ).toBeNull();
+    expect(pillButton).toHaveFocus();
 
-    // Inherited badge tooltip also uses formatted label.
+    // Inherited badge opens DetailPopover with formatted label via keyboard Space and restores focus on Escape.
     const inheritedBadge = screen.getByTestId('fk-inherited-badge-dbo.Orders-customer_id');
-    expect(inheritedBadge).toHaveAttribute(
-      'title',
+    expect(inheritedBadge.tagName).toBe('BUTTON');
+    expect(inheritedBadge).not.toHaveAttribute('title');
+    expect(inheritedBadge).toHaveAccessibleName(
+      'Inherited from dbo.Customers.customer_id details for dbo.Orders.customer_id',
+    );
+    inheritedBadge.focus();
+    await user.keyboard(' ');
+    const inheritedDialog = screen.getByRole('dialog', {
+      name: 'FK inheritance details for dbo.Orders.customer_id',
+    });
+    expect(inheritedDialog).toHaveTextContent(
       'Inherits Character Scramble from dbo.Customers.customer_id via FK fk_orders_customer',
     );
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('dialog', {
+        name: 'FK inheritance details for dbo.Orders.customer_id',
+      }),
+    ).toBeNull();
+    expect(inheritedBadge).toHaveFocus();
 
-    // Clicking Override switches to overridden badge with formatted tooltip and keeps expanded height.
+    // Clicking Override switches to overridden badge with DetailPopover and keeps expanded height.
     await user.click(
       screen.getByRole('button', {
         name: 'Override inherited FK rule for dbo.Orders.customer_id',
       }),
     );
     const overriddenBadge = screen.getByTestId('fk-overridden-badge-dbo.Orders-customer_id');
-    expect(overriddenBadge).toHaveAttribute(
-      'title',
+    expect(overriddenBadge.tagName).toBe('BUTTON');
+    expect(overriddenBadge).not.toHaveAttribute('title');
+    expect(overriddenBadge).toHaveAccessibleName(
+      'Custom override details for dbo.Orders.customer_id',
+    );
+    overriddenBadge.focus();
+    await user.keyboard('{Enter}');
+    const overriddenDialog = screen.getByRole('dialog', {
+      name: 'Custom override details for dbo.Orders.customer_id',
+    });
+    expect(overriddenDialog).toHaveTextContent(
       'Custom override — breaks inheritance from dbo.Customers.customer_id (Character Scramble)',
     );
+    await user.keyboard('{Escape}');
+    expect(overriddenBadge).toHaveFocus();
     expect((grid.querySelector('[data-index="0"]') as HTMLElement).style.height).toBe('72px');
 
     // Switch to lower-env and select a forbidden action -> row expands to 96px.
@@ -1379,5 +1422,400 @@ describe('PolicyColumnGrid FK row heights and formatted inherited action labels'
     expect(
       screen.queryByRole('button', { name: 'Reset output name for AcctBalAmt' }),
     ).not.toBeInTheDocument();
+  });
+
+  it('exposes Preserved, PK, Virtual FK, FK, FK conflict, DP, inherited key, and Synced from parent PK details via keyboard-accessible DetailPopovers', async () => {
+    const user = userEvent.setup();
+    const rows: PolicyColumnGridRow[] = [
+      {
+        rowKey: 'dbo.Patients::patient_id',
+        tableKey: 'dbo.Patients',
+        name: 'patient_id',
+        ariaLabelName: 'dbo.Patients.patient_id',
+        catalogLabel: 'phi.direct',
+        rule: {
+          column: 'patient_id',
+          action: 'tokenize',
+          classification: 'phi.direct',
+        },
+        tableIncluded: true,
+        tablePreserved: true,
+        selected: false,
+        isPreviewing: false,
+        isConfiguring: false,
+        keyRole: {
+          isPrimaryKey: true,
+          isPhysicalFk: false,
+          isVirtualFk: false,
+        },
+      },
+      {
+        rowKey: 'dbo.Orders::customer_id',
+        tableKey: 'dbo.Orders',
+        name: 'customer_id',
+        ariaLabelName: 'dbo.Orders.customer_id',
+        catalogLabel: 'phi.direct',
+        rule: {
+          column: 'customer_id',
+          action: 'tokenize',
+          classification: 'phi.direct',
+        },
+        tableIncluded: true,
+        selected: false,
+        isPreviewing: false,
+        isConfiguring: false,
+        keyRole: {
+          isPrimaryKey: false,
+          isPhysicalFk: true,
+          isVirtualFk: false,
+          physicalFkTarget: 'dbo.Customers.customer_id',
+        },
+        fkInheritance: {
+          source_schema: 'dbo',
+          source_table: 'Customers',
+          source_table_ref: 'dbo.Customers',
+          source_column: 'customer_id',
+          constraint_name: 'fk_orders_customer',
+          is_virtual: false,
+          inherited_action: 'tokenize',
+          inherited_key_name: 'customer-token-key',
+          status: 'inherited',
+        },
+      },
+      {
+        rowKey: 'dbo.Invoices::account_id',
+        tableKey: 'dbo.Invoices',
+        name: 'account_id',
+        ariaLabelName: 'dbo.Invoices.account_id',
+        catalogLabel: 'phi.direct',
+        rule: {
+          column: 'account_id',
+          action: 'redact',
+          classification: 'phi.direct',
+        },
+        tableIncluded: true,
+        selected: false,
+        isPreviewing: false,
+        isConfiguring: false,
+        keyRole: {
+          isPrimaryKey: false,
+          isPhysicalFk: false,
+          isVirtualFk: true,
+          virtualFkName: 'vfk_invoices_account',
+        },
+        fkInheritance: {
+          source_schema: 'dbo',
+          source_table: 'Accounts',
+          source_table_ref: 'dbo.Accounts',
+          source_column: 'account_id',
+          constraint_name: 'vfk_invoices_account',
+          is_virtual: true,
+          inherited_action: 'redact',
+          inherited_key_name: null,
+          status: 'inherited',
+        },
+      },
+      {
+        rowKey: 'dbo.Events::region_code',
+        tableKey: 'dbo.Events',
+        name: 'region_code',
+        ariaLabelName: 'dbo.Events.region_code',
+        catalogLabel: 'phi.quasi',
+        rule: {
+          column: 'region_code',
+          action: 'categorical',
+          classification: 'phi.quasi',
+          transform_params: {
+            differential_privacy: true,
+            dp_epsilon: 0.5,
+            dp_min_category_count: 20,
+          },
+        },
+        tableIncluded: true,
+        selected: false,
+        isPreviewing: false,
+        isConfiguring: false,
+        fkInheritance: {
+          source_schema: 'dbo',
+          source_table: 'Regions',
+          source_table_ref: 'dbo.Regions',
+          source_column: 'region_code',
+          constraint_name: 'fk_events_region',
+          is_virtual: false,
+          inherited_action: 'tokenize',
+          status: 'conflict',
+          conflict_reason: 'Categorical action conflicts with parent PK Tokenize rule',
+        },
+      },
+    ];
+
+    render(
+      <div>
+        <h2 id="badge-popovers-heading">Column rules</h2>
+        <PolicyColumnGrid
+          scrollContainerTestId="badge-popovers-grid"
+          scrollContainerAriaLabel="Column rules"
+          scrollContainerClassName="h-[480px]"
+          tableAriaLabelledBy="badge-popovers-heading"
+          rowCount={rows.length}
+          getRow={(index) => rows[index]}
+          estimateRowHeight={58}
+          initialRect={{ width: 1200, height: 480 }}
+          allVisibleSelected={false}
+          someVisibleSelected={false}
+          onToggleSelectAllVisible={() => {}}
+          environment="prod-analytics"
+          editable
+          canPreview={false}
+          presetsById={new Map()}
+          tableColumn={{ onSelectTable: () => {} }}
+          keyNameColumn={{ canReadKeys: true, tokenizationKeys: [] }}
+          onToggleSelectRow={() => {}}
+          onSetColumn={() => {}}
+          onPatchColumn={() => {}}
+        />
+      </div>,
+    );
+
+    const cases: Array<{
+      triggerName: string;
+      visiblePrefix: string;
+      dialogName: string;
+      expectedContent: string;
+      openKey: '{Enter}' | ' ';
+      checkMinWidth?: boolean;
+    }> = [
+      {
+        triggerName: 'Preserved details for dbo.Patients.patient_id',
+        visiblePrefix: 'Preserved',
+        dialogName: 'Preserved mode details for dbo.Patients.patient_id',
+        expectedContent:
+          'dbo.Patients is in Preserve destination mode. Saved column rules are read-only until you switch table mode.',
+        openKey: '{Enter}',
+        checkMinWidth: true,
+      },
+      {
+        triggerName: 'PK details for dbo.Patients.patient_id',
+        visiblePrefix: 'PK',
+        dialogName: 'Primary key details for dbo.Patients.patient_id',
+        expectedContent: 'Primary key column',
+        openKey: ' ',
+        checkMinWidth: true,
+      },
+      {
+        triggerName: 'FK details for dbo.Orders.customer_id',
+        visiblePrefix: 'FK',
+        dialogName: 'Foreign key details for dbo.Orders.customer_id',
+        expectedContent: 'Foreign key referencing dbo.Customers.customer_id',
+        openKey: '{Enter}',
+        checkMinWidth: true,
+      },
+      {
+        triggerName: 'customer-token-key inherited key details for dbo.Orders.customer_id',
+        visiblePrefix: 'customer-token-key',
+        dialogName: 'Inherited key details for dbo.Orders.customer_id',
+        expectedContent: 'Inherited key: customer-token-key',
+        openKey: ' ',
+        checkMinWidth: true,
+      },
+      {
+        triggerName: 'Synced from parent PK details for dbo.Orders.customer_id',
+        visiblePrefix: 'Synced from parent PK',
+        dialogName: 'Synced parameters details for dbo.Orders.customer_id',
+        expectedContent: 'Parameters synced from dbo.Customers.customer_id',
+        openKey: '{Enter}',
+      },
+      {
+        triggerName: 'Virtual FK details for dbo.Invoices.account_id',
+        visiblePrefix: 'Virtual FK',
+        dialogName: 'Virtual foreign key details for dbo.Invoices.account_id',
+        expectedContent: 'Virtual foreign key (vfk_invoices_account)',
+        openKey: ' ',
+        checkMinWidth: true,
+      },
+      {
+        triggerName: '— inherited key details for dbo.Invoices.account_id',
+        visiblePrefix: '—',
+        dialogName: 'Inherited key details for dbo.Invoices.account_id',
+        expectedContent: 'Synced from parent PK',
+        openKey: '{Enter}',
+        checkMinWidth: true,
+      },
+      {
+        triggerName: 'FK conflict details for dbo.Events.region_code',
+        visiblePrefix: 'FK conflict',
+        dialogName: 'FK conflict details for dbo.Events.region_code',
+        expectedContent: 'Categorical action conflicts with parent PK Tokenize rule',
+        openKey: ' ',
+      },
+      {
+        triggerName: 'DP details for dbo.Events.region_code',
+        visiblePrefix: 'DP',
+        dialogName: 'Differential privacy details for dbo.Events.region_code',
+        expectedContent: 'Differential privacy enabled (ε=0.5, min count=20)',
+        openKey: '{Enter}',
+        checkMinWidth: true,
+      },
+    ];
+
+    // Verify Tab traversal reaches the first badge button naturally.
+    const tableButton = screen.getByRole('button', { name: 'dbo.Patients' });
+    tableButton.focus();
+    await user.tab();
+    expect(
+      screen.getByRole('button', { name: 'Preserved details for dbo.Patients.patient_id' }),
+    ).toHaveFocus();
+
+    for (const c of cases) {
+      const trigger = screen.getByRole('button', { name: c.triggerName });
+      expect(trigger).not.toHaveAttribute('title');
+      expect(trigger.textContent?.trim().startsWith(c.visiblePrefix)).toBe(true);
+      expect(trigger).toHaveClass('min-h-6');
+      if (c.checkMinWidth) {
+        expect(trigger).toHaveClass('min-w-6');
+      }
+
+      trigger.focus();
+      await user.keyboard(c.openKey);
+      const dialog = screen.getByRole('dialog', { name: c.dialogName });
+      expect(dialog).toHaveTextContent(c.expectedContent);
+
+      await user.keyboard('{Escape}');
+      expect(screen.queryByRole('dialog', { name: c.dialogName })).toBeNull();
+      expect(trigger).toHaveFocus();
+    }
+
+    // Preserve existing data-testid hooks on FK conflict and DP triggers.
+    expect(screen.getByTestId('fk-conflict-badge-dbo.Events-region_code').tagName).toBe('BUTTON');
+    expect(screen.getByTestId('categorical-dp-badge-dbo.Events-region_code').tagName).toBe(
+      'BUTTON',
+    );
+  });
+
+  it('expands virtualized row height to >= 88px for output_name conflicts when getRowRule is provided (with and without getRowOutputNameConflict)', () => {
+    function ConflictHeightHarness({
+      useExternalConflictAccessor,
+    }: {
+      useExternalConflictAccessor: boolean;
+    }) {
+      const [rules, setRules] = useState<PolicyColumnRule[]>([
+        {
+          column: 'PatID',
+          output_name: 'patient_id',
+          action: 'tokenize',
+          classification: 'pii',
+        },
+        {
+          column: 'AcctBalAmt',
+          action: 'keep',
+          classification: 'public',
+        },
+      ]);
+
+      const conflictByColumn = new Map<string, string>();
+      const counts = new Map<string, number>();
+      const resolved = new Map<string, string>();
+      for (const r of rules) {
+        if (r.action === 'drop') continue;
+        const trimmed = r.output_name?.trim();
+        const name = trimmed && trimmed.length > 0 ? trimmed : r.column;
+        counts.set(name.toLowerCase(), (counts.get(name.toLowerCase()) ?? 0) + 1);
+        resolved.set(r.column, name);
+      }
+      for (const [col, name] of resolved) {
+        if ((counts.get(name.toLowerCase()) ?? 0) > 1) {
+          conflictByColumn.set(col, `Duplicate output name "${name}"`);
+        }
+      }
+
+      return (
+        <div className="h-[320px]">
+          <PolicyColumnGrid
+            scrollContainerTestId="conflict-height-grid"
+            scrollContainerAriaLabel="Conflict height grid"
+            scrollContainerClassName="h-[320px]"
+            tableAriaLabelledBy="conflict-height-heading"
+            rowCount={rules.length}
+            estimateRowHeight={56}
+            initialRect={{ width: 1100, height: 320 }}
+            rowHeightDataKey={rules}
+            getRowRule={(index) => rules[index]}
+            getRowOutputNameConflict={
+              useExternalConflictAccessor
+                ? (index) => {
+                    const r = rules[index];
+                    return r ? conflictByColumn.get(r.column) : undefined;
+                  }
+                : undefined
+            }
+            getRow={(index) => {
+              const r = rules[index];
+              if (!r) return undefined;
+              return {
+                rowKey: r.column,
+                tableKey: 'dbo.Patients',
+                name: r.column,
+                ariaLabelName: r.column,
+                catalogLabel: r.classification ?? null,
+                rule: r,
+                tableIncluded: true,
+                selected: false,
+                isPreviewing: false,
+                isConfiguring: false,
+                outputNameConflict: useExternalConflictAccessor
+                  ? conflictByColumn.get(r.column)
+                  : undefined,
+              };
+            }}
+            allVisibleSelected={false}
+            someVisibleSelected={false}
+            onToggleSelectAllVisible={() => {}}
+            editable
+            environment="prod-analytics"
+            canPreview={false}
+            presetsById={new Map()}
+            onToggleSelectRow={() => {}}
+            onSetColumn={() => {}}
+            onPatchColumn={(_tKey, columnName, patch) => {
+              setRules((prev) =>
+                prev.map((r) => (r.column === columnName ? { ...r, ...patch } : r)),
+              );
+            }}
+          />
+        </div>
+      );
+    }
+
+    for (const useExternalConflictAccessor of [true, false]) {
+      const { unmount } = render(
+        <ConflictHeightHarness useExternalConflictAccessor={useExternalConflictAccessor} />,
+      );
+      const grid = screen.getByTestId('conflict-height-grid');
+      expect((grid.querySelector('[data-index="0"]') as HTMLElement).style.height).toBe('56px');
+      expect((grid.querySelector('[data-index="1"]') as HTMLElement).style.height).toBe('56px');
+
+      const balInput = screen.getByLabelText<HTMLInputElement>('Output name for AcctBalAmt');
+      fireEvent.change(balInput, { target: { value: 'PATIENT_ID' } });
+
+      expect(screen.getByTestId('output-name-conflict-dbo.Patients-PatID')).toHaveTextContent(
+        'Duplicate output name "patient_id"',
+      );
+      expect(screen.getByTestId('output-name-conflict-dbo.Patients-AcctBalAmt')).toHaveTextContent(
+        'Duplicate output name "PATIENT_ID"',
+      );
+      expect(
+        parseInt((grid.querySelector('[data-index="0"]') as HTMLElement).style.height, 10),
+      ).toBeGreaterThanOrEqual(88);
+      expect(
+        parseInt((grid.querySelector('[data-index="1"]') as HTMLElement).style.height, 10),
+      ).toBeGreaterThanOrEqual(88);
+
+      // Clearing the duplicate shrinks both rows back to the base height.
+      fireEvent.change(balInput, { target: { value: '' } });
+      expect((grid.querySelector('[data-index="0"]') as HTMLElement).style.height).toBe('56px');
+      expect((grid.querySelector('[data-index="1"]') as HTMLElement).style.height).toBe('56px');
+
+      unmount();
+    }
   });
 });

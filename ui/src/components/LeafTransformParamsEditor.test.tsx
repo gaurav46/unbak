@@ -1978,4 +1978,30 @@ describe('LeafTransformParamsEditor', () => {
       });
     });
   });
+
+  describe('extraLinkGroupContent slot', () => {
+    it.each(['fake', 'continuous'] as const)(
+      'renders extraLinkGroupContent for %s action',
+      (action) => {
+        renderEditor({
+          action,
+          extraLinkGroupContent: <div data-testid="extra-link-group-slot">Link group slot</div>,
+        });
+
+        expect(screen.getByTestId('extra-link-group-slot')).toHaveTextContent('Link group slot');
+      },
+    );
+
+    it.each(['tokenize', 'redact', 'date_shift', 'noise', 'categorical', 'keep'] as const)(
+      'does not render extraLinkGroupContent for %s action',
+      (action) => {
+        renderEditor({
+          action,
+          extraLinkGroupContent: <div data-testid="extra-link-group-slot">Link group slot</div>,
+        });
+
+        expect(screen.queryByTestId('extra-link-group-slot')).not.toBeInTheDocument();
+      },
+    );
+  });
 });

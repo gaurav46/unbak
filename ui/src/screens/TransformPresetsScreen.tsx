@@ -66,7 +66,7 @@ import {
   KeyReferenceField,
   LeafTransformParamsEditor,
 } from '../components/LeafTransformParamsEditor';
-import { LinkGroupField } from '../components/LinkGroupField';
+import { applyLinkGroupInputChange, LinkGroupField } from '../components/LinkGroupField';
 import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
 import { SkeletonTableRows } from '../components/Skeleton';
 import { ModalDialog } from '../components/ModalDialog';
@@ -811,7 +811,13 @@ export function TransformPresetsScreen({
     }
   };
 
-  const supportsLinkGroup = draftAction === 'fake' || draftAction === 'continuous';
+  const linkGroupAction =
+    draftAction === 'fake' || draftAction === 'continuous' ? draftAction : null;
+  const supportsLinkGroup = linkGroupAction !== null;
+  const commitLinkGroup = (nextLinkGroup: string | undefined) => {
+    setInvalidLinkGroupDraft(null);
+    setDraftParams((prev) => ({ ...(prev ?? {}), link_group: nextLinkGroup }));
+  };
   const linkGroupInputValue = invalidLinkGroupDraft ?? draftParams?.link_group ?? '';
   const linkGroupError =
     supportsLinkGroup && invalidLinkGroupDraft !== null
@@ -1935,63 +1941,25 @@ export function TransformPresetsScreen({
               onChange={setDraftParams}
               onContinuousDraftErrorChange={setContinuousDraftError}
               flushRef={flushParamsRef}
-              extraContinuousContent={
-                <LinkGroupField
-                  id={linkGroupFieldId}
-                  datalistId={linkGroupDatalistId}
-                  action="continuous"
-                  value={linkGroupInputValue}
-                  activeLinkGroup={draftParams?.link_group?.trim() || null}
-                  existingLinkGroups={existingLinkGroups}
-                  error={linkGroupError}
-                  onChange={(raw) => {
-                    const trimmed = raw.trim();
-                    if (!trimmed) {
-                      setInvalidLinkGroupDraft(null);
-                      setDraftParams((prev) => ({ ...(prev ?? {}), link_group: undefined }));
-                      return;
+              extraLinkGroupContent={
+                linkGroupAction ? (
+                  <LinkGroupField
+                    id={linkGroupFieldId}
+                    datalistId={linkGroupDatalistId}
+                    action={linkGroupAction}
+                    value={linkGroupInputValue}
+                    activeLinkGroup={draftParams?.link_group?.trim() || null}
+                    existingLinkGroups={existingLinkGroups}
+                    error={linkGroupError}
+                    onChange={(raw) =>
+                      applyLinkGroupInputChange(raw, {
+                        onCommit: commitLinkGroup,
+                        onInvalid: setInvalidLinkGroupDraft,
+                      })
                     }
-                    if (validateLinkGroupName(trimmed) === null) {
-                      setInvalidLinkGroupDraft(null);
-                      setDraftParams((prev) => ({ ...(prev ?? {}), link_group: trimmed }));
-                    } else {
-                      setInvalidLinkGroupDraft(raw);
-                    }
-                  }}
-                  onClear={() => {
-                    setInvalidLinkGroupDraft(null);
-                    setDraftParams((prev) => ({ ...(prev ?? {}), link_group: undefined }));
-                  }}
-                />
-              }
-              extraFakeContent={
-                <LinkGroupField
-                  id={linkGroupFieldId}
-                  datalistId={linkGroupDatalistId}
-                  action="fake"
-                  value={linkGroupInputValue}
-                  activeLinkGroup={draftParams?.link_group?.trim() || null}
-                  existingLinkGroups={existingLinkGroups}
-                  error={linkGroupError}
-                  onChange={(raw) => {
-                    const trimmed = raw.trim();
-                    if (!trimmed) {
-                      setInvalidLinkGroupDraft(null);
-                      setDraftParams((prev) => ({ ...(prev ?? {}), link_group: undefined }));
-                      return;
-                    }
-                    if (validateLinkGroupName(trimmed) === null) {
-                      setInvalidLinkGroupDraft(null);
-                      setDraftParams((prev) => ({ ...(prev ?? {}), link_group: trimmed }));
-                    } else {
-                      setInvalidLinkGroupDraft(raw);
-                    }
-                  }}
-                  onClear={() => {
-                    setInvalidLinkGroupDraft(null);
-                    setDraftParams((prev) => ({ ...(prev ?? {}), link_group: undefined }));
-                  }}
-                />
+                    onClear={() => commitLinkGroup(undefined)}
+                  />
+                ) : undefined
               }
             />
           )}

@@ -15,7 +15,6 @@
 //! - Preserves SQL `NULL` rows when `preserve_nulls == true` and fills `NULL` rows when
 //!   `preserve_nulls == false`.
 
-use std::fmt;
 use std::sync::Arc;
 
 use arrow_array::builder::PrimitiveBuilder;
@@ -26,143 +25,30 @@ use arrow_array::{Array, ArrayRef, ArrowPrimitiveType, PrimitiveArray};
 use arrow_schema::{DataType, TimeUnit};
 use unbak_core::{SecretBytes, Sensitive};
 use unbak_policy::{
-    EntityType, PolicyError, TemporalBounds, parse_temporal_bounds_any,
-    parse_temporal_bounds_for_type,
+    EntityType, TemporalBounds, parse_temporal_bounds_any, parse_temporal_bounds_for_type,
 };
 use unbak_types::LogicalType;
-use zeroize::Zeroizing;
 
 use crate::csprng::CsprngStream;
 use crate::date_shift::{MICROS_PER_DAY, NANOS_PER_DAY, civil_from_days};
 use crate::downcast;
 use crate::entity::{
-    DOMAIN_RANDOM_TIMESTAMP, DOMAIN_RANDOM_TIMESTAMP_REF, ENTITY_KEY_ABSENT_TAG,
-    ENTITY_KEY_PRESENT_TAG, EntityKeyColumn, FramedHmacPrefix,
+    DOMAIN_RANDOM_TIMESTAMP, DOMAIN_RANDOM_TIMESTAMP_REF, ENTITY_KEY_ABSENT_TAG, EntityKeyColumn,
+    FramedHmacPrefix,
 };
 use crate::error::{DeidError, Result};
+use crate::random_sampler::{
+    CompiledRandomPrefixes, RandomSampler, RandomSamplerDomain, invalid_bounds_err,
+    map_u128_to_span, resolve_sampler, validate_ref_keys_len,
+};
 
 const OP_RANDOM_TIMESTAMP: &str = "random_timestamp";
 
-/// Precompiled HMAC-SHA256 prefix state for a keyed `ColumnRule::RandomTimestamp` rule.
-pub(crate) enum CompiledRandomTimestampPrefixes {
-    SelfConsistent(FramedHmacPrefix),
-    CrossColumn {
-        present_prefix: FramedHmacPrefix,
-        absent_bits: u128,
-    },
-}
-
-impl fmt::Debug for CompiledRandomTimestampPrefixes {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::SelfConsistent(_) => {
-                f.write_str("CompiledRandomTimestampPrefixes::SelfConsistent(<redacted>)")
-            }
-            Self::CrossColumn { .. } => {
-                f.write_str("CompiledRandomTimestampPrefixes::CrossColumn(<redacted>)")
-            }
-        }
-    }
-}
-
-fn digest_to_u128(digest: &[u8; 32]) -> u128 {
-    let mut raw = Zeroizing::new([0_u8; 16]);
-    raw.copy_from_slice(&digest[..16]);
-    u128::from_be_bytes(*raw)
-}
-
-impl CompiledRandomTimestampPrefixes {
-    #[must_use]
-    pub(crate) fn compile(
-        column: &str,
-        entity_type: &EntityType,
-        key: &SecretBytes,
-        cross_column: bool,
-    ) -> Self {
-        if cross_column {
-            let ref_base = FramedHmacPrefix::new(key, DOMAIN_RANDOM_TIMESTAMP_REF)
-                .with_part(entity_type.domain_tag().as_bytes())
-                .with_part(column.as_bytes());
-            let present_prefix = ref_base.with_part(ENTITY_KEY_PRESENT_TAG);
-            let absent_digest = Zeroizing::new(ref_base.finalize_with(&[ENTITY_KEY_ABSENT_TAG]));
-            let absent_bits = digest_to_u128(&absent_digest);
-            Self::CrossColumn {
-                present_prefix,
-                absent_bits,
-            }
-        } else {
-            Self::SelfConsistent(
-                FramedHmacPrefix::new(key, DOMAIN_RANDOM_TIMESTAMP)
-                    .with_part(entity_type.domain_tag().as_bytes())
-                    .with_part(column.as_bytes()),
-            )
-        }
-    }
-}
-
-enum RandomTimestampSampler<'a> {
-    Unkeyed,
-    SelfConsistent(&'a FramedHmacPrefix),
-    CrossColumn {
-        present_prefix: &'a FramedHmacPrefix,
-        absent_bits: u128,
-        ref_keys: &'a EntityKeyColumn<'a>,
-        row_indices: Option<&'a [usize]>,
-    },
-}
-
-impl RandomTimestampSampler<'_> {
-    fn sample_u128(
-        &self,
-        column: &str,
-        row: usize,
-        canonical_value_bytes: &[u8],
-        rng: &mut CsprngStream,
-    ) -> Result<u128> {
-        match self {
-            Self::Unkeyed => {
-                let hi = rng.next_u64(column, OP_RANDOM_TIMESTAMP)?;
-                let lo = rng.next_u64(column, OP_RANDOM_TIMESTAMP)?;
-                Ok((u128::from(hi) << 64) | u128::from(lo))
-            }
-            Self::SelfConsistent(prefix) => {
-                let digest = Zeroizing::new(prefix.finalize_with(&[canonical_value_bytes]));
-                Ok(digest_to_u128(&digest))
-            }
-            Self::CrossColumn {
-                present_prefix,
-                absent_bits,
-                ref_keys,
-                row_indices,
-            } => {
-                let row_idx = row_indices.map_or(row, |idxs| idxs[row]);
-                match ref_keys.get(row_idx) {
-                    Some(ref_val) => {
-                        let digest =
-                            Zeroizing::new(present_prefix.finalize_with(&[ref_val.as_bytes()]));
-                        Ok(digest_to_u128(&digest))
-                    }
-                    None => Ok(*absent_bits),
-                }
-            }
-        }
-    }
-}
-
-/// Map 128 uniform bits onto an offset strictly in `[0, span)`.
-fn map_u128_to_span(bits: u128, span: u128) -> u128 {
-    debug_assert!(span > 0);
-    if span == 1 {
-        return 0;
-    }
-    if span <= u128::from(u64::MAX) {
-        // Lemire's fixed-point multiply-shift using top 64 bits.
-        let top64 = bits >> 64;
-        (top64 * span) >> 64
-    } else {
-        bits % span
-    }
-}
+pub(crate) const RANDOM_TIMESTAMP_DOMAIN: RandomSamplerDomain = RandomSamplerDomain {
+    self_domain: DOMAIN_RANDOM_TIMESTAMP,
+    ref_domain: DOMAIN_RANDOM_TIMESTAMP_REF,
+    operation: OP_RANDOM_TIMESTAMP,
+};
 
 /// Map 128 uniform bits onto an `i64` strictly inside `[start, end)` without signed overflow,
 /// even for wide pre-1970 to post-2000 ranges spanning `i64::MIN..i64::MAX`.
@@ -197,87 +83,11 @@ fn map_bits_to_i32(column: &str, bits: u128, start: i32, end: i32) -> Result<i32
     })
 }
 
-fn invalid_bounds_err(column: &str, reason: String) -> DeidError {
-    DeidError::Policy(PolicyError::InvalidRule {
-        table: "<runtime>".to_owned(),
-        column: column.to_owned(),
-        reason,
-    })
-}
-
-fn validate_ref_keys_len(
-    column: &str,
-    array_len: usize,
-    ref_keys: Option<&EntityKeyColumn<'_>>,
-    row_indices: Option<&[usize]>,
-) -> Result<()> {
-    if let Some(rk) = ref_keys {
-        if let Some(idxs) = row_indices {
-            if idxs.len() != array_len {
-                return Err(DeidError::LengthMismatch {
-                    column: column.to_owned(),
-                    expected: array_len,
-                    actual: idxs.len(),
-                });
-            }
-        } else if rk.len() != array_len {
-            return Err(DeidError::LengthMismatch {
-                column: column.to_owned(),
-                expected: array_len,
-                actual: rk.len(),
-            });
-        }
-    }
-    Ok(())
-}
-
-fn resolve_sampler<'a>(
-    column: &str,
-    entity_type: &EntityType,
-    key: Option<&SecretBytes>,
-    ref_keys: Option<&'a EntityKeyColumn<'a>>,
-    row_indices: Option<&'a [usize]>,
-    precompiled: Option<&'a CompiledRandomTimestampPrefixes>,
-    owned_prefixes: &'a mut Option<CompiledRandomTimestampPrefixes>,
-) -> RandomTimestampSampler<'a> {
-    let Some(secret_key) = key else {
-        return RandomTimestampSampler::Unkeyed;
-    };
-    let prefixes = match (precompiled, ref_keys.is_some()) {
-        (Some(p @ CompiledRandomTimestampPrefixes::CrossColumn { .. }), true)
-        | (Some(p @ CompiledRandomTimestampPrefixes::SelfConsistent(_)), false) => p,
-        _ => owned_prefixes.insert(CompiledRandomTimestampPrefixes::compile(
-            column,
-            entity_type,
-            secret_key,
-            ref_keys.is_some(),
-        )),
-    };
-    match (prefixes, ref_keys) {
-        (
-            CompiledRandomTimestampPrefixes::CrossColumn {
-                present_prefix,
-                absent_bits,
-            },
-            Some(rk),
-        ) => RandomTimestampSampler::CrossColumn {
-            present_prefix,
-            absent_bits: *absent_bits,
-            ref_keys: rk,
-            row_indices,
-        },
-        (CompiledRandomTimestampPrefixes::SelfConsistent(prefix), None) => {
-            RandomTimestampSampler::SelfConsistent(prefix)
-        }
-        _ => RandomTimestampSampler::Unkeyed,
-    }
-}
-
 struct ArraySampleCtx<'a> {
     column: &'a str,
     array: &'a dyn Array,
     preserve_nulls: bool,
-    sampler: &'a RandomTimestampSampler<'a>,
+    sampler: &'a RandomSampler<'a>,
 }
 
 fn sample_primitive_array<T, B, FBytes, FMap>(
@@ -381,8 +191,8 @@ pub(crate) fn random_timestamp_scalar_str(
     rng: &mut CsprngStream,
 ) -> Result<String> {
     let sampler = consistent_prefix.map_or(
-        RandomTimestampSampler::Unkeyed,
-        RandomTimestampSampler::SelfConsistent,
+        RandomSampler::Unkeyed(OP_RANDOM_TIMESTAMP),
+        RandomSampler::SelfConsistent,
     );
     let bits = sampler.sample_u128(column, 0, canonical_value_bytes, rng)?;
     match bounds {
@@ -489,7 +299,7 @@ pub(crate) fn random_timestamp_array_with_ref(
     key: Option<&SecretBytes>,
     ref_keys: Option<&EntityKeyColumn<'_>>,
     row_indices: Option<&[usize]>,
-    precompiled: Option<&CompiledRandomTimestampPrefixes>,
+    precompiled: Option<&CompiledRandomPrefixes>,
     rng: &mut CsprngStream,
 ) -> Result<ArrayRef> {
     validate_ref_keys_len(column, array.len(), ref_keys, row_indices)?;
@@ -505,6 +315,7 @@ pub(crate) fn random_timestamp_array_with_ref(
         row_indices,
         precompiled,
         &mut owned_prefixes,
+        RANDOM_TIMESTAMP_DOMAIN,
     );
     let ctx = ArraySampleCtx {
         column,

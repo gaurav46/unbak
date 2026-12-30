@@ -1463,6 +1463,20 @@ async fn store_personal_token_mutations_reject_personal_token_actor_directly() {
         .expect_err("store logout_other_sessions must reject personal API token actor");
     assert!(matches!(logout_all_err, ServerError::Forbidden(_)));
 
+    let argon2_limiter = unbak_server::Argon2Limiter::new(4);
+    let change_pw_err = store
+        .change_own_password(
+            &pat_actor,
+            secret_string(&password),
+            secret_string(runtime_test_password()),
+            "plaintext",
+            false,
+            &argon2_limiter,
+        )
+        .await
+        .expect_err("store change_own_password must reject personal API token actor");
+    assert!(matches!(change_pw_err, ServerError::Forbidden(_)));
+
     // Interactive session must remain intact after rejected store calls.
     let remaining_sessions = store
         .list_user_sessions(interactive_actor.id(), &interactive_hash)
@@ -1470,4 +1484,105 @@ async fn store_personal_token_mutations_reject_personal_token_actor_directly() {
         .expect("list remaining sessions");
     assert_eq!(remaining_sessions.len(), 1);
     assert_eq!(remaining_sessions[0].id, session_id);
+}
+
+#[tokio::test]
+async fn scoped_personal_api_token_cannot_change_password_or_mint_interactive_session() {
+    let fx = setup_fixture().await;
+    let admin_session = login(&fx.app, "admin.tokens", &fx.admin_password).await;
+
+    // Create a narrowly scoped [audit:read] personal API token.
+    let (create_status, create_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/auth/tokens",
+        Some(&admin_session),
+        Some(json!({
+            "name": "audit-reader-pat",
+            "expires_in_days": 7,
+            "scopes": ["audit:read"],
+        })),
+    )
+    .await;
+    assert_eq!(create_status, StatusCode::CREATED, "{create_body}");
+    let pat: CreateApiTokenResponse =
+        serde_json::from_value(create_body).expect("parse CreateApiTokenResponse");
+
+    // Baseline: scoped [audit:read] PAT is denied on interactive and admin routes (HTTP 403).
+    let (sessions_st, _) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/auth/sessions",
+        Some(&pat.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(sessions_st, StatusCode::FORBIDDEN);
+
+    let (users_st, _) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/users",
+        Some(&pat.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(users_st, StatusCode::FORBIDDEN);
+
+    // Target: POST /api/auth/change-password with a scoped PAT must return HTTP 403
+    // and must not mint an interactive session token or rotate the password.
+    let rotated_password = runtime_test_password();
+    let (pat_change_st, pat_change_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/auth/change-password",
+        Some(&pat.access_token),
+        Some(json!({
+            "current_password": fx.admin_password,
+            "new_password": rotated_password,
+            "revoke_api_tokens": false,
+        })),
+    )
+    .await;
+    assert_eq!(pat_change_st, StatusCode::FORBIDDEN, "{pat_change_body}");
+    assert!(
+        pat_change_body.get("access_token").is_none(),
+        "rejected change-password must not return an access_token: {pat_change_body}"
+    );
+
+    // Original interactive session and original password remain valid.
+    let (interactive_sessions_st, _) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/auth/sessions",
+        Some(&admin_session),
+        None,
+    )
+    .await;
+    assert_eq!(interactive_sessions_st, StatusCode::OK);
+
+    // Interactive login session can still rotate password cleanly when SSO-only mode is disabled.
+    let (interactive_change_st, interactive_change_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/auth/change-password",
+        Some(&admin_session),
+        Some(json!({
+            "current_password": fx.admin_password,
+            "new_password": rotated_password,
+            "revoke_api_tokens": false,
+        })),
+    )
+    .await;
+    assert_eq!(
+        interactive_change_st,
+        StatusCode::OK,
+        "interactive password change should succeed: {interactive_change_body}"
+    );
+    assert!(
+        interactive_change_body["access_token"]
+            .as_str()
+            .is_some_and(|t| t.starts_with(PQC_TOKEN_PREFIX)),
+        "expected PQC session token from interactive password change"
+    );
 }

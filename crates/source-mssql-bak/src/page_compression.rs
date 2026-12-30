@@ -461,8 +461,14 @@ impl<'a, 's> PageCompressionInfoRef<'a, 's> {
         }
     }
 
-    /// Resolve a `0xB` (`PageSymbol`) token for column `col_idx` into `out`, returning the
-    /// reconstructed logical CD wire bytes.
+    /// Resolve a `0xB` (`PageSymbol`) token for column `col_idx`, returning the reconstructed
+    /// logical CD wire bytes.
+    ///
+    /// Dictionary literals and single-sided prefix expansions (empty prefix or empty suffix) are
+    /// returned directly as borrowed slices from the page buffer or `symbol_token` without
+    /// touching `out`. `out` is only cleared and populated as scratch storage when joining a
+    /// non-empty anchor prefix with a non-empty suffix, so callers must read the returned slice
+    /// rather than inspecting `out`.
     ///
     /// # Errors
     /// Returns [`BakError::InvalidPage`] or [`BakError::DecompressionBomb`] if the symbol token is
@@ -471,16 +477,17 @@ impl<'a, 's> PageCompressionInfoRef<'a, 's> {
     pub fn resolve_symbol<'out>(
         &self,
         col_idx: usize,
-        symbol_token: &[u8],
+        symbol_token: &'out [u8],
         out: &'out mut Vec<u8>,
-    ) -> BakResult<&'out [u8]> {
+    ) -> BakResult<&'out [u8]>
+    where
+        'a: 'out,
+    {
         let tag = *symbol_token.first().ok_or(BakError::InvalidPage {
             file_id: self.file_id,
             page_id: self.page_id,
             detail: "empty 0xB page symbol token",
         })?;
-
-        out.clear();
 
         // Compact 1-byte Page Dictionary literal reference (`0x80..=0xFF`).
         if (tag & PAGE_SYM_COMPACT_DICT_BIT) != 0 {
@@ -505,8 +512,7 @@ impl<'a, 's> PageCompressionInfoRef<'a, 's> {
                     limit: MAX_PAGE_EXPANDED_COLUMN_BYTES,
                 });
             }
-            out.extend_from_slice(entry);
-            return Ok(out.as_slice());
+            return Ok(entry);
         }
 
         match tag {
@@ -537,8 +543,7 @@ impl<'a, 's> PageCompressionInfoRef<'a, 's> {
                         limit: MAX_PAGE_EXPANDED_COLUMN_BYTES,
                     });
                 }
-                out.extend_from_slice(entry);
-                Ok(out.as_slice())
+                Ok(entry)
             }
             PAGE_SYM_ANCHOR_PREFIX => {
                 let prefix_payload = symbol_token.get(1..).ok_or(BakError::InvalidPage {
@@ -546,8 +551,7 @@ impl<'a, 's> PageCompressionInfoRef<'a, 's> {
                     page_id: self.page_id,
                     detail: "anchor prefix symbol truncated",
                 })?;
-                self.expand_prefix_payload(col_idx, prefix_payload, out)?;
-                Ok(out.as_slice())
+                self.expand_prefix_payload(col_idx, prefix_payload, out)
             }
             PAGE_SYM_DICT_PREFIX => {
                 if symbol_token.len() != 3 {
@@ -569,8 +573,7 @@ impl<'a, 's> PageCompressionInfoRef<'a, 's> {
                     detail: "dictionary-prefix symbol references missing Page Dictionary",
                 })?;
                 let entry = dict.entry(idx)?;
-                self.expand_prefix_payload(col_idx, entry, out)?;
-                Ok(out.as_slice())
+                self.expand_prefix_payload(col_idx, entry, out)
             }
             _ => Err(BakError::InvalidPage {
                 file_id: self.file_id,
@@ -580,12 +583,15 @@ impl<'a, 's> PageCompressionInfoRef<'a, 's> {
         }
     }
 
-    fn expand_prefix_payload(
+    fn expand_prefix_payload<'out>(
         &self,
         col_idx: usize,
-        payload: &[u8],
-        out: &mut Vec<u8>,
-    ) -> BakResult<()> {
+        payload: &'out [u8],
+        out: &'out mut Vec<u8>,
+    ) -> BakResult<&'out [u8]>
+    where
+        'a: 'out,
+    {
         let prefix_len = usize::from(read_u16_le(payload, 0).ok_or(BakError::InvalidPage {
             file_id: self.file_id,
             page_id: self.page_id,
@@ -616,11 +622,18 @@ impl<'a, 's> PageCompressionInfoRef<'a, 's> {
             });
         }
 
+        if prefix.is_empty() {
+            return Ok(suffix);
+        }
+        if suffix.is_empty() {
+            return Ok(prefix);
+        }
+
         out.clear();
         out.reserve(total_len);
         out.extend_from_slice(prefix);
         out.extend_from_slice(suffix);
-        Ok(())
+        Ok(out.as_slice())
     }
 }
 
@@ -641,8 +654,12 @@ pub enum ResolvedPageColumn<'a> {
 }
 
 /// Resolve a single projected column `col_idx` of a borrowed `PAGE`-compressed CD `record`
-/// against a borrowed [`PageCompressionInfoRef`], writing any prefix-expanded or
-/// dictionary-resolved payload into `scratch`.
+/// against a borrowed [`PageCompressionInfoRef`].
+///
+/// Dictionary literals and single-sided prefix expansions borrow directly from the page buffer or
+/// symbol token; `scratch` is only written when prefix expansion joins a non-empty anchor prefix
+/// with a non-empty suffix. Callers must read the returned [`ResolvedPageColumn`] slice rather
+/// than inspecting `scratch`.
 ///
 /// Unselected columns are never touched or expanded (ADR 0006).
 ///
@@ -1209,5 +1226,120 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn resolve_symbol_borrows_without_allocating_scratch_when_no_concat_needed() {
+        // Anchor: col 0 = Long("ANCHOR_PREFIX_DATA"), col 1 = Bit(true)
+        let anchor_cd = craft_cd_record(&[0xa, 0x2], &[], &[b"ANCHOR_PREFIX_DATA"]);
+        // Dict entries:
+        //   0: literal "COMPACT_DICT"
+        //   1: literal "EXTENDED_DICT"
+        //   2: prefix-coded [prefix_len=0, suffix="DICT_SUFFIX_ONLY"]
+        //   3: prefix-coded [prefix_len=13, suffix=""] -> "ANCHOR_PREFIX"
+        //   4: prefix-coded [prefix_len=7, suffix="JOINED"] -> "ANCHOR_JOINED"
+        let mut dict_suffix_only = vec![0u8, 0u8];
+        dict_suffix_only.extend_from_slice(b"DICT_SUFFIX_ONLY");
+        let dict_prefix_only = 13u16.to_le_bytes().to_vec();
+        let mut dict_both = 7u16.to_le_bytes().to_vec();
+        dict_both.extend_from_slice(b"JOINED");
+
+        let ci_bytes = build_ci_bytes(
+            Some(&anchor_cd),
+            &[
+                b"COMPACT_DICT",
+                b"EXTENDED_DICT",
+                dict_suffix_only.as_slice(),
+                dict_prefix_only.as_slice(),
+                dict_both.as_slice(),
+            ],
+            1,
+        )
+        .expect("build CI");
+        let bit_mask = [false, true];
+        let mut anchor_scratch = CdRecordScratch::new();
+        let ci = PageCompressionInfoRef::parse_ci_bytes_into(
+            &ci_bytes,
+            &bit_mask,
+            1,
+            1,
+            None,
+            &mut anchor_scratch,
+        )
+        .expect("parse CI");
+
+        let mut scratch = Vec::new();
+
+        // 1. Compact dictionary literal (0x80..=0xFF) borrows directly from page buffer.
+        let compact = ci
+            .resolve_symbol(0, &[PAGE_SYM_COMPACT_DICT_BIT], &mut scratch)
+            .expect("compact dict");
+        assert_eq!(compact, b"COMPACT_DICT");
+        assert_eq!(scratch.as_slice(), &[]);
+        assert_eq!(scratch.capacity(), 0);
+
+        // 2. Extended dictionary literal (PAGE_SYM_DICT_LITERAL) borrows directly from page buffer.
+        let extended = ci
+            .resolve_symbol(0, &[PAGE_SYM_DICT_LITERAL, 1, 0], &mut scratch)
+            .expect("extended dict");
+        assert_eq!(extended, b"EXTENDED_DICT");
+        assert_eq!(scratch.as_slice(), &[]);
+        assert_eq!(scratch.capacity(), 0);
+
+        // 3. Anchor prefix with prefix_len == 0 borrows suffix directly from symbol token.
+        let mut sym_suffix_only = vec![PAGE_SYM_ANCHOR_PREFIX, 0, 0];
+        sym_suffix_only.extend_from_slice(b"TOKEN_SUFFIX");
+        let suffix_only = ci
+            .resolve_symbol(0, &sym_suffix_only, &mut scratch)
+            .expect("anchor suffix only");
+        assert_eq!(suffix_only, b"TOKEN_SUFFIX");
+        assert_eq!(scratch.as_slice(), &[]);
+        assert_eq!(scratch.capacity(), 0);
+
+        // 4. Anchor prefix with empty suffix borrows prefix directly from anchor record.
+        let sym_prefix_only = [PAGE_SYM_ANCHOR_PREFIX, 13, 0];
+        let prefix_only = ci
+            .resolve_symbol(0, &sym_prefix_only, &mut scratch)
+            .expect("anchor prefix only");
+        assert_eq!(prefix_only, b"ANCHOR_PREFIX");
+        assert_eq!(scratch.as_slice(), &[]);
+        assert_eq!(scratch.capacity(), 0);
+
+        // 5. Dict-prefix with prefix_len == 0 or empty suffix also borrows without scratch.
+        let dict_suf = ci
+            .resolve_symbol(0, &[PAGE_SYM_DICT_PREFIX, 2, 0], &mut scratch)
+            .expect("dict suffix only");
+        assert_eq!(dict_suf, b"DICT_SUFFIX_ONLY");
+        assert_eq!(scratch.as_slice(), &[]);
+        assert_eq!(scratch.capacity(), 0);
+
+        let dict_pre = ci
+            .resolve_symbol(0, &[PAGE_SYM_DICT_PREFIX, 3, 0], &mut scratch)
+            .expect("dict prefix only");
+        assert_eq!(dict_pre, b"ANCHOR_PREFIX");
+        assert_eq!(scratch.as_slice(), &[]);
+        assert_eq!(scratch.capacity(), 0);
+
+        // 6. Edge cases: prefix_len == 0 on Bit anchor column and oversized suffix still fail
+        //    closed without allocating scratch.
+        assert!(matches!(
+            ci.resolve_symbol(1, &sym_suffix_only, &mut scratch),
+            Err(BakError::InvalidPage { .. })
+        ));
+        let mut oversized_suffix = vec![PAGE_SYM_ANCHOR_PREFIX, 0, 0];
+        oversized_suffix.resize(3 + MAX_PAGE_EXPANDED_COLUMN_BYTES + 1, b'Z');
+        assert!(matches!(
+            ci.resolve_symbol(0, &oversized_suffix, &mut scratch),
+            Err(BakError::DecompressionBomb { .. })
+        ));
+        assert_eq!(scratch.as_slice(), &[]);
+        assert_eq!(scratch.capacity(), 0);
+
+        // 7. Concatenation (both prefix and suffix non-empty) populates scratch and returns it.
+        let joined = ci
+            .resolve_symbol(0, &[PAGE_SYM_DICT_PREFIX, 4, 0], &mut scratch)
+            .expect("dict prefix + suffix");
+        assert_eq!(joined, b"ANCHOR_JOINED");
+        assert_eq!(scratch.as_slice(), b"ANCHOR_JOINED");
     }
 }
