@@ -70935,7 +70935,7 @@ mod tests {
         let writes_before = store.inner_write_lock_count();
 
         let outcomes = tokio::time::timeout(
-            Duration::from_secs(60),
+            Duration::from_mins(1),
             store.evaluate_scheduled_pipelines(now),
         )
         .await
