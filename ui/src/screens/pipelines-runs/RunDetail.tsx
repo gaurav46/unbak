@@ -3112,6 +3112,12 @@ export function RunDetail({
                                                   const isHighlighted =
                                                     highlightedPartitionKey ===
                                                     `${table.tableKey}::${p.partition_id}`;
+                                                  const shortPartitionId = p.partition_id
+                                                    ? formatShortHash(p.partition_id)
+                                                    : '';
+                                                  const isPartitionIdTruncated =
+                                                    Boolean(p.partition_id) &&
+                                                    shortPartitionId !== p.partition_id;
                                                   return (
                                                     <tr
                                                       key={p.id}
@@ -3132,14 +3138,26 @@ export function RunDetail({
                                                       }
                                                     >
                                                       <td className="px-3 py-2 whitespace-nowrap">
-                                                        <div
-                                                          className="font-mono font-medium text-slate-900"
-                                                          title={p.partition_id}
-                                                        >
-                                                          {p.partition_id
-                                                            ? formatShortHash(p.partition_id)
-                                                            : '—'}
-                                                        </div>
+                                                        {isPartitionIdTruncated ? (
+                                                          <div>
+                                                            <DetailPopover
+                                                              heading="Partition ID"
+                                                              content={p.partition_id}
+                                                              ariaLabel={`Full partition ID for ${table.tableKey} (${shortPartitionId})`}
+                                                              contentMonospace
+                                                              resetKey={run.id}
+                                                              triggerClassName="inline-flex items-center rounded-xs font-mono font-medium text-slate-900 hover:text-slate-700 underline decoration-dotted decoration-slate-400 underline-offset-2 cursor-pointer"
+                                                            >
+                                                              <code className="font-mono">
+                                                                {shortPartitionId}
+                                                              </code>
+                                                            </DetailPopover>
+                                                          </div>
+                                                        ) : (
+                                                          <div className="font-mono font-medium text-slate-900">
+                                                            {p.partition_id || '—'}
+                                                          </div>
+                                                        )}
                                                         <div className="font-mono text-[11px] text-slate-500">
                                                           {p.table_schema}.{p.table_name}
                                                         </div>
