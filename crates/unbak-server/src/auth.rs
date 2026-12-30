@@ -45,7 +45,22 @@ pub fn resolve_effective_permissions(
     role_permissions: impl IntoIterator<Item = Permission>,
     overrides: &[PermissionOverride],
 ) -> Vec<Permission> {
-    let mut allowed: BTreeSet<Permission> = role_permissions.into_iter().collect();
+    resolve_effective_permissions_with_groups(role_permissions, std::iter::empty(), overrides)
+}
+
+/// Compute effective permissions combining direct role permissions, inherited group role
+/// permissions, and per-user overrides under deny-by-default resolution
+/// (`(direct_role_perms U group_role_perms U grants) \ denies`).
+///
+/// Explicit `deny` overrides unconditionally win over both direct and group-inherited permissions
+/// as well as `grant` overrides (ADR 0006 & ADR 0012).
+pub fn resolve_effective_permissions_with_groups(
+    direct_role_permissions: impl IntoIterator<Item = Permission>,
+    group_role_permissions: impl IntoIterator<Item = Permission>,
+    overrides: &[PermissionOverride],
+) -> Vec<Permission> {
+    let mut allowed: BTreeSet<Permission> = direct_role_permissions.into_iter().collect();
+    allowed.extend(group_role_permissions);
     for ov in overrides {
         if ov.effect == PermissionEffect::Grant {
             allowed.insert(ov.permission);
@@ -59,15 +74,30 @@ pub fn resolve_effective_permissions(
     allowed.into_iter().collect()
 }
 
+/// Returns `true` if `perm` may be granted to a workspace OAuth2 application.
+///
+/// Workspace OAuth2 applications are non-human machine principals and are unconditionally
+/// prohibited from managing users, roles, or other OAuth2 applications, as well as unmasking
+/// raw sensitive data samples (`samples:unmask`).
+pub const fn is_oauth_application_allowed_permission(perm: Permission) -> bool {
+    !matches!(
+        perm,
+        Permission::UsersManage | Permission::RolesManage | Permission::SamplesUnmask
+    )
+}
+
 /// Authenticated token metadata returned by [`crate::store::MetadataStore::authenticate_token`].
 #[derive(Debug, Clone)]
 pub struct AuthenticatedToken {
-    /// Authenticated user profile including all assigned roles and resolved effective permissions
+    /// Authenticated user or non-human application profile including resolved effective permissions
     /// (already intersected with `explicit_scopes` when present).
     pub profile: UserProfile,
     /// Personal API token ID when authenticated with a personal API token, or `None` for
-    /// interactive login sessions.
+    /// interactive login sessions and OAuth2 application tokens.
     pub personal_token_id: Option<Uuid>,
+    /// Workspace OAuth2 application ID when authenticated with an application-issued bearer token,
+    /// or `None` for human sessions and personal API tokens.
+    pub oauth_application_id: Option<Uuid>,
     /// Explicit permission scopes pinned on the authenticating token, or `None` for unscoped
     /// tokens and interactive sessions.
     pub explicit_scopes: Option<Vec<Permission>>,
@@ -78,11 +108,14 @@ pub struct AuthenticatedToken {
 /// Authenticated caller extracted from `Authorization: Bearer <token>`.
 #[derive(Debug, Clone)]
 pub struct AuthUser {
-    /// Authenticated user profile including all assigned roles and resolved effective permissions.
+    /// Authenticated user or non-human application profile including resolved effective permissions.
     pub profile: UserProfile,
     /// Personal API token ID when authenticated with a personal API token, or `None` for
-    /// interactive login sessions.
+    /// interactive login sessions and OAuth2 application tokens.
     pub personal_token_id: Option<Uuid>,
+    /// Workspace OAuth2 application ID when authenticated with an application-issued bearer token,
+    /// or `None` for human sessions and personal API tokens.
+    pub oauth_application_id: Option<Uuid>,
     /// Explicit permission scopes pinned on the authenticating token, or `None` for unscoped
     /// tokens and interactive sessions.
     pub explicit_scopes: Option<Vec<Permission>>,
@@ -92,11 +125,12 @@ pub struct AuthUser {
 
 impl AuthUser {
     /// Construct an [`AuthUser`] representing an interactive login session (not a personal API
-    /// token).
+    /// token or OAuth2 application token).
     pub fn interactive(profile: UserProfile) -> Self {
         Self {
             profile,
             personal_token_id: None,
+            oauth_application_id: None,
             explicit_scopes: None,
             expires_at: None,
         }
@@ -108,20 +142,32 @@ impl AuthUser {
         Self {
             profile: token.profile,
             personal_token_id: token.personal_token_id,
+            oauth_application_id: token.oauth_application_id,
             explicit_scopes: token.explicit_scopes,
             expires_at: Some(token.expires_at),
         }
     }
 
+    /// Returns `true` when the caller authenticated as a workspace OAuth2 application principal.
+    pub fn is_oauth_application(&self) -> bool {
+        self.oauth_application_id.is_some()
+    }
+
     /// Enforce that the caller authenticated with an interactive login session rather than a
-    /// personal API token.
+    /// personal API token or workspace OAuth2 application bearer token.
     ///
     /// # Errors
-    /// Returns [`ServerError::Forbidden`] when authenticated via a personal API token.
+    /// Returns [`ServerError::Forbidden`] when authenticated via a personal API token or OAuth2
+    /// application bearer token.
     pub fn require_interactive_session(&self) -> Result<()> {
-        if self.personal_token_id.is_some() {
+        if self.oauth_application_id.is_some() {
             Err(ServerError::Forbidden(
-                "personal API tokens cannot manage interactive sessions or personal API tokens; use an interactive login session"
+                "OAuth2 application tokens cannot access interactive session, personal token, or OAuth2 application management endpoints; use an interactive login session"
+                    .to_owned(),
+            ))
+        } else if self.personal_token_id.is_some() {
+            Err(ServerError::Forbidden(
+                "personal API tokens cannot manage interactive sessions, personal API tokens, or OAuth2 applications; use an interactive login session"
                     .to_owned(),
             ))
         } else {
@@ -129,7 +175,7 @@ impl AuthUser {
         }
     }
 
-    /// User UUID.
+    /// Principal UUID (human user ID or workspace OAuth2 application ID).
     pub fn id(&self) -> Uuid {
         self.profile.id
     }
@@ -146,6 +192,9 @@ impl AuthUser {
 
     /// Returns `true` if the user's resolved effective permission set includes `perm`.
     pub fn has_permission(&self, perm: Permission) -> bool {
+        if self.oauth_application_id.is_some() && !is_oauth_application_allowed_permission(perm) {
+            return false;
+        }
         self.profile.permissions.contains(&perm)
     }
 
@@ -156,6 +205,9 @@ impl AuthUser {
 
     /// Primary role label for audit logging (prefers highest-privilege built-in role, then custom).
     pub fn primary_role_label(&self) -> String {
+        if self.oauth_application_id.is_some() {
+            return "oauth_application".to_owned();
+        }
         for role in [
             Role::Admin,
             Role::Approver,
@@ -633,6 +685,23 @@ pub fn token_hashes_equal(a: &[u8; 32], b: &[u8; 32]) -> bool {
     bool::from(a.ct_eq(b))
 }
 
+/// Derive a domain-separated SHA-256 selection tag for a high-entropy (192-bit CSPRNG) OAuth2
+/// `client_secret` bound to `app_id`.
+///
+/// Used solely to pick whether to verify against the primary or previous Argon2id hash during a
+/// rotation overlap window so every exchange performs exactly one Argon2id verification (no
+/// 1x vs 2x timing oracle). Never used as a substitute for Argon2id verification.
+pub(crate) fn oauth_secret_tag(app_id: Uuid, secret: &ZeroizingSecret) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"unbak:oauth_secret_tag:v1\0");
+    hasher.update(app_id.as_bytes());
+    hasher.update(secret.expose_secret().as_bytes());
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use jiff::SignedDuration;
@@ -742,12 +811,15 @@ mod tests {
             display_name: "Empty".to_owned(),
             email: None,
             roles: vec![],
+            groups: vec![],
             permissions: vec![Permission::CatalogRead],
             permission_overrides: vec![],
             active: true,
             active_sessions: 0,
             auth_source: crate::models::AuthSource::Local,
             sso_issuer: None,
+            provisioning_source: crate::models::ProvisioningSource::Local,
+            scim_external_id: None,
             created_at: Timestamp::now(),
         });
         assert_eq!(user.primary_role_label(), "viewer");
@@ -1170,5 +1242,45 @@ mod tests {
             Err(ServerError::Unauthorized(_))
         ));
         assert_eq!(store.pqc_verify_count(), 0);
+    }
+
+    #[test]
+    fn resolve_effective_permissions_with_groups_unions_roles_and_enforces_deny_precedence() {
+        let direct = vec![Permission::CatalogRead, Permission::PipelinesDryRun];
+        let group = vec![
+            Permission::CatalogRead,
+            Permission::PipelinesManage,
+            Permission::PoliciesAuthor,
+            Permission::PoliciesApprove,
+            Permission::SamplesUnmask,
+        ];
+        let overrides = vec![
+            PermissionOverride {
+                permission: Permission::AuditRead,
+                effect: PermissionEffect::Grant,
+                reason: "temporary audit review".to_owned(),
+            },
+            PermissionOverride {
+                permission: Permission::PoliciesApprove,
+                effect: PermissionEffect::Deny,
+                reason: "SoD restriction".to_owned(),
+            },
+            PermissionOverride {
+                permission: Permission::PipelinesManage,
+                effect: PermissionEffect::Deny,
+                reason: String::new(),
+            },
+        ];
+
+        let effective = resolve_effective_permissions_with_groups(direct, group, &overrides);
+
+        assert!(effective.contains(&Permission::CatalogRead));
+        assert!(effective.contains(&Permission::PipelinesDryRun));
+        assert!(effective.contains(&Permission::PoliciesAuthor));
+        assert!(effective.contains(&Permission::SamplesUnmask));
+        assert!(effective.contains(&Permission::AuditRead));
+        // Explicit denies override group-inherited permissions.
+        assert!(!effective.contains(&Permission::PoliciesApprove));
+        assert!(!effective.contains(&Permission::PipelinesManage));
     }
 }
