@@ -43,8 +43,9 @@ use crate::date_shift::DateShiftRef;
 use crate::date_shift::{DateOffsetCacheKey, DateShiftPrefixes, civil_from_days, days_from_civil};
 use crate::entity::{
     DOMAIN_CHAR_SCRAMBLE, DOMAIN_CUSTOM_CATEGORICAL, DOMAIN_FAKE, DOMAIN_FAKE_LINKED, DOMAIN_FPE,
-    DOMAIN_NOISE, DOMAIN_RANDOM_NUMBER, DOMAIN_RANDOM_TIMESTAMP, DOMAIN_TOKENIZE,
-    ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG, EntityLinkMap, FramedHmacPrefix,
+    DOMAIN_NOISE, DOMAIN_RANDOM_BOOLEAN, DOMAIN_RANDOM_NUMBER, DOMAIN_RANDOM_TIMESTAMP,
+    DOMAIN_TOKENIZE, ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG, EntityLinkMap,
+    FramedHmacPrefix,
 };
 use crate::error::{DeidError, Result};
 use crate::fake::{LinkedFakeSeedCacheKey, format_fake_into};
@@ -52,6 +53,7 @@ use crate::noise::noise_scalar_f64;
 use crate::path_automaton::{
     CompiledJsonPlan, CompiledXmlPlan, XmlPlanOutcome, apply_json_plan, apply_xml_plan,
 };
+use crate::random_boolean::random_boolean_scalar;
 use crate::random_number::random_number_scalar_f64;
 use crate::random_timestamp::{parse_leaf_temporal_bounds, random_timestamp_scalar_str};
 use crate::redact::{generalize_zip3_bytes, redact_str, redact_str_into};
@@ -342,6 +344,11 @@ pub(crate) enum CompiledLeafRule {
         consistent_prefix: Option<FramedHmacPrefix>,
         preserve_nulls: bool,
     },
+    RandomBoolean {
+        percent_true: f64,
+        consistent_prefix: Option<FramedHmacPrefix>,
+        preserve_nulls: bool,
+    },
     RandomTimestamp {
         bounds: unbak_policy::TemporalBounds,
         consistent_prefix: Option<FramedHmacPrefix>,
@@ -551,6 +558,31 @@ impl CompiledLeafRule {
                 Ok(Self::RandomNumber {
                     min: min.get(),
                     max: max.get(),
+                    consistent_prefix,
+                    preserve_nulls: *preserve_nulls,
+                })
+            }
+            ColumnRule::RandomBoolean {
+                percent_true,
+                consistent,
+                key_ref,
+                preserve_nulls,
+                ..
+            } => {
+                let consistent_prefix = if *consistent {
+                    let kr = key_ref.as_deref().unwrap_or("");
+                    let key = lookup_key(keys, kr)?;
+                    let entity_tag = column_entity_type.domain_tag().as_bytes();
+                    Some(
+                        FramedHmacPrefix::new(key, DOMAIN_RANDOM_BOOLEAN)
+                            .with_part(entity_tag)
+                            .with_part(column.as_bytes()),
+                    )
+                } else {
+                    None
+                };
+                Ok(Self::RandomBoolean {
+                    percent_true: percent_true.get(),
                     consistent_prefix,
                     preserve_nulls: *preserve_nulls,
                 })
@@ -1160,6 +1192,25 @@ pub(crate) fn apply_leaf_rule<'a>(
             ctx.scratch.out_buf.clear();
             let _ = write!(&mut ctx.scratch.out_buf, "{next_val}");
             Ok(LeafActionResult::ReplaceOutBuf)
+        }
+        CompiledLeafRule::RandomBoolean {
+            percent_true,
+            consistent_prefix,
+            ..
+        } => {
+            let trimmed = raw_value.trim();
+            let sample = random_boolean_scalar(
+                ctx.column,
+                trimmed.as_bytes(),
+                *percent_true,
+                consistent_prefix.as_ref(),
+                &mut ctx.scratch.categorical_rng,
+            )?;
+            Ok(LeafActionResult::ReplaceStr(if sample {
+                "true"
+            } else {
+                "false"
+            }))
         }
         CompiledLeafRule::RandomNumber {
             min,
@@ -1903,6 +1954,27 @@ pub(crate) fn mutate_json_leaf<'a>(
         return Ok(LeafMutation::Modified);
     }
 
+    if let CompiledLeafRule::RandomBoolean {
+        percent_true,
+        consistent_prefix,
+        preserve_nulls,
+    } = rule
+        && matches!(val, Value::Null)
+    {
+        if *preserve_nulls {
+            return Ok(LeafMutation::Unmodified);
+        }
+        let sample = random_boolean_scalar(
+            ctx.column,
+            ENTITY_KEY_ABSENT_TAG,
+            *percent_true,
+            consistent_prefix.as_ref(),
+            &mut ctx.scratch.categorical_rng,
+        )?;
+        *val = Value::Bool(sample);
+        return Ok(LeafMutation::Modified);
+    }
+
     if let CompiledLeafRule::RandomNumber {
         min,
         max,
@@ -1975,6 +2047,17 @@ pub(crate) fn mutate_json_leaf<'a>(
         LeafActionResult::ReplaceScrambleBuf => ctx.scratch.scramble.as_str(),
         LeafActionResult::ReplaceStr(s) => *s,
     };
+
+    if matches!(rule, CompiledLeafRule::RandomBoolean { .. }) && matches!(val, Value::Bool(_)) {
+        if replacement == "true" {
+            *val = Value::Bool(true);
+            return Ok(LeafMutation::Modified);
+        }
+        if replacement == "false" {
+            *val = Value::Bool(false);
+            return Ok(LeafMutation::Modified);
+        }
+    }
 
     if matches!(
         rule,

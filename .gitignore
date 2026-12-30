@@ -30,10 +30,16 @@ npm-debug.log*
 yarn-error.log*
 pnpm-debug.log*
 
-# ── Python helpers (docs/deck/build.py etc.) ─────────────────────────
+# ── Python helpers & SDK packages ───────────────────────────────────
 __pycache__/
 *.py[cod]
 .venv/
+.venv-python-sdk/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+python/**/build/
+python/**/dist/
 
 # ── Secrets and keys: never commit (ADR 0008) ────────────────────────
 .env

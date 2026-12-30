@@ -51,3 +51,8 @@ harness = false
 [[bench]]
 name = "concurrent_key_fetch"
 harness = false
+
+[[bench]]
+name = "geo_kdtree"
+harness = false
+

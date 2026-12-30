@@ -1596,6 +1596,14 @@ describe('parsePolicyImportJson', () => {
                 on_element_error: 'null',
               },
             },
+            {
+              column: 'rand_bool_col',
+              action: 'random_boolean',
+              classification: 'public',
+              transform_params: {
+                percent_true: 75,
+              },
+            },
           ],
           rows: [],
         },

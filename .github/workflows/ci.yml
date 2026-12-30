@@ -447,6 +447,30 @@ jobs:
       - name: Run deploy/dev Python unit tests
         run: python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v
 
+  python-sdk:
+    name: Python · SDK, Airflow, Dagster & OpenAPI contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Python SDK, Airflow provider, and Dagster packages
+        run: |
+          python3 -m venv .venv-python-sdk
+          .venv-python-sdk/bin/pip install --upgrade pip
+          .venv-python-sdk/bin/pip install \
+            -e python/unbak-sdk \
+            -e python/apache-airflow-providers-unbak \
+            -e python/dagster-unbak \
+            pytest pytest-asyncio ruff
+      - name: Run Python SDK, orchestrator, and OpenAPI contract tests
+        working-directory: python
+        run: ../.venv-python-sdk/bin/pytest -v
+      - name: Lint Python packages with ruff
+        working-directory: python
+        run: ../.venv-python-sdk/bin/ruff check .
+
   containers:
     name: Containers · build
     needs: detect

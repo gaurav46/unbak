@@ -64,6 +64,7 @@ export const POLICY_COLUMN_ACTIONS: readonly ColumnAction[] = [
   'custom_categorical',
   'sequential_integer',
   'random_number',
+  'random_boolean',
   'random_timestamp',
   'template',
   'algebraic',
@@ -140,6 +141,7 @@ export const ALLOWED_TRANSFORM_PARAM_KEYS: ReadonlySet<string> = new Set([
   'scale',
   'min',
   'max',
+  'percent_true',
   'start_timestamp',
   'end_timestamp',
   'value',
@@ -1055,6 +1057,20 @@ function validateTransformParams(
       };
     }
     params.max = raw.max;
+  }
+  if (raw.percent_true !== undefined && raw.percent_true !== null) {
+    if (
+      typeof raw.percent_true !== 'number' ||
+      !Number.isFinite(raw.percent_true) ||
+      raw.percent_true < 0 ||
+      raw.percent_true > 100
+    ) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.percent_true for ${context}: expected a finite number between 0 and 100.`,
+      };
+    }
+    params.percent_true = raw.percent_true;
   }
   if (
     params.min !== undefined &&
