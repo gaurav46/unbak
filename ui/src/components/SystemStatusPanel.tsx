@@ -677,6 +677,13 @@ export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
         })}
 
         <div className="rounded-xl border border-slate-200 bg-white shadow-xs">
+          <LoadingStatus
+            active={!(hasError && workers.length === 0) && workersQuery.isLoading}
+            as="p"
+            className="p-6 text-center text-xs text-on-surface-variant"
+          >
+            Loading tracked workers…
+          </LoadingStatus>
           {hasError && workers.length === 0 ? (
             <div
               data-testid="system-status-workers-unavailable"
@@ -691,11 +698,7 @@ export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
                   : 'Worker list unavailable while control plane API is unreachable.'}
               </p>
             </div>
-          ) : workersQuery.isLoading ? (
-            <LoadingStatus as="p" className="p-6 text-center text-xs text-on-surface-variant">
-              Loading tracked workers…
-            </LoadingStatus>
-          ) : filteredWorkers.length === 0 ? (
+          ) : workersQuery.isLoading ? null : filteredWorkers.length === 0 ? (
             <div className="flex flex-col items-center justify-center gap-2 p-8 text-center">
               <Server className="h-6 w-6 text-on-surface-variant" aria-hidden="true" />
               <p className="text-sm font-medium text-on-surface">

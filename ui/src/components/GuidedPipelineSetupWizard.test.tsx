@@ -3238,6 +3238,77 @@ describe('GuidedPipelineSetupWizard', () => {
     expect(await within(wizard).findByTestId('peer-approval-status-card')).toBeInTheDocument();
   });
 
+  it('keeps an empty role="status" node mounted for the Step 4 resume notice and renders Copy resume URL outside role="status"', async () => {
+    const user = userEvent.setup();
+    const PENDING_POLICY_ID = '00000000-0000-4000-8008-000000000890';
+
+    server.use(
+      http.get(`${API_BASE}/policies`, () =>
+        HttpResponse.json([
+          {
+            id: PENDING_POLICY_ID,
+            name: 'Clinical Resume Notice Policy',
+            description: 'Lower-env clinical de-id',
+            environment: 'lower-env',
+            target_mode: 'lake',
+            connection_id: CONN_CLINICAL,
+            sink_id: SINK_CH,
+            latest_version: 1,
+            latest_version_state: 'in_review',
+            latest_approved_version: null,
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-01T00:00:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/policies/${PENDING_POLICY_ID}/versions`, () =>
+        HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8009-000000000890',
+            policy_id: PENDING_POLICY_ID,
+            version: 1,
+            state: 'in_review',
+            definition_hash: 'fnv1a:v1',
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-01T00:00:00Z',
+            submitted_at: '2026-12-01T00:05:00Z',
+          },
+        ]),
+      ),
+    );
+
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=4&connectionId=${CONN_CLINICAL}&sinkId=${SINK_CH}&policyId=${PENDING_POLICY_ID}&version=1`,
+    );
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    const step4 = await within(wizard).findByTestId('wizard-step-4');
+    await within(step4).findByTestId('peer-approval-status-card');
+
+    const initialStatusNodes = within(step4).getAllByRole('status');
+    expect(initialStatusNodes.some((node) => node.textContent === '')).toBe(true);
+    expect(
+      within(step4).queryByRole('button', { name: /copy resume url/i }),
+    ).not.toBeInTheDocument();
+
+    await user.click(within(wizard).getByRole('button', { name: /save & resume later/i }));
+
+    const populatedStatus = within(step4)
+      .getAllByRole('status')
+      .find((node) => /progress saved\. bookmark or copy this url/i.test(node.textContent ?? ''));
+    expect(populatedStatus).toBeDefined();
+    expect(initialStatusNodes).toContain(populatedStatus);
+
+    const copyResumeBtn = within(step4).getByRole('button', { name: /copy resume url/i });
+    expect(
+      within(populatedStatus!).queryByRole('button', { name: /copy resume url/i }),
+    ).not.toBeInTheDocument();
+    expect(copyResumeBtn).toBeInTheDocument();
+  });
+
   it('surfaces wizard-discovery-error in the Step 3 empty-catalog callout when discovery fails', async () => {
     const user = userEvent.setup();
 

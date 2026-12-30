@@ -901,25 +901,41 @@ export function SchemaChangesPanel({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
+                  <LoadingStatus
+                    active={headerBadgeState.kind === 'loading'}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 bg-slate-50 px-3 py-1 text-xs font-semibold text-slate-700"
+                  >
+                    <span
+                      data-testid="drift-status-loading-pill"
+                      className="inline-flex items-center gap-1.5"
+                    >
+                      <LoaderCircle
+                        className="h-3.5 w-3.5 animate-spin shrink-0"
+                        aria-hidden="true"
+                      />
+                      Checking drift…
+                    </span>
+                  </LoadingStatus>
+                  <LoadingStatus
+                    active={headerBadgeState.kind === 'pipelines-loading'}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 bg-slate-50 px-3 py-1 text-xs font-semibold text-slate-700"
+                  >
+                    <span
+                      data-testid="pipeline-gates-loading-pill"
+                      className="inline-flex items-center gap-1.5"
+                    >
+                      <LoaderCircle
+                        className="h-3.5 w-3.5 animate-spin shrink-0"
+                        aria-hidden="true"
+                      />
+                      Checking pipeline gates…
+                    </span>
+                  </LoadingStatus>
                   {(() => {
                     switch (headerBadgeState.kind) {
                       case 'hidden':
-                        return null;
                       case 'loading':
-                        return (
-                          <LoadingStatus className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 bg-slate-50 px-3 py-1 text-xs font-semibold text-slate-700">
-                            <span
-                              data-testid="drift-status-loading-pill"
-                              className="inline-flex items-center gap-1.5"
-                            >
-                              <LoaderCircle
-                                className="h-3.5 w-3.5 animate-spin shrink-0"
-                                aria-hidden="true"
-                              />
-                              Checking drift…
-                            </span>
-                          </LoadingStatus>
-                        );
+                        return null;
                       case 'unavailable':
                         return (
                           <span
@@ -934,35 +950,18 @@ export function SchemaChangesPanel({
                           </span>
                         );
                       case 'pipelines-loading':
-                        return (
-                          <>
-                            {headerBadgeState.unresolvedBreakingCount > 0 && (
-                              <span
-                                data-testid="unresolved-breaking-pill"
-                                className="inline-flex items-center gap-1.5 rounded-full border border-rose-300 bg-rose-50 px-3 py-1 text-xs font-semibold text-rose-800"
-                              >
-                                <ShieldExclamationPoint
-                                  className="h-3.5 w-3.5 shrink-0"
-                                  aria-hidden="true"
-                                />
-                                {headerBadgeState.unresolvedBreakingCount} unresolved breaking
-                                change(s)
-                              </span>
-                            )}
-                            <LoadingStatus className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 bg-slate-50 px-3 py-1 text-xs font-semibold text-slate-700">
-                              <span
-                                data-testid="pipeline-gates-loading-pill"
-                                className="inline-flex items-center gap-1.5"
-                              >
-                                <LoaderCircle
-                                  className="h-3.5 w-3.5 animate-spin shrink-0"
-                                  aria-hidden="true"
-                                />
-                                Checking pipeline gates…
-                              </span>
-                            </LoadingStatus>
-                          </>
-                        );
+                        return headerBadgeState.unresolvedBreakingCount > 0 ? (
+                          <span
+                            data-testid="unresolved-breaking-pill"
+                            className="inline-flex items-center gap-1.5 rounded-full border border-rose-300 bg-rose-50 px-3 py-1 text-xs font-semibold text-rose-800"
+                          >
+                            <ShieldExclamationPoint
+                              className="h-3.5 w-3.5 shrink-0"
+                              aria-hidden="true"
+                            />
+                            {headerBadgeState.unresolvedBreakingCount} unresolved breaking change(s)
+                          </span>
+                        ) : null;
                       case 'pipelines-error':
                         return (
                           <>
@@ -1256,11 +1255,14 @@ export function SchemaChangesPanel({
 
       {/* Triage Table */}
       <div className="p-0">
-        {!snapshotId && emptyContext?.kind === 'loading' ? (
-          <div className="px-5 py-8 text-xs text-slate-500">
-            <LoadingStatus>Loading schema changes…</LoadingStatus>
-          </div>
-        ) : !snapshotId && emptyContext?.kind === 'error' ? (
+        <LoadingStatus
+          active={!snapshotId && emptyContext?.kind === 'loading'}
+          className="px-5 py-8 text-xs text-slate-500"
+        >
+          Loading schema changes…
+        </LoadingStatus>
+        {!snapshotId && emptyContext?.kind === 'loading' ? null : !snapshotId &&
+          emptyContext?.kind === 'error' ? (
           <div className="p-6">
             <EmptyState
               compact
@@ -1587,18 +1589,19 @@ function BulkTriageBar({
       </div>
 
       {/* Bottom Band: Pipeline Loading or Drift-Gate Guard Strip */}
-      {isBulkBlockedByPipelineLoading && (
-        <LoadingStatus className="border-t border-slate-200 bg-slate-50 px-5 py-2 text-xs text-slate-700">
-          <span
-            data-testid="bulk-breaking-gate-loading"
-            className="inline-flex items-center gap-2 font-medium"
-          >
-            <LoaderCircle className="h-3.5 w-3.5 animate-spin shrink-0" aria-hidden="true" />
-            Checking pipeline drift gates for {selectedBlockingBreakingCount} selected breaking{' '}
-            {selectedBlockingBreakingCount === 1 ? 'change' : 'changes'}…
-          </span>
-        </LoadingStatus>
-      )}
+      <LoadingStatus
+        active={isBulkBlockedByPipelineLoading}
+        className="border-t border-slate-200 bg-slate-50 px-5 py-2 text-xs text-slate-700"
+      >
+        <span
+          data-testid="bulk-breaking-gate-loading"
+          className="inline-flex items-center gap-2 font-medium"
+        >
+          <LoaderCircle className="h-3.5 w-3.5 animate-spin shrink-0" aria-hidden="true" />
+          Checking pipeline drift gates for {selectedBlockingBreakingCount} selected breaking{' '}
+          {selectedBlockingBreakingCount === 1 ? 'change' : 'changes'}…
+        </span>
+      </LoadingStatus>
 
       {requiresBreakingConfirmation && (
         <div

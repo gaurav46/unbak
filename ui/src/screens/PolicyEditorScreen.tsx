@@ -1116,11 +1116,9 @@ function CreatePolicyForm({
           <option value="lake">{formatTargetMode('lake')}</option>
         </Select>
       </label>
-      {depsLoading && (
-        <LoadingStatus as="p" className="text-xs text-slate-600">
-          Loading source connections and sinks…
-        </LoadingStatus>
-      )}
+      <LoadingStatus active={Boolean(depsLoading)} as="p" className="text-xs text-slate-600">
+        Loading source connections and sinks…
+      </LoadingStatus>
       {depsError && (
         <QueryErrorBanner
           error={depsError}
@@ -4199,11 +4197,10 @@ function PolicyVersionEditor({
                 </Select>
               </label>
             )}
-            {versionQuery.isLoading ? (
-              <LoadingStatus as="p" className="text-slate-500">
-                Loading version…
-              </LoadingStatus>
-            ) : versionQuery.error ? (
+            <LoadingStatus active={versionQuery.isLoading} as="p" className="text-slate-500">
+              Loading version…
+            </LoadingStatus>
+            {versionQuery.isLoading ? null : versionQuery.error ? (
               <span className="font-medium text-rose-700">Version unavailable</span>
             ) : viewedVersion ? (
               <>
@@ -5080,11 +5077,17 @@ function PolicyVersionEditor({
               </span>
             )}
           </div>
-          {latestApprovedVersion && baselineVersionQuery.isLoading ? (
-            <LoadingStatus as="p" className="text-xs text-slate-600">
-              Loading approved baseline v{latestApprovedVersion.version}…
-            </LoadingStatus>
-          ) : latestApprovedVersion && baselineVersionQuery.error ? (
+          <LoadingStatus
+            active={Boolean(latestApprovedVersion && baselineVersionQuery.isLoading)}
+            as="p"
+            className="text-xs text-slate-600"
+          >
+            {latestApprovedVersion
+              ? `Loading approved baseline v${latestApprovedVersion.version}…`
+              : null}
+          </LoadingStatus>
+          {latestApprovedVersion && baselineVersionQuery.isLoading ? null : latestApprovedVersion &&
+            baselineVersionQuery.error ? (
             <QueryErrorBanner
               error={baselineVersionQuery.error}
               title={`Unable to load approved baseline v${latestApprovedVersion.version}.`}
