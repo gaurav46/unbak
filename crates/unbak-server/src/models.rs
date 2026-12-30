@@ -468,8 +468,11 @@ pub struct RoleRecord {
     pub built_in: bool,
     /// Granular permissions granted by this role.
     pub permissions: Vec<Permission>,
-    /// Number of user accounts currently assigned this role.
+    /// Number of user accounts currently assigned this role directly.
     pub user_count: u32,
+    /// Number of user groups currently bound to this role.
+    #[serde(default)]
+    pub group_count: u32,
     /// Creation timestamp.
     pub created_at: Timestamp,
     /// Last modification timestamp.
@@ -508,6 +511,142 @@ pub struct DeleteRoleResponse {
     pub role_id: Uuid,
     /// Always `true`.
     pub deleted: bool,
+}
+
+/// Origin of a user's membership in a user group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupMembershipSource {
+    /// Added locally by an administrator.
+    Local,
+    /// Synchronized automatically from an OIDC identity provider group claim.
+    Oidc,
+}
+
+/// Compact summary of a user group attached to a [`UserProfile`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UserGroupSummary {
+    /// Unique group identifier.
+    pub id: Uuid,
+    /// Canonical lowercase group slug.
+    pub slug: String,
+    /// Human-readable group display name.
+    pub display_name: String,
+    /// Optional external OIDC claim bound to this group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_claim: Option<String>,
+    /// Assigned RBAC role slugs inherited by group members.
+    #[serde(default)]
+    pub roles: Vec<String>,
+    /// How this user became a member (`local` or `oidc`).
+    pub source: GroupMembershipSource,
+}
+
+/// Member entry returned inside [`UserGroupRecord`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GroupMemberSummary {
+    /// Member user UUID.
+    pub user_id: Uuid,
+    /// Member login username.
+    pub username: String,
+    /// Member display name.
+    pub display_name: String,
+    /// Whether the member account is currently active.
+    pub active: bool,
+    /// How this member was added (`local` or `oidc`).
+    pub source: GroupMembershipSource,
+    /// Timestamp when the membership was recorded.
+    pub added_at: Timestamp,
+}
+
+/// Named user group with assigned RBAC roles, members, optional OIDC claim binding,
+/// and resolved effective permissions.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UserGroupRecord {
+    /// Unique group identifier.
+    pub id: Uuid,
+    /// Unique lowercase slug (`^[a-z][a-z0-9_-]{1,63}$`).
+    pub slug: String,
+    /// Human-readable group display name.
+    pub display_name: String,
+    /// Optional group description.
+    pub description: String,
+    /// Optional OIDC `groups_claim` value bound to this group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_claim: Option<String>,
+    /// Assigned RBAC role slugs inherited by all members.
+    #[serde(default)]
+    pub roles: Vec<String>,
+    /// Union of granular permissions granted by `roles`.
+    #[serde(default)]
+    pub effective_permissions: Vec<Permission>,
+    /// Current members of this group.
+    #[serde(default)]
+    pub members: Vec<GroupMemberSummary>,
+    /// Number of members currently in this group.
+    pub member_count: u32,
+    /// Creation timestamp.
+    pub created_at: Timestamp,
+    /// Last modification timestamp.
+    pub updated_at: Timestamp,
+}
+
+/// Request body for `POST /api/groups` to create a named user group.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateGroupRequest {
+    /// Unique lowercase group slug (`^[a-z][a-z0-9_-]{1,63}$`).
+    pub slug: String,
+    /// Human-readable group display name.
+    pub display_name: String,
+    /// Optional description.
+    #[serde(default)]
+    pub description: String,
+    /// Optional external OIDC group claim binding.
+    #[serde(default)]
+    pub external_claim: Option<String>,
+    /// Optional initial RBAC role slugs (requires `roles:manage` when non-empty).
+    #[serde(default)]
+    pub roles: Vec<String>,
+}
+
+/// Request body for `PATCH /api/groups/{id}` to update group metadata, claim binding, or roles.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateGroupRequest {
+    /// Updated display name.
+    pub display_name: Option<String>,
+    /// Updated description.
+    pub description: Option<String>,
+    /// Updated external OIDC claim (pass empty string to clear).
+    #[serde(default)]
+    pub external_claim: Option<String>,
+    /// Replacement assigned RBAC role slugs (requires `roles:manage`).
+    pub roles: Option<Vec<String>>,
+}
+
+/// Request body for `POST /api/groups/{id}/members` to add a user to a group.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddGroupMemberRequest {
+    /// User UUID to add to the group.
+    pub user_id: Uuid,
+}
+
+/// Request body for `PUT /api/groups/{id}/roles` to replace a group's assigned RBAC roles.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetGroupRolesRequest {
+    /// Replacement assigned RBAC role slugs.
+    pub roles: Vec<String>,
+}
+
+/// Response returned by `DELETE /api/groups/{id}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeleteGroupResponse {
+    /// Deleted group ID.
+    pub group_id: Uuid,
+    /// Always `true`.
+    pub deleted: bool,
+    /// Number of active member sessions revoked immediately on deletion.
+    #[serde(default)]
+    pub revoked_sessions: u32,
 }
 
 /// Active storage mode label for the built-in in-memory metadata store.
@@ -715,9 +854,12 @@ pub struct UserProfile {
     /// Optional contact email address for invitations and self-service password recovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
-    /// Assigned RBAC role slugs (built-in or custom).
+    /// Assigned direct RBAC role slugs (built-in or custom).
     pub roles: Vec<String>,
-    /// Server-resolved effective granular permissions (`(role_perms U grants) \ denies`).
+    /// User groups this account belongs to (local and OIDC-synced).
+    #[serde(default)]
+    pub groups: Vec<UserGroupSummary>,
+    /// Server-resolved effective granular permissions (`(direct_role_perms U group_role_perms U grants) \ denies`).
     #[serde(default)]
     pub permissions: Vec<Permission>,
     /// Explicit per-user permission grants or denies.
@@ -1365,8 +1507,10 @@ pub struct OidcUserUpsert {
     pub display_name: String,
     /// Optional email claim.
     pub email: Option<String>,
-    /// Canonical Unbak RBAC role slugs mapped from IdP groups.
+    /// Canonical Unbak RBAC role slugs mapped from IdP groups via `UNBAK_OIDC_ROLE_MAPPING_JSON`.
     pub roles: Vec<String>,
+    /// Raw IdP group claim strings from the ID token for local group `external_claim` sync.
+    pub idp_groups: Vec<String>,
 }
 
 /// Login request body for `POST /api/auth/login`.
@@ -9206,6 +9350,7 @@ mod tests {
                 display_name: "Op".to_owned(),
                 email: None,
                 roles: vec!["operator".to_owned()],
+                groups: vec![],
                 permissions: Role::Operator.default_permissions().to_vec(),
                 permission_overrides: vec![],
                 active: true,

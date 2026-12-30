@@ -38,6 +38,7 @@ import {
 import type {
   AcceptInvitationRequest,
   AbortRunRequest,
+  AddGroupMemberRequest,
   ApiTokenStatus,
   ApiTokenSummary,
   ApprovalDecisionRequest,
@@ -59,6 +60,7 @@ import type {
   CreateApiTokenRequest,
   CreateClassificationRulePackRequest,
   CreateConnectionRequest,
+  CreateGroupRequest,
   CreateNotificationChannelRequest,
   CreatePipelineRequest,
   CreatePipelineTagRequest,
@@ -73,6 +75,7 @@ import type {
   DeleteSampleDatasetResponse,
   DiscoveryJob,
   EventSeverity,
+  GroupMemberSummary,
   ExportedTransformPreset,
   ImportTransformPresetItemResult,
   ImportTransformPresetsRequest,
@@ -157,6 +160,7 @@ import type {
   SecretRef,
   SecretUsageRef,
   SensitivityRecommendationGroup,
+  SetGroupRolesRequest,
   SignupRequest,
   ClearPipelineRequest,
   StartRunRequest,
@@ -178,6 +182,7 @@ import type {
   UnmaskSampleRequest,
   UpdateClassificationRulePackRequest,
   UpdateConnectionRequest,
+  UpdateGroupRequest,
   UpdateNotificationChannelRequest,
   UpdatePipelineRequest,
   UpdatePipelineScheduleRequest,
@@ -193,6 +198,7 @@ import type {
   UpdateWorkspaceSmtpSettingsRequest,
   UsageSummaryResponse,
   RequestPasswordResetRequest,
+  UserGroupRecord,
   UserProfile,
   WorkerFleetStatus,
   WorkerStatus,
@@ -473,6 +479,9 @@ const EVENT_SCREEN: Record<RealtimeEventKind, string> = {
   role_created: 'users',
   role_updated: 'users',
   role_deleted: 'users',
+  group_created: 'users',
+  group_updated: 'users',
+  group_deleted: 'users',
   key_created: 'keys',
   key_updated: 'keys',
   key_deleted: 'keys',
@@ -1285,7 +1294,53 @@ function toApiTokenSummary(
 
 function roleRecordWithCounts(role: RoleRecord): RoleRecord {
   const userCount = state.users.filter((u) => u.roles.includes(role.name)).length;
-  return { ...role, permissions: [...role.permissions], user_count: userCount };
+  const groupCount = state.groups.filter((g) => g.roles.includes(role.name)).length;
+  return {
+    ...role,
+    permissions: [...role.permissions],
+    user_count: userCount,
+    group_count: groupCount,
+  };
+}
+
+function toGroupRecord(group: MockState['groups'][number]): UserGroupRecord {
+  const members: GroupMemberSummary[] = group.members
+    .map((m) => {
+      const u = state.users.find((candidate) => candidate.id === m.user_id);
+      if (!u) return null;
+      return {
+        user_id: u.id,
+        username: u.username,
+        display_name: u.display_name,
+        active: u.active,
+        source: m.source,
+        added_at: m.added_at,
+      };
+    })
+    .filter((m): m is GroupMemberSummary => m !== null)
+    .sort((a, b) => a.username.localeCompare(b.username));
+  return {
+    id: group.id,
+    slug: group.slug,
+    display_name: group.display_name,
+    description: group.description,
+    external_claim: group.external_claim,
+    roles: [...group.roles],
+    effective_permissions: resolveEffectivePermissions(group.roles, [], state.roles),
+    members,
+    member_count: members.length,
+    created_at: group.created_at,
+    updated_at: group.updated_at,
+  };
+}
+
+function roleGrantsSodPrivilege(roleSlug: string): boolean {
+  if (roleSlug === 'approver') return true;
+  const role = state.roles.find((r) => r.name === roleSlug);
+  if (!role) return false;
+  return (
+    role.permissions.includes('policies:approve') || role.permissions.includes('samples:unmask')
+  );
 }
 
 function countActiveFullAdmins(opts?: {
@@ -4982,6 +5037,12 @@ export const handlers: HttpHandler[] = [
         `role \`${role.name}\` is still assigned to ${assigned} user(s); reassign them before deleting`,
       );
     }
+    const groupCount = state.groups.filter((g) => g.roles.includes(role.name)).length;
+    if (groupCount > 0) {
+      throw conflict(
+        `role \`${role.name}\` is still bound to ${groupCount} user group(s); remove it from those groups before deleting`,
+      );
+    }
     state.roles.splice(idx, 1);
     await appendMockAuditEntry(state, {
       actor_id: caller.id,
@@ -4999,6 +5060,278 @@ export const handlers: HttpHandler[] = [
       severity: 'warning',
     });
     return { role_id: roleId, deleted: true };
+  }),
+
+  // --- user groups ----------------------------------------------------------------------------
+  route('get', '/groups', ({ caller }) => {
+    requireAnyPermission(caller, ['users:manage', 'roles:manage']);
+    return state.groups
+      .map(toGroupRecord)
+      .sort((a, b) => a.display_name.localeCompare(b.display_name));
+  }),
+  route('get', '/groups/{id}', ({ params, caller }) => {
+    requireAnyPermission(caller, ['users:manage', 'roles:manage']);
+    const group = state.groups.find((g) => g.id === (params.id ?? ''));
+    if (!group) throw notFound('group', params.id ?? '');
+    return toGroupRecord(group);
+  }),
+  route(
+    'post',
+    '/groups',
+    async ({ request, caller }) => {
+      requirePermission(caller, 'users:manage');
+      const body = await jsonBody<CreateGroupRequest>(request);
+      const slug = body.slug?.trim().toLowerCase() ?? '';
+      if (!/^[a-z][a-z0-9_-]{1,63}$/.test(slug)) {
+        throw validation('group slug must be 2–64 lowercase letters, digits, `_`, or `-`');
+      }
+      const displayName = body.display_name?.trim() ?? '';
+      if (!displayName) throw validation('group display_name must be non-empty');
+      if (state.groups.some((g) => g.slug === slug)) {
+        throw conflict(`group \`${slug}\` already exists`);
+      }
+      const externalClaim = body.external_claim?.trim() ? body.external_claim.trim() : null;
+      if (externalClaim && state.groups.some((g) => g.external_claim === externalClaim)) {
+        throw conflict(`external_claim \`${externalClaim}\` is already bound to another group`);
+      }
+      const roles = [...new Set((body.roles ?? []).map((r) => r.trim()).filter(Boolean))];
+      if (roles.length > 0) {
+        requirePermission(caller, 'roles:manage');
+        for (const r of roles) {
+          if (!state.roles.some((known) => known.name === r)) {
+            throw validation(`unknown role \`${r}\``);
+          }
+        }
+      }
+      const now = new Date().toISOString();
+      const created = {
+        id: nextMockId(MOCK_ID_KIND.group),
+        slug,
+        display_name: displayName,
+        description: body.description?.trim() ?? '',
+        external_claim: externalClaim,
+        roles,
+        members: [],
+        created_at: now,
+        updated_at: now,
+      };
+      state.groups.push(created);
+      await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: primaryRoleOf(caller),
+        action: 'group.create',
+        resource_kind: 'group',
+        resource_id: created.id,
+        metadata: { slug: created.slug, roles: created.roles },
+      });
+      emitMockEvent(caller, {
+        kind: 'group_created',
+        resourceKind: 'group',
+        resourceId: created.id,
+        summary: `${caller.username} created user group "${created.display_name}"`,
+        severity: 'success',
+      });
+      return toGroupRecord(created);
+    },
+    { status: 201 },
+  ),
+  route('patch', '/groups/{id}', async ({ request, params, caller }) => {
+    requirePermission(caller, 'users:manage');
+    const groupId = params.id ?? '';
+    const group = state.groups.find((g) => g.id === groupId);
+    if (!group) throw notFound('group', groupId);
+    const body = await jsonBody<UpdateGroupRequest>(request);
+    if (body.display_name !== undefined && body.display_name !== null) {
+      const next = body.display_name.trim();
+      if (!next) throw validation('group display_name must be non-empty');
+      group.display_name = next;
+    }
+    if (body.description !== undefined && body.description !== null) {
+      group.description = body.description.trim();
+    }
+    if (body.external_claim !== undefined) {
+      const nextClaim = body.external_claim?.trim() ? body.external_claim.trim() : null;
+      if (
+        nextClaim &&
+        state.groups.some((g) => g.id !== groupId && g.external_claim === nextClaim)
+      ) {
+        throw conflict(`external_claim \`${nextClaim}\` is already bound to another group`);
+      }
+      group.external_claim = nextClaim;
+    }
+    group.updated_at = new Date().toISOString();
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'group.update',
+      resource_kind: 'group',
+      resource_id: groupId,
+      metadata: { slug: group.slug, external_claim: group.external_claim },
+    });
+    emitMockEvent(caller, {
+      kind: 'group_updated',
+      resourceKind: 'group',
+      resourceId: groupId,
+      summary: `${caller.username} updated user group "${group.display_name}"`,
+      severity: 'info',
+    });
+    return toGroupRecord(group);
+  }),
+  route('delete', '/groups/{id}', async ({ params, caller }) => {
+    requirePermission(caller, 'users:manage');
+    const groupId = params.id ?? '';
+    const idx = state.groups.findIndex((g) => g.id === groupId);
+    if (idx === -1) throw notFound('group', groupId);
+    const group = state.groups[idx]!;
+    state.groups.splice(idx, 1);
+    let revokedSessions = 0;
+    const revokedUserIds: string[] = [];
+    for (const m of group.members) {
+      revokedSessions += revokeUserTokens(m.user_id, true).total;
+      revokedUserIds.push(m.user_id);
+    }
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'group.delete',
+      resource_kind: 'group',
+      resource_id: groupId,
+      metadata: { slug: group.slug, revoked_sessions: revokedSessions },
+    });
+    emitMockEvent(caller, {
+      kind: 'group_deleted',
+      resourceKind: 'group',
+      resourceId: groupId,
+      summary: `${caller.username} deleted user group "${group.display_name}"`,
+      severity: 'warning',
+      revokedUserIds,
+    });
+    return { group_id: groupId, deleted: true, revoked_sessions: revokedSessions };
+  }),
+  route('post', '/groups/{id}/members', async ({ request, params, caller }) => {
+    requirePermission(caller, 'users:manage');
+    const groupId = params.id ?? '';
+    const group = state.groups.find((g) => g.id === groupId);
+    if (!group) throw notFound('group', groupId);
+    const body = await jsonBody<AddGroupMemberRequest>(request);
+    const target = state.users.find((u) => u.id === body.user_id);
+    if (!target) throw notFound('user', body.user_id ?? '');
+    if (body.user_id === caller.id && group.roles.some(roleGrantsSodPrivilege)) {
+      throw forbidden(
+        'separation-of-duties policy: you cannot add yourself to a group granting approver, samples:unmask, or policies:approve',
+      );
+    }
+    if (!group.members.some((m) => m.user_id === target.id)) {
+      group.members.push({
+        user_id: target.id,
+        source: 'local',
+        added_at: new Date().toISOString(),
+      });
+      group.updated_at = new Date().toISOString();
+    }
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'group.member.add',
+      resource_kind: 'group',
+      resource_id: groupId,
+      metadata: { slug: group.slug, user_id: target.id },
+    });
+    emitMockEvent(caller, {
+      kind: 'group_updated',
+      resourceKind: 'group',
+      resourceId: groupId,
+      summary: `${caller.username} added ${target.username} to "${group.display_name}"`,
+      severity: 'info',
+      updatedProfiles: [toProfile(target, state)],
+    });
+    return toGroupRecord(group);
+  }),
+  route('delete', '/groups/{id}/members/{user_id}', async ({ params, caller }) => {
+    requirePermission(caller, 'users:manage');
+    const groupId = params.id ?? '';
+    const userId = params.user_id ?? '';
+    const group = state.groups.find((g) => g.id === groupId);
+    if (!group) throw notFound('group', groupId);
+    const idx = group.members.findIndex((m) => m.user_id === userId);
+    if (idx === -1) throw notFound('group_member', userId);
+    group.members.splice(idx, 1);
+    group.updated_at = new Date().toISOString();
+    const revoked = revokeUserTokens(userId, true).total;
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'group.member.remove',
+      resource_kind: 'group',
+      resource_id: groupId,
+      metadata: { slug: group.slug, user_id: userId, revoked_sessions: revoked },
+    });
+    emitMockEvent(caller, {
+      kind: 'group_updated',
+      resourceKind: 'group',
+      resourceId: groupId,
+      summary: `${caller.username} removed a member from "${group.display_name}"`,
+      severity: 'warning',
+      revokedUserIds: [userId],
+    });
+    return toGroupRecord(group);
+  }),
+  route('put', '/groups/{id}/roles', async ({ request, params, caller }) => {
+    requirePermission(caller, 'roles:manage');
+    const groupId = params.id ?? '';
+    const group = state.groups.find((g) => g.id === groupId);
+    if (!group) throw notFound('group', groupId);
+    const body = await jsonBody<SetGroupRolesRequest>(request);
+    const nextRoles = [...new Set((body.roles ?? []).map((r) => r.trim()).filter(Boolean))];
+    for (const r of nextRoles) {
+      if (!state.roles.some((known) => known.name === r)) {
+        throw validation(`unknown role \`${r}\``);
+      }
+    }
+    const callerIsMember = group.members.some((m) => m.user_id === caller.id);
+    if (
+      callerIsMember &&
+      nextRoles.some((r) => !group.roles.includes(r) && roleGrantsSodPrivilege(r))
+    ) {
+      throw forbidden(
+        'separation-of-duties policy: you cannot attach approver, samples:unmask, or policies:approve to a group you belong to',
+      );
+    }
+    const removedAny = group.roles.some((r) => !nextRoles.includes(r));
+    group.roles = nextRoles;
+    group.updated_at = new Date().toISOString();
+    let revokedSessions = 0;
+    const revokedUserIds: string[] = [];
+    if (removedAny) {
+      for (const m of group.members) {
+        revokedSessions += revokeUserTokens(m.user_id, true).total;
+        revokedUserIds.push(m.user_id);
+      }
+    }
+    const updatedProfiles = removedAny
+      ? []
+      : group.members
+          .map((m) => state.users.find((u) => u.id === m.user_id))
+          .filter((u): u is MockState['users'][number] => u !== undefined)
+          .map((u) => toProfile(u, state));
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'group.roles.update',
+      resource_kind: 'group',
+      resource_id: groupId,
+      metadata: { slug: group.slug, roles: nextRoles, revoked_sessions: revokedSessions },
+    });
+    emitMockEvent(caller, {
+      kind: 'group_updated',
+      resourceKind: 'group',
+      resourceId: groupId,
+      summary: `${caller.username} updated roles for "${group.display_name}"`,
+      severity: removedAny ? 'warning' : 'info',
+      revokedUserIds,
+      updatedProfiles,
+    });
+    return toGroupRecord(group);
   }),
 
   // --- audit log ------------------------------------------------------------------------------

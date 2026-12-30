@@ -235,6 +235,15 @@ export type RoleRecord = Schemas['RoleRecord'];
 export type CreateRoleRequest = Schemas['CreateRoleRequest'];
 export type UpdateRoleRequest = Schemas['UpdateRoleRequest'];
 
+export type GroupMembershipSource = Schemas['GroupMembershipSource'];
+export type UserGroupSummary = Schemas['UserGroupSummary'];
+export type GroupMemberSummary = Schemas['GroupMemberSummary'];
+export type UserGroupRecord = Schemas['UserGroupRecord'];
+export type CreateGroupRequest = Schemas['CreateGroupRequest'];
+export type UpdateGroupRequest = Schemas['UpdateGroupRequest'];
+export type AddGroupMemberRequest = Schemas['AddGroupMemberRequest'];
+export type SetGroupRolesRequest = Schemas['SetGroupRolesRequest'];
+
 export type CreateUserRequest = Schemas['CreateUserRequest'];
 export type UpdateUserRequest = Schemas['UpdateUserRequest'];
 export type ResetPasswordRequest = Schemas['ResetPasswordRequest'];

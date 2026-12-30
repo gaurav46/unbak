@@ -26,6 +26,7 @@ import {
 } from './invalidationRegistry';
 import type {
   AbortRunRequest,
+  AddGroupMemberRequest,
   ApprovalDecisionRequest,
   ApprovalQueueEntry,
   BulkPipelineScheduleRequest,
@@ -40,6 +41,7 @@ import type {
   CreateApiTokenRequest,
   CreateClassificationRulePackRequest,
   CreateConnectionRequest,
+  CreateGroupRequest,
   CreateNotificationChannelRequest,
   CreatePipelineRequest,
   CreatePipelineTagRequest,
@@ -80,6 +82,7 @@ import type {
   RuntimeEnvironmentSettingsResponse,
   SchemaChangeSeverity,
   SchemaChangeStatus,
+  SetGroupRolesRequest,
   SourceSnapshot,
   ClearPipelineRequest,
   StartRunRequest,
@@ -91,6 +94,7 @@ import type {
   UnmaskSampleRequest,
   UpdateClassificationRulePackRequest,
   UpdateConnectionRequest,
+  UpdateGroupRequest,
   UpdateNotificationChannelRequest,
   UpdatePipelineRequest,
   UpdatePipelineScheduleRequest,
@@ -2658,6 +2662,99 @@ export function useDeleteRole() {
     mutationFn: (roleId: string) => apiCall('delete', '/roles/{id}', { path: { id: roleId } }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['roles'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+      void invalidateGovernanceReadiness(queryClient);
+    },
+  });
+}
+
+export function useGroups(enabled = true) {
+  return useQuery({
+    queryKey: ['groups'],
+    enabled,
+    queryFn: ({ signal }) => apiCall('get', '/groups', { signal }),
+  });
+}
+
+export function useCreateGroup() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: CreateGroupRequest) => apiCall('post', '/groups', { body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['groups'] });
+      void queryClient.invalidateQueries({ queryKey: ['roles'] });
+      void queryClient.invalidateQueries({ queryKey: ['users'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useUpdateGroup() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ groupId, body }: { groupId: string; body: UpdateGroupRequest }) =>
+      apiCall('patch', '/groups/{id}', { path: { id: groupId }, body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['groups'] });
+      void queryClient.invalidateQueries({ queryKey: ['users'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useDeleteGroup() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (groupId: string) => apiCall('delete', '/groups/{id}', { path: { id: groupId } }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['groups'] });
+      void queryClient.invalidateQueries({ queryKey: ['roles'] });
+      void queryClient.invalidateQueries({ queryKey: ['users'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+      void invalidateGovernanceReadiness(queryClient);
+    },
+  });
+}
+
+export function useAddGroupMember() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ groupId, body }: { groupId: string; body: AddGroupMemberRequest }) =>
+      apiCall('post', '/groups/{id}/members', { path: { id: groupId }, body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['groups'] });
+      void queryClient.invalidateQueries({ queryKey: ['users'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+      void invalidateGovernanceReadiness(queryClient);
+    },
+  });
+}
+
+export function useRemoveGroupMember() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ groupId, userId }: { groupId: string; userId: string }) =>
+      apiCall('delete', '/groups/{id}/members/{user_id}', {
+        path: { id: groupId, user_id: userId },
+      }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['groups'] });
+      void queryClient.invalidateQueries({ queryKey: ['users'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+      void invalidateGovernanceReadiness(queryClient);
+    },
+  });
+}
+
+export function useSetGroupRoles() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ groupId, body }: { groupId: string; body: SetGroupRolesRequest }) =>
+      apiCall('put', '/groups/{id}/roles', { path: { id: groupId }, body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['groups'] });
+      void queryClient.invalidateQueries({ queryKey: ['roles'] });
+      void queryClient.invalidateQueries({ queryKey: ['users'] });
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
       void invalidateGovernanceReadiness(queryClient);
     },

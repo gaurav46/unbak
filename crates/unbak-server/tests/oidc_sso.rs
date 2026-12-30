@@ -886,3 +886,174 @@ async fn oidc_provisioned_user_cannot_bypass_sso_via_password_reset_or_local_log
         .expect("oidc local login");
     assert_eq!(oidc_local_login_resp.status(), StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn oidc_login_reconciles_local_group_external_claims_alongside_legacy_role_mapping() {
+    let (issuer, idp) = spawn_mock_idp().await;
+    let store = Arc::new(InMemoryStore::new());
+    let oidc = build_oidc_runtime(&issuer, false);
+    let app = build_router(AppState::new(store.clone()).with_oidc(oidc));
+
+    // Seed a local admin and create a local user group mapped to IdP claim "idp-clinical-ops".
+    let hash = hash_password_async(secret_string("admin-pass-123"))
+        .await
+        .expect("hash");
+    store
+        .create_user(NewUser {
+            username: "local-admin".to_owned(),
+            display_name: "Local Admin".to_owned(),
+            password_hash: hash,
+            roles: vec![Role::Admin],
+        })
+        .await
+        .expect("create admin");
+    let login_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({
+                        "username": "local-admin",
+                        "password": "admin-pass-123"
+                    }))
+                    .expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("admin login");
+    let admin_bytes = axum::body::to_bytes(login_resp.into_body(), 1024 * 1024)
+        .await
+        .expect("bytes");
+    let admin_login: LoginResponse = serde_json::from_slice(&admin_bytes).expect("parse login");
+
+    let create_group_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/groups")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", admin_login.access_token),
+                )
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({
+                        "slug": "clinical-ops",
+                        "display_name": "Clinical Operations",
+                        "external_claim": "idp-clinical-ops",
+                        "roles": ["operator"]
+                    }))
+                    .expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("create group");
+    assert_eq!(create_group_resp.status(), StatusCode::CREATED);
+
+    // 1. Login with ONLY "idp-clinical-ops" (not in legacy UNBAK_OIDC_ROLE_MAPPING_JSON).
+    *idp.next_groups.lock().expect("lock") = vec!["idp-clinical-ops".to_owned()];
+    let (code, state, cookie) = run_authorize_and_idp(&app, None).await;
+    let cb_resp = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/auth/oidc/callback?code={code}&state={state}"))
+                .header(header::COOKIE, cookie)
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("callback");
+    assert_eq!(cb_resp.status(), StatusCode::FOUND);
+    let loc = cb_resp
+        .headers()
+        .get(header::LOCATION)
+        .expect("loc")
+        .to_str()
+        .expect("str");
+    let parsed_cb = reqwest::Url::parse(&format!("https://console.invalid{loc}")).expect("url");
+    let cb_params: HashMap<String, String> = parsed_cb.query_pairs().into_owned().collect();
+    let handoff = cb_params.get("code").expect("handoff code");
+    let ex_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/auth/oidc/exchange")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({ "code": handoff })).expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("exchange");
+    assert_eq!(ex_resp.status(), StatusCode::OK);
+    let ex_bytes = axum::body::to_bytes(ex_resp.into_body(), 1024 * 1024)
+        .await
+        .expect("bytes");
+    let oidc_login: LoginResponse = serde_json::from_slice(&ex_bytes).expect("parse oidc login");
+
+    // User has no direct legacy roles, is a member of clinical-ops, and inherits operator perms.
+    assert!(oidc_login.user.roles.is_empty());
+    assert_eq!(oidc_login.user.groups.len(), 1);
+    assert_eq!(oidc_login.user.groups[0].slug, "clinical-ops");
+    assert!(
+        oidc_login
+            .user
+            .permissions
+            .iter()
+            .any(|p| p.as_str() == "runs:execute")
+    );
+
+    // 2. Subsequent login drops "idp-clinical-ops" and adds legacy "corp-viewers".
+    *idp.next_groups.lock().expect("lock") = vec!["corp-viewers".to_owned()];
+    let (code2, state2, cookie2) = run_authorize_and_idp(&app, None).await;
+    let cb_resp2 = app
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/api/auth/oidc/callback?code={code2}&state={state2}"
+            ))
+            .header(header::COOKIE, cookie2)
+            .body(axum::body::Body::empty())
+            .expect("req"),
+        )
+        .await
+        .expect("callback2");
+    assert_eq!(cb_resp2.status(), StatusCode::FOUND);
+    let loc2 = cb_resp2
+        .headers()
+        .get(header::LOCATION)
+        .expect("loc2")
+        .to_str()
+        .expect("str");
+    let parsed_cb2 = reqwest::Url::parse(&format!("https://console.invalid{loc2}")).expect("url2");
+    let cb_params2: HashMap<String, String> = parsed_cb2.query_pairs().into_owned().collect();
+    let handoff2 = cb_params2.get("code").expect("handoff2");
+    let ex_resp2 = app
+        .clone()
+        .oneshot(
+            Request::post("/api/auth/oidc/exchange")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({ "code": handoff2 })).expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("exchange2");
+    assert_eq!(ex_resp2.status(), StatusCode::OK);
+    let ex_bytes2 = axum::body::to_bytes(ex_resp2.into_body(), 1024 * 1024)
+        .await
+        .expect("bytes2");
+    let oidc_login2: LoginResponse = serde_json::from_slice(&ex_bytes2).expect("parse oidc login2");
+    assert_eq!(oidc_login2.user.roles, vec!["viewer".to_owned()]);
+    assert!(oidc_login2.user.groups.is_empty());
+    assert!(
+        !oidc_login2
+            .user
+            .permissions
+            .iter()
+            .any(|p| p.as_str() == "runs:execute")
+    );
+}

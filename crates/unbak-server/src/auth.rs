@@ -45,7 +45,22 @@ pub fn resolve_effective_permissions(
     role_permissions: impl IntoIterator<Item = Permission>,
     overrides: &[PermissionOverride],
 ) -> Vec<Permission> {
-    let mut allowed: BTreeSet<Permission> = role_permissions.into_iter().collect();
+    resolve_effective_permissions_with_groups(role_permissions, std::iter::empty(), overrides)
+}
+
+/// Compute effective permissions combining direct role permissions, inherited group role
+/// permissions, and per-user overrides under deny-by-default resolution
+/// (`(direct_role_perms U group_role_perms U grants) \ denies`).
+///
+/// Explicit `deny` overrides unconditionally win over both direct and group-inherited permissions
+/// as well as `grant` overrides (ADR 0006 & ADR 0012).
+pub fn resolve_effective_permissions_with_groups(
+    direct_role_permissions: impl IntoIterator<Item = Permission>,
+    group_role_permissions: impl IntoIterator<Item = Permission>,
+    overrides: &[PermissionOverride],
+) -> Vec<Permission> {
+    let mut allowed: BTreeSet<Permission> = direct_role_permissions.into_iter().collect();
+    allowed.extend(group_role_permissions);
     for ov in overrides {
         if ov.effect == PermissionEffect::Grant {
             allowed.insert(ov.permission);
@@ -742,6 +757,7 @@ mod tests {
             display_name: "Empty".to_owned(),
             email: None,
             roles: vec![],
+            groups: vec![],
             permissions: vec![Permission::CatalogRead],
             permission_overrides: vec![],
             active: true,
@@ -1168,5 +1184,45 @@ mod tests {
             Err(ServerError::Unauthorized(_))
         ));
         assert_eq!(store.pqc_verify_count(), 0);
+    }
+
+    #[test]
+    fn resolve_effective_permissions_with_groups_unions_roles_and_enforces_deny_precedence() {
+        let direct = vec![Permission::CatalogRead, Permission::PipelinesDryRun];
+        let group = vec![
+            Permission::CatalogRead,
+            Permission::PipelinesManage,
+            Permission::PoliciesAuthor,
+            Permission::PoliciesApprove,
+            Permission::SamplesUnmask,
+        ];
+        let overrides = vec![
+            PermissionOverride {
+                permission: Permission::AuditRead,
+                effect: PermissionEffect::Grant,
+                reason: "temporary audit review".to_owned(),
+            },
+            PermissionOverride {
+                permission: Permission::PoliciesApprove,
+                effect: PermissionEffect::Deny,
+                reason: "SoD restriction".to_owned(),
+            },
+            PermissionOverride {
+                permission: Permission::PipelinesManage,
+                effect: PermissionEffect::Deny,
+                reason: String::new(),
+            },
+        ];
+
+        let effective = resolve_effective_permissions_with_groups(direct, group, &overrides);
+
+        assert!(effective.contains(&Permission::CatalogRead));
+        assert!(effective.contains(&Permission::PipelinesDryRun));
+        assert!(effective.contains(&Permission::PoliciesAuthor));
+        assert!(effective.contains(&Permission::SamplesUnmask));
+        assert!(effective.contains(&Permission::AuditRead));
+        // Explicit denies override group-inherited permissions.
+        assert!(!effective.contains(&Permission::PoliciesApprove));
+        assert!(!effective.contains(&Permission::PipelinesManage));
     }
 }

@@ -32,20 +32,21 @@ use crate::events::{
     RealtimeEventRouteContext,
 };
 use crate::models::{
-    AbortRunRequest, ActiveSessionSummary, AffectedPolicyRef, ApiTokenSummary,
-    ApplySchemaChangesToDraftRequest, ApplySchemaChangesToDraftResponse, ApprovalDecisionRequest,
-    ApprovalQueueEntry, AuditEntry, AuditListResponse, AuditVerifyResponse,
-    BulkPipelineScheduleRequest, BulkPipelineScheduleResponse, CatalogColumnDto, CatalogResponse,
-    CatalogTableDto, ClassificationLabel, ClassificationListResponse, ClassificationRecord,
-    ClassificationRulePackRecord, ClearPipelineRequest, ClonePipelineRequest, ClonePolicyRequest,
-    ColumnAction, CommitRunRequest, CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse,
-    CompletePartitionRequest, CompleteProbeJobRequest, ComplianceReport,
-    ConfirmPasswordResetResponse, Connection, ConnectionOverview, CreateApiTokenRequest,
-    CreateApiTokenResponse, CreateClassificationRulePackRequest, CreateConnectionRequest,
+    AbortRunRequest, ActiveSessionSummary, AddGroupMemberRequest, AffectedPolicyRef,
+    ApiTokenSummary, ApplySchemaChangesToDraftRequest, ApplySchemaChangesToDraftResponse,
+    ApprovalDecisionRequest, ApprovalQueueEntry, AuditEntry, AuditListResponse,
+    AuditVerifyResponse, BulkPipelineScheduleRequest, BulkPipelineScheduleResponse,
+    CatalogColumnDto, CatalogResponse, CatalogTableDto, ClassificationLabel,
+    ClassificationListResponse, ClassificationRecord, ClassificationRulePackRecord,
+    ClearPipelineRequest, ClonePipelineRequest, ClonePolicyRequest, ColumnAction, CommitRunRequest,
+    CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, CompletePartitionRequest,
+    CompleteProbeJobRequest, ComplianceReport, ConfirmPasswordResetResponse, Connection,
+    ConnectionOverview, CreateApiTokenRequest, CreateApiTokenResponse,
+    CreateClassificationRulePackRequest, CreateConnectionRequest, CreateGroupRequest,
     CreateNotificationChannelRequest, CreatePipelineRequest, CreatePipelineTagRequest,
     CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest,
     CreateSinkRequest, CreateTransformPresetRequest, CreateUserInvitationRequest,
-    DeleteClassificationRulePackResponse, DeleteConnectionResponse,
+    DeleteClassificationRulePackResponse, DeleteConnectionResponse, DeleteGroupResponse,
     DeleteNotificationChannelResponse, DeletePipelineResponse, DeletePipelineTagResponse,
     DeleteRoleResponse, DeleteSampleDatasetResponse, DeleteSecretResponse, DeleteSinkResponse,
     DeleteTransformPresetResponse, DeleteUserResponse, DiscoveryJob, DocEntry, DryRunResponse,
@@ -70,17 +71,18 @@ use crate::models::{
     RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogMode,
     RunLogsResponse, RunPartition, RunStatus, RuntimeEnvironmentSettingOverride,
     ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
-    SchemaChangesSummary, SecretRef, SeedSampleDatasetResponse, SetTableWatermarkRequest,
-    SinkPolicyTablesEntry, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
-    SuggestionStatus, TableWatermark, TableWatermarkListResponse, TimeoutWatchdogOutcome,
-    TransformParams, TransformPresetExportBundle, TransformPresetRecord, TransformPresetUsage,
-    UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
-    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
+    SchemaChangesSummary, SecretRef, SeedSampleDatasetResponse, SetGroupRolesRequest,
+    SetTableWatermarkRequest, SinkPolicyTablesEntry, SinkRecord, SourceSnapshot,
+    StartPostJobRequest, StartRunRequest, SuggestionStatus, TableWatermark,
+    TableWatermarkListResponse, TimeoutWatchdogOutcome, TransformParams,
+    TransformPresetExportBundle, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
+    UpdateGroupRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
     UpdatePipelineScheduleRequest, UpdatePipelineTagRequest, UpdatePolicyRequest,
     UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest,
     UpdateUserRequest, UpdateWorkspaceSignupSettingsRequest, UpdateWorkspaceSmtpSettingsRequest,
-    UpsertDocRequest, UsageExportResult, UsageSummaryResponse, UserInvitation, UserProfile,
-    ValidateInvitationResponse, ValidatePasswordResetResponse, WebhookCustomHeader,
+    UpsertDocRequest, UsageExportResult, UsageSummaryResponse, UserGroupRecord, UserInvitation,
+    UserProfile, ValidateInvitationResponse, ValidatePasswordResetResponse, WebhookCustomHeader,
     WebhookPayloadProperty, WorkerActivityKind, WorkerFleetSummary, WorkerFleetTransition,
     WorkerMemoryTelemetry, WorkerStatus, WorkspacePipelineHealthSummaryResponse,
     WorkspaceSignupSettings, WorkspaceSmtpSettings,
@@ -3968,6 +3970,59 @@ pub trait MetadataStore: Send + Sync {
     /// enforce role target-dominance (`prev_perms ⊆ actor.permissions`), returning
     /// [`ServerError::Forbidden`] if the role holds any permission `actor` lacks.
     async fn delete_role(&self, actor: &AuthUser, role_id: Uuid) -> Result<DeleteRoleResponse>;
+
+    /// List all named user groups with their assigned roles, members, and resolved effective permissions.
+    async fn list_groups(&self) -> Result<Vec<UserGroupRecord>>;
+
+    /// Fetch a single named user group by ID.
+    async fn get_group(&self, group_id: Uuid) -> Result<UserGroupRecord>;
+
+    /// Create a named user group with optional external OIDC claim binding and initial roles.
+    async fn create_group(
+        &self,
+        actor: &AuthUser,
+        req: CreateGroupRequest,
+    ) -> Result<UserGroupRecord>;
+
+    /// Update a user group's display name, description, external OIDC claim, or role bindings.
+    async fn update_group(
+        &self,
+        actor: &AuthUser,
+        group_id: Uuid,
+        req: UpdateGroupRequest,
+    ) -> Result<(UserGroupRecord, Vec<Uuid>)>;
+
+    /// Delete a user group and immediately revoke active sessions for all affected members.
+    async fn delete_group(
+        &self,
+        actor: &AuthUser,
+        group_id: Uuid,
+    ) -> Result<(DeleteGroupResponse, Vec<Uuid>)>;
+
+    /// Add a user as a local member of a user group (enforcing separation of duties).
+    async fn add_group_member(
+        &self,
+        actor: &AuthUser,
+        group_id: Uuid,
+        req: AddGroupMemberRequest,
+    ) -> Result<UserGroupRecord>;
+
+    /// Remove a user from a user group and immediately revoke their active sessions.
+    async fn remove_group_member(
+        &self,
+        actor: &AuthUser,
+        group_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<UserGroupRecord>;
+
+    /// Replace a user group's assigned RBAC roles, enforcing separation of duties and revoking
+    /// active member sessions immediately when any role is removed.
+    async fn set_group_roles(
+        &self,
+        actor: &AuthUser,
+        group_id: Uuid,
+        req: SetGroupRolesRequest,
+    ) -> Result<(UserGroupRecord, Vec<Uuid>)>;
 
     /// List all configured outbound notification channels ordered by creation timestamp.
     async fn list_notification_channels(&self) -> Result<Vec<NotificationChannel>>;

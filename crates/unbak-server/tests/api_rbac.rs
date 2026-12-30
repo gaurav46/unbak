@@ -6811,3 +6811,388 @@ async fn pipeline_timeline_enforces_rbac_merges_sources_filters_and_preserves_au
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn user_groups_crud_inheritance_deny_precedence_and_role_deletion_guard() {
+    let h = setup_harness().await;
+
+    // 1. Viewer cannot list or create groups.
+    let (st, _) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/groups",
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/groups",
+        Some(&h.viewer_tok),
+        Some(json!({ "slug": "clinical-eng", "display_name": "Clinical Engineering" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 2. Create a custom role and a group referencing it.
+    let (st, custom_role) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/roles",
+        Some(&h.admin_tok),
+        Some(json!({
+            "name": "group_qa_role",
+            "display_name": "Group QA Role",
+            "description": "Custom QA role bound to a group",
+            "permissions": ["catalog:read", "pipelines:dry_run", "pipelines:manage"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create custom role: {custom_role}");
+    let custom_role_id = custom_role["id"].as_str().expect("role id").to_owned();
+
+    let (st, group) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/groups",
+        Some(&h.admin_tok),
+        Some(json!({
+            "slug": "clinical-eng",
+            "display_name": "Clinical Engineering",
+            "description": "Clinical pipelines team",
+            "external_claim": "idp-clinical-eng",
+            "roles": ["group_qa_role"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create group: {group}");
+    let group_id = group["id"].as_str().expect("group id").to_owned();
+    assert_eq!(group["slug"], "clinical-eng");
+    assert_eq!(group["external_claim"], "idp-clinical-eng");
+
+    // 3. Role bound to an active group cannot be deleted (409 Conflict).
+    let (st, del_role_err) = send_json(
+        &h.app,
+        Method::DELETE,
+        &format!("/api/roles/{custom_role_id}"),
+        Some(&h.admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "expected 409: {del_role_err}");
+
+    // 4. Add viewer to group; viewer inherits pipelines:manage via group_qa_role.
+    let (st, users_json) =
+        send_json(&h.app, Method::GET, "/api/users", Some(&h.admin_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let viewer_id = users_json
+        .as_array()
+        .expect("users array")
+        .iter()
+        .find(|u| u["username"] == "viewer")
+        .expect("viewer user")["id"]
+        .as_str()
+        .expect("viewer id")
+        .to_owned();
+
+    let (st, updated_group) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/groups/{group_id}/members"),
+        Some(&h.admin_tok),
+        Some(json!({ "user_id": viewer_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "add member: {updated_group}");
+    assert_eq!(updated_group["member_count"], 1);
+
+    let (st, me_before_deny) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let perms: Vec<&str> = me_before_deny["permissions"]
+        .as_array()
+        .expect("perms")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        perms.contains(&"pipelines:manage"),
+        "inherited perm missing: {perms:?}"
+    );
+    assert_eq!(
+        me_before_deny["groups"].as_array().expect("groups").len(),
+        1
+    );
+
+    // 5. Explicit per-user deny overrides group-inherited pipelines:manage.
+    let (st, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/users/{viewer_id}"),
+        Some(&h.admin_tok),
+        Some(json!({
+            "permission_overrides": [{ "permission": "pipelines:manage", "effect": "deny" }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Re-login viewer after permission override revoked old session.
+    let (st, login_json) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({ "username": "viewer", "password": "pw-viewer-1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "re-login viewer: {login_json}");
+    let new_viewer_tok = login_json["access_token"].as_str().expect("tok").to_owned();
+    let (st, me_after_deny) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&new_viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let perms_after: Vec<&str> = me_after_deny["permissions"]
+        .as_array()
+        .expect("perms")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        !perms_after.contains(&"pipelines:manage"),
+        "deny must override group perm"
+    );
+
+    // 6. Unbinding role from group revokes member session immediately and unblocks role deletion.
+    let (st, _) = send_json(
+        &h.app,
+        Method::PUT,
+        &format!("/api/groups/{group_id}/roles"),
+        Some(&h.admin_tok),
+        Some(json!({ "roles": [] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&new_viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNAUTHORIZED,
+        "session must be revoked when group role removed"
+    );
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::DELETE,
+        &format!("/api/roles/{custom_role_id}"),
+        Some(&h.admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn user_groups_sod_guards_session_revocation_and_permission_boundaries() {
+    let h = setup_harness().await;
+
+    // Resolve admin user ID.
+    let (st, me_admin) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&h.admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_id = me_admin["id"].as_str().expect("admin id").to_owned();
+
+    // 1. Create a group granting approver role.
+    let (st, approver_group) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/groups",
+        Some(&h.admin_tok),
+        Some(json!({
+            "slug": "clinical-approvers",
+            "display_name": "Clinical Approvers",
+            "roles": ["approver"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let approver_group_id = approver_group["id"].as_str().expect("id").to_owned();
+
+    // 2. SoD: admin cannot add themselves to a group granting approver.
+    let (st, err) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/groups/{approver_group_id}/members"),
+        Some(&h.admin_tok),
+        Some(json!({ "user_id": admin_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "expected SoD 403: {err}");
+
+    // 3. SoD: admin cannot attach approver role to a group they already belong to.
+    let (st, neutral_group) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/groups",
+        Some(&h.admin_tok),
+        Some(json!({
+            "slug": "platform-ops",
+            "display_name": "Platform Ops",
+            "roles": ["viewer"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let neutral_group_id = neutral_group["id"].as_str().expect("id").to_owned();
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/groups/{neutral_group_id}/members"),
+        Some(&h.admin_tok),
+        Some(json!({ "user_id": admin_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, err) = send_json(
+        &h.app,
+        Method::PUT,
+        &format!("/api/groups/{neutral_group_id}/roles"),
+        Some(&h.admin_tok),
+        Some(json!({ "roles": ["viewer", "approver"] })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "expected SoD 403 on role update: {err}"
+    );
+
+    // 4. Member removal and group deletion immediately revoke member sessions.
+    let (st, users_json) =
+        send_json(&h.app, Method::GET, "/api/users", Some(&h.admin_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let steward_id = users_json
+        .as_array()
+        .expect("users")
+        .iter()
+        .find(|u| u["username"] == "steward")
+        .expect("steward")["id"]
+        .as_str()
+        .expect("steward id")
+        .to_owned();
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/groups/{neutral_group_id}/members"),
+        Some(&h.admin_tok),
+        Some(json!({ "user_id": steward_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::DELETE,
+        &format!("/api/groups/{neutral_group_id}/members/{steward_id}"),
+        Some(&h.admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&h.steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNAUTHORIZED,
+        "steward session must be revoked on member removal"
+    );
+
+    // Delete group revokes remaining members (re-add viewer then delete group).
+    let viewer_id = users_json
+        .as_array()
+        .expect("users")
+        .iter()
+        .find(|u| u["username"] == "viewer")
+        .expect("viewer")["id"]
+        .as_str()
+        .expect("viewer id")
+        .to_owned();
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/groups/{approver_group_id}/members"),
+        Some(&h.admin_tok),
+        Some(json!({ "user_id": viewer_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, del_resp) = send_json(
+        &h.app,
+        Method::DELETE,
+        &format!("/api/groups/{approver_group_id}"),
+        Some(&h.admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(del_resp["revoked_sessions"].as_u64().expect("revoked") >= 1);
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNAUTHORIZED,
+        "viewer session must be revoked on group deletion"
+    );
+
+    // 5. Audit log recorded group lifecycle, membership, and role mutations.
+    let audit = h.store.list_audit(Default::default()).await.expect("audit");
+    let actions: Vec<&str> = audit.entries.iter().map(|e| e.action.as_str()).collect();
+    assert!(actions.contains(&"group.create"));
+    assert!(actions.contains(&"group.member.add"));
+    assert!(actions.contains(&"group.member.remove"));
+    assert!(actions.contains(&"group.delete"));
+}
