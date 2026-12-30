@@ -733,4 +733,106 @@ describe('EnvironmentSettingsPanel accessibility', () => {
       within(auditRow).getByRole('button', { name: 'Edit audit_export_max_bytes' }),
     ).not.toHaveAttribute('aria-disabled', 'true');
   });
+
+  it('guards cross-row editing while another row save is in flight', async () => {
+    const user = userEvent.setup();
+    const onRequestNavigation = vi.fn((action: () => void) => {
+      action();
+      return true;
+    });
+
+    let resolveSave!: () => void;
+    const saveGate = new Promise<void>((resolve) => {
+      resolveSave = resolve;
+    });
+
+    const publicUrlDefault: RuntimeEnvironmentSettingEntry = {
+      key: 'public_url',
+      category: 'network',
+      description: 'Canonical public origin.',
+      value_type: 'string',
+      reload_mode: 'live',
+      dev_only: false,
+      default_value: null,
+      startup_value: null,
+      effective_value: null,
+      source: 'default',
+    };
+    const auditDefault: RuntimeEnvironmentSettingEntry = {
+      key: 'audit_export_max_bytes',
+      category: 'audit',
+      description: 'Maximum audit export size.',
+      value_type: 'integer',
+      unit: 'bytes',
+      reload_mode: 'live',
+      dev_only: false,
+      default_value: 5242880,
+      startup_value: null,
+      effective_value: 5242880,
+      source: 'default',
+    };
+    let currentPublicUrl = publicUrlDefault;
+
+    server.use(
+      http.get(`${API_BASE}/system/settings`, () =>
+        HttpResponse.json({ settings: [currentPublicUrl, auditDefault] }),
+      ),
+      http.put(`${API_BASE}/system/settings/public_url`, async () => {
+        await saveGate;
+        currentPublicUrl = {
+          ...publicUrlDefault,
+          effective_value: 'https://console.example.com',
+          source: 'override',
+        };
+        return HttpResponse.json(currentPublicUrl);
+      }),
+    );
+
+    renderPanel('casey.admin', { onRequestNavigation });
+
+    const publicUrlRow = await screen.findByTestId('setting-row-public_url');
+    const auditRow = screen.getByTestId('setting-row-audit_export_max_bytes');
+
+    await user.click(within(publicUrlRow).getByRole('button', { name: 'Edit public_url' }));
+    const urlInput = within(publicUrlRow).getByLabelText('Edit public_url');
+    await user.clear(urlInput);
+    await user.type(urlInput, 'https://console.example.com');
+    await user.click(within(publicUrlRow).getByRole('button', { name: 'Save public_url' }));
+
+    await waitFor(() => {
+      expect(
+        within(publicUrlRow).getByRole('button', { name: 'Saving public_url' }),
+      ).toHaveAttribute('aria-busy', 'true');
+    });
+
+    const otherEditButton = within(auditRow).getByRole('button', {
+      name: 'Edit audit_export_max_bytes',
+    });
+    expect(otherEditButton).toHaveAttribute('aria-disabled', 'true');
+
+    // Clicking another row's Edit button while save is in flight must not open its editor.
+    await user.click(otherEditButton);
+    expect(onRequestNavigation).not.toHaveBeenCalled();
+    expect(
+      within(auditRow).queryByRole('spinbutton', { name: 'Edit audit_export_max_bytes' }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(auditRow).queryByRole('button', { name: 'Save audit_export_max_bytes' }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(publicUrlRow).getByRole('textbox', { name: 'Edit public_url' }),
+    ).toBeInTheDocument();
+
+    resolveSave();
+    await waitFor(() => {
+      expect(within(publicUrlRow).getByRole('button', { name: 'Edit public_url' })).toHaveFocus();
+    });
+    expect(otherEditButton).not.toHaveAttribute('aria-disabled', 'true');
+
+    // Once the save completes, editing the other row works normally.
+    await user.click(otherEditButton);
+    expect(
+      within(auditRow).getByRole('spinbutton', { name: 'Edit audit_export_max_bytes' }),
+    ).toHaveFocus();
+  });
 });

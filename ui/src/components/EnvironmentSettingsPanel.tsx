@@ -331,6 +331,7 @@ export function EnvironmentSettingsPanel({
     editingEntry.effective_value !== true;
 
   const openRowEditor = (entry: RuntimeEnvironmentSettingEntry) => {
+    editingKeyRef.current = entry.key;
     setEditingKey(entry.key);
     setDraftValue(getInitialDraftValue(entry));
     setInlineError(null);
@@ -342,7 +343,7 @@ export function EnvironmentSettingsPanel({
   const startEditing = (entry: RuntimeEnvironmentSettingEntry) => {
     if (!canManageSettings || entry.reload_mode !== 'live') return;
     if (editingKey === entry.key) return;
-    if (resettingKeysRef.current.has(entry.key) || savingKeyRef.current === entry.key) return;
+    if (resettingKeysRef.current.has(entry.key) || savingKeyRef.current !== null) return;
     if (isEditingDirty && onRequestNavigation) {
       onRequestNavigation(() => openRowEditor(entry));
       return;
@@ -351,6 +352,7 @@ export function EnvironmentSettingsPanel({
   };
 
   const clearEditingState = () => {
+    editingKeyRef.current = null;
     setEditingKey(null);
     setDraftValue('');
     setInlineError(null);
@@ -418,9 +420,12 @@ export function EnvironmentSettingsPanel({
           body: { value: payloadValue },
         });
       }
-      loopbackRestoreFocusRef.current = false;
-      clearEditingState();
-      if (shouldRestoreFocus) {
+      const isStillEditingEntry = editingKeyRef.current === entry.key;
+      if (isStillEditingEntry) {
+        loopbackRestoreFocusRef.current = false;
+        clearEditingState();
+      }
+      if (shouldRestoreFocus && (isStillEditingEntry || editingKeyRef.current === null)) {
         queueFocus({
           kind: 'edit-button',
           key: entry.key,
@@ -429,13 +434,18 @@ export function EnvironmentSettingsPanel({
       }
       announce(isClearingPublicUrl ? `Cleared ${entry.key}.` : `Updated ${entry.key}.`);
     } catch (err) {
-      setInlineError(errorMessage(err));
-      loopbackRestoreFocusRef.current = false;
-      setLoopbackConfirmOpen(false);
+      const isStillEditingEntry = editingKeyRef.current === entry.key;
+      if (isStillEditingEntry) {
+        setInlineError(errorMessage(err));
+        loopbackRestoreFocusRef.current = false;
+        setLoopbackConfirmOpen(false);
+      } else {
+        setActionError(errorMessage(err));
+      }
       if (shouldRethrow) {
         throw err;
       }
-      if (shouldRestoreFocus) {
+      if (shouldRestoreFocus && isStillEditingEntry) {
         queueFocus({ kind: 'editor', key: entry.key });
       }
     } finally {
@@ -901,11 +911,13 @@ export function EnvironmentSettingsPanel({
                                   <SoftDisabledButton
                                     id={editButtonId}
                                     type="button"
-                                    disabled={isRowMutating}
+                                    disabled={isRowMutating || savingKey !== null}
                                     disabledReason={
                                       isResettingThis
                                         ? `Wait for ${entry.key} to finish resetting.`
-                                        : undefined
+                                        : savingKey !== null
+                                          ? `Wait for ${savingKey} to finish saving.`
+                                          : undefined
                                     }
                                     aria-label={`Edit ${entry.key}`}
                                     onClick={() => startEditing(entry)}
