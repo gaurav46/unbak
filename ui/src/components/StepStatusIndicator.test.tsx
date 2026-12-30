@@ -54,4 +54,13 @@ describe('StepStatusIndicator', () => {
     expect(icon).toHaveClass('mt-0.5');
     expect(screen.getByText('Passed')).toHaveClass('sr-only');
   });
+
+  it('renders static running visual without infinite animate-spin', () => {
+    const { container } = render(<StepStatusIndicator status="running" />);
+
+    const icon = container.querySelector('svg[aria-hidden="true"]');
+    expect(icon).toBeInTheDocument();
+    expect(icon).not.toHaveClass('animate-spin');
+    expect(screen.getByText('Running')).toHaveClass('sr-only');
+  });
 });
