@@ -551,7 +551,7 @@ async fn sink_policy_tables_reduces_request_count_and_payload_bytes_vs_policy_ex
         for t_idx in 0..TABLES_PER_POLICY {
             let mut cols_json = Vec::with_capacity(COLUMNS_PER_TABLE);
             for c_idx in 0..COLUMNS_PER_TABLE {
-                let (action, classification) = if c_idx % 3 == 0 {
+                let (action, classification) = if c_idx.is_multiple_of(3) {
                     ("drop", "phi.direct")
                 } else {
                     ("keep", "public")

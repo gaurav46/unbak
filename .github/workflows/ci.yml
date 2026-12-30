@@ -22,7 +22,7 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
-  # Jobs below switch on as the code lands (Cargo.toml, fuzz/, ui/), so CI is green on a docs-only tree.
+  # Jobs below switch on as the code lands (Cargo.toml, fuzz/, ui/) and scope to changed paths on PRs.
   detect:
     name: Detect components
     runs-on: ubuntu-latest
@@ -32,29 +32,48 @@ jobs:
       fuzz: ${{ steps.d.outputs.fuzz }}
       fuzz_targets: ${{ steps.d.outputs.fuzz_targets }}
       ui: ${{ steps.d.outputs.ui }}
+      docs: ${{ steps.d.outputs.docs }}
+      helm: ${{ steps.d.outputs.helm }}
+      workflows: ${{ steps.d.outputs.workflows }}
+      compose: ${{ steps.d.outputs.compose }}
+      deploy_scripts: ${{ steps.d.outputs.deploy_scripts }}
+      containers: ${{ steps.d.outputs.containers }}
+      actions: ${{ steps.d.outputs.actions }}
       runner: ${{ steps.runner.outputs.runner }}
       use_self_hosted: ${{ steps.runner.outputs.use_self_hosted }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
-      - id: d
-        run: |
-          python3 .github/scripts/detect_fuzz_targets.py
-          echo "ui=$([ -f ui/package.json ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+      - name: Detect changed scopes
+        id: d
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 .github/scripts/detect_changed_scopes.py
       - name: Select CI runner
         id: runner
         env:
+          RUST_ENABLED: ${{ steps.d.outputs.rust }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_API_URL: ${{ github.api_url }}
           TARGET_RUNNER_NAME: GPXMacbookProMax
           FALLBACK_RUNNER: ubuntu-latest
           IS_TRUSTED_EVENT: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
           RUNNER_CHECK_TOKEN: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && secrets.RUNNER_CHECK_TOKEN || '' }}
-        run: python3 .github/scripts/select_runner.py
+        run: |
+          if [ "$RUST_ENABLED" != "true" ]; then
+            echo 'runner="ubuntu-latest"' >> "$GITHUB_OUTPUT"
+            echo 'use_self_hosted=false' >> "$GITHUB_OUTPUT"
+            echo "::notice::Rust scope disabled; skipping self-hosted runner selection and using 'ubuntu-latest'."
+            exit 0
+          fi
+          python3 .github/scripts/select_runner.py
 
   rust:
-    name: Rust · fmt, clippy, test, doc
+    name: Rust · build and test
     needs: detect
     if: needs.detect.outputs.rust == 'true'
     runs-on: ${{ fromJSON(needs.detect.outputs.runner) }}
@@ -107,6 +126,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo check --locked --bin unbak --bin unbak-server --bin unbak-worker
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Check ignored test and benchmark hygiene
+        run: python3 .github/scripts/check_ignored_tests.py
       - name: Check fuzz formatting
         if: needs.detect.outputs.fuzz == 'true'
         run: cargo fmt --manifest-path fuzz/Cargo.toml --all --check
@@ -117,6 +138,34 @@ jobs:
       - run: cargo doc --workspace --all-features --no-deps --locked
         env:
           RUSTDOCFLAGS: -D warnings
+
+  rust-gate:
+    name: Rust · fmt, clippy, test, doc
+    needs: [detect, rust]
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check Rust results
+        env:
+          DETECT_RESULT: ${{ needs.detect.result }}
+          RUST_ENABLED: ${{ needs.detect.outputs.rust }}
+          RUST_RESULT: ${{ needs.rust.result }}
+        run: |
+          if [ "$DETECT_RESULT" != "success" ]; then
+            echo "::error::detect job did not succeed (result: $DETECT_RESULT)"
+            exit 1
+          fi
+          if [ "$RUST_ENABLED" != "true" ]; then
+            echo "Rust checks not enabled; skipping."
+            exit 0
+          fi
+          if [ "$RUST_RESULT" = "success" ]; then
+            echo "All Rust checks passed."
+            exit 0
+          fi
+          echo "::error::Rust job did not succeed (result: $RUST_RESULT)"
+          exit 1
 
   integration-smoke:
     name: Integration smoke (Docker)
@@ -148,7 +197,7 @@ jobs:
       - run: cargo test -p sink-clickhouse -p unbak-testkit -p unbak-worker --all-features --locked -- --ignored smoke_
 
   deny:
-    name: cargo-deny · licences, advisories, bans, sources
+    name: cargo-deny · check
     needs: detect
     if: needs.detect.outputs.rust == 'true'
     # Kept on ubuntu-latest: EmbarkStudios/cargo-deny-action is a Docker container action (Linux-only).
@@ -169,6 +218,34 @@ jobs:
           manifest-path: fuzz/Cargo.toml
           command: check
           arguments: --all-features --locked --config deny.toml
+
+  deny-gate:
+    name: cargo-deny · licences, advisories, bans, sources
+    needs: [detect, deny]
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check cargo-deny results
+        env:
+          DETECT_RESULT: ${{ needs.detect.result }}
+          RUST_ENABLED: ${{ needs.detect.outputs.rust }}
+          DENY_RESULT: ${{ needs.deny.result }}
+        run: |
+          if [ "$DETECT_RESULT" != "success" ]; then
+            echo "::error::detect job did not succeed (result: $DETECT_RESULT)"
+            exit 1
+          fi
+          if [ "$RUST_ENABLED" != "true" ]; then
+            echo "Rust checks not enabled; skipping cargo-deny."
+            exit 0
+          fi
+          if [ "$DENY_RESULT" = "success" ]; then
+            echo "cargo-deny checks passed."
+            exit 0
+          fi
+          echo "::error::cargo-deny job did not succeed (result: $DENY_RESULT)"
+          exit 1
 
   fuzz-smoke-target:
     name: Fuzz smoke · ${{ matrix.target }}
@@ -355,7 +432,9 @@ jobs:
           exit 1
 
   docs:
-    name: Docs · deck up to date, links
+    name: Docs · build and check
+    needs: detect
+    if: needs.detect.outputs.docs == 'true'
     # Kept on ubuntu-latest: lycheeverse/lychee-action downloads a Linux binary and uses GNU install flags.
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -376,8 +455,38 @@ jobs:
           args: --offline --no-progress './**/*.md'
           fail: true
 
+  docs-gate:
+    name: Docs · deck up to date, links
+    needs: [detect, docs]
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check docs results
+        env:
+          DETECT_RESULT: ${{ needs.detect.result }}
+          DOCS_ENABLED: ${{ needs.detect.outputs.docs }}
+          DOCS_RESULT: ${{ needs.docs.result }}
+        run: |
+          if [ "$DETECT_RESULT" != "success" ]; then
+            echo "::error::detect job did not succeed (result: $DETECT_RESULT)"
+            exit 1
+          fi
+          if [ "$DOCS_ENABLED" != "true" ]; then
+            echo "Docs checks not enabled; skipping."
+            exit 0
+          fi
+          if [ "$DOCS_RESULT" = "success" ]; then
+            echo "All docs checks passed."
+            exit 0
+          fi
+          echo "::error::Docs job did not succeed (result: $DOCS_RESULT)"
+          exit 1
+
   helm:
     name: Helm · lint and render contract
+    needs: detect
+    if: needs.detect.outputs.helm == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -396,6 +505,8 @@ jobs:
 
   workflows:
     name: Workflows · timeout policy
+    needs: detect
+    if: needs.detect.outputs.workflows == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -417,6 +528,8 @@ jobs:
 
   compose:
     name: Compose · config & infra smoke
+    needs: detect
+    if: needs.detect.outputs.compose == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -438,6 +551,8 @@ jobs:
 
   deploy-scripts:
     name: Deploy scripts · Python unit tests
+    needs: detect
+    if: needs.detect.outputs.deploy_scripts == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -447,10 +562,138 @@ jobs:
       - name: Run deploy/dev Python unit tests
         run: python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v
 
+  python-sdk:
+    name: Python · SDK, Airflow, Dagster & OpenAPI contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Python SDK, Airflow provider, and Dagster packages
+        run: |
+          python3 -m venv .venv-python-sdk
+          .venv-python-sdk/bin/pip install --upgrade pip
+          .venv-python-sdk/bin/pip install \
+            -e python/unbak-sdk \
+            -e python/apache-airflow-providers-unbak \
+            -e python/dagster-unbak \
+            pytest pytest-asyncio ruff
+      - name: Run Python SDK, orchestrator, and OpenAPI contract tests
+        working-directory: python
+        run: ../.venv-python-sdk/bin/pytest -v
+      - name: Lint Python packages with ruff
+        working-directory: python
+        run: ../.venv-python-sdk/bin/ruff check .
+
+  terraform-and-openapi:
+    name: OpenAPI contract · CLI & Terraform acceptance
+    needs: detect
+    if: needs.detect.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            .
+            fuzz
+          shared-key: rust-workspace
+          save-if: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: terraform-provider-unbak/go.mod
+          cache-dependency-path: terraform-provider-unbak/go.sum
+      - name: Build unbak CLI and unbak-server
+        run: cargo build --locked --bin unbak --bin unbak-server
+      - name: Verify zero OpenAPI drift
+        run: |
+          set -euo pipefail
+          ./target/debug/unbak openapi --output /tmp/openapi.generated.json
+          diff -u docs/api/openapi.json /tmp/openapi.generated.json
+          diff -u ui/src/api/openapi.json /tmp/openapi.generated.json
+      - name: Go vet and unit/contract tests (terraform-provider-unbak)
+        working-directory: terraform-provider-unbak
+        run: |
+          set -euo pipefail
+          go vet ./...
+          go test -v -count=1 ./...
+      - name: Run live CLI and Terraform provider acceptance tests
+        run: |
+          set -euo pipefail
+          TMPDIR="$(mktemp -d)"
+          cleanup() {
+            if [ -n "${SERVER_PID:-}" ]; then
+              kill "$SERVER_PID" 2>/dev/null || true
+              wait "$SERVER_PID" 2>/dev/null || true
+            fi
+            rm -rf "$TMPDIR"
+          }
+          trap cleanup EXIT
+
+          printf 'AdminPass123!ChangeMe' > "$TMPDIR/admin.pw"
+          printf 'ApproverPass123!ChangeMe' > "$TMPDIR/approver.pw"
+          chmod 600 "$TMPDIR/admin.pw" "$TMPDIR/approver.pw"
+
+          ./target/debug/unbak-server \
+            --bind 127.0.0.1:18089 \
+            --bootstrap-admin-user ci_admin \
+            --bootstrap-admin-password-file "$TMPDIR/admin.pw" \
+            --bootstrap-approver-user ci_approver \
+            --bootstrap-approver-password-file "$TMPDIR/approver.pw" \
+            > "$TMPDIR/server.log" 2>&1 &
+          SERVER_PID=$!
+
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18089/healthz >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.25
+          done
+          curl -fsS http://127.0.0.1:18089/healthz >/dev/null
+
+          ./target/debug/unbak --config "$TMPDIR/admin.toml" auth login \
+            --server http://127.0.0.1:18089 \
+            --username ci_admin \
+            --password-file "$TMPDIR/admin.pw" >/dev/null
+          TOKEN_OUT="$(./target/debug/unbak --config "$TMPDIR/admin.toml" --json auth token create \
+            --name ci-tf-admin \
+            --output-file "$TMPDIR/admin.pat")"
+          if echo "$TOKEN_OUT" | grep -q "unbak_pqt_"; then
+            echo "::error::Raw unbak_pqt_ token leaked to CLI stdout"
+            exit 1
+          fi
+
+          ./target/debug/unbak --config "$TMPDIR/approver.toml" auth login \
+            --server http://127.0.0.1:18089 \
+            --username ci_approver \
+            --password-file "$TMPDIR/approver.pw" >/dev/null
+          ./target/debug/unbak --config "$TMPDIR/approver.toml" auth token create \
+            --name ci-tf-approver \
+            --output-file "$TMPDIR/approver.pat" >/dev/null
+
+          ADMIN_PAT="$(tr -d '\r\n' < "$TMPDIR/admin.pat")"
+          APPROVER_PAT="$(tr -d '\r\n' < "$TMPDIR/approver.pat")"
+
+          UNBAK_SERVER_URL="http://127.0.0.1:18089" UNBAK_TOKEN="$ADMIN_PAT" \
+            ./target/debug/unbak --json system status >/dev/null
+
+          cd terraform-provider-unbak
+          UNBAK_ACC_SERVER_URL="http://127.0.0.1:18089" \
+          UNBAK_ACC_TOKEN="$ADMIN_PAT" \
+          UNBAK_ACC_APPROVER_TOKEN="$APPROVER_PAT" \
+          go test -v -count=1 -run TestAcc ./internal/provider/...
+
   containers:
     name: Containers · build
     needs: detect
-    if: needs.detect.outputs.rust == 'true'
+    if: needs.detect.outputs.containers == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:

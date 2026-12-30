@@ -66,7 +66,7 @@ import {
   KeyReferenceField,
   LeafTransformParamsEditor,
 } from '../components/LeafTransformParamsEditor';
-import { LinkGroupField } from '../components/LinkGroupField';
+import { applyLinkGroupInputChange, LinkGroupField } from '../components/LinkGroupField';
 import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
 import { SkeletonTableRows } from '../components/Skeleton';
 import { ModalDialog } from '../components/ModalDialog';
@@ -126,6 +126,7 @@ const NON_LEAF_ACTIONS: ReadonlySet<ColumnAction> = new Set([
   'algebraic',
   'cross_table_sum',
   'template',
+  'geo',
 ]);
 
 function isNonLeafAction(action: ColumnAction): boolean {
@@ -811,7 +812,13 @@ export function TransformPresetsScreen({
     }
   };
 
-  const supportsLinkGroup = draftAction === 'fake' || draftAction === 'continuous';
+  const linkGroupAction =
+    draftAction === 'fake' || draftAction === 'continuous' ? draftAction : null;
+  const supportsLinkGroup = linkGroupAction !== null;
+  const commitLinkGroup = (nextLinkGroup: string | undefined) => {
+    setInvalidLinkGroupDraft(null);
+    setDraftParams((prev) => ({ ...(prev ?? {}), link_group: nextLinkGroup }));
+  };
   const linkGroupInputValue = invalidLinkGroupDraft ?? draftParams?.link_group ?? '';
   const linkGroupError =
     supportsLinkGroup && invalidLinkGroupDraft !== null
@@ -1454,9 +1461,10 @@ export function TransformPresetsScreen({
 
               {/* Policy Usage Audit */}
               <div className="p-5 space-y-5">
-                {selectedUsageDetailQuery.isLoading ? (
-                  <LoadingStatus>Loading policy usage audit…</LoadingStatus>
-                ) : selectedUsageDetailQuery.isError ? (
+                <LoadingStatus active={selectedUsageDetailQuery.isLoading}>
+                  Loading policy usage audit…
+                </LoadingStatus>
+                {selectedUsageDetailQuery.isLoading ? null : selectedUsageDetailQuery.isError ? (
                   <QueryErrorBanner
                     tone="warning"
                     compact
@@ -1861,7 +1869,7 @@ export function TransformPresetsScreen({
         <FormField
           id={actionFieldId}
           label="Transform action"
-          hint="Leaf transform actions only; edit JSON, XML, HTML, CSV, regex, algebraic, cross-table sum, and template rules in Policy Editor."
+          hint="Leaf transform actions only; edit JSON, XML, HTML, CSV, regex, algebraic, cross-table sum, template, and paired geo rules in Policy Editor."
         >
           {(controlProps) => (
             <Select
@@ -1921,7 +1929,8 @@ export function TransformPresetsScreen({
             <p className="text-xs leading-relaxed text-slate-600">
               {draftAction === 'algebraic' ||
               draftAction === 'cross_table_sum' ||
-              draftAction === 'template'
+              draftAction === 'template' ||
+              draftAction === 'geo'
                 ? `Table-contextual transform rules (${formatColumnActionLabel(draftAction)}) must be edited in the Policy Editor drawer. Saving here updates preset metadata while preserving its existing rules.`
                 : `Composite transform rules (${formatColumnActionLabel(draftAction)}) must be edited in the Policy Editor drawer. Saving here updates preset metadata while preserving its existing rules.`}
             </p>
@@ -1935,63 +1944,25 @@ export function TransformPresetsScreen({
               onChange={setDraftParams}
               onContinuousDraftErrorChange={setContinuousDraftError}
               flushRef={flushParamsRef}
-              extraContinuousContent={
-                <LinkGroupField
-                  id={linkGroupFieldId}
-                  datalistId={linkGroupDatalistId}
-                  action="continuous"
-                  value={linkGroupInputValue}
-                  activeLinkGroup={draftParams?.link_group?.trim() || null}
-                  existingLinkGroups={existingLinkGroups}
-                  error={linkGroupError}
-                  onChange={(raw) => {
-                    const trimmed = raw.trim();
-                    if (!trimmed) {
-                      setInvalidLinkGroupDraft(null);
-                      setDraftParams((prev) => ({ ...(prev ?? {}), link_group: undefined }));
-                      return;
+              extraLinkGroupContent={
+                linkGroupAction ? (
+                  <LinkGroupField
+                    id={linkGroupFieldId}
+                    datalistId={linkGroupDatalistId}
+                    action={linkGroupAction}
+                    value={linkGroupInputValue}
+                    activeLinkGroup={draftParams?.link_group?.trim() || null}
+                    existingLinkGroups={existingLinkGroups}
+                    error={linkGroupError}
+                    onChange={(raw) =>
+                      applyLinkGroupInputChange(raw, {
+                        onCommit: commitLinkGroup,
+                        onInvalid: setInvalidLinkGroupDraft,
+                      })
                     }
-                    if (validateLinkGroupName(trimmed) === null) {
-                      setInvalidLinkGroupDraft(null);
-                      setDraftParams((prev) => ({ ...(prev ?? {}), link_group: trimmed }));
-                    } else {
-                      setInvalidLinkGroupDraft(raw);
-                    }
-                  }}
-                  onClear={() => {
-                    setInvalidLinkGroupDraft(null);
-                    setDraftParams((prev) => ({ ...(prev ?? {}), link_group: undefined }));
-                  }}
-                />
-              }
-              extraFakeContent={
-                <LinkGroupField
-                  id={linkGroupFieldId}
-                  datalistId={linkGroupDatalistId}
-                  action="fake"
-                  value={linkGroupInputValue}
-                  activeLinkGroup={draftParams?.link_group?.trim() || null}
-                  existingLinkGroups={existingLinkGroups}
-                  error={linkGroupError}
-                  onChange={(raw) => {
-                    const trimmed = raw.trim();
-                    if (!trimmed) {
-                      setInvalidLinkGroupDraft(null);
-                      setDraftParams((prev) => ({ ...(prev ?? {}), link_group: undefined }));
-                      return;
-                    }
-                    if (validateLinkGroupName(trimmed) === null) {
-                      setInvalidLinkGroupDraft(null);
-                      setDraftParams((prev) => ({ ...(prev ?? {}), link_group: trimmed }));
-                    } else {
-                      setInvalidLinkGroupDraft(raw);
-                    }
-                  }}
-                  onClear={() => {
-                    setInvalidLinkGroupDraft(null);
-                    setDraftParams((prev) => ({ ...(prev ?? {}), link_group: undefined }));
-                  }}
-                />
+                    onClear={() => commitLinkGroup(undefined)}
+                  />
+                ) : undefined
               }
             />
           )}
@@ -2016,14 +1987,14 @@ export function TransformPresetsScreen({
               <h3 id={deleteTitleId} className="text-base font-semibold text-slate-900">
                 Delete preset &ldquo;{deleteTarget?.name}&rdquo;?
               </h3>
+              <LoadingStatus active={usageQuery.isLoading} className="mt-2">
+                Loading policy usage audit…
+              </LoadingStatus>
               {usageQuery.isLoading ? (
-                <div className="space-y-2">
-                  <p className="text-sm text-amber-800">
-                    Policy usage is currently unverified while the usage audit is loading. Existing
-                    policy snapshots remain unaffected.
-                  </p>
-                  <LoadingStatus>Loading policy usage audit…</LoadingStatus>
-                </div>
+                <p className="text-sm text-amber-800">
+                  Policy usage is currently unverified while the usage audit is loading. Existing
+                  policy snapshots remain unaffected.
+                </p>
               ) : usageQuery.isError ? (
                 <div className="space-y-2">
                   <p className="text-sm text-amber-800">

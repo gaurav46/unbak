@@ -12,9 +12,9 @@ use std::time::Instant;
 
 use unbak_core::{Catalog, ColumnMeta, ForeignKeyMeta, TableId, TableMeta};
 use unbak_policy::{
-    ClassificationLabel, ColumnPolicy, ColumnRule, EnvironmentTag, LookupTableMode, PolicyCompiler,
-    PolicySpec, PolicyState, SubsetTarget, SubsettingConfig, TableMode, TablePolicy,
-    VirtualForeignKey,
+    ClassificationLabel, ColumnPolicy, ColumnRule, EmptyGroupFallback, EnvironmentTag,
+    LookupTableMode, PolicyCompiler, PolicySpec, PolicyState, SubsetTarget, SubsettingConfig,
+    TableMode, TablePolicy, VirtualForeignKey,
 };
 use unbak_types::{LogicalType, NativeType};
 
@@ -296,6 +296,66 @@ fn build_wide_high_edge_catalog(
     (catalog, policy, classifications)
 }
 
+fn build_fk_chain_with_rollup_catalog(
+    table_count: usize,
+) -> (
+    Catalog,
+    PolicySpec,
+    BTreeMap<TableId, BTreeMap<String, ClassificationLabel>>,
+) {
+    assert!(
+        table_count >= 2,
+        "FK chain with rollup requires at least 2 tables"
+    );
+    let (mut catalog, mut policy, mut classifications) = build_synthetic_catalog(table_count, true);
+
+    // Add a summed metric column on table_0000 and an amount column on table_0001.
+    let root_id = table_id(0);
+    let child_id = table_id(1);
+
+    catalog.tables[0]
+        .columns
+        .push(col("total_amount", 2, LogicalType::Int64, false));
+    policy.tables[0].columns.push(ColumnPolicy {
+        name: "total_amount".to_owned(),
+        output_name: None,
+        rule: ColumnRule::CrossTableSum {
+            child_table: child_id.clone(),
+            child_column: "amount".to_owned(),
+            child_key_columns: vec!["parent_id".to_owned()],
+            parent_key_columns: vec!["id".to_owned()],
+            foreign_key_name: Some("fk_table_0001_parent".to_owned()),
+            on_empty_group: EmptyGroupFallback::Zero,
+            preserve_nulls: false,
+        },
+        entity_override: None,
+        comment: None,
+        fk_override: false,
+    });
+    classifications
+        .entry(root_id)
+        .or_default()
+        .insert("total_amount".to_owned(), ClassificationLabel::Public);
+
+    catalog.tables[1]
+        .columns
+        .push(col("amount", 3, LogicalType::Int64, false));
+    policy.tables[1].columns.push(ColumnPolicy {
+        name: "amount".to_owned(),
+        output_name: None,
+        rule: ColumnRule::Keep,
+        entity_override: None,
+        comment: None,
+        fk_override: false,
+    });
+    classifications
+        .entry(child_id)
+        .or_default()
+        .insert("amount".to_owned(), ClassificationLabel::Public);
+
+    (catalog, policy, classifications)
+}
+
 fn main() {
     for &(label, with_fk_chain) in &[("flat", false), ("deep_fk_chain", true)] {
         for count in [200usize, 1_000, 2_000] {
@@ -311,6 +371,20 @@ fn main() {
                 elapsed.as_secs_f64() * 1_000.0
             );
         }
+    }
+
+    for count in [200usize, 500, 1_000] {
+        let (catalog, policy, classifications) = build_fk_chain_with_rollup_catalog(count);
+        let start = Instant::now();
+        let plan = PolicyCompiler::compile_policy_preview(&policy, &catalog, &classifications)
+            .expect("fk-chain with rollup compilation should succeed");
+        let elapsed = start.elapsed();
+        let _ = black_box(&plan);
+        println!(
+            "policy_compilation_scaling[deep_fk_chain_with_rollup] tables={count} waves={} elapsed_ms={:.3}",
+            plan.waves.len(),
+            elapsed.as_secs_f64() * 1_000.0
+        );
     }
 
     const TABLES: usize = 200;

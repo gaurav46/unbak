@@ -1437,4 +1437,66 @@ describe('AppShell sticky header offset', () => {
       await renderAndAssertShortcutHint('Ctrl+K');
     });
   });
+
+  it('shows SSO badge and IdP note and omits Change password in desktop and mobile menus for oidc users', async () => {
+    const user = userEvent.setup();
+    const session = issueMockSession('casey.admin');
+    const oidcUser = {
+      ...session.user,
+      auth_source: 'oidc' as const,
+      sso_issuer: 'https://acme.okta.com/oauth2/default',
+    };
+
+    server.use(http.get(`${API_BASE}/auth/me`, () => HttpResponse.json(oidcUser)));
+
+    render(<App initialScreen="connections" initialSession={{ ...session, user: oidcUser }} />);
+
+    await screen.findByRole('heading', { name: /connections/i, level: 2 });
+
+    const signedInRegion = screen.getByRole('region', { name: 'Signed-in user' });
+
+    // Desktop account menu: SSO badge + muted IdP note, no Change password.
+    await user.click(
+      within(signedInRegion).getByRole('button', { name: /^casey\.admin account menu$/i }),
+    );
+    const desktopMenu = screen.getByRole('menu', { name: /^account menu$/i });
+    const desktopContainer = desktopMenu.parentElement!;
+    expect(within(desktopContainer).getByText(/^SSO$/)).toHaveAttribute(
+      'title',
+      'SSO (https://acme.okta.com/oauth2/default)',
+    );
+    expect(
+      within(desktopContainer).getByText(
+        /sign-in credentials are managed by your sso identity provider\./i,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(desktopMenu).queryByRole('menuitem', { name: /change password/i }),
+    ).not.toBeInTheDocument();
+    expect(within(desktopMenu).getByRole('menuitem', { name: /sign out/i })).toBeInTheDocument();
+
+    await user.keyboard('{Escape}');
+
+    // Mobile account menu: SSO badge + muted IdP note, no Change password.
+    await user.click(
+      within(signedInRegion).getByRole('button', {
+        name: /account and theme menu for casey\.admin/i,
+      }),
+    );
+    const mobileMenu = screen.getByRole('dialog', { name: /account and theme menu/i });
+    expect(within(mobileMenu).getByText(/^SSO$/)).toHaveAttribute(
+      'title',
+      'SSO (https://acme.okta.com/oauth2/default)',
+    );
+    expect(
+      within(mobileMenu).getByText(
+        /sign-in credentials are managed by your sso identity provider\./i,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(mobileMenu).queryByRole('button', { name: /change password/i }),
+    ).not.toBeInTheDocument();
+    expect(within(mobileMenu).getByRole('button', { name: /sign out/i })).toBeInTheDocument();
+    expect(screen.queryByRole('dialog', { name: /^change password$/i })).not.toBeInTheDocument();
+  });
 });

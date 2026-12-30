@@ -329,10 +329,8 @@ export interface LeafTransformParamsEditorProps {
   draftSourceKey: string;
   compact?: boolean;
   onChange: (nextParams: TransformParams | null) => void;
-  /** Optional extra content rendered inside the `fake` section (e.g., top-level link group controls). */
-  extraFakeContent?: ReactNode;
-  /** Optional extra content rendered inside the `continuous` section (e.g., top-level link group controls). */
-  extraContinuousContent?: ReactNode;
+  /** Optional extra content rendered inside the `fake` and `continuous` sections (e.g., top-level link group controls). */
+  extraLinkGroupContent?: ReactNode;
   /** Reports invalid live numeric drafts for `continuous` transforms (e.g. non-finite or unparseable values that are not yet committed to `params`). */
   onContinuousDraftErrorChange?: (error: string | null) => void;
   /** Optional ref populated with a flush callback that resolves & clears pending numeric drafts. */
@@ -360,6 +358,7 @@ interface ConsistentWithSelectorProps {
     | 'continuous'
     | 'custom_categorical'
     | 'random_number'
+    | 'random_boolean'
     | 'random_timestamp'
     | 'date_shift'
     | 'fake'
@@ -396,15 +395,17 @@ function ConsistentWithSelector({
         ? 'deterministic continuous samples'
         : action === 'random_number'
           ? 'deterministic random numbers'
-          : action === 'random_timestamp'
-            ? 'deterministic random timestamps'
-            : action === 'date_shift'
-              ? 'deterministic date shift'
-              : action === 'fake'
-                ? 'deterministic fake values'
-                : action === 'event_timestamps'
-                  ? 'deterministic event timestamps'
-                  : 'deterministic output';
+          : action === 'random_boolean'
+            ? 'deterministic random booleans'
+            : action === 'random_timestamp'
+              ? 'deterministic random timestamps'
+              : action === 'date_shift'
+                ? 'deterministic date shift'
+                : action === 'fake'
+                  ? 'deterministic fake values'
+                  : action === 'event_timestamps'
+                    ? 'deterministic event timestamps'
+                    : 'deterministic output';
 
   return (
     <div
@@ -658,6 +659,7 @@ interface FlushLeafTransformDraftsInput {
   seqStepDraft: NumericDraft | null;
   randMinDraft: NumericDraft | null;
   randMaxDraft: NumericDraft | null;
+  randBoolPercentDraft: NumericDraft | null;
   randTsStartDraft: NumericDraft | null;
   randTsEndDraft: NumericDraft | null;
   sequenceGroupDraft: NumericDraft | null;
@@ -705,6 +707,7 @@ function computeFlushedLeafTransformParams({
   seqStepDraft,
   randMinDraft,
   randMaxDraft,
+  randBoolPercentDraft,
   randTsStartDraft,
   randTsEndDraft,
   sequenceGroupDraft,
@@ -884,6 +887,15 @@ function computeFlushedLeafTransformParams({
     }
   }
 
+  if (action === 'random_boolean') {
+    if (randBoolPercentDraft && randBoolPercentDraft.source === fullDraftSourceKey) {
+      const parsed = parseFiniteNumberDraft(randBoolPercentDraft.value);
+      if (parsed !== null && parsed >= 0 && parsed <= 100 && parsed !== params?.percent_true) {
+        nextParams = { ...nextParams, percent_true: parsed };
+      }
+    }
+  }
+
   if (action === 'random_timestamp') {
     if (randTsStartDraft && randTsStartDraft.source === fullDraftSourceKey) {
       const trimmed = randTsStartDraft.value.trim();
@@ -1047,8 +1059,7 @@ export function LeafTransformParamsEditor({
   draftSourceKey,
   compact = false,
   onChange,
-  extraFakeContent,
-  extraContinuousContent,
+  extraLinkGroupContent,
   onContinuousDraftErrorChange,
   flushRef,
   tableColumns = [],
@@ -1080,6 +1091,7 @@ export function LeafTransformParamsEditor({
   const [seqStepDraft, setSeqStepDraft] = useState<NumericDraft | null>(null);
   const [randMinDraft, setRandMinDraft] = useState<NumericDraft | null>(null);
   const [randMaxDraft, setRandMaxDraft] = useState<NumericDraft | null>(null);
+  const [randBoolPercentDraft, setRandBoolPercentDraft] = useState<NumericDraft | null>(null);
   const [randTsStartDraft, setRandTsStartDraft] = useState<NumericDraft | null>(null);
   const [randTsEndDraft, setRandTsEndDraft] = useState<NumericDraft | null>(null);
   const [sequenceGroupDraft, setSequenceGroupDraft] = useState<NumericDraft | null>(null);
@@ -1091,6 +1103,9 @@ export function LeafTransformParamsEditor({
   const noiseBoundsErrorId = useId();
   const seqErrorId = useId();
   const randBoundsErrorId = useId();
+  const randBoolPercentErrorId = useId();
+  const randBoolSliderId = useId();
+  const randBoolInputId = useId();
   const randTsBoundsErrorId = useId();
   const noiseModeRadioRefs = useRef<Map<NoiseMode, HTMLButtonElement>>(new Map());
   const firstCategoryValueInputRef = useRef<HTMLInputElement | null>(null);
@@ -1279,6 +1294,12 @@ export function LeafTransformParamsEditor({
       : params?.min !== undefined && params?.min !== null
         ? String(params.min)
         : '';
+  const displayedRandBoolPercent =
+    randBoolPercentDraft && randBoolPercentDraft.source === fullDraftSourceKey
+      ? randBoolPercentDraft.value
+      : params?.percent_true !== undefined && params?.percent_true !== null
+        ? String(params.percent_true)
+        : '50';
   const displayedRandMax =
     randMaxDraft && randMaxDraft.source === fullDraftSourceKey
       ? randMaxDraft.value
@@ -1339,6 +1360,7 @@ export function LeafTransformParamsEditor({
         seqStepDraft,
         randMinDraft,
         randMaxDraft,
+        randBoolPercentDraft,
         randTsStartDraft,
         randTsEndDraft,
         sequenceGroupDraft,
@@ -1403,6 +1425,7 @@ export function LeafTransformParamsEditor({
     seqStepDraft,
     randMinDraft,
     randMaxDraft,
+    randBoolPercentDraft,
     randTsStartDraft,
     randTsEndDraft,
     maxPartitionsDraft,
@@ -1684,7 +1707,7 @@ export function LeafTransformParamsEditor({
             </FormField>
           </div>
         )}
-        {extraFakeContent}
+        {extraLinkGroupContent}
         <ConsistentWithField
           action="fake"
           params={params}
@@ -3063,7 +3086,7 @@ export function LeafTransformParamsEditor({
           Fits a statistical distribution per partition and samples correlated numeric values.
         </p>
 
-        {extraContinuousContent}
+        {extraLinkGroupContent}
 
         <div className={compact ? 'space-y-2' : 'grid grid-cols-1 gap-3 sm:grid-cols-[1fr_112px]'}>
           {showPartitionControls && (
@@ -3900,6 +3923,142 @@ export function LeafTransformParamsEditor({
         )}
         <ConsistentControlSection
           action="random_number"
+          params={params}
+          compact={compact}
+          compactLabel="Consistent (keyed)"
+          fullLabel="Consistent output (keyed)"
+          tableColumns={tableColumns}
+          currentColumnName={currentColumnName}
+          editable={editable}
+          onChange={onChange}
+        />
+        <PreserveNullsCheckbox
+          params={params}
+          compact={compact}
+          editable={editable}
+          onChange={onChange}
+        />
+      </div>
+    );
+  }
+
+  if (action === 'random_boolean') {
+    const parsedPercent = parseFiniteNumberDraft(displayedRandBoolPercent);
+    let percentError: string | null = null;
+    if (displayedRandBoolPercent.trim() === '' || parsedPercent === null) {
+      percentError = 'Percent true must be a finite number between 0 and 100.';
+    } else if (parsedPercent < 0 || parsedPercent > 100) {
+      percentError = 'Percent true must be between 0 and 100.';
+    }
+    const clampedSliderValue =
+      parsedPercent !== null && parsedPercent >= 0 && parsedPercent <= 100
+        ? parsedPercent
+        : (params?.percent_true ?? 50);
+    const formatPct = (n: number) => String(Math.round(n * 100) / 100);
+    const summaryText =
+      percentError === null && parsedPercent !== null
+        ? `${formatPct(parsedPercent)}% true / ${formatPct(100 - parsedPercent)}% false`
+        : 'Enter 0–100';
+
+    return (
+      <div className={compact ? 'space-y-2' : 'space-y-3'}>
+        {!compact && (
+          <div className="flex items-start gap-2 rounded-lg border border-emerald-200/80 bg-emerald-50/60 px-3 py-2 text-xs text-emerald-900">
+            <span aria-hidden="true" className="mt-0.5 text-emerald-600">
+              ✓
+            </span>
+            <span>Data-free generator permitted on sensitive lower-env columns.</span>
+          </div>
+        )}
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <label htmlFor={randBoolInputId} className={labelClass}>
+              Percent true
+            </label>
+            <span className="text-[11px] font-medium text-slate-500">{summaryText}</span>
+          </div>
+          <div className="flex items-center gap-3">
+            <input
+              id={randBoolSliderId}
+              aria-label="Percent true slider"
+              type="range"
+              min={0}
+              max={100}
+              step={1}
+              disabled={!editable}
+              value={clampedSliderValue}
+              onChange={(e) => {
+                const next = Number(e.target.value);
+                setRandBoolPercentDraft(null);
+                if (Number.isFinite(next) && next !== params?.percent_true) {
+                  onChange({
+                    ...params,
+                    percent_true: next,
+                  });
+                }
+              }}
+              className="flex-1 cursor-pointer accent-primary disabled:cursor-not-allowed disabled:opacity-50"
+            />
+            <div className="flex w-24 items-center gap-1">
+              <TextInput
+                id={randBoolInputId}
+                disabled={!editable}
+                invalid={Boolean(percentError)}
+                aria-describedby={percentError ? randBoolPercentErrorId : undefined}
+                type="number"
+                min={0}
+                max={100}
+                step="any"
+                placeholder="50"
+                value={displayedRandBoolPercent}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setRandBoolPercentDraft({ source: fullDraftSourceKey, value: raw });
+                  const parsed = parseFiniteNumberDraft(raw);
+                  if (
+                    parsed !== null &&
+                    parsed >= 0 &&
+                    parsed <= 100 &&
+                    parsed !== params?.percent_true
+                  ) {
+                    onChange({
+                      ...params,
+                      percent_true: parsed,
+                    });
+                  }
+                }}
+                onBlur={() => {
+                  const parsed = parseFiniteNumberDraft(displayedRandBoolPercent);
+                  if (parsed !== null && parsed >= 0 && parsed <= 100) {
+                    setRandBoolPercentDraft(null);
+                    if (parsed !== params?.percent_true) {
+                      onChange({
+                        ...params,
+                        percent_true: parsed,
+                      });
+                    }
+                  }
+                }}
+                className={
+                  compact
+                    ? 'w-full rounded-md bg-white px-1.5 py-1 text-right font-mono text-[11px]'
+                    : 'w-full rounded-md bg-white px-2 py-1 text-right font-mono text-xs'
+                }
+              />
+              <span className="text-xs font-mono text-slate-500">%</span>
+            </div>
+          </div>
+          {!compact && (
+            <div className="flex justify-between pr-28 text-[11px] text-slate-400">
+              <span>0%</span>
+              <span>50%</span>
+              <span>100%</span>
+            </div>
+          )}
+          <FieldError id={randBoolPercentErrorId} error={percentError} live="polite" />
+        </div>
+        <ConsistentControlSection
+          action="random_boolean"
           params={params}
           compact={compact}
           compactLabel="Consistent (keyed)"

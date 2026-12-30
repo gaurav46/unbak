@@ -797,6 +797,7 @@ fn build_paths() -> Value {
     add(
         "/api/connections/{id}",
         json!({
+            "get": op("getConnection", "connections", "Get a single source connection by ID (catalog:read)", true, json!([id_param.clone()]), None, "200", ref_schema("Connection")),
             "patch": op("updateConnection", "connections", "Update a source connection (connections:manage)", true, json!([id_param.clone()]), Some(req_body("UpdateConnectionRequest")), "200", ref_schema("Connection")),
             "delete": op("deleteConnection", "connections", "Delete an unused source connection (connections:manage; 409 Conflict if referenced)", true, json!([id_param.clone()]), None, "200", ref_schema("DeleteConnectionResponse"))
         }),
@@ -829,6 +830,7 @@ fn build_paths() -> Value {
     add(
         "/api/sinks/{id}",
         json!({
+            "get": op("getSink", "sinks", "Get a single target sink by ID (catalog:read)", true, json!([id_param.clone()]), None, "200", ref_schema("SinkRecord")),
             "patch": op("updateSink", "sinks", "Update a target sink (connections:manage)", true, json!([id_param.clone()]), Some(req_body("UpdateSinkRequest")), "200", ref_schema("SinkRecord")),
             "delete": op("deleteSink", "sinks", "Delete an unused target sink (connections:manage; 409 Conflict if referenced)", true, json!([id_param.clone()]), None, "200", ref_schema("DeleteSinkResponse"))
         }),
@@ -1311,6 +1313,7 @@ fn build_paths() -> Value {
     add(
         "/api/policies/{id}",
         json!({
+            "get": op("getPolicy", "policies", "Get a single governance policy by ID (catalog:read)", true, json!([id_param.clone()]), None, "200", ref_schema("Policy")),
             "patch": op("updatePolicy", "policies", "Update policy metadata or bindings on an active policy (policies:author)", true, json!([id_param.clone()]), Some(req_body("UpdatePolicyRequest")), "200", ref_schema("Policy"))
         }),
     );
@@ -1751,6 +1754,7 @@ fn build_paths() -> Value {
     add(
         "/api/pipelines/{id}",
         json!({
+            "get": op("getPipeline", "pipelines", "Get a single pipeline by ID (catalog:read)", true, json!([id_param.clone()]), None, "200", ref_schema("Pipeline")),
             "patch": op("updatePipeline", "pipelines", "Update an idle pipeline (pipelines:manage; 409 Conflict if an active run exists)", true, json!([id_param.clone()]), Some(req_body("UpdatePipelineRequest")), "200", ref_schema("Pipeline")),
             "delete": op("deletePipeline", "pipelines", "Delete an idle pipeline while preserving historical runs, compliance reports, and lineage (pipelines:manage; 409 Conflict if an active run exists)", true, json!([id_param.clone()]), None, "200", ref_schema("DeletePipelineResponse"))
         }),
@@ -2270,6 +2274,7 @@ fn build_paths() -> Value {
     add(
         "/api/keys/{id}",
         json!({
+            "get": op("getKey", "keys", "Get a single envelope-encrypted secret reference by ID (keys:read; never returns plaintext)", true, json!([id_param.clone()]), None, "200", ref_schema("SecretRef")),
             "patch": op("updateKey", "keys", "Update an envelope-encrypted secret's name, KEK, or credential material in place (keys:manage)", true, json!([id_param.clone()]), Some(req_body("UpdateSecretRequest")), "200", ref_schema("SecretRef")),
             "delete": op("deleteKey", "keys", "Delete an unreferenced secret (keys:manage; returns 409 Conflict if referenced)", true, json!([id_param.clone()]), None, "200", ref_schema("DeleteSecretResponse"))
         }),
@@ -2692,6 +2697,16 @@ fn build_paths() -> Value {
     add(
         "/api/notifications/channels/{id}",
         json!({
+            "get": op(
+                "getNotificationChannel",
+                "notifications",
+                "Get a single outbound alert channel by ID (notifications:manage)",
+                true,
+                json!([{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }]),
+                None,
+                "200",
+                ref_schema("NotificationChannel")
+            ),
             "patch": op(
                 "updateNotificationChannel",
                 "notifications",
@@ -3292,10 +3307,17 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "AuthSource",
+        json!({
+            "type": "string",
+            "enum": ["local", "oidc"]
+        }),
+    );
+    add(
         "UserProfile",
         json!({
             "type": "object",
-            "required": ["id", "username", "display_name", "roles", "permissions", "permission_overrides", "active", "active_sessions", "created_at"],
+            "required": ["id", "username", "display_name", "roles", "permissions", "permission_overrides", "active", "active_sessions", "auth_source", "created_at"],
             "properties": {
                 "id": { "type": "string", "format": "uuid" },
                 "username": { "type": "string" },
@@ -3306,6 +3328,8 @@ fn build_schemas() -> Value {
                 "permission_overrides": { "type": "array", "items": ref_schema("PermissionOverride") },
                 "active": { "type": "boolean" },
                 "active_sessions": { "type": "integer", "minimum": 0 },
+                "auth_source": ref_schema("AuthSource"),
+                "sso_issuer": { "type": ["string", "null"] },
                 "created_at": { "type": "string", "format": "date-time" }
             }
         }),
@@ -3486,12 +3510,13 @@ fn build_schemas() -> Value {
         "WorkspaceSignupSettings",
         json!({
             "type": "object",
-            "required": ["enabled", "allowed_domains", "default_role"],
+            "required": ["enabled", "allowed_domains", "default_role", "overridden_by_sso"],
             "properties": {
                 "enabled": { "type": "boolean" },
                 "allowed_domains": { "type": "array", "items": { "type": "string" } },
                 "default_role": { "type": "string" },
-                "updated_at": { "type": ["string", "null"], "format": "date-time" }
+                "updated_at": { "type": ["string", "null"], "format": "date-time" },
+                "overridden_by_sso": { "type": "boolean", "readOnly": true }
             }
         }),
     );
@@ -4678,7 +4703,7 @@ fn build_schemas() -> Value {
     );
     add(
         "ColumnAction",
-        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "html_mask", "csv_mask", "character_scramble", "regex_mask", "find_and_replace", "noise", "constant", "categorical", "custom_categorical", "sequential_integer", "random_number", "random_timestamp", "template", "algebraic", "cross_table_sum", "continuous", "event_timestamps", "geo"] }),
+        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "html_mask", "csv_mask", "character_scramble", "regex_mask", "find_and_replace", "noise", "constant", "categorical", "custom_categorical", "sequential_integer", "random_number", "random_boolean", "random_timestamp", "template", "algebraic", "cross_table_sum", "continuous", "event_timestamps", "geo"] }),
     );
     add(
         "GeoRole",
@@ -4790,7 +4815,9 @@ fn build_schemas() -> Value {
                 "uuid",
                 "state",
                 "zip",
-                "country"
+                "country",
+                "iban",
+                "sin"
             ]
         }),
     );
@@ -4971,6 +4998,10 @@ fn build_schemas() -> Value {
         .get_mut("properties")
         .and_then(Value::as_object_mut)
     {
+        props.insert(
+            "percent_true".to_owned(),
+            json!({ "type": ["number", "null"], "minimum": 0, "maximum": 100 }),
+        );
         props.insert(
             "email_domain".to_owned(),
             json!({ "type": ["string", "null"], "minLength": 1, "maxLength": 253 }),
@@ -8825,9 +8856,20 @@ mod tests {
         assert!(paths.contains_key("/api/users/{id}/revoke-sessions"));
         assert!(paths.contains_key("/api/roles"));
         assert!(paths.contains_key("/api/roles/{id}"));
+        assert!(paths.contains_key("/api/connections/{id}"));
+        assert!(paths["/api/connections/{id}"]["get"].is_object());
+        assert!(paths.contains_key("/api/sinks/{id}"));
+        assert!(paths["/api/sinks/{id}"]["get"].is_object());
+        assert!(paths.contains_key("/api/policies/{id}"));
+        assert!(paths["/api/policies/{id}"]["get"].is_object());
         assert!(paths.contains_key("/api/pipelines/{id}"));
+        assert!(paths["/api/pipelines/{id}"]["get"].is_object());
         assert!(paths["/api/pipelines/{id}"]["patch"].is_object());
         assert!(paths["/api/pipelines/{id}"]["delete"].is_object());
+        assert!(paths.contains_key("/api/keys/{id}"));
+        assert!(paths["/api/keys/{id}"]["get"].is_object());
+        assert!(paths.contains_key("/api/notifications/channels/{id}"));
+        assert!(paths["/api/notifications/channels/{id}"]["get"].is_object());
         assert!(paths.contains_key("/api/policies/{id}/versions/{v}/approve"));
         assert!(paths.contains_key("/api/samples/{id}/unmask"));
         assert!(paths.contains_key("/api/connections/credential-keys"));

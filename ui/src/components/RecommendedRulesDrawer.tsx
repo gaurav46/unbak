@@ -47,6 +47,7 @@ import { QueryErrorBanner } from './QueryErrorBanner';
 import { SlideOverDrawer } from './SlideOverDrawer';
 import { ScrollableRegion } from './ScrollableRegion';
 import { ClassificationBadge } from './StatusBadge';
+import { useDisclosureProps } from './useDisclosureProps';
 import { VirtualizedList } from './VirtualizedList';
 
 const PROTECTIVE_ACTIONS: readonly ColumnAction[] = POLICY_COLUMN_ACTIONS.filter(
@@ -175,6 +176,7 @@ interface RecommendationGroupHeaderRowProps {
   isFirstGroup: boolean;
   isExpanded: boolean;
   hasItems: boolean;
+  controlledItemIds: string;
   allChecked: boolean;
   someChecked: boolean;
   disabled: boolean;
@@ -188,6 +190,7 @@ const RecommendationGroupHeaderRow = memo(function RecommendationGroupHeaderRow(
   isFirstGroup,
   isExpanded,
   hasItems,
+  controlledItemIds,
   allChecked,
   someChecked,
   disabled,
@@ -195,6 +198,10 @@ const RecommendationGroupHeaderRow = memo(function RecommendationGroupHeaderRow(
   onToggleExpanded,
 }: RecommendationGroupHeaderRowProps) {
   const showAttachedRows = isExpanded && hasItems;
+  const { triggerProps } = useDisclosureProps({
+    open: isExpanded,
+    controlledIds: controlledItemIds ? controlledItemIds.split(' ') : [],
+  });
   const safeGroupAction = isLowerEnvActionForbiddenWithParams(
     environment,
     group.label,
@@ -236,8 +243,8 @@ const RecommendationGroupHeaderRow = memo(function RecommendationGroupHeaderRow(
             </span>
           )}
           <button
+            {...triggerProps}
             type="button"
-            aria-expanded={isExpanded}
             aria-label={`${isExpanded ? 'Collapse' : 'Expand'} ${group.label} group`}
             onClick={() => onToggleExpanded(group.label)}
             className="inline-flex items-center justify-center rounded-md px-2 py-1 text-xs text-slate-600 hover:bg-slate-200/70 hover:text-slate-900"
@@ -255,6 +262,7 @@ const RecommendationGroupHeaderRow = memo(function RecommendationGroupHeaderRow(
 });
 
 interface RecommendationItemRowProps {
+  domId: string;
   item: RecommendedColumnRule;
   environment: PolicyEnvironment;
   rowKey: string;
@@ -281,6 +289,7 @@ interface RecommendationItemRowProps {
 }
 
 const RecommendationItemRow = memo(function RecommendationItemRow({
+  domId,
   item,
   environment,
   rowKey,
@@ -330,6 +339,7 @@ const RecommendationItemRow = memo(function RecommendationItemRow({
 
   return (
     <div
+      id={domId}
       data-testid={`recommendation-row-${rowKey}`}
       className={`border-x border-b border-slate-200 bg-white p-3.5 space-y-2 ${
         isLastInGroup ? 'rounded-b-lg' : ''
@@ -572,6 +582,11 @@ function RecommendedRulesDrawerContent({
   returnFocusRef,
 }: Omit<RecommendedRulesDrawerProps, 'open' | 'openKey'>) {
   const titleId = useId();
+  const itemRowIdPrefix = useId();
+  const getItemDomId = useCallback(
+    (rowKey: string) => `${itemRowIdPrefix}-rec-item-${sanitizeDomIdToken(rowKey)}`,
+    [itemRowIdPrefix],
+  );
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
   const loadingPreviewKeysRef = useRef<Set<string>>(new Set());
   const previewRequestSeqRef = useRef<Record<string, number>>({});
@@ -990,9 +1005,22 @@ function RecommendedRulesDrawerContent({
   );
 
   const renderRow = useCallback(
-    (row: FlattenedRecommendationRow) => {
+    (
+      row: FlattenedRecommendationRow,
+      _index: number,
+      mountedRows: readonly FlattenedRecommendationRow[],
+    ) => {
       if (row.kind === 'group-header') {
         const selection = groupSelectionByLabel.get(row.group.label);
+        const controlledItemIds = row.isExpanded
+          ? mountedRows
+              .filter(
+                (mountedRow): mountedRow is Extract<FlattenedRecommendationRow, { kind: 'item' }> =>
+                  mountedRow.kind === 'item' && mountedRow.item.label === row.group.label,
+              )
+              .map((mountedRow) => getItemDomId(mountedRow.rowKey))
+              .join(' ')
+          : '';
         return (
           <RecommendationGroupHeaderRow
             group={row.group}
@@ -1000,6 +1028,7 @@ function RecommendedRulesDrawerContent({
             isFirstGroup={row.isFirstGroup}
             isExpanded={row.isExpanded}
             hasItems={row.hasItems}
+            controlledItemIds={controlledItemIds}
             allChecked={selection?.allChecked ?? false}
             someChecked={selection?.someChecked ?? false}
             disabled={controlsDisabled}
@@ -1024,6 +1053,7 @@ function RecommendedRulesDrawerContent({
 
       return (
         <RecommendationItemRow
+          domId={getItemDomId(rowKey)}
           item={item}
           environment={policy.environment}
           rowKey={rowKey}
@@ -1053,6 +1083,7 @@ function RecommendedRulesDrawerContent({
       controlsDisabled,
       defaultTokenKey,
       getActivePresetBlockReason,
+      getItemDomId,
       groupSelectionByLabel,
       handleActionChange,
       handleKeyChange,

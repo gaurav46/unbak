@@ -51,6 +51,7 @@ const EXHAUSTIVE_COLUMN_ACTIONS: Record<ColumnAction, true> = {
   custom_categorical: true,
   sequential_integer: true,
   random_number: true,
+  random_boolean: true,
   random_timestamp: true,
   template: true,
   algebraic: true,

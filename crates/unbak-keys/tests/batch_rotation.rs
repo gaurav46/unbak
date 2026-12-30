@@ -112,7 +112,7 @@ async fn rotate_all_batches_kek_lookups() {
     for idx in 0..100_u32 {
         let secret_id = format!("sec-{idx:03}");
         let plaintext = format!("synthetic-secret-payload-{idx:03}").into_bytes();
-        let cipher = if idx % 2 == 0 {
+        let cipher = if idx.is_multiple_of(2) {
             &cipher_old_1
         } else {
             &cipher_old_2
@@ -183,7 +183,7 @@ async fn rotate_all_deduplicates_when_target_is_among_source_keks() {
     let store = EnvelopeKeyProvider::new(Arc::clone(&mock_kek) as Arc<dyn KekProvider>);
 
     for idx in 0..20_u32 {
-        let cipher = if idx % 2 == 0 {
+        let cipher = if idx.is_multiple_of(2) {
             &cipher_old_1
         } else {
             &cipher_old_2

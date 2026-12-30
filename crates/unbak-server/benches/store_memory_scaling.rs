@@ -144,7 +144,7 @@ async fn bench_pipeline_sync_summary() {
         let finished_at = started_at + SignedDuration::from_secs(45);
         let mut partitions = Vec::with_capacity(parts_per_run);
         for table_idx in 0..num_tables {
-            let schema = if table_idx % 2 == 0 {
+            let schema = if table_idx.is_multiple_of(2) {
                 "dbo"
             } else {
                 "analytics"

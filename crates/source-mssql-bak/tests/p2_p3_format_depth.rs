@@ -134,7 +134,7 @@ fn build_catalog_for_table(
 fn pack_nibbles(nibbles: &[u8]) -> Vec<u8> {
     let mut out = vec![0u8; nibbles.len().div_ceil(2)];
     for (i, &n) in nibbles.iter().enumerate() {
-        if i % 2 == 0 {
+        if i.is_multiple_of(2) {
             out[i / 2] |= n & 0x0f;
         } else {
             out[i / 2] |= (n & 0x0f) << 4;

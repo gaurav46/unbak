@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -1708,6 +1708,417 @@ describe('CreateSecretDialog active KEK discovery and secret preservation', () =
       expect(testButton).not.toHaveAttribute('aria-busy');
       expect(testButton).not.toHaveAttribute('aria-disabled');
       expect(testButton).toHaveFocus();
+    });
+
+    it('shows a loading status message while /keys/metadata is pending and never shows the unconfigured message prematurely', async () => {
+      const user = userEvent.setup();
+      const deferred: { resolve: ((value: Response) => void) | null } = { resolve: null };
+
+      server.use(
+        http.get(`${API_BASE}/keys/metadata`, () => {
+          return new Promise<Response>((resolve) => {
+            deferred.resolve = resolve;
+          });
+        }),
+      );
+
+      render(<CreateSecretHarness defaultPurpose="connection_credential" />);
+      await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
+      const dialog = screen.getByRole('dialog');
+
+      await user.click(within(dialog).getByRole('button', { name: /external secret store/i }));
+
+      const hintEl = dialog.querySelector('#secret-external-provider-hint');
+      expect(hintEl).toHaveTextContent(/loading configured external secret store backends/i);
+      expect(dialog).not.toHaveTextContent(
+        /no external secret store backends are currently configured on this server/i,
+      );
+
+      // While loading, provider options must not be annotated as "(not configured)".
+      const providerSelect = within(dialog).getByLabelText(/secret manager provider/i);
+      const loadingOptionLabels = within(providerSelect)
+        .getAllByRole('option')
+        .map((opt) => opt.textContent);
+      expect(loadingOptionLabels.every((label) => !label?.includes('(not configured)'))).toBe(true);
+
+      // Resolve with zero configured backends -> transitions to explicit unconfigured copy.
+      deferred.resolve?.(
+        HttpResponse.json({
+          active_kek_id: 'dev-kek-01',
+          external_backends: [],
+        }),
+      );
+
+      await waitFor(() => {
+        expect(dialog.querySelector('#secret-external-provider-hint')).toHaveTextContent(
+          /no external secret store backends are currently configured on this server/i,
+        );
+      });
+      const loadedOptionLabels = within(providerSelect)
+        .getAllByRole('option')
+        .map((opt) => opt.textContent);
+      expect(loadedOptionLabels.every((label) => label?.includes('(not configured)'))).toBe(true);
+    });
+
+    it('shows an error alert with Retry when /keys/metadata fails, recovers on Retry, and never blocks manual saving', async () => {
+      const user = userEvent.setup();
+      let metadataAttempts = 0;
+      const capturedCreateBodies: Array<Record<string, unknown>> = [];
+
+      server.use(
+        http.get(`${API_BASE}/keys/metadata`, () => {
+          metadataAttempts += 1;
+          if (metadataAttempts === 1) {
+            return HttpResponse.json(
+              { error: { code: 'service_unavailable', message: 'Metadata API unavailable' } },
+              { status: 503 },
+            );
+          }
+          return HttpResponse.json({
+            active_kek_id: 'dev-kek-01',
+            external_backends: [
+              {
+                backend: 'hashicorp_vault',
+                label: 'HashiCorp Vault',
+                configured: true,
+                healthy: true,
+                message: 'Configured',
+              },
+            ],
+          });
+        }),
+        http.post(`${API_BASE}/keys`, async ({ request }) => {
+          const body = (await request.json()) as Record<string, unknown>;
+          capturedCreateBodies.push(body);
+          return HttpResponse.json(
+            {
+              id: 'sec-ext-fallback-1',
+              name: String(body.name),
+              purpose: String(body.purpose),
+              kek_id: `external:${String(body.storage_backend)}`,
+              algorithm: 'external-ref',
+              storage_backend: body.storage_backend,
+              external_ref: body.external_ref,
+              version: 1,
+              created_by: 'u-admin',
+              created_at: new Date().toISOString(),
+              rotated_at: null,
+              used_by: [],
+            },
+            { status: 201 },
+          );
+        }),
+      );
+
+      render(<CreateSecretHarness defaultPurpose="connection_credential" />);
+      await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
+      const dialog = screen.getByRole('dialog');
+
+      await user.click(within(dialog).getByRole('button', { name: /external secret store/i }));
+
+      const alert = await within(dialog).findByRole('alert');
+      expect(alert).toHaveTextContent(/could not load external secret store metadata/i);
+      expect(alert).toHaveTextContent(/metadata api unavailable/i);
+      expect(dialog).not.toHaveTextContent(
+        /no external secret store backends are currently configured on this server/i,
+      );
+
+      // Save button and provider select remain enabled while metadata failed to load.
+      const providerSelect = within(dialog).getByLabelText(/secret manager provider/i);
+      expect(providerSelect).toBeEnabled();
+      expect(within(dialog).getByRole('button', { name: /save secret reference/i })).toBeEnabled();
+
+      // Clicking Retry reloads metadata, clears the alert, keeps focus inside the modal,
+      // and pre-selects the configured HashiCorp Vault backend.
+      const retryBtn = within(alert).getByRole('button', { name: /retry/i });
+      retryBtn.focus();
+      await user.keyboard('{Enter}');
+
+      await waitFor(() => {
+        expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument();
+      });
+      expect(metadataAttempts).toBe(2);
+      expect(document.activeElement).not.toBe(document.body);
+      expect(dialog.contains(document.activeElement)).toBe(true);
+      expect(dialog.querySelector('#secret-external-provider-hint')).toHaveTextContent(
+        /configured backends:.*hashicorp vault/i,
+      );
+      expect(providerSelect).toHaveValue('hashicorp_vault');
+
+      // Saving with the recovered default succeeds.
+      await user.click(within(dialog).getByLabelText(/secret name/i));
+      await user.paste('vault-db-cred');
+      await user.click(within(dialog).getByLabelText(/external secret reference/i));
+      await user.paste('secret/data/unbak/prod-db#password');
+      await user.click(within(dialog).getByRole('button', { name: /save secret reference/i }));
+
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      });
+      expect(capturedCreateBodies).toHaveLength(1);
+      expect(capturedCreateBodies[0]).toMatchObject({
+        storage_backend: 'hashicorp_vault',
+        external_ref: 'secret/data/unbak/prod-db#password',
+      });
+    });
+
+    it('allows saving an external reference even while /keys/metadata is in an error state', async () => {
+      const user = userEvent.setup();
+      const capturedCreateBodies: Array<Record<string, unknown>> = [];
+
+      server.use(
+        http.get(`${API_BASE}/keys/metadata`, () =>
+          HttpResponse.json(
+            { error: { code: 'service_unavailable', message: 'KMS metadata timeout' } },
+            { status: 503 },
+          ),
+        ),
+        http.post(`${API_BASE}/keys`, async ({ request }) => {
+          const body = (await request.json()) as Record<string, unknown>;
+          capturedCreateBodies.push(body);
+          return HttpResponse.json(
+            {
+              id: 'sec-ext-manual-1',
+              name: String(body.name),
+              purpose: String(body.purpose),
+              kek_id: `external:${String(body.storage_backend)}`,
+              algorithm: 'external-ref',
+              storage_backend: body.storage_backend,
+              external_ref: body.external_ref,
+              version: 1,
+              created_by: 'u-admin',
+              created_at: new Date().toISOString(),
+              rotated_at: null,
+              used_by: [],
+            },
+            { status: 201 },
+          );
+        }),
+      );
+
+      render(<CreateSecretHarness defaultPurpose="connection_credential" />);
+      await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
+      const dialog = screen.getByRole('dialog');
+
+      await user.click(within(dialog).getByRole('button', { name: /external secret store/i }));
+      expect(await within(dialog).findByRole('alert')).toHaveTextContent(/kms metadata timeout/i);
+
+      await user.selectOptions(
+        within(dialog).getByLabelText(/secret manager provider/i),
+        'gcp_secret_manager',
+      );
+      await user.click(within(dialog).getByLabelText(/secret name/i));
+      await user.paste('manual-gcp-ref');
+      await user.click(within(dialog).getByLabelText(/external secret reference/i));
+      await user.paste('projects/demo/secrets/db-pass/versions/latest');
+      await user.click(within(dialog).getByRole('button', { name: /save secret reference/i }));
+
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      });
+      expect(capturedCreateBodies).toHaveLength(1);
+      expect(capturedCreateBodies[0]).toMatchObject({
+        storage_backend: 'gcp_secret_manager',
+        external_ref: 'projects/demo/secrets/db-pass/versions/latest',
+      });
+    });
+
+    it('ignores stale Test Reference responses and clears Testing… immediately after editing externalRef, changing provider, or switching to internal mode', async () => {
+      const user = userEvent.setup();
+      const pendingResolvers: Array<(value: Response) => void> = [];
+
+      server.use(
+        http.get(`${API_BASE}/keys/metadata`, () =>
+          HttpResponse.json({
+            active_kek_id: 'dev-kek-01',
+            external_backends: [
+              {
+                backend: 'aws_secrets_manager',
+                label: 'AWS Secrets Manager',
+                configured: true,
+                healthy: true,
+              },
+            ],
+          }),
+        ),
+        http.post(`${API_BASE}/keys/validate-external-ref`, () => {
+          return new Promise<Response>((resolve) => {
+            pendingResolvers.push(resolve);
+          });
+        }),
+      );
+
+      render(<CreateSecretHarness defaultPurpose="connection_credential" />);
+      await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
+      const dialog = screen.getByRole('dialog');
+
+      await user.click(within(dialog).getByRole('button', { name: /external secret store/i }));
+      const refInput = within(dialog).getByLabelText(/external secret reference/i);
+      const providerSelect = within(dialog).getByLabelText(/secret manager provider/i);
+
+      // 1. Editing externalRef mid-flight clears Testing… immediately and ignores stale resolution.
+      await user.click(refInput);
+      await user.paste('arn:aws:secretsmanager:us-east-1:123456789012:secret:typo-ref');
+      await user.click(within(dialog).getByRole('button', { name: /test reference/i }));
+
+      await waitFor(() => {
+        expect(within(dialog).getByRole('button', { name: /testing…/i })).toHaveAttribute(
+          'aria-busy',
+          'true',
+        );
+      });
+
+      await user.type(refInput, '-fixed');
+      const testBtnAfterEdit = within(dialog).getByRole('button', { name: /test reference/i });
+      expect(testBtnAfterEdit).not.toHaveAttribute('aria-busy');
+      expect(testBtnAfterEdit).not.toHaveAttribute('aria-disabled');
+
+      await act(async () => {
+        pendingResolvers[0]?.(
+          HttpResponse.json({
+            valid: true,
+            syntax_valid: true,
+            reachable: true,
+            message: 'Stale valid response.',
+            hint: null,
+          }),
+        );
+        await new Promise((r) => setTimeout(r, 20));
+      });
+      expect(
+        within(dialog).queryByTestId('external-ref-validation-banner'),
+      ).not.toBeInTheDocument();
+      expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument();
+
+      // 2. Changing externalBackend mid-flight clears Testing… and ignores stale rejection.
+      await user.click(testBtnAfterEdit);
+      await waitFor(() => {
+        expect(within(dialog).getByRole('button', { name: /testing…/i })).toHaveAttribute(
+          'aria-busy',
+          'true',
+        );
+      });
+
+      await user.selectOptions(providerSelect, 'hashicorp_vault');
+      expect(within(dialog).getByRole('button', { name: /test reference/i })).not.toHaveAttribute(
+        'aria-busy',
+      );
+
+      await act(async () => {
+        pendingResolvers[1]?.(
+          HttpResponse.json(
+            { error: { code: 'bad_gateway', message: 'Stale backend error' } },
+            { status: 502 },
+          ),
+        );
+        await new Promise((r) => setTimeout(r, 20));
+      });
+      expect(
+        within(dialog).queryByTestId('external-ref-validation-banner'),
+      ).not.toBeInTheDocument();
+      expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument();
+
+      // 3. Switching to internal mode mid-flight ignores stale response even after switching back.
+      await user.click(within(dialog).getByRole('button', { name: /test reference/i }));
+      await waitFor(() => {
+        expect(within(dialog).getByRole('button', { name: /testing…/i })).toHaveAttribute(
+          'aria-busy',
+          'true',
+        );
+      });
+
+      await user.click(within(dialog).getByRole('button', { name: /internal envelope/i }));
+      await act(async () => {
+        pendingResolvers[2]?.(
+          HttpResponse.json({
+            valid: true,
+            syntax_valid: true,
+            reachable: true,
+            message: 'Stale mode-switch response.',
+            hint: null,
+          }),
+        );
+        await new Promise((r) => setTimeout(r, 20));
+      });
+
+      await user.click(within(dialog).getByRole('button', { name: /external secret store/i }));
+      expect(
+        within(dialog).queryByTestId('external-ref-validation-banner'),
+      ).not.toBeInTheDocument();
+      expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument();
+    });
+
+    it('pre-selects the first configured backend, annotates unconfigured providers, and cleans Purpose labels and form aria-label in external mode', async () => {
+      const user = userEvent.setup();
+
+      server.use(
+        http.get(`${API_BASE}/keys/metadata`, () =>
+          HttpResponse.json({
+            active_kek_id: 'dev-kek-01',
+            external_backends: [
+              {
+                backend: 'aws_secrets_manager',
+                label: 'AWS Secrets Manager',
+                configured: false,
+                healthy: false,
+              },
+              {
+                backend: 'hashicorp_vault',
+                label: 'HashiCorp Vault',
+                configured: true,
+                healthy: true,
+              },
+            ],
+          }),
+        ),
+      );
+
+      render(<CreateSecretHarness defaultPurpose="connection_credential" />);
+      await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
+      const dialog = screen.getByRole('dialog');
+
+      // Internal mode keeps "(envelope-encrypted)" purpose labels and internal form aria-label.
+      expect(
+        within(dialog).getByRole('form', { name: /create envelope-encrypted key or secret/i }),
+      ).toBeInTheDocument();
+      const purposeSelect = within(dialog).getByLabelText(/^purpose$/i);
+      const internalPurposeLabels = within(purposeSelect)
+        .getAllByRole('option')
+        .map((opt) => opt.textContent ?? '');
+      expect(internalPurposeLabels.some((label) => label.includes('(envelope-encrypted)'))).toBe(
+        true,
+      );
+
+      // Switch to External Secret Store.
+      await user.click(within(dialog).getByRole('button', { name: /external secret store/i }));
+
+      // Form aria-label updates for external mode and Purpose options omit "(envelope-encrypted)".
+      expect(
+        within(dialog).getByRole('form', { name: /create external secret store reference/i }),
+      ).toBeInTheDocument();
+      const externalPurposeLabels = within(purposeSelect)
+        .getAllByRole('option')
+        .map((opt) => opt.textContent ?? '');
+      expect(externalPurposeLabels.every((label) => !label.includes('(envelope-encrypted)'))).toBe(
+        true,
+      );
+      expect(externalPurposeLabels).toContain('Connection credential');
+      expect(externalPurposeLabels).toContain('TLS client certificate');
+
+      // Provider defaults to configured hashicorp_vault and annotates unconfigured providers.
+      const providerSelect = within(dialog).getByLabelText(/secret manager provider/i);
+      await waitFor(() => {
+        expect(providerSelect).toHaveValue('hashicorp_vault');
+      });
+      const providerOptionLabels = within(providerSelect)
+        .getAllByRole('option')
+        .map((opt) => opt.textContent ?? '');
+      expect(providerOptionLabels).toEqual([
+        'AWS Secrets Manager (not configured)',
+        'Google Cloud Secret Manager (not configured)',
+        'Azure Key Vault (not configured)',
+        'HashiCorp Vault',
+      ]);
     });
   });
 });

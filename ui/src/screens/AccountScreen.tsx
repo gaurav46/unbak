@@ -1318,13 +1318,13 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
           )}
         </div>
 
-        <div className="border-t border-outline-variant pt-4">
+        <div className="border-t border-outline-variant pt-2.5">
           <button
             type="button"
             aria-expanded={permissionsExpanded}
             aria-controls={permissionsExpanded ? permissionsListId : undefined}
             onClick={() => setPermissionsExpanded((open) => !open)}
-            className="w-full flex items-center justify-between gap-2 text-left text-xs font-medium text-on-surface-variant hover:text-on-surface transition-colors"
+            className="w-full min-h-6 flex items-center justify-between gap-2 rounded-md py-1.5 text-left text-xs font-medium text-on-surface-variant hover:text-on-surface transition-colors"
           >
             <span>
               Personal API tokens can be scoped to any subset of your {permCount} effective{' '}
@@ -1425,6 +1425,12 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
             className="text-xs"
           />
 
+          <LoadingStatus
+            active={!sessionsQuery.isError && sessionsQuery.isLoading}
+            className="py-8 text-center text-sm text-on-surface-variant"
+          >
+            Loading active sessions…
+          </LoadingStatus>
           {sessionsQuery.isError ? (
             <QueryErrorBanner
               error={sessionsQuery.error}
@@ -1432,11 +1438,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
               onRetry={() => void sessionsQuery.refetch()}
               isRetrying={sessionsQuery.isFetching}
             />
-          ) : sessionsQuery.isLoading ? (
-            <LoadingStatus className="py-8 text-center text-sm text-on-surface-variant">
-              Loading active sessions…
-            </LoadingStatus>
-          ) : sessions.length === 0 ? (
+          ) : sessionsQuery.isLoading ? null : sessions.length === 0 ? (
             <EmptyState
               icon={Monitor}
               title="No active interactive sessions"
@@ -1993,6 +1995,12 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
             </div>
           )}
 
+          <LoadingStatus
+            active={!tokensQuery.isError && tokensQuery.isLoading}
+            className="py-10 text-center text-sm text-on-surface-variant"
+          >
+            Loading personal API tokens…
+          </LoadingStatus>
           {tokensQuery.isError ? (
             <QueryErrorBanner
               error={tokensQuery.error}
@@ -2000,11 +2008,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
               onRetry={() => void tokensQuery.refetch()}
               isRetrying={tokensQuery.isFetching}
             />
-          ) : tokensQuery.isLoading ? (
-            <LoadingStatus className="py-10 text-center text-sm text-on-surface-variant">
-              Loading personal API tokens…
-            </LoadingStatus>
-          ) : tokens.length === 0 ? (
+          ) : tokensQuery.isLoading ? null : tokens.length === 0 ? (
             <EmptyState
               icon={KeyRound}
               title="No personal API tokens yet"

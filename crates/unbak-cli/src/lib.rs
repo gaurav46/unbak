@@ -5,6 +5,10 @@
 
 #![forbid(unsafe_code)]
 
+pub mod client;
+pub mod config;
+pub mod remote;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -32,6 +36,12 @@ use unbak_server::{
 use unbak_types::{LogicalType, NativeType, TypeError};
 use unbak_worker::WorkerRunner;
 
+pub use crate::config::{RemoteContextEnv, RemoteOverrides};
+pub use crate::remote::{
+    AuthArgs, ConnectionsArgs, KeysArgs, PipelinesArgs, PoliciesArgs, RunsArgs, SinksArgs,
+    SystemArgs,
+};
+
 /// Top-level `unbak` CLI arguments.
 #[derive(Debug, Parser)]
 #[command(
@@ -43,6 +53,22 @@ pub struct Cli {
     /// Emit machine-readable JSON output for host embedding (G9).
     #[arg(long, global = true)]
     pub json: bool,
+
+    /// Remote `unbak-server` base URL override (falls back to `UNBAK_SERVER_URL` or active profile).
+    #[arg(long, global = true)]
+    pub server: Option<String>,
+
+    /// Named CLI profile override (falls back to `UNBAK_PROFILE` or config default).
+    #[arg(long, global = true)]
+    pub profile: Option<String>,
+
+    /// Path to the CLI profile config file (falls back to `UNBAK_CONFIG` or `~/.config/unbak/config.json`).
+    #[arg(long, global = true)]
+    pub config: Option<PathBuf>,
+
+    /// Permit plain `http://` requests to non-loopback hosts (falls back to `UNBAK_ALLOW_INSECURE_HTTP=1`).
+    #[arg(long, global = true, default_value_t = false)]
+    pub allow_insecure_http: bool,
 
     /// Subcommand to execute.
     #[command(subcommand)]
@@ -64,6 +90,22 @@ pub enum Command {
     Openapi(OpenapiArgs),
     /// Lake / Iceberg helpers (DuckDB view generation).
     Lake(LakeArgs),
+    /// Authenticate and manage remote CLI profiles and `unbak_pqt_` API tokens.
+    Auth(AuthArgs),
+    /// Manage remote source connections on a live `unbak-server`.
+    Connections(ConnectionsArgs),
+    /// Manage remote target sinks on a live `unbak-server`.
+    Sinks(SinksArgs),
+    /// Manage remote governance policies and draft versions on a live `unbak-server`.
+    Policies(PoliciesArgs),
+    /// Manage remote pipelines and trigger runs on a live `unbak-server`.
+    Pipelines(PipelinesArgs),
+    /// Inspect and manage pipeline runs on a live `unbak-server`.
+    Runs(RunsArgs),
+    /// Manage remote envelope-encrypted secret references on a live `unbak-server`.
+    Keys(KeysArgs),
+    /// Inspect live `unbak-server` system status and governance readiness.
+    System(SystemArgs),
 }
 
 /// Arguments for `unbak catalog` (local synthetic simulation; requires `--demo`).
@@ -194,8 +236,19 @@ pub struct CliOutput {
     pub human_text: String,
 }
 
-/// Execute a parsed [`Cli`] command and return its structured [`CliOutput`].
+/// Execute a parsed [`Cli`] command with default (empty) environment overrides.
 pub async fn execute(cli: Cli) -> anyhow::Result<CliOutput> {
+    execute_with_env(cli, RemoteContextEnv::default()).await
+}
+
+/// Execute a parsed [`Cli`] command using explicit process environment inputs.
+pub async fn execute_with_env(cli: Cli, env: RemoteContextEnv) -> anyhow::Result<CliOutput> {
+    let overrides = RemoteOverrides {
+        server_url: cli.server,
+        profile: cli.profile,
+        config_path: cli.config,
+        allow_insecure_http: cli.allow_insecure_http,
+    };
     match cli.command {
         Command::Catalog(args) => run_catalog(args),
         Command::Plan(args) => run_plan(args),
@@ -205,6 +258,14 @@ pub async fn execute(cli: Cli) -> anyhow::Result<CliOutput> {
         Command::Lake(LakeArgs {
             command: LakeCommand::Views(args),
         }) => run_lake_views(args),
+        Command::Auth(args) => remote::run_auth(args, &overrides, &env).await,
+        Command::Connections(args) => remote::run_connections(args, &overrides, &env).await,
+        Command::Sinks(args) => remote::run_sinks(args, &overrides, &env).await,
+        Command::Policies(args) => remote::run_policies(args, &overrides, &env).await,
+        Command::Pipelines(args) => remote::run_pipelines(args, &overrides, &env).await,
+        Command::Runs(args) => remote::run_runs(args, &overrides, &env).await,
+        Command::Keys(args) => remote::run_keys(args, &overrides, &env).await,
+        Command::System(args) => remote::run_system(args, &overrides, &env).await,
     }
 }
 

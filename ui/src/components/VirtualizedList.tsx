@@ -58,7 +58,7 @@ type VirtualizedListMeasurementProps<T> =
 type VirtualizedListBaseProps<T> = {
   items: readonly T[];
   estimateSize: number | ((index: number) => number);
-  renderItem: (item: T, index: number) => ReactNode;
+  renderItem: (item: T, index: number, mountedItems: readonly T[]) => ReactNode;
   overscan?: number;
   gap?: number;
   initialRect?: Rect;
@@ -156,6 +156,9 @@ export function VirtualizedList<T>(props: VirtualizedListProps<T>) {
   );
 
   const virtualItems = rowVirtualizer.getVirtualItems();
+  const mountedItems = virtualItems
+    .map((virtualItem) => items[virtualItem.index])
+    .filter((item): item is T => item !== undefined);
   const totalHeight = rowVirtualizer.getTotalSize();
 
   const accessibleNameProps: VirtualizedListAccessibleNameProps =
@@ -207,7 +210,7 @@ export function VirtualizedList<T>(props: VirtualizedListProps<T>) {
               style={itemStyle}
               className={resolvedItemClassName}
             >
-              {renderItem(item, virtualItem.index)}
+              {renderItem(item, virtualItem.index, mountedItems)}
             </li>
           );
         })}
