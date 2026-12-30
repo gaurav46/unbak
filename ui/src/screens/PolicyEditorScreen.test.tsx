@@ -7668,3 +7668,44 @@ describe('PolicyEditorScreen virtual FK scoping and orphan warnings', () => {
     );
   });
 });
+
+describe('PolicyEditorScreen output_name conflict detection and row height expansion', () => {
+  it('flags collisions against filtered-out sibling columns in All Columns view and expands row height to >= 88px', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    await screen.findByText('v3');
+
+    // Switch to All Columns mode.
+    await user.click(screen.getByRole('button', { name: 'All Columns' }));
+    await screen.findByTestId('policy-all-columns-grid');
+
+    // Filter to a single column ("mrn") in dbo.Patients so sibling column "patient_id" is filtered out.
+    const tableFilterInput = screen.getByLabelText('Filter by table name');
+    await user.type(tableFilterInput, 'Patients');
+    const colFilterInput = screen.getByLabelText('Filter columns');
+    await user.type(colFilterInput, 'mrn');
+
+    expect(screen.queryByLabelText('Output name for dbo.Patients.patient_id')).toBeNull();
+    const mrnOutputInput = screen.getByLabelText<HTMLInputElement>(
+      'Output name for dbo.Patients.mrn',
+    );
+
+    // Alias mrn to PATIENT_ID (case-insensitive collision with filtered-out dbo.Patients.patient_id).
+    fireEvent.change(mrnOutputInput, { target: { value: 'PATIENT_ID' } });
+
+    const conflictEl = await screen.findByTestId('output-name-conflict-dbo.Patients-mrn');
+    expect(conflictEl).toHaveTextContent('Duplicate output name "PATIENT_ID"');
+    expect(mrnOutputInput).toHaveAttribute('aria-invalid', 'true');
+
+    const mrnRow = mrnOutputInput.closest('[role="row"]') as HTMLElement;
+    expect(parseInt(mrnRow.style.height, 10)).toBeGreaterThanOrEqual(88);
+
+    // Clearing the colliding alias removes the error.
+    await user.click(
+      screen.getByRole('button', { name: 'Reset output name for dbo.Patients.mrn' }),
+    );
+    expect(screen.queryByTestId('output-name-conflict-dbo.Patients-mrn')).toBeNull();
+    expect(mrnOutputInput).not.toHaveAttribute('aria-invalid');
+  });
+});

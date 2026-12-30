@@ -194,9 +194,11 @@ server:
       mountPath: "/run/secrets/unbak/bootstrap-approver/password"
       defaultMode: 288
     worker:
-      # Optional (recommended): dedicated worker account with the built-in Operator role
-      # (catalog:read, connections:manage, pipelines:manage, pipelines:dry_run, runs:execute,
-      # runs:diagnostic_logs, notifications:manage).
+      # Optional when oidc.requireSsoAuth is false (recommended); REQUIRED when oidc.enabled
+      # and oidc.requireSsoAuth are both true and worker.auth.mode is "credentials" (otherwise
+      # use worker.auth.mode: "tokenFile"). Provisions a dedicated worker service account with
+      # the built-in Operator role (catalog:read, connections:manage, pipelines:manage,
+      # pipelines:dry_run, runs:execute, runs:diagnostic_logs, notifications:manage).
       # Set existingSecretName to a pre-created Secret holding the worker password (a separate
       # Secret from worker.auth.existingSecretName per Risk R7, holding the same password).
       # When set and worker.auth.username is empty, workers sign in as this user.
@@ -487,7 +489,10 @@ worker:
 # ------------------------------------------------------------------------------
 oidc:
   enabled: false
-  # When true, local console password login is disabled (worker service accounts remain permitted).
+  # When true (with oidc.enabled: true), local password login via POST /api/auth/login is
+  # disabled for all non-service accounts (including "admin"). Worker pools in "credentials"
+  # mode MUST set server.bootstrap.worker.existingSecretName (with worker username matching
+  # server.bootstrap.worker.user) or switch to worker.auth.mode: "tokenFile".
   requireSsoAuth: false
   # OpenID Connect discovery issuer URL (e.g. https://idp.example.com).
   issuerUrl: ""

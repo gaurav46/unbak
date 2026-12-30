@@ -1,11 +1,5 @@
-import {
-  Check,
-  CircleCheck,
-  CircleX,
-  LoaderCircle,
-  Minus,
-  TriangleExclamationPoint,
-} from 'lucide-react';
+import { Check, CircleCheck, CircleX, Minus, TriangleExclamationPoint } from 'lucide-react';
+import { StatusIndicator } from './StatusIndicator';
 
 export type StepStatus =
   'complete' | 'incomplete' | 'current' | 'pass' | 'warning' | 'fatal' | 'running' | 'skipped';
@@ -65,12 +59,7 @@ function renderDecorativeVisual(status: StepStatus, visualClassName?: string) {
     case 'fatal':
       return <CircleX className={`h-4 w-4 shrink-0 text-rose-600${extra}`} aria-hidden="true" />;
     case 'running':
-      return (
-        <LoaderCircle
-          className={`h-4 w-4 shrink-0 animate-spin text-indigo-600${extra}`}
-          aria-hidden="true"
-        />
-      );
+      return <StatusIndicator tone="active" visual="running" visualClassName={`h-4 w-4${extra}`} />;
     case 'skipped':
       return <Minus className={`h-4 w-4 shrink-0 text-slate-400${extra}`} aria-hidden="true" />;
     default: {

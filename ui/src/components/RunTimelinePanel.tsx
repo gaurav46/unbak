@@ -71,7 +71,7 @@ function barToneClasses(tone: TimelineBarTone, inferred?: boolean): string {
     case 'secondary':
       return `bg-sky-600 text-white${inferredRing}`;
     case 'running':
-      return `bg-sky-600 text-white animate-pulse${inferredRing}`;
+      return `bg-sky-600 text-white timeline-bar-running ring-1 ring-inset ring-white/40${inferredRing}`;
     case 'warning':
       return `bg-amber-600 text-white${inferredRing}`;
     case 'muted':
