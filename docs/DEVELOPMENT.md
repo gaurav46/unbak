@@ -598,6 +598,7 @@ cargo bench -p unbak-server --bench run_deactivation_contention
 cargo bench -p unbak-server --bench run_logs_contention
 cargo bench -p unbak-server --bench run_planning_secret_lookup
 cargo bench -p unbak-server --bench scheduled_pipeline_batch_latency
+cargo bench -p unbak-server --bench scim_group_sync_latency
 cargo bench -p unbak-server --bench store_memory_scaling
 cargo bench -p unbak-server --bench timeout_watchdog_latency
 cargo bench -p unbak-server --bench transform_preset_usage_latency
