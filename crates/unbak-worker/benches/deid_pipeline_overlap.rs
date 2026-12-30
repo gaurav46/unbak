@@ -324,12 +324,12 @@ impl Sink for AsyncDelayedSink {
             rows += u64::try_from(batch.num_rows()).unwrap_or(0);
             bytes += u64::try_from(batch.get_array_memory_size()).unwrap_or(0);
         }
-        Ok(PartitionWrite::new(
-            part.id,
-            rows,
-            bytes,
-            vec![format!("part-{}", part.id)],
-        ))
+        Ok(PartitionWrite {
+            partition_id: part.id,
+            rows_written: rows,
+            bytes_written: bytes,
+            artifact_ids: vec![format!("part-{}", part.id)],
+        })
     }
 
     async fn commit(

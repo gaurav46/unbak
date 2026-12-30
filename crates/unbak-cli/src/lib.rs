@@ -535,12 +535,12 @@ impl Sink for CliMemorySink {
         if let Ok(mut guard) = self.writes.lock() {
             guard.insert(part.id, rows);
         }
-        Ok(PartitionWrite::new(
-            part.id,
-            rows,
-            bytes,
-            vec![format!("part-{}", part.id.to_hex())],
-        ))
+        Ok(PartitionWrite {
+            partition_id: part.id,
+            rows_written: rows,
+            bytes_written: bytes,
+            artifact_ids: vec![format!("part-{}", part.id.to_hex())],
+        })
     }
 
     async fn commit(

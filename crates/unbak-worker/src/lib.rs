@@ -34,7 +34,8 @@ pub use client::{
 pub use dead_letter::{
     DEAD_LETTER_ENVELOPE_PURPOSE, DeadLetterAccumulator, DeadLetterContext, DeadLetterStore,
     DeadLetterSummary, InMemoryDeadLetterStore, LocalFileDeadLetterStore,
-    decrypt_dead_letter_artifact, sanitize_rejection_reason,
+    build_dead_letter_context_for_partition, classify_rejection_reason,
+    decrypt_dead_letter_artifact,
 };
 pub use discovery::{
     DEFAULT_DISCOVERY_SAMPLE_ROWS, DEFAULT_DISCOVERY_TABLE_CONCURRENCY, DiscoveryOptions,

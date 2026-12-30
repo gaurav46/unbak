@@ -51,6 +51,16 @@ function resolveEncryptionBadge(run: Run, artifacts: readonly DeadLetterArtifact
     : `Encrypted: ${keyId}`;
 }
 
+function copyDestinationLabel(uri: string): string {
+  const lower = uri.trim().toLowerCase();
+  if (lower.startsWith('s3://')) return 'Copy S3 URI';
+  if (lower.startsWith('gs://')) return 'Copy GCS URI';
+  if (lower.startsWith('az://') || lower.startsWith('abfs://') || lower.startsWith('abfss://')) {
+    return 'Copy Azure URI';
+  }
+  return 'Copy URI';
+}
+
 export interface RunRejectedRecordsPanelProps {
   run: Run;
 }
@@ -117,8 +127,9 @@ export function RunRejectedRecordsPanel({ run }: RunRejectedRecordsPanelProps) {
 
   const destinationPrefix = resolveDestinationPrefix(run, allArtifacts);
   const encryptionBadge = resolveEncryptionBadge(run, allArtifacts);
-  const maxPerPartitionLimit = run.dead_letter_policy?.max_rejected_rows_per_partition ?? 500;
-  const thresholdExceeded = maxPartitionRejected > maxPerPartitionLimit;
+  const maxPerPartitionLimit = run.dead_letter_policy?.max_rejected_rows_per_partition ?? null;
+  const thresholdExceeded =
+    maxPerPartitionLimit !== null && maxPartitionRejected > maxPerPartitionLimit;
   const policyMode = run.dead_letter_policy?.mode ?? 'fail_partition';
 
   const handleCopyUri = (uri: string, label: string) => {
@@ -169,8 +180,13 @@ export function RunRejectedRecordsPanel({ run }: RunRejectedRecordsPanelProps) {
 
         <div className="flex flex-wrap items-center gap-2.5">
           <span className="font-medium tabular-nums">
-            Threshold: {formatNumber(totalRejected)} / {formatNumber(maxPerPartitionLimit)} max per
-            partition
+            {maxPerPartitionLimit !== null
+              ? `Max partition: ${formatNumber(maxPartitionRejected)} / ${formatNumber(maxPerPartitionLimit)} limit${
+                  totalRejected !== maxPartitionRejected
+                    ? ` (${formatNumber(totalRejected)} total)`
+                    : ''
+                }`
+              : `Total rejected: ${formatNumber(totalRejected)}`}
           </span>
           {destinationPrefix && (
             <button
@@ -186,7 +202,7 @@ export function RunRejectedRecordsPanel({ run }: RunRejectedRecordsPanelProps) {
               ) : (
                 <>
                   <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                  Copy S3 URI
+                  {copyDestinationLabel(destinationPrefix)}
                 </>
               )}
             </button>

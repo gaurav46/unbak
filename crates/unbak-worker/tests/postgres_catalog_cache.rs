@@ -144,7 +144,12 @@ impl Sink for CountingSink {
             bytes = bytes.saturating_add(u64::try_from(batch.get_array_memory_size()).unwrap_or(0));
         }
         self.rows_written.fetch_add(rows, Ordering::SeqCst);
-        Ok(PartitionWrite::new(part.id, rows, bytes, Vec::new()))
+        Ok(PartitionWrite {
+            partition_id: part.id,
+            rows_written: rows,
+            bytes_written: bytes,
+            artifact_ids: Vec::new(),
+        })
     }
 
     async fn commit(

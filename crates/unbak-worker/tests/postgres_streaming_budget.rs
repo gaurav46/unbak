@@ -97,7 +97,12 @@ impl Sink for CountingSink {
         }
         self.rows_written.fetch_add(rows, Ordering::Relaxed);
         self.bytes_written.fetch_add(bytes, Ordering::Relaxed);
-        Ok(PartitionWrite::new(part.id, rows, bytes, vec![]))
+        Ok(PartitionWrite {
+            partition_id: part.id,
+            rows_written: rows,
+            bytes_written: bytes,
+            artifact_ids: vec![],
+        })
     }
 
     async fn commit(

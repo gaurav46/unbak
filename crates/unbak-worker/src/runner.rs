@@ -25,8 +25,7 @@ use unbak_core::{
 };
 use unbak_keys::{ExternalSecretStoreRegistry, KekProvider};
 use unbak_server::models::{
-    DeadLetterArtifact as ServerDeadLetterArtifact, LeasedWork, PartitionWriteManifest,
-    PushPartitionLogItem, ReportedLineageEdge, RunLogLevel,
+    LeasedWork, PartitionWriteManifest, PushPartitionLogItem, ReportedLineageEdge, RunLogLevel,
 };
 use unbak_server::probes::ProbePolicy;
 use unbak_server::store::{
@@ -89,6 +88,9 @@ pub struct WorkerConfig {
     /// Optional local backup root directory confining local `mssql-bak` discovery and probes.
     /// When `None`, local `mssql-bak` discovery and local file probes fail closed.
     pub allowed_backup_dir: Option<PathBuf>,
+    /// Optional local dead-letter root directory confining local `file://` dead-letter writes.
+    /// When `None`, local `file://` dead-letter destinations fail closed.
+    pub allowed_dead_letter_dir: Option<PathBuf>,
     /// Optional KEK provider used by worker-side authenticated probes to unwrap KEK-protected
     /// credential envelopes (ADR 0008).
     pub kek_provider: Option<Arc<dyn KekProvider>>,
@@ -118,6 +120,7 @@ impl fmt::Debug for WorkerConfig {
             .field("cancel_grace_period", &self.cancel_grace_period)
             .field("poll_interval", &self.poll_interval)
             .field("allowed_backup_dir", &self.allowed_backup_dir)
+            .field("allowed_dead_letter_dir", &self.allowed_dead_letter_dir)
             .field("has_kek_provider", &self.kek_provider.is_some())
             .field(
                 "has_external_secret_stores",
@@ -146,6 +149,7 @@ impl WorkerConfig {
             cancel_grace_period: DEFAULT_CANCEL_GRACE_PERIOD,
             poll_interval: Duration::from_millis(250),
             allowed_backup_dir: None,
+            allowed_dead_letter_dir: None,
             kek_provider: None,
             external_secret_stores: Arc::new(ExternalSecretStoreRegistry::new()),
             probe_policy: ProbePolicy::strict(),
@@ -219,9 +223,14 @@ fn run_blocking_transform_worker(
 ) -> Result<(PartitionStats, Option<arrow_schema::SchemaRef>)> {
     let mut stats = PartitionStats::default();
     let mut observed_output_schema: Option<arrow_schema::SchemaRef> = None;
-    let mut dlq = dead_letter
-        .filter(DeadLetterContext::is_quarantine_continue)
-        .map(DeadLetterAccumulator::new);
+    let mut dlq = match dead_letter.filter(DeadLetterContext::is_quarantine_continue) {
+        Some(ctx) => Some(DeadLetterAccumulator::new(
+            ctx,
+            budget.clone(),
+            worker_cancel.clone(),
+        )?),
+        None => None,
+    };
 
     loop {
         let item = match handle.block_on(recv_cancellable(&mut raw_rx, worker_cancel)) {
@@ -243,10 +252,16 @@ fn run_blocking_transform_worker(
             .rows_in
             .saturating_add(u64::try_from(raw_batch.num_rows()).unwrap_or(0));
 
-        let mut current = Some(raw_batch.clone());
+        let raw_for_quarantine = if dlq.is_some() {
+            Some(raw_batch.clone())
+        } else {
+            None
+        };
+        let mut current = Some(raw_batch);
         let mut batch_data_err = false;
         for transform in transforms.iter() {
             if worker_cancel.is_cancelled() {
+                drop(raw_for_quarantine);
                 drop(raw_permit);
                 let _ = tx.try_send(Err(Error::Cancelled));
                 return Err(WorkerError::Core(Error::Cancelled));
@@ -261,6 +276,7 @@ fn run_blocking_transform_worker(
                     break;
                 }
                 Err(err) => {
+                    drop(raw_for_quarantine);
                     drop(raw_permit);
                     handle.block_on(send_error_cancellable(
                         tx,
@@ -273,9 +289,20 @@ fn run_blocking_transform_worker(
         }
 
         let current = if batch_data_err {
+            let Some(raw_batch) = raw_for_quarantine else {
+                drop(raw_permit);
+                return Err(WorkerError::stage(
+                    FailureOrigin::Worker,
+                    Error::bug("missing raw batch during dead-letter quarantine"),
+                ));
+            };
             let mut valid_rows: Vec<RecordBatch> = Vec::new();
+            let mut valid_row_permits: Vec<BudgetPermit> = Vec::new();
             for row_idx in 0..raw_batch.num_rows() {
                 if worker_cancel.is_cancelled() {
+                    drop(valid_rows);
+                    drop(valid_row_permits);
+                    drop(raw_batch);
                     drop(raw_permit);
                     let _ = tx.try_send(Err(Error::Cancelled));
                     return Err(WorkerError::Core(Error::Cancelled));
@@ -295,9 +322,12 @@ fn run_blocking_transform_worker(
                                     handle,
                                     &raw_row,
                                     transform.name(),
-                                    &row_err.to_string(),
+                                    &row_err,
                                 )
                             {
+                                drop(valid_rows);
+                                drop(valid_row_permits);
+                                drop(raw_batch);
                                 drop(raw_permit);
                                 handle.block_on(send_error_cancellable(
                                     tx,
@@ -310,6 +340,9 @@ fn run_blocking_transform_worker(
                             break;
                         }
                         Err(row_err) => {
+                            drop(valid_rows);
+                            drop(valid_row_permits);
+                            drop(raw_batch);
                             drop(raw_permit);
                             handle.block_on(send_error_cancellable(
                                 tx,
@@ -324,18 +357,51 @@ fn run_blocking_transform_worker(
                     && let Some(valid_row) = row_current
                     && valid_row.num_rows() > 0
                 {
+                    let row_bytes = valid_row.get_array_memory_size().max(1);
+                    let row_permit = match budget.try_acquire(row_bytes) {
+                        Ok(Some(p)) => p,
+                        Ok(None) => {
+                            drop(valid_rows);
+                            drop(valid_row_permits);
+                            drop(raw_batch);
+                            drop(raw_permit);
+                            let err = Error::BudgetExceeded {
+                                requested: row_bytes,
+                                capacity: budget.capacity(),
+                            };
+                            handle.block_on(send_error_cancellable(
+                                tx,
+                                Error::data("worker_transform", err.to_string()),
+                                parent_cancel,
+                            ));
+                            return Err(WorkerError::Core(err));
+                        }
+                        Err(err) => {
+                            drop(valid_rows);
+                            drop(valid_row_permits);
+                            drop(raw_batch);
+                            drop(raw_permit);
+                            let _ = tx.try_send(Err(Error::Cancelled));
+                            return Err(WorkerError::Core(err));
+                        }
+                    };
                     valid_rows.push(valid_row);
+                    valid_row_permits.push(row_permit);
                 }
             }
+            drop(raw_batch);
 
             if valid_rows.is_empty() {
+                drop(valid_row_permits);
                 drop(raw_permit);
                 continue;
             }
             let valid_schema = valid_rows[0].schema();
-            match concat_batches(&valid_schema, &valid_rows) {
+            let combined_valid = match concat_batches(&valid_schema, &valid_rows) {
                 Ok(batch) => batch,
                 Err(err) => {
+                    drop(valid_rows);
+                    drop(valid_row_permits);
                     drop(raw_permit);
                     let core_err = Error::data("worker_transform", err.to_string());
                     handle.block_on(send_error_cancellable(
@@ -345,8 +411,12 @@ fn run_blocking_transform_worker(
                     ));
                     return Err(WorkerError::stage(FailureOrigin::Policy, core_err));
                 }
-            }
+            };
+            drop(valid_rows);
+            drop(valid_row_permits);
+            combined_valid
         } else {
+            drop(raw_for_quarantine);
             match current {
                 Some(batch) => batch,
                 None => {
@@ -1107,7 +1177,7 @@ impl WorkerRunner {
         };
         let producer_res =
             producer_join_res.map_err(|join_err| WorkerError::TaskJoin(join_err.to_string()))?;
-        let ((mut stats, observed_output_schema), mut write) = match (producer_res, sink_res) {
+        let ((mut stats, observed_output_schema), write) = match (producer_res, sink_res) {
             (Ok(res), Ok(write)) => (res, write),
             (
                 Err(WorkerError::Core(Error::Transient {
@@ -1122,30 +1192,17 @@ impl WorkerRunner {
             }
         };
         stats.bytes_written = write.bytes_written;
-        if stats.rows_rejected > 0 || !stats.dead_letter_artifacts.is_empty() {
-            write.rows_rejected = write.rows_rejected.saturating_add(stats.rows_rejected);
-            for (reason, count) in &stats.rejection_reasons {
-                let entry = write.rejection_reasons.entry(reason.clone()).or_insert(0);
-                *entry = entry.saturating_add(*count);
-            }
-            write
-                .dead_letter_artifacts
-                .extend(stats.dead_letter_artifacts.iter().cloned());
-        }
-        stats.rows_rejected = write.rows_rejected;
-        stats.rejection_reasons = write.rejection_reasons.clone();
-        stats.dead_letter_artifacts = write.dead_letter_artifacts.clone();
 
         if let Some((partition_id_label, max_rejected)) = dlq_limit_check
-            && write.rows_rejected > max_rejected
+            && stats.rows_rejected > max_rejected
         {
             return Err(WorkerError::DeadLetterThresholdExceeded(Box::new(
                 DeadLetterThresholdExceeded {
                     partition_id: partition_id_label,
-                    rows_rejected: write.rows_rejected,
+                    rows_rejected: stats.rows_rejected,
                     max_rejected_rows: max_rejected,
-                    rejection_reasons: write.rejection_reasons,
-                    dead_letter_artifacts: write.dead_letter_artifacts,
+                    rejection_reasons: stats.rejection_reasons,
+                    dead_letter_artifacts: stats.dead_letter_artifacts,
                 },
             )));
         }
@@ -2023,17 +2080,6 @@ impl WorkerRunner {
                 let log_entries = log_shipper.take_batch();
 
                 let fail_res = if let WorkerError::DeadLetterThresholdExceeded(ref info) = err {
-                    let dlq_artifacts: Vec<ServerDeadLetterArtifact> = info
-                        .dead_letter_artifacts
-                        .iter()
-                        .map(|a| ServerDeadLetterArtifact {
-                            uri: a.uri.clone(),
-                            row_count: a.row_count,
-                            byte_size: a.byte_size,
-                            key_id: a.key_id.clone(),
-                            key_version: a.key_version,
-                        })
-                        .collect();
                     client
                         .fail_with_classification_and_dead_letter(
                             row_id,
@@ -2046,7 +2092,7 @@ impl WorkerRunner {
                             log_entries,
                             info.rows_rejected,
                             info.rejection_reasons.clone(),
-                            dlq_artifacts,
+                            info.dead_letter_artifacts.clone(),
                         )
                         .await
                 } else {
@@ -3556,12 +3602,12 @@ mod tests {
                     }
                     batch_idx += 1;
                 }
-                Ok(PartitionWrite::new(
-                    part.id,
+                Ok(PartitionWrite {
+                    partition_id: part.id,
                     rows_written,
                     bytes_written,
                     artifact_ids,
-                ))
+                })
             }
 
             async fn commit(
@@ -4058,12 +4104,12 @@ mod tests {
                     let b = batch?;
                     rows = rows.saturating_add(b.num_rows() as u64);
                 }
-                Ok(PartitionWrite::new(
-                    part.id,
-                    rows,
-                    64,
-                    vec!["mem://lineage".to_owned()],
-                ))
+                Ok(PartitionWrite {
+                    partition_id: part.id,
+                    rows_written: rows,
+                    bytes_written: 64,
+                    artifact_ids: vec!["mem://lineage".to_owned()],
+                })
             }
 
             async fn commit(

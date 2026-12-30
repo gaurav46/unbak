@@ -3026,6 +3026,15 @@
       },
       "DeadLetterPolicy": {
         "properties": {
+          "allowed_columns": {
+            "items": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 128,
+            "type": "array"
+          },
           "encryption_key_id": {
             "maxLength": 128,
             "type": [

@@ -241,7 +241,7 @@ async fn setup_fixture() -> TestFixture {
 }
 
 #[test]
-fn dead_letter_policy_validation_enforces_prefix_and_bounds() {
+fn dead_letter_policy_validation_enforces_encryption_prefix_allowlist_and_bounds() {
     assert!(validate_dead_letter_policy(None).is_ok());
     assert!(validate_dead_letter_policy(Some(DeadLetterPolicy::default())).is_ok());
 
@@ -249,17 +249,41 @@ fn dead_letter_policy_validation_enforces_prefix_and_bounds() {
         mode: DeadLetterMode::QuarantineContinue,
         max_rejected_rows_per_partition: Some(500),
         uri_prefix: None,
-        encryption_key_id: None,
+        encryption_key_id: Some("dlq-kek".to_owned()),
         encryption_key_version: None,
+        allowed_columns: Vec::new(),
     };
     assert!(validate_dead_letter_policy(Some(missing_prefix)).is_err());
+
+    // ADR 0008: quarantine_continue MUST fail closed without encryption_key_id.
+    let missing_encryption = DeadLetterPolicy {
+        mode: DeadLetterMode::QuarantineContinue,
+        max_rejected_rows_per_partition: Some(500),
+        uri_prefix: Some("s3://clinical-dlq-prod/unbak/run-8f4a".to_owned()),
+        encryption_key_id: None,
+        encryption_key_version: None,
+        allowed_columns: Vec::new(),
+    };
+    assert!(validate_dead_letter_policy(Some(missing_encryption)).is_err());
+
+    // Arbitrary file:/// URIs are rejected via the API.
+    let file_scheme = DeadLetterPolicy {
+        mode: DeadLetterMode::QuarantineContinue,
+        max_rejected_rows_per_partition: Some(500),
+        uri_prefix: Some("file:///etc/shadow".to_owned()),
+        encryption_key_id: Some("dlq-kek".to_owned()),
+        encryption_key_version: None,
+        allowed_columns: Vec::new(),
+    };
+    assert!(validate_dead_letter_policy(Some(file_scheme)).is_err());
 
     let bad_scheme = DeadLetterPolicy {
         mode: DeadLetterMode::QuarantineContinue,
         max_rejected_rows_per_partition: Some(500),
         uri_prefix: Some("http://example.com/dlq".to_owned()),
-        encryption_key_id: None,
+        encryption_key_id: Some("dlq-kek".to_owned()),
         encryption_key_version: None,
+        allowed_columns: Vec::new(),
     };
     assert!(validate_dead_letter_policy(Some(bad_scheme)).is_err());
 
@@ -267,10 +291,21 @@ fn dead_letter_policy_validation_enforces_prefix_and_bounds() {
         mode: DeadLetterMode::QuarantineContinue,
         max_rejected_rows_per_partition: Some(500),
         uri_prefix: Some("s3://clinical-dlq-prod/../escape".to_owned()),
-        encryption_key_id: None,
+        encryption_key_id: Some("dlq-kek".to_owned()),
         encryption_key_version: None,
+        allowed_columns: Vec::new(),
     };
     assert!(validate_dead_letter_policy(Some(traversal)).is_err());
+
+    let reserved_col = DeadLetterPolicy {
+        mode: DeadLetterMode::QuarantineContinue,
+        max_rejected_rows_per_partition: Some(500),
+        uri_prefix: Some("s3://clinical-dlq-prod/unbak/run-8f4a".to_owned()),
+        encryption_key_id: Some("dlq-kek".to_owned()),
+        encryption_key_version: Some(3),
+        allowed_columns: vec!["_unbak_error_reason".to_owned()],
+    };
+    assert!(validate_dead_letter_policy(Some(reserved_col)).is_err());
 
     let valid = DeadLetterPolicy {
         mode: DeadLetterMode::QuarantineContinue,
@@ -278,8 +313,73 @@ fn dead_letter_policy_validation_enforces_prefix_and_bounds() {
         uri_prefix: Some("s3://clinical-dlq-prod/unbak/run-8f4a".to_owned()),
         encryption_key_id: Some("dlq-kek".to_owned()),
         encryption_key_version: Some(3),
+        allowed_columns: vec!["id".to_owned(), "encounter_id".to_owned(), "ID".to_owned()],
     };
-    assert!(validate_dead_letter_policy(Some(valid)).is_ok());
+    let normalized = validate_dead_letter_policy(Some(valid))
+        .expect("valid policy")
+        .expect("some");
+    assert_eq!(normalized.allowed_columns, vec!["id", "encounter_id"]);
+}
+
+#[test]
+fn sanitize_rejection_reasons_enforces_closed_codes_and_category_cap() {
+    let mut raw = std::collections::BTreeMap::new();
+    raw.insert("transform:invalid_type".to_owned(), 5);
+    // Free-form error strings with unquoted PII must collapse to the closed fallback code.
+    raw.insert(
+        "failed for SSN 123-45-6789 email alice@example.invalid MRN-998877".to_owned(),
+        3,
+    );
+    let clean = unbak_server::store::sanitize_rejection_reasons(&raw);
+    assert_eq!(clean.get("transform:invalid_type"), Some(&5));
+    assert_eq!(clean.get("data:malformed_record"), Some(&3));
+    for key in clean.keys() {
+        assert!(!key.contains("123-45-6789"));
+        assert!(!key.contains("alice@example.invalid"));
+        assert!(!key.contains("MRN-998877"));
+    }
+
+    // Exceeding MAX_REJECTION_REASON_CATEGORIES must strictly cap map length.
+    let mut many = std::collections::BTreeMap::new();
+    for i in 0..80 {
+        many.insert(format!("stage_{i}:invalid_input"), 1);
+    }
+    let capped = unbak_server::store::sanitize_rejection_reasons(&many);
+    assert!(
+        capped.len() <= unbak_server::store::MAX_REJECTION_REASON_CATEGORIES,
+        "len {} exceeded cap",
+        capped.len()
+    );
+    assert_eq!(capped.values().sum::<u64>(), 80);
+
+    // sanitize_dead_letter_artifacts must reject invalid/local schemes.
+    let artifacts = vec![
+        unbak_server::models::DeadLetterArtifact {
+            uri: "file:///etc/passwd".to_owned(),
+            row_count: 1,
+            byte_size: 64,
+            key_id: Some("dlq-kek".to_owned()),
+            key_version: Some(1),
+        },
+        unbak_server::models::DeadLetterArtifact {
+            uri: "http://evil.invalid/dlq.parquet.enc".to_owned(),
+            row_count: 1,
+            byte_size: 64,
+            key_id: Some("dlq-kek".to_owned()),
+            key_version: Some(1),
+        },
+        unbak_server::models::DeadLetterArtifact {
+            uri: "s3://clinical-dlq-prod/unbak/part-01-attempt-1-chunk-0000.dlq.parquet.enc"
+                .to_owned(),
+            row_count: 2,
+            byte_size: 512,
+            key_id: Some("dlq-kek".to_owned()),
+            key_version: Some(3),
+        },
+    ];
+    let sanitized_artifacts = unbak_server::store::sanitize_dead_letter_artifacts(&artifacts);
+    assert_eq!(sanitized_artifacts.len(), 1);
+    assert!(sanitized_artifacts[0].uri.starts_with("s3://"));
 }
 
 #[tokio::test]
@@ -387,7 +487,7 @@ async fn complete_partition_and_commit_run_aggregate_dead_letter_metadata_into_c
                 "bytes_written": 65536,
                 "artifact_ids": ["sink-part-1"],
                 "rows_rejected": 31,
-                "rejection_reasons": { "Invalid date format (DOB)": 31 },
+                "rejection_reasons": { "transform:invalid_date": 31 },
                 "dead_letter_artifacts": [{
                     "uri": "s3://clinical-dlq-prod/unbak/run-8f4a/dbo.Encounters/part-02-dlq.parquet.enc",
                     "row_count": 31,
@@ -429,7 +529,7 @@ async fn complete_partition_and_commit_run_aggregate_dead_letter_metadata_into_c
                 "bytes_written": 32768,
                 "artifact_ids": ["sink-part-2"],
                 "rows_rejected": 11,
-                "rejection_reasons": { "Null primary key": 11 },
+                "rejection_reasons": { "transform:null_primary_key": 11 },
                 "dead_letter_artifacts": [{
                     "uri": "s3://clinical-dlq-prod/unbak/run-8f4a/dbo.Patients/part-04-dlq.parquet.enc",
                     "row_count": 11,
@@ -459,11 +559,13 @@ async fn complete_partition_and_commit_run_aggregate_dead_letter_metadata_into_c
     assert_eq!(committed.status, RunStatus::Committed);
     assert_eq!(committed.rows_rejected, 42);
     assert_eq!(
-        committed.rejection_reasons.get("Invalid date format (DOB)"),
+        committed.rejection_reasons.get("transform:invalid_date"),
         Some(&31)
     );
     assert_eq!(
-        committed.rejection_reasons.get("Null primary key"),
+        committed
+            .rejection_reasons
+            .get("transform:null_primary_key"),
         Some(&11)
     );
     let run_dlq_count: usize = committed
@@ -485,10 +587,13 @@ async fn complete_partition_and_commit_run_aggregate_dead_letter_metadata_into_c
     let report: ComplianceReport = serde_json::from_value(report_body).expect("report");
     assert_eq!(report.rows_rejected, 42);
     assert_eq!(
-        report.rejection_reasons.get("Invalid date format (DOB)"),
+        report.rejection_reasons.get("transform:invalid_date"),
         Some(&31)
     );
-    assert_eq!(report.rejection_reasons.get("Null primary key"), Some(&11));
+    assert_eq!(
+        report.rejection_reasons.get("transform:null_primary_key"),
+        Some(&11)
+    );
     assert_eq!(report.dead_letter_artifacts.len(), 2);
 }
 
@@ -556,7 +661,7 @@ async fn fail_partition_preserves_partial_dead_letter_metadata_on_threshold_exce
             "failure_origin": "policy",
             "error_category": "data",
             "rows_rejected": 6,
-            "rejection_reasons": { "validate_email: invalid email format": 6 },
+            "rejection_reasons": { "validate_email:invalid_input": 6 },
             "dead_letter_artifacts": [{
                 "uri": "s3://clinical-dlq-prod/unbak/run-threshold/part-01-dlq.parquet.enc",
                 "row_count": 6,
@@ -589,4 +694,158 @@ async fn fail_partition_preserves_partial_dead_letter_metadata_on_threshold_exce
         .map(|p| p.dead_letter_artifacts.len())
         .sum();
     assert_eq!(failed_dlq_count, 1);
+    assert_eq!(
+        updated_run
+            .rejection_reasons
+            .get("validate_email:invalid_input"),
+        Some(&6)
+    );
+}
+
+#[tokio::test]
+async fn retry_then_complete_reconciles_run_rejection_counts_without_double_counting() {
+    let fx = setup_fixture().await;
+
+    let (status, pipe_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "dlq-retry-reconcile-pipeline",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": fx.policy_id,
+            "policy_version": 1,
+            "target_mode": "raw",
+            "retry_initial_delay_secs": 1,
+            "retry_max_delay_secs": 1,
+            "dead_letter_policy": {
+                "mode": "quarantine_continue",
+                "max_rejected_rows_per_partition": 500,
+                "uri_prefix": "s3://clinical-dlq-prod/unbak/run-retry",
+                "encryption_key_id": "dlq-kek",
+                "encryption_key_version": 3
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "pipe: {pipe_body}");
+    let pipeline: Pipeline = serde_json::from_value(pipe_body).expect("pipeline");
+
+    let (status, run_body) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/runs", pipeline.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "partition_count": 1 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "run: {run_body}");
+    let run: Run = serde_json::from_value(run_body).expect("run");
+
+    // Attempt 1: lease, fail retryably with 4 rejected rows.
+    let (status, lease1) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/worker/lease",
+        Some(&fx.worker_tok),
+        Some(json!({ "worker_id": "worker-1", "run_id": run.id, "lease_ttl_secs": 60 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "lease1: {lease1}");
+    let part: RunPartition = serde_json::from_value(lease1["partition"].clone()).expect("part");
+
+    let (status, fail1) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/worker/partitions/{}/fail", part.id),
+        Some(&fx.worker_tok),
+        Some(json!({
+            "worker_id": "worker-1",
+            "error_kind": "transient",
+            "error_detail": "sink timeout",
+            "retryable": true,
+            "rows_rejected": 4,
+            "rejection_reasons": { "validate_email:invalid_input": 4 },
+            "dead_letter_artifacts": [{
+                "uri": "s3://clinical-dlq-prod/unbak/run-retry/part-01-attempt-1-chunk-0000.dlq.parquet.enc",
+                "row_count": 4,
+                "byte_size": 512,
+                "key_id": "dlq-kek",
+                "key_version": 3
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "fail1: {fail1}");
+
+    // Wait past the 1s retry backoff before re-leasing attempt 2.
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+
+    // Attempt 2: re-lease and complete with 2 rejected rows (must replace 4 -> 2, NOT sum to 6).
+    let (status, lease2) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/worker/lease",
+        Some(&fx.worker_tok),
+        Some(json!({ "worker_id": "worker-1", "run_id": run.id, "lease_ttl_secs": 60 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "lease2: {lease2}");
+    let part_retry: RunPartition =
+        serde_json::from_value(lease2["partition"].clone()).expect("part_retry");
+    assert_eq!(part_retry.id, part.id);
+
+    let (status, comp) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/worker/partitions/{}/complete", part_retry.id),
+        Some(&fx.worker_tok),
+        Some(json!({
+            "worker_id": "worker-1",
+            "write_manifest": {
+                "partition_id": part_retry.partition_id,
+                "rows_in": 100,
+                "rows_out": 98,
+                "bytes_written": 4096,
+                "artifact_ids": ["sink-part-retry"],
+                "rows_rejected": 2,
+                "rejection_reasons": { "validate_email:invalid_input": 2 },
+                "dead_letter_artifacts": [{
+                    "uri": "s3://clinical-dlq-prod/unbak/run-retry/part-01-attempt-2-chunk-0000.dlq.parquet.enc",
+                    "row_count": 2,
+                    "byte_size": 256,
+                    "key_id": "dlq-kek",
+                    "key_version": 3
+                }]
+            },
+            "lineage_edges": [],
+            "log_entries": []
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "comp: {comp}");
+
+    let (status, updated_run_body) = send_json(
+        &fx.app,
+        Method::GET,
+        &format!("/api/runs/{}", run.id),
+        Some(&fx.operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "get run: {updated_run_body}");
+    let updated_run: Run = serde_json::from_value(updated_run_body).expect("updated run");
+    assert_eq!(
+        updated_run.rows_rejected, 2,
+        "retry completion must reconcile previous attempt rejected count (2, not 4+2=6)"
+    );
+    assert_eq!(
+        updated_run
+            .rejection_reasons
+            .get("validate_email:invalid_input"),
+        Some(&2),
+        "retry completion must reconcile previous attempt reason counts (2, not 4+2=6)"
+    );
 }

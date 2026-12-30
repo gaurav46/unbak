@@ -721,12 +721,12 @@ impl Sink for DeterministicMemorySink {
 
         self.staged.lock().expect("lock").insert(part.id, collected);
 
-        Ok(PartitionWrite::new(
-            part.id,
-            rows,
+        Ok(PartitionWrite {
+            partition_id: part.id,
+            rows_written: rows,
             bytes_written,
-            vec![format!("part-{}.arrow", part.id.to_hex())],
-        ))
+            artifact_ids: vec![format!("part-{}.arrow", part.id.to_hex())],
+        })
     }
 
     async fn commit(

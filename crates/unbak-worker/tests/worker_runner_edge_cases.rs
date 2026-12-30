@@ -195,19 +195,24 @@ impl Sink for ConfigurableSink {
     ) -> unbak_core::Result<PartitionWrite> {
         if self.drop_early {
             drop(batches);
-            return Ok(PartitionWrite::new(part.id, 0, 0, vec![]));
+            return Ok(PartitionWrite {
+                partition_id: part.id,
+                rows_written: 0,
+                bytes_written: 0,
+                artifact_ids: vec![],
+            });
         }
         let mut rows = 0u64;
         while let Some(item) = batches.next().await {
             let batch = item?;
             rows += u64::try_from(batch.num_rows()).unwrap_or(0);
         }
-        Ok(PartitionWrite::new(
-            part.id,
-            rows,
-            rows * 8,
-            vec!["a1".to_owned()],
-        ))
+        Ok(PartitionWrite {
+            partition_id: part.id,
+            rows_written: rows,
+            bytes_written: rows * 8,
+            artifact_ids: vec!["a1".to_owned()],
+        })
     }
 
     async fn commit(

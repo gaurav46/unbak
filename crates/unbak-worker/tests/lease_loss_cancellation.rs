@@ -426,12 +426,12 @@ impl Sink for CountingSink {
             let batch = item?;
             rows = rows.saturating_add(u64::try_from(batch.num_rows()).unwrap_or(0));
         }
-        Ok(PartitionWrite::new(
-            partition.id,
-            rows,
-            rows.saturating_mul(8),
-            vec![format!("art-{}", partition.id.to_hex())],
-        ))
+        Ok(PartitionWrite {
+            partition_id: partition.id,
+            rows_written: rows,
+            bytes_written: rows.saturating_mul(8),
+            artifact_ids: vec![format!("art-{}", partition.id.to_hex())],
+        })
     }
 
     async fn commit(

@@ -7462,7 +7462,12 @@ fn build_schemas() -> Value {
                 },
                 "uri_prefix": { "type": ["string", "null"], "maxLength": 512 },
                 "encryption_key_id": { "type": ["string", "null"], "maxLength": 128 },
-                "encryption_key_version": { "type": ["integer", "null"], "minimum": 1 }
+                "encryption_key_version": { "type": ["integer", "null"], "minimum": 1 },
+                "allowed_columns": {
+                    "type": "array",
+                    "maxItems": 128,
+                    "items": { "type": "string", "minLength": 1, "maxLength": 128 }
+                }
             }
         }),
     );

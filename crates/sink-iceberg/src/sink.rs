@@ -651,12 +651,12 @@ impl IcebergSink {
             "completed Iceberg partition write"
         );
 
-        Ok(PartitionWrite::new(
-            part.id,
+        Ok(PartitionWrite {
+            partition_id: part.id,
             rows_written,
             bytes_written,
             artifact_ids,
-        ))
+        })
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -2074,8 +2074,11 @@ mod tests {
         );
 
         // Commit total_rows and total_bytes overflow checks.
-        let mk_pw = |partition_id, rows_written, bytes_written| {
-            PartitionWrite::new(partition_id, rows_written, bytes_written, vec![])
+        let mk_pw = |partition_id, rows_written, bytes_written| PartitionWrite {
+            partition_id,
+            rows_written,
+            bytes_written,
+            artifact_ids: vec![],
         };
         let overflow_rows = vec![mk_pw(p0.id, u64::MAX, 10), mk_pw(p1.id, 1, 10)];
         assert!(
@@ -2147,12 +2150,12 @@ mod tests {
         // Artifact path escaping `<table_location>/data/` rejected during distributed commit.
         let outside_file = dir.join("outside.parquet");
         std::fs::write(&outside_file, b"fake").expect("write outside");
-        let escape_writes = vec![PartitionWrite::new(
-            p0.id,
-            1,
-            4,
-            vec![outside_file.to_str().expect("utf8").to_owned()],
-        )];
+        let escape_writes = vec![PartitionWrite {
+            partition_id: p0.id,
+            rows_written: 1,
+            bytes_written: 4,
+            artifact_ids: vec![outside_file.to_str().expect("utf8").to_owned()],
+        }];
         assert!(
             sink.commit(&ctx, handle.clone(), escape_writes)
                 .await

@@ -3370,6 +3370,7 @@ export interface components {
         /** @enum {string} */
         DeadLetterMode: "fail_partition" | "quarantine_continue";
         DeadLetterPolicy: {
+            allowed_columns?: string[];
             encryption_key_id?: string | null;
             encryption_key_version?: number | null;
             max_rejected_rows_per_partition?: number | null;

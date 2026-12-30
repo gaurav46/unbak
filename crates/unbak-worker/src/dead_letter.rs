@@ -1,12 +1,15 @@
-//! Governed object-store dead-letter capture with AES-256-GCM envelope encryption.
+//! Governed object-store dead-letter capture with mandatory AES-256-GCM envelope encryption.
 //!
 //! When a pipeline opts into [`DeadLetterMode::QuarantineContinue`], malformed rows that trigger
-//! non-retryable data errors are isolated at row granularity, encoded to Parquet alongside
-//! sanitized error metadata columns, envelope-encrypted via [`unbak_keys::EnvelopeCipher`]
-//! when a workspace KEK provider is configured, and written to the configured object-store prefix.
+//! non-retryable data errors are isolated at row granularity, projected strictly to the policy's
+//! explicit `allowed_columns` allowlist (ADR 0006 deny-by-default), annotated with closed-set
+//! value-free error reason codes, encoded to Parquet under [`ByteBudget`] accounting,
+//! envelope-encrypted via [`unbak_keys::EnvelopeCipher`] (ADR 0008, failing closed with no
+//! plaintext fallback), and written to the configured object-store prefix.
 
-use std::collections::BTreeMap;
-use std::path::{Component, PathBuf};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use arrow_array::{ArrayRef, RecordBatch, StringArray};
@@ -15,14 +18,18 @@ use arrow_select::concat::concat_batches;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
 use parquet::file::properties::WriterProperties;
-use unbak_core::{DeadLetterArtifact, Error, SecretBytes, sanitize_sql_error};
+use tokio_util::sync::CancellationToken;
+use unbak_core::{BudgetPermit, ByteBudget, Error, SecretBytes};
 use unbak_keys::{EnvelopeCipher, KekProvider, WrappedSecret};
 use unbak_server::models::{
-    DEFAULT_MAX_REJECTED_ROWS_PER_PARTITION, DeadLetterMode, DeadLetterPolicy,
+    DEFAULT_MAX_REJECTED_ROWS_PER_PARTITION, DeadLetterArtifact, DeadLetterMode, DeadLetterPolicy,
 };
 use unbak_server::store::sanitize_rejection_reasons;
+use unbak_types::TypeError;
+use zeroize::Zeroize;
 
 use crate::error::{DeadLetterThresholdExceeded, FailureOrigin, Result, WorkerError};
+use crate::local_path::parse_normalized_local_path;
 
 /// Purpose tag bound into AES-256-GCM AAD for dead-letter envelopes.
 pub const DEAD_LETTER_ENVELOPE_PURPOSE: &str = "dead-letter";
@@ -36,43 +43,204 @@ pub trait DeadLetterStore: Send + Sync {
     fn write_object(&self, uri: &str, payload: &[u8]) -> Result<()>;
 }
 
-/// Local filesystem [`DeadLetterStore`] supporting `file:///...` URIs with path-traversal checks.
-#[derive(Debug, Default, Clone)]
-pub struct LocalFileDeadLetterStore;
+/// Confined local filesystem [`DeadLetterStore`] supporting `file:///...` URIs strictly inside an
+/// explicit operator-configured `allowed_root` directory.
+///
+/// Enforces canonical root confinement, rejects symlinks on every path component, creates
+/// intermediate directories with `0o700` permissions (Unix), and writes files atomically with
+/// `O_CREAT | O_EXCL` (`create_new(true)`) and `0o600` permissions (Unix).
+#[derive(Debug, Clone)]
+pub struct LocalFileDeadLetterStore {
+    allowed_root: PathBuf,
+}
+
+impl LocalFileDeadLetterStore {
+    /// Construct a [`LocalFileDeadLetterStore`] confined to `allowed_root`.
+    #[must_use]
+    pub fn new(allowed_root: PathBuf) -> Self {
+        Self { allowed_root }
+    }
+
+    /// Return the configured confinement root directory.
+    #[must_use]
+    pub fn allowed_root(&self) -> &Path {
+        &self.allowed_root
+    }
+}
 
 impl DeadLetterStore for LocalFileDeadLetterStore {
     fn write_object(&self, uri: &str, payload: &[u8]) -> Result<()> {
-        let Some(path_str) = uri.strip_prefix("file://") else {
+        if !uri
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file://"))
+        {
             return Err(WorkerError::InvalidConfig(
                 "LocalFileDeadLetterStore only supports file:/// URIs".to_owned(),
             ));
-        };
-        if !path_str.starts_with('/') {
+        }
+
+        let normalized = parse_normalized_local_path(uri).map_err(|_| {
+            WorkerError::InvalidConfig(
+                "invalid or unsafe file:// dead-letter artifact URI".to_owned(),
+            )
+        })?;
+        if !normalized.is_absolute() {
             return Err(WorkerError::InvalidConfig(
                 "file:// dead-letter URI must be an absolute path".to_owned(),
             ));
         }
-        let path = PathBuf::from(path_str);
-        if path.components().any(|c| matches!(c, Component::ParentDir)) {
+
+        let canonical_root = std::fs::canonicalize(&self.allowed_root).map_err(|_| {
+            WorkerError::InvalidConfig(
+                "configured dead-letter root directory is unavailable".to_owned(),
+            )
+        })?;
+        let root_meta = std::fs::symlink_metadata(&canonical_root).map_err(|_| {
+            WorkerError::InvalidConfig(
+                "configured dead-letter root directory is unavailable".to_owned(),
+            )
+        })?;
+        if !root_meta.is_dir() || root_meta.file_type().is_symlink() {
             return Err(WorkerError::InvalidConfig(
-                "dead-letter artifact path must not contain '..' segments".to_owned(),
+                "configured dead-letter root must be a real directory".to_owned(),
             ));
         }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|err| {
-                WorkerError::stage(
-                    FailureOrigin::Worker,
-                    Error::transient("dead_letter_io", format!("failed to create dir: {err}")),
-                )
-            })?;
+
+        let relative = normalized.strip_prefix(&canonical_root).map_err(|_| {
+            WorkerError::InvalidConfig(
+                "dead-letter artifact path escapes configured allowed directory".to_owned(),
+            )
+        })?;
+        let Some(file_name) = relative.file_name() else {
+            return Err(WorkerError::InvalidConfig(
+                "dead-letter artifact URI must include a filename".to_owned(),
+            ));
+        };
+        let parent_rel = relative.parent().unwrap_or_else(|| Path::new(""));
+
+        let mut current = canonical_root.clone();
+        for comp in parent_rel.components() {
+            match comp {
+                Component::Normal(seg) => {
+                    current.push(seg);
+                    match std::fs::symlink_metadata(&current) {
+                        Ok(meta) => {
+                            if meta.file_type().is_symlink() {
+                                return Err(WorkerError::InvalidConfig(
+                                    "dead-letter artifact path must not traverse symlinks"
+                                        .to_owned(),
+                                ));
+                            }
+                            if !meta.is_dir() {
+                                return Err(WorkerError::InvalidConfig(
+                                    "dead-letter parent path component is not a directory"
+                                        .to_owned(),
+                                ));
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            create_restricted_dir(&current)?;
+                        }
+                        Err(err) => {
+                            return Err(WorkerError::stage(
+                                FailureOrigin::Worker,
+                                Error::transient(
+                                    "dead_letter_io",
+                                    format!("failed to inspect dead-letter dir: {err}"),
+                                ),
+                            ));
+                        }
+                    }
+                }
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(WorkerError::InvalidConfig(
+                        "dead-letter artifact path contains forbidden component".to_owned(),
+                    ));
+                }
+            }
         }
-        std::fs::write(&path, payload).map_err(|err| {
+
+        let canonical_parent = std::fs::canonicalize(&current).map_err(|err| {
             WorkerError::stage(
                 FailureOrigin::Worker,
-                Error::transient("dead_letter_io", format!("failed to write artifact: {err}")),
+                Error::transient(
+                    "dead_letter_io",
+                    format!("failed to canonicalize dead-letter dir: {err}"),
+                ),
             )
-        })
+        })?;
+        if !canonical_parent.starts_with(&canonical_root) {
+            return Err(WorkerError::InvalidConfig(
+                "dead-letter artifact parent escaped configured allowed directory".to_owned(),
+            ));
+        }
+
+        let target = canonical_parent.join(file_name);
+        if let Ok(meta) = std::fs::symlink_metadata(&target) {
+            if meta.file_type().is_symlink() {
+                return Err(WorkerError::InvalidConfig(
+                    "dead-letter artifact target must not be a symlink".to_owned(),
+                ));
+            }
+            return Err(WorkerError::stage(
+                FailureOrigin::Worker,
+                Error::data(
+                    "dead_letter_io",
+                    "dead-letter artifact already exists (refusing overwrite)",
+                ),
+            ));
+        }
+
+        write_restricted_new_file(&target, payload)
     }
+}
+
+fn create_restricted_dir(path: &Path) -> Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path).map_err(|err| {
+        WorkerError::stage(
+            FailureOrigin::Worker,
+            Error::transient("dead_letter_io", format!("failed to create dir: {err}")),
+        )
+    })
+}
+
+fn write_restricted_new_file(path: &Path, payload: &[u8]) -> Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path).map_err(|err| {
+        WorkerError::stage(
+            FailureOrigin::Worker,
+            Error::transient(
+                "dead_letter_io",
+                format!("failed to create artifact: {err}"),
+            ),
+        )
+    })?;
+    file.write_all(payload).map_err(|err| {
+        WorkerError::stage(
+            FailureOrigin::Worker,
+            Error::transient("dead_letter_io", format!("failed to write artifact: {err}")),
+        )
+    })?;
+    file.flush().map_err(|err| {
+        WorkerError::stage(
+            FailureOrigin::Worker,
+            Error::transient("dead_letter_io", format!("failed to flush artifact: {err}")),
+        )
+    })
 }
 
 /// In-memory [`DeadLetterStore`] useful for tests and simulated object-store (`s3://`, `gs://`,
@@ -129,10 +297,16 @@ pub struct DeadLetterContext {
     pub policy: DeadLetterPolicy,
     /// Target object-store backend used to persist dead-letter artifacts.
     pub store: Arc<dyn DeadLetterStore>,
-    /// Optional workspace KEK provider used for AES-256-GCM envelope encryption.
+    /// Workspace KEK provider required for AES-256-GCM envelope encryption (ADR 0008).
     pub kek_provider: Option<Arc<dyn KekProvider>>,
     /// Deterministic partition identifier included in artifact filenames and metadata columns.
     pub partition_id: String,
+    /// 1-based partition execution attempt number included in artifact filenames so retries
+    /// never overwrite prior attempts.
+    pub attempt: u32,
+    /// Optional set of policy-excluded column names (e.g. `drop`, `secret`, `phi.direct`)
+    /// subtracted from `policy.allowed_columns` as defense-in-depth (ADR 0006).
+    pub excluded_columns: BTreeSet<String>,
 }
 
 impl std::fmt::Debug for DeadLetterContext {
@@ -149,8 +323,11 @@ impl std::fmt::Debug for DeadLetterContext {
                 "encryption_key_version",
                 &self.policy.encryption_key_version,
             )
+            .field("allowed_columns_count", &self.policy.allowed_columns.len())
+            .field("excluded_columns_count", &self.excluded_columns.len())
             .field("has_kek_provider", &self.kek_provider.is_some())
             .field("partition_id", &self.partition_id)
+            .field("attempt", &self.attempt)
             .finish_non_exhaustive()
     }
 }
@@ -169,6 +346,82 @@ impl DeadLetterContext {
             .max_rejected_rows_per_partition
             .unwrap_or(DEFAULT_MAX_REJECTED_ROWS_PER_PARTITION)
     }
+
+    /// Normalized 1-based attempt number.
+    #[must_use]
+    pub fn normalized_attempt(&self) -> u32 {
+        self.attempt.max(1)
+    }
+}
+
+/// Construct a validated [`DeadLetterContext`] for a leased [`unbak_server::models::RunPartition`].
+///
+/// Returns `Ok(None)` when `part.dead_letter_policy` is absent or set to
+/// [`DeadLetterMode::FailPartition`]. Fails closed if `quarantine_continue` is requested without
+/// required encryption settings, a worker [`KekProvider`], or an explicit storage backend /
+/// confined local directory.
+///
+/// # Errors
+/// Returns [`WorkerError::InvalidConfig`] when required dead-letter encryption or storage
+/// configuration is missing.
+pub fn build_dead_letter_context_for_partition(
+    part: &unbak_server::models::RunPartition,
+    kek_provider: Option<Arc<dyn KekProvider>>,
+    allowed_dead_letter_dir: Option<&Path>,
+    store_override: Option<Arc<dyn DeadLetterStore>>,
+) -> Result<Option<DeadLetterContext>> {
+    let Some(policy) = part.dead_letter_policy.clone() else {
+        return Ok(None);
+    };
+    if policy.mode != DeadLetterMode::QuarantineContinue {
+        return Ok(None);
+    }
+    let Some(prefix) = policy.uri_prefix.as_deref() else {
+        return Err(WorkerError::InvalidConfig(
+            "dead_letter_policy.uri_prefix is required in quarantine_continue mode".to_owned(),
+        ));
+    };
+    if policy.encryption_key_id.is_none() {
+        return Err(WorkerError::InvalidConfig(
+            "dead_letter_policy.encryption_key_id is required in quarantine_continue mode (ADR 0008)"
+                .to_owned(),
+        ));
+    }
+    if kek_provider.is_none() {
+        return Err(WorkerError::InvalidConfig(
+            "worker KEK provider is required in quarantine_continue mode (ADR 0008)".to_owned(),
+        ));
+    }
+
+    let store: Arc<dyn DeadLetterStore> = if let Some(s) = store_override {
+        s
+    } else if prefix
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"file://"))
+    {
+        let Some(root) = allowed_dead_letter_dir else {
+            return Err(WorkerError::InvalidConfig(
+                "file:// dead-letter destination requires an explicit allowed_dead_letter_dir"
+                    .to_owned(),
+            ));
+        };
+        Arc::new(LocalFileDeadLetterStore::new(root.to_path_buf()))
+    } else {
+        return Err(WorkerError::InvalidConfig(
+            "object-store dead-letter backend is not configured for remote dead_letter_policy.uri_prefix"
+                .to_owned(),
+        ));
+    };
+
+    Ok(Some(DeadLetterContext {
+        policy,
+        store,
+        kek_provider,
+        partition_id: part.partition_id.clone(),
+        attempt: part.attempts.max(1),
+        excluded_columns: BTreeSet::new(),
+    }))
 }
 
 /// Value-free summary returned after flushing a partition's dead-letter accumulator.
@@ -182,113 +435,265 @@ pub struct DeadLetterSummary {
     pub artifacts: Vec<DeadLetterArtifact>,
 }
 
-/// Sanitize a raw transform or sink error into a short, value-free reason category suitable for
-/// control-plane manifests, compliance reports, and UI breakdowns.
+/// Classify a core transform or sink [`Error`] into a closed, value-free structured reason code
+/// (`<stage>:<code_slug>`).
+///
+/// Never inspects free-form error messages or `Error::detail` strings, mathematically preventing
+/// unquoted SSNs, emails, MRNs, dates, or JSON values from leaking into control-plane metadata.
 #[must_use]
-pub fn sanitize_rejection_reason(stage: &str, raw_error: &str) -> String {
-    let scrubbed = sanitize_sql_error(raw_error);
-    let trimmed = scrubbed.trim();
-    let label = if trimmed.is_empty() {
-        "malformed record"
-    } else {
-        trimmed
+pub fn classify_rejection_reason(stage: &str, err: &Error) -> String {
+    let safe_stage = normalize_stage_slug(stage);
+    let code: &str = match err {
+        Error::InvalidInput { .. } => "invalid_input",
+        Error::EmptyProjection { .. } => "empty_projection",
+        Error::UnknownColumn { .. } => "unknown_column",
+        Error::DuplicatePartition { .. } => "duplicate_partition",
+        Error::BudgetExceeded { .. } => "budget_exceeded",
+        Error::KeyNotFound { .. } => "key_not_found",
+        Error::Type(type_err) => match type_err {
+            TypeError::Unsupported { .. } => "unsupported_type",
+            TypeError::InvalidNativeType { .. } => "invalid_native_type",
+            TypeError::InvalidDecimal { .. } => "invalid_decimal",
+            _ => "invalid_type",
+        },
+        Error::Arrow { kind, .. } => normalize_arrow_kind(kind),
+        _ => "data_error",
     };
-    let max_body = 96;
-    let body: String = label.chars().take(max_body).collect();
-    format!("{stage}: {body}")
+    format!("{safe_stage}:{code}")
 }
 
-/// Per-partition accumulator that buffers rejected single-row Arrow batches, enforces the
-/// per-partition rejection limit, encodes to Parquet, applies optional AES-256-GCM envelope
-/// encryption, and writes to object storage.
+fn normalize_stage_slug(stage: &str) -> String {
+    let slug: String = stage
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(32)
+        .collect();
+    let trimmed = slug.trim_matches('_');
+    if trimmed.is_empty() {
+        "transform".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn normalize_arrow_kind(kind: &'static str) -> &'static str {
+    match kind {
+        "cast" | "cast_error" => "arrow_cast",
+        "compute" | "compute_error" => "arrow_compute",
+        "schema" | "schema_error" => "arrow_schema",
+        "invalid_argument" | "invalid_argument_error" => "arrow_invalid_argument",
+        "arithmetic_overflow" => "arrow_overflow",
+        "divide_by_zero" => "arrow_divide_by_zero",
+        "parse" | "parse_error" => "arrow_parse",
+        _ => "arrow_data_error",
+    }
+}
+
+/// Per-partition accumulator that projects rejected rows to the policy-governed column allowlist,
+/// accounts for all buffered/encoded memory via [`ByteBudget`], enforces the per-partition
+/// rejection limit, encodes to Parquet, applies mandatory AES-256-GCM envelope encryption, and
+/// writes chunked retry-safe artifacts to object storage.
 pub struct DeadLetterAccumulator {
     ctx: DeadLetterContext,
+    budget: ByteBudget,
+    cancel: CancellationToken,
+    flush_threshold_bytes: usize,
     rows_rejected: u64,
     rejection_reasons: BTreeMap<String, u64>,
     buffered_batches: Vec<RecordBatch>,
+    buffered_permits: Vec<BudgetPermit>,
+    buffered_bytes: usize,
+    flushed_artifacts: Vec<DeadLetterArtifact>,
+    next_chunk_index: u32,
 }
 
 impl DeadLetterAccumulator {
     /// Create a new accumulator for a partition execution.
-    #[must_use]
-    pub fn new(ctx: DeadLetterContext) -> Self {
-        Self {
+    ///
+    /// Fails closed immediately if `uri_prefix`, `encryption_key_id`, or `kek_provider` is
+    /// missing (ADR 0008 — plaintext dead-letter writes are forbidden).
+    ///
+    /// # Errors
+    /// Returns [`WorkerError::InvalidConfig`] when required destination or encryption settings
+    /// are missing.
+    pub fn new(
+        ctx: DeadLetterContext,
+        budget: ByteBudget,
+        cancel: CancellationToken,
+    ) -> Result<Self> {
+        if ctx.policy.uri_prefix.is_none() {
+            return Err(WorkerError::InvalidConfig(
+                "dead_letter_policy.uri_prefix is required in quarantine_continue mode".to_owned(),
+            ));
+        }
+        if ctx.policy.encryption_key_id.is_none() {
+            return Err(WorkerError::InvalidConfig(
+                "dead_letter_policy.encryption_key_id is required in quarantine_continue mode (ADR 0008)"
+                    .to_owned(),
+            ));
+        }
+        if ctx.kek_provider.is_none() {
+            return Err(WorkerError::InvalidConfig(
+                "worker KEK provider is required in quarantine_continue mode (ADR 0008)".to_owned(),
+            ));
+        }
+
+        let flush_threshold_bytes = (budget.capacity() / 4).clamp(16 * 1024, 4 * 1024 * 1024);
+        Ok(Self {
             ctx,
+            budget,
+            cancel,
+            flush_threshold_bytes,
             rows_rejected: 0,
             rejection_reasons: BTreeMap::new(),
             buffered_batches: Vec::new(),
-        }
+            buffered_permits: Vec::new(),
+            buffered_bytes: 0,
+            flushed_artifacts: Vec::new(),
+            next_chunk_index: 0,
+        })
     }
 
-    /// Record a rejected single-row (or multi-row) batch with a sanitized reason category.
+    /// Record a rejected single-row (or multi-row) batch with a closed-set value-free reason code.
+    ///
+    /// Projects `row_batch` strictly to `policy.allowed_columns` minus `ctx.excluded_columns`
+    /// before buffering (ADR 0006 deny-by-default), reserves buffer memory from [`ByteBudget`],
+    /// and flushes in bounded chunks so peak memory stays within budget.
     ///
     /// If recording this row causes `rows_rejected` to exceed `max_rejected_rows_per_partition`,
-    /// the accumulator flushes a partial dead-letter artifact for operator triage and returns
-    /// [`WorkerError::DeadLetterThresholdExceeded`].
+    /// the accumulator flushes buffered rows and returns
+    /// [`WorkerError::DeadLetterThresholdExceeded`] (or propagates any flush/encryption error).
     ///
     /// # Errors
     /// Returns [`WorkerError::DeadLetterThresholdExceeded`] when the configured per-partition limit
-    /// is exceeded, or a [`WorkerError`] if encoding or encryption fails.
+    /// is exceeded, or a [`WorkerError`] if budgeting, encoding, encryption, or upload fails.
     pub fn record_rejected_batch(
         &mut self,
         handle: &tokio::runtime::Handle,
         row_batch: &RecordBatch,
         stage: &str,
-        raw_error: &str,
+        err: &Error,
     ) -> Result<()> {
+        if self.cancel.is_cancelled() {
+            return Err(WorkerError::Core(Error::Cancelled));
+        }
         let count = u64::try_from(row_batch.num_rows()).unwrap_or(0);
         if count == 0 {
             return Ok(());
         }
-        let reason = sanitize_rejection_reason(stage, raw_error);
-        let annotated = annotate_rejected_batch(row_batch, stage, &reason, &self.ctx.partition_id)?;
+
+        let reason = classify_rejection_reason(stage, err);
+        let projected = project_allowed_columns(
+            row_batch,
+            &self.ctx.policy.allowed_columns,
+            &self.ctx.excluded_columns,
+        )?;
+        let annotated =
+            annotate_rejected_batch(&projected, stage, &reason, &self.ctx.partition_id)?;
+        let batch_bytes = annotated.get_array_memory_size().max(1);
+
+        let permit = match self.budget.try_acquire(batch_bytes) {
+            Ok(Some(p)) => p,
+            Ok(None) => {
+                if !self.buffered_batches.is_empty() {
+                    self.flush_chunk(handle)?;
+                }
+                match self.budget.try_acquire(batch_bytes) {
+                    Ok(Some(p)) => p,
+                    Ok(None) => {
+                        return Err(WorkerError::Core(Error::BudgetExceeded {
+                            requested: batch_bytes,
+                            capacity: self.budget.capacity(),
+                        }));
+                    }
+                    Err(budget_err) => return Err(WorkerError::Core(budget_err)),
+                }
+            }
+            Err(budget_err) => return Err(WorkerError::Core(budget_err)),
+        };
+
         self.buffered_batches.push(annotated);
+        self.buffered_permits.push(permit);
+        self.buffered_bytes = self.buffered_bytes.saturating_add(batch_bytes);
         self.rows_rejected = self.rows_rejected.saturating_add(count);
         let entry = self.rejection_reasons.entry(reason).or_insert(0);
         *entry = entry.saturating_add(count);
 
         let limit = self.ctx.max_rejected_rows();
         if self.rows_rejected > limit {
-            let partial_artifacts = self.flush_artifacts(handle).unwrap_or_default();
+            self.flush_chunk(handle)?;
             return Err(WorkerError::DeadLetterThresholdExceeded(Box::new(
                 DeadLetterThresholdExceeded {
                     partition_id: self.ctx.partition_id.clone(),
                     rows_rejected: self.rows_rejected,
                     max_rejected_rows: limit,
                     rejection_reasons: sanitize_rejection_reasons(&self.rejection_reasons),
-                    dead_letter_artifacts: partial_artifacts,
+                    dead_letter_artifacts: std::mem::take(&mut self.flushed_artifacts),
                 },
             )));
+        }
+
+        if self.buffered_bytes >= self.flush_threshold_bytes {
+            self.flush_chunk(handle)?;
         }
 
         Ok(())
     }
 
-    /// Flush all buffered rejected rows (if any) to object storage and return value-free metadata.
+    /// Flush all remaining buffered rejected rows (if any) to object storage and return value-free
+    /// metadata.
     ///
     /// # Errors
     /// Returns [`WorkerError`] if Parquet encoding, envelope encryption, or object-store upload
     /// fails.
     pub fn finish(mut self, handle: &tokio::runtime::Handle) -> Result<DeadLetterSummary> {
-        let artifacts = self.flush_artifacts(handle)?;
+        self.flush_chunk(handle)?;
         Ok(DeadLetterSummary {
             rows_rejected: self.rows_rejected,
             rejection_reasons: sanitize_rejection_reasons(&self.rejection_reasons),
-            artifacts,
+            artifacts: self.flushed_artifacts,
         })
     }
 
-    fn flush_artifacts(
-        &mut self,
-        handle: &tokio::runtime::Handle,
-    ) -> Result<Vec<DeadLetterArtifact>> {
+    fn acquire_transient_permit(&self, bytes: usize) -> Result<BudgetPermit> {
+        let req = bytes.max(1);
+        match self.budget.try_acquire(req) {
+            Ok(Some(p)) => Ok(p),
+            Ok(None) => Err(WorkerError::Core(Error::BudgetExceeded {
+                requested: req,
+                capacity: self.budget.capacity(),
+            })),
+            Err(err) => Err(WorkerError::Core(err)),
+        }
+    }
+
+    fn flush_chunk(&mut self, handle: &tokio::runtime::Handle) -> Result<()> {
         if self.buffered_batches.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
 
         let Some(prefix) = self.ctx.policy.uri_prefix.as_deref() else {
             return Err(WorkerError::InvalidConfig(
                 "dead_letter_policy.uri_prefix is required in quarantine_continue mode".to_owned(),
+            ));
+        };
+        let Some(expected_kek_id) = self.ctx.policy.encryption_key_id.as_deref() else {
+            return Err(WorkerError::InvalidConfig(
+                "dead_letter_policy.encryption_key_id is required in quarantine_continue mode (ADR 0008)"
+                    .to_owned(),
+            ));
+        };
+        let Some(kek_provider) = self.ctx.kek_provider.clone() else {
+            return Err(WorkerError::InvalidConfig(
+                "worker KEK provider is required in quarantine_continue mode (ADR 0008)".to_owned(),
             ));
         };
 
@@ -299,99 +704,170 @@ impl DeadLetterAccumulator {
                 Error::bug(format!("failed to concatenate dead-letter batches: {err}")),
             )
         })?;
+        // Release per-row buffered batches and permits before encoding to Parquet.
         self.buffered_batches.clear();
+        self.buffered_permits.clear();
+        self.buffered_bytes = 0;
 
+        let combined_permit =
+            self.acquire_transient_permit(combined.get_array_memory_size().max(1))?;
         let row_count = u64::try_from(combined.num_rows()).unwrap_or(0);
-        let parquet_bytes = encode_batch_to_parquet(&combined)?;
+        let mut parquet_bytes = encode_batch_to_parquet(&combined)?;
+        drop(combined);
+        drop(combined_permit);
 
-        let should_encrypt =
-            self.ctx.policy.encryption_key_id.is_some() || self.ctx.kek_provider.is_some();
-        let (payload, filename_suffix, key_id, key_version) = if should_encrypt {
-            let Some(kek_provider) = self.ctx.kek_provider.clone() else {
-                return Err(WorkerError::InvalidConfig(
-                    "dead-letter encryption_key_id configured but worker has no KEK provider"
-                        .to_owned(),
-                ));
-            };
-            let encryptor = EnvelopeCipher::new(kek_provider);
-            let secret_id = self
-                .ctx
-                .policy
-                .encryption_key_id
-                .clone()
-                .unwrap_or_else(|| format!("dlq-{}", self.ctx.partition_id));
-            let wrapped = handle
-                .block_on(encryptor.wrap_secret(
-                    &secret_id,
-                    DEAD_LETTER_ENVELOPE_PURPOSE,
-                    &parquet_bytes,
-                ))
-                .map_err(|err| {
-                    WorkerError::stage(
-                        FailureOrigin::Policy,
-                        Error::data(
-                            "dead_letter_encrypt",
-                            format!("envelope encrypt failed: {err}"),
-                        ),
-                    )
-                })?;
-            let encoded_envelope = serde_json::to_vec(&wrapped).map_err(|err| {
+        let parquet_permit = self.acquire_transient_permit(parquet_bytes.len().max(1))?;
+
+        let safe_part_id = sanitize_partition_slug(&self.ctx.partition_id);
+        let attempt = self.ctx.normalized_attempt();
+        let chunk_idx = self.next_chunk_index;
+        self.next_chunk_index = self.next_chunk_index.saturating_add(1);
+
+        let secret_id = format!("dlq:{safe_part_id}:attempt-{attempt}:chunk-{chunk_idx:04}");
+        let encryptor = EnvelopeCipher::new(kek_provider);
+        let wrapped = handle
+            .block_on(encryptor.wrap_secret(
+                &secret_id,
+                DEAD_LETTER_ENVELOPE_PURPOSE,
+                &parquet_bytes,
+            ))
+            .map_err(|err| {
                 WorkerError::stage(
-                    FailureOrigin::Worker,
-                    Error::bug(format!("failed to serialize dead-letter envelope: {err}")),
+                    FailureOrigin::Policy,
+                    Error::data(
+                        "dead_letter_encrypt",
+                        format!("envelope encrypt failed: {err}"),
+                    ),
                 )
             })?;
-            let reported_key_id = self
-                .ctx
-                .policy
-                .encryption_key_id
-                .clone()
-                .or(Some(wrapped.kek_id));
-            let reported_key_version = self
-                .ctx
-                .policy
-                .encryption_key_version
-                .or(Some(wrapped.version));
-            (
-                encoded_envelope,
-                "dlq.parquet.enc",
-                reported_key_id,
-                reported_key_version,
+        parquet_bytes.zeroize();
+        drop(parquet_bytes);
+        drop(parquet_permit);
+
+        if wrapped.kek_id != expected_kek_id {
+            return Err(WorkerError::InvalidConfig(
+                "worker active KEK id does not match dead_letter_policy.encryption_key_id (ADR 0008)"
+                    .to_owned(),
+            ));
+        }
+
+        let encoded_envelope = serde_json::to_vec(&wrapped).map_err(|err| {
+            WorkerError::stage(
+                FailureOrigin::Worker,
+                Error::bug(format!("failed to serialize dead-letter envelope: {err}")),
             )
-        } else {
-            (parquet_bytes, "dlq.parquet", None, None)
-        };
+        })?;
+        let envelope_permit = self.acquire_transient_permit(encoded_envelope.len().max(1))?;
+
+        let reported_key_id = Some(wrapped.kek_id);
+        let reported_key_version = self
+            .ctx
+            .policy
+            .encryption_key_version
+            .or(Some(wrapped.version));
 
         let normalized_prefix = if prefix.ends_with('/') {
             prefix.to_owned()
         } else {
             format!("{prefix}/")
         };
-        let safe_part_id: String = self
-            .ctx
-            .partition_id
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-            .take(64)
-            .collect();
-        let part_slug = if safe_part_id.is_empty() {
-            "partition".to_owned()
-        } else {
-            safe_part_id
-        };
-        let artifact_uri = format!("{normalized_prefix}{part_slug}-{filename_suffix}");
-        let byte_size = u64::try_from(payload.len()).unwrap_or(u64::MAX);
+        let artifact_uri = format!(
+            "{normalized_prefix}{safe_part_id}-attempt-{attempt}-chunk-{chunk_idx:04}.dlq.parquet.enc"
+        );
+        let byte_size = u64::try_from(encoded_envelope.len()).unwrap_or(u64::MAX);
 
-        self.ctx.store.write_object(&artifact_uri, &payload)?;
+        self.ctx
+            .store
+            .write_object(&artifact_uri, &encoded_envelope)?;
+        drop(encoded_envelope);
+        drop(envelope_permit);
 
-        Ok(vec![DeadLetterArtifact {
+        self.flushed_artifacts.push(DeadLetterArtifact {
             uri: artifact_uri,
             row_count,
             byte_size,
-            key_id,
-            key_version,
-        }])
+            key_id: reported_key_id,
+            key_version: reported_key_version,
+        });
+        Ok(())
     }
+}
+
+fn sanitize_partition_slug(partition_id: &str) -> String {
+    let safe: String = partition_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(64)
+        .collect();
+    if safe.is_empty() {
+        "partition".to_owned()
+    } else {
+        safe
+    }
+}
+
+/// Project `batch` strictly to `allowed_columns` minus `excluded_columns` (ADR 0006 deny-by-default).
+///
+/// When `allowed_columns` is empty (or no columns survive exclusion), returns an empty-schema
+/// [`RecordBatch`] preserving `batch.num_rows()` so dead-letter artifacts contain only value-free
+/// error metadata columns and zero source columns.
+fn project_allowed_columns(
+    batch: &RecordBatch,
+    allowed_columns: &[String],
+    excluded_columns: &BTreeSet<String>,
+) -> Result<RecordBatch> {
+    let excluded_lower: BTreeSet<String> = excluded_columns
+        .iter()
+        .map(|c| c.trim().to_ascii_lowercase())
+        .collect();
+    let allowed_lower: BTreeSet<String> = allowed_columns
+        .iter()
+        .map(|c| c.trim().to_ascii_lowercase())
+        .filter(|c| !c.is_empty() && !c.starts_with("_unbak_") && !excluded_lower.contains(c))
+        .collect();
+
+    if allowed_lower.is_empty() {
+        return RecordBatch::try_new_with_options(
+            Arc::new(Schema::empty()),
+            Vec::new(),
+            &arrow_array::RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+        )
+        .map_err(|err| {
+            WorkerError::stage(
+                FailureOrigin::Worker,
+                Error::bug(format!("failed to create metadata-only DLQ batch: {err}")),
+            )
+        });
+    }
+
+    let mut indices: Vec<usize> = Vec::new();
+    for (idx, field) in batch.schema().fields().iter().enumerate() {
+        let name_lower = field.name().to_ascii_lowercase();
+        if allowed_lower.contains(&name_lower) {
+            indices.push(idx);
+        }
+    }
+
+    if indices.is_empty() {
+        return RecordBatch::try_new_with_options(
+            Arc::new(Schema::empty()),
+            Vec::new(),
+            &arrow_array::RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+        )
+        .map_err(|err| {
+            WorkerError::stage(
+                FailureOrigin::Worker,
+                Error::bug(format!("failed to create metadata-only DLQ batch: {err}")),
+            )
+        });
+    }
+
+    batch.project(&indices).map_err(|err| {
+        WorkerError::stage(
+            FailureOrigin::Worker,
+            Error::bug(format!("failed to project DLQ allowlisted columns: {err}")),
+        )
+    })
 }
 
 /// Decrypt an AES-256-GCM envelope-encrypted dead-letter artifact payload back into raw Parquet bytes.
@@ -448,45 +924,45 @@ fn annotate_rejected_batch(
     )));
     let schema = Arc::new(Schema::new(fields));
 
+    let safe_stage = normalize_stage_slug(stage);
     let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
-    columns.push(Arc::new(StringArray::from(vec![stage; num_rows])));
+    columns.push(Arc::new(StringArray::from(vec![
+        safe_stage.as_str();
+        num_rows
+    ])));
     columns.push(Arc::new(StringArray::from(vec![reason; num_rows])));
     columns.push(Arc::new(StringArray::from(vec![partition_id; num_rows])));
 
     RecordBatch::try_new(schema, columns).map_err(|err| {
         WorkerError::stage(
             FailureOrigin::Worker,
-            Error::bug(format!("failed to annotate dead-letter batch: {err}")),
+            Error::bug(format!("failed to annotate rejected batch: {err}")),
         )
     })
 }
 
 fn encode_batch_to_parquet(batch: &RecordBatch) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
     let props = WriterProperties::builder()
         .set_compression(Compression::ZSTD(Default::default()))
         .build();
-    let mut buf = Vec::new();
     let mut writer =
         ArrowWriter::try_new(&mut buf, batch.schema(), Some(props)).map_err(|err| {
             WorkerError::stage(
                 FailureOrigin::Worker,
-                Error::bug(format!(
-                    "failed to initialize dead-letter Parquet writer: {err}"
-                )),
+                Error::bug(format!("failed to initialize Parquet writer: {err}")),
             )
         })?;
     writer.write(batch).map_err(|err| {
         WorkerError::stage(
             FailureOrigin::Worker,
-            Error::bug(format!("failed to write dead-letter Parquet batch: {err}")),
+            Error::bug(format!("failed to write Parquet batch: {err}")),
         )
     })?;
     writer.close().map_err(|err| {
         WorkerError::stage(
             FailureOrigin::Worker,
-            Error::bug(format!(
-                "failed to finalize dead-letter Parquet file: {err}"
-            )),
+            Error::bug(format!("failed to close Parquet writer: {err}")),
         )
     })?;
     Ok(buf)

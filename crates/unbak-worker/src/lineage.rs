@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use unbak_core::{DeadLetterArtifact, PartitionWrite};
-use unbak_server::models::ReportedLineageEdge;
+use unbak_core::PartitionWrite;
+use unbak_server::models::{DeadLetterArtifact, ReportedLineageEdge};
 
 /// Value-free row and byte statistics collected while executing one partition.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

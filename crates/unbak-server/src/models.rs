@@ -5668,11 +5668,17 @@ pub struct DeadLetterPolicy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uri_prefix: Option<String>,
     /// Optional workspace KEK / envelope-encryption key identifier used to encrypt dead-letter payloads.
+    /// Required when `mode` is `quarantine_continue` (ADR 0008).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encryption_key_id: Option<String>,
     /// Optional encryption key version recorded for governance and compliance reporting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encryption_key_version: Option<u32>,
+    /// Explicit policy-governed allowlist of source columns permitted in dead-letter artifacts
+    /// (ADR 0006 deny-by-default). When empty, dead-letter artifacts contain only value-free
+    /// error metadata columns and zero source columns.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_columns: Vec<String>,
 }
 
 /// Value-free metadata for an object-store dead-letter artifact written for a partition.
@@ -5690,30 +5696,6 @@ pub struct DeadLetterArtifact {
     /// Optional encryption key version used to encrypt this artifact.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_version: Option<u32>,
-}
-
-impl From<unbak_core::DeadLetterArtifact> for DeadLetterArtifact {
-    fn from(value: unbak_core::DeadLetterArtifact) -> Self {
-        Self {
-            uri: value.uri,
-            row_count: value.row_count,
-            byte_size: value.byte_size,
-            key_id: value.key_id,
-            key_version: value.key_version,
-        }
-    }
-}
-
-impl From<DeadLetterArtifact> for unbak_core::DeadLetterArtifact {
-    fn from(value: DeadLetterArtifact) -> Self {
-        Self {
-            uri: value.uri,
-            row_count: value.row_count,
-            byte_size: value.byte_size,
-            key_id: value.key_id,
-            key_version: value.key_version,
-        }
-    }
 }
 
 /// Pipeline binding a connection, sink, and approved policy version.

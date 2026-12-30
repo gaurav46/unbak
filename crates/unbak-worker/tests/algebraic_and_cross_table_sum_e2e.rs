@@ -277,7 +277,12 @@ impl Sink for RecordingSink {
             .lock()
             .unwrap()
             .insert((handle.target_table.clone(), part.id), collected);
-        Ok(PartitionWrite::new(part.id, rows, rows * 16, vec![]))
+        Ok(PartitionWrite {
+            partition_id: part.id,
+            rows_written: rows,
+            bytes_written: rows * 16,
+            artifact_ids: vec![],
+        })
     }
 
     async fn commit(

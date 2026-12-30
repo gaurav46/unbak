@@ -1529,12 +1529,12 @@ impl ClickHouseSink {
             "completed ClickHouse partition write"
         );
 
-        Ok(PartitionWrite::new(
-            part.id,
+        Ok(PartitionWrite {
+            partition_id: part.id,
             rows_written,
             bytes_written,
             artifact_ids,
-        ))
+        })
     }
 
     fn record_stage_meta(&self, stage_id: String, meta: StageMeta) {
@@ -2333,16 +2333,36 @@ mod tests {
 
         // 3. Commit counter overflow checks (total_rows and total_bytes).
         let overflow_rows = vec![
-            PartitionWrite::new(p0.id, u64::MAX, 1, vec![]),
-            PartitionWrite::new(p1.id, 1, 1, vec![]),
+            PartitionWrite {
+                partition_id: p0.id,
+                rows_written: u64::MAX,
+                bytes_written: 1,
+                artifact_ids: vec![],
+            },
+            PartitionWrite {
+                partition_id: p1.id,
+                rows_written: 1,
+                bytes_written: 1,
+                artifact_ids: vec![],
+            },
         ];
         assert!(matches!(
             dummy_sink.commit(&ctx, handle.clone(), overflow_rows).await,
             Err(Error::InvalidInput { .. })
         ));
         let overflow_bytes = vec![
-            PartitionWrite::new(p0.id, 1, u64::MAX, vec![]),
-            PartitionWrite::new(p1.id, 1, 1, vec![]),
+            PartitionWrite {
+                partition_id: p0.id,
+                rows_written: 1,
+                bytes_written: u64::MAX,
+                artifact_ids: vec![],
+            },
+            PartitionWrite {
+                partition_id: p1.id,
+                rows_written: 1,
+                bytes_written: 1,
+                artifact_ids: vec![],
+            },
         ];
         assert!(matches!(
             dummy_sink

@@ -3340,6 +3340,35 @@ impl PqcKeyState {
     }
 }
 
+fn reconcile_run_rejection_stats(
+    run: &mut Run,
+    prev_rejected: u64,
+    prev_reasons: &BTreeMap<String, u64>,
+    new_rejected: u64,
+    new_reasons: &BTreeMap<String, u64>,
+) {
+    run.rows_rejected = run
+        .rows_rejected
+        .saturating_sub(prev_rejected)
+        .saturating_add(new_rejected);
+    for (reason, count) in prev_reasons {
+        if let Some(entry) = run.rejection_reasons.get_mut(reason) {
+            *entry = entry.saturating_sub(*count);
+            if *entry == 0 {
+                run.rejection_reasons.remove(reason);
+            }
+        }
+    }
+    for (reason, count) in new_reasons {
+        if *count == 0 {
+            continue;
+        }
+        let entry = run.rejection_reasons.entry(reason.clone()).or_insert(0);
+        *entry = entry.saturating_add(*count);
+    }
+    run.rejection_reasons = crate::store::sanitize_rejection_reasons(&run.rejection_reasons);
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct LineageEdgeKey {
     source_table: String,
@@ -28112,6 +28141,9 @@ impl MetadataStore for InMemoryStore {
                     }
                 }
 
+                let rejection_reasons_total =
+                    crate::store::sanitize_rejection_reasons(&rejection_reasons_total);
+
                 let mut report_hasher = Sha256::new();
                 report_hasher.update(run_id.as_bytes());
                 report_hasher.update(snapshot_hash.as_bytes());
@@ -28119,6 +28151,32 @@ impl MetadataStore for InMemoryStore {
                 report_hasher.update(rows_in.to_be_bytes());
                 report_hasher.update(rows_out.to_be_bytes());
                 report_hasher.update(rows_rejected_total.to_be_bytes());
+                report_hasher.update((rejection_reasons_total.len() as u64).to_be_bytes());
+                for (reason, count) in &rejection_reasons_total {
+                    report_hasher.update((reason.len() as u64).to_be_bytes());
+                    report_hasher.update(reason.as_bytes());
+                    report_hasher.update(count.to_be_bytes());
+                }
+                report_hasher.update((dead_letter_artifacts_total.len() as u64).to_be_bytes());
+                for artifact in &dead_letter_artifacts_total {
+                    report_hasher.update((artifact.uri.len() as u64).to_be_bytes());
+                    report_hasher.update(artifact.uri.as_bytes());
+                    report_hasher.update(artifact.row_count.to_be_bytes());
+                    report_hasher.update(artifact.byte_size.to_be_bytes());
+                    if let Some(ref key_id) = artifact.key_id {
+                        report_hasher.update([1u8]);
+                        report_hasher.update((key_id.len() as u64).to_be_bytes());
+                        report_hasher.update(key_id.as_bytes());
+                    } else {
+                        report_hasher.update([0u8]);
+                    }
+                    if let Some(ver) = artifact.key_version {
+                        report_hasher.update([1u8]);
+                        report_hasher.update(ver.to_be_bytes());
+                    } else {
+                        report_hasher.update([0u8]);
+                    }
+                }
                 let report_hash = hex::encode(report_hasher.finalize());
 
                 let report = ComplianceReport {
@@ -29093,8 +29151,11 @@ impl MetadataStore for InMemoryStore {
                 terminal_failure,
                 finished_at,
                 safe_error_kind,
-                delta_rejected,
-                sanitized_fail_reasons,
+                updated_dlq,
+                prev_rejected,
+                prev_reasons,
+                new_rejected,
+                new_reasons,
                 updated,
             ) = {
                 let part =
@@ -29176,9 +29237,11 @@ impl MetadataStore for InMemoryStore {
                 let sanitized_fail_artifacts =
                     crate::store::sanitize_dead_letter_artifacts(&req.dead_letter_artifacts);
                 let prev_rejected = part.rows_rejected;
-                if req.rows_rejected > 0 || !sanitized_fail_artifacts.is_empty() {
+                let prev_reasons = part.rejection_reasons.clone();
+                let updated_dlq = req.rows_rejected > 0 || !sanitized_fail_artifacts.is_empty();
+                if updated_dlq {
                     part.rows_rejected = req.rows_rejected;
-                    part.rejection_reasons = sanitized_fail_reasons.clone();
+                    part.rejection_reasons = sanitized_fail_reasons;
                     part.dead_letter_artifacts = sanitized_fail_artifacts;
                 }
                 let finished_at = if !can_retry {
@@ -29187,7 +29250,8 @@ impl MetadataStore for InMemoryStore {
                 } else {
                     None
                 };
-                let delta_rejected = part.rows_rejected.saturating_sub(prev_rejected);
+                let new_rejected = part.rows_rejected;
+                let new_reasons = part.rejection_reasons.clone();
                 (
                     part.run_id,
                     old_exp,
@@ -29197,20 +29261,23 @@ impl MetadataStore for InMemoryStore {
                     !can_retry,
                     finished_at,
                     safe_kind,
-                    delta_rejected,
-                    sanitized_fail_reasons,
+                    updated_dlq,
+                    prev_rejected,
+                    prev_reasons,
+                    new_rejected,
+                    new_reasons,
                     part.clone(),
                 )
             };
 
-            if delta_rejected > 0
-                && let Some(run) = guard.runs.get_mut(&run_id)
-            {
-                run.rows_rejected = run.rows_rejected.saturating_add(delta_rejected);
-                for (reason, count) in &sanitized_fail_reasons {
-                    let entry = run.rejection_reasons.entry(reason.clone()).or_insert(0);
-                    *entry = entry.saturating_add(*count);
-                }
+            if updated_dlq && let Some(run) = guard.runs.get_mut(&run_id) {
+                reconcile_run_rejection_stats(
+                    run,
+                    prev_rejected,
+                    &prev_reasons,
+                    new_rejected,
+                    &new_reasons,
+                );
             }
 
             guard.record_partition_status_transition(
@@ -33931,7 +33998,15 @@ impl InMemoryStore {
             (part.run_id, false)
         };
 
-        let (old_exp, old_attempt_started, finished_at, had_write_manifest, completed) = {
+        let (
+            old_exp,
+            old_attempt_started,
+            finished_at,
+            had_write_manifest,
+            prev_rejected,
+            prev_reasons,
+            completed,
+        ) = {
             let part =
                 guard
                     .partitions
@@ -33943,6 +34018,8 @@ impl InMemoryStore {
             let old_exp = part.lease_expires_at;
             let old_attempt_started = current_attempt_started_at(part);
             let had_write_manifest = part.write_manifest.is_some();
+            let prev_rejected = part.rows_rejected;
+            let prev_reasons = part.rejection_reasons.clone();
             let mut sanitized_manifest = req.write_manifest.clone();
             sanitized_manifest.rejection_reasons =
                 crate::store::sanitize_rejection_reasons(&sanitized_manifest.rejection_reasons);
@@ -33968,6 +34045,8 @@ impl InMemoryStore {
                 old_attempt_started,
                 finished_at,
                 had_write_manifest,
+                prev_rejected,
+                prev_reasons,
                 part.clone(),
             )
         };
@@ -33989,11 +34068,13 @@ impl InMemoryStore {
             let policy_version_id = if let Some(run) = guard.runs.get_mut(&run_id) {
                 run.rows_in = run.rows_in.saturating_add(req.write_manifest.rows_in);
                 run.rows_out = run.rows_out.saturating_add(req.write_manifest.rows_out);
-                run.rows_rejected = run.rows_rejected.saturating_add(completed.rows_rejected);
-                for (reason, count) in &completed.rejection_reasons {
-                    let entry = run.rejection_reasons.entry(reason.clone()).or_insert(0);
-                    *entry = entry.saturating_add(*count);
-                }
+                reconcile_run_rejection_stats(
+                    run,
+                    prev_rejected,
+                    &prev_reasons,
+                    completed.rows_rejected,
+                    &completed.rejection_reasons,
+                );
                 run.bytes_written = run
                     .bytes_written
                     .saturating_add(req.write_manifest.bytes_written);

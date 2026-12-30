@@ -290,7 +290,12 @@ mod tests {
             part: &Partition,
             _batches: SendableBatchStream,
         ) -> unbak_core::Result<PartitionWrite> {
-            Ok(PartitionWrite::new(part.id, 0, 0, vec![]))
+            Ok(PartitionWrite {
+                partition_id: part.id,
+                rows_written: 0,
+                bytes_written: 0,
+                artifact_ids: vec![],
+            })
         }
 
         async fn commit(

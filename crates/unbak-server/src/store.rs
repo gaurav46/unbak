@@ -808,10 +808,50 @@ pub fn validate_dead_letter_policy(
         }
     }
 
+    const MAX_DEAD_LETTER_ALLOWED_COLUMNS: usize = 128;
+    if policy.allowed_columns.len() > MAX_DEAD_LETTER_ALLOWED_COLUMNS {
+        return Err(crate::error::ServerError::Validation(format!(
+            "dead_letter_policy.allowed_columns must not exceed {MAX_DEAD_LETTER_ALLOWED_COLUMNS} columns"
+        )));
+    }
+    let mut normalized_allowed_columns: Vec<String> =
+        Vec::with_capacity(policy.allowed_columns.len());
+    let mut seen_allowed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for raw_col in policy.allowed_columns {
+        let trimmed = raw_col.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 128
+            || trimmed
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\'))
+        {
+            return Err(crate::error::ServerError::Validation(
+                "dead_letter_policy.allowed_columns entries must be 1-128 non-whitespace characters without control characters or path separators"
+                    .to_owned(),
+            ));
+        }
+        let lowered = trimmed.to_ascii_lowercase();
+        if lowered.starts_with("_unbak_") {
+            return Err(crate::error::ServerError::Validation(
+                "dead_letter_policy.allowed_columns must not include reserved _unbak_* metadata columns"
+                    .to_owned(),
+            ));
+        }
+        if seen_allowed.insert(lowered) {
+            normalized_allowed_columns.push(trimmed.to_owned());
+        }
+    }
+
     if policy.mode == DeadLetterMode::QuarantineContinue {
         if policy.uri_prefix.is_none() {
             return Err(crate::error::ServerError::Validation(
                 "dead_letter_policy.uri_prefix is required when mode is quarantine_continue"
+                    .to_owned(),
+            ));
+        }
+        if policy.encryption_key_id.is_none() {
+            return Err(crate::error::ServerError::Validation(
+                "dead_letter_policy.encryption_key_id is required when mode is quarantine_continue (ADR 0008)"
                     .to_owned(),
             ));
         }
@@ -826,6 +866,7 @@ pub fn validate_dead_letter_policy(
         uri_prefix: policy.uri_prefix,
         encryption_key_id: policy.encryption_key_id,
         encryption_key_version: policy.encryption_key_version,
+        allowed_columns: normalized_allowed_columns,
     }))
 }
 
@@ -849,7 +890,7 @@ fn validate_dead_letter_uri_prefix(raw: &str) -> crate::error::Result<String> {
 
     let Some((raw_scheme, rest)) = raw.split_once("://") else {
         return Err(crate::error::ServerError::Validation(
-            "dead_letter_policy.uri_prefix must use an object-store URI scheme (s3://, gs://, az://, abfs://, abfss://, or file:///)"
+            "dead_letter_policy.uri_prefix must use an object-store URI scheme (s3://, gs://, az://, abfs://, or abfss://)"
                 .to_owned(),
         ));
     };
@@ -860,7 +901,7 @@ fn validate_dead_letter_uri_prefix(raw: &str) -> crate::error::Result<String> {
                 Some((b, p)) => (b, p),
                 None => (rest, ""),
             };
-            if !is_valid_object_store_bucket(bucket) {
+            if bucket.contains('@') || !is_valid_object_store_bucket(bucket) {
                 return Err(crate::error::ServerError::Validation(
                     "dead_letter_policy.uri_prefix contains an invalid bucket name".to_owned(),
                 ));
@@ -887,24 +928,42 @@ fn validate_dead_letter_uri_prefix(raw: &str) -> crate::error::Result<String> {
                 Ok(format!("{raw}/"))
             }
         }
-        "file" => {
-            if !rest.starts_with('/') || rest.len() < 2 {
-                return Err(crate::error::ServerError::Validation(
-                    "dead_letter_policy.uri_prefix file:// URI must be an absolute path (file:///...)"
-                        .to_owned(),
-                ));
-            }
-            if raw.ends_with('/') {
-                Ok(raw.to_owned())
-            } else {
-                Ok(format!("{raw}/"))
-            }
-        }
         _ => Err(crate::error::ServerError::Validation(
-            "dead_letter_policy.uri_prefix must use an object-store URI scheme (s3://, gs://, az://, abfs://, abfss://, or file:///)"
+            "dead_letter_policy.uri_prefix must use an object-store URI scheme (s3://, gs://, az://, abfs://, or abfss://); file:// URIs are not permitted via the API"
                 .to_owned(),
         )),
     }
+}
+
+/// Overflow bucket key used when distinct rejection reason categories exceed
+/// [`MAX_REJECTION_REASON_CATEGORIES`].
+pub const REJECTION_REASON_OVERFLOW_KEY: &str = "other:additional_reasons";
+
+/// Validate and normalize a single structured rejection reason code (`<stage>:<code_slug>`).
+///
+/// Enforces a closed ASCII slug grammar so free-form error strings (which might contain
+/// unquoted SSNs, emails, MRNs, dates, or JSON payloads) can never enter control-plane metadata.
+#[must_use]
+pub fn normalize_rejection_reason_code(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((stage_raw, code_raw)) = trimmed.split_once(':') {
+        let stage = stage_raw.trim().to_ascii_lowercase();
+        let code = code_raw.trim().to_ascii_lowercase();
+        let valid_stage = !stage.is_empty()
+            && stage.len() <= 32
+            && stage
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'));
+        let valid_code = !code.is_empty()
+            && code.len() <= 48
+            && code
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'));
+        if valid_stage && valid_code {
+            return format!("{stage}:{code}");
+        }
+    }
+    "data:malformed_record".to_owned()
 }
 
 /// Sanitize and bound value-free rejection reason counts before persisting to control-plane state.
@@ -917,21 +976,28 @@ pub fn sanitize_rejection_reasons(
         if *count == 0 {
             continue;
         }
+        let key = normalize_rejection_reason_code(reason);
+        if let Some(existing) = clean.get_mut(&key) {
+            *existing = existing.saturating_add(*count);
+            continue;
+        }
         if clean.len() >= MAX_REJECTION_REASON_CATEGORIES {
+            if !clean.contains_key(REJECTION_REASON_OVERFLOW_KEY)
+                && let Some((evicted_key, evicted_count)) = clean.pop_last()
+            {
+                let _ = evicted_key;
+                let entry = clean
+                    .entry(REJECTION_REASON_OVERFLOW_KEY.to_owned())
+                    .or_insert(0);
+                *entry = entry.saturating_add(evicted_count);
+            }
             let entry = clean
-                .entry("Other: additional reasons".to_owned())
+                .entry(REJECTION_REASON_OVERFLOW_KEY.to_owned())
                 .or_insert(0);
             *entry = entry.saturating_add(*count);
             continue;
         }
-        let sanitized = sanitize_error_detail(reason);
-        let key = if sanitized.is_empty() {
-            "Data: malformed record".to_owned()
-        } else {
-            sanitized
-        };
-        let entry = clean.entry(key).or_insert(0);
-        *entry = entry.saturating_add(*count);
+        clean.insert(key, *count);
     }
     clean
 }
@@ -950,16 +1016,40 @@ pub fn sanitize_dead_letter_artifacts(
                 || uri.len() > MAX_DEAD_LETTER_URI_LEN
                 || uri.contains('?')
                 || uri.contains('#')
+                || uri.contains('\\')
                 || uri.contains("..")
                 || uri.chars().any(|c| c.is_whitespace() || c.is_control())
             {
                 return None;
             }
+            let (raw_scheme, rest) = uri.split_once("://")?;
+            let scheme = raw_scheme.to_ascii_lowercase();
+            match scheme.as_str() {
+                "s3" | "gs" => {
+                    let (bucket, path) = rest.split_once('/')?;
+                    if bucket.contains('@')
+                        || !is_valid_object_store_bucket(bucket)
+                        || path.trim_matches('/').is_empty()
+                    {
+                        return None;
+                    }
+                }
+                "az" | "abfs" | "abfss" => {
+                    parse_azure_uri(uri).ok()??;
+                }
+                _ => return None,
+            }
             let key_id = artifact
                 .key_id
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty() && s.len() <= 128)
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.len() <= 128
+                        && s.bytes().all(|b| {
+                            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':')
+                        })
+                })
                 .map(str::to_owned);
             Some(crate::models::DeadLetterArtifact {
                 uri: uri.to_owned(),

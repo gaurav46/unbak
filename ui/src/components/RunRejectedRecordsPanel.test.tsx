@@ -94,7 +94,7 @@ describe('RunRejectedRecordsPanel', () => {
     expect(screen.getByText('Dead-letter destination')).toBeInTheDocument();
     expect(screen.getByText('s3://clinical-dlq-prod/unbak/')).toBeInTheDocument();
     expect(screen.getByText('Encrypted: dlq-kek v3')).toBeInTheDocument();
-    expect(screen.getByText(/Threshold: 42 \/ 500 max per partition/i)).toBeInTheDocument();
+    expect(screen.getByText(/Max partition: 31 \/ 500 limit \(42 total\)/i)).toBeInTheDocument();
 
     expect(screen.getByText('dbo.Encounters')).toBeInTheDocument();
     expect(screen.getByText('part-02')).toBeInTheDocument();
@@ -117,6 +117,25 @@ describe('RunRejectedRecordsPanel', () => {
     expect(writeText).toHaveBeenCalledWith(
       's3://clinical-dlq-prod/unbak/run-dlq-test/dbo.Encounters/part-02.parquet',
     );
+  });
+
+  it('uses scheme-aware destination copy labels and omits fabricated limits', () => {
+    render(
+      <RunRejectedRecordsPanel
+        run={buildRun({
+          dead_letter_policy: {
+            mode: 'quarantine_continue',
+            max_rejected_rows_per_partition: null,
+            uri_prefix: 'gs://clinical-dlq-prod/unbak',
+            encryption_key_id: 'dlq-kek',
+            encryption_key_version: 3,
+          },
+        })}
+      />,
+    );
+
+    expect(screen.getByText(/Total rejected: 42/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /copy gcs uri/i })).toBeInTheDocument();
   });
 
   it('renders an empty state when a run has zero rejected records', () => {

@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use thiserror::Error;
-use unbak_core::DeadLetterArtifact;
 pub use unbak_core::FailureOrigin;
+use unbak_server::models::DeadLetterArtifact;
 
 /// Value-free details attached when a partition exceeds `max_rejected_rows_per_partition`.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -193,12 +193,12 @@ impl Sink for RecordingSink {
         }
         let rows = staged_ids.len() as u64;
         self.written_ids.lock().expect("lock").extend(staged_ids);
-        Ok(PartitionWrite::new(
-            partition.id,
-            rows,
+        Ok(PartitionWrite {
+            partition_id: partition.id,
+            rows_written: rows,
             bytes_written,
-            vec!["artifact-valid-0".to_owned()],
-        ))
+            artifact_ids: vec!["artifact-valid-0".to_owned()],
+        })
     }
 
     async fn commit(
@@ -343,15 +343,19 @@ async fn quarantine_continue_streams_valid_rows_and_writes_encrypted_parquet_dlq
             uri_prefix: Some("s3://clinical-dlq-prod/unbak/run-test".to_owned()),
             encryption_key_id: Some("dlq-kek".to_owned()),
             encryption_key_version: Some(3),
+            allowed_columns: vec!["id".to_owned()],
         },
         store: dlq_store.clone(),
         kek_provider: Some(Arc::clone(&kek)),
         partition_id: "part-02".to_owned(),
+        attempt: 1,
+        excluded_columns: std::collections::BTreeSet::new(),
     };
 
+    let ctx = test_ctx();
     let report = runner
         .execute_partition_with_dead_letter(
-            &test_ctx(),
+            &ctx,
             &source,
             &transforms,
             &sink,
@@ -364,36 +368,47 @@ async fn quarantine_continue_streams_valid_rows_and_writes_encrypted_parquet_dlq
         .await
         .expect("quarantine_continue should complete partition");
 
+    // ByteBudget accounting must have observed usage and returned to zero after completion.
+    assert!(ctx.budget().stats().peak_in_use > 0);
+    assert_eq!(ctx.budget().stats().in_use, 0);
+
     // Valid rows streamed to sink.
     assert_eq!(sink.ids(), vec![10, 12]);
     assert_eq!(report.stats.rows_in, 4);
     assert_eq!(report.stats.rows_out, 2);
     assert_eq!(report.stats.rows_rejected, 2);
     assert_eq!(report.write.rows_written, 2);
-    assert_eq!(report.write.rows_rejected, 2);
 
-    // Control-plane rejection_reasons must be value-free (no raw rejected values).
-    assert_eq!(report.write.rejection_reasons.values().sum::<u64>(), 2);
-    for reason in report.write.rejection_reasons.keys() {
+    // Control-plane rejection_reasons must use closed structured codes (no raw rejected values).
+    assert_eq!(report.stats.rejection_reasons.values().sum::<u64>(), 2);
+    assert_eq!(
+        report
+            .stats
+            .rejection_reasons
+            .get("validate_email:invalid_input"),
+        Some(&2)
+    );
+    for reason in report.stats.rejection_reasons.keys() {
         assert!(
             !reason.contains("123-45-6789") && !reason.contains("another-bad-value"),
             "rejection reason must never leak raw row values: {reason}"
         );
     }
 
-    // Encrypted dead-letter artifact recorded and stored.
-    assert_eq!(report.write.dead_letter_artifacts.len(), 1);
-    let artifact = &report.write.dead_letter_artifacts[0];
+    // Encrypted dead-letter artifact recorded and stored with attempt+chunk filename.
+    assert_eq!(report.stats.dead_letter_artifacts.len(), 1);
+    let artifact = &report.stats.dead_letter_artifacts[0];
     assert_eq!(
         artifact.uri,
-        "s3://clinical-dlq-prod/unbak/run-test/part-02-dlq.parquet.enc"
+        "s3://clinical-dlq-prod/unbak/run-test/part-02-attempt-1-chunk-0000.dlq.parquet.enc"
     );
     assert_eq!(artifact.row_count, 2);
     assert!(artifact.byte_size > 0);
     assert_eq!(artifact.key_id.as_deref(), Some("dlq-kek"));
     assert_eq!(artifact.key_version, Some(3));
 
-    // Decrypt envelope and verify Parquet payload contains the 2 rejected rows + metadata columns.
+    // Decrypt envelope and verify Parquet payload contains ONLY allowlisted `id` + metadata columns
+    // (NOT the unapproved `email` column — ADR 0006 deny-by-default).
     let encrypted_bytes = dlq_store
         .get(&artifact.uri)
         .expect("artifact present in store");
@@ -411,6 +426,11 @@ async fn quarantine_continue_streams_valid_rows_and_writes_encrypted_parquet_dlq
 
     let first = &batches[0];
     let schema = first.schema();
+    assert!(schema.index_of("id").is_ok());
+    assert!(
+        schema.index_of("email").is_err(),
+        "non-allowlisted column `email` must NOT be quarantined (ADR 0006)"
+    );
     assert!(schema.index_of("_unbak_error_stage").is_ok());
     assert!(schema.index_of("_unbak_error_reason").is_ok());
     assert!(schema.index_of("_unbak_partition_id").is_ok());
@@ -438,18 +458,25 @@ async fn exceeding_max_rejected_rows_fails_partition_without_committing_partial_
     let sink = RecordingSink::new();
     let transforms: Vec<Arc<dyn Transform>> = vec![Arc::new(EmailValidationTransform)];
     let dlq_store = Arc::new(InMemoryDeadLetterStore::new());
+    let kek: Arc<dyn KekProvider> = Arc::new(StaticTestKekProvider {
+        kek_id: "dlq-kek".to_owned(),
+        key: [0x33; 32],
+    });
 
     let dlq_ctx = DeadLetterContext {
         policy: DeadLetterPolicy {
             mode: DeadLetterMode::QuarantineContinue,
             max_rejected_rows_per_partition: Some(2),
             uri_prefix: Some("s3://clinical-dlq-prod/unbak/run-abort".to_owned()),
-            encryption_key_id: None,
-            encryption_key_version: None,
+            encryption_key_id: Some("dlq-kek".to_owned()),
+            encryption_key_version: Some(1),
+            allowed_columns: Vec::new(),
         },
         store: dlq_store.clone(),
-        kek_provider: None,
+        kek_provider: Some(kek),
         partition_id: "part-04".to_owned(),
+        attempt: 2,
+        excluded_columns: std::collections::BTreeSet::new(),
     };
 
     let err = runner
@@ -475,9 +502,13 @@ async fn exceeding_max_rejected_rows_fails_partition_without_committing_partial_
             assert_eq!(info.dead_letter_artifacts.len(), 1);
             assert_eq!(
                 info.dead_letter_artifacts[0].uri,
-                "s3://clinical-dlq-prod/unbak/run-abort/part-04-dlq.parquet"
+                "s3://clinical-dlq-prod/unbak/run-abort/part-04-attempt-2-chunk-0000.dlq.parquet.enc"
             );
             assert_eq!(info.dead_letter_artifacts[0].row_count, 3);
+            assert_eq!(
+                info.dead_letter_artifacts[0].key_id.as_deref(),
+                Some("dlq-kek")
+            );
         }
         other => panic!("expected DeadLetterThresholdExceeded, got {other:?}"),
     }
@@ -490,4 +521,145 @@ async fn exceeding_max_rejected_rows_fails_partition_without_committing_partial_
         *sink.aborted_on_error.lock().expect("lock"),
         "sink stream must observe abort error on threshold violation"
     );
+}
+
+#[tokio::test]
+async fn quarantine_continue_fails_closed_without_encryption_or_matching_kek() {
+    let runner = WorkerRunner::new(WorkerConfig::new("worker-dlq-4")).expect("runner");
+    let source = TestSource {
+        batches: vec![patient_batch(&[(1, "bad-no-at-sign")])],
+    };
+    let sink = RecordingSink::new();
+    let transforms: Vec<Arc<dyn Transform>> = vec![Arc::new(EmailValidationTransform)];
+    let dlq_store = Arc::new(InMemoryDeadLetterStore::new());
+
+    // Missing KEK provider & encryption_key_id must fail closed (ADR 0008).
+    let no_enc_ctx = DeadLetterContext {
+        policy: DeadLetterPolicy {
+            mode: DeadLetterMode::QuarantineContinue,
+            max_rejected_rows_per_partition: Some(10),
+            uri_prefix: Some("s3://clinical-dlq-prod/unbak/run-no-enc".to_owned()),
+            encryption_key_id: None,
+            encryption_key_version: None,
+            allowed_columns: Vec::new(),
+        },
+        store: dlq_store.clone(),
+        kek_provider: None,
+        partition_id: "part-no-enc".to_owned(),
+        attempt: 1,
+        excluded_columns: std::collections::BTreeSet::new(),
+    };
+    let err = runner
+        .execute_partition_with_dead_letter(
+            &test_ctx(),
+            &source,
+            &transforms,
+            &sink,
+            &test_stage(),
+            &test_partition(),
+            None,
+            None,
+            Some(no_enc_ctx),
+        )
+        .await
+        .expect_err("plaintext dead-letter fallback must be forbidden");
+    assert!(matches!(err, WorkerError::InvalidConfig(_)));
+    assert!(dlq_store.uris().is_empty());
+
+    // Mismatched active KEK ID must fail closed.
+    let wrong_kek: Arc<dyn KekProvider> = Arc::new(StaticTestKekProvider {
+        kek_id: "other-kek".to_owned(),
+        key: [0x55; 32],
+    });
+    let mismatched_ctx = DeadLetterContext {
+        policy: DeadLetterPolicy {
+            mode: DeadLetterMode::QuarantineContinue,
+            max_rejected_rows_per_partition: Some(10),
+            uri_prefix: Some("s3://clinical-dlq-prod/unbak/run-mismatch".to_owned()),
+            encryption_key_id: Some("expected-kek".to_owned()),
+            encryption_key_version: Some(1),
+            allowed_columns: Vec::new(),
+        },
+        store: dlq_store.clone(),
+        kek_provider: Some(wrong_kek),
+        partition_id: "part-mismatch".to_owned(),
+        attempt: 1,
+        excluded_columns: std::collections::BTreeSet::new(),
+    };
+    let err = runner
+        .execute_partition_with_dead_letter(
+            &test_ctx(),
+            &source,
+            &transforms,
+            &sink,
+            &test_stage(),
+            &test_partition(),
+            None,
+            None,
+            Some(mismatched_ctx),
+        )
+        .await
+        .expect_err("KEK ID mismatch must fail closed");
+    assert!(matches!(err, WorkerError::InvalidConfig(_)));
+    assert!(dlq_store.uris().is_empty());
+}
+
+#[test]
+fn local_file_dead_letter_store_confines_writes_rejects_symlinks_and_sets_restricted_modes() {
+    use unbak_worker::{DeadLetterStore, LocalFileDeadLetterStore};
+
+    let base = std::env::temp_dir().join(format!("unbak-dlq-confine-{}", uuid::Uuid::new_v4()));
+    let allowed = base.join("allowed");
+    let outside = base.join("outside");
+    std::fs::create_dir_all(&allowed).expect("create allowed");
+    std::fs::create_dir_all(&outside).expect("create outside");
+
+    let store = LocalFileDeadLetterStore::new(allowed.clone());
+
+    // Write outside allowed_root must be rejected.
+    let outside_uri = format!("file://{}/escape.dlq.parquet.enc", outside.display());
+    assert!(store.write_object(&outside_uri, b"cipher").is_err());
+
+    // Traversal must be rejected.
+    let traversal_uri = format!(
+        "file://{}/../outside/escape.dlq.parquet.enc",
+        allowed.display()
+    );
+    assert!(store.write_object(&traversal_uri, b"cipher").is_err());
+
+    // Symlink escape inside allowed_root must be rejected.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let sym_dir = allowed.join("sym-escape");
+        std::os::unix::fs::symlink(&outside, &sym_dir).expect("symlink");
+        let sym_uri = format!("file://{}/pwn.dlq.parquet.enc", sym_dir.display());
+        assert!(store.write_object(&sym_uri, b"cipher").is_err());
+
+        // Valid write inside confined subdirectory creates 0o700 dir and 0o600 file.
+        let valid_dir = allowed.join("nested");
+        let valid_file = valid_dir.join("part-01-attempt-1-chunk-0000.dlq.parquet.enc");
+        let valid_uri = format!("file://{}", valid_file.display());
+        store
+            .write_object(&valid_uri, b"encrypted-payload")
+            .expect("confined write should succeed");
+
+        let dir_mode = std::fs::metadata(&valid_dir)
+            .expect("dir meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        let file_mode = std::fs::metadata(&valid_file)
+            .expect("file meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+
+        // Refuses overwrite of existing artifact.
+        assert!(store.write_object(&valid_uri, b"overwrite").is_err());
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
 }

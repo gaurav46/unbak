@@ -367,12 +367,12 @@ impl Sink for InMemorySink {
         }
         stage.insert(part.id, collected);
 
-        Ok(PartitionWrite::new(
-            part.id,
+        Ok(PartitionWrite {
+            partition_id: part.id,
             rows_written,
             bytes_written,
-            vec![format!("part-{}", part.id)],
-        ))
+            artifact_ids: vec![format!("part-{}", part.id)],
+        })
     }
 
     async fn commit(
