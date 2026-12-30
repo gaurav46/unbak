@@ -1691,4 +1691,131 @@ describe('PolicyColumnGrid FK row heights and formatted inherited action labels'
       'BUTTON',
     );
   });
+
+  it('expands virtualized row height to >= 88px for output_name conflicts when getRowRule is provided (with and without getRowOutputNameConflict)', () => {
+    function ConflictHeightHarness({
+      useExternalConflictAccessor,
+    }: {
+      useExternalConflictAccessor: boolean;
+    }) {
+      const [rules, setRules] = useState<PolicyColumnRule[]>([
+        {
+          column: 'PatID',
+          output_name: 'patient_id',
+          action: 'tokenize',
+          classification: 'pii',
+        },
+        {
+          column: 'AcctBalAmt',
+          action: 'keep',
+          classification: 'public',
+        },
+      ]);
+
+      const conflictByColumn = new Map<string, string>();
+      const counts = new Map<string, number>();
+      const resolved = new Map<string, string>();
+      for (const r of rules) {
+        if (r.action === 'drop') continue;
+        const trimmed = r.output_name?.trim();
+        const name = trimmed && trimmed.length > 0 ? trimmed : r.column;
+        counts.set(name.toLowerCase(), (counts.get(name.toLowerCase()) ?? 0) + 1);
+        resolved.set(r.column, name);
+      }
+      for (const [col, name] of resolved) {
+        if ((counts.get(name.toLowerCase()) ?? 0) > 1) {
+          conflictByColumn.set(col, `Duplicate output name "${name}"`);
+        }
+      }
+
+      return (
+        <div className="h-[320px]">
+          <PolicyColumnGrid
+            scrollContainerTestId="conflict-height-grid"
+            scrollContainerAriaLabel="Conflict height grid"
+            scrollContainerClassName="h-[320px]"
+            tableAriaLabelledBy="conflict-height-heading"
+            rowCount={rules.length}
+            estimateRowHeight={56}
+            initialRect={{ width: 1100, height: 320 }}
+            rowHeightDataKey={rules}
+            getRowRule={(index) => rules[index]}
+            getRowOutputNameConflict={
+              useExternalConflictAccessor
+                ? (index) => {
+                    const r = rules[index];
+                    return r ? conflictByColumn.get(r.column) : undefined;
+                  }
+                : undefined
+            }
+            getRow={(index) => {
+              const r = rules[index];
+              if (!r) return undefined;
+              return {
+                rowKey: r.column,
+                tableKey: 'dbo.Patients',
+                name: r.column,
+                ariaLabelName: r.column,
+                catalogLabel: r.classification ?? null,
+                rule: r,
+                tableIncluded: true,
+                selected: false,
+                isPreviewing: false,
+                isConfiguring: false,
+                outputNameConflict: useExternalConflictAccessor
+                  ? conflictByColumn.get(r.column)
+                  : undefined,
+              };
+            }}
+            allVisibleSelected={false}
+            someVisibleSelected={false}
+            onToggleSelectAllVisible={() => {}}
+            editable
+            environment="prod-analytics"
+            canPreview={false}
+            presetsById={new Map()}
+            onToggleSelectRow={() => {}}
+            onSetColumn={() => {}}
+            onPatchColumn={(_tKey, columnName, patch) => {
+              setRules((prev) =>
+                prev.map((r) => (r.column === columnName ? { ...r, ...patch } : r)),
+              );
+            }}
+          />
+        </div>
+      );
+    }
+
+    for (const useExternalConflictAccessor of [true, false]) {
+      const { unmount } = render(
+        <ConflictHeightHarness useExternalConflictAccessor={useExternalConflictAccessor} />,
+      );
+      const grid = screen.getByTestId('conflict-height-grid');
+      expect((grid.querySelector('[data-index="0"]') as HTMLElement).style.height).toBe('56px');
+      expect((grid.querySelector('[data-index="1"]') as HTMLElement).style.height).toBe('56px');
+
+      const balInput = screen.getByLabelText<HTMLInputElement>('Output name for AcctBalAmt');
+      fireEvent.change(balInput, { target: { value: 'PATIENT_ID' } });
+
+      expect(screen.getByTestId('output-name-conflict-dbo.Patients-PatID')).toHaveTextContent(
+        'Duplicate output name "patient_id"',
+      );
+      expect(screen.getByTestId('output-name-conflict-dbo.Patients-AcctBalAmt')).toHaveTextContent(
+        'Duplicate output name "PATIENT_ID"',
+      );
+      expect(
+        parseInt((grid.querySelector('[data-index="0"]') as HTMLElement).style.height, 10),
+      ).toBeGreaterThanOrEqual(88);
+      expect(
+        parseInt((grid.querySelector('[data-index="1"]') as HTMLElement).style.height, 10),
+      ).toBeGreaterThanOrEqual(88);
+
+      // Clearing the duplicate shrinks both rows back to the base height.
+      fireEvent.change(balInput, { target: { value: '' } });
+      expect((grid.querySelector('[data-index="0"]') as HTMLElement).style.height).toBe('56px');
+      expect((grid.querySelector('[data-index="1"]') as HTMLElement).style.height).toBe('56px');
+
+      unmount();
+    }
+  });
 });

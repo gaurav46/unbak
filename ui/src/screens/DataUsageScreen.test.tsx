@@ -786,11 +786,11 @@ describe('DataUsageScreen', () => {
     const refreshedTo = '2026-12-28T10:15:00.000Z';
     await waitFor(() => {
       expect(summaryToParams.at(-1)).toBe(refreshedTo);
+      expect(screen.getByTestId('usage-window-anchor-label')).toHaveAttribute(
+        'title',
+        '2026-12-28 10:15:00 UTC',
+      );
     });
-    expect(screen.getByTestId('usage-window-anchor-label')).toHaveAttribute(
-      'title',
-      '2026-12-28 10:15:00 UTC',
-    );
 
     // Download CSV uses the exact same windowAnchorMs even if wall-clock time advances further.
     currentNowMs = Date.parse('2026-12-28T10:20:00.000Z');

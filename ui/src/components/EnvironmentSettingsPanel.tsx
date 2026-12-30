@@ -342,7 +342,7 @@ export function EnvironmentSettingsPanel({
   const startEditing = (entry: RuntimeEnvironmentSettingEntry) => {
     if (!canManageSettings || entry.reload_mode !== 'live') return;
     if (editingKey === entry.key) return;
-    if (resettingKeysRef.current.has(entry.key) || savingKeyRef.current === entry.key) return;
+    if (resettingKeysRef.current.has(entry.key) || savingKeyRef.current !== null) return;
     if (isEditingDirty && onRequestNavigation) {
       onRequestNavigation(() => openRowEditor(entry));
       return;
@@ -419,8 +419,12 @@ export function EnvironmentSettingsPanel({
         });
       }
       loopbackRestoreFocusRef.current = false;
-      clearEditingState();
-      if (shouldRestoreFocus) {
+      const shouldRestoreSavedFocus =
+        editingKeyRef.current === null || editingKeyRef.current === entry.key;
+      if (editingKeyRef.current === entry.key) {
+        clearEditingState();
+      }
+      if (shouldRestoreFocus && shouldRestoreSavedFocus) {
         queueFocus({
           kind: 'edit-button',
           key: entry.key,
@@ -901,11 +905,13 @@ export function EnvironmentSettingsPanel({
                                   <SoftDisabledButton
                                     id={editButtonId}
                                     type="button"
-                                    disabled={isRowMutating}
+                                    disabled={isRowMutating || savingKey !== null}
                                     disabledReason={
                                       isResettingThis
                                         ? `Wait for ${entry.key} to finish resetting.`
-                                        : undefined
+                                        : savingKey !== null && savingKey !== entry.key
+                                          ? `Wait for ${savingKey} to finish saving.`
+                                          : undefined
                                     }
                                     aria-label={`Edit ${entry.key}`}
                                     onClick={() => startEditing(entry)}

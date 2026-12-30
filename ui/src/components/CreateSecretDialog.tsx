@@ -80,6 +80,7 @@ function ExternalBackendMetadataStatus({
 }: ExternalBackendMetadataStatusProps) {
   const modalFocus = useModalFocusContext();
   const armFocusRestore = useDismissFocusRestore({
+    isVisible: isError,
     onFallbackFocus: modalFocus?.restoreModalFocus,
     fallbackToMainContent: modalFocus === null,
     restoreOnUnmount: true,
@@ -95,7 +96,6 @@ function ExternalBackendMetadataStatus({
     const detail = error ? errorMessage(error) : null;
     return (
       <div
-        id={id}
         role="alert"
         className="mt-2 flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
       >
@@ -104,7 +104,7 @@ function ExternalBackendMetadataStatus({
             className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-700"
             aria-hidden="true"
           />
-          <p className="min-w-0 leading-relaxed">
+          <p id={id} className="min-w-0 leading-relaxed">
             Could not load external secret store metadata
             {detail ? ` (${detail})` : ''}. Retry or select a provider manually.
           </p>
@@ -204,6 +204,7 @@ export function CreateSecretDialog({
   const [validationResult, setValidationResult] =
     useState<ValidateExternalSecretRefResponse | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
+  const [validationBackend, setValidationBackend] = useState<SecretStorageBackend | null>(null);
   const [prevSyncKey, setPrevSyncKey] = useState<string>(
     `${open}:${effectiveDefaultPurpose}:${defaultSshCredentialMode}:${defaultConnectionCredentialFormat}`,
   );
@@ -294,6 +295,7 @@ export function CreateSecretDialog({
     setValidating(false);
     setValidationResult(null);
     setValidationError(null);
+    setValidationBackend(null);
   };
 
   const handleClose = () => {
@@ -319,20 +321,24 @@ export function CreateSecretDialog({
       return;
     }
     const seq = ++validationSeqRef.current;
+    const requestedBackend = selectedExternalBackend;
     setFieldErrors((prev) => ({ ...prev, externalRef: undefined }));
     setValidationError(null);
     setValidationResult(null);
+    setValidationBackend(requestedBackend);
     setValidating(true);
     try {
       const res = await validateExternalRef.mutateAsync({
-        storage_backend: selectedExternalBackend,
+        storage_backend: requestedBackend,
         external_ref: trimmedRef,
       });
       if (validationSeqRef.current !== seq) return;
       setValidationResult(res);
+      setValidationBackend(requestedBackend);
     } catch (err) {
       if (validationSeqRef.current !== seq) return;
       setValidationError(errorMessage(err));
+      setValidationBackend(requestedBackend);
     } finally {
       if (validationSeqRef.current === seq) {
         setValidating(false);
@@ -741,17 +747,25 @@ export function CreateSecretDialog({
 
           <LiveStatusRegion
             message={
-              validationResult
+              validationResult && validationBackend === selectedExternalBackend
                 ? [validationResult.message, validationResult.hint].filter(Boolean).join(' ')
                 : null
             }
-            tone={validationResult?.valid ? 'success' : 'warning'}
+            tone={
+              validationResult &&
+              validationBackend === selectedExternalBackend &&
+              validationResult.valid
+                ? 'success'
+                : 'warning'
+            }
             variant="compact"
             bannerTestId="external-ref-validation-banner"
             className="w-full"
           />
 
-          {validationError && <FormErrorSummary error={validationError} />}
+          {validationError && validationBackend === selectedExternalBackend && (
+            <FormErrorSummary error={validationError} />
+          )}
         </div>
       ) : (
         <div>
