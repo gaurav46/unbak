@@ -988,7 +988,7 @@ export function JsonDocumentViewModal({
                       : undefined
                   }
                   onClick={handleAddManualRule}
-                  className="shrink-0 whitespace-nowrap text-emerald-700 hover:bg-emerald-50"
+                  className="shrink-0 whitespace-nowrap"
                 >
                   <Plus className="h-3 w-3" aria-hidden="true" />
                   Manual path
