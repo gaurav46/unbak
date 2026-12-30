@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 use unbak_core::{Sensitive, Zeroizing};
+use unbak_server::ErrorEnvelope;
 use unbak_server::models::{
     CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, CompletePartitionRequest,
     CompleteProbeJobRequest, DiscoveryJob, FailDiscoveryJobRequest, FailPartitionRequest,
@@ -25,6 +26,10 @@ use crate::error::{Result, WorkerError};
 
 /// Maximum exponential backoff exponent (`2^10`) matching `deploy/dev/stage_worker_secrets.py`.
 const MAX_BACKOFF_EXPONENT: u32 = 10;
+
+/// Maximum number of response body bytes read when extracting a structured [`ErrorEnvelope`]
+/// message from a 4xx login failure. Larger responses fall back to `status.canonical_reason()`.
+const MAX_AUTH_ERROR_BODY_BYTES: usize = 4 * 1024;
 
 /// Retry and backoff policy for worker `POST /api/auth/login` calls (startup and 401 refresh).
 ///
@@ -646,13 +651,11 @@ async fn login_with_retry(
                 // 4xx (except 429 Too Many Requests) indicates invalid credentials or a bad
                 // request: retrying will not help.
                 if status.is_client_error() && status != StatusCode::TOO_MANY_REQUESTS {
+                    let detail = extract_auth_error_detail(resp, status).await;
                     return Err(WorkerError::ControlPlaneAuth {
                         context: "login",
                         status: status.as_u16(),
-                        detail: status
-                            .canonical_reason()
-                            .unwrap_or("client error")
-                            .to_owned(),
+                        detail,
                     });
                 }
 
@@ -701,6 +704,64 @@ async fn login_with_retry(
         context: "login",
         detail: last_error,
     })
+}
+
+/// Read up to `max_bytes` from an HTTP response body, returning `None` if the declared or actual
+/// body exceeds the cap or fails to stream.
+async fn read_bounded_body(mut resp: reqwest::Response, max_bytes: usize) -> Option<Vec<u8>> {
+    if let Some(len) = resp.content_length()
+        && len > u64::try_from(max_bytes).unwrap_or(u64::MAX)
+    {
+        return None;
+    }
+
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Some(buf)
+}
+
+/// Strip control characters and trim whitespace from an [`ErrorEnvelope`] field so worker logs
+/// remain single-line and free of control-character injection.
+fn sanitize_error_field(raw: &str) -> Option<String> {
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+/// Extract a sanitized, value-free `error.message` from a bounded [`ErrorEnvelope`] JSON response
+/// on 4xx login failures, falling back to `status.canonical_reason()` if the body is empty,
+/// oversized, malformed, or not a structured `ErrorEnvelope`.
+async fn extract_auth_error_detail(resp: reqwest::Response, status: StatusCode) -> String {
+    let fallback = || {
+        status
+            .canonical_reason()
+            .unwrap_or("client error")
+            .to_owned()
+    };
+
+    let Some(bytes) = read_bounded_body(resp, MAX_AUTH_ERROR_BODY_BYTES).await else {
+        return fallback();
+    };
+    if bytes.is_empty() {
+        return fallback();
+    }
+
+    let Ok(envelope) = serde_json::from_slice::<ErrorEnvelope>(&bytes) else {
+        return fallback();
+    };
+    if sanitize_error_field(&envelope.error.code).is_none() {
+        return fallback();
+    }
+    sanitize_error_field(&envelope.error.message).unwrap_or_else(fallback)
 }
 
 /// Scrub `reqwest::Error` into a static, value-free transport reason so URLs, headers, or tokens
@@ -1829,5 +1890,123 @@ mod tests {
         assert_eq!(err_403.http_status(), Some(403));
 
         server_handle.await.expect("server join");
+    }
+
+    #[tokio::test]
+    async fn login_403_surfaces_sanitized_error_envelope_message_and_falls_back_on_invalid_bodies()
+    {
+        let oversized_message = "x".repeat(MAX_AUTH_ERROR_BODY_BYTES + 128);
+        let oversized_body =
+            format!(r#"{{"error":{{"code":"forbidden","message":"{oversized_message}"}}}}"#);
+
+        let (base_url, recorded, server_handle) = spawn_mock_http_server(vec![
+            // 1. Structured ErrorEnvelope from unbak-server when require_sso_auth is enabled
+            http_response(
+                "403 Forbidden",
+                r#"{"error":{"code":"forbidden","message":"local password sign-in is disabled; sign in with corporate SSO"}}"#,
+            ),
+            // 2. Control characters in error.message are stripped
+            http_response(
+                "403 Forbidden",
+                "{\"error\":{\"code\":\"forbidden\",\"message\":\"  line1\\r\\nline2\\t\\u0007  \"}}",
+            ),
+            // 3. Malformed / non-JSON body falls back to Forbidden without leaking raw text
+            http_response("403 Forbidden", "<html>raw-proxy-body-must-not-leak</html>"),
+            // 4. Oversized (> 4 KiB) body falls back to Forbidden
+            http_response("403 Forbidden", &oversized_body),
+            // 5. Empty body falls back to Forbidden
+            http_response("403 Forbidden", ""),
+        ])
+        .await;
+
+        let secret_pass = "synthetic-sso-test-pass-never-log";
+        let attempt_login = || {
+            HttpLeaseClient::with_credentials_and_policy(
+                &base_url,
+                "admin",
+                Sensitive::new(Zeroizing::new(secret_pass.to_owned())),
+                fast_retry_policy(),
+                CancellationToken::new(),
+            )
+        };
+
+        // 1. Structured ErrorEnvelope
+        let err_sso = attempt_login()
+            .await
+            .err()
+            .expect("403 login with ErrorEnvelope must fail");
+        match &err_sso {
+            WorkerError::ControlPlaneAuth {
+                context,
+                status,
+                detail,
+            } => {
+                assert_eq!(*context, "login");
+                assert_eq!(*status, 403);
+                assert_eq!(
+                    detail,
+                    "local password sign-in is disabled; sign in with corporate SSO"
+                );
+            }
+            other => panic!("expected ControlPlaneAuth, got {other:?}"),
+        }
+        assert!(!err_sso.to_string().contains(secret_pass));
+
+        // 2. Control characters stripped
+        let err_sanitized = attempt_login()
+            .await
+            .err()
+            .expect("403 login with control chars must fail");
+        match &err_sanitized {
+            WorkerError::ControlPlaneAuth { detail, .. } => {
+                assert_eq!(detail, "line1line2");
+                assert!(!detail.chars().any(char::is_control));
+            }
+            other => panic!("expected ControlPlaneAuth, got {other:?}"),
+        }
+
+        // 3. Non-JSON body falls back to Forbidden
+        let err_malformed = attempt_login()
+            .await
+            .err()
+            .expect("403 login with non-JSON body must fail");
+        match &err_malformed {
+            WorkerError::ControlPlaneAuth { detail, .. } => {
+                assert_eq!(detail, "Forbidden");
+            }
+            other => panic!("expected ControlPlaneAuth, got {other:?}"),
+        }
+        assert!(
+            !err_malformed
+                .to_string()
+                .contains("raw-proxy-body-must-not-leak")
+        );
+
+        // 4. Oversized body falls back to Forbidden
+        let err_oversized = attempt_login()
+            .await
+            .err()
+            .expect("403 login with oversized body must fail");
+        match &err_oversized {
+            WorkerError::ControlPlaneAuth { detail, .. } => {
+                assert_eq!(detail, "Forbidden");
+            }
+            other => panic!("expected ControlPlaneAuth, got {other:?}"),
+        }
+
+        // 5. Empty body falls back to Forbidden
+        let err_empty = attempt_login()
+            .await
+            .err()
+            .expect("403 login with empty body must fail");
+        match &err_empty {
+            WorkerError::ControlPlaneAuth { detail, .. } => {
+                assert_eq!(detail, "Forbidden");
+            }
+            other => panic!("expected ControlPlaneAuth, got {other:?}"),
+        }
+
+        server_handle.await.expect("server join");
+        assert_eq!(recorded.lock().expect("lock").len(), 5);
     }
 }
