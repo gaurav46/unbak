@@ -666,6 +666,33 @@ def verify_fail_closed_guards() -> None:
         [*OIDC_VALID_SETS, "oidc.existingSecretName="],
         "oidc.existingSecretName is required when oidc.enabled is true",
     )
+    # OIDC requireSsoAuth=true fail-closed worker service account guards
+    render_chart_expect_failure(
+        [*OIDC_VALID_SETS, "oidc.requireSsoAuth=true"],
+        "server.bootstrap.worker.existingSecretName",
+    )
+    render_chart_expect_failure(
+        [*OIDC_VALID_SETS, "oidc.requireSsoAuth=true"],
+        "worker.auth.mode=tokenFile",
+    )
+    render_chart_expect_failure(
+        [
+            *OIDC_VALID_SETS,
+            "oidc.requireSsoAuth=true",
+            "server.bootstrap.worker.existingSecretName=unbak-bootstrap-worker",
+            "worker.auth.username=admin",
+        ],
+        "server.bootstrap.worker.user",
+    )
+    render_chart_expect_failure(
+        [
+            *OIDC_VALID_SETS,
+            "oidc.requireSsoAuth=true",
+            "server.bootstrap.worker.existingSecretName=unbak-bootstrap-worker",
+            "worker.auth.username=approver",
+        ],
+        "server.bootstrap.worker.user",
+    )
     # HashiCorp Vault token Secret separation guards (Risk R7)
     render_chart_expect_failure(
         [
@@ -804,16 +831,55 @@ def verify_oidc_and_vault_render() -> None:
     worker_volumes = {v["name"]: v for v in worker["spec"]["template"]["spec"]["volumes"]}
     assert worker_volumes["vault-token"]["secret"]["secretName"] == "unbak-vault-token"
 
-    # Dormant disabled OIDC / Vault settings must not trigger secret or mount guards.
+    # Dormant disabled OIDC / Vault settings must not trigger secret, SSO, or mount guards.
     render_chart(
         [
             "oidc.enabled=false",
+            "oidc.requireSsoAuth=true",
             "oidc.existingSecretName=unbak-kek",
             "externalSecretStores.hashicorpVault.enabled=false",
             "externalSecretStores.hashicorpVault.existingTokenSecretName=unbak-kek",
             "externalSecretStores.hashicorpVault.tokenMountPath=/run/secrets/unbak/kek/token",
         ]
     )
+
+    # OIDC requireSsoAuth=true succeeds with a dedicated worker bootstrap service account.
+    sso_worker_docs = render_chart(
+        [
+            *OIDC_VALID_SETS,
+            "oidc.requireSsoAuth=true",
+            "server.bootstrap.worker.existingSecretName=unbak-bootstrap-worker",
+        ]
+    )
+    sso_server = find_deployment(sso_worker_docs, "-server")
+    sso_server_container = sso_server["spec"]["template"]["spec"]["containers"][0]
+    sso_server_env = {e["name"]: e.get("value") for e in sso_server_container.get("env", [])}
+    assert sso_server_env["UNBAK_OIDC_REQUIRE_SSO_AUTH"] == "true"
+    assert "--bootstrap-worker-user=worker" in sso_server_container.get("args", [])
+    sso_worker = find_deployment(sso_worker_docs, "-worker")
+    sso_worker_args = sso_worker["spec"]["template"]["spec"]["containers"][0].get("args", [])
+    assert "--username=worker" in sso_worker_args, f"unexpected SSO worker args: {sso_worker_args}"
+
+    # OIDC requireSsoAuth=true succeeds in tokenFile mode without server.bootstrap.worker.
+    sso_token_docs = render_chart(
+        [
+            *OIDC_VALID_SETS,
+            "oidc.requireSsoAuth=true",
+            "worker.auth.mode=tokenFile",
+        ]
+    )
+    sso_token_server = find_deployment(sso_token_docs, "-server")
+    sso_token_server_env = {
+        e["name"]: e.get("value")
+        for e in sso_token_server["spec"]["template"]["spec"]["containers"][0].get("env", [])
+    }
+    assert sso_token_server_env["UNBAK_OIDC_REQUIRE_SSO_AUTH"] == "true"
+    sso_token_worker = find_deployment(sso_token_docs, "-worker")
+    sso_token_worker_args = sso_token_worker["spec"]["template"]["spec"]["containers"][0].get(
+        "args", []
+    )
+    assert "--token-file" in sso_token_worker_args
+    assert not any(a.startswith("--username") for a in sso_token_worker_args)
 
     # Vault Kubernetes Auth (empty existingTokenSecretName) must skip tokenMountPath validation.
     k8s_auth_docs = render_chart(
@@ -1315,6 +1381,15 @@ def verify_helm_lint() -> None:
     )
     # OIDC + HashiCorp Vault token lint check
     run_helm_lint(BASE_VALID_SETS + OIDC_VALID_SETS + VAULT_TOKEN_VALID_SETS)
+    # OIDC requireSsoAuth=true + dedicated worker service account lint check
+    run_helm_lint(
+        BASE_VALID_SETS
+        + OIDC_VALID_SETS
+        + [
+            "oidc.requireSsoAuth=true",
+            "server.bootstrap.worker.existingSecretName=unbak-bootstrap-worker",
+        ]
+    )
     # Default-enabled NetworkPolicy lint check (relies on values.yaml default networkPolicy.enabled=true)
     run_helm_lint(BASE_SECRET_SETS + DEFAULT_NETWORK_POLICY_PEER_SETS)
 

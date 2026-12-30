@@ -53,13 +53,13 @@ const MAX_PENDING_TRANSACTIONS: usize = 1024;
 const MAX_PENDING_EXCHANGES: usize = 1024;
 
 /// Lifetime of an in-flight OIDC authorization transaction (`state` + `nonce` + PKCE verifier).
-const TRANSACTION_TTL: Duration = Duration::from_secs(600);
+const TRANSACTION_TTL: Duration = Duration::from_mins(10);
 
 /// Lifetime of a single-use callback exchange code (`POST /api/auth/oidc/exchange`).
-const EXCHANGE_CODE_TTL: Duration = Duration::from_secs(60);
+const EXCHANGE_CODE_TTL: Duration = Duration::from_mins(1);
 
 /// Cache TTL for OIDC discovery metadata and JWKS keys.
-const METADATA_CACHE_TTL: Duration = Duration::from_secs(300);
+const METADATA_CACHE_TTL: Duration = Duration::from_mins(5);
 
 /// Clock skew leeway applied when checking JWT `exp` and `nbf` claims.
 const JWT_CLOCK_SKEW_SECS: i64 = 60;
