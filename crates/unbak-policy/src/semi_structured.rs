@@ -114,6 +114,8 @@ pub enum SemiStructuredLeafAction {
     EventTimestamps,
     /// Two-pass `geo` coordinate synthesizer (forbidden inside a semi-structured mask).
     Geo,
+    /// Element-wise `array_map` rule (forbidden inside a semi-structured mask).
+    ArrayMap,
 }
 
 impl SemiStructuredLeafAction {
@@ -150,6 +152,7 @@ impl SemiStructuredLeafAction {
             Self::CrossTableSum => "cross_table_sum",
             Self::EventTimestamps => "event_timestamps",
             Self::Geo => "geo",
+            Self::ArrayMap => "array_map",
         }
     }
 
@@ -201,6 +204,7 @@ impl From<&ColumnRule> for SemiStructuredLeafAction {
             ColumnRule::CrossTableSum { .. } => Self::CrossTableSum,
             ColumnRule::EventTimestamps { .. } => Self::EventTimestamps,
             ColumnRule::Geo { .. } => Self::Geo,
+            ColumnRule::ArrayMap { .. } => Self::ArrayMap,
         }
     }
 }
@@ -277,6 +281,13 @@ pub enum SemiStructuredValidationError {
     },
     /// A path sub-rule attempted to use two-pass `geo` inside a semi-structured mask.
     NestedGeoForbidden {
+        /// Outer semi-structured format (`Json`, `Xml`, `Html`, or `Csv`).
+        outer_format: SemiStructuredFormat,
+        /// Zero-based index into `path_rules`.
+        index: usize,
+    },
+    /// A path sub-rule attempted to use `array_map` inside a semi-structured mask.
+    NestedArrayMapForbidden {
         /// Outer semi-structured format (`Json`, `Xml`, `Html`, or `Csv`).
         outer_format: SemiStructuredFormat,
         /// Zero-based index into `path_rules`.
@@ -432,6 +443,16 @@ impl fmt::Display for SemiStructuredValidationError {
                 write!(
                     f,
                     "cannot use `geo` inside `{}` at path_rules[{index}]",
+                    outer_format.rule_label()
+                )
+            }
+            Self::NestedArrayMapForbidden {
+                outer_format,
+                index,
+            } => {
+                write!(
+                    f,
+                    "cannot use `array_map` inside `{}` at path_rules[{index}]",
                     outer_format.rule_label()
                 )
             }
@@ -628,6 +649,12 @@ pub const fn validate_semi_structured_leaf_nesting(
     }
     if matches!(action, SemiStructuredLeafAction::Geo) {
         return Err(SemiStructuredValidationError::NestedGeoForbidden {
+            outer_format: format,
+            index,
+        });
+    }
+    if matches!(action, SemiStructuredLeafAction::ArrayMap) {
+        return Err(SemiStructuredValidationError::NestedArrayMapForbidden {
             outer_format: format,
             index,
         });

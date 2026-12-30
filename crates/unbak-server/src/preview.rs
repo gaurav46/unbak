@@ -4213,7 +4213,8 @@ fn to_policy_scalar_rule(
         | ColumnAction::XmlMask
         | ColumnAction::HtmlMask
         | ColumnAction::CsvMask
-        | ColumnAction::RegexMask => ColumnRule::Null,
+        | ColumnAction::RegexMask
+        | ColumnAction::ArrayMap => ColumnRule::Null,
     }
 }
 
@@ -4407,6 +4408,39 @@ fn to_policy_rule_from_parts(
                 .and_then(|p| p.on_no_match)
                 .unwrap_or(NoMatchFallback::Null),
         },
+        ColumnAction::ArrayMap => {
+            let elem_logical = match logical_type {
+                LogicalType::List(inner) => inner.as_ref(),
+                other => other,
+            };
+            let element_rule =
+                params
+                    .and_then(|p| p.element_rule.as_deref())
+                    .map_or(ColumnRule::Null, |sub| {
+                        let sub_key = sub
+                            .key_name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        to_policy_rule_from_parts(
+                            sub.action,
+                            sub.transform_params.as_deref(),
+                            column,
+                            elem_logical,
+                            entity_type,
+                            sub_key,
+                        )
+                    });
+            ColumnRule::ArrayMap {
+                element_rule: Box::new(element_rule),
+                preserve_null_elements: params
+                    .and_then(|p| p.preserve_null_elements)
+                    .unwrap_or(true),
+                on_element_error: params
+                    .and_then(|p| p.on_element_error)
+                    .unwrap_or(ParseErrorFallback::Null),
+            }
+        }
         scalar => to_policy_scalar_rule(scalar, params, column, logical_type, entity_type, key_ref),
     }
 }
@@ -5535,6 +5569,136 @@ fn apply_preview_transform_with_entity_keys(
                 }
             }
         }
+        ColumnRule::ArrayMap {
+            element_rule,
+            preserve_null_elements,
+            ..
+        } => {
+            let inner_type = match logical_type {
+                LogicalType::List(inner) => inner.as_ref(),
+                other => other,
+            };
+            let mut flat_inputs: Vec<String> = Vec::new();
+            let mut flat_entity_keys: Vec<Option<Sensitive<String>>> = Vec::new();
+            let mut row_slots: Vec<Option<Vec<Option<usize>>>> = Vec::with_capacity(inputs.len());
+
+            for (row_idx, input) in inputs.iter().enumerate() {
+                match serde_json::from_str::<serde_json::Value>(input) {
+                    Ok(serde_json::Value::Array(elems)) => {
+                        let mut slots = Vec::with_capacity(elems.len());
+                        let row_entity_key = entity_keys.get(row_idx).and_then(|opt| opt.as_ref());
+                        let clone_key =
+                            || row_entity_key.map(|s| Sensitive::new(s.expose_secret().clone()));
+                        for elem in elems {
+                            match elem {
+                                serde_json::Value::Null => {
+                                    if !*preserve_null_elements
+                                        && matches!(
+                                            element_rule.as_ref(),
+                                            ColumnRule::Constant { .. }
+                                        )
+                                    {
+                                        let idx = flat_inputs.len();
+                                        flat_inputs.push(String::new());
+                                        flat_entity_keys.push(clone_key());
+                                        slots.push(Some(idx));
+                                    } else {
+                                        slots.push(None);
+                                    }
+                                }
+                                serde_json::Value::String(s) => {
+                                    let idx = flat_inputs.len();
+                                    flat_inputs.push(s);
+                                    flat_entity_keys.push(clone_key());
+                                    slots.push(Some(idx));
+                                }
+                                other => {
+                                    let idx = flat_inputs.len();
+                                    flat_inputs.push(other.to_string());
+                                    flat_entity_keys.push(clone_key());
+                                    slots.push(Some(idx));
+                                }
+                            }
+                        }
+                        row_slots.push(Some(slots));
+                    }
+                    _ => {
+                        warnings.push(format!(
+                            "array_map expects JSON array preview inputs for `{column}`"
+                        ));
+                        row_slots.push(None);
+                    }
+                }
+            }
+
+            let flat_outputs = if flat_inputs.is_empty() {
+                Vec::new()
+            } else {
+                apply_preview_transform_with_entity_keys(
+                    policy_id,
+                    table_ref,
+                    column,
+                    inner_type,
+                    entity_type,
+                    element_rule.as_ref(),
+                    effective_key_name,
+                    &flat_inputs,
+                    &flat_entity_keys,
+                    warnings,
+                    None,
+                )?
+            };
+
+            let mut pairs = Vec::with_capacity(inputs.len());
+            for (input, slots_opt) in inputs.iter().zip(row_slots) {
+                let output = match slots_opt {
+                    None => None,
+                    Some(slots) => {
+                        let mut out_elems = Vec::with_capacity(slots.len());
+                        for slot in slots {
+                            match slot {
+                                None => out_elems.push(serde_json::Value::Null),
+                                Some(idx) => {
+                                    let val = flat_outputs.get(idx).and_then(|p| p.output.clone());
+                                    match val {
+                                        None => out_elems.push(serde_json::Value::Null),
+                                        Some(s) => {
+                                            let json_val = match inner_type {
+                                                LogicalType::Boolean => match s.as_str() {
+                                                    "true" => serde_json::Value::Bool(true),
+                                                    "false" => serde_json::Value::Bool(false),
+                                                    _ => serde_json::Value::String(s),
+                                                },
+                                                LogicalType::Int16
+                                                | LogicalType::Int32
+                                                | LogicalType::Int64 => s
+                                                    .parse::<i64>()
+                                                    .map(serde_json::Value::from)
+                                                    .unwrap_or(serde_json::Value::String(s)),
+                                                LogicalType::Float32 | LogicalType::Float64 => s
+                                                    .parse::<f64>()
+                                                    .ok()
+                                                    .and_then(serde_json::Number::from_f64)
+                                                    .map(serde_json::Value::Number)
+                                                    .unwrap_or(serde_json::Value::String(s)),
+                                                _ => serde_json::Value::String(s),
+                                            };
+                                            out_elems.push(json_val);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        serde_json::to_string(&serde_json::Value::Array(out_elems)).ok()
+                    }
+                };
+                pairs.push(PreviewSamplePair {
+                    input: input.clone(),
+                    output,
+                });
+            }
+            Ok(pairs)
+        }
     }
 }
 
@@ -5801,6 +5965,63 @@ fn build_typed_array_best_effort(inputs: &[String], logical_type: &LogicalType) 
         | LogicalType::TimestampMicrosecond
         | LogicalType::TimestampNanosecond => build_temporal_array(inputs, logical_type)
             .unwrap_or_else(|| Arc::new(StringArray::from(inputs.to_vec()))),
+        LogicalType::List(elem_type) => {
+            let mut offsets: Vec<i32> = Vec::with_capacity(inputs.len() + 1);
+            let mut flat_strings: Vec<Option<String>> = Vec::new();
+            offsets.push(0);
+            for raw in inputs {
+                if let Ok(serde_json::Value::Array(items)) =
+                    serde_json::from_str::<serde_json::Value>(raw)
+                {
+                    for item in items {
+                        match item {
+                            serde_json::Value::Null => flat_strings.push(None),
+                            serde_json::Value::String(s) => flat_strings.push(Some(s)),
+                            other => flat_strings.push(Some(other.to_string())),
+                        }
+                    }
+                } else {
+                    flat_strings.push(Some(raw.clone()));
+                }
+                offsets.push(i32::try_from(flat_strings.len()).unwrap_or(i32::MAX));
+            }
+            let non_null_strings: Vec<String> = flat_strings
+                .iter()
+                .map(|opt| opt.clone().unwrap_or_default())
+                .collect();
+            let raw_child = if flat_strings.is_empty() {
+                let dt = elem_type.to_arrow_type().unwrap_or(DataType::Utf8);
+                arrow_array::new_empty_array(&dt)
+            } else {
+                build_typed_array_best_effort(&non_null_strings, elem_type)
+            };
+            let child_array: ArrayRef = if flat_strings.iter().any(Option::is_none) {
+                let validity: Vec<bool> = flat_strings.iter().map(Option::is_some).collect();
+                let null_buf = arrow_buffer::NullBuffer::from(validity);
+                match raw_child
+                    .into_data()
+                    .into_builder()
+                    .nulls(Some(null_buf))
+                    .build()
+                {
+                    Ok(data) => arrow_array::make_array(data),
+                    Err(_) => Arc::new(StringArray::from(flat_strings)),
+                }
+            } else {
+                raw_child
+            };
+            let item_field = Arc::new(
+                elem_type
+                    .to_arrow_field("item", true)
+                    .unwrap_or_else(|_| arrow_schema::Field::new("item", DataType::Utf8, true)),
+            );
+            let offset_buf =
+                arrow_buffer::OffsetBuffer::new(arrow_buffer::ScalarBuffer::from(offsets));
+            match arrow_array::ListArray::try_new(item_field, offset_buf, child_array, None) {
+                Ok(list_arr) => Arc::new(list_arr),
+                Err(_) => Arc::new(StringArray::from(inputs.to_vec())),
+            }
+        }
         _ => Arc::new(StringArray::from(inputs.to_vec())),
     }
 }
@@ -5999,6 +6220,23 @@ fn format_array_value(array: &dyn Array, index: usize) -> Option<String> {
                 let (y, m, d) = civil_from_days(days);
                 format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{s:02}Z")
             }),
+        DataType::List(_) => array
+            .as_any()
+            .downcast_ref::<arrow_array::ListArray>()
+            .and_then(|list| {
+                let offsets = list.offsets();
+                let start = usize::try_from(offsets[index]).ok()?;
+                let end = usize::try_from(offsets[index + 1]).ok()?;
+                let values = list.values();
+                let mut items = Vec::with_capacity(end.saturating_sub(start));
+                for j in start..end {
+                    match format_array_value(values.as_ref(), j) {
+                        Some(v) => items.push(serde_json::Value::String(v)),
+                        None => items.push(serde_json::Value::Null),
+                    }
+                }
+                serde_json::to_string(&items).ok()
+            }),
         _ => None,
     }
 }
@@ -6030,6 +6268,23 @@ pub fn parse_logical_type(raw: &str) -> (LogicalType, Option<String>) {
             (LogicalType::TimestampNanosecond, None)
         }
         "uuid" => (LogicalType::Uuid, None),
+        s if (s.starts_with("list<") && s.ends_with('>')) || s.ends_with("[]") => {
+            let inner_raw = if let Some(stripped) = s.strip_suffix("[]") {
+                stripped
+            } else {
+                &s["list<".len()..s.len() - 1]
+            };
+            let (inner_ty, inner_warn) = parse_logical_type(inner_raw);
+            match LogicalType::list(inner_ty) {
+                Ok(list_ty) => (list_ty, inner_warn),
+                Err(_) => (
+                    LogicalType::Utf8,
+                    Some(format!(
+                        "Unsupported nested list type `{raw}`; previewing as utf8"
+                    )),
+                ),
+            }
+        }
         s if s.starts_with("decimal(") && s.ends_with(')') => {
             let inner = &s["decimal(".len()..s.len() - 1];
             let mut parts = inner.split(',');
@@ -6190,6 +6445,30 @@ pub fn synthesize_preview_samples(
                 "00000000-0000-4000-8000-000000000103".to_owned(),
                 "00000000-0000-4000-8000-000000000104".to_owned(),
                 "00000000-0000-4000-8000-000000000105".to_owned(),
+            ];
+        }
+        LogicalType::List(elem_type) => {
+            if matches!(
+                elem_type.as_ref(),
+                LogicalType::Int8 | LogicalType::Int16 | LogicalType::Int32 | LogicalType::Int64
+            ) {
+                return vec![
+                    "[101, 204, null]".to_owned(),
+                    "[305]".to_owned(),
+                    "[]".to_owned(),
+                ];
+            }
+            if lower.contains("json") || lower.contains("payload") || lower.contains("note") {
+                return vec![
+                    r#"["{\"mrn\":\"MRN-4821\",\"tag\":\"intake\"}", null]"#.to_owned(),
+                    r#"["{\"mrn\":\"MRN-1094\",\"tag\":\"followup\"}"]"#.to_owned(),
+                    "[]".to_owned(),
+                ];
+            }
+            return vec![
+                r#"["alex.rivera@synthetic.invalid", "vip-care", null]"#.to_owned(),
+                r#"["jordan.patel@synthetic.invalid", "follow-up"]"#.to_owned(),
+                "[]".to_owned(),
             ];
         }
         _ => {}
@@ -11364,5 +11643,98 @@ mod tests {
             let out = sample.output.as_deref().expect("output");
             assert!(out.ends_with("@qa.example.test"), "got {out}");
         }
+    }
+
+    #[test]
+    fn array_map_preview_transforms_elements_and_preserves_nulls() {
+        use crate::models::ArrayElementRuleParam;
+
+        let mut ctx = sample_context(PolicyEnvironment::LowerEnv);
+        ctx.catalog_columns.insert(
+            "contact_tags".to_owned(),
+            CatalogColumnDto {
+                id: Uuid::new_v4(),
+                ordinal: 10,
+                name: "contact_tags".to_owned(),
+                native_type: "text[]".to_owned(),
+                logical_type: "list<utf8>".to_owned(),
+                nullable: true,
+                is_primary_key: false,
+                unsupported_reason: None,
+                classification_label: Some("phi.direct".to_owned()),
+                description: None,
+            },
+        );
+        ctx.column_samples.insert(
+            "contact_tags".to_owned(),
+            ColumnCachedSamples {
+                source: PreviewSampleSource::CatalogMasked,
+                values: Sensitive::new(Zeroizing::new(vec![
+                    r#"["Alice-123",null,"Bob-456"]"#.to_owned(),
+                    r#"[]"#.to_owned(),
+                ])),
+            },
+        );
+
+        let req = PolicyPreviewRequest {
+            snapshot_id: None,
+            table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                entity_type: Some("patient".to_owned()),
+                entity_key_column: None,
+                columns: vec![PolicyColumnRule {
+                    column: "contact_tags".to_owned(),
+                    output_name: None,
+                    classification: Some(ClassificationLabel::PhiDirect),
+                    action: ColumnAction::ArrayMap,
+                    entity_type: None,
+                    key_name: None,
+                    transform_params: Some(TransformParams {
+                        element_rule: Some(Box::new(ArrayElementRuleParam {
+                            action: ColumnAction::CharacterScramble,
+                            key_name: None,
+                            transform_params: Some(Box::new(TransformParams {
+                                preserve_case: Some(true),
+                                consistent: Some(true),
+                                ..Default::default()
+                            })),
+                        })),
+                        preserve_null_elements: Some(true),
+                        on_element_error: Some(unbak_policy::ParseErrorFallback::Null),
+                        ..Default::default()
+                    }),
+                    preset_id: None,
+                    comment: None,
+                    fk_override: false,
+                }],
+                rows: Vec::new(),
+            },
+            column: Some("contact_tags".to_owned()),
+            row_rule_index: None,
+            row_filter: None,
+            use_unmasked: false,
+            reason: None,
+        };
+
+        let col = execute_policy_preview(&req, &ctx)
+            .expect("array_map preview succeeds")
+            .columns
+            .into_iter()
+            .find(|c| c.column == "contact_tags")
+            .expect("contact_tags column");
+        assert_eq!(col.samples.len(), 2);
+
+        let first_out: Vec<Option<String>> =
+            serde_json::from_str(col.samples[0].output.as_deref().expect("first output"))
+                .expect("valid JSON array");
+        assert_eq!(first_out.len(), 3);
+        assert_ne!(first_out[0].as_deref(), Some("Alice-123"));
+        assert_eq!(first_out[1], None);
+        assert_ne!(first_out[2].as_deref(), Some("Bob-456"));
+
+        assert_eq!(col.samples[1].output.as_deref(), Some("[]"));
     }
 }

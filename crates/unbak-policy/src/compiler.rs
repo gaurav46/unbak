@@ -1015,6 +1015,17 @@ fn register_helpers_and_rewrite_rule(
             *partition_by = partition_by_columns;
             *cw = consistent_with;
         }
+        ColumnRule::ArrayMap { element_rule, .. } => {
+            let rewritten_inner = register_helpers_and_rewrite_rule(
+                helper_cols,
+                element_rule,
+                entity_key_column,
+                consistency_key_column,
+                link_group,
+                partition_by_columns,
+            );
+            **element_rule = rewritten_inner;
+        }
         _ => {}
     }
     rewritten
@@ -1184,6 +1195,13 @@ fn map_semi_structured_error(
                 reason: format!("`geo` is forbidden at path_rules[{index}]"),
             }
         }
+        SemiStructuredValidationError::NestedArrayMapForbidden { index, .. } => {
+            PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: col_name.to_owned(),
+                reason: format!("`array_map` is forbidden at path_rules[{index}]"),
+            }
+        }
         SemiStructuredValidationError::LowerEnvParseErrorFallbackForbidden { label, .. }
         | SemiStructuredValidationError::LowerEnvSubRuleForbidden { label, .. }
         | SemiStructuredValidationError::LowerEnvDefaultRuleForbidden { label, .. } => {
@@ -1307,6 +1325,21 @@ pub(crate) fn enforce_lower_env_rule(
                 on_no_match,
                 ..
             } => is_lower_env_regex_mask_forbidden(label, regex_rules, *on_no_match),
+            ColumnRule::ArrayMap {
+                element_rule,
+                on_element_error,
+                ..
+            } => {
+                *on_element_error == ParseErrorFallback::Keep
+                    || enforce_lower_env_rule(
+                        environment,
+                        table_name,
+                        col_name,
+                        label,
+                        element_rule,
+                    )
+                    .is_err()
+            }
             // Note: `SequentialInteger`, `RandomNumber`, and `RandomTimestamp` are permitted on
             // sensitive lower-env columns because source cell values are discarded.
             // `SequentialInteger` intentionally preserves source row order (and
@@ -1353,6 +1386,17 @@ pub(crate) fn enforce_lower_env_rule(
                 on_no_match,
                 ..
             } => is_lower_env_regex_mask_forbidden(label, regex_rules, *on_no_match),
+            ColumnRule::ArrayMap {
+                element_rule,
+                on_element_error,
+                ..
+            } => {
+                matches!(
+                    *on_element_error,
+                    ParseErrorFallback::Keep | ParseErrorFallback::Redact
+                ) || enforce_lower_env_rule(environment, table_name, col_name, label, element_rule)
+                    .is_err()
+            }
             // Same policy intent as above for `SequentialInteger`, `RandomNumber`, and `RandomTimestamp`.
             _ => false,
         },
@@ -3128,6 +3172,75 @@ fn validate_column_rule(
             validated.nullable = col_meta.nullable && *preserve_nulls;
             Ok(validated)
         }
+        ColumnRule::ArrayMap { element_rule, .. } => {
+            let LogicalType::List(element_logical) = &col_meta.logical_type else {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_meta.name.clone(),
+                    reason: format!(
+                        "`array_map` requires a `list<T>` column, got `{}`",
+                        col_meta.logical_type
+                    ),
+                });
+            };
+
+            let forbidden_inner = match element_rule.as_ref() {
+                ColumnRule::ArrayMap { .. } => Some("array_map"),
+                ColumnRule::Drop => Some("drop"),
+                ColumnRule::Categorical { .. } => Some("categorical"),
+                ColumnRule::Continuous { .. } => Some("continuous"),
+                ColumnRule::Template { .. } => Some("template"),
+                ColumnRule::Algebraic { .. } => Some("algebraic"),
+                ColumnRule::CrossTableSum { .. } => Some("cross_table_sum"),
+                ColumnRule::EventTimestamps { .. } => Some("event_timestamps"),
+                ColumnRule::Geo { .. } => Some("geo"),
+                ColumnRule::SequentialInteger { .. } => Some("sequential_integer"),
+                _ => None,
+            };
+            if let Some(inner_name) = forbidden_inner {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_meta.name.clone(),
+                    reason: if inner_name == "array_map" {
+                        "cannot nest `array_map` inside `array_map`".to_owned()
+                    } else {
+                        format!(
+                            "`{inner_name}` is not supported as `element_rule` inside `array_map`"
+                        )
+                    },
+                });
+            }
+
+            let element_meta = ColumnMeta {
+                name: col_meta.name.clone(),
+                ordinal: col_meta.ordinal,
+                native_type: col_meta.native_type.clone(),
+                logical_type: (**element_logical).clone(),
+                nullable: true,
+                is_primary_key: false,
+            };
+
+            let mut validated = validate_column_rule(
+                table_name,
+                &element_meta,
+                element_rule,
+                entity_override,
+                primary_binding,
+                entity_keys,
+                catalog_cols,
+                table_col_rules,
+                required_key_refs,
+            )?;
+            validated.output_type = LogicalType::list(validated.output_type).map_err(|err| {
+                PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_meta.name.clone(),
+                    reason: format!("invalid `array_map` output element type: {err}"),
+                }
+            })?;
+            validated.nullable = col_meta.nullable;
+            Ok(validated)
+        }
     }
 }
 
@@ -3815,6 +3928,9 @@ fn validate_composite_leaf_rule(
         }
         ColumnRule::Geo { .. } => {
             unreachable!("nested geo rules are rejected by leaf validation")
+        }
+        ColumnRule::ArrayMap { .. } => {
+            unreachable!("nested array_map rules are rejected by leaf validation")
         }
         ColumnRule::CustomCategorical {
             values,
@@ -7690,6 +7806,255 @@ mod semi_structured_tests {
         );
         assert!(matches!(
             PolicyCompiler::compile(&secret_pol, &meta, &secret_cls),
+            Err(PolicyError::LowerEnvKeepForbidden { .. })
+        ));
+    }
+
+    fn array_map_test_table() -> TableMeta {
+        TableMeta {
+            id: TableId::new("public", "contacts"),
+            columns: vec![
+                ColumnMeta {
+                    name: "patient_id".to_owned(),
+                    ordinal: 0,
+                    native_type: NativeType::new("int8"),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                    is_primary_key: true,
+                },
+                ColumnMeta {
+                    name: "contact_tags".to_owned(),
+                    ordinal: 1,
+                    native_type: NativeType::new("text[]"),
+                    logical_type: LogicalType::list(LogicalType::Utf8).unwrap(),
+                    nullable: true,
+                    is_primary_key: false,
+                },
+                ColumnMeta {
+                    name: "scalar_name".to_owned(),
+                    ordinal: 2,
+                    native_type: NativeType::new("text"),
+                    logical_type: LogicalType::Utf8,
+                    nullable: true,
+                    is_primary_key: false,
+                },
+            ],
+            primary_key: vec!["patient_id".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: Some(1_000),
+            estimated_bytes: None,
+        }
+    }
+
+    fn array_map_policy(env: EnvironmentTag, columns: Vec<ColumnPolicy>) -> PolicySpec {
+        PolicySpec {
+            id: "pol-array-map".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: env,
+            tables: vec![TablePolicy {
+                table: TableId::new("public", "contacts"),
+                mode: TableMode::default(),
+                entity_binding: Some(EntityBinding {
+                    table: TableId::new("public", "contacts"),
+                    primary_entity: EntityType::Patient,
+                    key_column: "patient_id".to_owned(),
+                    link_entity: None,
+                }),
+                extra_entity_keys: BTreeMap::new(),
+                columns,
+                row_rules: vec![],
+                incremental: None,
+            }],
+            subsetting: None,
+            virtual_foreign_keys: vec![],
+        }
+    }
+
+    #[test]
+    fn array_map_compiles_valid_element_rules_and_preserves_list_output_type() {
+        let meta = array_map_test_table();
+        let mut cls = BTreeMap::new();
+        cls.insert("patient_id".to_owned(), ClassificationLabel::Public);
+        cls.insert("contact_tags".to_owned(), ClassificationLabel::PhiDirect);
+        cls.insert("scalar_name".to_owned(), ClassificationLabel::Public);
+
+        let pol = array_map_policy(
+            EnvironmentTag::LowerEnv,
+            vec![ColumnPolicy::new(
+                "contact_tags",
+                ColumnRule::ArrayMap {
+                    element_rule: Box::new(ColumnRule::CharacterScramble {
+                        preserve_case: true,
+                        consistent: true,
+                        key_ref: Some("patient_scramble_key".to_owned()),
+                        consistent_with: None,
+                    }),
+                    preserve_null_elements: true,
+                    on_element_error: ParseErrorFallback::Null,
+                },
+            )],
+        );
+
+        let plan = PolicyCompiler::compile(&pol, &meta, &cls).expect("valid array_map compiles");
+        let tags_col = plan
+            .output_columns
+            .iter()
+            .find(|c| c.name == "contact_tags")
+            .expect("contact_tags output column");
+        assert_eq!(
+            tags_col.output_type,
+            LogicalType::list(LogicalType::Utf8).unwrap()
+        );
+        assert!(plan.required_key_refs.contains("patient_scramble_key"));
+    }
+
+    #[test]
+    fn array_map_rejects_nested_array_map_non_list_and_out_of_scope_inner_rules() {
+        let meta = array_map_test_table();
+        let mut cls = BTreeMap::new();
+        cls.insert("patient_id".to_owned(), ClassificationLabel::Public);
+        cls.insert("contact_tags".to_owned(), ClassificationLabel::Public);
+        cls.insert("scalar_name".to_owned(), ClassificationLabel::Public);
+
+        // Non-list column rejected.
+        let non_list = array_map_policy(
+            EnvironmentTag::ProdAnalytics,
+            vec![ColumnPolicy::new(
+                "scalar_name",
+                ColumnRule::ArrayMap {
+                    element_rule: Box::new(ColumnRule::Redact {
+                        mask_char: '*',
+                        keep_last: 0,
+                    }),
+                    preserve_null_elements: true,
+                    on_element_error: ParseErrorFallback::Null,
+                },
+            )],
+        );
+        assert!(matches!(
+            PolicyCompiler::compile(&non_list, &meta, &cls),
+            Err(PolicyError::InvalidRule { .. })
+        ));
+
+        // Nested ArrayMap rejected.
+        let nested = array_map_policy(
+            EnvironmentTag::ProdAnalytics,
+            vec![ColumnPolicy::new(
+                "contact_tags",
+                ColumnRule::ArrayMap {
+                    element_rule: Box::new(ColumnRule::ArrayMap {
+                        element_rule: Box::new(ColumnRule::Keep),
+                        preserve_null_elements: true,
+                        on_element_error: ParseErrorFallback::Null,
+                    }),
+                    preserve_null_elements: true,
+                    on_element_error: ParseErrorFallback::Null,
+                },
+            )],
+        );
+        assert!(matches!(
+            PolicyCompiler::compile(&nested, &meta, &cls),
+            Err(PolicyError::InvalidRule { .. })
+        ));
+
+        // Out-of-scope inner rules rejected.
+        let forbidden_rules = vec![
+            ColumnRule::Drop,
+            ColumnRule::SequentialInteger {
+                start: 1,
+                step: 1,
+                preserve_nulls: true,
+            },
+            ColumnRule::Template {
+                template: "{patient_id}".to_owned(),
+                on_null_reference: crate::model::NullReferenceBehavior::Empty,
+                preserve_nulls: true,
+            },
+        ];
+        for inner in forbidden_rules {
+            let pol = array_map_policy(
+                EnvironmentTag::ProdAnalytics,
+                vec![ColumnPolicy::new(
+                    "contact_tags",
+                    ColumnRule::ArrayMap {
+                        element_rule: Box::new(inner),
+                        preserve_null_elements: true,
+                        on_element_error: ParseErrorFallback::Null,
+                    },
+                )],
+            );
+            assert!(matches!(
+                PolicyCompiler::compile(&pol, &meta, &cls),
+                Err(PolicyError::InvalidRule { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn array_map_enforces_lower_env_guardrails_on_element_rule_and_error_fallback() {
+        let meta = array_map_test_table();
+        let mut phi_cls = BTreeMap::new();
+        phi_cls.insert("patient_id".to_owned(), ClassificationLabel::Public);
+        phi_cls.insert("contact_tags".to_owned(), ClassificationLabel::PhiDirect);
+        phi_cls.insert("scalar_name".to_owned(), ClassificationLabel::Public);
+
+        // Inner Keep forbidden on phi.direct in lower-env.
+        let keep_inner = array_map_policy(
+            EnvironmentTag::LowerEnv,
+            vec![ColumnPolicy::new(
+                "contact_tags",
+                ColumnRule::ArrayMap {
+                    element_rule: Box::new(ColumnRule::Keep),
+                    preserve_null_elements: true,
+                    on_element_error: ParseErrorFallback::Null,
+                },
+            )],
+        );
+        assert!(matches!(
+            PolicyCompiler::compile(&keep_inner, &meta, &phi_cls),
+            Err(PolicyError::LowerEnvKeepForbidden { .. })
+        ));
+
+        // on_element_error: Keep forbidden on phi.direct in lower-env.
+        let keep_fallback = array_map_policy(
+            EnvironmentTag::LowerEnv,
+            vec![ColumnPolicy::new(
+                "contact_tags",
+                ColumnRule::ArrayMap {
+                    element_rule: Box::new(ColumnRule::Redact {
+                        mask_char: '*',
+                        keep_last: 0,
+                    }),
+                    preserve_null_elements: true,
+                    on_element_error: ParseErrorFallback::Keep,
+                },
+            )],
+        );
+        assert!(matches!(
+            PolicyCompiler::compile(&keep_fallback, &meta, &phi_cls),
+            Err(PolicyError::LowerEnvKeepForbidden { .. })
+        ));
+
+        // on_element_error: Redact forbidden on secret in lower-env.
+        let mut secret_cls = BTreeMap::new();
+        secret_cls.insert("patient_id".to_owned(), ClassificationLabel::Public);
+        secret_cls.insert("contact_tags".to_owned(), ClassificationLabel::Secret);
+        secret_cls.insert("scalar_name".to_owned(), ClassificationLabel::Public);
+
+        let redact_fallback_secret = array_map_policy(
+            EnvironmentTag::LowerEnv,
+            vec![ColumnPolicy::new(
+                "contact_tags",
+                ColumnRule::ArrayMap {
+                    element_rule: Box::new(ColumnRule::Null),
+                    preserve_null_elements: true,
+                    on_element_error: ParseErrorFallback::Redact,
+                },
+            )],
+        );
+        assert!(matches!(
+            PolicyCompiler::compile(&redact_fallback_secret, &meta, &secret_cls),
             Err(PolicyError::LowerEnvKeepForbidden { .. })
         ));
     }

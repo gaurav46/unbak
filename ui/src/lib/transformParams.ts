@@ -1,4 +1,5 @@
 import type {
+  ArrayElementRuleParam,
   ClassificationLabel,
   ColumnAction,
   CsvDefaultRuleParam,
@@ -343,6 +344,47 @@ export const LEAF_COLUMN_ACTIONS: readonly ColumnAction[] = [
 ];
 
 /**
+ * Single-pass element actions allowed inside `array_map.element_rule`.
+ * Excludes nested `array_map` and cross-element / two-pass generators.
+ */
+export const ARRAY_MAP_ELEMENT_ACTIONS: readonly ColumnAction[] = [
+  'character_scramble',
+  'json_mask',
+  'regex_mask',
+  'tokenize',
+  'fake',
+  'redact',
+  'keep',
+  'null',
+  'constant',
+  'find_and_replace',
+  'date_shift',
+  'generalize',
+  'cast',
+  'noise',
+  'custom_categorical',
+  'random_number',
+  'random_timestamp',
+  'xml_mask',
+  'html_mask',
+  'csv_mask',
+];
+
+export function defaultArrayMapParams(): TransformParams {
+  return {
+    element_rule: {
+      action: 'character_scramble',
+      transform_params: {
+        preserve_case: true,
+        consistent: true,
+      },
+    },
+    preserve_null_elements: true,
+    on_element_error: 'null',
+  };
+}
+
+/**
  * Format a `ColumnAction` identifier as a consistent human-readable label.
  */
 export function formatColumnActionLabel(action: ColumnAction): string {
@@ -405,6 +447,8 @@ export function formatColumnActionLabel(action: ColumnAction): string {
       return 'Event Timestamps';
     case 'geo':
       return 'Geo';
+    case 'array_map':
+      return 'Array map';
     default: {
       const _exhaustive: never = action;
       return _exhaustive;
@@ -1897,6 +1941,33 @@ export function sanitizeTransformParamsForAction(
         clean.preserve_nulls = params.preserve_nulls;
       }
       break;
+    case 'array_map': {
+      if (params.element_rule) {
+        const innerAction = params.element_rule.action;
+        const innerClean = sanitizeTransformParamsForAction(
+          innerAction,
+          params.element_rule.transform_params,
+        );
+        const trimmedKey = params.element_rule.key_name?.trim();
+        const elem: ArrayElementRuleParam = {
+          action: innerAction,
+        };
+        if (trimmedKey && actionSupportsKeyName(innerAction, innerClean)) {
+          elem.key_name = trimmedKey;
+        }
+        if (innerClean) {
+          elem.transform_params = innerClean;
+        }
+        clean.element_rule = elem;
+      }
+      if (params.preserve_null_elements !== undefined && params.preserve_null_elements !== null) {
+        clean.preserve_null_elements = params.preserve_null_elements;
+      }
+      if (params.on_element_error !== undefined && params.on_element_error !== null) {
+        clean.on_element_error = params.on_element_error;
+      }
+      break;
+    }
     case 'keep':
     case 'drop':
     case 'null':
@@ -1968,6 +2039,10 @@ function findInNestedTransformParams<T>(
       }
     }
   }
+  if (params.element_rule) {
+    const nested = findInNestedTransformParams(params.element_rule.transform_params, visitor);
+    if (nested !== null) return nested;
+  }
   return null;
 }
 
@@ -2007,6 +2082,11 @@ function mapClonedNestedTransformParams(
   }
   if (cloned.default_rule) {
     cloned.default_rule = mapSubRuleTransformParams(cloned.default_rule, (nested) =>
+      mapClonedNestedTransformParams(nested, transform),
+    );
+  }
+  if (cloned.element_rule) {
+    cloned.element_rule = mapSubRuleTransformParams(cloned.element_rule, (nested) =>
       mapClonedNestedTransformParams(nested, transform),
     );
   }
@@ -2158,6 +2238,17 @@ export function seedTransformParamsForAction(
       regex_rules: defaultRegexRules(context),
       replace_all: sanitized?.replace_all ?? true,
       on_no_match: sanitized?.on_no_match ?? 'null',
+    };
+  }
+  if (action === 'array_map' && !sanitized?.element_rule) {
+    return {
+      ...defaultArrayMapParams(),
+      ...(sanitized?.preserve_null_elements !== undefined
+        ? { preserve_null_elements: sanitized.preserve_null_elements }
+        : {}),
+      ...(sanitized?.on_element_error !== undefined
+        ? { on_element_error: sanitized.on_element_error }
+        : {}),
     };
   }
   if (action === 'find_and_replace' && (sanitized?.find === undefined || sanitized.find === null)) {
@@ -2655,6 +2746,17 @@ export function summarizeColumnParams(
       }
       return parts.join(' · ');
     }
+    case 'array_map': {
+      const elem = params?.element_rule;
+      const parts: string[] = [elem ? formatColumnActionLabel(elem.action) : 'Configure element'];
+      if (params?.preserve_null_elements === false) {
+        parts.push('transform nulls');
+      }
+      if (params?.on_element_error && params.on_element_error !== 'null') {
+        parts.push(`on error: ${params.on_element_error}`);
+      }
+      return parts.join(' · ');
+    }
     case 'keep':
     case 'drop':
     case 'null':
@@ -2816,6 +2918,17 @@ const TRANSFORM_PARAM_DIFF_FORMATTERS: TransformParamDiffFormatterMap = {
   },
   grid_size_km: (value) => `grid_size_km=${value}`,
   min_cell_count: (value) => `min_cell_count=${value}`,
+  element_rule: (value) => {
+    const details: string[] = [];
+    const trimmedKey = value.key_name?.trim();
+    if (trimmedKey) details.push(`key=${trimmedKey}`);
+    details.push(...formatTransformParamsForDiff(value.transform_params));
+    return details.length > 0
+      ? `element_rule=${value.action}(${details.join(', ')})`
+      : `element_rule=${value.action}`;
+  },
+  preserve_null_elements: (value) => `preserve_null_elements=${value}`,
+  on_element_error: (value) => `on_element_error=${value}`,
 };
 
 const TRANSFORM_PARAM_DIFF_FORMATTER_KEYS = Object.keys(TRANSFORM_PARAM_DIFF_FORMATTERS) as Array<

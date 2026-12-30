@@ -5,7 +5,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, RwLock};
 
-use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, UInt32Array};
+use arrow_array::{
+    Array, ArrayRef, BooleanArray, ListArray, RecordBatch, UInt32Array, new_empty_array,
+    new_null_array,
+};
 use arrow_schema::{Schema, SchemaRef};
 use arrow_select::filter::filter_record_batch;
 use arrow_select::interleave::interleave;
@@ -18,12 +21,15 @@ use unbak_policy::{
     BoundPredicate, ColumnRule, CompiledAlgebraicExpr, CompiledColumnPlan, CompiledConditionalRule,
     CompiledTablePlan, CompiledTemplate, DEFAULT_CONTINUOUS_EPSILON,
     DEFAULT_CONTINUOUS_MIN_PARTITION_SIZE, DEFAULT_MAX_CATEGORICAL_DISTINCT,
-    DEFAULT_MAX_CATEGORICAL_PARTITIONS, EntityType, GeoRole, ParsedConstant, RowPredicate,
-    TableMode,
+    DEFAULT_MAX_CATEGORICAL_PARTITIONS, EntityType, GeoRole, ParseErrorFallback, ParsedConstant,
+    RowPredicate, TableMode,
 };
 use unbak_types::LogicalType;
 
 use crate::algebraic::{BoundAlgebraicExpr, evaluate_algebraic_array_with_siblings};
+use crate::array_map::{
+    broadcast_helper_batch, enforce_preserved_null_elements, flatten_list_array, rebuild_list_array,
+};
 
 use crate::categorical::{
     CategoricalDpConfig, CategoricalProfile, CategoricalProfiler, CompiledCategoricalPrefixes,
@@ -2755,6 +2761,144 @@ impl DeidTransform {
                 ctx.geo_group_outputs
                     .insert(geo_group.clone(), (out_lat, out_lon));
                 Ok(selected)
+            }
+            ColumnRule::ArrayMap {
+                element_rule,
+                preserve_null_elements,
+                on_element_error,
+            } => {
+                let list_array = src_arr
+                    .as_any()
+                    .downcast_ref::<ListArray>()
+                    .ok_or_else(|| DeidError::UnsupportedType {
+                        operation: "array_map",
+                        column: col_plan.name.clone(),
+                        data_type: format!("{}", src_arr.data_type()),
+                    })?;
+                let LogicalType::List(src_elem_type) = &col_plan.source_type else {
+                    return Err(DeidError::UnsupportedType {
+                        operation: "array_map",
+                        column: col_plan.name.clone(),
+                        data_type: col_plan.source_type.to_string(),
+                    });
+                };
+                let LogicalType::List(out_elem_type) = &col_plan.output_type else {
+                    return Err(DeidError::UnsupportedType {
+                        operation: "array_map",
+                        column: col_plan.name.clone(),
+                        data_type: col_plan.output_type.to_string(),
+                    });
+                };
+
+                let flattened = flatten_list_array(list_array, row_indices, &col_plan.name)?;
+
+                if flattened.flat_values.is_empty() {
+                    let out_item_dt = out_elem_type.to_arrow_type().map_err(|err| {
+                        DeidError::UnsupportedType {
+                            operation: "array_map",
+                            column: col_plan.name.clone(),
+                            data_type: err.to_string(),
+                        }
+                    })?;
+                    let empty_values = new_empty_array(&out_item_dt);
+                    return rebuild_list_array(
+                        out_elem_type,
+                        flattened.normalized_offsets,
+                        empty_values,
+                        flattened.row_nulls,
+                    );
+                }
+
+                let mut helper_cols: Vec<&str> = Vec::new();
+                if let Some(ek) = entity_key_column {
+                    helper_cols.push(ek);
+                }
+                if let Some(ck) = consistency_key_column {
+                    helper_cols.push(ck);
+                }
+                let helper_batch =
+                    broadcast_helper_batch(ctx.batch, &helper_cols, &flattened.elem_to_row)?;
+
+                let elem_col_plan = CompiledColumnPlan {
+                    name: col_plan.name.clone(),
+                    output_name: col_plan.output_name.clone(),
+                    source_type: (**src_elem_type).clone(),
+                    output_type: (**out_elem_type).clone(),
+                    nullable: true,
+                    classification: col_plan.classification,
+                    rule: (**element_rule).clone(),
+                    entity_type: col_plan.entity_type.clone(),
+                    entity_key_column: col_plan.entity_key_column.clone(),
+                    consistency_key_column: col_plan.consistency_key_column.clone(),
+                    link_group: col_plan.link_group.clone(),
+                };
+
+                let mut elem_ctx = BatchDeidContext::new(&helper_batch, 0);
+                let raw_transformed = match self.apply_column_rule(
+                    &elem_col_plan,
+                    &flattened.flat_values,
+                    element_rule,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    entity_type,
+                    entity_key_column,
+                    consistency_key_column,
+                    None,
+                    &mut elem_ctx,
+                ) {
+                    Ok(arr) => arr,
+                    Err(err) => match on_element_error {
+                        ParseErrorFallback::FailRun => return Err(err),
+                        ParseErrorFallback::Null => {
+                            let out_item_dt = out_elem_type.to_arrow_type().map_err(|e| {
+                                DeidError::UnsupportedType {
+                                    operation: "array_map",
+                                    column: col_plan.name.clone(),
+                                    data_type: e.to_string(),
+                                }
+                            })?;
+                            new_null_array(&out_item_dt, flattened.flat_values.len())
+                        }
+                        ParseErrorFallback::Keep => Arc::clone(&flattened.flat_values),
+                        ParseErrorFallback::Redact => {
+                            if let Ok(redacted) =
+                                redact_array(&col_plan.name, flattened.flat_values.as_ref(), '*', 0)
+                            {
+                                redacted
+                            } else {
+                                let out_item_dt = out_elem_type.to_arrow_type().map_err(|e| {
+                                    DeidError::UnsupportedType {
+                                        operation: "array_map",
+                                        column: col_plan.name.clone(),
+                                        data_type: e.to_string(),
+                                    }
+                                })?;
+                                new_null_array(&out_item_dt, flattened.flat_values.len())
+                            }
+                        }
+                    },
+                };
+
+                let transformed_values = enforce_preserved_null_elements(
+                    &flattened.flat_values,
+                    raw_transformed,
+                    *preserve_null_elements,
+                )?;
+
+                rebuild_list_array(
+                    out_elem_type,
+                    flattened.normalized_offsets,
+                    transformed_values,
+                    flattened.row_nulls,
+                )
             }
         }
     }

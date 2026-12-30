@@ -1581,6 +1581,25 @@ pub enum ColumnRule {
         #[serde(default = "default_true")]
         preserve_nulls: bool,
     },
+    /// Element-wise transformation over a 1D array/list column (`LogicalType::List`).
+    ///
+    /// Applies a single-pass element-wise `element_rule` across the flattened non-null elements
+    /// of each Arrow `ListArray` while preserving list offsets, row nulls, empty arrays, and
+    /// optionally null elements.
+    ///
+    /// Nested `array_map` rules and cross-element/two-pass generators (`geo`, `event_timestamps`,
+    /// `cross_table_sum`, `categorical`, `continuous`, `template`, `algebraic`, `drop`,
+    /// `sequential_integer`) are forbidden as `element_rule`.
+    ArrayMap {
+        /// Inner column rule applied to each element of the array.
+        element_rule: Box<ColumnRule>,
+        /// Preserve `NULL` elements inside arrays as `NULL` (default: `true`).
+        #[serde(default = "default_true")]
+        preserve_null_elements: bool,
+        /// Fallback behavior when an element fails parsing or transformation (default: `null`).
+        #[serde(default)]
+        on_element_error: ParseErrorFallback,
+    },
 }
 
 /// Row-level filtering or conditional column override rule (plan §3.3).
@@ -2168,6 +2187,62 @@ pub mod logical_type_serde {
         TimestampMicrosecond,
         TimestampNanosecond,
         Uuid,
+        List(Box<LogicalTypeDto>),
+    }
+
+    impl LogicalTypeDto {
+        fn from_logical(ty: &LogicalType) -> Self {
+            match ty {
+                LogicalType::Boolean => Self::Boolean,
+                LogicalType::Int8 => Self::Int8,
+                LogicalType::Int16 => Self::Int16,
+                LogicalType::Int32 => Self::Int32,
+                LogicalType::Int64 => Self::Int64,
+                LogicalType::UInt8 => Self::UInt8,
+                LogicalType::Float32 => Self::Float32,
+                LogicalType::Float64 => Self::Float64,
+                LogicalType::Decimal { precision, scale } => Self::Decimal {
+                    precision: *precision,
+                    scale: *scale,
+                },
+                LogicalType::Utf8 => Self::Utf8,
+                LogicalType::LargeUtf8 => Self::LargeUtf8,
+                LogicalType::Binary => Self::Binary,
+                LogicalType::LargeBinary => Self::LargeBinary,
+                LogicalType::FixedSizeBinary(len) => Self::FixedSizeBinary(*len),
+                LogicalType::Date32 => Self::Date32,
+                LogicalType::Time64Nanosecond => Self::Time64Nanosecond,
+                LogicalType::TimestampMicrosecond => Self::TimestampMicrosecond,
+                LogicalType::TimestampNanosecond => Self::TimestampNanosecond,
+                LogicalType::Uuid => Self::Uuid,
+                LogicalType::List(elem) => Self::List(Box::new(Self::from_logical(elem))),
+            }
+        }
+
+        fn into_logical(self) -> std::result::Result<LogicalType, unbak_types::TypeError> {
+            match self {
+                Self::Boolean => Ok(LogicalType::Boolean),
+                Self::Int8 => Ok(LogicalType::Int8),
+                Self::Int16 => Ok(LogicalType::Int16),
+                Self::Int32 => Ok(LogicalType::Int32),
+                Self::Int64 => Ok(LogicalType::Int64),
+                Self::UInt8 => Ok(LogicalType::UInt8),
+                Self::Float32 => Ok(LogicalType::Float32),
+                Self::Float64 => Ok(LogicalType::Float64),
+                Self::Decimal { precision, scale } => LogicalType::decimal(precision, scale),
+                Self::Utf8 => Ok(LogicalType::Utf8),
+                Self::LargeUtf8 => Ok(LogicalType::LargeUtf8),
+                Self::Binary => Ok(LogicalType::Binary),
+                Self::LargeBinary => Ok(LogicalType::LargeBinary),
+                Self::FixedSizeBinary(len) => LogicalType::fixed_size_binary(len),
+                Self::Date32 => Ok(LogicalType::Date32),
+                Self::Time64Nanosecond => Ok(LogicalType::Time64Nanosecond),
+                Self::TimestampMicrosecond => Ok(LogicalType::TimestampMicrosecond),
+                Self::TimestampNanosecond => Ok(LogicalType::TimestampNanosecond),
+                Self::Uuid => Ok(LogicalType::Uuid),
+                Self::List(elem) => LogicalType::list(elem.into_logical()?),
+            }
+        }
     }
 
     /// Serialize [`LogicalType`].
@@ -2178,66 +2253,18 @@ pub mod logical_type_serde {
         ty: &LogicalType,
         serializer: S,
     ) -> std::result::Result<S::Ok, S::Error> {
-        let dto = match *ty {
-            LogicalType::Boolean => LogicalTypeDto::Boolean,
-            LogicalType::Int8 => LogicalTypeDto::Int8,
-            LogicalType::Int16 => LogicalTypeDto::Int16,
-            LogicalType::Int32 => LogicalTypeDto::Int32,
-            LogicalType::Int64 => LogicalTypeDto::Int64,
-            LogicalType::UInt8 => LogicalTypeDto::UInt8,
-            LogicalType::Float32 => LogicalTypeDto::Float32,
-            LogicalType::Float64 => LogicalTypeDto::Float64,
-            LogicalType::Decimal { precision, scale } => {
-                LogicalTypeDto::Decimal { precision, scale }
-            }
-            LogicalType::Utf8 => LogicalTypeDto::Utf8,
-            LogicalType::LargeUtf8 => LogicalTypeDto::LargeUtf8,
-            LogicalType::Binary => LogicalTypeDto::Binary,
-            LogicalType::LargeBinary => LogicalTypeDto::LargeBinary,
-            LogicalType::FixedSizeBinary(len) => LogicalTypeDto::FixedSizeBinary(len),
-            LogicalType::Date32 => LogicalTypeDto::Date32,
-            LogicalType::Time64Nanosecond => LogicalTypeDto::Time64Nanosecond,
-            LogicalType::TimestampMicrosecond => LogicalTypeDto::TimestampMicrosecond,
-            LogicalType::TimestampNanosecond => LogicalTypeDto::TimestampNanosecond,
-            LogicalType::Uuid => LogicalTypeDto::Uuid,
-        };
-        dto.serialize(serializer)
+        LogicalTypeDto::from_logical(ty).serialize(serializer)
     }
 
     /// Deserialize and validate [`LogicalType`].
     ///
     /// # Errors
-    /// Returns a serde error if decimal or fixed-size binary parameters fail validation.
+    /// Returns a serde error if decimal, fixed-size binary, or list parameters fail validation.
     pub fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> std::result::Result<LogicalType, D::Error> {
         let dto = LogicalTypeDto::deserialize(deserializer)?;
-        let ty = match dto {
-            LogicalTypeDto::Boolean => LogicalType::Boolean,
-            LogicalTypeDto::Int8 => LogicalType::Int8,
-            LogicalTypeDto::Int16 => LogicalType::Int16,
-            LogicalTypeDto::Int32 => LogicalType::Int32,
-            LogicalTypeDto::Int64 => LogicalType::Int64,
-            LogicalTypeDto::UInt8 => LogicalType::UInt8,
-            LogicalTypeDto::Float32 => LogicalType::Float32,
-            LogicalTypeDto::Float64 => LogicalType::Float64,
-            LogicalTypeDto::Decimal { precision, scale } => {
-                LogicalType::decimal(precision, scale).map_err(serde::de::Error::custom)?
-            }
-            LogicalTypeDto::Utf8 => LogicalType::Utf8,
-            LogicalTypeDto::LargeUtf8 => LogicalType::LargeUtf8,
-            LogicalTypeDto::Binary => LogicalType::Binary,
-            LogicalTypeDto::LargeBinary => LogicalType::LargeBinary,
-            LogicalTypeDto::FixedSizeBinary(len) => {
-                LogicalType::fixed_size_binary(len).map_err(serde::de::Error::custom)?
-            }
-            LogicalTypeDto::Date32 => LogicalType::Date32,
-            LogicalTypeDto::Time64Nanosecond => LogicalType::Time64Nanosecond,
-            LogicalTypeDto::TimestampMicrosecond => LogicalType::TimestampMicrosecond,
-            LogicalTypeDto::TimestampNanosecond => LogicalType::TimestampNanosecond,
-            LogicalTypeDto::Uuid => LogicalType::Uuid,
-        };
-        Ok(ty)
+        dto.into_logical().map_err(serde::de::Error::custom)
     }
 }
 

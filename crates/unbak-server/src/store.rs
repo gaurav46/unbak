@@ -4386,6 +4386,29 @@ pub(crate) fn is_lower_env_action_forbidden_with_params(
             return !unbak_policy::is_lower_env_geo_allowed(min_cell_count);
         }
     }
+    if action == ColumnAction::ArrayMap {
+        let on_err = params
+            .and_then(|p| p.on_element_error)
+            .unwrap_or(unbak_policy::ParseErrorFallback::Null);
+        let fallback_forbidden = match label {
+            ClassificationLabel::PhiDirect => on_err == unbak_policy::ParseErrorFallback::Keep,
+            ClassificationLabel::Secret | ClassificationLabel::FreeTextPossiblePhi => matches!(
+                on_err,
+                unbak_policy::ParseErrorFallback::Keep | unbak_policy::ParseErrorFallback::Redact
+            ),
+            _ => false,
+        };
+        if fallback_forbidden {
+            return true;
+        }
+        if let Some(elem) = params.and_then(|p| p.element_rule.as_deref()) {
+            return is_lower_env_action_forbidden_with_params(
+                label,
+                elem.action,
+                elem.transform_params.as_deref(),
+            );
+        }
+    }
     false
 }
 
@@ -4873,6 +4896,11 @@ pub(crate) fn validate_policy_definition_with_lookup(
             } else if col.action == ColumnAction::Template {
                 return Err(ServerError::Validation(format!(
                     "column `{table_key}.{}` action `template` requires `transform_params.template`",
+                    col.column
+                )));
+            } else if col.action == ColumnAction::ArrayMap {
+                return Err(ServerError::Validation(format!(
+                    "column `{table_key}.{}` action `array_map` requires `transform_params.element_rule`",
                     col.column
                 )));
             } else if col.action == ColumnAction::Algebraic {
@@ -5583,6 +5611,7 @@ pub fn validate_transform_params(
         Continuous,
         EventTimestamps,
         Geo,
+        ArrayMap,
     }
 
     let allowed_group = match action {
@@ -5613,6 +5642,7 @@ pub fn validate_transform_params(
         ColumnAction::Continuous => Some(ParamGroup::Continuous),
         ColumnAction::EventTimestamps => Some(ParamGroup::EventTimestamps),
         ColumnAction::Geo => Some(ParamGroup::Geo),
+        ColumnAction::ArrayMap => Some(ParamGroup::ArrayMap),
     };
 
     let link_group_disallowed = params.link_group.is_some()
@@ -5634,7 +5664,7 @@ pub fn validate_transform_params(
         (false, false, true) => Some("email_domain"),
         (false, false, false) => None,
     };
-    let set_groups: [(ParamGroup, Option<&'static str>); 23] = [
+    let set_groups: [(ParamGroup, Option<&'static str>); 24] = [
         (
             ParamGroup::Redact,
             (params.mask_char.is_some() || params.keep_last.is_some())
@@ -5768,6 +5798,13 @@ pub fn validate_transform_params(
             ParamGroup::RandomTimestamp,
             (params.start_timestamp.is_some() || params.end_timestamp.is_some())
                 .then_some("start_timestamp/end_timestamp"),
+        ),
+        (
+            ParamGroup::ArrayMap,
+            (params.element_rule.is_some()
+                || params.preserve_null_elements.is_some()
+                || params.on_element_error.is_some())
+            .then_some("element_rule/preserve_null_elements/on_element_error"),
         ),
     ];
 
@@ -6071,6 +6108,107 @@ pub fn validate_transform_params(
                 "{target_desc} `geo` `min_cell_count` must be between 1 and {} (got {min_count})",
                 unbak_policy::MAX_GEO_MIN_CELL_COUNT
             )));
+        }
+    }
+
+    if action == ColumnAction::ArrayMap {
+        let Some(elem) = params.element_rule.as_deref() else {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `array_map` requires `element_rule`"
+            )));
+        };
+        if elem.action == ColumnAction::ArrayMap {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} cannot nest `array_map` inside `array_map`"
+            )));
+        }
+        if matches!(
+            elem.action,
+            ColumnAction::Drop
+                | ColumnAction::Categorical
+                | ColumnAction::Continuous
+                | ColumnAction::Template
+                | ColumnAction::Algebraic
+                | ColumnAction::CrossTableSum
+                | ColumnAction::EventTimestamps
+                | ColumnAction::Geo
+                | ColumnAction::SequentialInteger
+        ) {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `{}` is not supported as `element_rule` inside `array_map`",
+                elem.action.as_str()
+            )));
+        }
+        let elem_desc = format!("{target_desc} element_rule");
+        if elem
+            .key_name
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty())
+            && !action_supports_key_name_with_params(elem.action, elem.transform_params.as_deref())
+        {
+            return Err(ServerError::Validation(format!(
+                "{elem_desc} action `{}` does not accept `key_name`",
+                elem.action.as_str()
+            )));
+        }
+        if let Some(elem_params) = elem.transform_params.as_deref() {
+            validate_transform_params(
+                elem.action,
+                elem_params,
+                environment,
+                effective_label,
+                &elem_desc,
+            )?;
+        } else if matches!(
+            elem.action,
+            ColumnAction::JsonMask
+                | ColumnAction::XmlMask
+                | ColumnAction::HtmlMask
+                | ColumnAction::CsvMask
+                | ColumnAction::RegexMask
+                | ColumnAction::FindAndReplace
+                | ColumnAction::CustomCategorical
+                | ColumnAction::RandomNumber
+                | ColumnAction::RandomTimestamp
+        ) {
+            return Err(ServerError::Validation(format!(
+                "{elem_desc} action `{}` requires `transform_params`",
+                elem.action.as_str()
+            )));
+        }
+        if environment == Some(PolicyEnvironment::LowerEnv)
+            && let Some(label) = effective_label
+        {
+            let on_err = params
+                .on_element_error
+                .unwrap_or(unbak_policy::ParseErrorFallback::Null);
+            let fallback_forbidden = match label {
+                ClassificationLabel::PhiDirect => on_err == unbak_policy::ParseErrorFallback::Keep,
+                ClassificationLabel::Secret | ClassificationLabel::FreeTextPossiblePhi => matches!(
+                    on_err,
+                    unbak_policy::ParseErrorFallback::Keep
+                        | unbak_policy::ParseErrorFallback::Redact
+                ),
+                _ => false,
+            };
+            if fallback_forbidden {
+                return Err(ServerError::Validation(format!(
+                    "lower-env policy forbids `on_element_error: {}` in `array_map` on {} {target_desc}",
+                    on_err.as_str(),
+                    label.as_str()
+                )));
+            }
+            if is_lower_env_action_forbidden_with_params(
+                label,
+                elem.action,
+                elem.transform_params.as_deref(),
+            ) {
+                return Err(ServerError::Validation(format!(
+                    "lower-env policy forbids `{}` element_rule in `array_map` on {} {target_desc}",
+                    elem.action.as_str(),
+                    label.as_str()
+                )));
+            }
         }
     }
 
@@ -6586,6 +6724,7 @@ const fn semi_structured_leaf_action(
         ColumnAction::Continuous => SemiStructuredLeafAction::Continuous,
         ColumnAction::EventTimestamps => SemiStructuredLeafAction::EventTimestamps,
         ColumnAction::Geo => SemiStructuredLeafAction::Geo,
+        ColumnAction::ArrayMap => SemiStructuredLeafAction::ArrayMap,
     }
 }
 
@@ -6692,6 +6831,15 @@ fn map_semi_structured_validation_error(
         } => {
             format!(
                 "{target_desc} path_rules[{index}] cannot use `template` inside `{}`",
+                outer_format.rule_label()
+            )
+        }
+        SemiStructuredValidationError::NestedArrayMapForbidden {
+            outer_format,
+            index,
+        } => {
+            format!(
+                "{target_desc} path_rules[{index}] cannot use `array_map` inside `{}`",
                 outer_format.rule_label()
             )
         }
@@ -9304,6 +9452,14 @@ pub fn transform_params_has_partition_by(params: &TransformParams) -> bool {
     {
         return true;
     }
+    if params
+        .element_rule
+        .as_deref()
+        .and_then(|rule| rule.transform_params.as_deref())
+        .is_some_and(transform_params_has_partition_by)
+    {
+        return true;
+    }
     params.regex_rules.as_ref().is_some_and(|rules| {
         rules.iter().any(|rule| {
             rule.groups.iter().any(|group| {
@@ -9341,6 +9497,10 @@ pub fn strip_consistent_with_from_params(
     if let Some(def) = cleaned.default_rule.as_mut() {
         def.transform_params =
             strip_consistent_with_from_params(def.transform_params.as_deref()).map(Box::new);
+    }
+    if let Some(elem) = cleaned.element_rule.as_mut() {
+        elem.transform_params =
+            strip_consistent_with_from_params(elem.transform_params.as_deref()).map(Box::new);
     }
     if let Some(rules) = cleaned.regex_rules.as_mut() {
         for rule in rules {
@@ -9497,6 +9657,11 @@ pub fn validate_custom_transform_preset(
     } else if action == ColumnAction::RandomTimestamp {
         return Err(ServerError::Validation(
             "transform preset action `random_timestamp` requires `transform_params.start_timestamp` and `transform_params.end_timestamp` with start_timestamp < end_timestamp".to_owned(),
+        ));
+    } else if action == ColumnAction::ArrayMap {
+        return Err(ServerError::Validation(
+            "transform preset action `array_map` requires `transform_params.element_rule`"
+                .to_owned(),
         ));
     } else if action == ColumnAction::Template {
         return Err(ServerError::Validation(
@@ -12447,6 +12612,9 @@ mod tests {
             min_cell_count: None,
             start_timestamp: None,
             end_timestamp: None,
+            element_rule: None,
+            preserve_null_elements: None,
+            on_element_error: None,
         };
 
         // For JsonMask, peel off each preceding disallowed group in exact precedence order.
@@ -14291,5 +14459,111 @@ mod tests {
             BUILTIN_PRESET_FAKE_UNIQUE_EMAIL_ID
         ));
         assert!(is_builtin_transform_preset_name("Synthetic Unique Email"));
+    }
+
+    #[test]
+    fn array_map_validation_rejects_nested_out_of_scope_and_enforces_lower_env() {
+        use crate::models::ArrayElementRuleParam;
+        // Valid array_map with character_scramble
+        let valid = TransformParams {
+            element_rule: Some(Box::new(ArrayElementRuleParam {
+                action: ColumnAction::CharacterScramble,
+                key_name: None,
+                transform_params: Some(Box::new(TransformParams {
+                    preserve_case: Some(true),
+                    consistent: Some(true),
+                    ..Default::default()
+                })),
+            })),
+            preserve_null_elements: Some(true),
+            on_element_error: Some(unbak_policy::ParseErrorFallback::Null),
+            ..Default::default()
+        };
+        assert!(
+            validate_transform_params(
+                ColumnAction::ArrayMap,
+                &valid,
+                Some(PolicyEnvironment::LowerEnv),
+                Some(ClassificationLabel::PhiDirect),
+                "column `public.patients.contact_tags`",
+            )
+            .is_ok()
+        );
+
+        // Nested array_map must be rejected
+        let nested = TransformParams {
+            element_rule: Some(Box::new(ArrayElementRuleParam {
+                action: ColumnAction::ArrayMap,
+                key_name: None,
+                transform_params: Some(Box::new(valid.clone())),
+            })),
+            ..Default::default()
+        };
+        assert!(
+            validate_transform_params(
+                ColumnAction::ArrayMap,
+                &nested,
+                None,
+                None,
+                "column `public.patients.contact_tags`",
+            )
+            .is_err()
+        );
+
+        // Out-of-scope inner generator (geo) must be rejected
+        let out_of_scope = TransformParams {
+            element_rule: Some(Box::new(ArrayElementRuleParam {
+                action: ColumnAction::Geo,
+                key_name: None,
+                transform_params: None,
+            })),
+            ..Default::default()
+        };
+        assert!(
+            validate_transform_params(
+                ColumnAction::ArrayMap,
+                &out_of_scope,
+                None,
+                None,
+                "column `public.patients.contact_tags`",
+            )
+            .is_err()
+        );
+
+        // Lower-env forbids on_element_error: keep on phi.direct
+        let keep_on_err = TransformParams {
+            on_element_error: Some(unbak_policy::ParseErrorFallback::Keep),
+            ..valid.clone()
+        };
+        assert!(
+            validate_transform_params(
+                ColumnAction::ArrayMap,
+                &keep_on_err,
+                Some(PolicyEnvironment::LowerEnv),
+                Some(ClassificationLabel::PhiDirect),
+                "column `public.patients.contact_tags`",
+            )
+            .is_err()
+        );
+
+        // Lower-env forbids keep element_rule on phi.direct
+        let keep_elem = TransformParams {
+            element_rule: Some(Box::new(ArrayElementRuleParam {
+                action: ColumnAction::Keep,
+                key_name: None,
+                transform_params: None,
+            })),
+            ..Default::default()
+        };
+        assert!(
+            validate_transform_params(
+                ColumnAction::ArrayMap,
+                &keep_elem,
+                Some(PolicyEnvironment::LowerEnv),
+                Some(ClassificationLabel::PhiDirect),
+                "column `public.patients.contact_tags`",
+            )
+            .is_err()
+        );
     }
 }

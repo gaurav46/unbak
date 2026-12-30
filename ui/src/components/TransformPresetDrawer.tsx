@@ -56,6 +56,7 @@ import type {
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
 import { ActionGuardrailField } from './ActionGuardrailField';
+import { ArrayMapEditorSection, ArrayMapPreviewList } from './ArrayMapEditorSection';
 import { diffPathRules } from '../lib/policyDiff';
 import {
   formatLowerEnvBlockedHint,
@@ -1594,6 +1595,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     effectiveRule.action === 'xml_mask' ||
     effectiveRule.action === 'html_mask';
   const isRegexMask = effectiveRule.action === 'regex_mask';
+  const isArrayMap = effectiveRule.action === 'array_map';
   const activeConsistentWith = actionSupportsConsistentWith(effectiveRule.action, params)
     ? getConsistentWithFromParams(params)
     : null;
@@ -2359,6 +2361,11 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                       </div>
                     );
                   })()
+                ) : isArrayMap ? (
+                  <ArrayMapPreviewList
+                    samples={previewColumnResult.samples}
+                    warnings={previewColumnResult.warnings}
+                  />
                 ) : (
                   <div className="space-y-1.5">
                     {previewColumnResult.samples.slice(0, 3).map((pair, idx) => (
@@ -3087,99 +3094,118 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
           onSelectJoin={handleNumericSelectJoin}
         />
       )}
-      {!isSemiStructured && !isRegexMask && !isTemplateAction && !isNumericAction && (
-        <LeafTransformParamsEditor
-          action={effectiveRule.action}
+      {isArrayMap && (
+        <ArrayMapEditorSection
           params={params}
           editable={editable}
+          environment={environment}
+          classification={effectiveRule.classification}
           maxKeepLast={maxKeepLast}
           isLowerEnvPhiDirect={isLowerEnvPhiDirect}
-          environment={environment}
           draftSourceKey={draftSourceKey}
+          availableKeys={tokenizationKeys}
           onChange={updateParams}
-          onContinuousDraftErrorChange={setContinuousDraftError}
-          flushRef={flushTopLevelDraftsRef}
-          tableColumns={availableTableColumns}
-          currentColumnName={effectiveRule.column}
-          partitionSummary={
-            (docked ? dockedPreviewColumnResult : previewColumnResult)?.partition_summary ?? null
-          }
-          dpSummary={(docked ? dockedPreviewColumnResult : previewColumnResult)?.dp_summary ?? null}
-          continuousSummary={
-            (docked ? dockedPreviewColumnResult : previewColumnResult)?.continuous_summary ?? null
-          }
-          extraContinuousContent={
-            <LinkGroupField
-              id={linkGroupInputId}
-              datalistId={linkGroupDatalistId}
-              action="continuous"
-              value={linkGroupInputValue}
-              activeLinkGroup={activeLinkGroup}
-              existingLinkGroups={existingLinkGroups}
-              error={linkGroupError}
-              disabled={!editable}
-              siblings={siblingLinkedColumns}
-              tableLabel={`${tableRule.schema_name}.${tableRule.table_name}`}
-              onChange={(raw) => {
-                const trimmed = raw.trim();
-                if (!trimmed) {
-                  clearInvalidLinkGroupDraft();
-                  updateParams({ ...params, link_group: undefined });
-                  return;
-                }
-                if (validateLinkGroupName(trimmed) === null) {
-                  clearInvalidLinkGroupDraft();
-                  updateParams({ ...params, link_group: trimmed });
-                } else {
-                  setInvalidLinkGroupDraft({
-                    source: draftSourceKey,
-                    value: raw,
-                  });
-                }
-              }}
-              onClear={() => {
-                clearInvalidLinkGroupDraft();
-                updateParams({ ...params, link_group: undefined });
-              }}
-            />
-          }
-          extraFakeContent={
-            <LinkGroupField
-              id={linkGroupInputId}
-              datalistId={linkGroupDatalistId}
-              action="fake"
-              value={linkGroupInputValue}
-              activeLinkGroup={activeLinkGroup}
-              existingLinkGroups={existingLinkGroups}
-              error={linkGroupError}
-              disabled={!editable}
-              siblings={siblingLinkedColumns}
-              tableLabel={`${tableRule.schema_name}.${tableRule.table_name}`}
-              onChange={(raw) => {
-                const trimmed = raw.trim();
-                if (!trimmed) {
-                  clearInvalidLinkGroupDraft();
-                  updateParams({ ...params, link_group: undefined });
-                  return;
-                }
-                if (validateLinkGroupName(trimmed) === null) {
-                  clearInvalidLinkGroupDraft();
-                  updateParams({ ...params, link_group: trimmed });
-                } else {
-                  setInvalidLinkGroupDraft({
-                    source: draftSourceKey,
-                    value: raw,
-                  });
-                }
-              }}
-              onClear={() => {
-                clearInvalidLinkGroupDraft();
-                updateParams({ ...params, link_group: undefined });
-              }}
-            />
-          }
         />
       )}
+      {!isSemiStructured &&
+        !isRegexMask &&
+        !isTemplateAction &&
+        !isNumericAction &&
+        !isArrayMap && (
+          <LeafTransformParamsEditor
+            action={effectiveRule.action}
+            params={params}
+            editable={editable}
+            maxKeepLast={maxKeepLast}
+            isLowerEnvPhiDirect={isLowerEnvPhiDirect}
+            environment={environment}
+            draftSourceKey={draftSourceKey}
+            onChange={updateParams}
+            onContinuousDraftErrorChange={setContinuousDraftError}
+            flushRef={flushTopLevelDraftsRef}
+            tableColumns={availableTableColumns}
+            currentColumnName={effectiveRule.column}
+            partitionSummary={
+              (docked ? dockedPreviewColumnResult : previewColumnResult)?.partition_summary ?? null
+            }
+            dpSummary={
+              (docked ? dockedPreviewColumnResult : previewColumnResult)?.dp_summary ?? null
+            }
+            continuousSummary={
+              (docked ? dockedPreviewColumnResult : previewColumnResult)?.continuous_summary ?? null
+            }
+            extraContinuousContent={
+              <LinkGroupField
+                id={linkGroupInputId}
+                datalistId={linkGroupDatalistId}
+                action="continuous"
+                value={linkGroupInputValue}
+                activeLinkGroup={activeLinkGroup}
+                existingLinkGroups={existingLinkGroups}
+                error={linkGroupError}
+                disabled={!editable}
+                siblings={siblingLinkedColumns}
+                tableLabel={`${tableRule.schema_name}.${tableRule.table_name}`}
+                onChange={(raw) => {
+                  const trimmed = raw.trim();
+                  if (!trimmed) {
+                    clearInvalidLinkGroupDraft();
+                    updateParams({ ...params, link_group: undefined });
+                    return;
+                  }
+                  if (validateLinkGroupName(trimmed) === null) {
+                    clearInvalidLinkGroupDraft();
+                    updateParams({ ...params, link_group: trimmed });
+                  } else {
+                    setInvalidLinkGroupDraft({
+                      source: draftSourceKey,
+                      value: raw,
+                    });
+                  }
+                }}
+                onClear={() => {
+                  clearInvalidLinkGroupDraft();
+                  updateParams({ ...params, link_group: undefined });
+                }}
+              />
+            }
+            extraFakeContent={
+              <LinkGroupField
+                id={linkGroupInputId}
+                datalistId={linkGroupDatalistId}
+                action="fake"
+                value={linkGroupInputValue}
+                activeLinkGroup={activeLinkGroup}
+                existingLinkGroups={existingLinkGroups}
+                error={linkGroupError}
+                disabled={!editable}
+                siblings={siblingLinkedColumns}
+                tableLabel={`${tableRule.schema_name}.${tableRule.table_name}`}
+                onChange={(raw) => {
+                  const trimmed = raw.trim();
+                  if (!trimmed) {
+                    clearInvalidLinkGroupDraft();
+                    updateParams({ ...params, link_group: undefined });
+                    return;
+                  }
+                  if (validateLinkGroupName(trimmed) === null) {
+                    clearInvalidLinkGroupDraft();
+                    updateParams({ ...params, link_group: trimmed });
+                  } else {
+                    setInvalidLinkGroupDraft({
+                      source: draftSourceKey,
+                      value: raw,
+                    });
+                  }
+                }}
+                onClear={() => {
+                  clearInvalidLinkGroupDraft();
+                  updateParams({ ...params, link_group: undefined });
+                }}
+              />
+            }
+          />
+        )}
 
       {isSemiStructured && (
         <div data-testid="semi-structured-path-rules" className="space-y-4">

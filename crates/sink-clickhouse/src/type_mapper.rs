@@ -66,7 +66,7 @@ impl ClickHouseTypeMapper {
     /// non-positive `FixedSizeBinary` width).
     pub fn base_type_ddl(&self, logical: &LogicalType) -> std::result::Result<String, TypeError> {
         logical.validate()?;
-        Ok(match *logical {
+        Ok(match logical {
             LogicalType::Boolean => "Bool".to_owned(),
             LogicalType::Int8 => "Int8".to_owned(),
             LogicalType::Int16 => "Int16".to_owned(),
@@ -88,6 +88,17 @@ impl ClickHouseTypeMapper {
             LogicalType::TimestampMicrosecond => "DateTime64(6, 'UTC')".to_owned(),
             LogicalType::TimestampNanosecond => "DateTime64(9, 'UTC')".to_owned(),
             LogicalType::Uuid => "UUID".to_owned(),
+            LogicalType::List(elem) => {
+                if matches!(elem.as_ref(), LogicalType::List(_)) {
+                    return Err(TypeError::UnsupportedSinkType {
+                        sink_kind: self.kind(),
+                        logical_type: logical.to_string(),
+                        reason: "nested arrays are not supported; only 1D arrays are supported",
+                    });
+                }
+                let elem_ddl = self.base_type_ddl(elem)?;
+                format!("Array(Nullable({elem_ddl}))")
+            }
         })
     }
 }
@@ -103,7 +114,8 @@ impl TypeMapper for ClickHouseTypeMapper {
         nullable: bool,
     ) -> std::result::Result<String, TypeError> {
         let base = self.base_type_ddl(logical)?;
-        if nullable {
+        // ClickHouse forbids wrapping `Array(...)` in `Nullable(...)`.
+        if nullable && !matches!(logical, LogicalType::List(_)) {
             Ok(format!("Nullable({base})"))
         } else {
             Ok(base)
@@ -644,5 +656,36 @@ mod tests {
                 "mode {mode:?} ddl should preserve _version: {ddl}"
             );
         }
+    }
+
+    #[test]
+    fn maps_list_logical_types_to_clickhouse_array_without_outer_nullable() {
+        let mapper = ClickHouseTypeMapper;
+        let text_list = LogicalType::list(LogicalType::Utf8).expect("list utf8");
+        let int_list = LogicalType::list(LogicalType::Int32).expect("list int32");
+        let uuid_list = LogicalType::list(LogicalType::Uuid).expect("list uuid");
+
+        assert_eq!(
+            mapper.to_sink_ddl(&text_list, false).expect("non-null"),
+            "Array(Nullable(String))"
+        );
+        assert_eq!(
+            mapper.to_sink_ddl(&text_list, true).expect("nullable"),
+            "Array(Nullable(String))"
+        );
+        assert_eq!(
+            mapper.to_sink_ddl(&int_list, true).expect("int list"),
+            "Array(Nullable(Int32))"
+        );
+        assert_eq!(
+            mapper.to_sink_ddl(&uuid_list, true).expect("uuid list"),
+            "Array(Nullable(UUID))"
+        );
+
+        let nested = LogicalType::List(Box::new(text_list));
+        assert!(matches!(
+            mapper.to_sink_ddl(&nested, false),
+            Err(TypeError::UnsupportedSinkType { .. })
+        ));
     }
 }

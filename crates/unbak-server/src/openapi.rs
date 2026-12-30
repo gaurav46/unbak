@@ -4674,7 +4674,7 @@ fn build_schemas() -> Value {
     );
     add(
         "ColumnAction",
-        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "html_mask", "csv_mask", "character_scramble", "regex_mask", "find_and_replace", "noise", "constant", "categorical", "custom_categorical", "sequential_integer", "random_number", "random_timestamp", "template", "algebraic", "cross_table_sum", "continuous", "event_timestamps", "geo"] }),
+        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "html_mask", "csv_mask", "character_scramble", "regex_mask", "find_and_replace", "noise", "constant", "categorical", "custom_categorical", "sequential_integer", "random_number", "random_timestamp", "template", "algebraic", "cross_table_sum", "continuous", "event_timestamps", "geo", "array_map"] }),
     );
     add(
         "GeoRole",
@@ -4714,6 +4714,19 @@ fn build_schemas() -> Value {
             "additionalProperties": false,
             "properties": {
                 "index": { "type": "integer", "minimum": 0, "maximum": 1023 },
+                "action": ref_schema("ColumnAction"),
+                "key_name": { "type": ["string", "null"] },
+                "transform_params": { "oneOf": [ref_schema("TransformParams"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "ArrayElementRuleParam",
+        json!({
+            "type": "object",
+            "required": ["action"],
+            "additionalProperties": false,
+            "properties": {
                 "action": ref_schema("ColumnAction"),
                 "key_name": { "type": ["string", "null"] },
                 "transform_params": { "oneOf": [ref_schema("TransformParams"), { "type": "null" }] }
@@ -5119,6 +5132,18 @@ fn build_schemas() -> Value {
         props.insert(
             "min_partition_size".to_owned(),
             json!({ "type": ["integer", "null"], "minimum": 2, "maximum": 10000 }),
+        );
+        props.insert(
+            "element_rule".to_owned(),
+            json!({ "oneOf": [ref_schema("ArrayElementRuleParam"), { "type": "null" }] }),
+        );
+        props.insert(
+            "preserve_null_elements".to_owned(),
+            json!({ "type": ["boolean", "null"] }),
+        );
+        props.insert(
+            "on_element_error".to_owned(),
+            json!({ "anyOf": [ref_schema("ParseErrorFallback"), { "type": "null" }] }),
         );
     }
     add("TransformParams", transform_params_schema);

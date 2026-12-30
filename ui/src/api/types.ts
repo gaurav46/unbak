@@ -107,6 +107,7 @@ export type GeoRole = Schemas['GeoRole'];
 export type ParseErrorFallback = Schemas['ParseErrorFallback'];
 export type NoMatchFallback = Schemas['NoMatchFallback'];
 export type PathRuleParam = Schemas['PathRuleParam'];
+export type ArrayElementRuleParam = Schemas['ArrayElementRuleParam'];
 export type CsvIndexRuleParam = Schemas['CsvIndexRuleParam'];
 export type CsvDefaultRuleParam = Schemas['CsvDefaultRuleParam'];
 export type RegexCaptureGroupParam = Schemas['RegexCaptureGroupParam'];

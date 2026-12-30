@@ -16281,6 +16281,49 @@ function mockTransformSamples(
         const delta = (gridKm / 111.32) * (u - 0.5);
         return { input, output: (base + delta).toFixed(6) };
       }
+      case 'array_map': {
+        const elemRule = params?.element_rule;
+        if (!elemRule) return { input, output: null };
+        const preserveNulls = params?.preserve_null_elements !== false;
+        const innerType = lt.startsWith('list<') && lt.endsWith('>') ? lt.slice(5, -1) : 'utf8';
+        try {
+          const parsed: unknown = JSON.parse(input);
+          if (!Array.isArray(parsed)) return { input, output: null };
+          const out = parsed.map((el) => {
+            if (el === null) {
+              if (preserveNulls || elemRule.action !== 'constant') return null;
+              const res = mockTransformSamples(
+                policyId,
+                tableRef,
+                column,
+                elemRule.action,
+                innerType,
+                entityType,
+                elemRule.key_name ?? keyName,
+                [''],
+                elemRule.transform_params ?? null,
+              );
+              return res[0]?.output ?? null;
+            }
+            const strVal = typeof el === 'string' ? el : JSON.stringify(el);
+            const res = mockTransformSamples(
+              policyId,
+              tableRef,
+              column,
+              elemRule.action,
+              innerType,
+              entityType,
+              elemRule.key_name ?? keyName,
+              [strVal],
+              elemRule.transform_params ?? null,
+            );
+            return res[0]?.output ?? null;
+          });
+          return { input, output: JSON.stringify(out) };
+        } catch {
+          return { input, output: null };
+        }
+      }
       case 'custom_categorical': {
         const entries = params?.values ?? [];
         if (entries.length === 0) return { input, output: null };

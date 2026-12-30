@@ -34,8 +34,9 @@ use arrow_array::{
     LargeStringArray, StringArray, Time64NanosecondArray, TimestampMicrosecondArray,
     TimestampNanosecondArray, UInt8Array,
 };
-use arrow_array::{ArrayRef, RecordBatch};
-use arrow_schema::SchemaRef;
+use arrow_array::{ArrayRef, ListArray, RecordBatch};
+use arrow_buffer::{NullBufferBuilder, OffsetBuffer, ScalarBuffer};
+use arrow_schema::{FieldRef, SchemaRef};
 use tokio_util::sync::CancellationToken;
 #[cfg(test)]
 use unbak_core::INITIAL_VARLEN_BYTES_PER_ROW;
@@ -1580,6 +1581,12 @@ enum ColumnBuilder {
     Time64Nanosecond(Time64NanosecondBuilder),
     TimestampMicrosecond(TimestampMicrosecondBuilder),
     TimestampNanosecond(TimestampNanosecondBuilder),
+    List {
+        item_field: FieldRef,
+        offsets: Vec<i32>,
+        nulls: NullBufferBuilder,
+        child: Box<ColumnSlot>,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1628,6 +1635,11 @@ impl ColumnSlot {
             ColumnBuilder::Time64Nanosecond(b) => b.append_null(),
             ColumnBuilder::TimestampMicrosecond(b) => b.append_null(),
             ColumnBuilder::TimestampNanosecond(b) => b.append_null(),
+            ColumnBuilder::List { offsets, nulls, .. } => {
+                let last = *offsets.last().unwrap_or(&0);
+                offsets.push(last);
+                nulls.append_null();
+            }
         }
         Ok(())
     }
@@ -1803,6 +1815,108 @@ impl ColumnSlot {
                     })?;
                 b.append_value(unix_nanos);
             }
+            ColumnBuilder::List {
+                offsets,
+                nulls,
+                child,
+                ..
+            } => {
+                let header = payload.get(0..12).ok_or_else(|| {
+                    make_err(format!(
+                        "PostgreSQL binary array shorter than 12-byte header ({} bytes)",
+                        payload.len()
+                    ))
+                })?;
+                let ndim = i32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+                let hasnull = i32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+                if hasnull != 0 && hasnull != 1 {
+                    return Err(make_err(format!(
+                        "invalid PostgreSQL binary array hasnull flag: {hasnull}"
+                    )));
+                }
+                let prev_offset = *offsets.last().unwrap_or(&0);
+                if ndim == 0 {
+                    if payload.len() != 12 {
+                        return Err(make_err(format!(
+                            "empty PostgreSQL binary array (ndim=0) has unexpected trailing bytes ({} bytes)",
+                            payload.len()
+                        )));
+                    }
+                    offsets.push(prev_offset);
+                    nulls.append_non_null();
+                } else if ndim == 1 {
+                    let dim_hdr = payload.get(12..20).ok_or_else(|| {
+                        make_err(format!(
+                            "1D PostgreSQL binary array shorter than 20-byte header ({} bytes)",
+                            payload.len()
+                        ))
+                    })?;
+                    let dim = i32::from_be_bytes([dim_hdr[0], dim_hdr[1], dim_hdr[2], dim_hdr[3]]);
+                    let dim_usize = usize::try_from(dim).map_err(|_| {
+                        make_err(format!(
+                            "negative PostgreSQL binary array dimension length: {dim}"
+                        ))
+                    })?;
+                    let next_offset = prev_offset.checked_add(dim).ok_or_else(|| {
+                        make_err(
+                            "PostgreSQL binary array element count overflowed Arrow i32 offsets"
+                                .to_owned(),
+                        )
+                    })?;
+                    let mut cursor = 20usize;
+                    for _ in 0..dim_usize {
+                        let len_end = cursor.checked_add(4).ok_or_else(|| {
+                            make_err("PostgreSQL binary array cursor overflow".to_owned())
+                        })?;
+                        let len_bytes = payload.get(cursor..len_end).ok_or_else(|| {
+                            make_err("truncated PostgreSQL binary array element length".to_owned())
+                        })?;
+                        let elem_len = i32::from_be_bytes([
+                            len_bytes[0],
+                            len_bytes[1],
+                            len_bytes[2],
+                            len_bytes[3],
+                        ]);
+                        cursor = len_end;
+                        let elem_offset = offset.saturating_add(cursor);
+                        if elem_len == -1 {
+                            child.append_null(col_idx, row_index, elem_offset)?;
+                        } else if elem_len >= 0 {
+                            let elem_len_usize = usize::try_from(elem_len).map_err(|_| {
+                                make_err("invalid negative array element length".to_owned())
+                            })?;
+                            let elem_end = cursor.checked_add(elem_len_usize).ok_or_else(|| {
+                                make_err("PostgreSQL binary array element end overflow".to_owned())
+                            })?;
+                            let elem_payload = payload.get(cursor..elem_end).ok_or_else(|| {
+                                make_err(
+                                    "truncated PostgreSQL binary array element payload".to_owned(),
+                                )
+                            })?;
+                            child.append_value(col_idx, elem_payload, row_index, elem_offset)?;
+                            cursor = elem_end;
+                        } else {
+                            return Err(make_err(format!(
+                                "invalid negative PostgreSQL binary array element length: {elem_len}"
+                            )));
+                        }
+                    }
+                    if cursor != payload.len() {
+                        return Err(make_err(format!(
+                            "trailing bytes after PostgreSQL binary array elements ({} vs {})",
+                            cursor,
+                            payload.len()
+                        )));
+                    }
+                    self.data_bytes = self.data_bytes.saturating_add(payload.len());
+                    offsets.push(next_offset);
+                    nulls.append_non_null();
+                } else {
+                    return Err(make_err(format!(
+                        "multidimensional PostgreSQL arrays (ndim={ndim}) are not supported; only 1D arrays are supported"
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -1920,38 +2034,7 @@ impl ColumnBuilders {
         let prev_rows = self.row_count;
         let mut arrays: Vec<ArrayRef> = Vec::with_capacity(self.slots.len());
         for slot in &mut self.slots {
-            let array: ArrayRef = match &mut slot.builder {
-                ColumnBuilder::Boolean(b) => Arc::new(b.finish()),
-                ColumnBuilder::Int8(b) => Arc::new(b.finish()),
-                ColumnBuilder::Int16(b) => Arc::new(b.finish()),
-                ColumnBuilder::Int32(b) => Arc::new(b.finish()),
-                ColumnBuilder::Int64(b) => Arc::new(b.finish()),
-                ColumnBuilder::UInt8(b) => Arc::new(b.finish()),
-                ColumnBuilder::Float32(b) => Arc::new(b.finish()),
-                ColumnBuilder::Float64(b) => Arc::new(b.finish()),
-                ColumnBuilder::Decimal128 {
-                    builder: b,
-                    precision,
-                    scale,
-                    ..
-                } => {
-                    let arr = b
-                        .finish()
-                        .with_precision_and_scale(*precision, *scale)
-                        .map_err(|e| PgSourceError::Core(CoreError::arrow("decimal128", &e)))?;
-                    Arc::new(arr)
-                }
-                ColumnBuilder::Utf8(b) => Arc::new(b.finish()),
-                ColumnBuilder::LargeUtf8(b) => Arc::new(b.finish()),
-                ColumnBuilder::Binary(b) => Arc::new(b.finish()),
-                ColumnBuilder::LargeBinary(b) => Arc::new(b.finish()),
-                ColumnBuilder::FixedSizeBinary { builder: b, .. } => Arc::new(b.finish()),
-                ColumnBuilder::Date32(b) => Arc::new(b.finish()),
-                ColumnBuilder::Time64Nanosecond(b) => Arc::new(b.finish()),
-                ColumnBuilder::TimestampMicrosecond(b) => Arc::new(b.finish()),
-                ColumnBuilder::TimestampNanosecond(b) => Arc::new(b.finish()),
-            };
-            arrays.push(array);
+            arrays.push(finish_column_builder(&mut slot.builder)?);
         }
 
         self.row_count = 0;
@@ -2028,6 +2111,17 @@ impl ColumnBuilders {
                 ColumnBuilder::TimestampNanosecond(b) => {
                     let _ = b.finish();
                 }
+                ColumnBuilder::List {
+                    offsets,
+                    nulls,
+                    child,
+                    ..
+                } => {
+                    offsets.clear();
+                    offsets.push(0);
+                    let _ = nulls.finish();
+                    let _ = finish_column_builder(&mut child.builder);
+                }
             }
             slot.data_bytes = 0;
         }
@@ -2081,13 +2175,14 @@ impl ColumnBuilders {
     }
 }
 
+#[expect(clippy::too_many_lines)]
 fn make_builder(
     logical: &LogicalType,
     column: &str,
     row_capacity: usize,
     data_capacity: usize,
 ) -> PgResult<ColumnBuilder> {
-    match *logical {
+    match logical {
         LogicalType::Boolean => Ok(ColumnBuilder::Boolean(BooleanBuilder::with_capacity(
             row_capacity,
         ))),
@@ -2113,7 +2208,7 @@ fn make_builder(
             row_capacity,
         ))),
         LogicalType::Decimal { precision, scale } => {
-            let max_magnitude = max_decimal128_magnitude(precision).ok_or_else(|| {
+            let max_magnitude = max_decimal128_magnitude(*precision).ok_or_else(|| {
                 PgSourceError::UnsupportedArrowType {
                     column: column.to_owned(),
                     arrow_type: format!("Decimal128({precision}, {scale})"),
@@ -2121,8 +2216,8 @@ fn make_builder(
             })?;
             Ok(ColumnBuilder::Decimal128 {
                 builder: Decimal128Builder::with_capacity(row_capacity),
-                precision,
-                scale,
+                precision: *precision,
+                scale: *scale,
                 max_magnitude,
             })
         }
@@ -2142,12 +2237,12 @@ fn make_builder(
             LargeBinaryBuilder::with_capacity(row_capacity, data_capacity),
         )),
         LogicalType::FixedSizeBinary(len) => {
-            let width = usize::try_from(len).map_err(|_| PgSourceError::UnsupportedArrowType {
+            let width = usize::try_from(*len).map_err(|_| PgSourceError::UnsupportedArrowType {
                 column: column.to_owned(),
                 arrow_type: format!("FixedSizeBinary({len})"),
             })?;
             Ok(ColumnBuilder::FixedSizeBinary {
-                builder: FixedSizeBinaryBuilder::with_capacity(row_capacity, len),
+                builder: FixedSizeBinaryBuilder::with_capacity(row_capacity, *len),
                 width,
             })
         }
@@ -2167,7 +2262,80 @@ fn make_builder(
         LogicalType::TimestampNanosecond => Ok(ColumnBuilder::TimestampNanosecond(
             TimestampNanosecondBuilder::with_capacity(row_capacity),
         )),
+        LogicalType::List(elem) => {
+            if matches!(elem.as_ref(), LogicalType::List(_)) {
+                return Err(PgSourceError::UnsupportedArrowType {
+                    column: column.to_owned(),
+                    arrow_type: logical.to_string(),
+                });
+            }
+            let item_field = Arc::new(elem.to_arrow_field("item", true)?);
+            let child_builder = make_builder(elem.as_ref(), column, row_capacity, data_capacity)?;
+            let mut offsets = Vec::with_capacity(row_capacity.saturating_add(1));
+            offsets.push(0);
+            Ok(ColumnBuilder::List {
+                item_field,
+                offsets,
+                nulls: NullBufferBuilder::new(row_capacity),
+                child: Box::new(ColumnSlot {
+                    name: column.to_owned(),
+                    nullable: true,
+                    logical: elem.as_ref().clone(),
+                    data_bytes: 0,
+                    builder: child_builder,
+                }),
+            })
+        }
     }
+}
+
+fn finish_column_builder(builder: &mut ColumnBuilder) -> PgResult<ArrayRef> {
+    Ok(match builder {
+        ColumnBuilder::Boolean(b) => Arc::new(b.finish()),
+        ColumnBuilder::Int8(b) => Arc::new(b.finish()),
+        ColumnBuilder::Int16(b) => Arc::new(b.finish()),
+        ColumnBuilder::Int32(b) => Arc::new(b.finish()),
+        ColumnBuilder::Int64(b) => Arc::new(b.finish()),
+        ColumnBuilder::UInt8(b) => Arc::new(b.finish()),
+        ColumnBuilder::Float32(b) => Arc::new(b.finish()),
+        ColumnBuilder::Float64(b) => Arc::new(b.finish()),
+        ColumnBuilder::Decimal128 {
+            builder: b,
+            precision,
+            scale,
+            ..
+        } => {
+            let arr = b
+                .finish()
+                .with_precision_and_scale(*precision, *scale)
+                .map_err(|e| PgSourceError::Core(CoreError::arrow("decimal128", &e)))?;
+            Arc::new(arr)
+        }
+        ColumnBuilder::Utf8(b) => Arc::new(b.finish()),
+        ColumnBuilder::LargeUtf8(b) => Arc::new(b.finish()),
+        ColumnBuilder::Binary(b) => Arc::new(b.finish()),
+        ColumnBuilder::LargeBinary(b) => Arc::new(b.finish()),
+        ColumnBuilder::FixedSizeBinary { builder: b, .. } => Arc::new(b.finish()),
+        ColumnBuilder::Date32(b) => Arc::new(b.finish()),
+        ColumnBuilder::Time64Nanosecond(b) => Arc::new(b.finish()),
+        ColumnBuilder::TimestampMicrosecond(b) => Arc::new(b.finish()),
+        ColumnBuilder::TimestampNanosecond(b) => Arc::new(b.finish()),
+        ColumnBuilder::List {
+            item_field,
+            offsets,
+            nulls,
+            child,
+        } => {
+            let child_array = finish_column_builder(&mut child.builder)?;
+            let raw_offsets = std::mem::replace(offsets, vec![0]);
+            let offset_buf = OffsetBuffer::new(ScalarBuffer::from(raw_offsets));
+            let null_buf = nulls.finish();
+            let list_arr =
+                ListArray::try_new(Arc::clone(item_field), offset_buf, child_array, null_buf)
+                    .map_err(|e| PgSourceError::Core(CoreError::arrow("list_array", &e)))?;
+            Arc::new(list_arr)
+        }
+    })
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -2191,7 +2359,7 @@ fn encode_cell(
         arrow_type: format!("{:?}", col.data_type()),
     };
 
-    match *logical {
+    match logical {
         LogicalType::Boolean => {
             let arr = col
                 .as_any()
@@ -2253,7 +2421,7 @@ fn encode_cell(
                 .as_any()
                 .downcast_ref::<Decimal128Array>()
                 .ok_or_else(type_mismatch)?;
-            let encoded = encode_pg_numeric(arr.value(row_idx), scale)?;
+            let encoded = encode_pg_numeric(arr.value(row_idx), *scale)?;
             write_field(out, &encoded, offset)?;
         }
         LogicalType::Utf8 => {
@@ -2358,6 +2526,42 @@ fn encode_cell(
                     reason: "TimestampNanosecond underflowed PostgreSQL epoch shift".to_owned(),
                 })?;
             write_field(out, &pg_micros.to_be_bytes(), offset)?;
+        }
+        LogicalType::List(elem_logical) => {
+            let arr = col
+                .as_any()
+                .downcast_ref::<ListArray>()
+                .ok_or_else(type_mismatch)?;
+            let elem_values = arr.value(row_idx);
+            let mut buf = Vec::new();
+            if elem_values.is_empty() {
+                buf.extend_from_slice(&0_i32.to_be_bytes()); // ndim = 0
+                buf.extend_from_slice(&0_i32.to_be_bytes()); // hasnull = 0
+                buf.extend_from_slice(&0_i32.to_be_bytes()); // element_oid = 0
+            } else {
+                let hasnull = i32::from(elem_values.null_count() > 0);
+                let dim =
+                    i32::try_from(elem_values.len()).map_err(|_| PgSourceError::LimitExceeded {
+                        offset,
+                        reason: "array element count exceeds i32 maximum".to_owned(),
+                    })?;
+                buf.extend_from_slice(&1_i32.to_be_bytes()); // ndim = 1
+                buf.extend_from_slice(&hasnull.to_be_bytes());
+                buf.extend_from_slice(&0_i32.to_be_bytes()); // element_oid = 0
+                buf.extend_from_slice(&dim.to_be_bytes());
+                buf.extend_from_slice(&1_i32.to_be_bytes()); // lbound = 1
+                for i in 0..elem_values.len() {
+                    encode_cell(
+                        &mut buf,
+                        elem_values.as_ref(),
+                        elem_logical,
+                        i,
+                        col_idx,
+                        column,
+                    )?;
+                }
+            }
+            write_field(out, &buf, offset)?;
         }
     }
 
@@ -4721,5 +4925,88 @@ mod tests {
             assert!(matches!(err, PgSourceError::Core(CoreError::Cancelled)));
             assert_eq!(dec.total_rows(), 0);
         }
+    }
+
+    #[test]
+    fn list_1d_arrays_round_trip_through_copy_binary_and_reject_multidim() {
+        use arrow_array::builder::ListBuilder;
+
+        let schema = Arc::new(arrow_schema::Schema::new(vec![
+            LogicalType::list(LogicalType::Utf8)
+                .expect("list utf8")
+                .to_arrow_field("tags", true)
+                .expect("tags field"),
+            LogicalType::list(LogicalType::Int32)
+                .expect("list int32")
+                .to_arrow_field("scores", true)
+                .expect("scores field"),
+        ]));
+
+        let mut tags_builder = ListBuilder::new(StringBuilder::new());
+        tags_builder.values().append_value("dr.chen@clinic.org");
+        tags_builder.values().append_value("vip-9021");
+        tags_builder.append(true);
+        // Empty array
+        tags_builder.append(true);
+        // Array with null element
+        tags_builder.values().append_value("+1-555-0192");
+        tags_builder.values().append_null();
+        tags_builder.append(true);
+        // Row-level NULL
+        tags_builder.append_null();
+
+        let mut scores_builder = ListBuilder::new(Int32Builder::new());
+        scores_builder.values().append_value(10);
+        scores_builder.values().append_value(20);
+        scores_builder.append(true);
+        scores_builder.append(true);
+        scores_builder.values().append_null();
+        scores_builder.values().append_value(42);
+        scores_builder.append(true);
+        scores_builder.append_null();
+
+        let input = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(tags_builder.finish()),
+                Arc::new(scores_builder.finish()),
+            ],
+        )
+        .expect("input batch");
+
+        let wire = encode_copy_binary(std::slice::from_ref(&input)).expect("encode list batch");
+        let cancel = CancellationToken::new();
+        let decoded = decode_copy_binary(&wire, &schema, CopyBinaryConfig::default(), &cancel)
+            .expect("decode list batch");
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0], input);
+
+        // Verify multidimensional binary array (ndim = 2) is explicitly rejected.
+        let mut bad_wire = Vec::new();
+        bad_wire.extend_from_slice(PGCOPY_SIGNATURE);
+        bad_wire.extend_from_slice(&0_u32.to_be_bytes());
+        bad_wire.extend_from_slice(&0_u32.to_be_bytes());
+        bad_wire.extend_from_slice(&1_i16.to_be_bytes()); // 1 col
+        let mut bad_arr = Vec::new();
+        bad_arr.extend_from_slice(&2_i32.to_be_bytes()); // ndim = 2
+        bad_arr.extend_from_slice(&0_i32.to_be_bytes()); // hasnull
+        bad_arr.extend_from_slice(&25_i32.to_be_bytes()); // text oid
+        write_field(&mut bad_wire, &bad_arr, 0).expect("write bad arr");
+        bad_wire.extend_from_slice(&(-1_i16).to_be_bytes());
+
+        let one_col_schema = Arc::new(arrow_schema::Schema::new(vec![
+            LogicalType::list(LogicalType::Utf8)
+                .expect("list utf8")
+                .to_arrow_field("tags", true)
+                .expect("tags field"),
+        ]));
+        let err = decode_copy_binary(
+            &bad_wire,
+            &one_col_schema,
+            CopyBinaryConfig::default(),
+            &cancel,
+        )
+        .expect_err("2D array must be rejected");
+        assert!(err.to_string().contains("multidimensional"));
     }
 }
