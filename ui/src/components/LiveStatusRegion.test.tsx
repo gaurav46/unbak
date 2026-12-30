@@ -142,6 +142,61 @@ describe('LiveStatusRegion', () => {
     expect(onDismiss).toHaveBeenCalledTimes(1);
   });
 
+  it('supports liveRole="alert" with warning tone while keeping amber styling, children, and Dismiss outside role="alert"', async () => {
+    const user = userEvent.setup();
+
+    function WarningAlertHarness() {
+      const [message, setMessage] = useState<string | null>('Parent sync adjusted 1 rule');
+      const targetRef = useRef<HTMLButtonElement | null>(null);
+      return (
+        <main id="main-content" tabIndex={-1}>
+          <button ref={targetRef} type="button">
+            Sync control
+          </button>
+          <LiveStatusRegion
+            message={message}
+            tone="warning"
+            liveRole="alert"
+            onDismiss={() => setMessage(null)}
+            returnFocusRef={targetRef}
+            testId="warning-status-region"
+            bannerTestId="warning-alert-banner"
+            alertTestId="warning-alert-node"
+          >
+            <ul>
+              <li>dbo.Patients.ssn: locked by parent</li>
+            </ul>
+          </LiveStatusRegion>
+        </main>
+      );
+    }
+
+    render(<WarningAlertHarness />);
+
+    const status = screen.getByTestId('warning-status-region');
+    expect(status).toHaveAttribute('role', 'status');
+    expect(status).toBeEmptyDOMElement();
+
+    const banner = screen.getByTestId('warning-alert-banner');
+    expect(banner.className).toContain('bg-amber-50');
+    expect(banner.className).not.toContain('bg-rose-50');
+
+    const alert = screen.getByTestId('warning-alert-node');
+    expect(alert).toHaveAttribute('role', 'alert');
+    expect(alert).toHaveTextContent('Parent sync adjusted 1 rule');
+    expect(alert).not.toHaveTextContent(/dbo\.Patients\.ssn/i);
+    expect(within(alert).queryByRole('button', { name: /^dismiss$/i })).not.toBeInTheDocument();
+
+    expect(within(banner).getByText(/dbo\.Patients\.ssn/i)).toBeInTheDocument();
+
+    const dismissButton = within(banner).getByRole('button', { name: /^dismiss$/i });
+    dismissButton.focus();
+    await user.keyboard('{Enter}');
+
+    expect(screen.queryByTestId('warning-alert-banner')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /sync control/i })).toHaveFocus();
+  });
+
   it('forwards statusRef to the role="status" container with tabIndex=-1 for focus handoff', () => {
     const statusRef = createRef<HTMLDivElement>();
     render(
