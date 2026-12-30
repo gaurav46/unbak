@@ -1,0 +1,277 @@
+//! Remote CLI profile configuration and environment resolution.
+//!
+//! Tokens and passwords are wrapped in [`Sensitive`] and persisted with `0600`
+//! permissions on Unix. Raw credentials are never logged or printed.
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, bail};
+use serde::{Deserialize, Serialize};
+use unbak_core::Sensitive;
+
+/// Default CLI profile name when neither `--profile` nor `UNBAK_PROFILE` is set.
+pub const DEFAULT_PROFILE_NAME: &str = "default";
+
+/// Process environment inputs injected by the `unbak` binary entrypoint.
+///
+/// Library code never calls `std::env::var` directly (`clippy.toml`).
+#[derive(Default)]
+pub struct RemoteContextEnv {
+    /// Value of `UNBAK_SERVER_URL`, if set.
+    pub server_url: Option<String>,
+    /// Value of `UNBAK_TOKEN` (`unbak_pqt_` bearer token), if set.
+    pub token: Option<Sensitive<String>>,
+    /// Value of `UNBAK_PROFILE`, if set.
+    pub profile: Option<String>,
+    /// Value of `UNBAK_CONFIG`, if set.
+    pub config_path: Option<PathBuf>,
+    /// Value of `HOME` (used to resolve `~/.config/unbak/config.json`), if set.
+    pub home_dir: Option<PathBuf>,
+}
+
+impl fmt::Debug for RemoteContextEnv {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteContextEnv")
+            .field("server_url", &self.server_url)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("profile", &self.profile)
+            .field("config_path", &self.config_path)
+            .field("home_dir", &self.home_dir)
+            .finish()
+    }
+}
+
+/// CLI flag overrides for remote server context.
+#[derive(Debug, Default, Clone)]
+pub struct RemoteOverrides {
+    /// Explicit `--server` URL override.
+    pub server_url: Option<String>,
+    /// Explicit `--profile` name override.
+    pub profile: Option<String>,
+    /// Explicit `--config` file path override.
+    pub config_path: Option<PathBuf>,
+}
+
+/// Stored configuration for a single named CLI profile.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CliProfile {
+    /// Control-plane base URL (for example `http://127.0.0.1:8080`).
+    pub server_url: String,
+    /// Optional stored bearer token (`unbak_pqt_...`). Redacted in `Debug`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    /// Optional authenticated username recorded on login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+}
+
+impl fmt::Debug for CliProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CliProfile")
+            .field("server_url", &self.server_url)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("username", &self.username)
+            .finish()
+    }
+}
+
+/// On-disk JSON configuration file for `unbak-cli` profiles.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CliConfigFile {
+    /// Schema version of the CLI config file (`1`).
+    #[serde(default = "default_config_version")]
+    pub version: u32,
+    /// Active default profile name.
+    #[serde(default = "default_profile_string")]
+    pub default_profile: String,
+    /// Named remote profiles keyed by profile name.
+    #[serde(default)]
+    pub profiles: BTreeMap<String, CliProfile>,
+}
+
+const fn default_config_version() -> u32 {
+    1
+}
+
+fn default_profile_string() -> String {
+    DEFAULT_PROFILE_NAME.to_owned()
+}
+
+impl Default for CliConfigFile {
+    fn default() -> Self {
+        Self {
+            version: default_config_version(),
+            default_profile: default_profile_string(),
+            profiles: BTreeMap::new(),
+        }
+    }
+}
+
+/// Resolved remote control-plane connection context.
+pub struct ResolvedRemoteContext {
+    /// Resolved profile name.
+    pub profile_name: String,
+    /// Resolved path to the CLI config file.
+    pub config_path: PathBuf,
+    /// Optional resolved control-plane base URL.
+    pub server_url: Option<String>,
+    /// Optional resolved bearer token wrapped in [`Sensitive`].
+    pub token: Option<Sensitive<String>>,
+    /// Source of the bearer token (`"env"`, `"profile"`, or `"none"`).
+    pub token_source: &'static str,
+}
+
+impl fmt::Debug for ResolvedRemoteContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedRemoteContext")
+            .field("profile_name", &self.profile_name)
+            .field("config_path", &self.config_path)
+            .field("server_url", &self.server_url)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("token_source", &self.token_source)
+            .finish()
+    }
+}
+
+/// Resolve the path to the CLI configuration file.
+pub fn resolve_config_path(overrides: &RemoteOverrides, env: &RemoteContextEnv) -> PathBuf {
+    if let Some(path) = &overrides.config_path {
+        return path.clone();
+    }
+    if let Some(path) = &env.config_path {
+        return path.clone();
+    }
+    if let Some(home) = &env.home_dir {
+        return home.join(".config").join("unbak").join("config.json");
+    }
+    PathBuf::from(".unbak-config.json")
+}
+
+/// Load the CLI configuration file, returning an empty default if it does not exist yet.
+pub fn load_config(path: &Path) -> anyhow::Result<CliConfigFile> {
+    if !path.exists() {
+        return Ok(CliConfigFile::default());
+    }
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read CLI config `{}`", path.display()))?;
+    let cfg: CliConfigFile = serde_json::from_str(&raw)
+        .with_context(|| format!("failed to parse CLI config `{}`", path.display()))?;
+    Ok(cfg)
+}
+
+/// Persist the CLI configuration file with owner-only (`0600`) permissions on Unix.
+pub fn save_config(path: &Path, cfg: &CliConfigFile) -> anyhow::Result<()> {
+    let serialized = serde_json::to_string_pretty(cfg)?;
+    write_restricted_file(path, &format!("{serialized}\n"))
+        .with_context(|| format!("failed to save CLI config `{}`", path.display()))
+}
+
+/// Write a secret value (such as a minted `unbak_pqt_` token) to disk with `0600` permissions.
+pub fn write_secret_file(path: &Path, secret: &Sensitive<String>) -> anyhow::Result<()> {
+    write_restricted_file(path, &format!("{}\n", secret.expose_secret()))
+        .with_context(|| format!("failed to write secret file `{}`", path.display()))
+}
+
+fn write_restricted_file(path: &Path, content: &str) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, content)?;
+    }
+    Ok(())
+}
+
+/// Resolve the active server URL, profile name, and bearer token from flags, env, and profile file.
+pub fn resolve_remote_context(
+    overrides: &RemoteOverrides,
+    env: &RemoteContextEnv,
+) -> anyhow::Result<ResolvedRemoteContext> {
+    let config_path = resolve_config_path(overrides, env);
+    let cfg = load_config(&config_path)?;
+    let profile_name = overrides
+        .profile
+        .as_deref()
+        .or(env.profile.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            if cfg.default_profile.trim().is_empty() {
+                DEFAULT_PROFILE_NAME.to_owned()
+            } else {
+                cfg.default_profile.clone()
+            }
+        });
+
+    let stored = cfg.profiles.get(&profile_name);
+    let server_url = overrides
+        .server_url
+        .as_deref()
+        .or(env.server_url.as_deref())
+        .or_else(|| stored.map(|p| p.server_url.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let (token, token_source) = if let Some(tok) = env
+        .token
+        .as_ref()
+        .filter(|t| !t.expose_secret().trim().is_empty())
+    {
+        (
+            Some(Sensitive::new(tok.expose_secret().trim().to_owned())),
+            "env",
+        )
+    } else if let Some(tok) = stored
+        .and_then(|p| p.token.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        (Some(Sensitive::new(tok.to_owned())), "profile")
+    } else {
+        (None, "none")
+    };
+
+    Ok(ResolvedRemoteContext {
+        profile_name,
+        config_path,
+        server_url,
+        token,
+        token_source,
+    })
+}
+
+/// Normalize and validate an `unbak-server` base URL (`http://` or `https://`).
+pub fn normalize_server_url(raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        bail!("invalid server URL `{trimmed}`: expected `http://` or `https://` scheme");
+    }
+    if trimmed.contains('?') || trimmed.contains('#') {
+        bail!("invalid server URL `{trimmed}`: query strings and fragments are not allowed");
+    }
+    Ok(trimmed.to_owned())
+}

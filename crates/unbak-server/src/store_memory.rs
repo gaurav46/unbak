@@ -18337,6 +18337,20 @@ impl MetadataStore for InMemoryStore {
         Ok(guard.secrets.get(&secret_id).map(|s| s.meta.clone()))
     }
 
+    async fn get_secret(&self, secret_id: Uuid) -> Result<SecretRef> {
+        let guard = self.read()?;
+        let mut secret = guard
+            .secrets
+            .get(&secret_id)
+            .map(|s| s.meta.clone())
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "secret",
+                id: secret_id.to_string(),
+            })?;
+        compute_secrets_used_by(&guard, std::slice::from_mut(&mut secret));
+        Ok(secret)
+    }
+
     async fn create_secret(&self, actor: &AuthUser, req: CreateSecretRequest) -> Result<SecretRef> {
         let name = req.name.trim().to_owned();
         let purpose = req.purpose.trim().to_owned();
@@ -21850,6 +21864,26 @@ impl MetadataStore for InMemoryStore {
             .collect())
     }
 
+    async fn get_policy(&self, policy_id: Uuid) -> Result<Policy> {
+        let guard = self.read()?;
+        let mut policy =
+            guard
+                .policies
+                .get(&policy_id)
+                .cloned()
+                .ok_or_else(|| ServerError::NotFound {
+                    resource: "policy",
+                    id: policy_id.to_string(),
+                })?;
+        policy.latest_approved_version = guard
+            .policy_versions
+            .range((policy.id, 0)..=(policy.id, u32::MAX))
+            .rev()
+            .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
+            .map(|((_, v), _)| *v);
+        Ok(policy)
+    }
+
     async fn create_policy(&self, actor: &AuthUser, req: CreatePolicyRequest) -> Result<Policy> {
         if req.name.trim().is_empty() {
             return Err(ServerError::Validation(
@@ -22993,6 +23027,18 @@ impl MetadataStore for InMemoryStore {
     async fn list_pipelines(&self) -> Result<Vec<Pipeline>> {
         self.list_pipelines_filtered(PipelineListParams::default())
             .await
+    }
+
+    async fn get_pipeline(&self, pipeline_id: Uuid) -> Result<Pipeline> {
+        let guard = self.read()?;
+        guard
+            .pipelines
+            .get(&pipeline_id)
+            .cloned()
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "pipeline",
+                id: pipeline_id.to_string(),
+            })
     }
 
     async fn list_pipelines_filtered(&self, params: PipelineListParams) -> Result<Vec<Pipeline>> {

@@ -1,0 +1,473 @@
+//! Typed HTTP client for `unbak-server` aligned with `docs/api/openapi.json`.
+//!
+//! All `reqwest::Error` values are sanitized with `.without_url()` and bearer tokens
+//! are wrapped in [`Sensitive`] so credentials never appear in logs or error messages.
+
+#![forbid(unsafe_code)]
+
+use std::time::Duration;
+
+use anyhow::Context;
+use reqwest::{Method, StatusCode};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use unbak_core::Sensitive;
+use unbak_server::models::{
+    AbortRunRequest, ApiTokenSummary, Connection, CreateApiTokenRequest, CreateApiTokenResponse,
+    CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
+    CreatePolicyVersionRequest, CreateSecretRequest, CreateSinkRequest, DeleteConnectionResponse,
+    DeletePipelineResponse, DeleteSecretResponse, DeleteSinkResponse, GovernanceReadiness,
+    LoginRequest, LoginResponse, Pipeline, Policy, PolicyVersion, PolicyVersionSummary,
+    RevokeApiTokenResponse, Run, RunListResponse, SecretRef, SinkRecord, StartRunRequest,
+    SystemStatusResponse, UpdateConnectionRequest, UpdatePipelineRequest, UpdatePolicyRequest,
+    UpdateSinkRequest, UserProfile,
+};
+use uuid::Uuid;
+
+use crate::config::normalize_server_url;
+
+/// Default HTTP request timeout for remote CLI operations.
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Typed HTTP client for communicating with a live `unbak-server` control plane.
+pub struct UnbakClient {
+    http: reqwest::Client,
+    base_url: String,
+    token: Option<Sensitive<String>>,
+}
+
+impl std::fmt::Debug for UnbakClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnbakClient")
+            .field("base_url", &self.base_url)
+            .field("has_token", &self.token.is_some())
+            .finish()
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ApiErrorEnvelope {
+    error: ApiErrorBody,
+}
+
+#[derive(serde::Deserialize)]
+struct ApiErrorBody {
+    code: String,
+    message: String,
+}
+
+impl UnbakClient {
+    /// Construct a new typed client targeting `base_url` with an optional bearer token.
+    pub fn new(base_url: &str, token: Option<Sensitive<String>>) -> anyhow::Result<Self> {
+        let normalized = normalize_server_url(base_url)?;
+        let http = reqwest::Client::builder()
+            .timeout(DEFAULT_REQUEST_TIMEOUT)
+            .user_agent(concat!("unbak-cli/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .context("failed to build HTTP client")?;
+        Ok(Self {
+            http,
+            base_url: normalized,
+            token,
+        })
+    }
+
+    /// Return the normalized control-plane base URL.
+    #[must_use]
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    async fn send_json<Req, Resp>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Req>,
+    ) -> anyhow::Result<Resp>
+    where
+        Req: Serialize + ?Sized,
+        Resp: DeserializeOwned,
+    {
+        let url = format!("{}{path}", self.base_url);
+        let mut req = self.http.request(method.clone(), &url);
+        if let Some(tok) = &self.token {
+            req = req.bearer_auth(tok.expose_secret());
+        }
+        if let Some(payload) = body {
+            req = req.json(payload);
+        }
+        let resp = req.send().await.map_err(|err| {
+            anyhow::anyhow!(
+                "HTTP request failed ({method} {path}): {}",
+                err.without_url()
+            )
+        })?;
+        let status = resp.status();
+        let bytes = resp.bytes().await.map_err(|err| {
+            anyhow::anyhow!(
+                "failed to read HTTP response ({method} {path}): {}",
+                err.without_url()
+            )
+        })?;
+        if !status.is_success() {
+            return Err(format_api_error(method, path, status, &bytes));
+        }
+        serde_json::from_slice(&bytes).with_context(|| {
+            format!("failed to decode JSON response for {method} {path} (HTTP {status})")
+        })
+    }
+
+    async fn send_empty(&self, method: Method, path: &str) -> anyhow::Result<()> {
+        let url = format!("{}{path}", self.base_url);
+        let mut req = self.http.request(method.clone(), &url);
+        if let Some(tok) = &self.token {
+            req = req.bearer_auth(tok.expose_secret());
+        }
+        let resp = req.send().await.map_err(|err| {
+            anyhow::anyhow!(
+                "HTTP request failed ({method} {path}): {}",
+                err.without_url()
+            )
+        })?;
+        let status = resp.status();
+        if !status.is_success() {
+            let bytes = resp.bytes().await.unwrap_or_default();
+            return Err(format_api_error(method, path, status, &bytes));
+        }
+        Ok(())
+    }
+
+    // ---- Auth ----
+
+    /// `POST /api/auth/login`
+    pub async fn login(&self, req: &LoginRequest) -> anyhow::Result<LoginResponse> {
+        self.send_json(Method::POST, "/api/auth/login", Some(req))
+            .await
+    }
+
+    /// `GET /api/auth/me`
+    pub async fn me(&self) -> anyhow::Result<UserProfile> {
+        self.send_json::<(), UserProfile>(Method::GET, "/api/auth/me", None)
+            .await
+    }
+
+    /// `POST /api/auth/logout`
+    pub async fn logout(&self) -> anyhow::Result<()> {
+        self.send_empty(Method::POST, "/api/auth/logout").await
+    }
+
+    /// `POST /api/auth/tokens`
+    pub async fn create_api_token(
+        &self,
+        req: &CreateApiTokenRequest,
+    ) -> anyhow::Result<CreateApiTokenResponse> {
+        self.send_json(Method::POST, "/api/auth/tokens", Some(req))
+            .await
+    }
+
+    /// `GET /api/auth/tokens`
+    pub async fn list_api_tokens(&self) -> anyhow::Result<Vec<ApiTokenSummary>> {
+        self.send_json::<(), Vec<ApiTokenSummary>>(Method::GET, "/api/auth/tokens", None)
+            .await
+    }
+
+    /// `DELETE /api/auth/tokens/{id}`
+    pub async fn revoke_api_token(&self, id: Uuid) -> anyhow::Result<RevokeApiTokenResponse> {
+        self.send_json::<(), RevokeApiTokenResponse>(
+            Method::DELETE,
+            &format!("/api/auth/tokens/{id}"),
+            None,
+        )
+        .await
+    }
+
+    // ---- Connections ----
+
+    /// `GET /api/connections`
+    pub async fn list_connections(&self) -> anyhow::Result<Vec<Connection>> {
+        self.send_json::<(), Vec<Connection>>(Method::GET, "/api/connections", None)
+            .await
+    }
+
+    /// `GET /api/connections/{id}`
+    pub async fn get_connection(&self, id: Uuid) -> anyhow::Result<Connection> {
+        self.send_json::<(), Connection>(Method::GET, &format!("/api/connections/{id}"), None)
+            .await
+    }
+
+    /// `POST /api/connections`
+    pub async fn create_connection(
+        &self,
+        req: &CreateConnectionRequest,
+    ) -> anyhow::Result<Connection> {
+        self.send_json(Method::POST, "/api/connections", Some(req))
+            .await
+    }
+
+    /// `PATCH /api/connections/{id}`
+    pub async fn update_connection(
+        &self,
+        id: Uuid,
+        req: &UpdateConnectionRequest,
+    ) -> anyhow::Result<Connection> {
+        self.send_json(Method::PATCH, &format!("/api/connections/{id}"), Some(req))
+            .await
+    }
+
+    /// `DELETE /api/connections/{id}`
+    pub async fn delete_connection(&self, id: Uuid) -> anyhow::Result<DeleteConnectionResponse> {
+        self.send_json::<(), DeleteConnectionResponse>(
+            Method::DELETE,
+            &format!("/api/connections/{id}"),
+            None,
+        )
+        .await
+    }
+
+    // ---- Sinks ----
+
+    /// `GET /api/sinks`
+    pub async fn list_sinks(&self) -> anyhow::Result<Vec<SinkRecord>> {
+        self.send_json::<(), Vec<SinkRecord>>(Method::GET, "/api/sinks", None)
+            .await
+    }
+
+    /// `GET /api/sinks/{id}`
+    pub async fn get_sink(&self, id: Uuid) -> anyhow::Result<SinkRecord> {
+        self.send_json::<(), SinkRecord>(Method::GET, &format!("/api/sinks/{id}"), None)
+            .await
+    }
+
+    /// `POST /api/sinks`
+    pub async fn create_sink(&self, req: &CreateSinkRequest) -> anyhow::Result<SinkRecord> {
+        self.send_json(Method::POST, "/api/sinks", Some(req)).await
+    }
+
+    /// `PATCH /api/sinks/{id}`
+    pub async fn update_sink(
+        &self,
+        id: Uuid,
+        req: &UpdateSinkRequest,
+    ) -> anyhow::Result<SinkRecord> {
+        self.send_json(Method::PATCH, &format!("/api/sinks/{id}"), Some(req))
+            .await
+    }
+
+    /// `DELETE /api/sinks/{id}`
+    pub async fn delete_sink(&self, id: Uuid) -> anyhow::Result<DeleteSinkResponse> {
+        self.send_json::<(), DeleteSinkResponse>(Method::DELETE, &format!("/api/sinks/{id}"), None)
+            .await
+    }
+
+    // ---- Policies ----
+
+    /// `GET /api/policies`
+    pub async fn list_policies(&self, include_archived: bool) -> anyhow::Result<Vec<Policy>> {
+        let path = if include_archived {
+            "/api/policies?include_archived=true"
+        } else {
+            "/api/policies"
+        };
+        self.send_json::<(), Vec<Policy>>(Method::GET, path, None)
+            .await
+    }
+
+    /// `GET /api/policies/{id}`
+    pub async fn get_policy(&self, id: Uuid) -> anyhow::Result<Policy> {
+        self.send_json::<(), Policy>(Method::GET, &format!("/api/policies/{id}"), None)
+            .await
+    }
+
+    /// `POST /api/policies`
+    pub async fn create_policy(&self, req: &CreatePolicyRequest) -> anyhow::Result<Policy> {
+        self.send_json(Method::POST, "/api/policies", Some(req))
+            .await
+    }
+
+    /// `PATCH /api/policies/{id}`
+    pub async fn update_policy(
+        &self,
+        id: Uuid,
+        req: &UpdatePolicyRequest,
+    ) -> anyhow::Result<Policy> {
+        self.send_json(Method::PATCH, &format!("/api/policies/{id}"), Some(req))
+            .await
+    }
+
+    /// `GET /api/policies/{id}/versions`
+    pub async fn list_policy_versions(
+        &self,
+        id: Uuid,
+    ) -> anyhow::Result<Vec<PolicyVersionSummary>> {
+        self.send_json::<(), Vec<PolicyVersionSummary>>(
+            Method::GET,
+            &format!("/api/policies/{id}/versions"),
+            None,
+        )
+        .await
+    }
+
+    /// `POST /api/policies/{id}/versions`
+    pub async fn create_policy_version(
+        &self,
+        id: Uuid,
+        req: &CreatePolicyVersionRequest,
+    ) -> anyhow::Result<PolicyVersion> {
+        self.send_json(
+            Method::POST,
+            &format!("/api/policies/{id}/versions"),
+            Some(req),
+        )
+        .await
+    }
+
+    /// `POST /api/policies/{id}/versions/{v}/submit`
+    pub async fn submit_policy_version(
+        &self,
+        id: Uuid,
+        version: u32,
+    ) -> anyhow::Result<PolicyVersion> {
+        self.send_json::<(), PolicyVersion>(
+            Method::POST,
+            &format!("/api/policies/{id}/versions/{version}/submit"),
+            None,
+        )
+        .await
+    }
+
+    // ---- Pipelines ----
+
+    /// `GET /api/pipelines`
+    pub async fn list_pipelines(&self) -> anyhow::Result<Vec<Pipeline>> {
+        self.send_json::<(), Vec<Pipeline>>(Method::GET, "/api/pipelines", None)
+            .await
+    }
+
+    /// `GET /api/pipelines/{id}`
+    pub async fn get_pipeline(&self, id: Uuid) -> anyhow::Result<Pipeline> {
+        self.send_json::<(), Pipeline>(Method::GET, &format!("/api/pipelines/{id}"), None)
+            .await
+    }
+
+    /// `POST /api/pipelines`
+    pub async fn create_pipeline(&self, req: &CreatePipelineRequest) -> anyhow::Result<Pipeline> {
+        self.send_json(Method::POST, "/api/pipelines", Some(req))
+            .await
+    }
+
+    /// `PATCH /api/pipelines/{id}`
+    pub async fn update_pipeline(
+        &self,
+        id: Uuid,
+        req: &UpdatePipelineRequest,
+    ) -> anyhow::Result<Pipeline> {
+        self.send_json(Method::PATCH, &format!("/api/pipelines/{id}"), Some(req))
+            .await
+    }
+
+    /// `DELETE /api/pipelines/{id}`
+    pub async fn delete_pipeline(&self, id: Uuid) -> anyhow::Result<DeletePipelineResponse> {
+        self.send_json::<(), DeletePipelineResponse>(
+            Method::DELETE,
+            &format!("/api/pipelines/{id}"),
+            None,
+        )
+        .await
+    }
+
+    /// `POST /api/pipelines/{id}/runs`
+    pub async fn start_run(&self, pipeline_id: Uuid, req: &StartRunRequest) -> anyhow::Result<Run> {
+        self.send_json(
+            Method::POST,
+            &format!("/api/pipelines/{pipeline_id}/runs"),
+            Some(req),
+        )
+        .await
+    }
+
+    // ---- Runs ----
+
+    /// `GET /api/runs`
+    pub async fn list_runs(&self, pipeline_id: Option<Uuid>) -> anyhow::Result<RunListResponse> {
+        let path = match pipeline_id {
+            Some(pid) => format!("/api/runs?pipeline_id={pid}"),
+            None => "/api/runs".to_owned(),
+        };
+        self.send_json::<(), RunListResponse>(Method::GET, &path, None)
+            .await
+    }
+
+    /// `GET /api/runs/{id}`
+    pub async fn get_run(&self, id: Uuid) -> anyhow::Result<Run> {
+        self.send_json::<(), Run>(Method::GET, &format!("/api/runs/{id}"), None)
+            .await
+    }
+
+    /// `POST /api/runs/{id}/abort`
+    pub async fn abort_run(&self, id: Uuid, req: &AbortRunRequest) -> anyhow::Result<Run> {
+        self.send_json(Method::POST, &format!("/api/runs/{id}/abort"), Some(req))
+            .await
+    }
+
+    // ---- Keys ----
+
+    /// `GET /api/keys`
+    pub async fn list_keys(&self) -> anyhow::Result<Vec<SecretRef>> {
+        self.send_json::<(), Vec<SecretRef>>(Method::GET, "/api/keys", None)
+            .await
+    }
+
+    /// `GET /api/keys/{id}`
+    pub async fn get_key(&self, id: Uuid) -> anyhow::Result<SecretRef> {
+        self.send_json::<(), SecretRef>(Method::GET, &format!("/api/keys/{id}"), None)
+            .await
+    }
+
+    /// `POST /api/keys`
+    pub async fn create_key(&self, req: &CreateSecretRequest) -> anyhow::Result<SecretRef> {
+        self.send_json(Method::POST, "/api/keys", Some(req)).await
+    }
+
+    /// `DELETE /api/keys/{id}`
+    pub async fn delete_key(&self, id: Uuid) -> anyhow::Result<DeleteSecretResponse> {
+        self.send_json::<(), DeleteSecretResponse>(Method::DELETE, &format!("/api/keys/{id}"), None)
+            .await
+    }
+
+    // ---- System ----
+
+    /// `GET /api/system/status`
+    pub async fn get_system_status(&self) -> anyhow::Result<SystemStatusResponse> {
+        self.send_json::<(), SystemStatusResponse>(Method::GET, "/api/system/status", None)
+            .await
+    }
+
+    /// `GET /api/governance/readiness`
+    pub async fn get_governance_readiness(&self) -> anyhow::Result<GovernanceReadiness> {
+        self.send_json::<(), GovernanceReadiness>(Method::GET, "/api/governance/readiness", None)
+            .await
+    }
+}
+
+fn format_api_error(method: Method, path: &str, status: StatusCode, body: &[u8]) -> anyhow::Error {
+    if let Ok(env) = serde_json::from_slice::<ApiErrorEnvelope>(body) {
+        anyhow::anyhow!(
+            "{method} {path} failed with HTTP {}: [{}] {}",
+            status.as_u16(),
+            env.error.code,
+            env.error.message
+        )
+    } else {
+        let preview = String::from_utf8_lossy(body);
+        let snippet: String = preview.chars().take(200).collect();
+        if snippet.trim().is_empty() {
+            anyhow::anyhow!("{method} {path} failed with HTTP {}", status.as_u16())
+        } else {
+            anyhow::anyhow!(
+                "{method} {path} failed with HTTP {}: {}",
+                status.as_u16(),
+                snippet.trim()
+            )
+        }
+    }
+}

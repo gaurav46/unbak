@@ -23,6 +23,21 @@ Local utility commands (no `--demo` required):
 - `unbak openapi` — emit or write the OpenAPI 3.1.0 specification (`docs/api/openapi.json`).
 - `unbak lake views` — generate DuckDB SQL views over Iceberg `iceberg_scan(...)` metadata.
 
+Remote control-plane commands (aligned with `docs/api/openapi.json`; configure via `--server` /
+`--profile` / `--config` or `UNBAK_SERVER_URL`, `UNBAK_TOKEN`, `UNBAK_PROFILE`, `UNBAK_CONFIG`):
+
+- `unbak auth login|status|logout` and `unbak auth token create|list|revoke` — authenticate against
+  a live `unbak-server`, manage named CLI profiles (`0600` permissions), and mint `unbak_pqt_`
+  personal API tokens persisted to `--output-file` or `--save-profile` without printing secrets.
+- `unbak connections list|get|create|update|delete` — manage source connections.
+- `unbak sinks list|get|create|update|delete` — manage target sinks.
+- `unbak policies list|get|create|update` and `unbak policies versions list|create|submit` — manage
+  governance policies and draft versions (four-eyes approval remains enforced on `unbak-server`).
+- `unbak pipelines list|get|create|update|delete|run` — manage pipelines and trigger runs.
+- `unbak runs list|get|abort` — inspect and abort pipeline runs.
+- `unbak keys list|get|create|delete` — manage envelope-encrypted secret references (metadata only).
+- `unbak system status|readiness` — inspect live server status and governance readiness.
+
 ## Invariants
 
 - `#![forbid(unsafe_code)]`.
