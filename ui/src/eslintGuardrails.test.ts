@@ -780,6 +780,7 @@ describe('ESLint direct navigator.clipboard.writeText guardrails', () => {
 
     expect(violations).toHaveLength(1);
     expect(violations[0]?.message).toContain('CopyButton');
+    expect(violations[0]?.message).toContain('src/components/FormControls.tsx');
     expect(violations[0]?.message).toContain('useCopyFeedback');
   });
 
@@ -800,7 +801,7 @@ describe('ESLint direct navigator.clipboard.writeText guardrails', () => {
         await navigator.clipboard.writeText(value);
       }
     `,
-      'src/components/CopyButton.test.tsx',
+      'src/components/FormControls.test.tsx',
     );
     expect(testViolations).toEqual([]);
   });

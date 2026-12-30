@@ -17,13 +17,13 @@ import {
   useUpdateOAuthApplication,
 } from '../../api/hooks';
 import type { OAuthApplicationSummary, Permission, PermissionInfo } from '../../api/types';
-import { CopyButton } from '../../components/CopyButton';
 import { DetailPopover } from '../../components/DetailPopover';
 import { EmptyState } from '../../components/EmptyState';
 import {
   ActionButton,
   Checkbox,
   CheckboxGroup,
+  CopyButton,
   focusFirstCheckbox,
   FormField,
   OutlinedButton,
@@ -463,6 +463,7 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
               <CopyButton
                 value={revealed.clientId}
                 itemLabel="Client ID"
+                variant="outlined"
                 onCopySuccess={() => setFeedback(null)}
                 onCopyError={(message) => setFeedback({ kind: 'err', text: message })}
                 className="shrink-0"
@@ -479,6 +480,7 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
               <CopyButton
                 value={revealed.clientSecret}
                 itemLabel="Client Secret"
+                variant="outlined"
                 onCopySuccess={() => setFeedback(null)}
                 onCopyError={(message) => setFeedback({ kind: 'err', text: message })}
                 className="shrink-0"
@@ -500,6 +502,7 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
             <CopyButton
               value={curlCommand}
               itemLabel="curl command"
+              variant="outlined"
               onCopySuccess={() => setFeedback(null)}
               onCopyError={(message) => setFeedback({ kind: 'err', text: message })}
               className="mt-1 shrink-0"

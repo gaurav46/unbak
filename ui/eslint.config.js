@@ -411,7 +411,7 @@ const NO_DIRECT_CLIPBOARD_WRITE_RULE = {
   selector:
     'MemberExpression[property.name="writeText"][object.type="MemberExpression"][object.property.name="clipboard"]',
   message:
-    'Do not call navigator.clipboard.writeText directly; use <CopyButton> from src/components/CopyButton.tsx or useCopyFeedback from src/lib/useCopyFeedback.ts so clipboard actions provide non-HTTPS fallback and live-region announcements (WCAG 2.2 SC 4.1.3).',
+    'Do not call navigator.clipboard.writeText directly; use <CopyButton> from src/components/FormControls.tsx or useCopyFeedback from src/lib/useCopyFeedback.ts so clipboard actions provide non-HTTPS fallback and live-region announcements (WCAG 2.2 SC 4.1.3).',
 };
 
 // Pre-existing legacy files with hover-only `title` attributes on non-interactive elements.
@@ -441,6 +441,64 @@ const LEGACY_CLIPBOARD_WRITE_EXEMPTIONS = [
   'src/screens/user-management/InvitationsSection.tsx',
   'src/screens/AccountScreen.tsx',
 ];
+
+// Temporarily exempt legacy raw <button disabled title=...> call sites until migrated to
+// OutlinedButton / SoftDisabledButton with disabledReason.
+const LEGACY_RAW_BUTTON_DISABLED_TITLE_EXEMPTIONS = [
+  'src/components/IncrementalTableModeConfig.tsx',
+  'src/components/RealtimeNotifications.tsx',
+  'src/components/SubsettingPanelBody.tsx',
+  'src/screens/PolicyColumnGrid.tsx',
+];
+
+const SCREEN_AND_COMPONENT_EXEMPTION_FLAGS = {
+  'src/components/FormControls.tsx': {
+    includeRawPrimaryButton: false,
+    includeRawButtonDisabledTitle: false,
+  },
+  'src/components/ScrollableRegion.tsx': {
+    includeRawOverflowXAuto: false,
+  },
+  'src/components/RecommendedRulesDrawer.tsx': {
+    includeUnconditionalAriaControls: false,
+    broadenNonInteractiveTitle: false,
+  },
+  'src/components/Tabs.tsx': {
+    includeUnconditionalAriaControls: false,
+  },
+  'src/components/DestinationNamingSection.tsx': {
+    includeButtonInsideRoleStatus: false,
+    includeAriaExpandedWithoutControls: false,
+  },
+  'src/components/Skeleton.tsx': {
+    includeConditionalLoadingStatus: false,
+    includeLoadingStatusWithoutActive: false,
+    includeAriaExpandedWithoutControls: false,
+  },
+  'src/components/LazyModalLoadingFallback.tsx': {
+    includeConditionalLoadingStatus: false,
+    includeLoadingStatusWithoutActive: false,
+    includeAriaExpandedWithoutControls: false,
+  },
+  'src/screens/OidcCallbackScreen.tsx': {
+    includeConditionalLoadingStatus: false,
+    includeLoadingStatusWithoutActive: false,
+    includeAriaExpandedWithoutControls: false,
+  },
+};
+
+const LEGACY_NON_INTERACTIVE_TITLE_SET = new Set(LEGACY_NON_INTERACTIVE_TITLE_EXEMPTIONS);
+const LEGACY_CLIPBOARD_WRITE_SET = new Set(LEGACY_CLIPBOARD_WRITE_EXEMPTIONS);
+const LEGACY_RAW_BUTTON_DISABLED_TITLE_SET = new Set(LEGACY_RAW_BUTTON_DISABLED_TITLE_EXEMPTIONS);
+
+const ALL_EXEMPTED_SCREEN_COMPONENT_FILES = Array.from(
+  new Set([
+    ...Object.keys(SCREEN_AND_COMPONENT_EXEMPTION_FLAGS),
+    ...LEGACY_NON_INTERACTIVE_TITLE_EXEMPTIONS,
+    ...LEGACY_CLIPBOARD_WRITE_EXEMPTIONS,
+    ...LEGACY_RAW_BUTTON_DISABLED_TITLE_EXEMPTIONS,
+  ]),
+);
 
 function buildRestrictedSyntaxRules({
   includeRawOverflowXAuto = true,
@@ -553,22 +611,7 @@ export default defineConfig(
   },
   {
     files: ['src/screens/**/*.{ts,tsx}', 'src/components/**/*.{ts,tsx}'],
-    ignores: [
-      '**/*.test.{ts,tsx}',
-      'src/components/FormControls.tsx',
-      'src/components/ScrollableRegion.tsx',
-      'src/components/RecommendedRulesDrawer.tsx',
-      'src/components/Tabs.tsx',
-      'src/components/DestinationNamingSection.tsx',
-      'src/components/Skeleton.tsx',
-      'src/components/LazyModalLoadingFallback.tsx',
-      'src/screens/OidcCallbackScreen.tsx',
-      'src/components/IncrementalTableModeConfig.tsx',
-      'src/components/RealtimeNotifications.tsx',
-      'src/components/SubsettingPanelBody.tsx',
-      ...LEGACY_NON_INTERACTIVE_TITLE_EXEMPTIONS,
-      ...LEGACY_CLIPBOARD_WRITE_EXEMPTIONS,
-    ],
+    ignores: ['**/*.test.{ts,tsx}', ...ALL_EXEMPTED_SCREEN_COMPONENT_FILES],
     rules: {
       'no-restricted-syntax': buildRestrictedSyntaxRules({
         broadenNonInteractiveTitle: true,
@@ -576,93 +619,17 @@ export default defineConfig(
       }),
     },
   },
-  {
-    files: LEGACY_NON_INTERACTIVE_TITLE_EXEMPTIONS,
-    ignores: ['src/screens/PolicyColumnGrid.tsx'],
+  ...ALL_EXEMPTED_SCREEN_COMPONENT_FILES.map((file) => ({
+    files: [file],
     rules: {
       'no-restricted-syntax': buildRestrictedSyntaxRules({
-        broadenNonInteractiveTitle: false,
-        forbidDirectClipboardWrite: true,
+        broadenNonInteractiveTitle: !LEGACY_NON_INTERACTIVE_TITLE_SET.has(file),
+        forbidDirectClipboardWrite: !LEGACY_CLIPBOARD_WRITE_SET.has(file),
+        includeRawButtonDisabledTitle: !LEGACY_RAW_BUTTON_DISABLED_TITLE_SET.has(file),
+        ...SCREEN_AND_COMPONENT_EXEMPTION_FLAGS[file],
       }),
     },
-  },
-  {
-    files: LEGACY_CLIPBOARD_WRITE_EXEMPTIONS,
-    rules: {
-      'no-restricted-syntax': buildRestrictedSyntaxRules({
-        broadenNonInteractiveTitle: true,
-        forbidDirectClipboardWrite: false,
-      }),
-    },
-  },
-  {
-    files: ['src/components/FormControls.tsx'],
-    rules: {
-      'no-restricted-syntax': buildRestrictedSyntaxRules({
-        includeRawPrimaryButton: false,
-        includeRawButtonDisabledTitle: false,
-        broadenNonInteractiveTitle: true,
-        forbidDirectClipboardWrite: true,
-      }),
-    },
-  },
-  {
-    files: ['src/components/ScrollableRegion.tsx'],
-    rules: {
-      'no-restricted-syntax': buildRestrictedSyntaxRules({
-        includeRawOverflowXAuto: false,
-        broadenNonInteractiveTitle: true,
-        forbidDirectClipboardWrite: true,
-      }),
-    },
-  },
-  {
-    files: ['src/components/RecommendedRulesDrawer.tsx'],
-    rules: {
-      'no-restricted-syntax': buildRestrictedSyntaxRules({
-        includeUnconditionalAriaControls: false,
-        broadenNonInteractiveTitle: false,
-        forbidDirectClipboardWrite: true,
-      }),
-    },
-  },
-  {
-    files: ['src/components/Tabs.tsx'],
-    rules: {
-      'no-restricted-syntax': buildRestrictedSyntaxRules({
-        includeUnconditionalAriaControls: false,
-        broadenNonInteractiveTitle: true,
-        forbidDirectClipboardWrite: true,
-      }),
-    },
-  },
-  {
-    files: ['src/components/DestinationNamingSection.tsx'],
-    rules: {
-      'no-restricted-syntax': buildRestrictedSyntaxRules({
-        includeButtonInsideRoleStatus: false,
-        includeAriaExpandedWithoutControls: false,
-        broadenNonInteractiveTitle: true,
-        forbidDirectClipboardWrite: true,
-      }),
-    },
-  },
-  {
-    files: [
-      'src/components/Skeleton.tsx',
-      'src/components/LazyModalLoadingFallback.tsx',
-      'src/screens/OidcCallbackScreen.tsx',
-    ],
-    rules: {
-      'no-restricted-syntax': buildRestrictedSyntaxRules({
-        includeConditionalLoadingStatus: false,
-        includeLoadingStatusWithoutActive: false,
-        includeAriaExpandedWithoutControls: false,
-        broadenNonInteractiveTitle: true,
-        forbidDirectClipboardWrite: true,
-      }),
-    },
-  },
+  })),
   {
     files: ['src/components/LiveStatusRegion.test.tsx'],
     rules: {
@@ -670,32 +637,6 @@ export default defineConfig(
         includeConditionalLoadingStatus: false,
         includeLoadingStatusWithoutActive: false,
         includeAriaExpandedWithoutControls: false,
-      }),
-    },
-  },
-  {
-    // Temporarily exempt legacy raw <button disabled title=...> call sites until migrated to OutlinedButton/SoftDisabledButton.
-    files: [
-      'src/components/IncrementalTableModeConfig.tsx',
-      'src/components/RealtimeNotifications.tsx',
-      'src/components/SubsettingPanelBody.tsx',
-    ],
-    rules: {
-      'no-restricted-syntax': buildRestrictedSyntaxRules({
-        includeRawButtonDisabledTitle: false,
-        broadenNonInteractiveTitle: true,
-        forbidDirectClipboardWrite: true,
-      }),
-    },
-  },
-  {
-    // Temporarily exempt PolicyColumnGrid.tsx from both legacy raw <button disabled title=...> and broadened non-interactive title rules.
-    files: ['src/screens/PolicyColumnGrid.tsx'],
-    rules: {
-      'no-restricted-syntax': buildRestrictedSyntaxRules({
-        includeRawButtonDisabledTitle: false,
-        broadenNonInteractiveTitle: false,
-        forbidDirectClipboardWrite: true,
       }),
     },
   },

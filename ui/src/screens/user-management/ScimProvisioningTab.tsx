@@ -11,9 +11,9 @@ import {
   useUpdateScimGroupMapping,
 } from '../../api/hooks';
 import type { CreateScimTokenResponse, ScimGroupSummary, ScimTokenSummary } from '../../api/types';
-import { CopyButton } from '../../components/CopyButton';
 import {
   ActionButton,
+  CopyButton,
   FormField,
   Heading,
   OutlinedButton,

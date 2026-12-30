@@ -1484,6 +1484,7 @@ export function CompactPillButton({
 }
 
 type CopyButtonSurface = 'white' | 'subtle';
+type CopyButtonVariant = 'compact' | 'outlined' | 'primary';
 
 export interface CopyButtonProps extends Omit<
   ComponentPropsWithRef<'button'>,
@@ -1501,14 +1502,41 @@ export interface CopyButtonProps extends Omit<
   copiedAriaLabel?: string;
   /** Accessible name after a failed copy. Defaults to `Failed to copy ${itemLabel}`. */
   failedAriaLabel?: string;
-  /** Background surface preset (`'white'` or `'subtle'`). Defaults to `'white'`. */
+  /**
+   * Visual button style:
+   * - `'compact'` (default): 24x24px minimum target surface button.
+   * - `'outlined'`: Material 3 `OutlinedButton` primitive.
+   * - `'primary'`: Material 3 `ActionButton` (`tone="primary"`) primitive.
+   */
+  variant?: CopyButtonVariant;
+  /** Standard Material 3 button size token (`'sm'`, `'md'`, `'lg'`) for `'outlined'` and `'primary'` variants. Defaults to `'sm'`. */
+  size?: ButtonSize;
+  /** Background surface preset (`'white'` or `'subtle'`) for the `'compact'` variant. Defaults to `'white'`. */
   surface?: CopyButtonSurface;
+  /** Visible idle label. Defaults to `'Copy'`. */
+  label?: string;
+  /** Visible copied confirmation label. Defaults to `'Copied'`. */
+  copiedLabel?: string;
+  /** Visible failure label. Defaults to `'Copy failed'`. */
+  failedLabel?: string;
+  /** Render leading Copy / Check / error icons alongside the label. Defaults to `true` for `'compact'` and `false` for `'outlined'` / `'primary'`. */
+  showIcon?: boolean;
+  /** Milliseconds before copied/failed state resets to idle. */
+  resetMs?: number;
   /** Enables legacy `document.execCommand('copy')` fallback when Clipboard API is unavailable. Defaults to `true`. */
   allowExecCommandFallback?: boolean;
   /** Resets `'failed'` status back to `'idle'` after the feedback timeout. Defaults to `true`. */
   resetStatusOnTimeout?: boolean;
   /** Optional callback invoked whenever the copy feedback status changes. */
   onStatusChange?: (status: CopyFeedbackStatus) => void;
+  /** Optional callback invoked after a successful copy with the user-facing status message. */
+  onCopySuccess?: (message: string) => void;
+  /**
+   * Optional callback invoked when copying fails with the user-facing error message.
+   * When provided, suppresses the polite `useLiveAnnounce` fallback so a parent `role="alert"`
+   * region does not double-announce the error.
+   */
+  onCopyError?: (message: string) => void;
 }
 
 const COPY_BUTTON_SURFACES: Record<CopyButtonSurface, string> = {
@@ -1528,10 +1556,19 @@ export function CopyButton({
   ariaLabel,
   copiedAriaLabel,
   failedAriaLabel,
+  variant = 'compact',
+  size = 'sm',
   surface = 'white',
+  label = 'Copy',
+  copiedLabel = 'Copied',
+  failedLabel = 'Copy failed',
+  showIcon,
+  resetMs,
   allowExecCommandFallback = true,
   resetStatusOnTimeout = true,
   onStatusChange,
+  onCopySuccess,
+  onCopyError,
   className,
   ...props
 }: CopyButtonProps) {
@@ -1544,12 +1581,29 @@ export function CopyButton({
   const resolvedIdleAriaLabel = ariaLabel ?? `Copy ${itemLabel}`;
   const resolvedCopiedAriaLabel = copiedAriaLabel ?? `Copied ${itemLabel}`;
   const resolvedFailedAriaLabel = failedAriaLabel ?? `Failed to copy ${itemLabel}`;
+  const successMessage = copiedAriaLabel ?? `Copied ${itemLabel} to clipboard.`;
+  const failureMessage =
+    failedAriaLabel ?? `Failed to copy ${itemLabel}. Copy it manually or try again.`;
+
+  const handleSuccess = useCallback(() => {
+    announce(successMessage);
+    onCopySuccess?.(successMessage);
+  }, [announce, onCopySuccess, successMessage]);
+
+  const handleError = useCallback(() => {
+    if (onCopyError) {
+      onCopyError(failureMessage);
+    } else {
+      announce(failureMessage);
+    }
+  }, [announce, failureMessage, onCopyError]);
 
   const { status, copy } = useCopyFeedback({
+    resetMs,
     allowExecCommandFallback,
     resetStatusOnTimeout,
-    onSuccess: () => announce(resolvedCopiedAriaLabel),
-    onError: () => announce(resolvedFailedAriaLabel),
+    onSuccess: handleSuccess,
+    onError: handleError,
   });
 
   useEffect(() => {
@@ -1558,19 +1612,79 @@ export function CopyButton({
 
   const isCopied = status === 'copied';
   const isFailed = status === 'failed';
+  const resolvedShowIcon = showIcon ?? variant === 'compact';
+  const accessibleName = isCopied
+    ? resolvedCopiedAriaLabel
+    : isFailed
+      ? resolvedFailedAriaLabel
+      : resolvedIdleAriaLabel;
+  const visibleLabel = isCopied ? copiedLabel : isFailed ? failedLabel : label;
+  const handleClick = () => {
+    void copy(value, copyKey);
+  };
+
+  if (variant === 'primary') {
+    const iconNode = resolvedShowIcon ? (
+      isCopied ? (
+        <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+      ) : isFailed ? (
+        <CircleExclamationPoint className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+      ) : (
+        <Copy className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+      )
+    ) : null;
+
+    return (
+      <ActionButton
+        {...props}
+        type="button"
+        tone="primary"
+        size={size}
+        icon={iconNode}
+        aria-label={accessibleName}
+        onClick={handleClick}
+        className={className}
+      >
+        {visibleLabel}
+      </ActionButton>
+    );
+  }
+
+  if (variant === 'outlined') {
+    const iconNode = resolvedShowIcon ? (
+      isCopied ? (
+        <Check className="h-3.5 w-3.5 shrink-0 text-emerald-700" aria-hidden="true" />
+      ) : isFailed ? (
+        <CircleExclamationPoint className="h-3.5 w-3.5 shrink-0 text-rose-700" aria-hidden="true" />
+      ) : (
+        <Copy className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+      )
+    ) : null;
+
+    return (
+      <OutlinedButton
+        {...props}
+        type="button"
+        size={size}
+        aria-label={accessibleName}
+        onClick={handleClick}
+        className={cx(
+          isFailed && 'border-rose-600! bg-rose-50! text-rose-700! hover:bg-rose-100!',
+          className,
+        )}
+      >
+        {iconNode}
+        <span>{visibleLabel}</span>
+      </OutlinedButton>
+    );
+  }
 
   return (
     <button
       {...props}
       type="button"
-      onClick={() => void copy(value, copyKey)}
-      aria-label={
-        isCopied
-          ? resolvedCopiedAriaLabel
-          : isFailed
-            ? resolvedFailedAriaLabel
-            : resolvedIdleAriaLabel
-      }
+      onClick={handleClick}
+      aria-label={accessibleName}
       className={cx(
         'inline-flex items-center justify-center gap-1 rounded-md border px-2.5 py-1 text-[11px] leading-4 font-medium cursor-pointer focus-ring-visible transition-colors',
         MIN_TARGET_SIZE_CLASS,
@@ -1580,14 +1694,15 @@ export function CopyButton({
         className,
       )}
     >
-      {isCopied ? (
-        <Check className="h-3 w-3 shrink-0 text-emerald-700" aria-hidden="true" />
-      ) : isFailed ? (
-        <CircleExclamationPoint className="h-3 w-3 shrink-0 text-rose-700" aria-hidden="true" />
-      ) : (
-        <Copy className="h-3 w-3 shrink-0 text-slate-500" aria-hidden="true" />
-      )}
-      <span>{isCopied ? 'Copied' : isFailed ? 'Copy failed' : 'Copy'}</span>
+      {resolvedShowIcon &&
+        (isCopied ? (
+          <Check className="h-3 w-3 shrink-0 text-emerald-700" aria-hidden="true" />
+        ) : isFailed ? (
+          <CircleExclamationPoint className="h-3 w-3 shrink-0 text-rose-700" aria-hidden="true" />
+        ) : (
+          <Copy className="h-3 w-3 shrink-0 text-slate-500" aria-hidden="true" />
+        ))}
+      <span>{visibleLabel}</span>
     </button>
   );
 }

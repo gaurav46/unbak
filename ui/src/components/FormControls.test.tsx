@@ -1868,4 +1868,101 @@ describe('FormControls', () => {
     expect(screen.getByTestId('live-announcer')).toHaveTextContent('Failed to copy SQL grants');
     expect(onStatusChange).toHaveBeenCalledWith('failed');
   });
+
+  it('supports outlined/primary CopyButton variants, execCommand fallback, and avoids double-announcing when onCopyError handles alerts', async () => {
+    const user = userEvent.setup();
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    const originalExecCommand = Object.getOwnPropertyDescriptor(document, 'execCommand');
+
+    try {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: undefined,
+      });
+      const execCommand = vi.fn().mockReturnValue(true);
+      Object.defineProperty(document, 'execCommand', {
+        configurable: true,
+        value: execCommand,
+      });
+
+      const onCopySuccess = vi.fn();
+      const onCopyError = vi.fn();
+
+      const { rerender } = render(
+        <LiveAnnouncerProvider>
+          <CopyButton
+            value="https://example.com/scim/v2"
+            itemLabel="SCIM base URL"
+            variant="outlined"
+            size="sm"
+            showIcon
+            label="Copy URL"
+            copiedLabel="URL copied"
+            failedLabel="Failed"
+            onCopySuccess={onCopySuccess}
+            onCopyError={onCopyError}
+          />
+          <CopyButton
+            value="scim_live_secret"
+            itemLabel="SCIM bearer token"
+            variant="primary"
+            size="sm"
+            showIcon
+            onCopyError={onCopyError}
+          />
+        </LiveAnnouncerProvider>,
+      );
+
+      const urlBtn = screen.getByRole('button', { name: 'Copy SCIM base URL' });
+      expect(urlBtn).toHaveTextContent('Copy URL');
+      await user.click(urlBtn);
+      expect(execCommand).toHaveBeenCalledWith('copy');
+      expect(screen.getByRole('button', { name: 'Copied SCIM base URL' })).toHaveTextContent(
+        'URL copied',
+      );
+      expect(onCopySuccess).toHaveBeenCalledWith('Copied SCIM base URL to clipboard.');
+      expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+        'Copied SCIM base URL to clipboard.',
+      );
+
+      // Failure with onCopyError invokes callback without double-announcing in LiveAnnouncerProvider.
+      execCommand.mockReturnValue(false);
+      rerender(
+        <LiveAnnouncerProvider>
+          <CopyButton
+            key="token-error"
+            value="scim_live_secret"
+            itemLabel="SCIM bearer token"
+            variant="primary"
+            size="sm"
+            showIcon
+            failedLabel="Failed"
+            onCopyError={onCopyError}
+          />
+        </LiveAnnouncerProvider>,
+      );
+
+      await user.click(screen.getByRole('button', { name: 'Copy SCIM bearer token' }));
+      await waitFor(() => {
+        expect(onCopyError).toHaveBeenCalledWith(
+          'Failed to copy SCIM bearer token. Copy it manually or try again.',
+        );
+      });
+      expect(
+        screen.getByRole('button', { name: 'Failed to copy SCIM bearer token' }),
+      ).toHaveTextContent('Failed');
+      expect(screen.getByTestId('live-announcer')).not.toHaveTextContent(/failed to copy/i);
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, 'clipboard', originalClipboard);
+      } else {
+        Reflect.deleteProperty(navigator, 'clipboard');
+      }
+      if (originalExecCommand) {
+        Object.defineProperty(document, 'execCommand', originalExecCommand);
+      } else {
+        Reflect.deleteProperty(document, 'execCommand');
+      }
+    }
+  });
 });
