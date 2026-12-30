@@ -15,6 +15,7 @@
 | `ci.yml` · **workflows** | same | Verifies every job in `.github/workflows/*.yml` declares a positive integer `timeout-minutes`, every external `uses:` action in `.github/workflows/*.yml` and `.github/actions/*` is pinned to a 40-character commit SHA, every external container image in `Dockerfile`, `Dockerfile.release`, and `deploy/docker-compose.yml` is pinned to a `@sha256:` digest, Rust toolchain versions across `Cargo.toml`, `Dockerfile`, `deploy/docker-compose.yml`, and non-nightly steps in `.github/workflows/*.yml` and `.github/actions/*` match `rust-toolchain.toml` while nightly steps and `cargo +nightly-YYYY-MM-DD` invocations across `.github/workflows/*.yml` and `.github/actions/*` share one exact dated `nightly-YYYY-MM-DD` pin (rejecting bare `nightly`, plus exact `X.Y.Z` pins on `mlugg/setup-zig` steps, exact `<tool>@X.Y.Z` pins on `taiki-e/install-action` steps, and all `migrations/*.up.sql` files mounted in Compose), `.github/scripts/check_toolchain_sync.py` enforces both `jobs.rust` guardrails in `.github/workflows/ci.yml` (verifying that `Prepend rustup shims to PATH` and `Verify active rustc version` exist and stay ordered before and after `dtolnay/rust-toolchain`, respectively), release manifest versions (`Cargo.toml` `[workspace.package].version` and internal `crates/` `[workspace.dependencies]` pins, `deploy/helm/unbak/Chart.yaml`, `ui/package.json`, `ui/package-lock.json`) stay consistent, `#[ignore]` tests are reserved for Docker/factory integration rather than manual benchmarks and non-ignored `#[test]`/`#[tokio::test]` functions do not embed benchmark names or wall-clock p95/speedup/relative-timing assertions (benchmarks belong in `crates/<crate>/benches/` as `[[bench]]` targets with `harness = false`), and `.github/scripts` unit tests (`test_*.py`) pass | Yes |
 | `ci.yml` · **compose** | same | Validates `deploy/docker-compose.yml` across all profiles (`--profile app --profile ui config --quiet`), starts the default infrastructure services (`postgres`, `clickhouse`, `minio`) until healthy within 120 s (applying all SQL init migrations), runs `python3 .github/scripts/verify_migrations_roundtrip.py` (reverse `.down.sql` rollback, empty catalog check, forward `.up.sql` re-apply, and `pg_dump --schema-only` parity check), and dumps logs on failure before tearing down volumes | Yes |
 | `ci.yml` · **deploy-scripts** | same | Runs Python unit tests under `deploy/dev/` (`python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v`) | Yes |
+| `ci.yml` · **python-sdk** | same | Caches `~/.cache/pip` and validates the isolated Python packages (`unbak-sdk`, `apache-airflow-providers-unbak`, `dagster-unbak`) in separate pinned virtualenvs: runs SDK & OpenAPI contract tests (`docs/api/openapi.json`), `ruff check .`, isolated wheel builds (`python -m build --wheel`), Airflow provider tests, and Dagster integration tests | Yes |
 | `ci.yml` · **containers** | same | Builds both `Dockerfile` targets (`unbak-server`, `unbak-worker`) sequentially in one `Containers · build` job on a shared BuildKit daemon (compiling both binaries once in the unified `builder` stage branched from `cacher` with `--locked`, without pushing, and removing `/src/target` in the same layer after stripping `/out/*`); both `unbak-server` and `unbak-worker` restore the single `ci-containers-builder` BuildKit GHA cache scope on all events, while only `unbak-server` exports `cache-to` (`mode=max`) on `main` pushes so `unbak-worker` reuses the cached `builder` stage (remote or local) without a second cache export | Yes |
 | `pr-title.yml` · **pr-title** | PR (open, edit, reopen, sync), merge queue | PR title follows Conventional Commits (it becomes the squash commit) | Yes |
 | `ci.yml` · **dco** | PR | Every non-bot commit has `Signed-off-by` | When `ENFORCE_DCO=true` |
@@ -74,7 +75,7 @@ CI never hangs waiting for an unavailable runner.
   `rust` to the single-slot macOS runner lets it start immediately after `detect` without queuing
   behind `ui` or lightweight checks and avoids mutating host Python packages.
 - **Always `ubuntu-latest`**: `detect` (performs runner selection), `ui-checks`, `ui-unit`, `ui-e2e`, `ui`, `helm`, `workflows`,
-  `deploy-scripts`, `dco`, `internal-terms`, `docs` (`lycheeverse/lychee-action` downloads a Linux
+  `deploy-scripts`, `python-sdk`, `dco`, `internal-terms`, `docs` (`lycheeverse/lychee-action` downloads a Linux
   binary and uses GNU `install` flags), `deny` (`EmbarkStudios/cargo-deny-action` is a Linux-only
   Docker container action), `fuzz-smoke-target` (`--target x86_64-unknown-linux-gnu`),
   `fuzz-smoke`, `integration-smoke`, `compose`, and `containers` (Docker-backed jobs).
@@ -212,6 +213,18 @@ docker compose -f deploy/docker-compose.yml down -v
 
 ```bash
 python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v
+```
+
+### Python SDK & orchestrators (`python-sdk` job)
+
+```bash
+python3 -m venv .venv-python-sdk
+.venv-python-sdk/bin/pip install -e python/unbak-sdk pytest pytest-asyncio ruff build
+(cd python && ../.venv-python-sdk/bin/pytest -v tests/test_sdk_client.py tests/test_openapi_contract.py)
+(cd python && ../.venv-python-sdk/bin/ruff check .)
+.venv-python-sdk/bin/python -m build --wheel --outdir /tmp/unbak-wheels python/unbak-sdk
+.venv-python-sdk/bin/python -m build --wheel --outdir /tmp/unbak-wheels python/apache-airflow-providers-unbak
+.venv-python-sdk/bin/python -m build --wheel --outdir /tmp/unbak-wheels python/dagster-unbak
 ```
 
 ### Docs and deck (`docs` job)

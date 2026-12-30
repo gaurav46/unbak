@@ -24,6 +24,10 @@ class UnbakResource(ConfigurableResource):
         default=True,
         description="Whether to verify TLS certificates (enabled by default).",
     )
+    allow_http: bool = Field(
+        default=False,
+        description="Allow insecure http:// URLs for non-loopback hosts.",
+    )
     ca_bundle_path: str | None = Field(
         default=None,
         description="Optional path to a custom CA bundle PEM file for TLS verification.",
@@ -35,12 +39,13 @@ class UnbakResource(ConfigurableResource):
     poll_interval: float = Field(default=5.0, gt=0.0, description="Run status poll interval in seconds.")
     run_timeout: float | None = Field(
         default=None,
+        gt=0.0,
         description="Optional maximum wall-clock seconds to wait for a run to commit.",
     )
 
     def get_client(self, *, transport: httpx.BaseTransport | None = None) -> UnbakClient:
         """Create a configured :class:`UnbakClient` instance."""
-        validated_url = validate_base_url(self.base_url)
+        validated_url = validate_base_url(self.base_url, allow_http=self.allow_http)
         validated_token = validate_api_token(self.api_token)
         retry_config = RetryConfig(
             max_retries=self.max_retries,
@@ -52,6 +57,7 @@ class UnbakResource(ConfigurableResource):
             base_url=validated_url,
             api_token=validated_token,
             verify=verify,
+            allow_http=self.allow_http,
             timeout=self.timeout,
             retry_config=retry_config,
             transport=transport,
@@ -66,6 +72,6 @@ class UnbakResource(ConfigurableResource):
     def safe_metadata(self) -> dict[str, Any]:
         """Return non-sensitive connection metadata for diagnostics."""
         return {
-            "base_url": validate_base_url(self.base_url),
+            "base_url": validate_base_url(self.base_url, allow_http=self.allow_http),
             "verify_ssl": self.verify_ssl,
         }

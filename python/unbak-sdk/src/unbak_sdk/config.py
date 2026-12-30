@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ipaddress
+import math
 import re
 from dataclasses import dataclass
 from urllib.parse import parse_qsl, urlsplit
@@ -54,11 +56,25 @@ class RetryConfig:
         return min(delay, self.max_delay)
 
 
-def validate_base_url(base_url: str) -> str:
+def _is_loopback_host(hostname: str) -> bool:
+    """Return True if hostname is localhost or a loopback IP address."""
+    lowered = hostname.lower().rstrip(".")
+    if lowered == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        return False
+
+
+def validate_base_url(base_url: str, *, allow_http: bool = False) -> str:
     """Validate and normalize an unbak server base URL.
 
-    Rejects missing schemes, non-HTTP(S) schemes, embedded userinfo credentials,
-    and URL query parameters (especially plain-text credential leaks).
+    Enforces ``https://`` by default (loopback hosts such as ``localhost``,
+    ``127.0.0.1``, and ``::1`` are allowed over ``http://``; other ``http://``
+    hosts require ``allow_http=True``). Rejects missing schemes, non-HTTP(S)
+    schemes, invalid ports, embedded userinfo credentials, and URL query
+    parameters or fragments.
     """
     if not isinstance(base_url, str) or not base_url.strip():
         raise UnbakConfigError("base_url must be a non-empty string")
@@ -71,6 +87,10 @@ def validate_base_url(base_url: str) -> str:
         )
     if not parts.hostname:
         raise UnbakConfigError("base_url must include a valid hostname")
+    try:
+        _ = parts.port
+    except ValueError as exc:
+        raise UnbakConfigError(f"base_url contains an invalid port: {exc}") from None
     if parts.username is not None or parts.password is not None:
         raise UnbakConfigError(
             "base_url must not contain embedded userinfo credentials; use Bearer tokens instead"
@@ -85,8 +105,23 @@ def validate_base_url(base_url: str) -> str:
         raise UnbakConfigError("base_url must not contain query parameters")
     if parts.fragment:
         raise UnbakConfigError("base_url must not contain URL fragments")
+    if parts.scheme == "http" and not allow_http and not _is_loopback_host(parts.hostname):
+        raise UnbakConfigError(
+            "base_url must use https for non-loopback hosts "
+            "(pass allow_http=True to explicitly allow insecure http://)"
+        )
 
     return raw.rstrip("/")
+
+
+def validate_positive_float(name: str, value: float) -> float:
+    """Validate that a numeric timeout or interval is a finite value > 0."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise UnbakConfigError(f"{name} must be a positive number (got {value!r})")
+    numeric = float(value)
+    if not math.isfinite(numeric) or numeric <= 0.0:
+        raise UnbakConfigError(f"{name} must be a finite number > 0 (got {value!r})")
+    return numeric
 
 
 def validate_api_token(api_token: str) -> str:

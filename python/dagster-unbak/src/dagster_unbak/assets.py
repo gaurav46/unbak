@@ -23,11 +23,14 @@ from unbak_sdk import (
     RunStatus,
     StartRunRequest,
     UnbakAPIError,
+    UnbakAuthenticationError,
+    UnbakAuthorizationError,
     UnbakError,
     UnbakNotFoundError,
     UnbakRunAbortedError,
     UnbakRunFailedError,
     UnbakRunTimeoutError,
+    validate_positive_float,
 )
 
 DepSpec = AssetKey | AssetDep | str
@@ -136,6 +139,8 @@ def _build_single_pipeline_asset(
                         report = client.get_compliance_report(final_run.id)
                         report_id = str(report.id)
                         report_hash = report.report_hash
+                    except (UnbakAuthenticationError, UnbakAuthorizationError):
+                        raise
                     except (UnbakNotFoundError, UnbakAPIError) as exc:
                         context.log.debug(
                             f"Compliance report not attached for run {final_run.id}: {exc}"
@@ -206,6 +211,11 @@ def build_unbak_assets_definitions(
     selected pipeline to an :class:`AssetSpec`, and returns executable asset
     definitions ready for ``Definitions(assets=[...], resources={"unbak": ...})``.
     """
+    if poll_interval is not None:
+        poll_interval = validate_positive_float("poll_interval", poll_interval)
+    if timeout is not None:
+        timeout = validate_positive_float("timeout", timeout)
+
     effective_translator = translator or UnbakTranslator(
         key_prefix=key_prefix,
         group_name=group_name,

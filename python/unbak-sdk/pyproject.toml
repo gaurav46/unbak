@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "unbak-sdk"
 version = "0.1.0"
 description = "Typed synchronous and asynchronous Python SDK for the unbak REST API."
-readme = "../README.md"
+readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.10"
 dependencies = [

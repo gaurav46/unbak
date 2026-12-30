@@ -23,6 +23,7 @@ from unbak_sdk import (
     RetryConfig,
     RunStatus,
     StartRunRequest,
+    UnbakAPIError,
     UnbakAuthenticationError,
     UnbakAuthorizationError,
     UnbakClient,
@@ -46,13 +47,35 @@ def test_url_and_token_security_validation() -> None:
     with pytest.raises(UnbakConfigError, match="http or https"):
         UnbakClient("ftp://unbak.example.com", TEST_TOKEN)
 
+    with pytest.raises(UnbakConfigError, match="https for non-loopback"):
+        UnbakClient("http://unbak.example.com", TEST_TOKEN)
+
     with pytest.raises(UnbakConfigError, match="api_token"):
         UnbakClient("https://unbak.example.com", "   ")
 
+    for bad_timeout in (0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(UnbakConfigError, match="timeout"):
+            UnbakClient("https://unbak.example.com", TEST_TOKEN, timeout=bad_timeout)
+
+    # Loopback http:// hosts are permitted by default
+    for loopback_url in ("http://localhost:8080", "http://127.0.0.1:8080", "http://[::1]:8080"):
+        with UnbakClient(loopback_url, TEST_TOKEN) as loopback_client:
+            assert loopback_client.base_url == loopback_url
+            assert loopback_client._client.follow_redirects is False
+
+    # Non-loopback http:// requires explicit allow_http=True
+    with UnbakClient("http://unbak.example.com", TEST_TOKEN, allow_http=True) as http_client:
+        assert http_client.base_url == "http://unbak.example.com"
+        assert http_client._client.follow_redirects is False
+
     client = UnbakClient("https://unbak.example.com/", TEST_TOKEN)
     assert client.verify is True
+    assert client._client.follow_redirects is False
     assert TEST_TOKEN not in repr(client)
     client.close()
+
+    async_client = AsyncUnbakClient("https://unbak.example.com/", TEST_TOKEN)
+    assert async_client._client.follow_redirects is False
 
 
 def test_sync_client_all_endpoints_and_auth_header() -> None:
@@ -187,6 +210,76 @@ def test_retries_5xx_and_transport_errors_with_bounded_backoff() -> None:
     assert sleeps == [0.5, 0.75]
 
 
+@pytest.mark.parametrize("failure_mode", ["timeout", "5xx"])
+def test_start_run_is_not_retried_on_timeout_or_5xx(failure_mode: str) -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if failure_mode == "timeout":
+            raise httpx.ReadTimeout("read timed out after server accepted request")
+        return httpx.Response(503, json={"message": "service unavailable"})
+
+    sleeps: list[float] = []
+    expected_exc = UnbakTransportError if failure_mode == "timeout" else UnbakServerError
+    with (
+        UnbakClient(
+            "https://unbak.example.com",
+            TEST_TOKEN,
+            retry_config=RetryConfig(max_retries=3, initial_delay=0.1, max_delay=1.0),
+            transport=httpx.MockTransport(handler),
+            sleep_fn=sleeps.append,
+        ) as client,
+        pytest.raises(expected_exc),
+    ):
+        client.start_run(PIPELINE_ID)
+
+    assert calls == 1, "Non-idempotent POST start_run must never be retried"
+    assert sleeps == []
+
+
+async def test_async_start_run_is_not_retried_on_timeout_or_5xx() -> None:
+    calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        raise httpx.ReadTimeout("read timed out")
+
+    sleeps: list[float] = []
+
+    async def _record_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    async with AsyncUnbakClient(
+        "https://unbak.example.com",
+        TEST_TOKEN,
+        retry_config=RetryConfig(max_retries=3, initial_delay=0.1, max_delay=1.0),
+        transport=httpx.MockTransport(handler),
+        sleep_fn=_record_sleep,
+    ) as client:
+        with pytest.raises(UnbakTransportError):
+            await client.start_run(PIPELINE_ID)
+
+    assert calls == 1, "Non-idempotent async POST start_run must never be retried"
+    assert sleeps == []
+
+
+def test_2xx_invalid_json_raises_api_error() -> None:
+    with (
+        UnbakClient(
+            "https://unbak.example.com",
+            TEST_TOKEN,
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(200, text="<html>upstream proxy</html>")
+            ),
+        ) as client,
+        pytest.raises(UnbakAPIError, match="Invalid JSON"),
+    ):
+        client.get_run(RUN_ID)
+
+
 def test_exhausted_5xx_raises_server_error_and_transport_raises_transport_error() -> None:
     with UnbakClient(
         "https://unbak.example.com",
@@ -284,14 +377,20 @@ def test_wait_for_run_timeout_aborts_when_configured() -> None:
         TEST_TOKEN,
         transport=httpx.MockTransport(handler),
         sleep_fn=lambda _: None,
-    ) as client, pytest.raises(UnbakRunTimeoutError):
-        client.wait_for_run(
-            RUN_ID,
-            poll_interval=0.01,
-            timeout=0.0,
-            abort_on_timeout=True,
-            timeout_abort_reason="unit test timeout",
-        )
+    ) as client:
+        with pytest.raises(UnbakConfigError, match="poll_interval"):
+            client.wait_for_run(RUN_ID, poll_interval=0.0)
+        with pytest.raises(UnbakConfigError, match="timeout"):
+            client.wait_for_run(RUN_ID, poll_interval=0.01, timeout=0.0)
+
+        with pytest.raises(UnbakRunTimeoutError):
+            client.wait_for_run(
+                RUN_ID,
+                poll_interval=0.001,
+                timeout=0.001,
+                abort_on_timeout=True,
+                timeout_abort_reason="unit test timeout",
+            )
 
     assert aborted_reasons == ["unit test timeout"]
 
@@ -319,6 +418,6 @@ async def test_async_client_retries_and_wait_for_run() -> None:
         sleep_fn=_no_sleep,
     ) as client:
         assert TEST_TOKEN not in repr(client)
-        run = await client.wait_for_run(RUN_ID, poll_interval=0.0)
+        run = await client.wait_for_run(RUN_ID, poll_interval=0.001)
         assert run.status is RunStatus.COMMITTED
         assert calls == 3

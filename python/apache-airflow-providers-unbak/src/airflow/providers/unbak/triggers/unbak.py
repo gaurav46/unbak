@@ -10,11 +10,18 @@ from typing import Any
 
 from airflow.providers.unbak._compat import BaseTrigger, TriggerEvent
 from airflow.providers.unbak.hooks.unbak import UnbakHook
-from unbak_sdk import RunStatus, UnbakError
+from unbak_sdk import RunStatus, UnbakError, redact_secrets, validate_positive_float
 
 
 class UnbakRunTrigger(BaseTrigger):
-    """Deferrable trigger that polls ``GET /api/runs/{id}`` until a terminal state."""
+    """Deferrable trigger that polls ``GET /api/runs/{id}`` until a terminal state.
+
+    Both ``abort_on_timeout`` and ``abort_on_cancel`` default to ``False`` so
+    monitoring triggers do not unexpectedly abort externally managed runs.
+    Operators that own the run lifecycle (such as ``UnbakTriggerRunOperator``)
+    explicitly opt in by passing ``abort_on_timeout=True`` and
+    ``abort_on_cancel=True``.
+    """
 
     def __init__(
         self,
@@ -23,14 +30,14 @@ class UnbakRunTrigger(BaseTrigger):
         unbak_conn_id: str = UnbakHook.default_conn_name,
         poll_interval: float = 5.0,
         timeout: float | None = None,
-        abort_on_timeout: bool = True,
-        abort_on_cancel: bool = True,
+        abort_on_timeout: bool = False,
+        abort_on_cancel: bool = False,
     ) -> None:
         super().__init__()
         self.run_id = str(run_id)
         self.unbak_conn_id = unbak_conn_id
-        self.poll_interval = float(poll_interval)
-        self.timeout = float(timeout) if timeout is not None else None
+        self.poll_interval = validate_positive_float("poll_interval", poll_interval)
+        self.timeout = validate_positive_float("timeout", timeout) if timeout is not None else None
         self.abort_on_timeout = abort_on_timeout
         self.abort_on_cancel = abort_on_cancel
 
@@ -108,18 +115,29 @@ class UnbakRunTrigger(BaseTrigger):
                     await asyncio.sleep(sleep_for)
             except asyncio.CancelledError:
                 if self.abort_on_cancel:
-                    with contextlib.suppress(UnbakError):
-                        await client.abort_run(
-                            self.run_id,
-                            reason="Airflow deferrable trigger cancelled",
+                    # Shield best-effort abort from repeated cancellation signals
+                    # and bound it to 5s so triggerer shutdown cannot stall.
+                    with contextlib.suppress(UnbakError, asyncio.TimeoutError, asyncio.CancelledError):
+                        await asyncio.wait_for(
+                            asyncio.shield(
+                                client.abort_run(
+                                    self.run_id,
+                                    reason="Airflow deferrable trigger cancelled",
+                                )
+                            ),
+                            timeout=5.0,
                         )
                 raise
             except Exception as exc:
+                safe_msg = redact_secrets(
+                    str(exc),
+                    token=getattr(client, "_api_token", None),
+                )
                 yield TriggerEvent(
                     {
                         "status": "error",
                         "run_id": self.run_id,
-                        "message": str(exc),
+                        "message": safe_msg,
                     }
                 )
                 return

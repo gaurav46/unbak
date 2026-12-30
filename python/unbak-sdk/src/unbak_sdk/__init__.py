@@ -1,7 +1,13 @@
 """Public exports for the unbak Python SDK."""
 
 from .client import AsyncUnbakClient, UnbakClient
-from .config import RetryConfig, redact_secrets, validate_api_token, validate_base_url
+from .config import (
+    RetryConfig,
+    redact_secrets,
+    validate_api_token,
+    validate_base_url,
+    validate_positive_float,
+)
 from .exceptions import (
     UnbakAPIError,
     UnbakAuthenticationError,
@@ -89,4 +95,5 @@ __all__ = [
     "redact_secrets",
     "validate_api_token",
     "validate_base_url",
+    "validate_positive_float",
 ]

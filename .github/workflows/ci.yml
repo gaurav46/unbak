@@ -455,21 +455,50 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Python SDK, Airflow provider, and Dagster packages
+      - name: Cache pip wheel downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-python-sdk-pip-${{ hashFiles('python/**/pyproject.toml', '.github/workflows/ci.yml') }}
+          restore-keys: |
+            ${{ runner.os }}-python-sdk-pip-
+      - name: Install and test unbak-sdk, OpenAPI contract, lint & wheel builds
         run: |
           python3 -m venv .venv-python-sdk
           .venv-python-sdk/bin/pip install --upgrade pip
           .venv-python-sdk/bin/pip install \
             -e python/unbak-sdk \
+            pytest==9.2.0 \
+            pytest-asyncio==1.5.0 \
+            ruff==0.17.8 \
+            build==1.6.1
+          (cd python && ../.venv-python-sdk/bin/pytest -v tests/test_sdk_client.py tests/test_openapi_contract.py)
+          (cd python && ../.venv-python-sdk/bin/ruff check .)
+          .venv-python-sdk/bin/python -m build --wheel --outdir /tmp/unbak-wheels python/unbak-sdk
+          .venv-python-sdk/bin/python -m build --wheel --outdir /tmp/unbak-wheels python/apache-airflow-providers-unbak
+          .venv-python-sdk/bin/python -m build --wheel --outdir /tmp/unbak-wheels python/dagster-unbak
+      - name: Install and test Apache Airflow provider (isolated venv)
+        run: |
+          python3 -m venv .venv-python-airflow
+          .venv-python-airflow/bin/pip install --upgrade pip
+          .venv-python-airflow/bin/pip install \
+            -e python/unbak-sdk \
             -e python/apache-airflow-providers-unbak \
+            apache-airflow==3.4.1 \
+            pytest==9.2.0 \
+            pytest-asyncio==1.5.0
+          (cd python && ../.venv-python-airflow/bin/pytest -v tests/test_airflow_provider.py)
+      - name: Install and test Dagster integration (isolated venv)
+        run: |
+          python3 -m venv .venv-python-dagster
+          .venv-python-dagster/bin/pip install --upgrade pip
+          .venv-python-dagster/bin/pip install \
+            -e python/unbak-sdk \
             -e python/dagster-unbak \
-            pytest pytest-asyncio ruff
-      - name: Run Python SDK, orchestrator, and OpenAPI contract tests
-        working-directory: python
-        run: ../.venv-python-sdk/bin/pytest -v
-      - name: Lint Python packages with ruff
-        working-directory: python
-        run: ../.venv-python-sdk/bin/ruff check .
+            dagster==1.13.35 \
+            pytest==9.2.0 \
+            pytest-asyncio==1.5.0
+          (cd python && ../.venv-python-dagster/bin/pytest -v tests/test_dagster_integration.py)
 
   containers:
     name: Containers · build

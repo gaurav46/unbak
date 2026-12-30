@@ -17,6 +17,8 @@ from unbak_sdk import (
     UnbakRunAbortedError,
     UnbakRunFailedError,
     UnbakRunTimeoutError,
+    redact_secrets,
+    validate_positive_float,
 )
 
 
@@ -51,6 +53,7 @@ class UnbakTriggerRunOperator(BaseOperator):
         poll_interval: float = 5.0,
         timeout: float | None = None,
         abort_on_timeout: bool = True,
+        abort_on_cancel: bool = True,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -63,9 +66,10 @@ class UnbakTriggerRunOperator(BaseOperator):
         self.diagnostic_reason = diagnostic_reason
         self.asynchronous = asynchronous
         self.deferrable = deferrable
-        self.poll_interval = float(poll_interval)
-        self.timeout = float(timeout) if timeout is not None else None
+        self.poll_interval = validate_positive_float("poll_interval", poll_interval)
+        self.timeout = validate_positive_float("timeout", timeout) if timeout is not None else None
         self.abort_on_timeout = abort_on_timeout
+        self.abort_on_cancel = abort_on_cancel
         self._active_run_id: str | None = None
 
     def _get_hook(self) -> UnbakHook:
@@ -147,6 +151,7 @@ class UnbakTriggerRunOperator(BaseOperator):
                     poll_interval=self.poll_interval,
                     timeout=self.timeout,
                     abort_on_timeout=self.abort_on_timeout,
+                    abort_on_cancel=self.abort_on_cancel,
                 ),
                 method_name="execute_complete",
             )
@@ -192,7 +197,8 @@ class UnbakTriggerRunOperator(BaseOperator):
 
     def on_kill(self) -> None:
         """Abort the active unbak run if Airflow cancels or kills this task."""
-        if not self._active_run_id:
+        if not self.abort_on_cancel or not self._active_run_id:
+            self._active_run_id = None
             return
         run_id = self._active_run_id
         self.log.warning("Airflow task killed; aborting active unbak run %s", run_id)
@@ -202,6 +208,10 @@ class UnbakTriggerRunOperator(BaseOperator):
                 reason="Airflow task killed or cancelled",
             )
         except Exception as exc:
-            self.log.error("Failed to abort unbak run %s during on_kill: %s", run_id, exc)
+            self.log.error(
+                "Failed to abort unbak run %s during on_kill: %s",
+                run_id,
+                redact_secrets(str(exc)),
+            )
         finally:
             self._active_run_id = None

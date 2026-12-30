@@ -248,3 +248,53 @@ def test_materialize_aborts_active_run_on_cancellation() -> None:
             dg.materialize(assets=assets, resources={"unbak": resource})
 
     assert aborted_reasons == ["Dagster asset materialization cancelled"]
+
+
+def test_resource_validates_run_timeout_and_https_default() -> None:
+    from pydantic import ValidationError
+
+    from unbak_sdk import UnbakConfigError
+
+    with pytest.raises(ValidationError):
+        UnbakResource(
+            base_url="https://unbak.example.com",
+            api_token=TEST_TOKEN,
+            run_timeout=0.0,
+        )
+
+    insecure = UnbakResource(base_url="http://unbak.example.com", api_token=TEST_TOKEN)
+    with pytest.raises(UnbakConfigError, match="https"):
+        insecure.get_client()
+
+    opt_in = UnbakResource(
+        base_url="http://unbak.example.com",
+        api_token=TEST_TOKEN,
+        allow_http=True,
+    )
+    with opt_in.get_client() as client:
+        assert client.base_url == "http://unbak.example.com"
+
+
+@pytest.mark.parametrize("report_status", [401, 403])
+def test_materialize_does_not_swallow_auth_errors_on_compliance_report(report_status: int) -> None:
+    def handler(
+        method: str, path: str, headers: dict[str, str], body: dict[str, Any] | None
+    ) -> tuple[int, Any]:
+        if method == "GET" and path == "/api/pipelines":
+            return 200, [make_pipeline_payload()]
+        if method == "POST" and path == f"/api/pipelines/{PIPELINE_ID}/runs":
+            return 201, make_run_payload(status="committed", data_committed=True)
+        if method == "GET" and path == f"/api/runs/{RUN_ID}/compliance-report":
+            return report_status, {"message": "permission denied"}
+        return 404, {"message": "not found"}
+
+    with _mock_unbak_server(handler) as base_url:
+        resource = UnbakResource(base_url=base_url, api_token=TEST_TOKEN, poll_interval=0.01)
+        workspace = UnbakWorkspace(resource=resource)
+        assets = build_unbak_assets_definitions(workspace=workspace, include_compliance_report=True)
+
+        result = dg.materialize(assets=assets, resources={"unbak": resource}, raise_on_error=False)
+        assert result.success is False
+        failure_events = [e for e in result.all_events if e.is_step_failure]
+        assert len(failure_events) == 1
+        assert str(report_status) in str(failure_events[0].step_failure_data)

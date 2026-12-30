@@ -9,7 +9,7 @@ Create a dedicated personal API token via `POST /api/auth/tokens` (or the unbak 
 - `catalog:read` — list pipelines (`GET /api/pipelines`), poll run status (`GET /api/runs/{id}`), and fetch compliance reports and lineage (`GET /api/runs/{id}/compliance-report`, `GET /api/runs/{id}/lineage`).
 - `runs:execute` — start pipeline runs (`POST /api/pipelines/{id}/runs`) and abort active runs on task cancellation or timeout (`POST /api/runs/{id}/abort`).
 
-Store the token in your orchestrator's secret backend (Airflow connection password or Dagster `EnvVar`). Never place tokens in URL query parameters or plaintext logs. TLS certificate verification is enabled by default.
+Store the token in your orchestrator's secret backend (Airflow connection password or Dagster `EnvVar`). Never place tokens in URL query parameters or plaintext logs. HTTPS is required by default for non-loopback hosts (pass `allow_http=True` only when explicitly targeting non-loopback HTTP), redirects are disabled (`follow_redirects=False`), and TLS certificate verification is enabled by default.
 
 ---
 

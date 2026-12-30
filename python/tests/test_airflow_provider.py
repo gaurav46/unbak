@@ -105,6 +105,105 @@ def test_hook_rejects_query_credentials_and_missing_password() -> None:
         hook.get_conn()
 
 
+def test_hook_url_builder_validates_userinfo_ipv6_ports_and_https() -> None:
+    hook = UnbakHook(unbak_conn_id="unbak_default")
+
+    # Embedded userinfo must NOT be silently stripped when port is also set
+    with (
+        patch.object(
+            hook,
+            "get_connection",
+            return_value=_fake_connection(
+                host="https://user:pass@unbak.example.com",
+                port=8443,
+            ),
+        ),
+        pytest.raises(AirflowException, match="userinfo"),
+    ):
+        hook.get_conn()
+
+    # Non-loopback http:// rejected unless allow_http=True
+    with (
+        patch.object(
+            hook,
+            "get_connection",
+            return_value=_fake_connection(host="http://unbak.example.com"),
+        ),
+        pytest.raises(AirflowException, match="https"),
+    ):
+        hook.get_conn()
+
+    # IPv6 literal with explicit scheme and separate port
+    with patch.object(
+        hook,
+        "get_connection",
+        return_value=_fake_connection(host="https://[::1]", port=8443),
+    ), hook.get_conn() as client:
+        assert client.base_url == "https://[::1]:8443"
+
+    # Bare IPv6 loopback host with http scheme and port
+    with patch.object(
+        hook,
+        "get_connection",
+        return_value=_fake_connection(host="::1", schema="http", port=8080),
+    ), hook.get_conn() as client:
+        assert client.base_url == "http://[::1]:8080"
+
+    # Existing port in URL is preserved; path containing :port does not prevent appending port
+    with patch.object(
+        hook,
+        "get_connection",
+        return_value=_fake_connection(host="https://unbak.example.com:9000", port=8443),
+    ), hook.get_conn() as client:
+        assert client.base_url == "https://unbak.example.com:9000"
+
+    with patch.object(
+        hook,
+        "get_connection",
+        return_value=_fake_connection(host="https://unbak.example.com/v1:8443", port=8443),
+    ), hook.get_conn() as client:
+        assert client.base_url == "https://unbak.example.com:8443/v1:8443"
+
+    # Non-positive timeout in extra is rejected
+    with (
+        patch.object(
+            hook,
+            "get_connection",
+            return_value=_fake_connection(extra={"timeout": 0}),
+        ),
+        pytest.raises(AirflowException, match="timeout"),
+    ):
+        hook.get_conn()
+
+
+async def test_hook_and_trigger_redact_secrets_from_unexpected_exceptions() -> None:
+    def exploding_handler(request: httpx.Request) -> httpx.Response:
+        raise RuntimeError(f"unexpected failure with Bearer {TEST_TOKEN} and raw={TEST_TOKEN}")
+
+    hook = UnbakHook(transport=httpx.MockTransport(exploding_handler))
+    with patch.object(hook, "get_connection", return_value=_fake_connection()):
+        ok, msg = hook.test_connection()
+        assert ok is False
+        assert TEST_TOKEN not in msg
+        assert "[REDACTED]" in msg
+
+    async def async_exploding_handler(request: httpx.Request) -> httpx.Response:
+        raise RuntimeError(f"trigger crash Bearer {TEST_TOKEN} raw={TEST_TOKEN}")
+
+    async_hook = UnbakHook(async_transport=httpx.MockTransport(async_exploding_handler))
+    trigger = UnbakRunTrigger(run_id=RUN_ID, poll_interval=0.01)
+    with (
+        patch.object(async_hook, "get_connection", return_value=_fake_connection()),
+        patch.object(trigger, "_get_hook", return_value=async_hook),
+    ):
+        events = [ev async for ev in trigger.run()]
+
+    assert len(events) == 1
+    assert events[0].payload["status"] == "error"
+    assert TEST_TOKEN not in events[0].payload["message"]
+    assert "[REDACTED]" in events[0].payload["message"]
+
+
 def test_operator_sync_mode_committed_failed_aborted_timeout_and_on_kill() -> None:
     statuses = iter(["planned", "running", "committed"])
     aborted: list[str] = []
@@ -129,7 +228,7 @@ def test_operator_sync_mode_committed_failed_aborted_timeout_and_on_kill() -> No
         pipeline_id=PIPELINE_ID,
         partition_count=8,
         selected_tables=["dbo.orders"],
-        poll_interval=0.0,
+        poll_interval=0.001,
     )
     with (
         patch.object(hook, "get_connection", return_value=_fake_connection()),
@@ -151,7 +250,7 @@ def test_operator_sync_mode_committed_failed_aborted_timeout_and_on_kill() -> No
         )
     )
     fail_op = UnbakTriggerRunOperator(
-        task_id="trigger_fail", pipeline_id=PIPELINE_ID, poll_interval=0.0
+        task_id="trigger_fail", pipeline_id=PIPELINE_ID, poll_interval=0.001
     )
     with (
         patch.object(fail_hook, "get_connection", return_value=_fake_connection()),
@@ -164,8 +263,8 @@ def test_operator_sync_mode_committed_failed_aborted_timeout_and_on_kill() -> No
     timeout_op = UnbakTriggerRunOperator(
         task_id="trigger_timeout",
         pipeline_id=PIPELINE_ID,
-        poll_interval=0.0,
-        timeout=0.0,
+        poll_interval=0.001,
+        timeout=0.001,
         abort_on_timeout=True,
     )
     timeout_aborts: list[str] = []
@@ -267,7 +366,9 @@ async def test_unbak_run_trigger_committed_failed_timeout_and_cancel() -> None:
         return httpx.Response(200, json=make_run_payload(status=next(statuses)))
 
     hook = UnbakHook(async_transport=httpx.MockTransport(handler))
-    trigger = UnbakRunTrigger(run_id=RUN_ID, poll_interval=0.0)
+    trigger = UnbakRunTrigger(run_id=RUN_ID, poll_interval=0.001)
+    assert trigger.abort_on_cancel is False
+    assert trigger.abort_on_timeout is False
     with (
         patch.object(hook, "get_connection", return_value=_fake_connection()),
         patch.object(trigger, "_get_hook", return_value=hook),
@@ -314,6 +415,8 @@ def test_sensor_poke_reschedule_deferrable_and_on_kill() -> None:
 
     hook = UnbakHook(transport=httpx.MockTransport(handler))
     sensor = UnbakRunSensor(task_id="wait_run", run_id=RUN_ID, mode="reschedule", poke_interval=1.0)
+    assert sensor.abort_on_cancel is False
+    assert sensor.abort_on_timeout is False
     with (
         patch.object(hook, "get_connection", return_value=_fake_connection()),
         patch.object(sensor, "_get_hook", return_value=hook),
@@ -324,7 +427,7 @@ def test_sensor_poke_reschedule_deferrable_and_on_kill() -> None:
         assert second.is_done is True
         assert second.xcom_value["commit_id"] == "snap-20260101-001"
 
-    # Deferrable sensor defers when run is still active
+    # Deferrable sensor defers with safe abort_on_cancel=False / abort_on_timeout=False defaults
     running_hook = UnbakHook(
         transport=httpx.MockTransport(
             lambda req: httpx.Response(
@@ -338,14 +441,29 @@ def test_sensor_poke_reschedule_deferrable_and_on_kill() -> None:
     with (
         patch.object(running_hook, "get_connection", return_value=_fake_connection()),
         patch.object(defer_sensor, "_get_hook", return_value=running_hook),
-        pytest.raises(TaskDeferred),
+        pytest.raises(TaskDeferred) as deferred_exc,
     ):
         defer_sensor.execute(context={})
+    assert deferred_exc.value.trigger.abort_on_cancel is False
+    assert deferred_exc.value.trigger.abort_on_timeout is False
 
-    # on_kill aborts active run
+    # on_kill does NOT abort external runs by default
     with (
         patch.object(hook, "get_connection", return_value=_fake_connection()),
         patch.object(sensor, "_get_hook", return_value=hook),
     ):
         sensor.on_kill()
+    assert aborted == []
+
+    # on_kill DOES abort when abort_on_cancel=True is explicitly requested
+    aborting_sensor = UnbakRunSensor(
+        task_id="wait_abort",
+        run_id=RUN_ID,
+        abort_on_cancel=True,
+    )
+    with (
+        patch.object(hook, "get_connection", return_value=_fake_connection()),
+        patch.object(aborting_sensor, "_get_hook", return_value=hook),
+    ):
+        aborting_sensor.on_kill()
     assert len(aborted) == 1

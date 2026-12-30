@@ -16,6 +16,7 @@ from .config import (
     redact_secrets,
     validate_api_token,
     validate_base_url,
+    validate_positive_float,
     validate_query_params,
 )
 from .exceptions import (
@@ -41,6 +42,7 @@ from .models import (
 )
 
 _FAIL_FAST_STATUS_CODES = frozenset({401, 403, 404})
+_SAFE_RETRY_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 
 def _extract_error_details(response: httpx.Response, token: str) -> tuple[str, str | None]:
@@ -148,21 +150,24 @@ class UnbakClient:
         api_token: str,
         *,
         verify: bool | str = True,
+        allow_http: bool = False,
         timeout: float = 30.0,
         retry_config: RetryConfig | None = None,
         transport: httpx.BaseTransport | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
-        self.base_url = validate_base_url(base_url)
+        self.base_url = validate_base_url(base_url, allow_http=allow_http)
         self._api_token = validate_api_token(api_token)
         self.verify = verify
-        self.timeout = timeout
+        self.allow_http = allow_http
+        self.timeout = validate_positive_float("timeout", timeout)
         self.retry_config = retry_config or RetryConfig()
         self._sleep = sleep_fn
         self._client = httpx.Client(
             base_url=self.base_url,
             verify=verify,
-            timeout=timeout,
+            timeout=self.timeout,
+            follow_redirects=False,
             headers={
                 "Authorization": f"Bearer {self._api_token}",
                 "Accept": "application/json",
@@ -191,9 +196,12 @@ class UnbakClient:
         *,
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
+        retryable: bool | None = None,
     ) -> Any:
         safe_params = validate_query_params(params)
-        max_attempts = self.retry_config.max_retries + 1
+        is_retryable = method.upper() in _SAFE_RETRY_METHODS if retryable is None else retryable
+        max_retries = self.retry_config.max_retries if is_retryable else 0
+        max_attempts = max_retries + 1
 
         for attempt in range(max_attempts):
             try:
@@ -204,7 +212,7 @@ class UnbakClient:
                     json=json_body,
                 )
             except httpx.HTTPError as exc:
-                if attempt < self.retry_config.max_retries:
+                if attempt < max_retries:
                     self._sleep(self.retry_config.delay_for_attempt(attempt))
                     continue
                 safe_msg = redact_secrets(str(exc), token=self._api_token)
@@ -213,13 +221,21 @@ class UnbakClient:
                 ) from None
 
             if 200 <= response.status_code < 300:
-                return response.json()
+                try:
+                    return response.json()
+                except ValueError:
+                    raise UnbakAPIError(
+                        response.status_code,
+                        "Invalid JSON in successful response body",
+                        method=method,
+                        path=path,
+                    ) from None
 
             if response.status_code in _FAIL_FAST_STATUS_CODES:
                 raise _build_api_error(response, method, path, self._api_token)
 
             if 500 <= response.status_code < 600:
-                if attempt < self.retry_config.max_retries:
+                if attempt < max_retries:
                     self._sleep(self.retry_config.delay_for_attempt(attempt))
                     continue
                 raise _build_api_error(response, method, path, self._api_token)
@@ -271,7 +287,12 @@ class UnbakClient:
             diagnostic_logging=diagnostic_logging,
             diagnostic_reason=diagnostic_reason,
         )
-        data = self._request("POST", f"/api/pipelines/{pid}/runs", json_body=payload)
+        data = self._request(
+            "POST",
+            f"/api/pipelines/{pid}/runs",
+            json_body=payload,
+            retryable=False,
+        )
         return Run.model_validate(data)
 
     def get_run(self, run_id: UUID | str) -> Run:
@@ -288,6 +309,7 @@ class UnbakClient:
             "POST",
             f"/api/runs/{rid}/abort",
             json_body=req.model_dump(mode="json"),
+            retryable=True,
         )
         return Run.model_validate(data)
 
@@ -315,6 +337,9 @@ class UnbakClient:
     ) -> Run:
         """Poll ``GET /api/runs/{id}`` until the run reaches a terminal state."""
         rid = _normalize_uuid(run_id)
+        poll_interval = validate_positive_float("poll_interval", poll_interval)
+        if timeout is not None:
+            timeout = validate_positive_float("timeout", timeout)
         deadline = time.monotonic() + timeout if timeout is not None else None
         last_status: str | None = None
 
@@ -354,21 +379,24 @@ class AsyncUnbakClient:
         api_token: str,
         *,
         verify: bool | str = True,
+        allow_http: bool = False,
         timeout: float = 30.0,
         retry_config: RetryConfig | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
-        self.base_url = validate_base_url(base_url)
+        self.base_url = validate_base_url(base_url, allow_http=allow_http)
         self._api_token = validate_api_token(api_token)
         self.verify = verify
-        self.timeout = timeout
+        self.allow_http = allow_http
+        self.timeout = validate_positive_float("timeout", timeout)
         self.retry_config = retry_config or RetryConfig()
         self._sleep = sleep_fn
         self._client = httpx.AsyncClient(
             base_url=self.base_url,
             verify=verify,
-            timeout=timeout,
+            timeout=self.timeout,
+            follow_redirects=False,
             headers={
                 "Authorization": f"Bearer {self._api_token}",
                 "Accept": "application/json",
@@ -400,9 +428,12 @@ class AsyncUnbakClient:
         *,
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
+        retryable: bool | None = None,
     ) -> Any:
         safe_params = validate_query_params(params)
-        max_attempts = self.retry_config.max_retries + 1
+        is_retryable = method.upper() in _SAFE_RETRY_METHODS if retryable is None else retryable
+        max_retries = self.retry_config.max_retries if is_retryable else 0
+        max_attempts = max_retries + 1
 
         for attempt in range(max_attempts):
             try:
@@ -413,7 +444,7 @@ class AsyncUnbakClient:
                     json=json_body,
                 )
             except httpx.HTTPError as exc:
-                if attempt < self.retry_config.max_retries:
+                if attempt < max_retries:
                     await self._sleep(self.retry_config.delay_for_attempt(attempt))
                     continue
                 safe_msg = redact_secrets(str(exc), token=self._api_token)
@@ -422,13 +453,21 @@ class AsyncUnbakClient:
                 ) from None
 
             if 200 <= response.status_code < 300:
-                return response.json()
+                try:
+                    return response.json()
+                except ValueError:
+                    raise UnbakAPIError(
+                        response.status_code,
+                        "Invalid JSON in successful response body",
+                        method=method,
+                        path=path,
+                    ) from None
 
             if response.status_code in _FAIL_FAST_STATUS_CODES:
                 raise _build_api_error(response, method, path, self._api_token)
 
             if 500 <= response.status_code < 600:
-                if attempt < self.retry_config.max_retries:
+                if attempt < max_retries:
                     await self._sleep(self.retry_config.delay_for_attempt(attempt))
                     continue
                 raise _build_api_error(response, method, path, self._api_token)
@@ -480,7 +519,12 @@ class AsyncUnbakClient:
             diagnostic_logging=diagnostic_logging,
             diagnostic_reason=diagnostic_reason,
         )
-        data = await self._request("POST", f"/api/pipelines/{pid}/runs", json_body=payload)
+        data = await self._request(
+            "POST",
+            f"/api/pipelines/{pid}/runs",
+            json_body=payload,
+            retryable=False,
+        )
         return Run.model_validate(data)
 
     async def get_run(self, run_id: UUID | str) -> Run:
@@ -497,6 +541,7 @@ class AsyncUnbakClient:
             "POST",
             f"/api/runs/{rid}/abort",
             json_body=req.model_dump(mode="json"),
+            retryable=True,
         )
         return Run.model_validate(data)
 
@@ -524,6 +569,9 @@ class AsyncUnbakClient:
     ) -> Run:
         """Poll ``GET /api/runs/{id}`` asynchronously until a terminal state is reached."""
         rid = _normalize_uuid(run_id)
+        poll_interval = validate_positive_float("poll_interval", poll_interval)
+        if timeout is not None:
+            timeout = validate_positive_float("timeout", timeout)
         deadline = time.monotonic() + timeout if timeout is not None else None
         last_status: str | None = None
 

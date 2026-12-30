@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "apache-airflow-providers-unbak"
 version = "0.1.0"
 description = "Apache Airflow provider for triggering, monitoring, and aborting unbak de-identification runs."
-readme = "../README.md"
+readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.10"
 dependencies = [

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID
 
 import httpx
@@ -18,12 +19,21 @@ from unbak_sdk import (
     StartRunRequest,
     UnbakClient,
     UnbakError,
+    redact_secrets,
     validate_api_token,
     validate_base_url,
+    validate_positive_float,
 )
 
 
-def _build_base_url_from_connection(conn: Any) -> str:
+def _format_host_for_netloc(hostname: str) -> str:
+    """Bracket raw IPv6 literals when formatting a URL netloc."""
+    if ":" in hostname and not (hostname.startswith("[") and hostname.endswith("]")):
+        return f"[{hostname}]"
+    return hostname
+
+
+def _build_base_url_from_connection(conn: Any, *, allow_http: bool = False) -> str:
     """Resolve and validate the unbak server base URL from an Airflow Connection."""
     host = (getattr(conn, "host", None) or "").strip()
     schema = (getattr(conn, "schema", None) or "").strip()
@@ -34,24 +44,52 @@ def _build_base_url_from_connection(conn: Any) -> str:
             f"Airflow connection '{getattr(conn, 'conn_id', 'unknown')}' is missing host (unbak base URL)"
         )
 
-    if host.startswith(("http://", "https://")):
-        base_url = host
-        if port is not None and f":{port}" not in base_url:
-            # Only append port if host URL doesn't already specify one
-            from urllib.parse import urlsplit, urlunsplit
-
-            parts = urlsplit(base_url)
-            if parts.port is None:
-                netloc = f"{parts.hostname}:{port}"
-                base_url = urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    if "://" in host:
+        candidate = host
     else:
         scheme = schema.rstrip(":/") if schema else "https"
-        base_url = f"{scheme}://{host}:{port}" if port is not None else f"{scheme}://{host}"
+        # Bracket bare IPv6 literals (e.g. "::1" or "2001:db8::1") without
+        # mangling embedded credentials or paths that must fail validation.
+        if (
+            host.count(":") >= 2
+            and not host.startswith("[")
+            and "/" not in host
+            and "@" not in host
+        ):
+            formatted_host = f"[{host}]"
+        else:
+            formatted_host = host
+        candidate = f"{scheme}://{formatted_host}"
 
     try:
-        return validate_base_url(base_url)
-    except UnbakError as exc:
+        # Validate host/URL first so embedded userinfo credentials, invalid
+        # schemes, or query parameters are never silently stripped before check.
+        validated = validate_base_url(candidate, allow_http=allow_http)
+        if port is not None:
+            parts = urlsplit(validated)
+            if parts.port is None:
+                hostname = parts.hostname
+                if not hostname:
+                    raise AirflowException("Invalid unbak connection URL: missing hostname")
+                netloc = f"{_format_host_for_netloc(hostname)}:{port}"
+                rebuilt = urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+                validated = validate_base_url(rebuilt, allow_http=allow_http)
+        return validated
+    except (UnbakError, ValueError) as exc:
         raise AirflowException(f"Invalid unbak connection URL: {exc}") from None
+
+
+def _parse_bool_extra(extra: dict[str, Any], key: str, *, default: bool = False) -> bool:
+    raw = extra.get(key, default)
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        lowered = raw.strip().lower()
+        if lowered in {"true", "1", "yes"}:
+            return True
+        if lowered in {"false", "0", "no"}:
+            return False
+    return default
 
 
 def _parse_verify_ssl(extra: dict[str, Any]) -> bool | str:
@@ -116,7 +154,12 @@ class UnbakHook(BaseHook):
 
     def _resolve_client_kwargs(self) -> dict[str, Any]:
         conn = self.get_connection(self.unbak_conn_id)
-        base_url = _build_base_url_from_connection(conn)
+        extra = getattr(conn, "extra_dejson", None) or {}
+        if not isinstance(extra, dict):
+            extra = {}
+
+        allow_http = _parse_bool_extra(extra, "allow_http", default=False)
+        base_url = _build_base_url_from_connection(conn, allow_http=allow_http)
         raw_token = getattr(conn, "password", None) or ""
         try:
             api_token = validate_api_token(raw_token)
@@ -126,25 +169,26 @@ class UnbakHook(BaseHook):
                 f"in the password field: {exc}"
             ) from None
 
-        extra = getattr(conn, "extra_dejson", None) or {}
-        if not isinstance(extra, dict):
-            extra = {}
-
         verify = (
             self._verify_override
             if self._verify_override is not None
             else _parse_verify_ssl(extra)
         )
-        timeout = (
+        raw_timeout = (
             self._timeout_override
             if self._timeout_override is not None
             else float(extra.get("timeout", 30.0))
         )
-        retry_config = _parse_retry_config(extra)
+        try:
+            timeout = validate_positive_float("timeout", raw_timeout)
+            retry_config = _parse_retry_config(extra)
+        except UnbakError as exc:
+            raise AirflowException(f"Invalid unbak connection settings: {exc}") from None
         return {
             "base_url": base_url,
             "api_token": api_token,
             "verify": verify,
+            "allow_http": allow_http,
             "timeout": timeout,
             "retry_config": retry_config,
         }
@@ -161,12 +205,16 @@ class UnbakHook(BaseHook):
 
     def test_connection(self) -> tuple[bool, str]:
         """Verify connectivity and ``catalog:read`` access via ``GET /api/pipelines``."""
+        token: str | None = None
         try:
-            with self.get_conn() as client:
+            kwargs = self._resolve_client_kwargs()
+            token = kwargs["api_token"]
+            with UnbakClient(**kwargs, transport=self._transport) as client:
                 pipelines = client.list_pipelines()
             return True, f"Connection succeeded ({len(pipelines)} pipeline(s) visible)."
         except Exception as exc:
-            return False, f"Connection failed: {exc}"
+            safe_exc = redact_secrets(str(exc), token=token)
+            return False, f"Connection failed: {safe_exc}"
 
     def list_pipelines(self, **kwargs: Any) -> list[Pipeline]:
         with self.get_conn() as client:
