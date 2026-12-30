@@ -144,4 +144,151 @@ describe('SystemStatusScreen - Environment Settings tab', () => {
     ).not.toBeInTheDocument();
     expect(within(publicUrlRow).getByText('Read-only')).toBeVisible();
   });
+
+  it('does not prompt on tab, route, or row switches when an open setting editor has no changes', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'system');
+
+    await user.click(await screen.findByTestId('system-tab-settings'));
+    const publicUrlRow = await screen.findByTestId('setting-row-public_url');
+    const auditRow = screen.getByTestId('setting-row-audit_export_max_bytes');
+
+    // Open editor without changing value -> row switch proceeds immediately.
+    await user.click(within(publicUrlRow).getByRole('button', { name: 'Edit public_url' }));
+    await user.click(within(auditRow).getByRole('button', { name: 'Edit audit_export_max_bytes' }));
+    expect(
+      screen.queryByRole('dialog', { name: /unsaved environment setting changes/i }),
+    ).not.toBeInTheDocument();
+    expect(within(auditRow).getByLabelText('Edit audit_export_max_bytes')).toBeVisible();
+
+    // Tab switch proceeds immediately when unchanged.
+    await user.click(screen.getByTestId('system-tab-status'));
+    expect(
+      screen.queryByRole('dialog', { name: /unsaved environment setting changes/i }),
+    ).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(window.location.search).toBe('?tab=status');
+    });
+
+    // Sidebar route switch proceeds immediately when unchanged.
+    await user.click(screen.getByTestId('system-tab-settings'));
+    const reloadedPublicUrlRow = await screen.findByTestId('setting-row-public_url');
+    await user.click(within(reloadedPublicUrlRow).getByRole('button', { name: 'Edit public_url' }));
+    await user.click(screen.getByRole('link', { name: /connections/i }));
+    expect(
+      screen.queryByRole('dialog', { name: /unsaved environment setting changes/i }),
+    ).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(window.location.pathname).toBe('/connections');
+    });
+  });
+
+  it('prompts before discarding unsaved inline edits on tab, route, and row switches and supports Discard and Save & continue', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'system');
+
+    await user.click(await screen.findByTestId('system-tab-settings'));
+    const publicUrlRow = await screen.findByTestId('setting-row-public_url');
+    const auditRow = screen.getByTestId('setting-row-audit_export_max_bytes');
+
+    // Modify public_url -> clicking Status & Workers opens the unsaved-changes dialog.
+    await user.click(within(publicUrlRow).getByRole('button', { name: 'Edit public_url' }));
+    const urlInput = within(publicUrlRow).getByLabelText('Edit public_url');
+    await user.clear(urlInput);
+    await user.type(urlInput, 'https://console.unsaved.example');
+
+    await user.click(screen.getByTestId('system-tab-status'));
+    const tabDialog = await screen.findByRole('dialog', {
+      name: /unsaved environment setting changes/i,
+    });
+    expect(within(tabDialog).getByText('public_url')).toBeVisible();
+
+    // Choosing Stay keeps the draft open.
+    await user.click(within(tabDialog).getByRole('button', { name: /^stay$/i }));
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('dialog', { name: /unsaved environment setting changes/i }),
+      ).not.toBeInTheDocument();
+    });
+    expect(within(publicUrlRow).getByLabelText('Edit public_url')).toHaveValue(
+      'https://console.unsaved.example',
+    );
+
+    // Clicking another row's Edit button prompts; choosing Discard switches to the new row.
+    await user.click(within(auditRow).getByRole('button', { name: 'Edit audit_export_max_bytes' }));
+    const rowDialog = await screen.findByRole('dialog', {
+      name: /unsaved environment setting changes/i,
+    });
+    await user.click(within(rowDialog).getByRole('button', { name: /discard changes/i }));
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('dialog', { name: /unsaved environment setting changes/i }),
+      ).not.toBeInTheDocument();
+    });
+    expect(within(auditRow).getByLabelText('Edit audit_export_max_bytes')).toBeVisible();
+
+    // Modify audit_export_max_bytes -> click Status & Workers -> Save & continue persists and switches tab.
+    const auditInput = within(auditRow).getByLabelText('Edit audit_export_max_bytes');
+    await user.clear(auditInput);
+    await user.type(auditInput, '20971520');
+
+    await user.click(screen.getByTestId('system-tab-status'));
+    const saveTabDialog = await screen.findByRole('dialog', {
+      name: /unsaved environment setting changes/i,
+    });
+    await user.click(within(saveTabDialog).getByRole('button', { name: /save & continue/i }));
+    await waitFor(() => {
+      expect(window.location.search).toBe('?tab=status');
+    });
+
+    // Return to Environment Settings and verify the saved override persisted.
+    await user.click(screen.getByTestId('system-tab-settings'));
+    const savedAuditRow = await screen.findByTestId('setting-row-audit_export_max_bytes');
+    expect(within(savedAuditRow).getByText('20971520')).toBeVisible();
+    expect(within(savedAuditRow).getByText('Override')).toBeVisible();
+
+    // Modify public_url -> click another sidebar route -> Save & continue persists and navigates.
+    const reloadedPublicUrlRow = screen.getByTestId('setting-row-public_url');
+    await user.click(within(reloadedPublicUrlRow).getByRole('button', { name: 'Edit public_url' }));
+    const routeInput = within(reloadedPublicUrlRow).getByLabelText('Edit public_url');
+    await user.clear(routeInput);
+    await user.type(routeInput, 'https://console.saved-on-nav.example');
+
+    await user.click(screen.getByRole('link', { name: /connections/i }));
+    const routeDialog = await screen.findByRole('dialog', {
+      name: /unsaved environment setting changes/i,
+    });
+    await user.click(within(routeDialog).getByRole('button', { name: /save & continue/i }));
+    await waitFor(() => {
+      expect(window.location.pathname).toBe('/connections');
+    });
+  });
+
+  it('disables Save & continue in the unsaved-changes dialog when enabling probe_allow_loopback', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'system');
+
+    await user.click(await screen.findByTestId('system-tab-settings'));
+    const loopbackRow = await screen.findByTestId('setting-row-probe_allow_loopback');
+    await user.click(
+      within(loopbackRow).getByRole('button', { name: 'Edit probe_allow_loopback' }),
+    );
+    await user.selectOptions(
+      within(loopbackRow).getByLabelText('Edit probe_allow_loopback'),
+      'true',
+    );
+
+    await user.click(screen.getByTestId('system-tab-status'));
+    const dialog = await screen.findByRole('dialog', {
+      name: /unsaved environment setting changes/i,
+    });
+    const saveAndContinueBtn = within(dialog).getByRole('button', { name: /save & continue/i });
+    expect(saveAndContinueBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(within(dialog).getByText(/dev-only security dialog/i)).toBeVisible();
+
+    await user.click(within(dialog).getByRole('button', { name: /discard changes/i }));
+    await waitFor(() => {
+      expect(window.location.search).toBe('?tab=status');
+    });
+  });
 });

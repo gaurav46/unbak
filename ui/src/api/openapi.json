@@ -1364,6 +1364,7 @@
           "custom_categorical",
           "sequential_integer",
           "random_number",
+          "random_boolean",
           "random_timestamp",
           "template",
           "algebraic",
@@ -11657,6 +11658,14 @@
               {
                 "type": "null"
               }
+            ]
+          },
+          "percent_true": {
+            "maximum": 100,
+            "minimum": 0,
+            "type": [
+              "number",
+              "null"
             ]
           },
           "preserve_case": {

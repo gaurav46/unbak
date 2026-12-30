@@ -2,7 +2,6 @@ import { useEffect, useRef, type FocusEvent, type ReactNode, type RefObject } fr
 import {
   CircleCheck,
   CircleExclamationPoint,
-  LoaderCircle,
   RefreshCw,
   TriangleExclamationPoint,
   X,
@@ -11,6 +10,7 @@ import type { DiscoveryJob } from '../api/types';
 import { formatRelativeTime } from '../lib/format';
 import { restoreFocusOrFallback, useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { ActionButton } from './FormControls';
+import { StatusIndicator } from './StatusIndicator';
 
 /** @testOnly */
 export const WORKER_PENDING_TIMEOUT_MS = 15_000;
@@ -175,12 +175,7 @@ export function DiscoveryStatusStrip({
       );
     } else {
       statusClassName = `flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white ${bannerSpacingClassName} text-xs text-slate-700`;
-      statusIcon = (
-        <LoaderCircle
-          className="h-3.5 w-3.5 animate-spin text-indigo-600 shrink-0"
-          aria-hidden="true"
-        />
-      );
+      statusIcon = <StatusIndicator tone="active" visual="clock" />;
       statusMessage = 'Discovery scan queued — waiting for an active unbak-worker…';
       statusTrailing = (
         <span className="inline-flex items-center gap-2.5 shrink-0">
@@ -206,12 +201,7 @@ export function DiscoveryStatusStrip({
     }
   } else if (job.status === 'leased') {
     statusClassName = `flex flex-wrap items-center justify-between gap-2 rounded-lg border border-indigo-200 bg-indigo-50/70 ${bannerSpacingClassName} text-xs text-indigo-900`;
-    statusIcon = (
-      <LoaderCircle
-        className="h-3.5 w-3.5 animate-spin text-indigo-600 shrink-0"
-        aria-hidden="true"
-      />
-    );
+    statusIcon = <StatusIndicator tone="active" visual="scan" />;
     statusMessage = (
       <>
         Scanning source via{' '}

@@ -96,17 +96,12 @@ describe('FormControls', () => {
   it('renders Checkbox as a native checkbox without appearance-none', () => {
     const onChange = vi.fn();
     render(
-      <Checkbox
-        aria-label="Select row"
-        checked={false}
-        onChange={onChange}
-        className="mt-1 shrink-0"
-      />,
+      <Checkbox aria-label="Select row" checked={false} onChange={onChange} className="mt-1" />,
     );
     const box = screen.getByRole('checkbox', { name: 'Select row' });
     expect(box.tagName).toBe('INPUT');
     expect(box).toHaveAttribute('type', 'checkbox');
-    expect(box).toHaveClass('border', 'border-outline', 'accent-primary');
+    expect(box).toHaveClass('h-4', 'w-4', 'shrink-0', 'border', 'border-outline', 'accent-primary');
     expect(box).not.toHaveClass('appearance-none');
     expect(box).not.toHaveAttribute('aria-invalid');
     fireEvent.click(box);

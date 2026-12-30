@@ -342,6 +342,7 @@ export const LEAF_COLUMN_ACTIONS: readonly ColumnAction[] = [
   'custom_categorical',
   'sequential_integer',
   'random_number',
+  'random_boolean',
   'random_timestamp',
 ];
 
@@ -394,6 +395,8 @@ export function formatColumnActionLabel(action: ColumnAction): string {
       return 'Sequential integer';
     case 'random_number':
       return 'Random number';
+    case 'random_boolean':
+      return 'Random boolean';
     case 'random_timestamp':
       return 'Random timestamp';
     case 'template':
@@ -1395,6 +1398,7 @@ export function actionSupportsKeyName(
     action === 'categorical' ||
     action === 'custom_categorical' ||
     action === 'random_number' ||
+    action === 'random_boolean' ||
     action === 'random_timestamp' ||
     action === 'continuous' ||
     action === 'event_timestamps' ||
@@ -1912,6 +1916,27 @@ export function sanitizeTransformParamsForAction(
         clean.preserve_nulls = params.preserve_nulls;
       }
       break;
+    case 'random_boolean':
+      if (params.percent_true !== undefined && params.percent_true !== null) {
+        clean.percent_true = params.percent_true;
+      }
+      if (params.consistent !== undefined && params.consistent !== null) {
+        clean.consistent = params.consistent;
+      }
+      if (
+        params.consistent === true &&
+        params.consistent_with !== undefined &&
+        params.consistent_with !== null
+      ) {
+        const trimmedRef = params.consistent_with.trim();
+        if (trimmedRef.length > 0) {
+          clean.consistent_with = trimmedRef;
+        }
+      }
+      if (params.preserve_nulls !== undefined && params.preserve_nulls !== null) {
+        clean.preserve_nulls = params.preserve_nulls;
+      }
+      break;
     case 'random_timestamp':
       if (params.start_timestamp !== undefined && params.start_timestamp !== null) {
         const trimmed = params.start_timestamp.trim();
@@ -1967,6 +1992,7 @@ export function actionSupportsConsistentWith(
     case 'categorical':
     case 'custom_categorical':
     case 'random_number':
+    case 'random_boolean':
     case 'random_timestamp':
     case 'continuous':
     case 'event_timestamps':
@@ -2261,6 +2287,19 @@ export function seedTransformParamsForAction(
     return {
       min: sanitized?.min ?? 0,
       max: sanitized?.max ?? 100,
+      preserve_nulls: sanitized?.preserve_nulls ?? true,
+      ...(sanitized?.consistent !== undefined && sanitized.consistent !== null
+        ? { consistent: sanitized.consistent }
+        : {}),
+      ...(sanitized?.consistent_with ? { consistent_with: sanitized.consistent_with } : {}),
+    };
+  }
+  if (
+    action === 'random_boolean' &&
+    (sanitized?.percent_true === undefined || sanitized.percent_true === null)
+  ) {
+    return {
+      percent_true: 50,
       preserve_nulls: sanitized?.preserve_nulls ?? true,
       ...(sanitized?.consistent !== undefined && sanitized.consistent !== null
         ? { consistent: sanitized.consistent }
@@ -2605,6 +2644,21 @@ export function summarizeColumnParams(
       }
       return parts.join(' · ');
     }
+    case 'random_boolean': {
+      const pct = params?.percent_true ?? 50;
+      const pctPart = params?.consistent ? `${pct}% true, keyed` : `${pct}% true`;
+      const parts: string[] = [pctPart];
+      if (params?.consistent && col.key_name) {
+        parts.push(col.key_name);
+      }
+      if (params?.consistent && consistentWith) {
+        parts.push(`keyed by ${consistentWith}`);
+      }
+      if (params?.preserve_nulls === false) {
+        parts.push('overwrite nulls');
+      }
+      return parts.join(' · ');
+    }
     case 'random_timestamp': {
       const start = params?.start_timestamp ?? '2024-01-01T00:00:00Z';
       const end = params?.end_timestamp ?? '2026-01-01T00:00:00Z';
@@ -2861,6 +2915,7 @@ const TRANSFORM_PARAM_DIFF_FORMATTERS: TransformParamDiffFormatterMap = {
   },
   grid_size_km: (value) => `grid_size_km=${value}`,
   min_cell_count: (value) => `min_cell_count=${value}`,
+  percent_true: (value) => `percent_true=${value}`,
 };
 
 const TRANSFORM_PARAM_DIFF_FORMATTER_KEYS = Object.keys(TRANSFORM_PARAM_DIFF_FORMATTERS) as Array<

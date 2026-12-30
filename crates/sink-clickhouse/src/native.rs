@@ -611,28 +611,43 @@ const fn unpack_byte_to_flags(byte: u8) -> [u8; 8] {
     flags.to_le_bytes()
 }
 
+const ZEROS_64: [u8; 64] = [0u8; 64];
+const ONES_64: [u8; 64] = [1u8; 64];
+
 #[inline]
-fn unpack_bit_chunks(chunks_iter: impl Iterator<Item = u64>, remainder_bits: u64, dst: &mut [u8]) {
-    let (dst_chunks, tail) = dst.as_chunks_mut::<64>();
-    for (word, dst_chunk) in chunks_iter.zip(dst_chunks) {
+fn unpack_word_to_flags(word: u64) -> [u8; 64] {
+    let mut chunk = [0u8; 64];
+    let (lanes, _) = chunk.as_chunks_mut::<8>();
+    for (byte, out8) in word.to_le_bytes().into_iter().zip(lanes) {
+        *out8 = unpack_byte_to_flags(byte);
+    }
+    chunk
+}
+
+#[inline]
+fn unpack_bit_chunks(
+    chunks_iter: impl Iterator<Item = u64>,
+    remainder_bits: u64,
+    num_rows: usize,
+    out: &mut Vec<u8>,
+) {
+    let full_chunks = num_rows / 64;
+    for word in chunks_iter.take(full_chunks) {
         if word == 0 {
-            continue;
-        }
-        if word == u64::MAX {
-            dst_chunk.fill(1u8);
-            continue;
-        }
-        let (lanes, _) = dst_chunk.as_chunks_mut::<8>();
-        for (byte, out8) in word.to_le_bytes().into_iter().zip(lanes) {
-            *out8 = unpack_byte_to_flags(byte);
+            out.extend_from_slice(&ZEROS_64);
+        } else if word == u64::MAX {
+            out.extend_from_slice(&ONES_64);
+        } else {
+            let chunk = unpack_word_to_flags(word);
+            out.extend_from_slice(&chunk);
         }
     }
 
-    if !tail.is_empty() {
-        let mut rem_bits = remainder_bits;
-        for slot in tail {
-            *slot = u8::from((rem_bits & 1) != 0);
-            rem_bits >>= 1;
+    let tail_len = num_rows % 64;
+    if tail_len > 0 {
+        let tail = unpack_word_to_flags(remainder_bits);
+        if let Some(tail_slice) = tail.get(..tail_len) {
+            out.extend_from_slice(tail_slice);
         }
     }
 }
@@ -641,9 +656,15 @@ fn unpack_bit_chunks(chunks_iter: impl Iterator<Item = u64>, remainder_bits: u64
 fn unpack_null_bit_chunks(
     chunks_iter: impl Iterator<Item = u64>,
     remainder_bits: u64,
-    dst: &mut [u8],
+    num_rows: usize,
+    out: &mut Vec<u8>,
 ) {
-    unpack_bit_chunks(chunks_iter.map(|word| !word), !remainder_bits, dst);
+    unpack_bit_chunks(
+        chunks_iter.map(|word| !word),
+        !remainder_bits,
+        num_rows,
+        out,
+    );
 }
 
 fn write_null_map(
@@ -671,20 +692,14 @@ fn write_null_map(
     if let Some(nulls) = array.nulls()
         && nulls.len() >= num_rows
     {
-        let start = writer.out.len();
-        let end = checked_add_bytes(start, num_rows)?;
-        writer.out.resize(end, 0u8);
-        let dst = writer.out.get_mut(start..end).ok_or_else(|| {
-            Error::bug("Native encoder output buffer shorter than reserved null map")
-        })?;
         let bool_buf = nulls.inner();
         if bool_buf.len() == num_rows {
             let chunks = bool_buf.bit_chunks();
-            unpack_null_bit_chunks(chunks.iter(), chunks.remainder_bits(), dst);
+            unpack_null_bit_chunks(chunks.iter(), chunks.remainder_bits(), num_rows, writer.out);
         } else {
             let sliced = bool_buf.slice(0, num_rows);
             let chunks = sliced.bit_chunks();
-            unpack_null_bit_chunks(chunks.iter(), chunks.remainder_bits(), dst);
+            unpack_null_bit_chunks(chunks.iter(), chunks.remainder_bits(), num_rows, writer.out);
         }
         return Ok(());
     }
@@ -1189,9 +1204,7 @@ fn compute_column_payload_len(col: &ColumnPlan<'_>, num_rows: usize) -> Result<u
 }
 
 trait NativeLeBytes: Copy {
-    #[cfg(any(not(target_endian = "little"), test))]
     const ZERO: Self;
-    #[cfg(any(not(target_endian = "little"), test))]
     fn write_le_bytes(self, out: &mut Vec<u8>);
     fn copy_le_bytes_to(self, dst: &mut [u8]);
 }
@@ -1200,10 +1213,8 @@ macro_rules! impl_native_le_bytes {
     ($($ty:ty => $zero:expr),+ $(,)?) => {
         $(
             impl NativeLeBytes for $ty {
-                #[cfg(any(not(target_endian = "little"), test))]
                 const ZERO: Self = $zero;
 
-                #[cfg(any(not(target_endian = "little"), test))]
                 #[inline]
                 fn write_le_bytes(self, out: &mut Vec<u8>) {
                     out.extend_from_slice(&self.to_le_bytes());
@@ -1256,7 +1267,7 @@ fn write_fixed_width_bytes<A: Array>(
     writer.ensure_additional(byte_len)?;
 
     let null_count = arr.null_count();
-    if null_count == num_rows {
+    if arr.len() == num_rows && null_count == num_rows {
         let new_len = checked_add_bytes(writer.out.len(), byte_len)?;
         writer.out.resize(new_len, 0u8);
         return Ok(());
@@ -1267,14 +1278,55 @@ fn write_fixed_width_bytes<A: Array>(
 
     if null_count > 0
         && let Some(nulls) = arr.nulls()
+        && nulls.len() >= num_rows
     {
         let end = checked_add_bytes(start, byte_len)?;
         let dst = writer.out.get_mut(start..end).ok_or_else(|| {
             Error::bug("Native encoder output buffer shorter than written column payload")
         })?;
-        for (i, slot) in dst.chunks_exact_mut(elem_width).enumerate() {
-            if nulls.is_null(i) {
-                slot.fill(0u8);
+        let sliced_nulls;
+        let bit_buf = if nulls.inner().len() == num_rows {
+            nulls.inner()
+        } else {
+            sliced_nulls = nulls.inner().slice(0, num_rows);
+            &sliced_nulls
+        };
+        let chunks = bit_buf.bit_chunks();
+        let mut row_base = 0usize;
+        for valid_word in chunks.iter() {
+            if valid_word == u64::MAX {
+                row_base += 64;
+                continue;
+            }
+            if valid_word == 0 {
+                let byte_off = row_base * elem_width;
+                if let Some(span) = dst.get_mut(byte_off..byte_off + 64 * elem_width) {
+                    span.fill(0u8);
+                }
+                row_base += 64;
+                continue;
+            }
+            let mut null_mask = !valid_word;
+            while null_mask != 0 {
+                let bit = null_mask.trailing_zeros() as usize;
+                let byte_off = (row_base + bit) * elem_width;
+                if let Some(slot) = dst.get_mut(byte_off..byte_off + elem_width) {
+                    slot.fill(0u8);
+                }
+                null_mask &= null_mask - 1;
+            }
+            row_base += 64;
+        }
+        let tail_len = num_rows % 64;
+        if tail_len > 0 {
+            let mut null_mask = (!chunks.remainder_bits()) & ((1u64 << tail_len) - 1);
+            while null_mask != 0 {
+                let bit = null_mask.trailing_zeros() as usize;
+                let byte_off = (row_base + bit) * elem_width;
+                if let Some(slot) = dst.get_mut(byte_off..byte_off + elem_width) {
+                    slot.fill(0u8);
+                }
+                null_mask &= null_mask - 1;
             }
         }
     }
@@ -1394,13 +1446,6 @@ fn write_boolean_column_bounded(
         return Ok(());
     }
 
-    let start = writer.out.len();
-    let end = checked_add_bytes(start, num_rows)?;
-    writer.out.resize(end, 0u8);
-    let dst = writer.out.get_mut(start..end).ok_or_else(|| {
-        Error::bug("Native encoder output buffer shorter than reserved boolean payload")
-    })?;
-
     let val_buf = if arr.values().len() == num_rows {
         Cow::Borrowed(arr.values())
     } else {
@@ -1424,10 +1469,16 @@ fn write_boolean_column_bounded(
                 .zip(valid_chunks.iter())
                 .map(|(v, m)| v & m),
             val_chunks.remainder_bits() & valid_chunks.remainder_bits(),
-            dst,
+            num_rows,
+            writer.out,
         );
     } else {
-        unpack_bit_chunks(val_chunks.iter(), val_chunks.remainder_bits(), dst);
+        unpack_bit_chunks(
+            val_chunks.iter(),
+            val_chunks.remainder_bits(),
+            num_rows,
+            writer.out,
+        );
     }
 
     Ok(())
@@ -1453,6 +1504,16 @@ fn write_uuid_column_bounded(
     if byte_len == 0 {
         return Ok(());
     }
+    if num_rows > arr.len() {
+        return Err(Error::data(
+            "encode_record_batch",
+            format!(
+                "column `{col_name}` has fewer rows ({}) than expected ({num_rows})",
+                arr.len()
+            ),
+        )
+        .into());
+    }
 
     let byte_offset = checked_mul_bytes(arr.offset(), 16)?;
     let src_end = checked_add_bytes(byte_offset, byte_len)?;
@@ -1475,24 +1536,75 @@ fn write_uuid_column_bounded(
         return Ok(());
     }
 
-    let start = writer.out.len();
-    let end = checked_add_bytes(start, byte_len)?;
-    writer.out.resize(end, 0u8);
-    let dst = writer.out.get_mut(start..end).ok_or_else(|| {
-        Error::bug("Native encoder output buffer shorter than reserved UUID payload")
-    })?;
-
     let (src_chunks, _) = payload_src.as_chunks::<16>();
-    let (dst_chunks, _) = dst.as_chunks_mut::<16>();
+    let out = &mut *writer.out;
     if let Some(nulls) = arr.nulls().filter(|_| null_count > 0) {
-        for (i, (src_uuid, dst_uuid)) in src_chunks.iter().zip(dst_chunks.iter_mut()).enumerate() {
-            if nulls.is_valid(i) {
-                *dst_uuid = encode_uuid_clickhouse(src_uuid);
+        if nulls.len() < num_rows {
+            return Err(Error::data(
+                "encode_record_batch",
+                format!(
+                    "column '{col_name}' null bitmap has length {} < {num_rows}",
+                    nulls.len()
+                ),
+            )
+            .into());
+        }
+        let sliced_nulls;
+        let bit_buf = if nulls.inner().len() == num_rows {
+            nulls.inner()
+        } else {
+            sliced_nulls = nulls.inner().slice(0, num_rows);
+            &sliced_nulls
+        };
+        let chunks = bit_buf.bit_chunks();
+        let mut row_base = 0usize;
+        for word in chunks.iter() {
+            let Some(group) = src_chunks.get(row_base..row_base + 64) else {
+                break;
+            };
+            if word == u64::MAX {
+                let mut stage = [[0u8; 16]; 64];
+                for (src_uuid, dst_uuid) in group.iter().zip(stage.iter_mut()) {
+                    *dst_uuid = encode_uuid_clickhouse(src_uuid);
+                }
+                out.extend_from_slice(stage.as_flattened());
+            } else if word == 0 {
+                out.resize(out.len() + 64 * 16, 0u8);
+            } else {
+                let mut stage = [[0u8; 16]; 64];
+                let mut bits = word;
+                for (src_uuid, dst_uuid) in group.iter().zip(stage.iter_mut()) {
+                    if (bits & 1) != 0 {
+                        *dst_uuid = encode_uuid_clickhouse(src_uuid);
+                    }
+                    bits >>= 1;
+                }
+                out.extend_from_slice(stage.as_flattened());
+            }
+            row_base += 64;
+        }
+        if row_base < num_rows {
+            let mut bits = chunks.remainder_bits();
+            for src_uuid in src_chunks.get(row_base..num_rows).unwrap_or(&[]) {
+                if (bits & 1) != 0 {
+                    out.extend_from_slice(&encode_uuid_clickhouse(src_uuid));
+                } else {
+                    out.extend_from_slice(&[0u8; 16]);
+                }
+                bits >>= 1;
             }
         }
     } else {
-        for (src_uuid, dst_uuid) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
-            *dst_uuid = encode_uuid_clickhouse(src_uuid);
+        let (full_groups, rem) = src_chunks.as_chunks::<64>();
+        for group in full_groups {
+            let mut stage = [[0u8; 16]; 64];
+            for (src_uuid, dst_uuid) in group.iter().zip(stage.iter_mut()) {
+                *dst_uuid = encode_uuid_clickhouse(src_uuid);
+            }
+            out.extend_from_slice(stage.as_flattened());
+        }
+        for src_uuid in rem {
+            out.extend_from_slice(&encode_uuid_clickhouse(src_uuid));
         }
     }
 
@@ -1535,41 +1647,130 @@ where
     }
 
     let start = writer.out.len();
-    let end = checked_add_bytes(start, byte_len)?;
-    writer.out.resize(end, 0u8);
-    let dst = writer.out.get_mut(start..end).ok_or_else(|| {
-        Error::bug("Native encoder output buffer shorter than reserved decimal payload")
-    })?;
+    let out = &mut *writer.out;
+    const {
+        assert!(std::mem::size_of::<T>() <= 8);
+    }
+    let chunk_bytes = 64 * elem_width;
 
     let overflow_row = if let Some(nulls) = arr.nulls().filter(|_| null_count > 0) {
+        if nulls.len() < num_rows {
+            return Err(Error::data(
+                "encode_record_batch",
+                format!(
+                    "column '{col_name}' null bitmap has length {} < {num_rows}",
+                    nulls.len()
+                ),
+            )
+            .into());
+        }
+        let sliced_nulls;
+        let bit_buf = if nulls.inner().len() == num_rows {
+            nulls.inner()
+        } else {
+            sliced_nulls = nulls.inner().slice(0, num_rows);
+            &sliced_nulls
+        };
+        let chunks = bit_buf.bit_chunks();
         let mut bad_row = None;
-        for (i, (raw, slot)) in values
-            .iter()
-            .zip(dst.chunks_exact_mut(elem_width))
-            .enumerate()
-        {
-            if nulls.is_valid(i) {
-                if let Ok(narrowed) = T::try_from(*raw) {
-                    narrowed.copy_le_bytes_to(slot);
-                } else {
-                    bad_row = Some(i);
-                    break;
+        let mut row_base = 0usize;
+        'words: for word in chunks.iter() {
+            let Some(group) = values.get(row_base..row_base + 64) else {
+                break;
+            };
+            if word == u64::MAX {
+                let mut stage_buf = [0u8; 64 * 8];
+                let stage = stage_buf.get_mut(..chunk_bytes).unwrap_or(&mut []);
+                for (j, (raw, slot)) in group
+                    .iter()
+                    .zip(stage.chunks_exact_mut(elem_width))
+                    .enumerate()
+                {
+                    if let Ok(narrowed) = T::try_from(*raw) {
+                        narrowed.copy_le_bytes_to(slot);
+                    } else {
+                        bad_row = Some(row_base + j);
+                        break 'words;
+                    }
                 }
+                out.extend_from_slice(stage);
+            } else if word == 0 {
+                out.resize(out.len() + chunk_bytes, 0u8);
+            } else {
+                let mut stage_buf = [0u8; 64 * 8];
+                let stage = stage_buf.get_mut(..chunk_bytes).unwrap_or(&mut []);
+                let mut bits = word;
+                for (j, (raw, slot)) in group
+                    .iter()
+                    .zip(stage.chunks_exact_mut(elem_width))
+                    .enumerate()
+                {
+                    if (bits & 1) != 0 {
+                        if let Ok(narrowed) = T::try_from(*raw) {
+                            narrowed.copy_le_bytes_to(slot);
+                        } else {
+                            bad_row = Some(row_base + j);
+                            break 'words;
+                        }
+                    }
+                    bits >>= 1;
+                }
+                out.extend_from_slice(stage);
+            }
+            row_base += 64;
+        }
+        if bad_row.is_none() && row_base < num_rows {
+            let mut bits = chunks.remainder_bits();
+            for (j, raw) in values
+                .get(row_base..num_rows)
+                .unwrap_or(&[])
+                .iter()
+                .enumerate()
+            {
+                if (bits & 1) != 0 {
+                    if let Ok(narrowed) = T::try_from(*raw) {
+                        narrowed.write_le_bytes(out);
+                    } else {
+                        bad_row = Some(row_base + j);
+                        break;
+                    }
+                } else {
+                    T::ZERO.write_le_bytes(out);
+                }
+                bits >>= 1;
             }
         }
         bad_row
     } else {
         let mut bad_row = None;
-        for (i, (raw, slot)) in values
-            .iter()
-            .zip(dst.chunks_exact_mut(elem_width))
-            .enumerate()
-        {
-            if let Ok(narrowed) = T::try_from(*raw) {
-                narrowed.copy_le_bytes_to(slot);
-            } else {
-                bad_row = Some(i);
-                break;
+        let (full_groups, rem) = values.as_chunks::<64>();
+        let mut row_base = 0usize;
+        'groups: for group in full_groups {
+            let mut stage_buf = [0u8; 64 * 8];
+            let stage = stage_buf.get_mut(..chunk_bytes).unwrap_or(&mut []);
+            for (j, (raw, slot)) in group
+                .iter()
+                .zip(stage.chunks_exact_mut(elem_width))
+                .enumerate()
+            {
+                if let Ok(narrowed) = T::try_from(*raw) {
+                    narrowed.copy_le_bytes_to(slot);
+                } else {
+                    bad_row = Some(row_base + j);
+                    break 'groups;
+                }
+            }
+            out.extend_from_slice(stage);
+            row_base += 64;
+        }
+        if bad_row.is_none() {
+            for (j, raw) in rem.iter().enumerate() {
+                if let Ok(narrowed) = T::try_from(*raw) {
+                    narrowed.write_le_bytes(out);
+                } else {
+                    bad_row = Some(row_base + j);
+                    break;
+                }
             }
         }
         bad_row
@@ -4169,5 +4370,297 @@ mod tests {
             Err(EncodeStepError::Fatal(Error::InvalidInput { .. }))
         ));
         assert_eq!(short_out, vec![0xEEu8; 6]);
+    }
+
+    #[test]
+    fn fixed_width_bool_uuid_and_decimal_word_scan_parity_across_sparse_nulls_and_slices() {
+        let schema = Arc::new(Schema::new(vec![
+            LogicalType::Int32.to_arrow_field("c_i32", true).unwrap(),
+            LogicalType::Int64.to_arrow_field("c_i64", true).unwrap(),
+            LogicalType::Boolean.to_arrow_field("c_bool", true).unwrap(),
+            LogicalType::Uuid.to_arrow_field("c_uuid", true).unwrap(),
+            LogicalType::Decimal {
+                precision: 9,
+                scale: 2,
+            }
+            .to_arrow_field("c_dec32", true)
+            .unwrap(),
+            LogicalType::Decimal {
+                precision: 18,
+                scale: 4,
+            }
+            .to_arrow_field("c_dec64", true)
+            .unwrap(),
+        ]));
+
+        let build_batch = |len: usize, is_null: fn(usize) -> bool| -> RecordBatch {
+            let i32_arr = Int32Array::from(
+                (0..len)
+                    .map(|i| {
+                        if is_null(i) {
+                            None
+                        } else {
+                            Some(i32::try_from(i).unwrap().wrapping_mul(17) - 500)
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            let i64_arr = Int64Array::from(
+                (0..len)
+                    .map(|i| {
+                        if is_null(i) {
+                            None
+                        } else {
+                            Some(i64::try_from(i).unwrap().wrapping_mul(1_000_003) - 99_999)
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            let bool_arr = BooleanArray::from(
+                (0..len)
+                    .map(|i| {
+                        if is_null(i) {
+                            None
+                        } else {
+                            Some((i.wrapping_mul(31) ^ (i >> 2)) & 1 == 0)
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            let uuid_raw: Vec<[u8; 16]> = (0..len)
+                .map(|i| {
+                    let v = u64::try_from(i).unwrap();
+                    let mut bytes = [0u8; 16];
+                    bytes[..8]
+                        .copy_from_slice(&v.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_be_bytes());
+                    bytes[8..]
+                        .copy_from_slice(&v.wrapping_mul(0xBF58_476D_1CE4_E5B9).to_be_bytes());
+                    bytes
+                })
+                .collect();
+            let uuid_arr = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                uuid_raw
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| if is_null(i) { None } else { Some(b.as_slice()) }),
+                16,
+            )
+            .unwrap();
+            let dec32_arr = Decimal128Array::from(
+                (0..len)
+                    .map(|i| {
+                        if is_null(i) {
+                            None
+                        } else {
+                            Some(i128::from(i32::try_from(i).unwrap() * 23 - 1000))
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .with_precision_and_scale(9, 2)
+            .unwrap();
+            let dec64_arr = Decimal128Array::from(
+                (0..len)
+                    .map(|i| {
+                        if is_null(i) {
+                            None
+                        } else {
+                            Some(i128::from(i64::try_from(i).unwrap() * 10_007 - 500_000))
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .with_precision_and_scale(18, 4)
+            .unwrap();
+
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(i32_arr),
+                    Arc::new(i64_arr),
+                    Arc::new(bool_arr),
+                    Arc::new(uuid_arr),
+                    Arc::new(dec32_arr),
+                    Arc::new(dec64_arr),
+                ],
+            )
+            .unwrap()
+        };
+
+        type Pattern = (&'static str, fn(usize) -> bool);
+        let patterns: [Pattern; 5] = [
+            ("all_valid", |_| false),
+            ("all_null", |_| true),
+            ("sparse_1_in_128", |i| i % 128 == 73),
+            ("word_boundaries_mixed", |i| {
+                // 0..64 all valid, 64..128 all null, 128..192 single null at 128 & 191, 192.. sparse
+                (64..128).contains(&i) || i == 128 || i == 191 || (i >= 192 && i % 19 == 0)
+            }),
+            ("remainder_only_null", |i| i >= 192 && i % 2 == 1),
+        ];
+        let lengths = [0usize, 1, 7, 63, 64, 65, 127, 128, 129, 192, 255, 257];
+        let cached = CachedNativeSchema::prepare(&schema, WriteMode::Raw, &[]).unwrap();
+
+        for (name, pattern) in patterns {
+            for &len in &lengths {
+                let batch = build_batch(len, pattern);
+                let expected = encode_block_scalar_reference(&batch);
+
+                let prepared = PreparedNativeBlock::prepare(&batch, WriteMode::Raw, &[]).unwrap();
+                let mut via_prepared = Vec::new();
+                let written = prepared.append_to(&mut via_prepared).unwrap();
+                assert_eq!(written, expected.len(), "case `{name}` len={len}");
+                assert_eq!(
+                    via_prepared, expected,
+                    "prepared mismatch `{name}` len={len}"
+                );
+
+                let mut via_bounded = Vec::new();
+                let outcome = cached
+                    .append_batch_bounded(&batch, &mut via_bounded, expected.len())
+                    .unwrap();
+                assert_eq!(
+                    outcome,
+                    AppendBoundedOutcome::Appended {
+                        bytes_written: expected.len(),
+                        rows: u64::try_from(len).unwrap(),
+                    }
+                );
+                assert_eq!(via_bounded, expected, "bounded mismatch `{name}` len={len}");
+            }
+        }
+
+        // Sliced bit offsets across sparse and mixed-word patterns.
+        let base = build_batch(320, |i| {
+            (64..128).contains(&i) || i == 129 || i == 255 || i == 319
+        });
+        for offset in [1usize, 3, 7, 8, 31, 63, 64, 65] {
+            for slice_len in [1usize, 7, 63, 64, 65, 129, 200] {
+                let sliced = base.slice(offset, slice_len);
+                let expected = encode_block_scalar_reference(&sliced);
+                let mut via_bounded = Vec::new();
+                let outcome = cached
+                    .append_batch_bounded(&sliced, &mut via_bounded, expected.len())
+                    .unwrap();
+                assert_eq!(
+                    outcome,
+                    AppendBoundedOutcome::Appended {
+                        bytes_written: expected.len(),
+                        rows: u64::try_from(slice_len).unwrap(),
+                    }
+                );
+                assert_eq!(
+                    via_bounded, expected,
+                    "sliced mismatch offset={offset} len={slice_len}"
+                );
+            }
+        }
+
+        // Partial num_rows < arr.len() on write_fixed_width_bytes must NOT trigger all-null fast
+        // path when arr.null_count() == num_rows but nulls fall after num_rows.
+        let partial_i64 = Int64Array::from(vec![
+            Some(10),
+            None,
+            Some(30),
+            None,
+            Some(50),
+            None,
+            None,
+            None,
+            Some(90),
+            Some(100),
+        ]);
+        assert_eq!(partial_i64.null_count(), 5);
+        let mut partial_out = Vec::new();
+        let mut writer = BoundedWriter::new(&mut partial_out, 64);
+        write_primitive_column_bounded(&partial_i64, "c_i64", 5, &mut writer).unwrap();
+        let mut expected_partial = Vec::new();
+        for v in [10i64, 0, 30, 0, 50] {
+            expected_partial.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(partial_out, expected_partial);
+    }
+
+    #[test]
+    fn narrowed_decimal_word_scan_skips_null_overflows_and_reports_first_valid_overflow() {
+        // 150 rows:
+        // - 0..64: all valid (word == u64::MAX)
+        // - 64..128: all null (word == 0), stuffed with out-of-range i128 values
+        // - 128..150: remainder with mixed nulls, also stuffed with out-of-range values on nulls
+        let len = 150usize;
+        let overflow_val = i128::from(i32::MAX) + 42;
+        let mut raw_vals = Vec::with_capacity(len);
+        let mut valid_flags = Vec::with_capacity(len);
+        for i in 0..len {
+            let is_valid = i < 64 || (i >= 128 && i % 2 == 0);
+            valid_flags.push(is_valid);
+            if is_valid {
+                raw_vals.push(i128::from(i32::try_from(i).unwrap() * 10));
+            } else {
+                raw_vals.push(overflow_val);
+            }
+        }
+        let mask = BooleanArray::from(
+            valid_flags
+                .iter()
+                .map(|&v| v.then_some(true))
+                .collect::<Vec<_>>(),
+        )
+        .nulls()
+        .cloned();
+        let arr = Decimal128Array::new(raw_vals.clone().into(), mask.clone())
+            .with_precision_and_scale(9, 2)
+            .unwrap();
+
+        // All out-of-range values sit under null slots (both word==0 and remainder), so encoding
+        // must succeed and zero all null slots.
+        let mut out = Vec::new();
+        let mut writer = BoundedWriter::new(&mut out, len * 4);
+        write_narrowed_decimal_column_bounded::<i32>(&arr, "d32", len, "Decimal32", &mut writer)
+            .unwrap();
+        let mut expected = Vec::with_capacity(len * 4);
+        for i in 0..len {
+            let v = if valid_flags[i] {
+                i32::try_from(raw_vals[i]).unwrap()
+            } else {
+                0i32
+            };
+            expected.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(out, expected);
+
+        // Now place an out-of-range value on a VALID row in each regime:
+        // - row 37 (inside word == u64::MAX chunk)
+        // - row 136 (inside remainder chunk)
+        for bad_idx in [37usize, 136usize] {
+            let mut bad_vals = raw_vals.clone();
+            bad_vals[bad_idx] = overflow_val;
+            let bad_arr = Decimal128Array::new(bad_vals.into(), mask.clone())
+                .with_precision_and_scale(9, 2)
+                .unwrap();
+
+            let prefix = vec![0x77u8; 9];
+            let mut buf = prefix.clone();
+            let mut w = BoundedWriter::new(&mut buf, prefix.len() + len * 4);
+            let err = write_narrowed_decimal_column_bounded::<i32>(
+                &bad_arr,
+                "d32",
+                len,
+                "Decimal32",
+                &mut w,
+            )
+            .unwrap_err();
+            match err {
+                EncodeStepError::Fatal(err @ Error::InvalidInput { .. }) => {
+                    let msg = err.to_string();
+                    assert!(
+                        msg.contains(&format!("row {bad_idx}")),
+                        "expected row {bad_idx} in error: {msg}"
+                    );
+                }
+                other => panic!("expected InvalidInput for row {bad_idx}, got {other:?}"),
+            }
+            assert_eq!(buf, prefix, "writer.out was not truncated to start");
+        }
     }
 }

@@ -23,9 +23,9 @@ use unbak_deid::{
     character_scramble_array, civil_from_days, constant_array, continuous_arrays_partitioned,
     custom_categorical_array, date_shift_array, days_from_civil, evaluate_template_row,
     event_timestamps_sequence_arrays, fake_array_with_options, generalize_array, geo_pair_arrays,
-    mask_csv_array, mask_semi_structured_array, noise_array, null_array, random_number_array,
-    random_timestamp_array, redact_array, regex_mask_array, sequential_integer_array,
-    tokenize_array,
+    mask_csv_array, mask_semi_structured_array, noise_array, null_array, random_boolean_array,
+    random_number_array, random_timestamp_array, redact_array, regex_mask_array,
+    sequential_integer_array, tokenize_array,
 };
 use unbak_keys::derive_hybrid_kek;
 use unbak_policy::{
@@ -1010,60 +1010,10 @@ fn execute_row_aligned_preview(
         // Gather raw optional cell inputs for this column across all filtered rows.
         let col_idx_opt = source_col_index.get(col_rule.column.as_str()).copied();
 
-        if let Some(precomputed) = precomputed_geo_cols.remove(&col_rule.column) {
-            resolved.warnings.extend(precomputed.warnings);
-            let raw_opt_inputs = precomputed.raw_inputs;
-            let cell_outputs = precomputed.outputs;
-
-            evaluated_outputs.insert(col_rule.column.clone(), cell_outputs.clone());
-
-            let mut col_samples = Vec::with_capacity(matched_rows);
-            for (r, preview_row) in preview_rows.iter_mut().enumerate().take(matched_rows) {
-                let input_opt = raw_opt_inputs.get(r).cloned().flatten();
-                let output_opt = cell_outputs.get(r).cloned().flatten();
-                preview_row.cells.insert(
-                    col_rule.column.clone(),
-                    PreviewRowCell {
-                        input: input_opt.clone(),
-                        output: output_opt.clone(),
-                        overridden: false,
-                        dropped: false,
-                    },
-                );
-                col_samples.push(PreviewSamplePair {
-                    input: input_opt.unwrap_or_else(|| "NULL".to_owned()),
-                    output: output_opt,
-                });
-            }
-
-            if target_col_set.contains(col_rule.column.as_str()) {
-                let col_sample_source = if ctx.table_rows.is_some() && col_idx_opt.is_some() {
-                    sample_source
-                } else {
-                    PreviewSampleSource::Synthetic
-                };
-                results_by_col.insert(
-                    col_rule.column.clone(),
-                    ColumnPreviewResult {
-                        column: col_rule.column.clone(),
-                        action: resolved.action,
-                        classification: resolved.effective_classification,
-                        logical_type: resolved.raw_logical_type.to_owned(),
-                        key_name: resolved.key_name,
-                        sample_source: col_sample_source,
-                        samples: col_samples,
-                        dropped: false,
-                        warnings: resolved.warnings,
-                        partition_summary: None,
-                        dp_summary: None,
-                        continuous_summary: None,
-                    },
-                );
-            }
-            continue;
-        }
-
-        if let Some(precomputed) = precomputed_event_sequences.remove(&col_rule.column) {
+        if let Some(precomputed) = precomputed_geo_cols
+            .remove(&col_rule.column)
+            .or_else(|| precomputed_event_sequences.remove(&col_rule.column))
+        {
             resolved.warnings.extend(precomputed.warnings);
             let raw_opt_inputs = precomputed.raw_inputs;
             let cell_outputs = precomputed.outputs;
@@ -1573,9 +1523,10 @@ fn execute_row_aligned_preview(
     })
 }
 
-struct PrecomputedGeoCol {
+struct PrecomputedPreviewCol {
     raw_inputs: Vec<Option<String>>,
     outputs: Vec<Option<String>>,
+    partition_summary: Option<CategoricalPartitionPreviewSummary>,
     warnings: Vec<String>,
 }
 
@@ -1637,7 +1588,7 @@ fn precompute_geo_groups(
     source_col_index: &BTreeMap<&str, usize>,
     row_entity_keys: &[Option<Sensitive<String>>],
     row_rule_index: Option<usize>,
-) -> Result<(BTreeMap<String, PrecomputedGeoCol>, Vec<GeoPreviewRow>)> {
+) -> Result<(BTreeMap<String, PrecomputedPreviewCol>, Vec<GeoPreviewRow>)> {
     let mut result = BTreeMap::new();
     let mut geo_previews = Vec::new();
     if matched_rows == 0 {
@@ -1872,30 +1823,25 @@ fn precompute_geo_groups(
 
         result.insert(
             lat_col.column.clone(),
-            PrecomputedGeoCol {
+            PrecomputedPreviewCol {
                 raw_inputs: lat_raw_inputs,
                 outputs: lat_outputs,
+                partition_summary: None,
                 warnings: group_warnings.clone(),
             },
         );
         result.insert(
             lon_col.column.clone(),
-            PrecomputedGeoCol {
+            PrecomputedPreviewCol {
                 raw_inputs: lon_raw_inputs,
                 outputs: lon_outputs,
+                partition_summary: None,
                 warnings: group_warnings,
             },
         );
     }
 
     Ok((result, geo_previews))
-}
-
-struct PrecomputedEventTimestampCol {
-    raw_inputs: Vec<Option<String>>,
-    outputs: Vec<Option<String>>,
-    partition_summary: Option<CategoricalPartitionPreviewSummary>,
-    warnings: Vec<String>,
 }
 
 fn synthesize_event_sequence_stage_samples(
@@ -1980,7 +1926,7 @@ fn precompute_event_timestamp_sequences(
     source_col_index: &BTreeMap<&str, usize>,
     row_entity_keys: &[Option<Sensitive<String>>],
     row_rule_index: Option<usize>,
-) -> Result<BTreeMap<String, PrecomputedEventTimestampCol>> {
+) -> Result<BTreeMap<String, PrecomputedPreviewCol>> {
     let mut result = BTreeMap::new();
     if matched_rows == 0 {
         return Ok(result);
@@ -2083,7 +2029,7 @@ fn precompute_event_timestamp_sequences(
             for (idx, (_, stage_col)) in stages.iter().enumerate() {
                 result.insert(
                     stage_col.column.clone(),
-                    PrecomputedEventTimestampCol {
+                    PrecomputedPreviewCol {
                         raw_inputs: raw_stage_inputs[idx].clone(),
                         outputs: vec![None; matched_rows],
                         partition_summary: None,
@@ -2094,23 +2040,13 @@ fn precompute_event_timestamp_sequences(
             continue;
         }
 
-        let mut partition_arrays: Vec<ArrayRef> = Vec::with_capacity(partition_by.len());
-        for part_col in &partition_by {
-            let Some(&ci) = source_col_index.get(part_col.as_str()) else {
-                group_warnings.push(format!(
-                    "preview partition column `{part_col}` is not available in cached sample rows; using synthetic partition values"
-                ));
-                let synth: Vec<Option<String>> = (0..matched_rows)
-                    .map(|r| Some(format!("group_{}", r % 3)))
-                    .collect();
-                partition_arrays.push(Arc::new(StringArray::from(synth)));
-                continue;
-            };
-            let values: Vec<Option<String>> = (0..matched_rows)
-                .map(|r| filtered_rows[r].get(ci).cloned().flatten())
-                .collect();
-            partition_arrays.push(Arc::new(StringArray::from(values)));
-        }
+        let partition_arrays = build_preview_partition_arrays(
+            &partition_by,
+            0..matched_rows,
+            filtered_rows,
+            source_col_index,
+            &mut group_warnings,
+        );
 
         let stage_refs: Vec<&dyn Array> = stage_arrays.iter().map(Arc::as_ref).collect();
         let partition_refs: Vec<&dyn Array> = partition_arrays.iter().map(Arc::as_ref).collect();
@@ -2169,7 +2105,7 @@ fn precompute_event_timestamp_sequences(
                         .collect();
                     result.insert(
                         stage_col.column.clone(),
-                        PrecomputedEventTimestampCol {
+                        PrecomputedPreviewCol {
                             raw_inputs: raw_stage_inputs[idx].clone(),
                             outputs,
                             partition_summary,
@@ -2185,7 +2121,7 @@ fn precompute_event_timestamp_sequences(
                 for (idx, (_, stage_col)) in stages.iter().enumerate() {
                     result.insert(
                         stage_col.column.clone(),
-                        PrecomputedEventTimestampCol {
+                        PrecomputedPreviewCol {
                             raw_inputs: raw_stage_inputs[idx].clone(),
                             outputs: vec![None; matched_rows],
                             partition_summary: None,
@@ -2229,25 +2165,13 @@ fn apply_partitioned_event_timestamps_preview(
         return Ok((pair_inputs_with_null_outputs(inputs), None));
     };
 
-    let mut partition_arrays: Vec<ArrayRef> = Vec::with_capacity(partition_by.len());
-    for part_col in partition_by {
-        let Some(&ci) = source_col_index.get(part_col.as_str()) else {
-            warnings.push(format!(
-                "preview partition column `{part_col}` is not available in cached sample rows; using synthetic partition values"
-            ));
-            let synth: Vec<Option<String>> = row_positions
-                .iter()
-                .map(|&r| Some(format!("group_{}", r % 3)))
-                .collect();
-            partition_arrays.push(Arc::new(StringArray::from(synth)));
-            continue;
-        };
-        let values: Vec<Option<String>> = row_positions
-            .iter()
-            .map(|&r| filtered_rows[r].get(ci).cloned().flatten())
-            .collect();
-        partition_arrays.push(Arc::new(StringArray::from(values)));
-    }
+    let partition_arrays = build_preview_partition_arrays(
+        partition_by,
+        row_positions.iter().copied(),
+        filtered_rows,
+        source_col_index,
+        warnings,
+    );
 
     let partition_refs: Vec<&dyn Array> = partition_arrays.iter().map(Arc::as_ref).collect();
     let effective_max_partitions = max_partitions.unwrap_or(DEFAULT_MAX_CATEGORICAL_PARTITIONS);
@@ -2352,25 +2276,13 @@ fn apply_categorical_preview(
         None => None,
     };
 
-    let mut partition_arrays: Vec<ArrayRef> = Vec::with_capacity(partition_by.len());
-    for part_col in partition_by {
-        let Some(&ci) = source_col_index.get(part_col.as_str()) else {
-            warnings.push(format!(
-                "preview partition column `{part_col}` is not available in cached sample rows; using synthetic partition values"
-            ));
-            let synth: Vec<Option<String>> = row_positions
-                .iter()
-                .map(|&r| Some(format!("group_{}", r % 3)))
-                .collect();
-            partition_arrays.push(Arc::new(StringArray::from(synth)));
-            continue;
-        };
-        let values: Vec<Option<String>> = row_positions
-            .iter()
-            .map(|&r| filtered_rows[r].get(ci).cloned().flatten())
-            .collect();
-        partition_arrays.push(Arc::new(StringArray::from(values)));
-    }
+    let partition_arrays = build_preview_partition_arrays(
+        partition_by,
+        row_positions.iter().copied(),
+        filtered_rows,
+        source_col_index,
+        warnings,
+    );
 
     let partition_refs: Vec<&dyn Array> = partition_arrays.iter().map(Arc::as_ref).collect();
     let arr: ArrayRef = Arc::new(StringArray::from(inputs.to_vec()));
@@ -2559,33 +2471,33 @@ struct ContinuousGroupInputs {
     arrays: Vec<ArrayRef>,
 }
 
-fn build_continuous_partition_arrays(
+fn build_preview_partition_arrays(
     partition_by: &[String],
-    row_positions: &[usize],
+    row_positions: impl Iterator<Item = usize> + Clone,
     filtered_rows: &[&Vec<Option<String>>],
     source_col_index: &BTreeMap<&str, usize>,
-) -> (Vec<ArrayRef>, Vec<String>) {
+    warnings: &mut Vec<String>,
+) -> Vec<ArrayRef> {
     let mut partition_arrays: Vec<ArrayRef> = Vec::with_capacity(partition_by.len());
-    let mut warnings = Vec::new();
     for part_col in partition_by {
         let Some(&ci) = source_col_index.get(part_col.as_str()) else {
             warnings.push(format!(
                 "preview partition column `{part_col}` is not available in cached sample rows; using synthetic partition values"
             ));
             let synth: Vec<Option<String>> = row_positions
-                .iter()
-                .map(|&r| Some(format!("group_{}", r % 3)))
+                .clone()
+                .map(|r| Some(format!("group_{}", r % 3)))
                 .collect();
             partition_arrays.push(Arc::new(StringArray::from(synth)));
             continue;
         };
         let values: Vec<Option<String>> = row_positions
-            .iter()
-            .map(|&r| filtered_rows[r].get(ci).cloned().flatten())
+            .clone()
+            .map(|r| filtered_rows[r].get(ci).cloned().flatten())
             .collect();
         partition_arrays.push(Arc::new(StringArray::from(values)));
     }
-    (partition_arrays, warnings)
+    partition_arrays
 }
 
 fn parse_nullable_f64_array(
@@ -2829,11 +2741,13 @@ fn compute_continuous_group(
         None => None,
     };
 
-    let (partition_arrays, mut warnings) = build_continuous_partition_arrays(
+    let mut warnings = Vec::new();
+    let partition_arrays = build_preview_partition_arrays(
         params.partition_by,
-        params.row_positions,
+        params.row_positions.iter().copied(),
         params.filtered_rows,
         params.source_col_index,
+        &mut warnings,
     );
     let partition_refs: Vec<&dyn Array> = partition_arrays.iter().map(Arc::as_ref).collect();
     let group_inputs = collect_continuous_group_inputs(params, normalized_group);
@@ -3756,6 +3670,7 @@ fn effective_key_name_for_parts(
         | ColumnAction::Categorical
         | ColumnAction::CustomCategorical
         | ColumnAction::RandomNumber
+        | ColumnAction::RandomBoolean
         | ColumnAction::RandomTimestamp
         | ColumnAction::Continuous
         | ColumnAction::EventTimestamps
@@ -4066,6 +3981,17 @@ fn to_policy_scalar_rule(
             ColumnRule::RandomNumber {
                 min: params.and_then(|p| p.min).unwrap_or(default_min),
                 max: params.and_then(|p| p.max).unwrap_or(default_max),
+                consistent,
+                key_ref: consistent.then_some(key_ref),
+                preserve_nulls: params.and_then(|p| p.preserve_nulls).unwrap_or(true),
+                consistent_with: if consistent { consistent_with } else { None },
+            }
+        }
+        ColumnAction::RandomBoolean => {
+            let consistent = params.and_then(|p| p.consistent).unwrap_or(false);
+            let default_pct = FiniteF64::new(50.0).unwrap_or_else(|| unreachable!());
+            ColumnRule::RandomBoolean {
+                percent_true: params.and_then(|p| p.percent_true).unwrap_or(default_pct),
                 consistent,
                 key_ref: consistent.then_some(key_ref),
                 preserve_nulls: params.and_then(|p| p.preserve_nulls).unwrap_or(true),
@@ -5428,6 +5354,32 @@ fn apply_preview_transform_with_entity_keys(
                 Ok(out) => Ok(pair_inputs_and_outputs(inputs, out.as_ref())),
                 Err(err) => {
                     warnings.push(format!("preview random_number failed: {err}"));
+                    Ok(pair_inputs_with_null_outputs(inputs))
+                }
+            }
+        }
+        ColumnRule::RandomBoolean {
+            percent_true,
+            consistent: _,
+            key_ref,
+            preserve_nulls,
+            ..
+        } => {
+            let key =
+                derive_optional_preview_key(policy_id, table_ref, column, key_ref.as_deref())?;
+            let arr = build_typed_array_best_effort(inputs, logical_type);
+            match random_boolean_array(
+                column,
+                arr.as_ref(),
+                *percent_true,
+                *preserve_nulls,
+                entity_type,
+                key.as_ref(),
+                None,
+            ) {
+                Ok(out) => Ok(pair_inputs_and_outputs(inputs, out.as_ref())),
+                Err(err) => {
+                    warnings.push(format!("preview random_boolean failed: {err}"));
                     Ok(pair_inputs_with_null_outputs(inputs))
                 }
             }
@@ -9771,6 +9723,154 @@ mod tests {
             assert_eq!(&pair.input, expected_input);
             assert_eq!(pair.output, None);
         }
+    }
+
+    #[test]
+    fn preview_random_boolean_stateless() {
+        use crate::models::TableMode;
+
+        let policy_id = Uuid::new_v4();
+        let table_rule = PolicyTableRule {
+            schema_name: "public".to_owned(),
+            table_name: "patients".to_owned(),
+            mode: TableMode::DeIdentify,
+            incremental: None,
+            entity_type: None,
+            entity_key_column: None,
+            columns: vec![
+                PolicyColumnRule {
+                    column: "is_vip_patient".to_owned(),
+                    output_name: None,
+                    action: ColumnAction::RandomBoolean,
+                    classification: Some(ClassificationLabel::PhiDirect),
+                    key_name: Some("prod-phi-hmac-v2".to_owned()),
+                    entity_type: None,
+                    comment: None,
+                    transform_params: Some(TransformParams {
+                        percent_true: Some(FiniteF64::new(100.0).unwrap()),
+                        consistent: Some(true),
+                        preserve_nulls: Some(true),
+                        ..Default::default()
+                    }),
+                    preset_id: None,
+                    fk_override: false,
+                },
+                PolicyColumnRule {
+                    column: "is_archived".to_owned(),
+                    output_name: None,
+                    action: ColumnAction::RandomBoolean,
+                    classification: Some(ClassificationLabel::PhiDirect),
+                    key_name: None,
+                    entity_type: None,
+                    comment: None,
+                    transform_params: Some(TransformParams {
+                        percent_true: Some(FiniteF64::new(0.0).unwrap()),
+                        consistent: Some(false),
+                        preserve_nulls: Some(false),
+                        ..Default::default()
+                    }),
+                    preset_id: None,
+                    fk_override: false,
+                },
+            ],
+            rows: vec![],
+        };
+
+        let mut catalog_columns = BTreeMap::new();
+        for (ordinal, col_name) in ["is_vip_patient", "is_archived"].into_iter().enumerate() {
+            catalog_columns.insert(
+                col_name.to_owned(),
+                CatalogColumnDto {
+                    id: Uuid::new_v4(),
+                    ordinal: u32::try_from(ordinal).unwrap(),
+                    name: col_name.to_owned(),
+                    native_type: "boolean".to_owned(),
+                    logical_type: "boolean".to_owned(),
+                    nullable: true,
+                    is_primary_key: false,
+                    unsupported_reason: None,
+                    classification_label: Some("phi.direct".to_owned()),
+                    description: None,
+                },
+            );
+        }
+
+        let mut column_samples = BTreeMap::new();
+        column_samples.insert(
+            "is_vip_patient".to_owned(),
+            ColumnCachedSamples {
+                source: PreviewSampleSource::Synthetic,
+                values: Sensitive::new(Zeroizing::new(vec![
+                    "true".to_owned(),
+                    "false".to_owned(),
+                    "true".to_owned(),
+                ])),
+            },
+        );
+        column_samples.insert(
+            "is_archived".to_owned(),
+            ColumnCachedSamples {
+                source: PreviewSampleSource::Synthetic,
+                values: Sensitive::new(Zeroizing::new(vec![
+                    "true".to_owned(),
+                    "false".to_owned(),
+                    "true".to_owned(),
+                ])),
+            },
+        );
+
+        let ctx = PolicyPreviewContext {
+            policy_id,
+            environment: PolicyEnvironment::LowerEnv,
+            snapshot_id: None,
+            audit_entry_id: None,
+            catalog_columns,
+            catalog_classifications: BTreeMap::new(),
+            column_samples,
+            table_rows: None,
+        };
+
+        let req = PolicyPreviewRequest {
+            table_rule,
+            column: None,
+            row_rule_index: None,
+            row_filter: None,
+            snapshot_id: None,
+            use_unmasked: false,
+            reason: None,
+        };
+
+        let resp = execute_policy_preview(&req, &ctx).expect("random_boolean preview must succeed");
+
+        let vip = resp
+            .columns
+            .iter()
+            .find(|c| c.column == "is_vip_patient")
+            .unwrap();
+        assert!(
+            vip.warnings.is_empty(),
+            "unexpected warnings: {:?}",
+            vip.warnings
+        );
+        assert_eq!(vip.samples.len(), 3);
+        assert_eq!(vip.samples[0].output.as_deref(), Some("true"));
+        assert_eq!(vip.samples[1].output.as_deref(), Some("true"));
+        assert_eq!(vip.samples[2].output.as_deref(), Some("true"));
+
+        let archived = resp
+            .columns
+            .iter()
+            .find(|c| c.column == "is_archived")
+            .unwrap();
+        assert!(
+            archived.warnings.is_empty(),
+            "unexpected warnings: {:?}",
+            archived.warnings
+        );
+        assert_eq!(archived.samples.len(), 3);
+        assert_eq!(archived.samples[0].output.as_deref(), Some("false"));
+        assert_eq!(archived.samples[1].output.as_deref(), Some("false"));
+        assert_eq!(archived.samples[2].output.as_deref(), Some("false"));
     }
 
     #[test]
