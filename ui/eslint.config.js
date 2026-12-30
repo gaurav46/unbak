@@ -166,7 +166,14 @@ const NO_UNCONDITIONAL_ARIA_CONTROLS_RULE = {
   selector:
     'JSXOpeningElement:has(JSXAttribute[name.name=/^(aria-expanded|aria-selected)$/]) > JSXAttribute[name.name="aria-controls"]:matches([value.type="Literal"], [value.expression.type="Identifier"], [value.expression.type="Literal"], [value.expression.type="TemplateLiteral"])',
   message:
-    'Omit aria-controls when the controlled panel is unmounted (e.g. aria-controls={open ? panelId : undefined}) or use InlineDisclosure / useDisclosureFocus so assistive technologies never see a dangling ID reference (WCAG 2.2 SC 4.1.2).',
+    'Omit aria-controls when the controlled panel is unmounted (e.g. aria-controls={open ? panelId : undefined}) or use InlineDisclosure / useDisclosureFocus / useDisclosureProps so assistive technologies never see a dangling ID reference (WCAG 2.2 SC 4.1.2).',
+};
+
+const NO_ARIA_EXPANDED_WITHOUT_CONTROLS_RULE = {
+  selector:
+    'JSXOpeningElement:has(> JSXAttribute[name.name="aria-expanded"]):not(:has(> JSXAttribute[name.name="aria-controls"])):not(:has(> JSXSpreadAttribute))',
+  message:
+    'Elements with aria-expanded must also provide conditional aria-controls (e.g. aria-controls={open ? panelId : undefined}) or spread props from useDisclosureProps / useDisclosureFocus / InlineDisclosure so assistive technologies can locate the controlled content (WCAG 2.2 SC 4.1.2 & 1.3.1).',
 };
 
 const NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE = {
@@ -409,6 +416,7 @@ export default defineConfig(
         NO_LOADING_STATUS_WITHOUT_ACTIVE_RULE,
         NO_LABEL_ARIA_LABEL_RULE,
         NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
+        NO_ARIA_EXPANDED_WITHOUT_CONTROLS_RULE,
         NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
         NO_LEGACY_LAST_ELEMENT_INDEXING_RULE,
         NO_LEGACY_CONTEXT_PROVIDER_RULE,
@@ -432,6 +440,7 @@ export default defineConfig(
         NO_LOADING_STATUS_WITHOUT_ACTIVE_RULE,
         NO_LABEL_ARIA_LABEL_RULE,
         NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
+        NO_ARIA_EXPANDED_WITHOUT_CONTROLS_RULE,
         NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
         NO_LEGACY_LAST_ELEMENT_INDEXING_RULE,
         NO_LEGACY_CONTEXT_PROVIDER_RULE,
@@ -455,6 +464,7 @@ export default defineConfig(
         NO_LOADING_STATUS_WITHOUT_ACTIVE_RULE,
         NO_LABEL_ARIA_LABEL_RULE,
         NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
+        NO_ARIA_EXPANDED_WITHOUT_CONTROLS_RULE,
         NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
         NO_LEGACY_LAST_ELEMENT_INDEXING_RULE,
         NO_LEGACY_CONTEXT_PROVIDER_RULE,
@@ -478,6 +488,7 @@ export default defineConfig(
         NO_BUTTON_INSIDE_ROLE_STATUS_RULE,
         NO_LOADING_STATUS_WITHOUT_ACTIVE_RULE,
         NO_LABEL_ARIA_LABEL_RULE,
+        NO_ARIA_EXPANDED_WITHOUT_CONTROLS_RULE,
         NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
         NO_LEGACY_LAST_ELEMENT_INDEXING_RULE,
         NO_LEGACY_CONTEXT_PROVIDER_RULE,

@@ -179,7 +179,7 @@ async fn file_kek_provider_parses_all_single_key_encodings_and_kv_defaults() {
         .iter()
         .enumerate()
         .map(|(i, b)| {
-            if i % 2 == 0 {
+            if i.is_multiple_of(2) {
                 format!("{b:02X}")
             } else {
                 format!("{b:02x}")

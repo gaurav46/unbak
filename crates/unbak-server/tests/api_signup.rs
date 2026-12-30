@@ -4,6 +4,7 @@
 
 #![expect(clippy::expect_used)]
 
+use std::ffi::OsString;
 use std::sync::Arc;
 
 use axum::Router;
@@ -18,6 +19,7 @@ use unbak_server::models::{
     AuditListResponse, LoginResponse, PqcChallengeResponse, PqcPublicKeysResponse, Role,
     SignupStatusResponse, UserProfile, WorkspaceSignupSettings,
 };
+use unbak_server::oidc::{OidcConfig, OidcEnvInput, OidcRuntime};
 use unbak_server::{
     AppState, InMemoryStore, MetadataStore, NewUser, build_router, hash_password_async,
     secret_string,
@@ -208,6 +210,7 @@ async fn signup_settings_require_users_manage_and_validate_domains_and_roles() {
     assert!(!defaults.enabled);
     assert!(defaults.allowed_domains.is_empty());
     assert_eq!(defaults.default_role, "viewer");
+    assert!(!defaults.overridden_by_sso);
 
     // Enabling signup with empty allowed_domains is rejected (422).
     let (s, body) = send_json(
@@ -328,6 +331,7 @@ async fn signup_settings_require_users_manage_and_validate_domains_and_roles() {
     assert_eq!(updated.allowed_domains, vec!["acme.com", "subsidiary.io"]);
     assert_eq!(updated.default_role, "viewer");
     assert!(updated.updated_at.is_some());
+    assert!(!updated.overridden_by_sso);
 
     // Attempting to add a high-risk permission to or delete the active default `viewer` role fails with 409.
     let viewer_id = unbak_server::models::Role::Viewer.built_in_id();
@@ -523,5 +527,156 @@ async fn pqc_self_service_signup_enforces_domain_allowlist_and_uniqueness() {
     assert_eq!(
         audit.entries[0].resource_id,
         signup_resp.user.id.to_string()
+    );
+}
+
+fn build_oidc_runtime_for_signup_test(require_sso_auth: bool) -> Arc<OidcRuntime> {
+    let env = OidcEnvInput {
+        enabled: Some(OsString::from("true")),
+        issuer_url: Some(OsString::from("https://idp.example.test")),
+        client_id: Some(OsString::from("unbak-signup-test-client")),
+        client_secret: Some(OsString::from("super-secret-oidc-client-secret")),
+        redirect_url: Some(OsString::from(
+            "http://127.0.0.1:8080/api/auth/oidc/callback",
+        )),
+        scopes: Some(OsString::from("openid profile email groups")),
+        groups_claim: Some(OsString::from("groups")),
+        role_mapping_json: Some(OsString::from(r#"{"viewer":["corp-viewers"]}"#)),
+        cookie_secure: Some(OsString::from("false")),
+        legacy_cookie_secure: None,
+        session_ttl_hours: Some(OsString::from("8")),
+        legacy_session_ttl_hours: None,
+        require_sso_auth: Some(OsString::from(if require_sso_auth {
+            "true"
+        } else {
+            "false"
+        })),
+    };
+    let config = OidcConfig::from_env_input(&env)
+        .expect("valid oidc config")
+        .expect("oidc enabled");
+    Arc::new(OidcRuntime::new(config).expect("oidc runtime"))
+}
+
+#[tokio::test]
+async fn signup_settings_report_overridden_by_sso_when_require_sso_auth_enabled() {
+    let store = Arc::new(InMemoryStore::new());
+    let admin_pw = format!("Adm!{}", uuid::Uuid::new_v4().simple());
+    let signup_pw = format!("Sgn!{}", uuid::Uuid::new_v4().simple());
+    let admin = bootstrap_user(&store, "admin-svc", &admin_pw, vec![Role::Admin]).await;
+    store
+        .mark_service_account(admin.id)
+        .await
+        .expect("mark admin service account");
+
+    // First verify OIDC with require_sso_auth=false reports overridden_by_sso: false.
+    let app_optional_sso = build_router(
+        AppState::new(Arc::clone(&store) as Arc<dyn MetadataStore>)
+            .with_oidc(build_oidc_runtime_for_signup_test(false)),
+    );
+    let admin_login = login_user(&app_optional_sso, "admin-svc", &admin_pw).await;
+
+    let (s, body) = send_json(
+        &app_optional_sso,
+        Method::GET,
+        "/api/settings/signup",
+        Some(&admin_login.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "get settings (optional SSO): {body}");
+    let optional_settings: WorkspaceSignupSettings =
+        serde_json::from_value(body).expect("parse optional SSO settings");
+    assert!(!optional_settings.overridden_by_sso);
+
+    // Now verify OIDC with require_sso_auth=true reports overridden_by_sso: true on GET and PUT,
+    // rejects overridden_by_sso in PUT payloads, and continues blocking public signup.
+    let app_sso_only = build_router(
+        AppState::new(Arc::clone(&store) as Arc<dyn MetadataStore>)
+            .with_oidc(build_oidc_runtime_for_signup_test(true)),
+    );
+
+    let (s, body) = send_json(
+        &app_sso_only,
+        Method::GET,
+        "/api/settings/signup",
+        Some(&admin_login.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "get settings (SSO-only): {body}");
+    let sso_only_initial: WorkspaceSignupSettings =
+        serde_json::from_value(body).expect("parse SSO-only initial settings");
+    assert!(sso_only_initial.overridden_by_sso);
+
+    // Read-only field must be rejected in PUT /api/settings/signup (deny_unknown_fields).
+    let (s, body) = send_json(
+        &app_sso_only,
+        Method::PUT,
+        "/api/settings/signup",
+        Some(&admin_login.access_token),
+        Some(json!({
+            "enabled": true,
+            "allowed_domains": ["acme.com"],
+            "default_role": "viewer",
+            "overridden_by_sso": false
+        })),
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "overridden_by_sso must be rejected in PUT request: {body}"
+    );
+
+    // Admins can still pre-stage enabled signup settings under SSO-only mode.
+    let (s, body) = send_json(
+        &app_sso_only,
+        Method::PUT,
+        "/api/settings/signup",
+        Some(&admin_login.access_token),
+        Some(json!({
+            "enabled": true,
+            "allowed_domains": ["acme.com"],
+            "default_role": "viewer"
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "update settings under SSO-only: {body}");
+    let sso_only_updated: WorkspaceSignupSettings =
+        serde_json::from_value(body).expect("parse SSO-only updated settings");
+    assert!(sso_only_updated.enabled);
+    assert_eq!(sso_only_updated.allowed_domains, vec!["acme.com"]);
+    assert!(sso_only_updated.overridden_by_sso);
+
+    // Public signup status and registration remain enforced as disabled / 403 Forbidden.
+    let (s, status_body) = send_json(
+        &app_sso_only,
+        Method::GET,
+        "/api/auth/signup/status",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(status_body, json!({ "enabled": false }));
+
+    let (s, signup_body) = send_json(
+        &app_sso_only,
+        Method::POST,
+        "/api/auth/signup",
+        None,
+        Some(json!({
+            "display_name": "Blocked User",
+            "email": "blocked@acme.com",
+            "username": "blocked.user",
+            "password": signup_pw
+        })),
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "signup under SSO-only: {signup_body}"
     );
 }

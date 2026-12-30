@@ -464,3 +464,65 @@ describe('ESLint live status and LoadingStatus guardrails', () => {
     expect(validOidc).toEqual([]);
   });
 });
+
+describe('ESLint disclosure aria-controls guardrails', () => {
+  async function lintDisclosure(code: string, relativePath: string) {
+    const results = await sharedEslint.lintText(code, {
+      filePath: resolve(UI_ROOT, relativePath),
+    });
+    return results.flatMap((result) =>
+      result.messages.filter((msg) => msg.ruleId === 'no-restricted-syntax'),
+    );
+  }
+
+  it.each([
+    'src/components/ModalDialog.tsx',
+    'src/components/FormControls.tsx',
+    'src/components/ScrollableRegion.tsx',
+    'src/components/RecommendedRulesDrawer.tsx',
+    'src/components/Tabs.tsx',
+  ])('rejects aria-expanded without aria-controls or spread props in %s', async (relativePath) => {
+    const violations = await lintDisclosure(
+      `
+      export function MissingAriaControls({ open }: { open: boolean }) {
+        return (
+          <button type="button" aria-expanded={open}>
+            Toggle details
+          </button>
+        );
+      }
+    `,
+      relativePath,
+    );
+
+    expect(violations).toHaveLength(1);
+    expect(violations[0]?.message).toContain('aria-controls');
+    expect(violations[0]?.message).toContain('useDisclosureProps');
+  });
+
+  it('allows conditional aria-controls and JSX spread props from disclosure helpers', async () => {
+    const violations = await lintDisclosure(
+      `
+      import { useDisclosureProps } from './useDisclosureProps';
+
+      export function ValidDisclosures({ open, panelId }: { open: boolean; panelId: string }) {
+        const { triggerProps, panelProps } = useDisclosureProps({ open });
+        return (
+          <div>
+            <button type="button" aria-expanded={open} aria-controls={open ? panelId : undefined}>
+              Explicit conditional
+            </button>
+            <button {...triggerProps} type="button">
+              Helper spread
+            </button>
+            {open && <div {...panelProps}>Content</div>}
+          </div>
+        );
+      }
+    `,
+      'src/components/ModalDialog.tsx',
+    );
+
+    expect(violations).toEqual([]);
+  });
+});

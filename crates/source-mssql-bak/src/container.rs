@@ -1464,7 +1464,7 @@ mod tests {
         let mut table = [0u8; 256];
         let sym = usize::from(b'A');
         let byte_idx = sym / 2;
-        if sym % 2 == 0 {
+        if sym.is_multiple_of(2) {
             table[byte_idx] |= 1;
         } else {
             table[byte_idx] |= 1 << 4;

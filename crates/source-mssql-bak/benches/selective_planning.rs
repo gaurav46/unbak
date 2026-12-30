@@ -310,7 +310,7 @@ fn bench_index_and_extent_planning_100k() {
     for i in 0..INDEX_BENCH_PAGES {
         let pid = i32::try_from(INDEX_BENCH_PAGES - 1 - i).expect("i32");
         let off = (i as u64) * (PAGE_SIZE as u64);
-        let raw = if i % 2 == 0 {
+        let raw = if i.is_multiple_of(2) {
             &mut raw_target
         } else {
             &mut raw_other

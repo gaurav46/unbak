@@ -532,7 +532,7 @@ describe('TransformPresetsScreen', () => {
     }
     expect(
       within(createDialog).getByText(
-        /leaf transform actions only; edit json, xml, html, csv, regex, algebraic, cross-table sum, and template rules in policy editor/i,
+        /leaf transform actions only; edit json, xml, html, csv, regex, algebraic, cross-table sum, template, and paired geo rules in policy editor/i,
       ),
     ).toBeInTheDocument();
     await user.click(within(createDialog).getByRole('button', { name: /cancel/i }));
@@ -2399,5 +2399,103 @@ describe('TransformPresetsScreen', () => {
     expect(
       Array.from(fakeDatalist!.querySelectorAll('option')).map((opt) => opt.getAttribute('value')),
     ).toEqual(['fake_persona_group']);
+  });
+
+  it('excludes geo from new preset creation and shows table-contextual guidance while preserving params for existing geo presets', async () => {
+    const user = userEvent.setup();
+    const existingGeoPreset: TransformPresetRecord = {
+      id: '00000000-0000-4000-8000-000000000977',
+      name: 'Patient Home Geo Grid',
+      description: 'Original geo grid description',
+      action: 'geo',
+      key_name: null,
+      transform_params: {
+        role: 'latitude',
+        geo_group: 'patient_home',
+        grid_size_km: 15,
+        min_cell_count: 10,
+        preserve_nulls: true,
+      },
+      built_in: false,
+      created_by: 'alex.steward',
+      created_at: '2026-04-01T00:00:00Z',
+      updated_at: '2026-04-01T00:00:00Z',
+    };
+    const updatedBodies: Record<string, unknown>[] = [];
+
+    server.use(
+      http.get(`${API_BASE}/transform-presets`, () => HttpResponse.json([existingGeoPreset])),
+      http.get(`${API_BASE}/transform-presets/usage`, () => {
+        const usage: TransformPresetUsage = {
+          preset_id: existingGeoPreset.id,
+          affected_policy_count: 0,
+          baseline_count: 0,
+          override_count: 0,
+          occurrences: [],
+        };
+        return HttpResponse.json([usage]);
+      }),
+      http.patch(`${API_BASE}/transform-presets/${existingGeoPreset.id}`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        updatedBodies.push(body);
+        return HttpResponse.json({
+          ...existingGeoPreset,
+          ...body,
+          updated_at: '2026-04-02T00:00:00Z',
+        });
+      }),
+    );
+
+    renderAppAs('alex.steward', 'presets');
+
+    const geoPresetBtn = await screen.findByRole('button', { name: /Patient Home Geo Grid/i });
+
+    // 1. New Preset dialog excludes geo from leaf actions and mentions paired geo in the hint.
+    await user.click(screen.getByRole('button', { name: /new preset/i }));
+    const createDialog = await screen.findByRole('dialog');
+    const createActionSelect = within(createDialog).getByLabelText(/transform action/i);
+    expect(within(createActionSelect).queryByRole('option', { name: /^Geo$/i })).toBeNull();
+    expect(
+      within(createDialog).getByText(/paired geo rules in policy editor/i),
+    ).toBeInTheDocument();
+    await user.click(within(createDialog).getByRole('button', { name: /^cancel$/i }));
+
+    // 2. Editing an existing geo preset shows table-contextual guidance instead of an empty editor and preserves existing rules on save.
+    await user.click(geoPresetBtn);
+    const inspector = screen.getByRole('complementary', {
+      name: /preset details and usage audit/i,
+    });
+    await user.click(within(inspector).getByRole('button', { name: /^edit$/i }));
+
+    const editDialog = await screen.findByRole('dialog');
+    const editActionSelect = within(editDialog).getByLabelText(/transform action/i);
+    expect(editActionSelect).toBeDisabled();
+    expect(editActionSelect).toHaveValue('geo');
+    expect(
+      within(editDialog).getByText(
+        /table-contextual transform rules \(geo\) must be edited in the policy editor drawer/i,
+      ),
+    ).toBeInTheDocument();
+
+    const descInput = within(editDialog).getByLabelText(/description/i);
+    await user.clear(descInput);
+    await user.type(descInput, 'Updated geo metadata note');
+    await user.click(within(editDialog).getByRole('button', { name: /save changes/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    expect(updatedBodies).toHaveLength(1);
+    expect(updatedBodies[0]).toMatchObject({
+      action: 'geo',
+      description: 'Updated geo metadata note',
+      transform_params: {
+        role: 'latitude',
+        geo_group: 'patient_home',
+        grid_size_km: 15,
+        min_cell_count: 10,
+        preserve_nulls: true,
+      },
+    });
   });
 });

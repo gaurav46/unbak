@@ -2137,5 +2137,84 @@ describe('KeysSecretsScreen', () => {
       expect(screen.getByText('prod-pg-aws-secret')).toBeInTheDocument();
       expect(screen.queryByText('internal-token-key')).not.toBeInTheDocument();
     });
+
+    it('uses backend-aware create title, external reference update announcement, and remote-safe delete warning', async () => {
+      const user = userEvent.setup();
+      const vaultSecret: SecretRef = {
+        id: '00000000-0000-4000-8014-000000000903',
+        name: 'prod-vault-db-cred',
+        purpose: 'connection_credential',
+        kek_id: 'external:hashicorp_vault',
+        storage_backend: 'hashicorp_vault',
+        external_ref: 'secret/data/unbak/prod-db#password',
+        algorithm: 'external-ref',
+        version: 2,
+        created_by: 'u-admin',
+        created_at: '2026-04-10T00:00:00Z',
+        rotated_at: null,
+        used_by: [],
+      };
+
+      server.use(
+        http.get(`${API_BASE}/keys`, () => HttpResponse.json([vaultSecret])),
+        http.patch(`${API_BASE}/keys/:id`, async ({ request }) => {
+          const body = (await request.json()) as Record<string, unknown>;
+          return HttpResponse.json({
+            ...vaultSecret,
+            external_ref:
+              typeof body.external_ref === 'string' ? body.external_ref : vaultSecret.external_ref,
+            version: 3,
+            rotated_at: new Date().toISOString(),
+          });
+        }),
+      );
+
+      renderAppAs('casey.admin', 'keys');
+      expect(await screen.findByText('prod-vault-db-cred')).toBeInTheDocument();
+
+      // 1. Create dialog title is "Create Key or Secret" without envelope-only framing.
+      await user.click(screen.getByRole('button', { name: /new key \/ secret/i }));
+      const createDialog = screen.getByRole('dialog');
+      expect(
+        within(createDialog).getByRole('heading', { name: 'Create Key or Secret' }),
+      ).toBeInTheDocument();
+      await user.click(within(createDialog).getByRole('button', { name: /^cancel$/i }));
+
+      // 2. Editing an external secret announces a new external secret reference (never encryption).
+      const row = screen.getByText('prod-vault-db-cred').closest('tr')!;
+      await user.click(
+        within(row).getByRole('button', { name: /edit secret prod-vault-db-cred/i }),
+      );
+      const editDialog = screen.getByRole('dialog');
+      const refInput = within(editDialog).getByLabelText(/^external secret reference$/i);
+      await user.clear(refInput);
+      await user.paste('secret/data/unbak/prod-db-v2#password');
+      await user.click(within(editDialog).getByLabelText(/update reason/i));
+      await user.paste('Rotate Vault KV path');
+      await user.click(within(editDialog).getByRole('button', { name: 'Save Reference' }));
+
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      });
+      const statusBanner = screen.getByText(
+        /updated "prod-vault-db-cred" to v3 with a new external secret reference \(hashicorp vault\)\./i,
+      );
+      expect(statusBanner).toBeInTheDocument();
+      expect(statusBanner.textContent?.toLowerCase()).not.toContain('encrypt');
+
+      // 3. Delete modal clarifies that only the Unbak reference pointer is removed, not the remote Vault secret.
+      await user.click(
+        within(row).getByRole('button', { name: /delete secret prod-vault-db-cred/i }),
+      );
+      const deleteDialog = screen.getByRole('dialog');
+      expect(
+        within(deleteDialog).getByText(
+          /removes only the stored reference pointer in unbak — the remote secret in hashicorp vault is not deleted/i,
+        ),
+      ).toBeInTheDocument();
+      expect(
+        within(deleteDialog).queryByText(/envelope-encrypted material/i),
+      ).not.toBeInTheDocument();
+    });
   });
 });

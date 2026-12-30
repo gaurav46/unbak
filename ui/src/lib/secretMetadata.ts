@@ -1,4 +1,4 @@
-import type { SecretStorageBackend, SecretUsageRef } from '../api/types';
+import type { SecretRef, SecretStorageBackend, SecretUsageRef } from '../api/types';
 
 export interface SecretPurposeMetadata {
   readonly value: string;
@@ -424,4 +424,26 @@ export function truncateExternalRef(ref: string, maxLen = 36): string {
   const head = Math.max(12, Math.floor((maxLen - 1) * 0.6));
   const tail = Math.max(8, maxLen - 1 - head);
   return `${ref.slice(0, head)}…${ref.slice(-tail)}`;
+}
+
+export function formatSecretUpdatedStatusMessage(
+  secret: Pick<SecretRef, 'name' | 'version' | 'storage_backend'>,
+  valueUpdated: boolean,
+): string {
+  if (!valueUpdated) {
+    return `Updated "${secret.name}" metadata.`;
+  }
+  if (isExternalStorageBackend(secret.storage_backend)) {
+    return `Updated "${secret.name}" to v${secret.version} with a new external secret reference (${formatSecretBackendLabel(secret.storage_backend)}).`;
+  }
+  return `Updated "${secret.name}" to v${secret.version} with a newly encrypted secret value.`;
+}
+
+export function getSecretDeleteWarningCopy(
+  backend: SecretStorageBackend | undefined | null,
+): string {
+  if (isExternalStorageBackend(backend)) {
+    return `This secret is not referenced by any connection, sink, alert channel, or policy. Deleting it removes only the stored reference pointer in Unbak — the remote secret in ${formatSecretBackendLabel(backend)} is not deleted — and records a signed`;
+  }
+  return 'This secret is not referenced by any connection, sink, alert channel, or policy. Deleting it removes its envelope-encrypted material and records a signed';
 }

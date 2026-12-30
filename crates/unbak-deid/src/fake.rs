@@ -247,14 +247,97 @@ const URL_PATH_SEGMENTS: [&str; 16] = [
     "portal", "records", "reports", "status", "users", "webhooks",
 ];
 
-/// Compute the Luhn check digit (`0..=9`) for a 15-digit card prefix so the 16-digit card number
+/// Valid Service Canada leading digits for Canadian Social Insurance Numbers
+/// (Service Canada does not issue `0` or `8` prefixes to individuals).
+const VALID_SIN_PREFIXES: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 9];
+
+/// ISO 13616 country specification for synthetic IBAN generation.
+struct Iso13616Spec {
+    country: &'static str,
+    prefix: &'static str,
+    body_digits: usize,
+}
+
+/// Curated European ISO 13616 IBAN specifications (exact official total lengths:
+/// DE=22, AT=20, CH=21, DK=18, LU=20, SE=24, GB=22, NL=18).
+const ISO13616_SPECS: [Iso13616Spec; 8] = [
+    Iso13616Spec {
+        country: "DE",
+        prefix: "",
+        body_digits: 18,
+    },
+    Iso13616Spec {
+        country: "AT",
+        prefix: "",
+        body_digits: 16,
+    },
+    Iso13616Spec {
+        country: "CH",
+        prefix: "",
+        body_digits: 17,
+    },
+    Iso13616Spec {
+        country: "DK",
+        prefix: "",
+        body_digits: 14,
+    },
+    Iso13616Spec {
+        country: "LU",
+        prefix: "",
+        body_digits: 16,
+    },
+    Iso13616Spec {
+        country: "SE",
+        prefix: "",
+        body_digits: 20,
+    },
+    Iso13616Spec {
+        country: "GB",
+        prefix: "UNBK",
+        body_digits: 14,
+    },
+    Iso13616Spec {
+        country: "NL",
+        prefix: "UNBK",
+        body_digits: 10,
+    },
+];
+
+/// Compute the ISO 7064 Mod-97-10 remainder for an uppercase ASCII alphanumeric segment.
+fn iso7064_mod97(bytes: &[u8]) -> u32 {
+    let mut rem: u32 = 0;
+    for &byte in bytes {
+        if byte.is_ascii_digit() {
+            rem = (rem * 10 + u32::from(byte - b'0')) % 97;
+        } else if byte.is_ascii_uppercase() {
+            let val = u32::from(byte - b'A') + 10;
+            rem = (rem * 100 + val) % 97;
+        }
+    }
+    rem
+}
+
+/// Compute the 2-digit ISO 13616 / ISO 7064 Mod-97-10 check digits (`02..=98`) for a
+/// 2-letter uppercase country code and BBAN body.
+fn iso7064_check_digits(country: &[u8], body: &[u8]) -> u8 {
+    let mut rem = iso7064_mod97(body);
+    for &byte in country {
+        let val = u32::from(byte - b'A') + 10;
+        rem = (rem * 100 + val) % 97;
+    }
+    rem = (rem * 100) % 97;
+    u8::try_from(98 - rem).unwrap_or(2)
+}
+
+/// Compute the Luhn check digit (`0..=9`) for a payload digit slice so appending the check digit
 /// passes standard Luhn validation.
-fn luhn_check_digit(digits: &[u8; 15]) -> u8 {
+fn luhn_check_digit(digits: &[u8]) -> u8 {
     let mut sum: u32 = 0;
-    for (idx, &d) in digits.iter().enumerate() {
+    for (rev_idx, &d) in digits.iter().rev().enumerate() {
         let mut val = u32::from(d);
-        // For a 16-digit number (check digit at index 15), even indices (0, 2, ..., 14) are doubled.
-        if idx % 2 == 0 {
+        // Walking right-to-left from the payload digit immediately preceding the check digit,
+        // even reverse indices (0, 2, 4, ...) are doubled.
+        if rev_idx.is_multiple_of(2) {
             val *= 2;
             if val > 9 {
                 val -= 9;
@@ -478,6 +561,64 @@ pub(crate) fn format_fake_into(
             None
         }
         FakeKind::Country => Some(pick(&COUNTRIES, a)),
+        FakeKind::Iban => {
+            // ISO 13616 IBAN with valid ISO 7064 Mod-97-10 check digits.
+            buf.clear();
+            let spec = &ISO13616_SPECS[usize::try_from(a % 8).unwrap_or(0)];
+            let mut body = [0_u8; 24];
+            let mut len = 0_usize;
+            for &byte in spec.prefix.as_bytes() {
+                body[len] = byte;
+                len += 1;
+            }
+            let mut low = b % 10_000_000_000;
+            let mut high = c % 10_000_000_000;
+            for i in 0..spec.body_digits {
+                let digit = if i < 10 {
+                    let d = u8::try_from(low % 10).unwrap_or(0);
+                    low /= 10;
+                    d
+                } else {
+                    let d = u8::try_from(high % 10).unwrap_or(0);
+                    high /= 10;
+                    d
+                };
+                body[len] = b'0' + digit;
+                len += 1;
+            }
+            let check = iso7064_check_digits(spec.country.as_bytes(), &body[..len]);
+            let _ = write!(buf, "{}{check:02}", spec.country);
+            for &byte in &body[..len] {
+                buf.push(char::from(byte));
+            }
+            None
+        }
+        FakeKind::Sin => {
+            // 9-digit Luhn-valid Canadian SIN (`NNN-NNN-NNN`) avoiding non-issued prefixes 0 and 8.
+            buf.clear();
+            let mut digits = [0_u8; 8];
+            digits[0] = VALID_SIN_PREFIXES[usize::try_from(a % 8).unwrap_or(0)];
+            let mut rem = b % 10_000_000;
+            for idx in (1..8).rev() {
+                digits[idx] = u8::try_from(rem % 10).unwrap_or(0);
+                rem /= 10;
+            }
+            let check = luhn_check_digit(&digits);
+            let _ = write!(
+                buf,
+                "{}{}{}-{}{}{}-{}{}{}",
+                digits[0],
+                digits[1],
+                digits[2],
+                digits[3],
+                digits[4],
+                digits[5],
+                digits[6],
+                digits[7],
+                check,
+            );
+            None
+        }
     }
 }
 
@@ -961,6 +1102,74 @@ mod new_fake_kind_tests {
             // Country: ISO country name from table
             let country = render(FakeKind::Country, &seed);
             assert!(COUNTRIES.contains(&country.as_str()), "country={country}");
+        }
+    }
+
+    fn iso13616_valid(value: &str) -> bool {
+        if value.len() < 8 || !value.is_ascii() {
+            return false;
+        }
+        let bytes = value.as_bytes();
+        if !bytes[0].is_ascii_uppercase()
+            || !bytes[1].is_ascii_uppercase()
+            || !bytes[2].is_ascii_digit()
+            || !bytes[3].is_ascii_digit()
+        {
+            return false;
+        }
+        let mut rearranged = Vec::with_capacity(bytes.len());
+        rearranged.extend_from_slice(&bytes[4..]);
+        rearranged.extend_from_slice(&bytes[..4]);
+        iso7064_mod97(&rearranged) == 1
+    }
+
+    #[test]
+    fn iban_and_sin_fake_kinds_are_format_valid_and_deterministic() {
+        let key = SecretBytes::new(vec![0x42; 32]);
+        let prefix = FramedHmacPrefix::new(&key, DOMAIN_FAKE)
+            .with_part(EntityType::Patient.domain_tag().as_bytes())
+            .with_part(ENTITY_KEY_PRESENT_TAG);
+        for i in 0..200_u32 {
+            let entity = format!("acct-{i}");
+            let seed = prefix.finalize_with(&[entity.as_bytes(), b"col"]);
+
+            // IBAN: ISO 13616 country length and mod-97 check digits
+            let fake_code = render(FakeKind::Iban, &seed);
+            assert_eq!(fake_code, render(FakeKind::Iban, &seed));
+            assert!(
+                iso13616_valid(&fake_code),
+                "fake_code={fake_code} failed ISO 13616 mod-97"
+            );
+            let expected_len = match &fake_code[..2] {
+                "DE" | "GB" => 22,
+                "AT" | "LU" => 20,
+                "CH" => 21,
+                "DK" | "NL" => 18,
+                "SE" => 24,
+                other => panic!("unexpected ISO 13616 country code: {other}"),
+            };
+            assert_eq!(fake_code.len(), expected_len, "fake_code={fake_code}");
+
+            // SIN: NNN-NNN-NNN, leading digit not 0 or 8, Luhn-valid
+            let fake_num = render(FakeKind::Sin, &seed);
+            assert_eq!(fake_num, render(FakeKind::Sin, &seed));
+            assert_eq!(fake_num.len(), 11, "fake_num={fake_num}");
+            let parts: Vec<&str> = fake_num.split('-').collect();
+            assert_eq!(parts.len(), 3, "fake_num={fake_num}");
+            assert!(
+                parts
+                    .iter()
+                    .all(|p| p.len() == 3 && p.bytes().all(|b| b.is_ascii_digit())),
+                "fake_num={fake_num}"
+            );
+            let first = fake_num.as_bytes()[0];
+            assert!(
+                first != b'0' && first != b'8',
+                "SIN prefix must avoid 0 and 8: fake_num={fake_num}"
+            );
+            let digits_only: String = fake_num.chars().filter(char::is_ascii_digit).collect();
+            assert_eq!(digits_only.len(), 9, "fake_num={fake_num}");
+            assert!(luhn_valid(&digits_only), "fake_num={fake_num} failed Luhn");
         }
     }
 

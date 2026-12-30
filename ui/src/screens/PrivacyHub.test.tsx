@@ -224,25 +224,33 @@ describe('Privacy Hub Summary & Recommended Rules Drawer', () => {
     const drawer = await screen.findByRole('dialog', { name: /recommended rules/i });
     const phiDirectGroup = within(drawer).getByTestId('recommendation-group-phi.direct');
 
-    // Group toggle button manages aria-expanded and collapses/expands sibling virtualized rows
-    // without a dangling aria-controls reference.
+    // Group toggle button manages aria-expanded and links aria-controls only to mounted
+    // sibling virtualized rows (no dangling references), omitting aria-controls when collapsed.
     const toggleBtn = within(phiDirectGroup).getByRole('button', {
       name: /collapse phi\.direct group/i,
     });
-    expect(toggleBtn).not.toHaveAttribute('aria-controls');
     expect(toggleBtn).toHaveAttribute('aria-expanded', 'true');
-    expect(
-      within(drawer).getByTestId('recommendation-row-dbo.Patients.first_name'),
-    ).toBeInTheDocument();
+    const firstNameRowEl = within(drawer).getByTestId('recommendation-row-dbo.Patients.first_name');
+    expect(firstNameRowEl).toBeInTheDocument();
+    const expandedControls = toggleBtn.getAttribute('aria-controls');
+    expect(expandedControls).toBeTruthy();
+    const controlledIds = expandedControls!.split(/\s+/).filter(Boolean);
+    expect(controlledIds.length).toBeGreaterThan(0);
+    for (const id of controlledIds) {
+      expect(document.getElementById(id)).not.toBeNull();
+    }
+    expect(controlledIds).toContain(firstNameRowEl.id);
 
     await user.click(toggleBtn);
     expect(toggleBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(toggleBtn).not.toHaveAttribute('aria-controls');
     expect(
       within(drawer).queryByTestId('recommendation-row-dbo.Patients.first_name'),
     ).not.toBeInTheDocument();
 
     await user.click(toggleBtn);
     expect(toggleBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(toggleBtn.getAttribute('aria-controls')).toBeTruthy();
 
     // Activate preview button and verify focus, aria-busy/aria-disabled, LoadingStatus, and live announcer.
     const firstNameRow = within(drawer).getByTestId('recommendation-row-dbo.Patients.first_name');

@@ -44,7 +44,6 @@ const DRIFT_TRANSFORM_ACTIONS: readonly ColumnAction[] = [
   'categorical',
   'continuous',
   'event_timestamps',
-  'geo',
   'null',
   'keep',
 ];
@@ -799,6 +798,11 @@ function ApplyDriftToDraftDrawerContent({
           />
         )}
       </div>
+
+      <p data-testid="apply-drift-geo-note" className="text-xs text-slate-600">
+        Need paired <span className="font-mono">geo</span> coordinate resampling? Stage a default
+        action here, then configure latitude/longitude pairs in the Policy Editor.
+      </p>
 
       {/* Four-eyes reminder banner */}
       <div
