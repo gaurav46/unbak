@@ -139,6 +139,8 @@ export interface PqcKeyStatusBannerProps {
    * Defaults to `true`. Set to `false` inside modal dialogs so focus never escapes the dialog.
    */
   fallbackToMainContent?: boolean;
+  /** When `true`, hides the banner once encryption is ready (e.g. SSO-only login). */
+  hideWhenReady?: boolean;
 }
 
 /**
@@ -164,6 +166,7 @@ export function PqcKeyStatusBanner({
   retryReturnFocusRef,
   retryFallbackRef,
   fallbackToMainContent = true,
+  hideWhenReady = false,
 }: PqcKeyStatusBannerProps) {
   const [securityDetailsOpen, setSecurityDetailsOpen] = useState(false);
   const generatedDetailsId = useId();
@@ -187,6 +190,10 @@ export function PqcKeyStatusBanner({
 
   const isReady = !isError && Boolean(kemKey);
   const isConnecting = !isError && !kemKey;
+
+  if (hideWhenReady && isReady) {
+    return null;
+  }
 
   return (
     <section

@@ -1,4 +1,5 @@
 import { useMutation, useQuery } from '@tanstack/react-query';
+import { queryRetryDelay, shouldRetryQuery } from '../lib/queryRetry';
 import { apiCall, buildApiUrl } from './client';
 import type {
   AcceptInvitationRequest,
@@ -25,7 +26,9 @@ export function useOidcStatus(enabled = true) {
   return useQuery({
     queryKey: ['auth', 'oidc', 'status'],
     enabled,
-    retry: false,
+    retry: shouldRetryQuery,
+    retryDelay: queryRetryDelay,
+    refetchOnWindowFocus: true,
     queryFn: ({ signal }) =>
       apiCall('get', '/auth/oidc/status', {
         signal,
@@ -48,7 +51,9 @@ export function useSignupStatus(enabled = true) {
   return useQuery({
     queryKey: ['auth', 'signup', 'status'],
     enabled,
-    retry: false,
+    retry: shouldRetryQuery,
+    retryDelay: queryRetryDelay,
+    refetchOnWindowFocus: true,
     queryFn: ({ signal }) =>
       apiCall('get', '/auth/signup/status', {
         signal,
