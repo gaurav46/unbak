@@ -7,6 +7,7 @@ import type { Pipeline } from '../../api/types';
 import {
   ActionButton,
   FormErrorSummary,
+  FormField,
   OutlinedButton,
   TextInput,
   focusFieldById,
@@ -114,6 +115,7 @@ export function InlineScheduleEditor({
     currentSerializedSchedules: serializedSchedules,
     rowEvaluations,
     firstInvalidRow,
+    scheduleCountError,
     scheduleListError,
     hasInvalidCron,
     activeConfigurationCount,
@@ -195,8 +197,17 @@ export function InlineScheduleEditor({
     !warnCountInvalidBase &&
     !pauseCountInvalidBase &&
     parsedWarnCount >= parsedPauseCount;
-  const warnCountInvalid = warnCountInvalidBase || warnPauseOrderInvalid;
-  const pauseCountInvalid = pauseCountInvalidBase || warnPauseOrderInvalid;
+
+  const warnCountError = warnCountInvalidBase
+    ? 'Warning failure count must be at least 1.'
+    : warnPauseOrderInvalid
+      ? 'Warning failure count must be strictly less than auto-pause failure count.'
+      : null;
+  const warnDaysError = warnDaysInvalid ? 'Warning window must be at least 1 day.' : null;
+  const pauseCountError = pauseCountInvalidBase
+    ? 'Auto-pause failure count must be at least 1.'
+    : null;
+  const pauseDaysError = pauseDaysInvalid ? 'Auto-pause window must be at least 1 day.' : null;
 
   let guardrailError: string | null = null;
   if (warnCountInvalidBase) {
@@ -231,8 +242,20 @@ export function InlineScheduleEditor({
     !retryInitialDelayInvalidBase &&
     !retryMaxDelayRangeInvalid &&
     parsedRetryMaxDelay < parsedRetryInitialDelay;
-  const retryInitialDelayInvalid = retryInitialDelayInvalidBase || retryDelayOrderInvalid;
   const retryMaxDelayInvalid = retryMaxDelayRangeInvalid || retryDelayOrderInvalid;
+
+  const retryMaxAttemptsError = retryMaxAttemptsInvalid
+    ? 'Max attempts must be an integer between 1 and 20.'
+    : null;
+  const retryInitialDelayError = retryInitialDelayInvalidBase
+    ? 'Initial delay must be between 1 and 3600 seconds.'
+    : null;
+  const retryMultiplierError = retryMultiplierInvalid
+    ? 'Backoff multiplier must be between 1.0 and 10.0.'
+    : null;
+  const retryMaxDelayError = retryMaxDelayInvalid
+    ? 'Max backoff must be at least the initial delay and at most 86400 seconds.'
+    : null;
 
   let retryPolicyError: string | null = null;
   if (retryMaxAttemptsInvalid) {
@@ -478,11 +501,11 @@ export function InlineScheduleEditor({
       )}
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-3 pt-2 border-t border-slate-200">
-        <div className="rounded-md border border-slate-200 bg-white p-3 space-y-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-600">
-              Failure Guardrails
-            </span>
+        <fieldset className="min-w-0 rounded-md border border-slate-200 bg-white p-3">
+          <legend className="float-left text-[11px] font-semibold uppercase tracking-wide text-slate-600 leading-5">
+            Failure Guardrails
+          </legend>
+          <div className="mb-2.5 flex min-h-5 items-center justify-end gap-2">
             <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-600 cursor-pointer">
               <input
                 type="checkbox"
@@ -497,162 +520,214 @@ export function InlineScheduleEditor({
             </label>
           </div>
 
-          <div className="grid grid-cols-2 gap-2.5">
-            <label className="flex flex-col justify-between gap-1">
-              <span className="text-slate-600 font-medium">Warn after failures</span>
-              <TextInput
-                id={warnCountId}
-                type="number"
-                min={1}
-                invalid={warnCountInvalid}
-                aria-describedby={warnCountInvalid ? formErrorSummaryId : undefined}
-                value={warnCountInput}
-                onChange={(e) => {
-                  setWarnCountInput(e.target.value);
-                  setError(null);
-                }}
-                className="w-full rounded-md px-2.5 py-1.5 text-xs"
-              />
-            </label>
-            <label className="flex flex-col justify-between gap-1">
-              <span className="text-slate-600 font-medium">Within days (warning)</span>
-              <TextInput
-                id={warnDaysId}
-                type="number"
-                min={1}
-                invalid={warnDaysInvalid}
-                aria-describedby={warnDaysInvalid ? formErrorSummaryId : undefined}
-                value={warnDaysInput}
-                onChange={(e) => {
-                  setWarnDaysInput(e.target.value);
-                  setError(null);
-                }}
-                className="w-full rounded-md px-2.5 py-1.5 text-xs"
-              />
-            </label>
-            <label className="flex flex-col justify-between gap-1">
-              <span className="text-slate-600 font-medium">Auto-pause after failures</span>
-              <TextInput
-                id={pauseCountId}
-                type="number"
-                min={2}
-                disabled={!autoPauseEnabled}
-                invalid={pauseCountInvalid}
-                aria-describedby={pauseCountInvalid ? formErrorSummaryId : undefined}
-                value={pauseCountInput}
-                onChange={(e) => {
-                  setPauseCountInput(e.target.value);
-                  setError(null);
-                }}
-                className="w-full rounded-md px-2.5 py-1.5 text-xs disabled:opacity-50"
-              />
-            </label>
-            <label className="flex flex-col justify-between gap-1">
-              <span className="text-slate-600 font-medium">Within days (auto-pause)</span>
-              <TextInput
-                id={pauseDaysId}
-                type="number"
-                min={1}
-                disabled={!autoPauseEnabled}
-                invalid={pauseDaysInvalid}
-                aria-describedby={pauseDaysInvalid ? formErrorSummaryId : undefined}
-                value={pauseDaysInput}
-                onChange={(e) => {
-                  setPauseDaysInput(e.target.value);
-                  setError(null);
-                }}
-                className="w-full rounded-md px-2.5 py-1.5 text-xs disabled:opacity-50"
-              />
-            </label>
+          <div className="clear-both grid grid-cols-2 gap-2.5">
+            <FormField
+              id={warnCountId}
+              label="Warn after failures"
+              labelClassName="mb-1 text-slate-600 font-medium"
+              error={warnCountError}
+              errorLive="polite"
+              errorCompact
+            >
+              {(fieldProps) => (
+                <TextInput
+                  {...fieldProps}
+                  type="number"
+                  min={1}
+                  value={warnCountInput}
+                  onChange={(e) => {
+                    setWarnCountInput(e.target.value);
+                    setError(null);
+                  }}
+                  className="w-full rounded-md px-2.5 py-1.5 text-xs"
+                />
+              )}
+            </FormField>
+            <FormField
+              id={warnDaysId}
+              label="Within days (warning)"
+              labelClassName="mb-1 text-slate-600 font-medium"
+              error={warnDaysError}
+              errorLive="polite"
+              errorCompact
+            >
+              {(fieldProps) => (
+                <TextInput
+                  {...fieldProps}
+                  type="number"
+                  min={1}
+                  value={warnDaysInput}
+                  onChange={(e) => {
+                    setWarnDaysInput(e.target.value);
+                    setError(null);
+                  }}
+                  className="w-full rounded-md px-2.5 py-1.5 text-xs"
+                />
+              )}
+            </FormField>
+            <FormField
+              id={pauseCountId}
+              label="Auto-pause after failures"
+              labelClassName="mb-1 text-slate-600 font-medium"
+              error={pauseCountError}
+              errorLive="polite"
+              errorCompact
+              extraDescribedBy={warnPauseOrderInvalid ? `${warnCountId}-error` : undefined}
+            >
+              {(fieldProps) => (
+                <TextInput
+                  {...fieldProps}
+                  invalid={fieldProps.invalid || warnPauseOrderInvalid}
+                  type="number"
+                  min={2}
+                  disabled={!autoPauseEnabled}
+                  value={pauseCountInput}
+                  onChange={(e) => {
+                    setPauseCountInput(e.target.value);
+                    setError(null);
+                  }}
+                  className="w-full rounded-md px-2.5 py-1.5 text-xs disabled:opacity-50"
+                />
+              )}
+            </FormField>
+            <FormField
+              id={pauseDaysId}
+              label="Within days (auto-pause)"
+              labelClassName="mb-1 text-slate-600 font-medium"
+              error={pauseDaysError}
+              errorLive="polite"
+              errorCompact
+            >
+              {(fieldProps) => (
+                <TextInput
+                  {...fieldProps}
+                  type="number"
+                  min={1}
+                  disabled={!autoPauseEnabled}
+                  value={pauseDaysInput}
+                  onChange={(e) => {
+                    setPauseDaysInput(e.target.value);
+                    setError(null);
+                  }}
+                  className="w-full rounded-md px-2.5 py-1.5 text-xs disabled:opacity-50"
+                />
+              )}
+            </FormField>
           </div>
-        </div>
+        </fieldset>
 
-        <div className="rounded-md border border-slate-200 bg-white p-3 space-y-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-600">
-              Retry Policy
-            </span>
+        <fieldset className="min-w-0 rounded-md border border-slate-200 bg-white p-3">
+          <legend className="float-left text-[11px] font-semibold uppercase tracking-wide text-slate-600 leading-5">
+            Retry Policy
+          </legend>
+          <div className="mb-2.5 flex min-h-5 items-center justify-end gap-2">
             <span className="text-[11px] text-slate-500">Per-partition backoff</span>
           </div>
 
-          <div className="grid grid-cols-2 gap-2.5">
-            <label className="flex flex-col justify-between gap-1">
-              <span className="text-slate-600 font-medium">Max attempts</span>
-              <TextInput
-                id={retryMaxAttemptsId}
-                type="number"
-                min={1}
-                max={20}
-                invalid={retryMaxAttemptsInvalid}
-                aria-describedby={retryMaxAttemptsInvalid ? formErrorSummaryId : undefined}
-                value={retryMaxAttemptsInput}
-                onChange={(e) => {
-                  setRetryMaxAttemptsInput(e.target.value);
-                  setError(null);
-                }}
-                className="w-full rounded-md px-2.5 py-1.5 text-xs"
-              />
-            </label>
-            <label className="flex flex-col justify-between gap-1">
-              <span className="text-slate-600 font-medium">Initial delay (sec)</span>
-              <TextInput
-                id={retryInitialDelayId}
-                type="number"
-                min={1}
-                max={3600}
-                invalid={retryInitialDelayInvalid}
-                aria-describedby={retryInitialDelayInvalid ? formErrorSummaryId : undefined}
-                value={retryInitialDelayInput}
-                onChange={(e) => {
-                  setRetryInitialDelayInput(e.target.value);
-                  setError(null);
-                }}
-                className="w-full rounded-md px-2.5 py-1.5 text-xs"
-              />
-            </label>
-            <label className="flex flex-col justify-between gap-1">
-              <span className="text-slate-600 font-medium">Backoff multiplier</span>
-              <TextInput
-                id={retryMultiplierId}
-                type="number"
-                min={1}
-                max={10}
-                step={0.5}
-                invalid={retryMultiplierInvalid}
-                aria-describedby={retryMultiplierInvalid ? formErrorSummaryId : undefined}
-                value={retryMultiplierInput}
-                onChange={(e) => {
-                  setRetryMultiplierInput(e.target.value);
-                  setError(null);
-                }}
-                className="w-full rounded-md px-2.5 py-1.5 text-xs"
-              />
-            </label>
-            <label className="flex flex-col justify-between gap-1">
-              <span className="text-slate-600 font-medium">Max backoff (sec)</span>
-              <TextInput
-                id={retryMaxDelayId}
-                type="number"
-                min={1}
-                max={86400}
-                invalid={retryMaxDelayInvalid}
-                aria-describedby={retryMaxDelayInvalid ? formErrorSummaryId : undefined}
-                value={retryMaxDelayInput}
-                onChange={(e) => {
-                  setRetryMaxDelayInput(e.target.value);
-                  setError(null);
-                }}
-                className="w-full rounded-md px-2.5 py-1.5 text-xs"
-              />
-            </label>
+          <div className="clear-both grid grid-cols-2 gap-2.5">
+            <FormField
+              id={retryMaxAttemptsId}
+              label="Max attempts"
+              labelClassName="mb-1 text-slate-600 font-medium"
+              error={retryMaxAttemptsError}
+              errorLive="polite"
+              errorCompact
+            >
+              {(fieldProps) => (
+                <TextInput
+                  {...fieldProps}
+                  type="number"
+                  min={1}
+                  max={20}
+                  value={retryMaxAttemptsInput}
+                  onChange={(e) => {
+                    setRetryMaxAttemptsInput(e.target.value);
+                    setError(null);
+                  }}
+                  className="w-full rounded-md px-2.5 py-1.5 text-xs"
+                />
+              )}
+            </FormField>
+            <FormField
+              id={retryInitialDelayId}
+              label="Initial delay (sec)"
+              labelClassName="mb-1 text-slate-600 font-medium"
+              error={retryInitialDelayError}
+              errorLive="polite"
+              errorCompact
+              extraDescribedBy={retryDelayOrderInvalid ? `${retryMaxDelayId}-error` : undefined}
+            >
+              {(fieldProps) => (
+                <TextInput
+                  {...fieldProps}
+                  invalid={fieldProps.invalid || retryDelayOrderInvalid}
+                  type="number"
+                  min={1}
+                  max={3600}
+                  value={retryInitialDelayInput}
+                  onChange={(e) => {
+                    setRetryInitialDelayInput(e.target.value);
+                    setError(null);
+                  }}
+                  className="w-full rounded-md px-2.5 py-1.5 text-xs"
+                />
+              )}
+            </FormField>
+            <FormField
+              id={retryMultiplierId}
+              label="Backoff multiplier"
+              labelClassName="mb-1 text-slate-600 font-medium"
+              error={retryMultiplierError}
+              errorLive="polite"
+              errorCompact
+            >
+              {(fieldProps) => (
+                <TextInput
+                  {...fieldProps}
+                  type="number"
+                  min={1}
+                  max={10}
+                  step={0.5}
+                  value={retryMultiplierInput}
+                  onChange={(e) => {
+                    setRetryMultiplierInput(e.target.value);
+                    setError(null);
+                  }}
+                  className="w-full rounded-md px-2.5 py-1.5 text-xs"
+                />
+              )}
+            </FormField>
+            <FormField
+              id={retryMaxDelayId}
+              label="Max backoff (sec)"
+              labelClassName="mb-1 text-slate-600 font-medium"
+              error={retryMaxDelayError}
+              errorLive="polite"
+              errorCompact
+            >
+              {(fieldProps) => (
+                <TextInput
+                  {...fieldProps}
+                  type="number"
+                  min={1}
+                  max={86400}
+                  value={retryMaxDelayInput}
+                  onChange={(e) => {
+                    setRetryMaxDelayInput(e.target.value);
+                    setError(null);
+                  }}
+                  className="w-full rounded-md px-2.5 py-1.5 text-xs"
+                />
+              )}
+            </FormField>
           </div>
 
           {backoffPreview && (
-            <p className="text-[11px] font-mono text-slate-600 bg-slate-50 rounded px-2 py-1 border border-slate-200">
+            <p className="mt-2.5 text-[11px] font-mono text-slate-600 bg-slate-50 rounded px-2 py-1 border border-slate-200">
               {backoffPreview}
             </p>
           )}
-        </div>
+        </fieldset>
 
         <PipelineExecutionLimitsSection
           idPrefix={executionLimitsIdPrefix}
@@ -663,7 +738,6 @@ export function InlineScheduleEditor({
           workerMemory={workerMemory}
           onRetryWorkerMemory={onRetryWorkerMemory}
           isRetryingWorkerMemory={isRetryingWorkerMemory}
-          errorSummaryId={formErrorSummaryId}
           disabled={updateSchedule.isPending}
           onChange={(patch) => {
             setExecutionLimits((prev) => ({ ...prev, ...patch }));
@@ -672,7 +746,7 @@ export function InlineScheduleEditor({
         />
       </div>
 
-      <FormErrorSummary id={formErrorSummaryId} error={validationError ?? error} />
+      <FormErrorSummary id={formErrorSummaryId} error={error ?? scheduleCountError} />
 
       <div className="flex flex-wrap items-center justify-end gap-2 pt-1 border-t border-slate-200">
         <OutlinedButton type="button" onClick={discardScheduleChanges}>

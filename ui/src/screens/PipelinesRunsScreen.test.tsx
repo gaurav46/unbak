@@ -2558,12 +2558,15 @@ describe('PipelinesRunsScreen', () => {
     expect(warnInput).toHaveValue(20);
     expect(pauseInput).toHaveValue(30);
 
-    // Invalid threshold (warn >= auto-pause) disables Save Schedule and shows validation alert.
+    // Invalid threshold (warn >= auto-pause) disables Save Schedule and shows polite inline validation error.
     await user.clear(warnInput);
     await user.type(warnInput, '30');
-    expect(within(form).getByRole('alert')).toHaveTextContent(
-      /warning failure count must be strictly less than auto-pause failure count/i,
-    );
+    expect(within(form).queryByRole('alert')).not.toBeInTheDocument();
+    expect(
+      within(form).getByText(
+        /warning failure count must be strictly less than auto-pause failure count/i,
+      ),
+    ).toBeInTheDocument();
     expect(within(form).getByRole('button', { name: /save schedule/i })).toBeDisabled();
 
     // Lower limits to 5 warnings and 10 auto-pause and save.
@@ -11895,36 +11898,87 @@ describe('PipelinesRunsScreen', () => {
       name: /edit schedule for claims-to-iceberg-lake/i,
     });
 
-    const summaryId = `inline-schedule-error-summary-${PIPELINE_CLAIMS}`;
-    const warnCountInput = within(form).getByLabelText(/warn after failures/i);
-    const autoPauseCheckbox = within(form).getByLabelText(/auto-pause enabled/i);
-    const pauseCountInput = within(form).getByLabelText(/auto-pause after failures/i);
-    const maxAttemptsInput = within(form).getByLabelText(/max attempts/i);
-    const initialDelayInput = within(form).getByLabelText(/initial delay \(sec\)/i);
-    const maxBackoffInput = within(form).getByLabelText(/max backoff \(sec\)/i);
+    // Failure Guardrails and Retry Policy render as native <fieldset> groups with <legend> names.
+    const guardrailsGroup = within(form).getByRole('group', { name: 'Failure Guardrails' });
+    const retryGroup = within(form).getByRole('group', { name: 'Retry Policy' });
+    expect(guardrailsGroup.tagName).toBe('FIELDSET');
+    expect(guardrailsGroup.querySelector('legend')).toHaveTextContent('Failure Guardrails');
+    expect(retryGroup.tagName).toBe('FIELDSET');
+    expect(retryGroup.querySelector('legend')).toHaveTextContent('Retry Policy');
 
-    // Single-field guardrail error links to FormErrorSummary and focuses on submit.
+    const warnCountInput = within(guardrailsGroup).getByLabelText(/warn after failures/i);
+    const warnDaysInput = within(guardrailsGroup).getByLabelText(/within days \(warning\)/i);
+    const autoPauseCheckbox = within(guardrailsGroup).getByLabelText(/auto-pause enabled/i);
+    const pauseCountInput = within(guardrailsGroup).getByLabelText(/auto-pause after failures/i);
+    const maxAttemptsInput = within(retryGroup).getByLabelText(/max attempts/i);
+    const initialDelayInput = within(retryGroup).getByLabelText(/initial delay \(sec\)/i);
+    const maxBackoffInput = within(retryGroup).getByLabelText(/max backoff \(sec\)/i);
+    const maxConcurrentInput = within(form).getByLabelText(/max concurrent partitions/i);
+
+    const warnCountErrorId = `inline-schedule-warn-count-${PIPELINE_CLAIMS}-error`;
+    const warnDaysErrorId = `inline-schedule-warn-days-${PIPELINE_CLAIMS}-error`;
+    const maxAttemptsErrorId = `inline-schedule-retry-max-attempts-${PIPELINE_CLAIMS}-error`;
+    const maxBackoffErrorId = `inline-schedule-retry-max-delay-${PIPELINE_CLAIMS}-error`;
+    const maxConcurrentErrorId = `inline-schedule-${PIPELINE_CLAIMS}-max-concurrent-error`;
+
+    // Single-field guardrail error uses polite inline FormField error with zero role="alert" and focuses on submit.
     await user.clear(warnCountInput);
     await user.paste('0');
+    expect(within(form).queryByRole('alert')).not.toBeInTheDocument();
     expect(warnCountInput).toHaveAttribute('aria-invalid', 'true');
-    expect(warnCountInput).toHaveAttribute('aria-describedby', summaryId);
-    expect(document.getElementById(summaryId)).toHaveTextContent(
+    expect(warnCountInput).toHaveAttribute('aria-describedby', warnCountErrorId);
+    expect(document.getElementById(warnCountErrorId)).toHaveAttribute('aria-live', 'polite');
+    expect(document.getElementById(warnCountErrorId)).toHaveTextContent(
       /warning failure count must be at least 1/i,
     );
     fireEvent.submit(form);
     expect(warnCountInput).toHaveFocus();
 
-    // Cross-field guardrail error marks both inputs invalid and clears when Auto-pause is unchecked.
+    // Simultaneous invalid fields within the same group and across different groups each reference their own exact error.
+    await user.clear(warnDaysInput);
+    await user.paste('0');
+    await user.clear(maxAttemptsInput);
+    await user.paste('25');
+    await user.clear(maxConcurrentInput);
+    await user.paste('0');
+    expect(within(form).queryByRole('alert')).not.toBeInTheDocument();
+    expect(warnDaysInput).toHaveAttribute('aria-invalid', 'true');
+    expect(warnDaysInput).toHaveAttribute('aria-describedby', warnDaysErrorId);
+    expect(document.getElementById(warnDaysErrorId)).toHaveTextContent(
+      /warning window must be at least 1 day/i,
+    );
+    expect(maxAttemptsInput).toHaveAttribute('aria-invalid', 'true');
+    expect(maxAttemptsInput).toHaveAttribute('aria-describedby', maxAttemptsErrorId);
+    expect(document.getElementById(maxAttemptsErrorId)).toHaveTextContent(
+      /max attempts must be an integer between 1 and 20/i,
+    );
+    expect(maxConcurrentInput).toHaveAttribute('aria-invalid', 'true');
+    expect(maxConcurrentInput).toHaveAttribute('aria-describedby', maxConcurrentErrorId);
+    expect(document.getElementById(maxConcurrentErrorId)).toHaveTextContent(
+      /max concurrent partitions must be an integer between 1 and 1000/i,
+    );
+
+    await user.clear(warnDaysInput);
+    await user.paste('4');
+    await user.clear(maxAttemptsInput);
+    await user.paste('5');
+    await user.clear(maxConcurrentInput);
+
+    // Cross-field guardrail error marks both inputs invalid with their own polite errors and clears when Auto-pause is unchecked.
     if (!(autoPauseCheckbox as HTMLInputElement).checked) {
       await user.click(autoPauseCheckbox);
     }
     expect(autoPauseCheckbox).toBeChecked();
     await user.clear(warnCountInput);
     await user.paste('30');
+    expect(within(form).queryByRole('alert')).not.toBeInTheDocument();
     expect(warnCountInput).toHaveAttribute('aria-invalid', 'true');
-    expect(warnCountInput).toHaveAttribute('aria-describedby', summaryId);
+    expect(warnCountInput).toHaveAttribute('aria-describedby', warnCountErrorId);
+    expect(document.getElementById(warnCountErrorId)).toHaveTextContent(
+      /warning failure count must be strictly less than auto-pause failure count/i,
+    );
     expect(pauseCountInput).toHaveAttribute('aria-invalid', 'true');
-    expect(pauseCountInput).toHaveAttribute('aria-describedby', summaryId);
+    expect(pauseCountInput).toHaveAttribute('aria-describedby', warnCountErrorId);
     fireEvent.submit(form);
     expect(warnCountInput).toHaveFocus();
 
@@ -11934,43 +11988,51 @@ describe('PipelinesRunsScreen', () => {
     expect(pauseCountInput).not.toHaveAttribute('aria-invalid', 'true');
     expect(pauseCountInput).not.toHaveAttribute('aria-describedby');
 
-    // Single-field retry policy error links to FormErrorSummary and focuses on submit.
+    // Single-field retry policy error uses polite FormField error and focuses on submit.
     await user.clear(maxAttemptsInput);
     await user.paste('25');
+    expect(within(form).queryByRole('alert')).not.toBeInTheDocument();
     expect(maxAttemptsInput).toHaveAttribute('aria-invalid', 'true');
-    expect(maxAttemptsInput).toHaveAttribute('aria-describedby', summaryId);
+    expect(maxAttemptsInput).toHaveAttribute('aria-describedby', maxAttemptsErrorId);
     fireEvent.submit(form);
     expect(maxAttemptsInput).toHaveFocus();
 
     await user.clear(maxAttemptsInput);
     await user.paste('5');
 
-    // Cross-field retry delay error marks both Initial delay and Max backoff invalid.
+    // Cross-field retry delay error marks both Initial delay and Max backoff invalid with polite errors.
     await user.clear(initialDelayInput);
     await user.paste('500');
+    expect(within(form).queryByRole('alert')).not.toBeInTheDocument();
     expect(initialDelayInput).toHaveAttribute('aria-invalid', 'true');
-    expect(initialDelayInput).toHaveAttribute('aria-describedby', summaryId);
+    expect(initialDelayInput).toHaveAttribute('aria-describedby', maxBackoffErrorId);
     expect(maxBackoffInput).toHaveAttribute('aria-invalid', 'true');
-    expect(maxBackoffInput).toHaveAttribute('aria-describedby', summaryId);
+    expect(maxBackoffInput).toHaveAttribute('aria-describedby', maxBackoffErrorId);
+    expect(document.getElementById(maxBackoffErrorId)).toHaveTextContent(
+      /max backoff must be at least the initial delay and at most 86400 seconds/i,
+    );
     fireEvent.submit(form);
     expect(maxBackoffInput).toHaveFocus();
 
     await user.clear(initialDelayInput);
     await user.paste('10');
 
-    // Duplicate schedule in Scheduled mode marks preset and timezone selects invalid and focuses preset on submit.
+    // Duplicate schedule in Scheduled mode renders a polite FieldError (no role="alert"), links selects, and focuses preset on submit.
     await user.click(within(form).getByRole('button', { name: /add configuration/i }));
     const row1 = within(form).getByTestId('schedule-config-row-1');
     const row1PresetSelect = within(row1).getByLabelText(/^interval preset$/i);
     const row1TzSelect = within(row1).getByLabelText(/time zone/i);
     await user.selectOptions(row1PresetSelect, '0 2 * * *');
 
-    const row1DupAlert = within(row1).getByRole('alert');
-    expect(row1DupAlert.id).toMatch(/^inline-schedule-duplicate-error-/);
+    expect(within(form).queryByRole('alert')).not.toBeInTheDocument();
+    const row1DupErrorId = row1PresetSelect.getAttribute('aria-describedby');
+    expect(row1DupErrorId).toMatch(/^inline-schedule-duplicate-error-/);
+    const row1DupErrorEl = document.getElementById(row1DupErrorId!);
+    expect(row1DupErrorEl).toHaveAttribute('aria-live', 'polite');
+    expect(row1DupErrorEl).toHaveTextContent(/duplicate schedule for 0 2 \* \* \* \(UTC\)/i);
     expect(row1PresetSelect).toHaveAttribute('aria-invalid', 'true');
-    expect(row1PresetSelect).toHaveAttribute('aria-describedby', row1DupAlert.id);
     expect(row1TzSelect).toHaveAttribute('aria-invalid', 'true');
-    expect(row1TzSelect).toHaveAttribute('aria-describedby', row1DupAlert.id);
+    expect(row1TzSelect).toHaveAttribute('aria-describedby', row1DupErrorId);
 
     // Collapsing row 1 and submitting expands the first duplicate row (row 0, scheduled mode) and focuses its preset select.
     await user.click(within(row1).getByRole('button', { name: /^collapse schedule 2$/i }));
@@ -11978,17 +12040,83 @@ describe('PipelinesRunsScreen', () => {
     const row0Expanded = within(form).getByTestId('schedule-config-row-0');
     expect(within(row0Expanded).getByLabelText(/^interval preset$/i)).toHaveFocus();
 
-    // Switching row 0 to Cron mode links cron input and timezone select to the duplicate alert and focuses cron on submit.
+    // Switching row 0 to Cron mode links cron input and timezone select to the polite duplicate error and focuses cron on submit.
     await user.click(within(row0Expanded).getByRole('tab', { name: /^cron$/i }));
-    const row0DupAlert = within(row0Expanded).getByRole('alert');
+    expect(within(form).queryByRole('alert')).not.toBeInTheDocument();
     const row0CronInput = within(row0Expanded).getByLabelText(/cron expression/i);
     const row0TzSelect = within(row0Expanded).getByLabelText(/time zone/i);
+    const row0DupErrorId = row0CronInput.getAttribute('aria-describedby');
+    expect(row0DupErrorId).toMatch(/^inline-schedule-duplicate-error-/);
+    expect(document.getElementById(row0DupErrorId!)).toHaveAttribute('aria-live', 'polite');
     expect(row0CronInput).toHaveAttribute('aria-invalid', 'true');
-    expect(row0CronInput).toHaveAttribute('aria-describedby', row0DupAlert.id);
     expect(row0TzSelect).toHaveAttribute('aria-invalid', 'true');
-    expect(row0TzSelect).toHaveAttribute('aria-describedby', row0DupAlert.id);
+    expect(row0TzSelect).toHaveAttribute('aria-describedby', row0DupErrorId);
     fireEvent.submit(form);
     expect(row0CronInput).toHaveFocus();
+  });
+
+  it('mounts zero role="alert" nodes while typing execution limits in CreatePipelineForm and EditPipelineForm, and renders role="alert" FormErrorSummary on submit API failure', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    // 1. CreatePipelineForm: keystroke validation uses polite inline errors with zero role="alert".
+    const newPipelineBtn = await screen.findByRole('button', { name: /new pipeline/i });
+    await user.click(newPipelineBtn);
+    const createForm = await screen.findByRole('form', { name: /create pipeline/i });
+    const createMaxConcurrent = within(createForm).getByLabelText(/max concurrent partitions/i);
+    await user.type(createMaxConcurrent, '0');
+    expect(within(createForm).queryByRole('alert')).not.toBeInTheDocument();
+    expect(createMaxConcurrent).toHaveAttribute('aria-invalid', 'true');
+    expect(createMaxConcurrent).toHaveAttribute(
+      'aria-describedby',
+      'create-pipeline-max-concurrent-error',
+    );
+    expect(document.getElementById('create-pipeline-max-concurrent-error')).toHaveAttribute(
+      'aria-live',
+      'polite',
+    );
+    await user.click(newPipelineBtn);
+
+    // 2. EditPipelineForm: keystroke validation uses polite inline errors with zero role="alert".
+    await user.click(await screen.findByRole('button', { name: /edit claims-to-iceberg-lake/i }));
+    const editForm = await screen.findByRole('form', {
+      name: /edit pipeline claims-to-iceberg-lake/i,
+    });
+    const editRunTimeout = within(editForm).getByLabelText(/run timeout \(min\)/i);
+    await user.clear(editRunTimeout);
+    await user.type(editRunTimeout, '0');
+    expect(within(editForm).queryByRole('alert')).not.toBeInTheDocument();
+    expect(editRunTimeout).toHaveAttribute('aria-invalid', 'true');
+    expect(editRunTimeout).toHaveAttribute(
+      'aria-describedby',
+      `edit-pipeline-${PIPELINE_CLAIMS}-run-timeout-mins-error`,
+    );
+    expect(
+      document.getElementById(`edit-pipeline-${PIPELINE_CLAIMS}-run-timeout-mins-error`),
+    ).toHaveAttribute('aria-live', 'polite');
+    await user.click(within(editForm).getByRole('button', { name: /^cancel$/i }));
+
+    // 3. InlineScheduleEditor: submit-time API failure mounts FormErrorSummary with role="alert".
+    server.use(
+      http.patch(`${API_BASE}/pipelines/${PIPELINE_CLAIMS}/schedule`, () =>
+        HttpResponse.json(
+          { error: { code: 'service_unavailable', message: 'Schedule service unavailable' } },
+          { status: 503 },
+        ),
+      ),
+    );
+
+    await user.click(
+      await screen.findByRole('button', { name: /edit schedule for claims-to-iceberg-lake/i }),
+    );
+    const scheduleForm = await screen.findByRole('form', {
+      name: /edit schedule for claims-to-iceberg-lake/i,
+    });
+    await user.click(within(scheduleForm).getByRole('button', { name: /save schedule/i }));
+
+    const alert = await within(scheduleForm).findByRole('alert');
+    expect(alert).toHaveAttribute('id', `inline-schedule-error-summary-${PIPELINE_CLAIMS}`);
+    expect(alert).toHaveTextContent('Schedule service unavailable');
   });
 
   it('gives each schedule switch a unique accessible name and announces schedule changes in InlineScheduleEditor', async () => {
@@ -13405,7 +13533,8 @@ describe('PipelinesRunsScreen', () => {
     await user.type(cron2, '0 9 * * 1-5');
     await user.selectOptions(within(row2).getByLabelText(/time zone/i), 'America/New_York');
 
-    expect(within(row2).getByRole('alert')).toHaveTextContent(/duplicate schedule/i);
+    expect(within(row2).queryByRole('alert')).not.toBeInTheDocument();
+    expect(within(row2).getByText(/duplicate schedule/i)).toBeInTheDocument();
     expect(within(form).getByRole('button', { name: /create pipeline/i })).toBeDisabled();
 
     // Fix second schedule to distinct cron and timezone (UTC).
