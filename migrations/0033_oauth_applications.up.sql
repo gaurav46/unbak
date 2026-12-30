@@ -5,10 +5,12 @@
 CREATE TABLE oauth_applications (
     id                         UUID PRIMARY KEY,
     name                       TEXT NOT NULL CHECK (length(btrim(name)) BETWEEN 1 AND 80),
-    description                TEXT NOT NULL DEFAULT '' CHECK (length(description) <= 500),
+    description                TEXT NOT NULL DEFAULT '' CHECK (length(description) <= 256),
     client_id                  TEXT NOT NULL UNIQUE,
     client_secret_hash         TEXT NOT NULL,
+    client_secret_tag          BYTEA NOT NULL CHECK (octet_length(client_secret_tag) = 32),
     previous_secret_hash       TEXT,
+    previous_secret_tag        BYTEA CHECK (previous_secret_tag IS NULL OR octet_length(previous_secret_tag) = 32),
     previous_secret_expires_at TIMESTAMPTZ,
     scopes                     TEXT[] NOT NULL CHECK (cardinality(scopes) > 0),
     token_ttl_minutes          INTEGER NOT NULL DEFAULT 15 CHECK (token_ttl_minutes BETWEEN 5 AND 60),
@@ -20,8 +22,8 @@ CREATE TABLE oauth_applications (
     revoked_at                 TIMESTAMPTZ,
     revoked_by                 UUID REFERENCES users (id) ON DELETE SET NULL,
     CONSTRAINT chk_oauth_applications_previous_secret_pair CHECK (
-        (previous_secret_hash IS NULL AND previous_secret_expires_at IS NULL)
-        OR (previous_secret_hash IS NOT NULL AND previous_secret_expires_at IS NOT NULL)
+        (previous_secret_hash IS NULL AND previous_secret_tag IS NULL AND previous_secret_expires_at IS NULL)
+        OR (previous_secret_hash IS NOT NULL AND previous_secret_tag IS NOT NULL AND previous_secret_expires_at IS NOT NULL)
     )
 );
 

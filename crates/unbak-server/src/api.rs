@@ -316,21 +316,29 @@ impl OAuthUnauthAuditCap {
         if guard.per_key.len() >= MAX_TRACKED_OAUTH_AUDIT_KEYS
             && !guard.per_key.contains_key(&map_key)
         {
-            guard
-                .per_key
-                .retain(|_, (started, _, _)| now.duration_since(*started) < self.window);
+            let mut folded_suppressed = 0u64;
+            guard.per_key.retain(|_, (started, _, suppressed)| {
+                if now.duration_since(*started) < self.window {
+                    true
+                } else {
+                    folded_suppressed = folded_suppressed.saturating_add(*suppressed);
+                    false
+                }
+            });
+            guard.global_suppressed = guard.global_suppressed.saturating_add(folded_suppressed);
             if guard.per_key.len() >= MAX_TRACKED_OAUTH_AUDIT_KEYS
                 && let Some(oldest) = guard
                     .per_key
                     .iter()
                     .min_by_key(|(_, (started, _, _))| *started)
                     .map(|(k, _)| k.clone())
+                && let Some((_, _, suppressed)) = guard.per_key.remove(&oldest)
             {
-                guard.per_key.remove(&oldest);
+                guard.global_suppressed = guard.global_suppressed.saturating_add(suppressed);
             }
         }
         let global_available = guard.global_emitted < self.max_global;
-        let (emitted, suppressed_prior) = {
+        let (emitted, suppressed_prior, suppressed_by_global) = {
             let entry = guard.per_key.entry(map_key).or_insert((now, 0, 0));
             if now.duration_since(entry.0) >= self.window {
                 entry.0 = now;
@@ -339,10 +347,12 @@ impl OAuthUnauthAuditCap {
             if entry.1 < self.max_per_key && global_available {
                 entry.1 = entry.1.saturating_add(1);
                 let prior = std::mem::take(&mut entry.2);
-                (true, prior)
-            } else {
+                (true, prior, false)
+            } else if entry.1 >= self.max_per_key {
                 entry.2 = entry.2.saturating_add(1);
-                (false, 0)
+                (false, 0, false)
+            } else {
+                (false, 0, true)
             }
         };
         if emitted {
@@ -350,7 +360,9 @@ impl OAuthUnauthAuditCap {
             let global_prior = std::mem::take(&mut guard.global_suppressed);
             Some(suppressed_prior.saturating_add(global_prior))
         } else {
-            guard.global_suppressed = guard.global_suppressed.saturating_add(1);
+            if suppressed_by_global {
+                guard.global_suppressed = guard.global_suppressed.saturating_add(1);
+            }
             None
         }
     }
@@ -10943,5 +10955,45 @@ mod draft_probe_mtls_binding_tests {
         assert!(truncated, "expected byte cap truncation");
         assert!(emitted >= 1 && emitted < rows.len());
         assert!(csv.contains("'+SUM(1,2)"));
+    }
+
+    #[test]
+    fn oauth_unauth_audit_cap_counts_suppressed_prior_without_double_counting() {
+        use crate::api::{OAuthAuditCapState, OAuthUnauthAuditCap, StdMutex};
+        use std::time::Instant;
+
+        let cap = OAuthUnauthAuditCap {
+            window: Duration::from_mins(1),
+            max_per_key: 2,
+            max_global: 3,
+            state: Arc::new(StdMutex::new(OAuthAuditCapState::default())),
+        };
+        // Key A emits 2 times (hits per-key cap of 2).
+        assert_eq!(cap.try_claim_audit_slot("10.0.0.1", "bad_grant"), Some(0));
+        assert_eq!(cap.try_claim_audit_slot("10.0.0.1", "bad_grant"), Some(0));
+        // Key A suppressed 2 times by per-key cap (not global cap).
+        assert_eq!(cap.try_claim_audit_slot("10.0.0.1", "bad_grant"), None);
+        assert_eq!(cap.try_claim_audit_slot("10.0.0.1", "bad_grant"), None);
+
+        // Key B emits 1 time (hits global cap of 3); must NOT see Key A's per-key suppressions.
+        assert_eq!(cap.try_claim_audit_slot("10.0.0.2", "bad_grant"), Some(0));
+        // Key C suppressed 2 times by global cap.
+        assert_eq!(cap.try_claim_audit_slot("10.0.0.3", "bad_grant"), None);
+        assert_eq!(cap.try_claim_audit_slot("10.0.0.3", "bad_grant"), None);
+
+        // Advance both global and per-key windows past expiry so next emits drain suppressed counts.
+        {
+            let mut guard = cap.state.lock().expect("lock");
+            let expired = Instant::now() - Duration::from_secs(61);
+            guard.global_window_start = expired;
+            for (started, _, _) in guard.per_key.values_mut() {
+                *started = expired;
+            }
+        }
+
+        // Key A emits: drains its 2 per-key suppressions + 2 global suppressions = 4 (exact total, not 6 or 8).
+        assert_eq!(cap.try_claim_audit_slot("10.0.0.1", "bad_grant"), Some(4));
+        // Key C emits: 0 remaining suppressions.
+        assert_eq!(cap.try_claim_audit_slot("10.0.0.3", "bad_grant"), Some(0));
     }
 }

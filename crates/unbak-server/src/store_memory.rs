@@ -2834,21 +2834,29 @@ fn claim_oauth_failure_audit_slot(
     if guard.per_key.len() >= MAX_TRACKED_OAUTH_FAILURE_AUDIT_KEYS
         && !guard.per_key.contains_key(&key)
     {
-        guard
-            .per_key
-            .retain(|_, (started, _, _)| now.duration_since(*started) < OAUTH_FAILURE_AUDIT_WINDOW);
+        let mut folded_suppressed = 0u64;
+        guard.per_key.retain(|_, (started, _, suppressed)| {
+            if now.duration_since(*started) < OAUTH_FAILURE_AUDIT_WINDOW {
+                true
+            } else {
+                folded_suppressed = folded_suppressed.saturating_add(*suppressed);
+                false
+            }
+        });
+        guard.global_suppressed = guard.global_suppressed.saturating_add(folded_suppressed);
         if guard.per_key.len() >= MAX_TRACKED_OAUTH_FAILURE_AUDIT_KEYS
             && let Some(oldest) = guard
                 .per_key
                 .iter()
                 .min_by_key(|(_, (started, _, _))| *started)
                 .map(|(k, _)| k.clone())
+            && let Some((_, _, suppressed)) = guard.per_key.remove(&oldest)
         {
-            guard.per_key.remove(&oldest);
+            guard.global_suppressed = guard.global_suppressed.saturating_add(suppressed);
         }
     }
     let global_available = guard.global_emitted < OAUTH_FAILURE_AUDIT_MAX_GLOBAL;
-    let (emitted, suppressed_prior) = {
+    let (emitted, suppressed_prior, suppressed_by_global) = {
         let entry = guard.per_key.entry(key).or_insert((now, 0, 0));
         if now.duration_since(entry.0) >= OAUTH_FAILURE_AUDIT_WINDOW {
             entry.0 = now;
@@ -2857,10 +2865,12 @@ fn claim_oauth_failure_audit_slot(
         if entry.1 < OAUTH_FAILURE_AUDIT_MAX_PER_KEY && global_available {
             entry.1 = entry.1.saturating_add(1);
             let prior = std::mem::take(&mut entry.2);
-            (true, prior)
-        } else {
+            (true, prior, false)
+        } else if entry.1 >= OAUTH_FAILURE_AUDIT_MAX_PER_KEY {
             entry.2 = entry.2.saturating_add(1);
-            (false, 0)
+            (false, 0, false)
+        } else {
+            (false, 0, true)
         }
     };
     if emitted {
@@ -2868,7 +2878,9 @@ fn claim_oauth_failure_audit_slot(
         let global_prior = std::mem::take(&mut guard.global_suppressed);
         Some(suppressed_prior.saturating_add(global_prior))
     } else {
-        guard.global_suppressed = guard.global_suppressed.saturating_add(1);
+        if suppressed_by_global {
+            guard.global_suppressed = guard.global_suppressed.saturating_add(1);
+        }
         None
     }
 }
