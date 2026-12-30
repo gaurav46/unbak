@@ -1538,7 +1538,10 @@ fn write_uuid_column_bounded(
 
     let (src_chunks, _) = payload_src.as_chunks::<16>();
     let out = &mut *writer.out;
-    if let Some(nulls) = arr.nulls().filter(|_| null_count > 0) {
+    if null_count > 0
+        && let Some(nulls) = arr.nulls()
+        && nulls.len() >= num_rows
+    {
         let sliced_nulls;
         let bit_buf = if nulls.inner().len() == num_rows {
             nulls.inner()
@@ -1611,6 +1614,9 @@ fn write_narrowed_decimal_column_bounded<T>(
 where
     T: NativeLeBytes + TryFrom<i128>,
 {
+    const {
+        assert!(std::mem::size_of::<T>() <= 8);
+    }
     let elem_width = std::mem::size_of::<T>();
     let byte_len = checked_mul_bytes(num_rows, elem_width)?;
     if byte_len == 0 {
@@ -1640,7 +1646,10 @@ where
     let out = &mut *writer.out;
     let chunk_bytes = 64 * elem_width;
 
-    let overflow_row = if let Some(nulls) = arr.nulls().filter(|_| null_count > 0) {
+    let overflow_row = if null_count > 0
+        && let Some(nulls) = arr.nulls()
+        && nulls.len() >= num_rows
+    {
         let sliced_nulls;
         let bit_buf = if nulls.inner().len() == num_rows {
             nulls.inner()
