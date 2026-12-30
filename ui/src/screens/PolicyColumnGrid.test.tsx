@@ -1804,10 +1804,10 @@ describe('PolicyColumnGrid FK row heights and formatted inherited action labels'
         'Duplicate output name "PATIENT_ID"',
       );
       expect(
-        parseInt((grid.querySelector('[data-index="0"]') as HTMLElement).style.height, 10),
+        parseInt((grid.querySelector('[data-index="0"]') as HTMLElement).style.minHeight, 10),
       ).toBeGreaterThanOrEqual(88);
       expect(
-        parseInt((grid.querySelector('[data-index="1"]') as HTMLElement).style.height, 10),
+        parseInt((grid.querySelector('[data-index="1"]') as HTMLElement).style.minHeight, 10),
       ).toBeGreaterThanOrEqual(88);
 
       // Clearing the duplicate shrinks both rows back to the base height.

@@ -1,16 +1,22 @@
 import { focusManager } from '@tanstack/react-query';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
-import { API_BASE, SERVER_UNREACHABLE_MESSAGE } from '../api/client';
+import { API_BASE, SERVER_UNREACHABLE_MESSAGE, apiCall, setBearerToken } from '../api/client';
+import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
 
 const PQC_KEYS_URL = `${API_BASE}/crypto/pqc-keys`;
 const PQC_CHALLENGE_URL = `${API_BASE}/crypto/pqc-challenge`;
+const OIDC_STATUS_URL = `${API_BASE}/auth/oidc/status`;
+const SIGNUP_STATUS_URL = `${API_BASE}/auth/signup/status`;
 
 describe('LoginScreen', () => {
+  afterEach(() => {
+    window.history.replaceState(null, '', '/');
+  });
   it('shows neutral loading status and disables Sign in until the PQC key loads', async () => {
     let releaseKeys!: () => void;
     const keysGate = new Promise<void>((resolve) => {

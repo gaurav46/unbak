@@ -1,5 +1,5 @@
 import { useRef, useState, type RefObject, type SubmitEvent } from 'react';
-import { CircleExclamationPoint, Cloud, KeyRound, Lock, X } from 'lucide-react';
+import { CircleExclamationPoint, Cloud, KeyRound, Lock, RefreshCw, X } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { useCreateKey, useKeyMetadata } from '../api/hooks';
 import type { PqcEncryptedEnvelope, SecretRef, SecretStorageBackend } from '../api/types';
@@ -26,7 +26,6 @@ import {
 } from './FormControls';
 import { ExternalSecretRefField } from './ExternalSecretRefField';
 import { KekMetadataStatus } from './KekMetadataStatus';
-import { LiveStatusRegion } from './LiveStatusRegion';
 import { ModalDialog, useModalFocusContext } from './ModalDialog';
 import {
   ConnectionCredentialFields,
@@ -435,7 +434,7 @@ export function CreateSecretDialog({
         noValidate: true,
         onSubmit: (e) => void handleSubmit(e),
         'aria-label': isExternalMode
-          ? 'Create external secret'
+          ? 'Create external secret store reference'
           : 'Create envelope-encrypted key or secret',
       }}
       bodyClassName="space-y-3.5 px-5 py-4"
