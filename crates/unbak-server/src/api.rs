@@ -2442,6 +2442,9 @@ fn classify_upsert_error(err: &ServerError) -> OidcErrorCode {
         ServerError::Unauthorized(msg) if msg.contains("deactivated") => {
             OidcErrorCode::AccountDisabled
         }
+        ServerError::Unauthorized(msg) if msg.contains("no IdP groups matched") => {
+            OidcErrorCode::RoleMappingMissing
+        }
         ServerError::TooManyRequests(_) => OidcErrorCode::RateLimited,
         _ => OidcErrorCode::ProviderError,
     }

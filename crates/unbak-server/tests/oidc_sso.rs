@@ -2326,7 +2326,7 @@ async fn oidc_zero_match_login_and_external_claim_change_clear_memberships_and_r
         .expect("me");
     assert_eq!(me_ok.status(), StatusCode::OK);
 
-    // 2. IdP revokes all groups -> OIDC callback returns 401 AND clears OIDC membership + revokes token.
+    // 2. IdP revokes all groups -> OIDC callback redirects with role_mapping_missing AND clears OIDC membership + revokes token.
     *idp.next_groups.lock().expect("lock") = vec![];
     let (code0, state0, cookie0) = run_authorize_and_idp(&app, None).await;
     let cb_zero = app
@@ -2341,7 +2341,17 @@ async fn oidc_zero_match_login_and_external_claim_change_clear_memberships_and_r
         )
         .await
         .expect("callback0");
-    assert_eq!(cb_zero.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(cb_zero.status(), StatusCode::FOUND);
+    let loc0 = cb_zero
+        .headers()
+        .get(header::LOCATION)
+        .expect("loc0")
+        .to_str()
+        .expect("str");
+    assert!(
+        loc0.contains("error_code=role_mapping_missing"),
+        "expected role_mapping_missing redirect, got {loc0}"
+    );
 
     let me_revoked = app
         .clone()
