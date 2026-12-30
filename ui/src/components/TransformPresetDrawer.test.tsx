@@ -7879,13 +7879,31 @@ describe('TransformPresetDrawer', () => {
     expect(equityBadge).toHaveTextContent(/consistent_with/i);
   });
 
-  it('hides geo when pair editing is unavailable and invokes onRequestGeoEditor when supported', async () => {
+  it('hides geo when pair editing is unavailable, excludes geo presets, and invokes onRequestGeoEditor when supported', async () => {
     const user = userEvent.setup();
     const queryClient = createQueryClient();
     const session = issueMockSession('alex.steward');
     const onUpdateColumn = vi.fn();
+    const geoPreset: TransformPresetRecord = {
+      id: '00000000-0000-0000-0000-000000000909',
+      name: 'Legacy Geo Grid',
+      description: 'Legacy geo coordinate preset',
+      action: 'geo',
+      key_name: null,
+      transform_params: {
+        role: 'latitude',
+        geo_group: 'patient_home',
+        grid_size_km: 10,
+        min_cell_count: 5,
+      },
+      built_in: false,
+      created_by: 'casey.admin',
+      created_at: '2026-04-01T00:00:00Z',
+      updated_at: '2026-04-01T00:00:00Z',
+    };
+    const presetsWithGeo = [...SAMPLE_PRESETS, geoPreset];
 
-    // 1. Without onRequestGeoEditor, geo is omitted from the Action dropdown.
+    // 1. Without onRequestGeoEditor, geo is omitted from both Action and Preset dropdowns.
     const { unmount } = render(
       <QueryClientProvider client={queryClient}>
         <LiveAnnouncerProvider>
@@ -7896,7 +7914,7 @@ describe('TransformPresetDrawer', () => {
               environment="prod-analytics"
               tableRule={SAMPLE_TABLE_RULE}
               columnRule={SAMPLE_COLUMN_RULE}
-              presets={SAMPLE_PRESETS}
+              presets={presetsWithGeo}
               editable
               canAuthor
               canPreview={false}
@@ -7911,6 +7929,10 @@ describe('TransformPresetDrawer', () => {
     const noHandoffDialog = screen.getByRole('dialog', { name: /transform & preset/i });
     const noHandoffSelect = within(noHandoffDialog).getByLabelText(/^Action$/i);
     expect(within(noHandoffSelect).queryByRole('option', { name: /^Geo$/i })).toBeNull();
+    const noHandoffPresetSelect = within(noHandoffDialog).getByLabelText(/^Workspace preset$/i);
+    expect(
+      within(noHandoffPresetSelect).queryByRole('option', { name: /legacy geo grid/i }),
+    ).toBeNull();
     unmount();
 
     // 2. In conditional row-override mode, geo is omitted even when onRequestGeoEditor is provided.
@@ -7925,7 +7947,7 @@ describe('TransformPresetDrawer', () => {
               environment="prod-analytics"
               tableRule={SAMPLE_TABLE_RULE}
               columnRule={SAMPLE_COLUMN_RULE}
-              presets={SAMPLE_PRESETS}
+              presets={presetsWithGeo}
               editable
               canAuthor
               canPreview={false}
@@ -7947,9 +7969,14 @@ describe('TransformPresetDrawer', () => {
     const overrideDialog = screen.getByRole('dialog', { name: /conditional override/i });
     const overrideSelect = within(overrideDialog).getByLabelText(/^Action$/i);
     expect(within(overrideSelect).queryByRole('option', { name: /^Geo$/i })).toBeNull();
+    const overridePresetSelect = within(overrideDialog).getByLabelText(/^Workspace preset$/i);
+    expect(
+      within(overridePresetSelect).queryByRole('option', { name: /legacy geo grid/i }),
+    ).toBeNull();
     unmountOverride();
 
-    // 3. When onRequestGeoEditor is provided in normal column mode, selecting geo invokes the handoff callback without mutating the column.
+    // 3. When onRequestGeoEditor is provided in normal column mode, geo presets stay excluded
+    // from the Preset dropdown and selecting the geo action invokes the handoff callback without mutating the column.
     const onRequestGeoEditor = vi.fn();
     render(
       <QueryClientProvider client={queryClient}>
@@ -7961,7 +7988,7 @@ describe('TransformPresetDrawer', () => {
               environment="prod-analytics"
               tableRule={SAMPLE_TABLE_RULE}
               columnRule={SAMPLE_COLUMN_RULE}
-              presets={SAMPLE_PRESETS}
+              presets={presetsWithGeo}
               editable
               canAuthor
               canPreview={false}
@@ -7975,6 +8002,10 @@ describe('TransformPresetDrawer', () => {
     );
 
     const handoffDialog = screen.getByRole('dialog', { name: /transform & preset/i });
+    const handoffPresetSelect = within(handoffDialog).getByLabelText(/^Workspace preset$/i);
+    expect(
+      within(handoffPresetSelect).queryByRole('option', { name: /legacy geo grid/i }),
+    ).toBeNull();
     const handoffSelect = within(handoffDialog).getByLabelText(/^Action$/i);
     expect(within(handoffSelect).getByRole('option', { name: /^Geo$/i })).toBeInTheDocument();
 

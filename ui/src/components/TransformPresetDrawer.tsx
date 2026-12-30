@@ -516,13 +516,8 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     ? getLowerEnvForbiddenActionReason(effectiveRule.action, effectiveRule.classification)
     : null;
   const availablePresets = useMemo(
-    () =>
-      isOverrideMode
-        ? presets.filter((p) => p.action !== 'drop' && p.action !== 'geo')
-        : canHandOffToGeo
-          ? presets
-          : presets.filter((p) => p.action !== 'geo'),
-    [canHandOffToGeo, isOverrideMode, presets],
+    () => presets.filter((p) => p.action !== 'geo' && (!isOverrideMode || p.action !== 'drop')),
+    [isOverrideMode, presets],
   );
   const blockedPresetReasons = useMemo(() => {
     const map = new Map<string, string>();
@@ -1301,6 +1296,12 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     }
     const chosen = availablePresets.find((p) => p.id === presetId);
     if (!chosen) return;
+    if (chosen.action === 'geo') {
+      if (canHandOffToGeo && onRequestGeoEditor) {
+        onRequestGeoEditor();
+      }
+      return;
+    }
     const blockReason =
       blockedPresetReasons.get(chosen.id) ??
       getPresetLowerEnvBlockReason(environment, effectiveRule.classification, chosen);
