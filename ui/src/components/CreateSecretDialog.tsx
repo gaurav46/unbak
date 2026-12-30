@@ -542,7 +542,7 @@ export function CreateSecretDialog({
               onClick={() => {
                 if (storageMode !== 'external') {
                   setStorageMode('external');
-                              }
+                }
                 setFieldErrors((prev) => ({
                   ...prev,
                   secretValue: undefined,
@@ -568,7 +568,7 @@ export function CreateSecretDialog({
               onClick={() => {
                 if (storageMode !== 'internal') {
                   setStorageMode('internal');
-                              }
+                }
                 setFieldErrors((prev) => ({ ...prev, externalRef: undefined }));
                 setServerError(null);
               }}

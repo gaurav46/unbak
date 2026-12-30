@@ -1255,65 +1255,66 @@ export function PolicyColumnGrid({
                       </span>
                       {hasColumnBadges && (
                         <div className="flex flex-wrap items-center gap-1">
-                        {keyRole?.isPrimaryKey && (
-                          <DetailPopover
-                            heading="Primary key"
-                            content="Primary key column"
-                            ariaLabel={`Primary key details for ${ariaLabelName}`}
-                            scrollContainerRef={scrollContainerRef}
-                            resetKey={badgePopoverResetKey}
-                            triggerClassName="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center rounded border border-indigo-600 bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-indigo-800 hover:bg-indigo-100 cursor-pointer"
-                          >
-                            PK <span className="sr-only">details for {ariaLabelName}</span>
-                          </DetailPopover>
-                        )}
-                        {keyRole?.isVirtualFk ? (
-                          <DetailPopover
-                            heading="Virtual foreign key"
-                            content={
-                              keyRole.virtualFkName
-                                ? `Virtual foreign key (${keyRole.virtualFkName})`
-                                : 'Virtual foreign key column'
-                            }
-                            ariaLabel={`Virtual foreign key details for ${ariaLabelName}`}
-                            contentMonospace={Boolean(keyRole.virtualFkName)}
-                            scrollContainerRef={scrollContainerRef}
-                            resetKey={badgePopoverResetKey}
-                            triggerClassName="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center rounded border border-emerald-600 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-emerald-800 hover:bg-emerald-100 cursor-pointer"
-                          >
-                            Virtual FK <span className="sr-only">details for {ariaLabelName}</span>
-                          </DetailPopover>
-                        ) : keyRole?.isPhysicalFk ? (
-                          <DetailPopover
-                            heading="Foreign key"
-                            content={
-                              keyRole.physicalFkTarget
-                                ? `Foreign key referencing ${keyRole.physicalFkTarget}`
-                                : 'Foreign key column'
-                            }
-                            ariaLabel={`Foreign key details for ${ariaLabelName}`}
-                            contentMonospace={Boolean(keyRole.physicalFkTarget)}
-                            scrollContainerRef={scrollContainerRef}
-                            resetKey={badgePopoverResetKey}
-                            triggerClassName="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center rounded border border-outline bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-slate-700 hover:bg-slate-200 cursor-pointer"
-                          >
-                            FK <span className="sr-only">details for {ariaLabelName}</span>
-                          </DetailPopover>
-                        ) : null}
-                        {similarity && similarity.similarColumns.length > 0 ? (
-                          <SimilarColumnsPopover
-                            similarity={similarity}
-                            ariaLabelName={ariaLabelName}
-                            onFilterSimilarColumns={onFilterSimilarColumns}
-                            scrollContainerRef={scrollContainerRef}
-                          />
-                        ) : null}
-                        {drift ? (
-                          <SchemaDriftInlineBadge
-                            change={drift}
-                            scrollContainerRef={scrollContainerRef}
-                          />
-                        ) : null}
+                          {keyRole?.isPrimaryKey && (
+                            <DetailPopover
+                              heading="Primary key"
+                              content="Primary key column"
+                              ariaLabel={`Primary key details for ${ariaLabelName}`}
+                              scrollContainerRef={scrollContainerRef}
+                              resetKey={badgePopoverResetKey}
+                              triggerClassName="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center rounded border border-indigo-600 bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-indigo-800 hover:bg-indigo-100 cursor-pointer"
+                            >
+                              PK <span className="sr-only">details for {ariaLabelName}</span>
+                            </DetailPopover>
+                          )}
+                          {keyRole?.isVirtualFk ? (
+                            <DetailPopover
+                              heading="Virtual foreign key"
+                              content={
+                                keyRole.virtualFkName
+                                  ? `Virtual foreign key (${keyRole.virtualFkName})`
+                                  : 'Virtual foreign key column'
+                              }
+                              ariaLabel={`Virtual foreign key details for ${ariaLabelName}`}
+                              contentMonospace={Boolean(keyRole.virtualFkName)}
+                              scrollContainerRef={scrollContainerRef}
+                              resetKey={badgePopoverResetKey}
+                              triggerClassName="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center rounded border border-emerald-600 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-emerald-800 hover:bg-emerald-100 cursor-pointer"
+                            >
+                              Virtual FK{' '}
+                              <span className="sr-only">details for {ariaLabelName}</span>
+                            </DetailPopover>
+                          ) : keyRole?.isPhysicalFk ? (
+                            <DetailPopover
+                              heading="Foreign key"
+                              content={
+                                keyRole.physicalFkTarget
+                                  ? `Foreign key referencing ${keyRole.physicalFkTarget}`
+                                  : 'Foreign key column'
+                              }
+                              ariaLabel={`Foreign key details for ${ariaLabelName}`}
+                              contentMonospace={Boolean(keyRole.physicalFkTarget)}
+                              scrollContainerRef={scrollContainerRef}
+                              resetKey={badgePopoverResetKey}
+                              triggerClassName="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center rounded border border-outline bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-slate-700 hover:bg-slate-200 cursor-pointer"
+                            >
+                              FK <span className="sr-only">details for {ariaLabelName}</span>
+                            </DetailPopover>
+                          ) : null}
+                          {similarity && similarity.similarColumns.length > 0 ? (
+                            <SimilarColumnsPopover
+                              similarity={similarity}
+                              ariaLabelName={ariaLabelName}
+                              onFilterSimilarColumns={onFilterSimilarColumns}
+                              scrollContainerRef={scrollContainerRef}
+                            />
+                          ) : null}
+                          {drift ? (
+                            <SchemaDriftInlineBadge
+                              change={drift}
+                              scrollContainerRef={scrollContainerRef}
+                            />
+                          ) : null}
                         </div>
                       )}
                       {isFkInherited && fkInheritance && (
