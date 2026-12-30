@@ -89,6 +89,20 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
   `AggregateStore::spilled_page_reads`, `KeptKeyStore::spill_count`,
   `MultiTableExecutionReport::kept_key_spills`, and `execute_probe_job` (re-exported from
   `probes::execute_probe_job`).
+- **Worker zone tagging (`--zone`, `UNBAK_WORKER_ZONE`):** optional network/environment zone tag
+  configured via `--zone` (falling back to `UNBAK_WORKER_ZONE` when omitted; must be 1–63 lowercase
+  ASCII letters, digits, or hyphens starting and ending with an alphanumeric character). When
+  omitted or blank, the worker maps to the unzoned default and serves unzoned default jobs only;
+  invalid or non-UTF-8 values fail closed at startup.
+- **Governed dead-letter capture (`dead_letter.rs`):** when a pipeline opts into
+  `DeadLetterMode::QuarantineContinue` via `DeadLetterPolicy`, `DeadLetterAccumulator` isolates
+  malformed rows triggering non-retryable data errors at row granularity, projects them strictly to
+  the policy's explicit `allowed_columns` allowlist (ADR 0006 deny-by-default), annotates them with
+  closed-set value-free error reason codes, enforces the per-partition rejection limit, encodes
+  chunked Parquet artifacts under [`unbak_core::ByteBudget`] accounting, applies mandatory
+  AES-256-GCM envelope encryption via `unbak_keys::EnvelopeCipher` (ADR 0008, failing closed with
+  no plaintext fallback), and writes encrypted artifacts through `DeadLetterStore` (including
+  `LocalFileDeadLetterStore` for confined `file:///` targets).
 - **Post-commit SQL script execution (`post_job.rs`):** `execute_post_job_scripts`
   (`post_job.rs`) runs enabled `PostJobScriptSpec` scripts sequentially immediately after
   `Sink::commit` succeeds, observing `ctx.cancel()` and each script's `timeout`, and sanitizing SQL
@@ -132,8 +146,11 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
   `discover_and_classify_source_with_concurrency` loading dispatched `custom_rule_packs` alongside
   `RulePack::hipaa_18()` and `RulePack::secrets()`), periodically
   renews leases via `POST /api/worker/discovery/{job_id}/heartbeat`, releases leases cleanly on
-  graceful shutdown without marking jobs failed, and posts only catalog metadata and masked sample
-  previews back to `unbak-server`.
+  graceful shutdown without marking jobs failed, and posts only catalog metadata, masked sample
+  previews, and bounded value-free `json_schemas` payloads (extracted from JSON-bearing string
+  columns via `extract_table_json_schemas` in `json_schema.rs` and `discovery.rs`, with leaf values
+  and sensitive-shaped object keys masked through `SampleMasker` under [`unbak_core::ByteBudget`]
+  accounting) back to `unbak-server`.
 - **Dedicated Prometheus `/metrics` listener (`--metrics-bind`, `UNBAK_METRICS_BIND`, `metrics.rs`):**
   when configured via `--metrics-bind` (falling back to `UNBAK_METRICS_BIND` when omitted),
   `unbak-worker` binds a separate OpenMetrics text exposition listener serving `GET /metrics` from
