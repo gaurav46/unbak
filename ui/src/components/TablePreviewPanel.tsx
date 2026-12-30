@@ -30,6 +30,7 @@ import {
   TextInput,
   focusFieldById,
 } from './FormControls';
+import { GeoRuleDrawer, type GeoColumnPairUpdate } from './GeoRuleDrawer';
 import { LoadingStatus } from './LiveStatusRegion';
 import type { TableColumnOption } from './LeafTransformParamsEditor';
 import type { PickerQueryStatus } from './PickerQueryState';
@@ -49,6 +50,8 @@ export interface TablePreviewPanelProps {
   canAuthor: boolean;
   canPreview: boolean;
   onUpdateColumn: (columnName: string, patch: Partial<PolicyColumnRule>) => void;
+  /** Atomic multi-column update handler used by paired editors such as `GeoRuleDrawer`. */
+  onUpdateColumns?: (updates: readonly GeoColumnPairUpdate[]) => void;
   /** Optional full catalog column list for this table (including hidden/unselected columns). */
   catalogColumns?: readonly TableColumnOption[];
   /** Optional catalog classification labels by column name (used for template & numeric lower-env guardrails). */
@@ -135,6 +138,7 @@ export function TablePreviewPanel({
   canAuthor,
   canPreview,
   onUpdateColumn,
+  onUpdateColumns,
   catalogColumns,
   catalogClassifications,
   allTables,
@@ -151,7 +155,11 @@ export function TablePreviewPanel({
   const [showDiff, setShowDiff] = useState(false);
   const [rowFilter, setRowFilter] = useState('');
   const [windowIndex, setWindowIndex] = useState(0);
-  const [selectedColumn, setSelectedColumn] = useState<string | null>(null);
+  const [selectedColumnState, setSelectedColumnState] = useState<{
+    column: string;
+    drawerMode: 'transform' | 'geo';
+  } | null>(null);
+  const selectedColumn = selectedColumnState?.column ?? null;
   const [highlightedGroup, setHighlightedGroup] = useState<string | null>(null);
 
   const [showUnmaskForm, setShowUnmaskForm] = useState(false);
@@ -311,19 +319,23 @@ export function TablePreviewPanel({
     (columnName: string, triggerElement: HTMLButtonElement) => {
       drawerReturnFocusRef.current = triggerElement;
       if (selectedColumn === columnName) {
-        setSelectedColumn(null);
+        setSelectedColumnState(null);
         return;
       }
       const targetWindow = columnWindowByName.get(columnName);
       if (targetWindow !== undefined) {
         setWindowIndex(targetWindow);
       }
-      setSelectedColumn(columnName);
+      setSelectedColumnState({ column: columnName, drawerMode: 'transform' });
     },
     [selectedColumn, columnWindowByName],
   );
 
   const activeColumnName = activeColumnRule?.column ?? null;
+  const isGeoDrawerOpen =
+    activeColumnRule !== null &&
+    (activeColumnRule.action === 'geo' || selectedColumnState?.drawerMode === 'geo');
+
   const handleUpdateActiveColumn = useCallback(
     (patch: Partial<PolicyColumnRule>) => {
       if (activeColumnName !== null) {
@@ -333,8 +345,26 @@ export function TablePreviewPanel({
     [activeColumnName, onUpdateColumn],
   );
 
+  const handleApplyGeoPair = useCallback(
+    (updates: readonly GeoColumnPairUpdate[]) => {
+      if (updates.length === 0) return;
+      if (onUpdateColumns) {
+        onUpdateColumns(updates);
+        return;
+      }
+      for (const update of updates) {
+        onUpdateColumn(update.column, update.patch);
+      }
+    },
+    [onUpdateColumn, onUpdateColumns],
+  );
+
+  const handleRequestGeoEditor = useCallback(() => {
+    setSelectedColumnState((prev) => (prev ? { ...prev, drawerMode: 'geo' } : prev));
+  }, []);
+
   const handleCloseDrawer = useCallback(() => {
-    setSelectedColumn(null);
+    setSelectedColumnState(null);
   }, []);
 
   if (!canPreview) {
@@ -760,8 +790,25 @@ export function TablePreviewPanel({
         </p>
       </div>
 
-      {/* Non-blocking docked Column Rule editor */}
-      {activeColumnRule && (
+      {/* Non-blocking docked Column Rule editor (or paired GeoRuleDrawer) */}
+      {activeColumnRule && isGeoDrawerOpen && (
+        <GeoRuleDrawer
+          key={`${policyId}:${tableRef}:${activeColumnRule.column}:geo`}
+          policyId={policyId}
+          snapshotId={snapshotId}
+          environment={environment}
+          tableRule={tableRule}
+          columnRule={activeColumnRule}
+          catalogTable={catalogTables?.get(tableRef)}
+          catalogClassifications={catalogClassifications}
+          editable={editable}
+          canPreview={canPreview}
+          onApplyPair={handleApplyGeoPair}
+          onClose={handleCloseDrawer}
+          returnFocusRef={drawerReturnFocusRef}
+        />
+      )}
+      {activeColumnRule && !isGeoDrawerOpen && (
         <TransformPresetDrawer
           key={`${policyId}:${tableRef}:${activeColumnRule.column}`}
           docked
@@ -778,6 +825,7 @@ export function TablePreviewPanel({
           canAuthor={canAuthor}
           canPreview={canPreview}
           onUpdateColumn={handleUpdateActiveColumn}
+          onRequestGeoEditor={handleRequestGeoEditor}
           onClose={handleCloseDrawer}
           onManagePresets={onManagePresets}
           returnFocusRef={drawerReturnFocusRef}

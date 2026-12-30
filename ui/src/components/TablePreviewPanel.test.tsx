@@ -25,6 +25,7 @@ import { SessionProvider } from '../context/SessionContext';
 import { POLICY_CLINICAL } from '../mocks/data';
 import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
+import type { GeoColumnPairUpdate } from './GeoRuleDrawer';
 import { TablePreviewPanel } from './TablePreviewPanel';
 import type * as TablePreviewGridModule from './TablePreviewGrid';
 import type * as TransformPresetDrawerModule from './TransformPresetDrawer';
@@ -128,6 +129,7 @@ function renderTablePreview({
   allTables,
   catalogTables,
   virtualForeignKeys,
+  onUpdateColumnsSpy,
 }: {
   initialRule?: PolicyTableRule;
   policyId?: string;
@@ -137,6 +139,7 @@ function renderTablePreview({
   allTables?: readonly PolicyTableRule[];
   catalogTables?: ReadonlyMap<string, CatalogTable>;
   virtualForeignKeys?: readonly PolicyVirtualForeignKey[];
+  onUpdateColumnsSpy?: (updates: readonly GeoColumnPairUpdate[]) => void;
 } = {}) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -163,6 +166,17 @@ function renderTablePreview({
           setRule((prev) => ({
             ...prev,
             columns: prev.columns.map((c) => (c.column === colName ? { ...c, ...patch } : c)),
+          }));
+        }}
+        onUpdateColumns={(updates) => {
+          onUpdateColumnsSpy?.(updates);
+          const patchByColumn = new Map(updates.map((u) => [u.column, u.patch]));
+          setRule((prev) => ({
+            ...prev,
+            columns: prev.columns.map((c) => {
+              const patch = patchByColumn.get(c.column);
+              return patch ? { ...c, ...patch } : c;
+            }),
           }));
         }}
       />
@@ -1209,5 +1223,198 @@ describe('TablePreviewPanel', () => {
       screen.queryByRole('dialog', { name: /masked samples permission details/i }),
     ).not.toBeInTheDocument();
     expect(maskedBadge).toHaveFocus();
+  });
+
+  it('opens GeoRuleDrawer when clicking a geo column header, applies paired updates atomically, refreshes preview, and restores focus', async () => {
+    const user = userEvent.setup();
+    const previewRequests: { columns: { column: string; grid_size_km?: number | null }[] }[] = [];
+    const onUpdateColumnsSpy = vi.fn<(updates: readonly GeoColumnPairUpdate[]) => void>();
+
+    server.use(
+      http.post(`${API_BASE}/policies/:id/preview`, async ({ request }) => {
+        const body = (await request.json()) as {
+          table_rule: {
+            columns: {
+              column: string;
+              action: string;
+              transform_params?: { grid_size_km?: number | null } | null;
+            }[];
+          };
+        };
+        const reqCols = body.table_rule.columns;
+        previewRequests.push({
+          columns: reqCols.map((c) => ({
+            column: c.column,
+            grid_size_km: c.transform_params?.grid_size_km ?? null,
+          })),
+        });
+        const resp: PolicyPreviewResponse = {
+          policy_id: POLICY_CLINICAL,
+          snapshot_id: null,
+          schema_name: 'dbo',
+          table_name: 'Patients',
+          sample_source: 'catalog_masked',
+          total_cached_rows: 1,
+          matched_rows: 1,
+          audit_entry_id: null,
+          rows: [
+            {
+              row_index: 0,
+              excluded: false,
+              cells: {
+                home_lat: {
+                  input: '37.7749',
+                  output: '37.7800',
+                  dropped: false,
+                  overridden: false,
+                },
+                home_lon: {
+                  input: '-122.4194',
+                  output: '-122.4100',
+                  dropped: false,
+                  overridden: false,
+                },
+              },
+            },
+          ],
+          columns: [],
+        };
+        return HttpResponse.json(resp);
+      }),
+    );
+
+    const geoTableRule: PolicyTableRule = {
+      schema_name: 'dbo',
+      table_name: 'Patients',
+      entity_type: 'patient',
+      entity_key_column: 'home_lat',
+      columns: [
+        {
+          column: 'home_lat',
+          action: 'geo',
+          classification: 'phi.quasi',
+          key_name: null,
+          transform_params: {
+            role: 'latitude',
+            geo_group: 'patient_home',
+            grid_size_km: 10,
+            min_cell_count: 5,
+            preserve_nulls: true,
+          },
+        },
+        {
+          column: 'home_lon',
+          action: 'geo',
+          classification: 'phi.quasi',
+          key_name: null,
+          transform_params: {
+            role: 'longitude',
+            geo_group: 'patient_home',
+            grid_size_km: 10,
+            min_cell_count: 5,
+            preserve_nulls: true,
+          },
+        },
+      ],
+      rows: [],
+    };
+
+    renderTablePreview({
+      initialRule: geoTableRule,
+      onUpdateColumnsSpy,
+    });
+
+    await screen.findByTestId('table-preview-grid');
+    const latHeaderBtn = screen.getByTestId('table-preview-col-header-home_lat');
+    await user.click(latHeaderBtn);
+
+    const geoDialog = await screen.findByRole('dialog', { name: /configure geo rule/i });
+    expect(screen.queryByTestId('transform-preset-drawer')).not.toBeInTheDocument();
+
+    const gridSizeInput = within(geoDialog).getByLabelText(/grid cell size/i);
+    await user.clear(gridSizeInput);
+    await user.type(gridSizeInput, '25');
+
+    await user.click(within(geoDialog).getByRole('button', { name: /apply to both columns/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /configure geo rule/i })).not.toBeInTheDocument();
+    });
+    expect(onUpdateColumnsSpy).toHaveBeenCalledTimes(1);
+    const appliedUpdates = onUpdateColumnsSpy.mock.calls[0]![0];
+    expect(appliedUpdates).toHaveLength(2);
+    const latUpdate = appliedUpdates.find((u) => u.column === 'home_lat');
+    const lonUpdate = appliedUpdates.find((u) => u.column === 'home_lon');
+    expect(latUpdate?.patch).toMatchObject({
+      action: 'geo',
+      transform_params: {
+        role: 'latitude',
+        geo_group: 'patient_home',
+        grid_size_km: 25,
+      },
+    });
+    expect(lonUpdate?.patch).toMatchObject({
+      action: 'geo',
+      transform_params: {
+        role: 'longitude',
+        geo_group: 'patient_home',
+        grid_size_km: 25,
+      },
+    });
+
+    await waitFor(() => {
+      const latest = previewRequests.at(-1);
+      expect(latest?.columns).toEqual([
+        { column: 'home_lat', grid_size_km: 25 },
+        { column: 'home_lon', grid_size_km: 25 },
+      ]);
+    });
+    expect(latHeaderBtn).toHaveFocus();
+  });
+
+  it('hands off from docked TransformPresetDrawer to GeoRuleDrawer when switching a column to geo and restores focus on close', async () => {
+    const user = userEvent.setup();
+    const coordTableRule: PolicyTableRule = {
+      schema_name: 'dbo',
+      table_name: 'Patients',
+      entity_type: 'patient',
+      entity_key_column: 'patient_id',
+      columns: [
+        {
+          column: 'home_lat',
+          action: 'keep',
+          classification: 'public',
+          key_name: null,
+          transform_params: null,
+        },
+        {
+          column: 'home_lon',
+          action: 'keep',
+          classification: 'public',
+          key_name: null,
+          transform_params: null,
+        },
+      ],
+      rows: [],
+    };
+
+    renderTablePreview({ initialRule: coordTableRule });
+
+    await screen.findByTestId('table-preview-grid');
+    const latHeaderBtn = screen.getByTestId('table-preview-col-header-home_lat');
+    await user.click(latHeaderBtn);
+
+    const dockedDrawer = await screen.findByTestId('transform-preset-drawer');
+    const actionSelect = within(dockedDrawer).getByLabelText(/^Action$/i);
+    await user.selectOptions(actionSelect, 'geo');
+
+    const geoDialog = await screen.findByRole('dialog', { name: /configure geo rule/i });
+    expect(screen.queryByTestId('transform-preset-drawer')).not.toBeInTheDocument();
+
+    await user.click(within(geoDialog).getByRole('button', { name: /^cancel$/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /configure geo rule/i })).not.toBeInTheDocument();
+    });
+    expect(latHeaderBtn).toHaveFocus();
   });
 });
