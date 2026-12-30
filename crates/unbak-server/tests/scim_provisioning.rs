@@ -15,6 +15,7 @@
 #![expect(clippy::expect_used)]
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
@@ -26,9 +27,10 @@ use unbak_server::models::{
     ProvisioningSource, Role, ScimActivityEntry, ScimGroupSummary, ScimTokenSummary,
     UpdateUserRequest, UserProfile,
 };
+use unbak_server::store::API_TOKEN_LAST_USED_THROTTLE_SECS;
 use unbak_server::{
-    AppState, AuthUser, InMemoryStore, MetadataStore, NewUser, build_router, hash_password,
-    secret_string,
+    AppState, AuthUser, InMemoryStore, MetadataStore, NewUser, ServerError, build_router,
+    hash_bearer_token, hash_password, secret_string,
 };
 use uuid::Uuid;
 
@@ -1347,5 +1349,181 @@ async fn scim_mutations_record_pqc_signed_audit_trail_and_activity_feed() {
     assert!(
         !serialized.contains(&scim_token),
         "plaintext SCIM token leaked into audit log!"
+    );
+}
+
+#[tokio::test]
+async fn scim_invalid_expired_and_revoked_tokens_never_acquire_write_lock() {
+    let fx = setup_fixture().await;
+    let (expiring_meta, expiring_bearer) =
+        create_scim_token(&fx.app, &fx.admin_token, "expiring-scim").await;
+    let (revoked_meta, revoked_bearer) =
+        create_scim_token(&fx.app, &fx.admin_token, "revoked-scim").await;
+
+    fx.store
+        .expire_scim_token_for_test(expiring_meta.id)
+        .expect("expire scim token");
+    let (revoke_st, _) = send_api(
+        &fx.app,
+        Method::DELETE,
+        &format!("/api/scim/tokens/{}", revoked_meta.id),
+        Some(&fx.admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(revoke_st, StatusCode::OK);
+
+    let write_locks_before = fx.store.inner_write_lock_count();
+    let last_used_writes_before = fx.store.token_last_used_write_count();
+
+    let invalid_bearer = "scim_live_unknown_token_never_issued";
+    for bad_token in [invalid_bearer, &expiring_bearer, &revoked_bearer] {
+        let (status, _, _) = send_scim(
+            &fx.app,
+            Method::GET,
+            "/scim/v2/Users",
+            Some(bad_token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let hash = hash_bearer_token(&secret_string(bad_token));
+        let err = fx
+            .store
+            .authenticate_scim_token(&hash)
+            .await
+            .expect_err("rejected token must return Unauthorized");
+        assert!(
+            matches!(err, ServerError::Unauthorized(_)),
+            "expected Unauthorized, got {err:?}"
+        );
+    }
+
+    assert_eq!(
+        fx.store.inner_write_lock_count(),
+        write_locks_before,
+        "invalid, expired, and revoked SCIM tokens must never acquire the store write lock"
+    );
+    assert_eq!(
+        fx.store.token_last_used_write_count(),
+        last_used_writes_before,
+        "rejected SCIM tokens must not record last_used_at writes"
+    );
+}
+
+#[tokio::test]
+async fn scim_token_last_used_at_updates_are_throttled_per_window() {
+    let fx = setup_fixture().await;
+    let (summary, bearer) = create_scim_token(&fx.app, &fx.admin_token, "throttled-scim").await;
+    assert_eq!(summary.last_used_at, None);
+
+    let last_used_writes_before = fx.store.token_last_used_write_count();
+    let inner_writes_before = fx.store.inner_write_lock_count();
+
+    // Issue 5 rapid authenticated SCIM requests within the throttle window.
+    for _ in 0..5 {
+        let (status, _, _) =
+            send_scim(&fx.app, Method::GET, "/scim/v2/Users", Some(&bearer), None).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    assert_eq!(
+        fx.store.token_last_used_write_count(),
+        last_used_writes_before + 1,
+        "only 1 last_used_at write should occur within the throttle window"
+    );
+    assert_eq!(
+        fx.store.inner_write_lock_count(),
+        inner_writes_before,
+        "SCIM token auth must not acquire a blocking store write lock"
+    );
+
+    let tokens = fx.store.list_scim_tokens().await.expect("list scim tokens");
+    let rec = tokens
+        .iter()
+        .find(|t| t.id == summary.id)
+        .expect("throttled scim token");
+    assert!(rec.last_used_at.is_some());
+
+    // Once the throttle window elapses, the next request updates last_used_at once more.
+    fx.store
+        .backdate_scim_token_last_used_for_test(summary.id, API_TOKEN_LAST_USED_THROTTLE_SECS + 5)
+        .expect("backdate last_used_at");
+
+    for _ in 0..2 {
+        let (status, _, _) =
+            send_scim(&fx.app, Method::GET, "/scim/v2/Users", Some(&bearer), None).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    assert_eq!(
+        fx.store.token_last_used_write_count(),
+        last_used_writes_before + 2,
+        "last_used_at should update once more after the throttle window elapses"
+    );
+}
+
+#[tokio::test]
+async fn scim_authenticate_token_does_not_block_while_read_guard_is_held() {
+    let fx = setup_fixture().await;
+    let (summary, bearer) = create_scim_token(&fx.app, &fx.admin_token, "concurrent-scim").await;
+    let valid_hash = hash_bearer_token(&secret_string(&bearer));
+    let invalid_hash = hash_bearer_token(&secret_string("scim_live_invalid_while_read_held"));
+
+    let last_used_writes_before = fx.store.token_last_used_write_count();
+
+    // Hold a shared read guard on another OS thread so any blocking self.write() call would hang.
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let store_bg = Arc::clone(&fx.store);
+    let holder = std::thread::spawn(move || {
+        let _guard = store_bg
+            .hold_read_lock_for_test()
+            .expect("acquire store read lock");
+        ready_tx.send(()).expect("signal read lock held");
+        release_rx.recv().expect("wait for release signal");
+    });
+    ready_rx.recv().expect("background read lock ready");
+
+    // Both valid (even with needs_touch == true) and invalid calls must finish without blocking.
+    let valid_res = tokio::time::timeout(
+        Duration::from_secs(2),
+        fx.store.authenticate_scim_token(&valid_hash),
+    )
+    .await
+    .expect("valid authenticate_scim_token must not block on held read guard")
+    .expect("valid SCIM token should authenticate");
+    assert_eq!(valid_res.token_id, summary.id);
+    assert_eq!(
+        fx.store.token_last_used_write_count(),
+        last_used_writes_before,
+        "contended try_write() should skip last_used_at update instead of blocking"
+    );
+
+    let invalid_res = tokio::time::timeout(
+        Duration::from_secs(2),
+        fx.store.authenticate_scim_token(&invalid_hash),
+    )
+    .await
+    .expect("invalid authenticate_scim_token must not block on held read guard");
+    assert!(
+        matches!(invalid_res, Err(ServerError::Unauthorized(_))),
+        "expected Unauthorized, got {invalid_res:?}"
+    );
+
+    release_tx.send(()).expect("release background read lock");
+    holder.join().expect("join read lock holder thread");
+
+    // Once the read guard is dropped, the subsequent auth persists last_used_at via try_write().
+    let auth_after = fx
+        .store
+        .authenticate_scim_token(&valid_hash)
+        .await
+        .expect("authenticate after read guard release");
+    assert_eq!(auth_after.token_id, summary.id);
+    assert_eq!(
+        fx.store.token_last_used_write_count(),
+        last_used_writes_before + 1
     );
 }
