@@ -244,12 +244,24 @@ export function TokenPasswordSetupScreen({
           </LoadingStatus>
         </section>
 
+        <section
+          role="status"
+          aria-live="polite"
+          aria-atomic="true"
+          aria-label={!completionCard && !isLoading ? ssoRequiredNotice?.ariaLabel : undefined}
+          className="sr-only"
+        >
+          {!completionCard && !isLoading && ssoRequiredNotice ? (
+            <>
+              {ssoRequiredNotice.heading}. {ssoRequiredNotice.message}
+            </>
+          ) : null}
+        </section>
+
         {completionCard ? (
           completionCard
         ) : isLoading ? null : ssoRequiredNotice ? (
           <section
-            role="status"
-            aria-live="polite"
             aria-label={ssoRequiredNotice.ariaLabel}
             className="rounded-xl border border-amber-200 bg-white p-6 space-y-5"
           >

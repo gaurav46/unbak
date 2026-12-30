@@ -56,30 +56,32 @@ export function PrivacyHubSummaryStrip({
       ? 'No catalog columns available to export'
       : undefined;
 
-  return (
+  return error ? (
     <>
-      <LoadingStatus
-        active={isInitialLoading}
-        className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs text-xs text-slate-600"
-      >
-        Computing protection coverage…
-      </LoadingStatus>
-      {error ? (
-        <QueryErrorBanner
-          error={error}
-          title="Unable to load Privacy Hub protection coverage."
-          fallback="Could not compute protection coverage for this policy."
-          onRetry={onRetry}
-          isRetrying={isFetching}
-          testId="privacy-hub-error"
-        />
-      ) : summary ? (
-        <section
-          aria-label="Protection Coverage"
-          aria-busy={isSyncing}
-          data-testid="privacy-hub-strip"
-          className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs space-y-3"
-        >
+      <LoadingStatus active={false}>Computing protection coverage…</LoadingStatus>
+      <QueryErrorBanner
+        error={error}
+        title="Unable to load Privacy Hub protection coverage."
+        fallback="Could not compute protection coverage for this policy."
+        onRetry={onRetry}
+        isRetrying={isFetching}
+        testId="privacy-hub-error"
+      />
+    </>
+  ) : isInitialLoading || summary ? (
+    <section
+      aria-label="Protection Coverage"
+      aria-busy={isSyncing}
+      data-testid="privacy-hub-strip"
+      className={
+        summary
+          ? 'rounded-xl border border-slate-200 bg-white p-4 shadow-xs space-y-3'
+          : 'rounded-xl border border-slate-200 bg-white p-4 shadow-xs text-xs text-slate-600'
+      }
+    >
+      <LoadingStatus active={isInitialLoading}>Computing protection coverage…</LoadingStatus>
+      {summary ? (
+        <>
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
               <div className="flex items-center gap-2.5">
@@ -254,8 +256,10 @@ export function PrivacyHubSummaryStrip({
               </span>
             </div>
           )}
-        </section>
+        </>
       ) : null}
-    </>
+    </section>
+  ) : (
+    <LoadingStatus active={false}>Computing protection coverage…</LoadingStatus>
   );
 }
