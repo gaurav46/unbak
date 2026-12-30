@@ -68,6 +68,7 @@ import type {
 } from '../api/types';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useRealtimeConnectionState } from '../context/RealtimeContext';
+import { StatusIndicator } from './StatusIndicator';
 import { useSession } from '../context/SessionContext';
 import {
   DEFAULT_PRESET_CRON,
@@ -2964,10 +2965,7 @@ export function GuidedPipelineSetupWizard({
                     title="Check approval status now"
                     className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white border border-indigo-200 text-xs font-medium text-indigo-800 hover:bg-indigo-50/60 transition-colors shrink-0 self-start cursor-pointer"
                   >
-                    <span
-                      className="w-2 h-2 rounded-full bg-indigo-600 animate-pulse"
-                      aria-hidden="true"
-                    />
+                    <StatusIndicator tone="active" visual="dot" />
                     <span>
                       {realtimeState === 'connected'
                         ? 'Listening for approval updates'

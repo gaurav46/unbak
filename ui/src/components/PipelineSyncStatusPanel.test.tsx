@@ -265,6 +265,7 @@ describe('PipelineSyncStatusPanel', () => {
     const statusStrip = await screen.findByTestId(`pipeline-sync-summary-status-${PIPELINE_ID}`);
     expect(within(statusStrip).getByText(/polling active runs/i)).toBeInTheDocument();
     expect(within(statusStrip).getByText(/updated/i)).toBeInTheDocument();
+    expect(statusStrip.querySelector('.animate-ping')).toBeNull();
 
     await waitFor(() => {
       expect(fetchCount).toBeGreaterThanOrEqual(2);
