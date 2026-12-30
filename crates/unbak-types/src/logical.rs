@@ -22,6 +22,9 @@ pub const SOURCE_COLUMN_METADATA_KEY: &str = "unbak.source_column";
 /// Maximum supported decimal precision (Arrow `Decimal128` / SQL Server `DECIMAL`).
 pub const MAX_DECIMAL_PRECISION: u8 = 38;
 
+/// Maximum permitted nesting depth for [`LogicalType::List`] (1D-only across sources and sinks).
+pub const MAX_LIST_DEPTH: usize = 1;
+
 /// Canonical logical types shared across all unbak sources, transforms, and sinks.
 ///
 /// Every source maps its native types into `LogicalType`, and every sink maps `LogicalType`
@@ -117,10 +120,11 @@ impl LogicalType {
         Ok(Self::FixedSizeBinary(length))
     }
 
-    /// Construct and validate a [`LogicalType::List`].
+    /// Construct and validate a 1D [`LogicalType::List`].
     ///
     /// # Errors
-    /// Returns [`TypeError`] if `element` fails [`Self::validate`].
+    /// Returns [`TypeError::NestedListUnsupported`] if `element` is itself a [`LogicalType::List`],
+    /// or propagates [`TypeError`] if `element` fails [`Self::validate`].
     ///
     /// # Examples
     /// ```
@@ -131,15 +135,19 @@ impl LogicalType {
     /// # Ok::<(), unbak_types::TypeError>(())
     /// ```
     pub fn list(element: Self) -> Result<Self, TypeError> {
+        if matches!(element, Self::List(_)) {
+            return Err(TypeError::NestedListUnsupported);
+        }
         element.validate()?;
         Ok(Self::List(Box::new(element)))
     }
 
     /// Validate invariants of this logical type (decimal bounds, fixed-size binary width, and
-    /// list element invariants).
+    /// 1D list element invariants).
     ///
     /// # Errors
-    /// Returns [`TypeError::InvalidDecimal`] or [`TypeError::InvalidFixedSizeBinary`] if invalid.
+    /// Returns [`TypeError::InvalidDecimal`], [`TypeError::InvalidFixedSizeBinary`], or
+    /// [`TypeError::NestedListUnsupported`] if invalid.
     pub fn validate(&self) -> Result<(), TypeError> {
         match self {
             Self::Decimal { precision, scale } => validate_decimal(*precision, *scale),
@@ -150,7 +158,12 @@ impl LogicalType {
                     Ok(())
                 }
             }
-            Self::List(element) => element.validate(),
+            Self::List(element) => {
+                if matches!(element.as_ref(), Self::List(_)) {
+                    return Err(TypeError::NestedListUnsupported);
+                }
+                element.validate()
+            }
             _ => Ok(()),
         }
     }
@@ -278,9 +291,12 @@ impl LogicalType {
             DataType::Time64(TimeUnit::Nanosecond) => Ok(Self::Time64Nanosecond),
             DataType::Timestamp(TimeUnit::Microsecond, None) => Ok(Self::TimestampMicrosecond),
             DataType::Timestamp(TimeUnit::Nanosecond, None) => Ok(Self::TimestampNanosecond),
-            DataType::List(item_field) => Ok(Self::List(Box::new(Self::from_arrow_field(
-                item_field.as_ref(),
-            )?))),
+            DataType::List(item_field) => {
+                if matches!(item_field.data_type(), DataType::List(_)) {
+                    return Err(TypeError::NestedListUnsupported);
+                }
+                Self::list(Self::from_arrow_field(item_field.as_ref())?)
+            }
             _ => Err(TypeError::UnsupportedArrowType {
                 arrow_type: format!("{data_type:?}"),
             }),
@@ -310,7 +326,27 @@ impl fmt::Display for LogicalType {
             Self::TimestampMicrosecond => f.write_str("timestamp_us"),
             Self::TimestampNanosecond => f.write_str("timestamp_ns"),
             Self::Uuid => f.write_str("uuid"),
-            Self::List(element) => write!(f, "list<{element}>"),
+            Self::List(_) => {
+                let mut depth = 0usize;
+                let mut cur = self;
+                while let Self::List(inner) = cur {
+                    if depth >= MAX_LIST_DEPTH {
+                        f.write_str("list<...>")?;
+                        for _ in 0..depth {
+                            f.write_str(">")?;
+                        }
+                        return Ok(());
+                    }
+                    f.write_str("list<")?;
+                    depth += 1;
+                    cur = inner.as_ref();
+                }
+                write!(f, "{cur}")?;
+                for _ in 0..depth {
+                    f.write_str(">")?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -509,6 +545,33 @@ mod tests {
             }))
             .to_arrow_field("bad", true)
             .is_err()
+        );
+
+        // Verify nested 2D+ lists are rejected across constructor, validate, and Arrow conversion.
+        let one_d = LogicalType::list(LogicalType::Utf8).expect("1D list");
+        assert_eq!(
+            LogicalType::list(one_d.clone()),
+            Err(TypeError::NestedListUnsupported)
+        );
+        let manual_nested = LogicalType::List(Box::new(one_d));
+        assert_eq!(
+            manual_nested.validate(),
+            Err(TypeError::NestedListUnsupported)
+        );
+        assert_eq!(
+            manual_nested.to_arrow_type(),
+            Err(TypeError::NestedListUnsupported)
+        );
+        assert_eq!(manual_nested.to_string(), "list<list<...>>");
+
+        let nested_arrow = DataType::List(Arc::new(Field::new(
+            "item",
+            DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+            true,
+        )));
+        assert_eq!(
+            LogicalType::from_arrow_type(&nested_arrow),
+            Err(TypeError::NestedListUnsupported)
         );
     }
 }

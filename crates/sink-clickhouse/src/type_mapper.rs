@@ -685,7 +685,7 @@ mod tests {
         let nested = LogicalType::List(Box::new(text_list));
         assert!(matches!(
             mapper.to_sink_ddl(&nested, false),
-            Err(TypeError::UnsupportedSinkType { .. })
+            Err(TypeError::NestedListUnsupported)
         ));
     }
 }

@@ -2167,6 +2167,84 @@ pub mod logical_type_serde {
 
     #[derive(Serialize, Deserialize)]
     #[serde(rename_all = "snake_case")]
+    enum ScalarLogicalTypeDto {
+        Boolean,
+        Int8,
+        Int16,
+        Int32,
+        Int64,
+        UInt8,
+        Float32,
+        Float64,
+        Decimal { precision: u8, scale: i8 },
+        Utf8,
+        LargeUtf8,
+        Binary,
+        LargeBinary,
+        FixedSizeBinary(i32),
+        Date32,
+        Time64Nanosecond,
+        TimestampMicrosecond,
+        TimestampNanosecond,
+        Uuid,
+    }
+
+    impl ScalarLogicalTypeDto {
+        fn try_from_logical(ty: &LogicalType) -> std::result::Result<Self, unbak_types::TypeError> {
+            match ty {
+                LogicalType::Boolean => Ok(Self::Boolean),
+                LogicalType::Int8 => Ok(Self::Int8),
+                LogicalType::Int16 => Ok(Self::Int16),
+                LogicalType::Int32 => Ok(Self::Int32),
+                LogicalType::Int64 => Ok(Self::Int64),
+                LogicalType::UInt8 => Ok(Self::UInt8),
+                LogicalType::Float32 => Ok(Self::Float32),
+                LogicalType::Float64 => Ok(Self::Float64),
+                LogicalType::Decimal { precision, scale } => Ok(Self::Decimal {
+                    precision: *precision,
+                    scale: *scale,
+                }),
+                LogicalType::Utf8 => Ok(Self::Utf8),
+                LogicalType::LargeUtf8 => Ok(Self::LargeUtf8),
+                LogicalType::Binary => Ok(Self::Binary),
+                LogicalType::LargeBinary => Ok(Self::LargeBinary),
+                LogicalType::FixedSizeBinary(len) => Ok(Self::FixedSizeBinary(*len)),
+                LogicalType::Date32 => Ok(Self::Date32),
+                LogicalType::Time64Nanosecond => Ok(Self::Time64Nanosecond),
+                LogicalType::TimestampMicrosecond => Ok(Self::TimestampMicrosecond),
+                LogicalType::TimestampNanosecond => Ok(Self::TimestampNanosecond),
+                LogicalType::Uuid => Ok(Self::Uuid),
+                LogicalType::List(_) => Err(unbak_types::TypeError::NestedListUnsupported),
+            }
+        }
+
+        fn into_logical(self) -> std::result::Result<LogicalType, unbak_types::TypeError> {
+            match self {
+                Self::Boolean => Ok(LogicalType::Boolean),
+                Self::Int8 => Ok(LogicalType::Int8),
+                Self::Int16 => Ok(LogicalType::Int16),
+                Self::Int32 => Ok(LogicalType::Int32),
+                Self::Int64 => Ok(LogicalType::Int64),
+                Self::UInt8 => Ok(LogicalType::UInt8),
+                Self::Float32 => Ok(LogicalType::Float32),
+                Self::Float64 => Ok(LogicalType::Float64),
+                Self::Decimal { precision, scale } => LogicalType::decimal(precision, scale),
+                Self::Utf8 => Ok(LogicalType::Utf8),
+                Self::LargeUtf8 => Ok(LogicalType::LargeUtf8),
+                Self::Binary => Ok(LogicalType::Binary),
+                Self::LargeBinary => Ok(LogicalType::LargeBinary),
+                Self::FixedSizeBinary(len) => LogicalType::fixed_size_binary(len),
+                Self::Date32 => Ok(LogicalType::Date32),
+                Self::Time64Nanosecond => Ok(LogicalType::Time64Nanosecond),
+                Self::TimestampMicrosecond => Ok(LogicalType::TimestampMicrosecond),
+                Self::TimestampNanosecond => Ok(LogicalType::TimestampNanosecond),
+                Self::Uuid => Ok(LogicalType::Uuid),
+            }
+        }
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
     enum LogicalTypeDto {
         Boolean,
         Int8,
@@ -2187,35 +2265,37 @@ pub mod logical_type_serde {
         TimestampMicrosecond,
         TimestampNanosecond,
         Uuid,
-        List(Box<LogicalTypeDto>),
+        List(Box<ScalarLogicalTypeDto>),
     }
 
     impl LogicalTypeDto {
-        fn from_logical(ty: &LogicalType) -> Self {
+        fn try_from_logical(ty: &LogicalType) -> std::result::Result<Self, unbak_types::TypeError> {
             match ty {
-                LogicalType::Boolean => Self::Boolean,
-                LogicalType::Int8 => Self::Int8,
-                LogicalType::Int16 => Self::Int16,
-                LogicalType::Int32 => Self::Int32,
-                LogicalType::Int64 => Self::Int64,
-                LogicalType::UInt8 => Self::UInt8,
-                LogicalType::Float32 => Self::Float32,
-                LogicalType::Float64 => Self::Float64,
-                LogicalType::Decimal { precision, scale } => Self::Decimal {
+                LogicalType::Boolean => Ok(Self::Boolean),
+                LogicalType::Int8 => Ok(Self::Int8),
+                LogicalType::Int16 => Ok(Self::Int16),
+                LogicalType::Int32 => Ok(Self::Int32),
+                LogicalType::Int64 => Ok(Self::Int64),
+                LogicalType::UInt8 => Ok(Self::UInt8),
+                LogicalType::Float32 => Ok(Self::Float32),
+                LogicalType::Float64 => Ok(Self::Float64),
+                LogicalType::Decimal { precision, scale } => Ok(Self::Decimal {
                     precision: *precision,
                     scale: *scale,
-                },
-                LogicalType::Utf8 => Self::Utf8,
-                LogicalType::LargeUtf8 => Self::LargeUtf8,
-                LogicalType::Binary => Self::Binary,
-                LogicalType::LargeBinary => Self::LargeBinary,
-                LogicalType::FixedSizeBinary(len) => Self::FixedSizeBinary(*len),
-                LogicalType::Date32 => Self::Date32,
-                LogicalType::Time64Nanosecond => Self::Time64Nanosecond,
-                LogicalType::TimestampMicrosecond => Self::TimestampMicrosecond,
-                LogicalType::TimestampNanosecond => Self::TimestampNanosecond,
-                LogicalType::Uuid => Self::Uuid,
-                LogicalType::List(elem) => Self::List(Box::new(Self::from_logical(elem))),
+                }),
+                LogicalType::Utf8 => Ok(Self::Utf8),
+                LogicalType::LargeUtf8 => Ok(Self::LargeUtf8),
+                LogicalType::Binary => Ok(Self::Binary),
+                LogicalType::LargeBinary => Ok(Self::LargeBinary),
+                LogicalType::FixedSizeBinary(len) => Ok(Self::FixedSizeBinary(*len)),
+                LogicalType::Date32 => Ok(Self::Date32),
+                LogicalType::Time64Nanosecond => Ok(Self::Time64Nanosecond),
+                LogicalType::TimestampMicrosecond => Ok(Self::TimestampMicrosecond),
+                LogicalType::TimestampNanosecond => Ok(Self::TimestampNanosecond),
+                LogicalType::Uuid => Ok(Self::Uuid),
+                LogicalType::List(elem) => Ok(Self::List(Box::new(
+                    ScalarLogicalTypeDto::try_from_logical(elem)?,
+                ))),
             }
         }
 
@@ -2248,12 +2328,14 @@ pub mod logical_type_serde {
     /// Serialize [`LogicalType`].
     ///
     /// # Errors
-    /// Propagates serializer errors.
+    /// Propagates serializer errors or rejects nested lists beyond 1D.
     pub fn serialize<S: Serializer>(
         ty: &LogicalType,
         serializer: S,
     ) -> std::result::Result<S::Ok, S::Error> {
-        LogicalTypeDto::from_logical(ty).serialize(serializer)
+        LogicalTypeDto::try_from_logical(ty)
+            .map_err(serde::ser::Error::custom)?
+            .serialize(serializer)
     }
 
     /// Deserialize and validate [`LogicalType`].
@@ -2386,5 +2468,23 @@ mod tests {
             Some(2.0),
             Some(25)
         ));
+    }
+
+    #[test]
+    fn logical_type_serde_enforces_1d_list_depth() {
+        let valid = ColumnRule::Cast(LogicalType::list(LogicalType::Utf8).expect("1D list"));
+        let json = serde_json::to_string(&valid).expect("serialize 1D list");
+        let decoded: ColumnRule = serde_json::from_str(&json).expect("deserialize 1D list");
+        assert_eq!(decoded, valid);
+
+        // Nested 2D list JSON must be rejected at deserialization without recursion.
+        let nested_json = r#"{"cast":{"list":{"list":"utf8"}}}"#;
+        assert!(serde_json::from_str::<ColumnRule>(nested_json).is_err());
+
+        // Manually constructed nested list must fail serialization.
+        let manual_nested = ColumnRule::Cast(LogicalType::List(Box::new(LogicalType::List(
+            Box::new(LogicalType::Utf8),
+        ))));
+        assert!(serde_json::to_string(&manual_nested).is_err());
     }
 }

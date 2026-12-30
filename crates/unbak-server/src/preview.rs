@@ -5572,7 +5572,7 @@ fn apply_preview_transform_with_entity_keys(
         ColumnRule::ArrayMap {
             element_rule,
             preserve_null_elements,
-            ..
+            on_element_error,
         } => {
             let inner_type = match logical_type {
                 LogicalType::List(inner) => inner.as_ref(),
@@ -5634,7 +5634,8 @@ fn apply_preview_transform_with_entity_keys(
             let flat_outputs = if flat_inputs.is_empty() {
                 Vec::new()
             } else {
-                apply_preview_transform_with_entity_keys(
+                let mut batch_warnings = Vec::new();
+                let batch_res = apply_preview_transform_with_entity_keys(
                     policy_id,
                     table_ref,
                     column,
@@ -5644,9 +5645,79 @@ fn apply_preview_transform_with_entity_keys(
                     effective_key_name,
                     &flat_inputs,
                     &flat_entity_keys,
-                    warnings,
+                    &mut batch_warnings,
                     None,
-                )?
+                );
+                match batch_res {
+                    Ok(outputs) if batch_warnings.is_empty() => outputs,
+                    _ => {
+                        // Re-evaluate element-by-element so `on_element_error` applies only to
+                        // failing elements and never leaks raw values for other elements.
+                        let mut per_elem_outputs = Vec::with_capacity(flat_inputs.len());
+                        for idx in 0..flat_inputs.len() {
+                            let single_in = std::slice::from_ref(&flat_inputs[idx]);
+                            let single_key = std::slice::from_ref(&flat_entity_keys[idx]);
+                            let mut elem_warnings = Vec::new();
+                            let elem_res = apply_preview_transform_with_entity_keys(
+                                policy_id,
+                                table_ref,
+                                column,
+                                inner_type,
+                                entity_type,
+                                element_rule.as_ref(),
+                                effective_key_name,
+                                single_in,
+                                single_key,
+                                &mut elem_warnings,
+                                None,
+                            );
+                            match elem_res {
+                                Ok(mut pairs) if elem_warnings.is_empty() => {
+                                    if let Some(pair) = pairs.pop() {
+                                        per_elem_outputs.push(pair);
+                                    } else {
+                                        per_elem_outputs.push(PreviewSamplePair {
+                                            input: flat_inputs[idx].clone(),
+                                            output: None,
+                                        });
+                                    }
+                                }
+                                Ok(_) | Err(_) => match on_element_error {
+                                    unbak_policy::ParseErrorFallback::FailRun => {
+                                        warnings.extend(elem_warnings);
+                                        warnings.push(format!(
+                                            "array_map element error at element {idx} triggered `on_element_error: fail_run`"
+                                        ));
+                                        return Ok(pair_inputs_with_null_outputs(inputs));
+                                    }
+                                    unbak_policy::ParseErrorFallback::Null => {
+                                        per_elem_outputs.push(PreviewSamplePair {
+                                            input: flat_inputs[idx].clone(),
+                                            output: None,
+                                        });
+                                    }
+                                    unbak_policy::ParseErrorFallback::Keep => {
+                                        per_elem_outputs.push(PreviewSamplePair {
+                                            input: flat_inputs[idx].clone(),
+                                            output: Some(flat_inputs[idx].clone()),
+                                        });
+                                    }
+                                    unbak_policy::ParseErrorFallback::Redact => {
+                                        per_elem_outputs.push(PreviewSamplePair {
+                                            input: flat_inputs[idx].clone(),
+                                            output: Some(unbak_deid::redact_str(
+                                                &flat_inputs[idx],
+                                                '*',
+                                                0,
+                                            )),
+                                        });
+                                    }
+                                },
+                            }
+                        }
+                        per_elem_outputs
+                    }
+                }
             };
 
             let mut pairs = Vec::with_capacity(inputs.len());
@@ -6224,10 +6295,14 @@ fn format_array_value(array: &dyn Array, index: usize) -> Option<String> {
             .as_any()
             .downcast_ref::<arrow_array::ListArray>()
             .and_then(|list| {
+                let values = list.values();
+                // Enforce 1D-only list depth (no recursive formatting for nested lists).
+                if matches!(values.data_type(), DataType::List(_)) {
+                    return None;
+                }
                 let offsets = list.offsets();
                 let start = usize::try_from(offsets[index]).ok()?;
                 let end = usize::try_from(offsets[index + 1]).ok()?;
-                let values = list.values();
                 let mut items = Vec::with_capacity(end.saturating_sub(start));
                 for j in start..end {
                     match format_array_value(values.as_ref(), j) {
@@ -6241,12 +6316,8 @@ fn format_array_value(array: &dyn Array, index: usize) -> Option<String> {
     }
 }
 
-/// Parse a catalog `logical_type` string into a canonical [`LogicalType`].
-///
-/// Unknown or `"unsupported"` type strings fall back to [`LogicalType::Utf8`] with a warning.
-pub fn parse_logical_type(raw: &str) -> (LogicalType, Option<String>) {
-    let trimmed = raw.trim().to_ascii_lowercase();
-    match trimmed.as_str() {
+fn parse_scalar_logical_type(trimmed: &str, raw: &str) -> (LogicalType, Option<String>) {
+    match trimmed {
         "boolean" | "bool" => (LogicalType::Boolean, None),
         "int8" => (LogicalType::Int8, None),
         "int16" => (LogicalType::Int16, None),
@@ -6268,23 +6339,6 @@ pub fn parse_logical_type(raw: &str) -> (LogicalType, Option<String>) {
             (LogicalType::TimestampNanosecond, None)
         }
         "uuid" => (LogicalType::Uuid, None),
-        s if (s.starts_with("list<") && s.ends_with('>')) || s.ends_with("[]") => {
-            let inner_raw = if let Some(stripped) = s.strip_suffix("[]") {
-                stripped
-            } else {
-                &s["list<".len()..s.len() - 1]
-            };
-            let (inner_ty, inner_warn) = parse_logical_type(inner_raw);
-            match LogicalType::list(inner_ty) {
-                Ok(list_ty) => (list_ty, inner_warn),
-                Err(_) => (
-                    LogicalType::Utf8,
-                    Some(format!(
-                        "Unsupported nested list type `{raw}`; previewing as utf8"
-                    )),
-                ),
-            }
-        }
         s if s.starts_with("decimal(") && s.ends_with(')') => {
             let inner = &s["decimal(".len()..s.len() - 1];
             let mut parts = inner.split(',');
@@ -6311,6 +6365,41 @@ pub fn parse_logical_type(raw: &str) -> (LogicalType, Option<String>) {
             )),
         ),
     }
+}
+
+/// Parse a catalog `logical_type` string into a canonical [`LogicalType`].
+///
+/// Enforces 1D-only lists (`unbak_types::MAX_LIST_DEPTH == 1`) without recursion. Unknown,
+/// nested-list, or `"unsupported"` type strings fall back to [`LogicalType::Utf8`] with a warning.
+pub fn parse_logical_type(raw: &str) -> (LogicalType, Option<String>) {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if (trimmed.starts_with("list<") && trimmed.ends_with('>')) || trimmed.ends_with("[]") {
+        let inner_raw = if let Some(stripped) = trimmed.strip_suffix("[]") {
+            stripped.trim()
+        } else {
+            trimmed["list<".len()..trimmed.len() - 1].trim()
+        };
+        if (inner_raw.starts_with("list<") && inner_raw.ends_with('>')) || inner_raw.ends_with("[]")
+        {
+            return (
+                LogicalType::Utf8,
+                Some(format!(
+                    "Unsupported nested list type `{raw}`; previewing as utf8"
+                )),
+            );
+        }
+        let (inner_ty, inner_warn) = parse_scalar_logical_type(inner_raw, raw);
+        return match LogicalType::list(inner_ty) {
+            Ok(list_ty) => (list_ty, inner_warn),
+            Err(_) => (
+                LogicalType::Utf8,
+                Some(format!(
+                    "Unsupported nested list type `{raw}`; previewing as utf8"
+                )),
+            ),
+        };
+    }
+    parse_scalar_logical_type(trimmed.as_str(), raw)
 }
 
 fn synthesize_json_preview_samples() -> Vec<String> {
@@ -11736,5 +11825,132 @@ mod tests {
         assert_ne!(first_out[2].as_deref(), Some("Bob-456"));
 
         assert_eq!(col.samples[1].output.as_deref(), Some("[]"));
+    }
+
+    #[test]
+    fn parse_logical_type_rejects_nested_lists_without_recursion() {
+        let (ty1, warn1) = parse_logical_type("list<list<utf8>>");
+        assert_eq!(ty1, LogicalType::Utf8);
+        assert!(warn1.is_some());
+
+        let (ty2, warn2) = parse_logical_type("text[][]");
+        assert_eq!(ty2, LogicalType::Utf8);
+        assert!(warn2.is_some());
+
+        let (ty3, warn3) = parse_logical_type("list<utf8>");
+        assert_eq!(ty3, LogicalType::list(LogicalType::Utf8).unwrap());
+        assert!(warn3.is_none());
+    }
+
+    #[test]
+    fn array_map_preview_honors_on_element_error_per_element() {
+        use crate::models::{ArrayElementRuleParam, PathRuleParam};
+
+        let mut ctx = sample_context(PolicyEnvironment::ProdAnalytics);
+        ctx.catalog_columns.insert(
+            "payloads".to_owned(),
+            CatalogColumnDto {
+                id: Uuid::new_v4(),
+                ordinal: 11,
+                name: "payloads".to_owned(),
+                native_type: "text[]".to_owned(),
+                logical_type: "list<utf8>".to_owned(),
+                nullable: true,
+                is_primary_key: false,
+                unsupported_reason: None,
+                classification_label: Some("phi.direct".to_owned()),
+                description: None,
+            },
+        );
+        ctx.column_samples.insert(
+            "payloads".to_owned(),
+            ColumnCachedSamples {
+                source: PreviewSampleSource::CatalogMasked,
+                values: Sensitive::new(Zeroizing::new(vec![
+                    r#"["{\"mrn\":\"MRN-1001\"}","bad-json"]"#.to_owned(),
+                ])),
+            },
+        );
+
+        let run_with_fallback = |fallback: unbak_policy::ParseErrorFallback| {
+            let req = PolicyPreviewRequest {
+                snapshot_id: None,
+                table_rule: PolicyTableRule {
+                    mode: crate::models::TableMode::DeIdentify,
+                    incremental: None,
+                    schema_name: "dbo".to_owned(),
+                    table_name: "patients".to_owned(),
+                    entity_type: Some("patient".to_owned()),
+                    entity_key_column: None,
+                    columns: vec![PolicyColumnRule {
+                        column: "payloads".to_owned(),
+                        output_name: None,
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        action: ColumnAction::ArrayMap,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: Some(TransformParams {
+                            element_rule: Some(Box::new(ArrayElementRuleParam {
+                                action: ColumnAction::JsonMask,
+                                key_name: None,
+                                transform_params: Some(Box::new(TransformParams {
+                                    path_rules: Some(vec![PathRuleParam {
+                                        path: "$.mrn".to_owned(),
+                                        action: ColumnAction::Redact,
+                                        key_name: None,
+                                        transform_params: Some(Box::new(TransformParams {
+                                            mask_char: Some("*".to_owned()),
+                                            keep_last: Some(0),
+                                            ..Default::default()
+                                        })),
+                                    }]),
+                                    on_parse_error: Some(unbak_policy::ParseErrorFallback::FailRun),
+                                    ..Default::default()
+                                })),
+                            })),
+                            preserve_null_elements: Some(true),
+                            on_element_error: Some(fallback),
+                            ..Default::default()
+                        }),
+                        preset_id: None,
+                        comment: None,
+                        fk_override: false,
+                    }],
+                    rows: Vec::new(),
+                },
+                column: Some("payloads".to_owned()),
+                row_rule_index: None,
+                row_filter: None,
+                use_unmasked: false,
+                reason: None,
+            };
+            execute_policy_preview(&req, &ctx)
+                .expect("preview succeeds")
+                .columns
+                .into_iter()
+                .find(|c| c.column == "payloads")
+                .expect("payloads col")
+        };
+
+        let keep_col = run_with_fallback(unbak_policy::ParseErrorFallback::Keep);
+        let keep_out: Vec<Option<String>> =
+            serde_json::from_str(keep_col.samples[0].output.as_deref().unwrap()).unwrap();
+        assert!(!keep_out[0].as_deref().unwrap().contains("MRN-1001"));
+        assert_eq!(keep_out[1].as_deref(), Some("bad-json"));
+
+        let redact_col = run_with_fallback(unbak_policy::ParseErrorFallback::Redact);
+        let redact_out: Vec<Option<String>> =
+            serde_json::from_str(redact_col.samples[0].output.as_deref().unwrap()).unwrap();
+        assert!(!redact_out[0].as_deref().unwrap().contains("MRN-1001"));
+        assert_eq!(redact_out[1].as_deref(), Some("***-****"));
+
+        let fail_col = run_with_fallback(unbak_policy::ParseErrorFallback::FailRun);
+        assert!(fail_col.samples[0].output.is_none());
+        assert!(
+            fail_col
+                .warnings
+                .iter()
+                .any(|w| w.contains("on_element_error: fail_run"))
+        );
     }
 }

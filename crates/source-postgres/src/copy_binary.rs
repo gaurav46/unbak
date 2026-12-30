@@ -1880,6 +1880,12 @@ impl ColumnSlot {
                         cursor = len_end;
                         let elem_offset = offset.saturating_add(cursor);
                         if elem_len == -1 {
+                            if hasnull == 0 {
+                                return Err(make_err(
+                                    "PostgreSQL binary array contains NULL element (len=-1) while header hasnull=0"
+                                        .to_owned(),
+                                ));
+                            }
                             child.append_null(col_idx, row_index, elem_offset)?;
                         } else if elem_len >= 0 {
                             let elem_len_usize = usize::try_from(elem_len).map_err(|_| {
@@ -5008,5 +5014,29 @@ mod tests {
         )
         .expect_err("2D array must be rejected");
         assert!(err.to_string().contains("multidimensional"));
+
+        // Verify NULL element (len = -1) is rejected when wire header claims hasnull == 0.
+        let mut bad_null_wire = Vec::new();
+        bad_null_wire.extend_from_slice(PGCOPY_SIGNATURE);
+        bad_null_wire.extend_from_slice(&0_u32.to_be_bytes());
+        bad_null_wire.extend_from_slice(&0_u32.to_be_bytes());
+        bad_null_wire.extend_from_slice(&1_i16.to_be_bytes());
+        let mut bad_null_arr = Vec::new();
+        bad_null_arr.extend_from_slice(&1_i32.to_be_bytes()); // ndim = 1
+        bad_null_arr.extend_from_slice(&0_i32.to_be_bytes()); // hasnull = 0
+        bad_null_arr.extend_from_slice(&25_i32.to_be_bytes()); // text oid
+        bad_null_arr.extend_from_slice(&1_i32.to_be_bytes()); // dim = 1
+        bad_null_arr.extend_from_slice(&1_i32.to_be_bytes()); // lbound = 1
+        bad_null_arr.extend_from_slice(&(-1_i32).to_be_bytes()); // NULL element!
+        write_field(&mut bad_null_wire, &bad_null_arr, 0).expect("write bad null arr");
+        bad_null_wire.extend_from_slice(&(-1_i16).to_be_bytes());
+        let err = decode_copy_binary(
+            &bad_null_wire,
+            &one_col_schema,
+            CopyBinaryConfig::default(),
+            &cancel,
+        )
+        .expect_err("NULL element with hasnull=0 must be rejected");
+        assert!(err.to_string().contains("hasnull=0"));
     }
 }

@@ -48,6 +48,10 @@ pub enum TypeError {
         length: i32,
     },
 
+    /// A [`crate::LogicalType::List`] attempted to nest another list beyond the 1D limit.
+    #[error("nested list types are not supported; only 1D lists (depth <= 1) are permitted")]
+    NestedListUnsupported,
+
     /// An Arrow `DataType` has no canonical [`crate::LogicalType`] representation.
     #[error("unsupported Arrow data type `{arrow_type}`")]
     UnsupportedArrowType {

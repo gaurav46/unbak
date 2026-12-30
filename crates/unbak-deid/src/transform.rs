@@ -2790,16 +2790,23 @@ impl DeidTransform {
                     });
                 };
 
-                let flattened = flatten_list_array(list_array, row_indices, &col_plan.name)?;
+                let flattened = flatten_list_array(
+                    list_array,
+                    row_indices,
+                    &col_plan.name,
+                    self.byte_budget.as_deref(),
+                )?;
 
-                if flattened.flat_values.is_empty() {
-                    let out_item_dt = out_elem_type.to_arrow_type().map_err(|err| {
-                        DeidError::UnsupportedType {
+                let out_item_dt =
+                    out_elem_type
+                        .to_arrow_type()
+                        .map_err(|err| DeidError::UnsupportedType {
                             operation: "array_map",
                             column: col_plan.name.clone(),
                             data_type: err.to_string(),
-                        }
-                    })?;
+                        })?;
+
+                if flattened.flat_values.is_empty() {
                     let empty_values = new_empty_array(&out_item_dt);
                     return rebuild_list_array(
                         out_elem_type,
@@ -2816,8 +2823,12 @@ impl DeidTransform {
                 if let Some(ck) = consistency_key_column {
                     helper_cols.push(ck);
                 }
-                let helper_batch =
-                    broadcast_helper_batch(ctx.batch, &helper_cols, &flattened.elem_to_row)?;
+                let helper_batch = broadcast_helper_batch(
+                    ctx.batch,
+                    &helper_cols,
+                    &flattened.elem_to_row,
+                    self.byte_budget.as_deref(),
+                )?;
 
                 let elem_col_plan = CompiledColumnPlan {
                     name: col_plan.name.clone(),
@@ -2833,21 +2844,21 @@ impl DeidTransform {
                     link_group: col_plan.link_group.clone(),
                 };
 
-                let mut elem_ctx = BatchDeidContext::new(&helper_batch, 0);
+                let mut elem_ctx = BatchDeidContext::new(&helper_batch.batch, 0);
                 let raw_transformed = match self.apply_column_rule(
                     &elem_col_plan,
                     &flattened.flat_values,
                     element_rule,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
+                    compiled_semi,
+                    compiled_regex,
+                    compiled_find_and_replace,
+                    compiled_custom_categorical,
+                    compiled_constant,
+                    compiled_tokenize,
+                    compiled_column_hmac,
+                    compiled_sequential_counter,
+                    compiled_template,
+                    compiled_algebraic,
                     entity_type,
                     entity_key_column,
                     consistency_key_column,
@@ -2855,36 +2866,80 @@ impl DeidTransform {
                     &mut elem_ctx,
                 ) {
                     Ok(arr) => arr,
-                    Err(err) => match on_element_error {
-                        ParseErrorFallback::FailRun => return Err(err),
-                        ParseErrorFallback::Null => {
-                            let out_item_dt = out_elem_type.to_arrow_type().map_err(|e| {
-                                DeidError::UnsupportedType {
-                                    operation: "array_map",
-                                    column: col_plan.name.clone(),
-                                    data_type: e.to_string(),
-                                }
-                            })?;
-                            new_null_array(&out_item_dt, flattened.flat_values.len())
+                    Err(err) => {
+                        if *on_element_error == ParseErrorFallback::FailRun
+                            || !is_recoverable_array_element_error(&err)
+                        {
+                            return Err(err);
                         }
-                        ParseErrorFallback::Keep => Arc::clone(&flattened.flat_values),
-                        ParseErrorFallback::Redact => {
-                            if let Ok(redacted) =
-                                redact_array(&col_plan.name, flattened.flat_values.as_ref(), '*', 0)
-                            {
-                                redacted
-                            } else {
-                                let out_item_dt = out_elem_type.to_arrow_type().map_err(|e| {
-                                    DeidError::UnsupportedType {
-                                        operation: "array_map",
-                                        column: col_plan.name.clone(),
-                                        data_type: e.to_string(),
+                        // Recover per-element so a single failing element never leaks raw
+                        // un-transformed values for other elements/rows in the batch and always
+                        // produces arrays matching `out_item_dt`.
+                        let total_elems = flattened.flat_values.len();
+                        let mut per_elem: Vec<ArrayRef> = Vec::with_capacity(total_elems);
+                        for elem_idx in 0..total_elems {
+                            let single_val = flattened.flat_values.slice(elem_idx, 1);
+                            let single_helper = helper_batch.batch.slice(elem_idx, 1);
+                            let mut single_ctx = BatchDeidContext::new(&single_helper, 0);
+                            let out_elem = match self.apply_column_rule(
+                                &elem_col_plan,
+                                &single_val,
+                                element_rule,
+                                compiled_semi,
+                                compiled_regex,
+                                compiled_find_and_replace,
+                                compiled_custom_categorical,
+                                compiled_constant,
+                                compiled_tokenize,
+                                compiled_column_hmac,
+                                compiled_sequential_counter,
+                                compiled_template,
+                                compiled_algebraic,
+                                entity_type,
+                                entity_key_column,
+                                consistency_key_column,
+                                None,
+                                &mut single_ctx,
+                            ) {
+                                Ok(arr) => arr,
+                                Err(elem_err) => {
+                                    if !is_recoverable_array_element_error(&elem_err) {
+                                        return Err(elem_err);
                                     }
-                                })?;
-                                new_null_array(&out_item_dt, flattened.flat_values.len())
-                            }
+                                    match on_element_error {
+                                        ParseErrorFallback::FailRun => return Err(elem_err),
+                                        ParseErrorFallback::Null => new_null_array(&out_item_dt, 1),
+                                        ParseErrorFallback::Keep => {
+                                            if single_val.data_type() == &out_item_dt {
+                                                single_val
+                                            } else {
+                                                new_null_array(&out_item_dt, 1)
+                                            }
+                                        }
+                                        ParseErrorFallback::Redact => {
+                                            match redact_array(
+                                                &col_plan.name,
+                                                single_val.as_ref(),
+                                                '*',
+                                                0,
+                                            ) {
+                                                Ok(redacted)
+                                                    if redacted.data_type() == &out_item_dt =>
+                                                {
+                                                    redacted
+                                                }
+                                                _ => new_null_array(&out_item_dt, 1),
+                                            }
+                                        }
+                                    }
+                                }
+                            };
+                            per_elem.push(out_elem);
                         }
-                    },
+                        let refs: Vec<&dyn Array> = per_elem.iter().map(ArrayRef::as_ref).collect();
+                        arrow_select::concat::concat(&refs)
+                            .map_err(|e| DeidError::arrow("array_map_error_recovery", &e))?
+                    }
                 };
 
                 let transformed_values = enforce_preserved_null_elements(
@@ -3841,55 +3896,65 @@ fn compile_base_column_plans<'a>(
             .entity_type
             .as_ref()
             .unwrap_or(&EntityType::Patient);
+        let (effective_rule, effective_source_type) = match (&col_plan.rule, &col_plan.source_type)
+        {
+            (ColumnRule::ArrayMap { element_rule, .. }, LogicalType::List(elem_ty)) => {
+                (element_rule.as_ref(), elem_ty.as_ref())
+            }
+            (ColumnRule::ArrayMap { element_rule, .. }, other_ty) => {
+                (element_rule.as_ref(), other_ty)
+            }
+            (other_rule, other_ty) => (other_rule, other_ty),
+        };
         base_semi_structured.push(compile_semi_structured_for_rule(
             &col_plan.name,
-            &col_plan.rule,
+            effective_rule,
             ent,
             keys,
         )?);
         base_regex_mask.push(compile_regex_mask_for_rule(
             &col_plan.name,
-            &col_plan.rule,
+            effective_rule,
             ent,
             keys,
         )?);
         base_find_and_replace.push(compile_find_and_replace_for_rule(
             &col_plan.name,
-            &col_plan.rule,
+            effective_rule,
         )?);
         base_custom_categorical.push(compile_custom_categorical_for_rule(
             table_name,
             &col_plan.name,
-            &col_plan.rule,
+            effective_rule,
         )?);
         base_constant.push(compile_constant_for_rule(
             table_name,
             &col_plan.name,
-            &col_plan.source_type,
-            &col_plan.rule,
+            effective_source_type,
+            effective_rule,
         )?);
-        base_tokenize.push(compile_tokenize_for_rule(&col_plan.rule, ent, keys)?);
+        base_tokenize.push(compile_tokenize_for_rule(effective_rule, ent, keys)?);
         base_column_hmac.push(compile_column_rule_hmac(
             &col_plan.name,
-            &col_plan.rule,
+            effective_rule,
             ent,
             col_plan.consistency_key_column.as_deref(),
             keys,
         ));
         base_sequential_counters.push(compile_sequential_counter_for_rule(
             &col_plan.name,
-            &col_plan.rule,
+            effective_rule,
         )?);
         base_template.push(compile_template_for_rule(
             table_name,
             &col_plan.name,
-            &col_plan.rule,
+            effective_rule,
             &output_col_indices,
         )?);
         base_algebraic.push(compile_algebraic_for_rule(
             table_name,
             &col_plan.name,
-            &col_plan.rule,
+            effective_rule,
             &output_col_indices,
         )?);
         register_categorical_profiler(categorical_profilers, &col_plan.name, &col_plan.rule, ent);
@@ -3924,6 +3989,7 @@ type CompiledConditionalPlans = (
     Vec<Option<CompiledAlgebraicPlan>>,
 );
 
+#[expect(clippy::too_many_lines)]
 fn compile_conditional_rules(
     plan: &CompiledTablePlan,
     table_name: &str,
@@ -3960,54 +4026,64 @@ fn compile_conditional_rules(
             .as_ref()
             .or(base_ent)
             .unwrap_or(&EntityType::Patient);
+        let effective_rule = match &cond.rule {
+            ColumnRule::ArrayMap { element_rule, .. } => element_rule.as_ref(),
+            other => other,
+        };
         conditional_semi_structured.push(compile_semi_structured_for_rule(
             &cond.column,
-            &cond.rule,
+            effective_rule,
             ent,
             keys,
         )?);
         conditional_regex_mask.push(compile_regex_mask_for_rule(
             &cond.column,
-            &cond.rule,
+            effective_rule,
             ent,
             keys,
         )?);
-        conditional_find_and_replace
-            .push(compile_find_and_replace_for_rule(&cond.column, &cond.rule)?);
+        conditional_find_and_replace.push(compile_find_and_replace_for_rule(
+            &cond.column,
+            effective_rule,
+        )?);
         conditional_custom_categorical.push(compile_custom_categorical_for_rule(
             table_name,
             &cond.column,
-            &cond.rule,
+            effective_rule,
         )?);
         let compiled_const = base_col
             .map(|c| {
-                compile_constant_for_rule(table_name, &cond.column, &c.source_type, &cond.rule)
+                let effective_src = match (&cond.rule, &c.source_type) {
+                    (ColumnRule::ArrayMap { .. }, LogicalType::List(inner)) => inner.as_ref(),
+                    (_, other) => other,
+                };
+                compile_constant_for_rule(table_name, &cond.column, effective_src, effective_rule)
             })
             .transpose()?
             .flatten();
         conditional_constant.push(compiled_const);
-        conditional_tokenize.push(compile_tokenize_for_rule(&cond.rule, ent, keys)?);
+        conditional_tokenize.push(compile_tokenize_for_rule(effective_rule, ent, keys)?);
         conditional_column_hmac.push(compile_column_rule_hmac(
             &cond.column,
-            &cond.rule,
+            effective_rule,
             ent,
             cond.consistency_key_column.as_deref(),
             keys,
         ));
         conditional_sequential_counters.push(compile_sequential_counter_for_rule(
             &cond.column,
-            &cond.rule,
+            effective_rule,
         )?);
         conditional_template.push(compile_template_for_rule(
             table_name,
             &cond.column,
-            &cond.rule,
+            effective_rule,
             output_col_indices,
         )?);
         conditional_algebraic.push(compile_algebraic_for_rule(
             table_name,
             &cond.column,
-            &cond.rule,
+            effective_rule,
             output_col_indices,
         )?);
         register_categorical_profiler(categorical_profilers, &cond.column, &cond.rule, ent);
@@ -4026,6 +4102,26 @@ fn compile_conditional_rules(
         conditional_template,
         conditional_algebraic,
     ))
+}
+
+/// Returns `true` when an inner `ArrayMap` error represents a per-element data error that may be
+/// handled by `on_element_error` (`Null` / `Keep` / `Redact`), as opposed to a fatal system,
+/// key-material, schema, or `ByteBudget` error that must always fail the batch.
+fn is_recoverable_array_element_error(err: &DeidError) -> bool {
+    matches!(
+        err,
+        DeidError::ParseError { .. }
+            | DeidError::RegexNoMatch { .. }
+            | DeidError::DateOverflow { .. }
+            | DeidError::IntegerOverflow { .. }
+            | DeidError::DivisionByZero { .. }
+            | DeidError::TraversalBudgetExceeded { .. }
+            | DeidError::UnsupportedType { .. }
+            | DeidError::Arrow {
+                context: "cast_column",
+                ..
+            }
+    )
 }
 
 fn cast_column(src_arr: &ArrayRef, target_type: &LogicalType) -> Result<ArrayRef> {

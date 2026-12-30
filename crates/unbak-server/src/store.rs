@@ -4694,6 +4694,17 @@ pub(crate) fn validate_policy_definition_with_lookup(
                     col.action.as_str()
                 )));
             }
+            if col.action == ColumnAction::ArrayMap
+                && col
+                    .key_name
+                    .as_deref()
+                    .is_some_and(|key| !key.trim().is_empty())
+            {
+                return Err(ServerError::Validation(format!(
+                    "column `{table_key}.{}` action `array_map` does not accept a top-level `key_name`; set `key_name` on `transform_params.element_rule` instead",
+                    col.column,
+                )));
+            }
 
             if let Some(params) = col.transform_params.as_ref() {
                 validate_transform_params(
@@ -6140,16 +6151,24 @@ pub fn validate_transform_params(
             )));
         }
         let elem_desc = format!("{target_desc} element_rule");
-        if elem
-            .key_name
-            .as_deref()
-            .is_some_and(|k| !k.trim().is_empty())
-            && !action_supports_key_name_with_params(elem.action, elem.transform_params.as_deref())
-        {
-            return Err(ServerError::Validation(format!(
-                "{elem_desc} action `{}` does not accept `key_name`",
-                elem.action.as_str()
-            )));
+        if let Some(raw_key) = elem.key_name.as_deref() {
+            let trimmed = raw_key.trim();
+            if !trimmed.is_empty() {
+                if trimmed.len() > MAX_TRANSFORM_PRESET_KEY_NAME_LEN {
+                    return Err(ServerError::Validation(format!(
+                        "{elem_desc} `key_name` exceeds maximum of {MAX_TRANSFORM_PRESET_KEY_NAME_LEN} bytes"
+                    )));
+                }
+                if !action_supports_key_name_with_params(
+                    elem.action,
+                    elem.transform_params.as_deref(),
+                ) {
+                    return Err(ServerError::Validation(format!(
+                        "{elem_desc} action `{}` does not accept `key_name`",
+                        elem.action.as_str()
+                    )));
+                }
+            }
         }
         if let Some(elem_params) = elem.transform_params.as_deref() {
             validate_transform_params(
@@ -14565,5 +14584,24 @@ mod tests {
             )
             .is_err()
         );
+
+        // Oversized elem.key_name must be rejected
+        let oversized_elem_key = TransformParams {
+            element_rule: Some(Box::new(ArrayElementRuleParam {
+                action: ColumnAction::Tokenize,
+                key_name: Some("k".repeat(MAX_TRANSFORM_PRESET_KEY_NAME_LEN + 1)),
+                transform_params: None,
+            })),
+            ..Default::default()
+        };
+        let err = validate_transform_params(
+            ColumnAction::ArrayMap,
+            &oversized_elem_key,
+            None,
+            None,
+            "column `public.patients.contact_tags`",
+        )
+        .expect_err("oversized elem.key_name must be rejected");
+        assert!(err.to_string().contains("exceeds maximum"));
     }
 }
