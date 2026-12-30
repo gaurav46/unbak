@@ -8,6 +8,7 @@ use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use arrow_array::{
@@ -28,10 +29,11 @@ use unbak_core::{
 };
 use unbak_server::models::{
     CatalogColumnDto, CatalogFkDto, CatalogTableDto, ClassificationLabel,
-    CompleteDiscoveryJobRequest, Connection, DiscoveryJob, LeasedDiscoveryJob,
-    MAX_DISCOVERY_TABLE_SAMPLES_BYTES, MAX_PREVIEW_ROWS, MAX_SAMPLE_CELL_BYTES,
-    MAX_TABLE_SAMPLE_BYTES, ReportedClassificationSuggestion, ReportedTableSampleRows,
-    bound_discovery_table_samples, estimated_sample_row_json_bytes,
+    CompleteDiscoveryJobRequest, Connection, DiscoveryJob, JsonColumnSchemaDto, LeasedDiscoveryJob,
+    MAX_DISCOVERY_JSON_SCHEMAS_BYTES, MAX_DISCOVERY_TABLE_SAMPLES_BYTES,
+    MAX_JSON_SCHEMA_COLUMN_BYTES, MAX_PREVIEW_ROWS, MAX_SAMPLE_CELL_BYTES, MAX_TABLE_SAMPLE_BYTES,
+    ReportedClassificationSuggestion, ReportedTableSampleRows, bound_discovery_table_samples,
+    bound_json_column_schema, estimated_sample_row_json_bytes,
     estimated_table_sample_header_json_bytes, truncate_utf8_bytes,
 };
 use uuid::Uuid;
@@ -145,7 +147,7 @@ pub async fn discover_and_classify_source_with_concurrency(
     let masker = SampleMasker::new();
 
     let requested_concurrency = max_table_concurrency.clamp(1, MAX_DISCOVERY_TABLE_CONCURRENCY);
-    let (suggestions, table_samples) = sample_and_classify_tables(
+    let (suggestions, table_samples, json_schemas) = sample_and_classify_tables(
         ctx,
         source,
         &catalog.tables,
@@ -166,6 +168,7 @@ pub async fn discover_and_classify_source_with_concurrency(
         tables,
         suggestions,
         table_samples,
+        json_schemas,
     })
 }
 
@@ -191,7 +194,69 @@ impl Drop for CancelOnDrop {
 type TableDiscoveryOutput = (
     Vec<ReportedClassificationSuggestion>,
     Option<ReportedTableSampleRows>,
+    Vec<JsonColumnSchemaDto>,
 );
+
+/// Incremental cross-table accumulator enforcing [`MAX_DISCOVERY_JSON_SCHEMAS_BYTES`] per table
+/// and accounting retained [`JsonColumnSchemaDto`] payloads in [`ByteBudget`].
+struct BoundedJsonSchemasAccumulator {
+    schemas: Vec<JsonColumnSchemaDto>,
+    used_bytes: usize,
+    max_total_bytes: usize,
+    permits: Vec<BudgetPermit>,
+}
+
+impl BoundedJsonSchemasAccumulator {
+    const fn new(max_total_bytes: usize) -> Self {
+        Self {
+            schemas: Vec::new(),
+            used_bytes: 2, // outer `[]`
+            max_total_bytes,
+            permits: Vec::new(),
+        }
+    }
+
+    const fn remaining_bytes(&self) -> usize {
+        self.max_total_bytes
+            .saturating_sub(self.used_bytes)
+            .saturating_sub(if self.schemas.is_empty() { 0 } else { 1 })
+    }
+
+    const fn is_full(&self) -> bool {
+        self.remaining_bytes() < 64
+    }
+
+    fn push_table_schemas(&mut self, table_schemas: Vec<JsonColumnSchemaDto>, budget: &ByteBudget) {
+        for schema in table_schemas {
+            let remaining = self.remaining_bytes();
+            if remaining < 64 {
+                break;
+            }
+            let cap = remaining.min(MAX_JSON_SCHEMA_COLUMN_BYTES);
+            let Some(bounded) = bound_json_column_schema(schema, cap) else {
+                continue;
+            };
+            let entry_bytes = serde_json::to_vec(&bounded).map_or(usize::MAX, |v| v.len());
+            let additional = entry_bytes.saturating_add(usize::from(!self.schemas.is_empty()));
+            if self.used_bytes.saturating_add(additional) > self.max_total_bytes {
+                continue;
+            }
+            match budget.try_acquire(entry_bytes.max(1)) {
+                Ok(Some(permit)) => {
+                    self.permits.push(permit);
+                    self.used_bytes = self.used_bytes.saturating_add(additional);
+                    self.schemas.push(bounded);
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+    }
+
+    fn into_schemas(self) -> Vec<JsonColumnSchemaDto> {
+        drop(self.permits);
+        self.schemas
+    }
+}
 
 async fn sample_and_classify_single_table(
     ctx: &Ctx,
@@ -199,6 +264,7 @@ async fn sample_and_classify_single_table(
     table: &TableMeta,
     classifier: &Arc<Classifier>,
     masker: &SampleMasker,
+    max_json_schema_bytes: usize,
 ) -> Result<(TableDiscoveryOutput, usize)> {
     if ctx.is_cancelled() {
         return Err(WorkerError::Core(unbak_core::Error::Cancelled));
@@ -215,6 +281,8 @@ async fn sample_and_classify_single_table(
         table.clone(),
         batches,
         permits,
+        ByteBudget::clone(ctx.budget()),
+        max_json_schema_bytes,
         ctx.cancel().clone(),
     )
     .await?;
@@ -269,13 +337,15 @@ async fn sample_and_classify_tables(
 ) -> Result<(
     Vec<ReportedClassificationSuggestion>,
     Vec<ReportedTableSampleRows>,
+    Vec<JsonColumnSchemaDto>,
 )> {
     if tables.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
     }
 
     let mut suggestions = Vec::new();
     let mut table_samples = Vec::new();
+    let mut json_schemas_acc = BoundedJsonSchemasAccumulator::new(MAX_DISCOVERY_JSON_SCHEMAS_BYTES);
     let mut next_idx = 0usize;
     let mut run_concurrency = 1usize;
 
@@ -286,12 +356,21 @@ async fn sample_and_classify_tables(
         while next_idx < tables.len() {
             let table = &tables[next_idx];
             let peak_before = ctx.budget().stats().peak_in_use;
-            let ((table_suggestions, maybe_rows), permit_bytes) =
-                sample_and_classify_single_table(ctx, source, table, classifier, masker).await?;
+            let ((table_suggestions, maybe_rows, table_json_schemas), permit_bytes) =
+                sample_and_classify_single_table(
+                    ctx,
+                    source,
+                    table,
+                    classifier,
+                    masker,
+                    json_schemas_acc.remaining_bytes(),
+                )
+                .await?;
             suggestions.extend(table_suggestions);
             if let Some(rows) = maybe_rows {
                 table_samples.push(rows);
             }
+            json_schemas_acc.push_table_schemas(table_json_schemas, ctx.budget());
             next_idx += 1;
 
             let peak_after = ctx.budget().stats().peak_in_use;
@@ -317,28 +396,48 @@ async fn sample_and_classify_tables(
     if next_idx >= tables.len() {
         let bounded_samples =
             bound_discovery_table_samples(table_samples, MAX_DISCOVERY_TABLE_SAMPLES_BYTES);
-        return Ok((suggestions, bounded_samples));
+        return Ok((
+            suggestions,
+            bounded_samples,
+            json_schemas_acc.into_schemas(),
+        ));
     }
 
     if run_concurrency <= 1 {
         for table in &tables[next_idx..] {
-            let ((table_suggestions, maybe_rows), _) =
-                sample_and_classify_single_table(ctx, source, table, classifier, masker).await?;
+            let ((table_suggestions, maybe_rows, table_json_schemas), _) =
+                sample_and_classify_single_table(
+                    ctx,
+                    source,
+                    table,
+                    classifier,
+                    masker,
+                    json_schemas_acc.remaining_bytes(),
+                )
+                .await?;
             suggestions.extend(table_suggestions);
             if let Some(rows) = maybe_rows {
                 table_samples.push(rows);
             }
+            json_schemas_acc.push_table_schemas(table_json_schemas, ctx.budget());
         }
         let bounded_samples =
             bound_discovery_table_samples(table_samples, MAX_DISCOVERY_TABLE_SAMPLES_BYTES);
-        return Ok((suggestions, bounded_samples));
+        return Ok((
+            suggestions,
+            bounded_samples,
+            json_schemas_acc.into_schemas(),
+        ));
     }
 
     let remaining = &tables[next_idx..];
     let child_ctx = ctx.child();
     let _cancel_guard = CancelOnDrop(child_ctx.cancel().clone());
+    let shared_remaining_json_bytes =
+        Arc::new(AtomicUsize::new(json_schemas_acc.remaining_bytes()));
 
     let mut ordered_results: Vec<Option<TableDiscoveryOutput>> = vec![None; remaining.len()];
+    let mut next_flush_idx = 0usize;
     let mut in_flight = FuturesUnordered::new();
     let mut cursor = 0usize;
     let mut first_err: Option<WorkerError> = None;
@@ -352,12 +451,19 @@ async fn sample_and_classify_tables(
             let rel_idx = cursor;
             let table = &remaining[rel_idx];
             let task_ctx = &child_ctx;
+            let task_json_budget = shared_remaining_json_bytes.load(Ordering::Relaxed);
             cursor += 1;
             in_flight.push(async move {
-                let res =
-                    sample_and_classify_single_table(task_ctx, source, table, classifier, masker)
-                        .await
-                        .map(|(out, _)| out);
+                let res = sample_and_classify_single_table(
+                    task_ctx,
+                    source,
+                    table,
+                    classifier,
+                    masker,
+                    task_json_budget,
+                )
+                .await
+                .map(|(out, _)| out);
                 (rel_idx, res)
             });
         }
@@ -367,9 +473,30 @@ async fn sample_and_classify_tables(
         };
 
         match res {
-            Ok(table_out) => {
+            Ok(mut table_out) => {
                 if first_err.is_none() {
+                    if json_schemas_acc.is_full() {
+                        table_out.2.clear();
+                    }
                     ordered_results[rel_idx] = Some(table_out);
+                    // Flush completed tables in deterministic order immediately so cross-table
+                    // JSON schema payloads are bounded incrementally rather than buffered across
+                    // the entire database.
+                    while next_flush_idx < ordered_results.len() {
+                        let Some((table_suggestions, maybe_rows, table_json_schemas)) =
+                            ordered_results[next_flush_idx].take()
+                        else {
+                            break;
+                        };
+                        suggestions.extend(table_suggestions);
+                        if let Some(rows) = maybe_rows {
+                            table_samples.push(rows);
+                        }
+                        json_schemas_acc.push_table_schemas(table_json_schemas, ctx.budget());
+                        shared_remaining_json_bytes
+                            .store(json_schemas_acc.remaining_bytes(), Ordering::Relaxed);
+                        next_flush_idx += 1;
+                    }
                 }
             }
             Err(err) => {
@@ -399,16 +526,22 @@ async fn sample_and_classify_tables(
         return Err(WorkerError::Core(unbak_core::Error::Cancelled));
     }
 
-    for (table_suggestions, maybe_rows) in ordered_results.into_iter().flatten() {
+    for (table_suggestions, maybe_rows, table_json_schemas) in ordered_results.into_iter().flatten()
+    {
         suggestions.extend(table_suggestions);
         if let Some(rows) = maybe_rows {
             table_samples.push(rows);
         }
+        json_schemas_acc.push_table_schemas(table_json_schemas, ctx.budget());
     }
 
     let bounded_samples =
         bound_discovery_table_samples(table_samples, MAX_DISCOVERY_TABLE_SAMPLES_BYTES);
-    Ok((suggestions, bounded_samples))
+    Ok((
+        suggestions,
+        bounded_samples,
+        json_schemas_acc.into_schemas(),
+    ))
 }
 
 async fn resolve_classifier(custom_rule_packs: &[RulePack]) -> Result<Arc<Classifier>> {
@@ -450,19 +583,30 @@ async fn resolve_classifier(custom_rule_packs: &[RulePack]) -> Result<Arc<Classi
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 async fn classify_and_mask_table_blocking(
     classifier: Arc<Classifier>,
     masker: SampleMasker,
     table: TableMeta,
     batches: Vec<RecordBatch>,
     permits: Vec<BudgetPermit>,
+    budget: ByteBudget,
+    max_json_schema_bytes: usize,
     cancel: CancellationToken,
 ) -> Result<TableDiscoveryOutput> {
     tokio::task::spawn_blocking(move || {
         // Keep ByteBudget permits attached to the blocking task so they cannot be released early
         // if the caller future is dropped before `batches` are freed.
         let _permits = permits;
-        classify_and_mask_table(&classifier, &masker, table, batches, &cancel)
+        classify_and_mask_table(
+            &classifier,
+            &masker,
+            table,
+            batches,
+            &budget,
+            max_json_schema_bytes,
+            &cancel,
+        )
     })
     .await
     .map_err(|err| WorkerError::TaskJoin(err.to_string()))?
@@ -473,6 +617,8 @@ fn classify_and_mask_table(
     masker: &SampleMasker,
     table: TableMeta,
     batches: Vec<RecordBatch>,
+    budget: &ByteBudget,
+    max_json_schema_bytes: usize,
     cancel: &CancellationToken,
 ) -> Result<TableDiscoveryOutput> {
     if cancel.is_cancelled() {
@@ -545,9 +691,18 @@ fn classify_and_mask_table(
 
     let table_sample_rows =
         capture_masked_table_rows(&table_ref, &col_names, &batches, &best_label_by_col, masker);
+    let json_schemas = crate::json_schema::extract_table_json_schemas(
+        &table_ref,
+        &table.columns,
+        &batches,
+        &best_label_by_col,
+        masker,
+        budget,
+        max_json_schema_bytes,
+    );
 
     drop(batches);
-    Ok((reported, table_sample_rows))
+    Ok((reported, table_sample_rows, json_schemas))
 }
 
 fn capture_masked_table_rows(
@@ -936,6 +1091,9 @@ pub fn sanitize_discovery_error(err: &WorkerError) -> String {
             format!("control-plane {context} lease lost (HTTP {status}): {detail}")
         }
         WorkerError::TaskJoin(_) => "discovery worker task failed unexpectedly".to_owned(),
+        WorkerError::DeadLetterThresholdExceeded(_) => {
+            "dead-letter rejection threshold exceeded".to_owned()
+        }
         WorkerError::Core(core_err)
         | WorkerError::Stage {
             source: core_err, ..
@@ -1482,11 +1640,14 @@ mod tests {
             })
             .collect();
 
-        let (actual, sample_rows) = classify_and_mask_table(
+        let test_budget = ByteBudget::new(8 * 1024 * 1024).expect("test budget");
+        let (actual, sample_rows, _json_schemas) = classify_and_mask_table(
             &classifier,
             &masker,
             table.clone(),
             vec![batch.clone()],
+            &test_budget,
+            MAX_DISCOVERY_JSON_SCHEMAS_BYTES,
             &CancellationToken::new(),
         )
         .expect("classify_and_mask_table");
@@ -1512,8 +1673,16 @@ mod tests {
         // Pre-cancelled token must abort immediately with Error::Cancelled.
         let cancelled = CancellationToken::new();
         cancelled.cancel();
-        let err = classify_and_mask_table(&classifier, &masker, table, vec![batch], &cancelled)
-            .expect_err("cancelled token must abort");
+        let err = classify_and_mask_table(
+            &classifier,
+            &masker,
+            table,
+            vec![batch],
+            &test_budget,
+            MAX_DISCOVERY_JSON_SCHEMAS_BYTES,
+            &cancelled,
+        )
+        .expect_err("cancelled token must abort");
         assert!(matches!(
             err,
             WorkerError::Core(unbak_core::Error::Cancelled)
@@ -1808,6 +1977,7 @@ mod tests {
             created_at: jiff::Timestamp::now(),
             latest_snapshot_id: None,
             is_sample: false,
+            worker_zone: None,
         };
         let ctx = Ctx::new(
             RunId::new("wide-budget-test"),
@@ -1948,6 +2118,7 @@ mod tests {
                 created_at: now,
                 started_at: Some(now),
                 finished_at: None,
+                worker_zone: None,
             })
         }
 
@@ -1979,6 +2150,7 @@ mod tests {
                     created_at: now,
                     started_at: Some(now),
                     finished_at: Some(now),
+                    worker_zone: None,
                 },
                 snapshot: unbak_server::models::SourceSnapshot {
                     id: snap_id,
@@ -2019,6 +2191,7 @@ mod tests {
                 created_at: now,
                 started_at: Some(now),
                 finished_at: Some(now),
+                worker_zone: None,
             })
         }
     }
@@ -2042,6 +2215,7 @@ mod tests {
                 created_at: now,
                 started_at: Some(now),
                 finished_at: None,
+                worker_zone: None,
             },
             connection: Connection {
                 id: conn_id,
@@ -2054,6 +2228,7 @@ mod tests {
                 created_at: now,
                 latest_snapshot_id: None,
                 is_sample: false,
+                worker_zone: None,
             },
             custom_rule_packs: Vec::new(),
         }
@@ -2068,6 +2243,7 @@ mod tests {
             tables: Vec::new(),
             suggestions: Vec::new(),
             table_samples: Vec::new(),
+            json_schemas: Vec::new(),
         }
     }
 

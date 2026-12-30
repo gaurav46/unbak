@@ -230,6 +230,7 @@ fn main() {
             created_at: jiff::Timestamp::now(),
             latest_snapshot_id: None,
             is_sample: false,
+            worker_zone: None,
         };
 
         // Warm up the lazily initialized built-in classifier OnceCell before timing.

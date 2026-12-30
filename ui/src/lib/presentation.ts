@@ -54,6 +54,7 @@ const COLUMN_ACTION_LABELS: Record<ColumnAction, string> = {
   continuous: 'Continuous',
   event_timestamps: 'Event Timestamps',
   geo: 'Geo',
+  array_map: 'Array Map',
 };
 
 const TABLE_MODE_LABELS: Record<TableMode, string> = {

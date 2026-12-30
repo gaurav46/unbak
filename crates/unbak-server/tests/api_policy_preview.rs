@@ -840,6 +840,7 @@ async fn store_load_policy_preview_context_enforces_rbac_and_deterministic_sugge
                 preset_id: None,
                 comment: None,
                 fk_override: false,
+                locked_for_children: false,
             }],
             rows: Vec::new(),
         },

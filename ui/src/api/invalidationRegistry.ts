@@ -62,6 +62,7 @@ export const RESOURCE_INVALIDATION_REGISTRY = {
   ],
   policy_mutated: [
     ...POLICY_LISTS_AND_QUEUE,
+    op(['policy-inheritance']),
     op(['pipelines']),
     op(['governance', 'readiness'], true),
     op(['transform-presets', 'usage']),

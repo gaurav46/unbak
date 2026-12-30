@@ -71,6 +71,7 @@ async fn seed_workspace(dense: bool) -> (Arc<InMemoryStore>, AuthUser, Vec<Uuid>
                 config: json!({}),
                 secret_id: None,
                 ssh_tunnel_secret_id: None,
+                worker_zone: None,
             },
         )
         .await
@@ -85,6 +86,7 @@ async fn seed_workspace(dense: bool) -> (Arc<InMemoryStore>, AuthUser, Vec<Uuid>
                 secret_id: None,
                 ssh_tunnel_secret_id: None,
                 object_store_url: Some("s3://bucket/preset-usage-bench".to_owned()),
+                worker_zone: None,
             },
         )
         .await
@@ -170,6 +172,7 @@ async fn seed_workspace(dense: bool) -> (Arc<InMemoryStore>, AuthUser, Vec<Uuid>
                     preset_id: attach_preset.then_some(assigned_preset),
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 });
             }
 
@@ -219,6 +222,7 @@ async fn seed_workspace(dense: bool) -> (Arc<InMemoryStore>, AuthUser, Vec<Uuid>
                         subsetting: None,
                         virtual_foreign_keys: Vec::new(),
                     },
+                    override_patch: None,
                 },
             )
             .await

@@ -7,11 +7,13 @@ import {
 } from '../../components/PipelineTagControls';
 import type { OnlineWorkerMemorySummary } from '../../lib/workerMemory';
 import {
+  useConnections,
   useCreatePipeline,
   usePipelines,
   usePolicies,
   usePolicyVersionSummaries,
   useSinks,
+  useSystemWorkers,
 } from '../../api/hooks';
 import type { DriftPolicy, Pipeline } from '../../api/types';
 import type { ScreenId } from '../../components/AppShell';
@@ -25,6 +27,10 @@ import {
   focusFieldById,
 } from '../../components/FormControls';
 import { LazyInlineSection } from '../../components/LazyInlineSection';
+import {
+  PipelineZoneMismatchWarning,
+  WorkerZoneSelector,
+} from '../../components/WorkerZoneSelector';
 import { LiveStatusRegion } from '../../components/LiveStatusRegion';
 import {
   draftsToPostJobScriptInputs,
@@ -98,8 +104,12 @@ export function CreatePipelineForm({
   const canManageUsers = hasPermission('users:manage');
   const policiesQuery = usePolicies();
   const policies = policiesQuery.data ?? [];
+  const connectionsQuery = useConnections();
+  const connections = connectionsQuery.data ?? [];
   const sinksQuery = useSinks();
   const sinks = sinksQuery.data ?? [];
+  const workersQuery = useSystemWorkers();
+  const workers = workersQuery.data ?? [];
   const pipelinesQuery = usePipelines();
   const allPipelines = pipelinesQuery.data ?? EMPTY_PIPELINES;
   const create = useCreatePipeline();
@@ -137,6 +147,7 @@ export function CreatePipelineForm({
   const [preRunFreshnessLimitSecs, setPreRunFreshnessLimitSecs] = useState<number>(
     DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS,
   );
+  const [workerZone, setWorkerZone] = useState<string | null>(null);
   const [executionLimits, setExecutionLimits] = useState<ExecutionLimitsDraft>(() =>
     createExecutionLimitsDraft(null),
   );
@@ -170,6 +181,7 @@ export function CreatePipelineForm({
   const missingPolicies = !policiesQuery.isLoading && !policiesQuery.error && policies.length === 0;
   const policy = policies.find((p) => p.id === policyId) ?? policies[0];
   const expectedSinkId = policy?.sink_id ?? null;
+  const selectedConnection = connections.find((c) => c.id === policy?.connection_id) ?? null;
   const selectedSink = sinks.find((s) => s.id === expectedSinkId) ?? null;
   const defaultDriftPolicy: DriftPolicy =
     policy?.environment === 'lower-env' ? 'block_breaking' : 'warn';
@@ -357,6 +369,7 @@ export function CreatePipelineForm({
           include_destination_metadata_columns: includeMetadataColumns,
           post_job_scripts: draftsToPostJobScriptInputs(postJobScripts),
           ...(tagIds.length > 0 ? { tag_ids: tagIds } : {}),
+          ...(workerZone ? { worker_zone: workerZone } : {}),
         },
         {
           onSuccess: onDone,
@@ -555,6 +568,30 @@ export function CreatePipelineForm({
           limitSecs={preRunFreshnessLimitSecs}
           onEnabledChange={setPreRunFreshnessEnabledOverride}
           onLimitSecsChange={setPreRunFreshnessLimitSecs}
+        />
+      </div>
+      <div className="sm:col-span-2 space-y-2">
+        <WorkerZoneSelector
+          id="create-pipeline-worker-zone"
+          testIdPrefix="create-pipeline-worker-zone"
+          value={workerZone}
+          onChange={(nextZone) => {
+            setWorkerZone(nextZone);
+            setError(null);
+          }}
+          workers={workers}
+          workersLoaded={workersQuery.isSuccess}
+          knownZones={[selectedConnection?.worker_zone, selectedSink?.worker_zone]}
+          disabled={create.isPending}
+          hint="Routes pipeline runs and partition work strictly to workers in this zone."
+        />
+        <PipelineZoneMismatchWarning
+          pipelineZone={workerZone}
+          sourceConnectionName={selectedConnection?.name}
+          sourceConnectionZone={selectedConnection?.worker_zone}
+          targetSinkName={selectedSink?.name}
+          targetSinkZone={selectedSink?.worker_zone}
+          testIdPrefix="create-pipeline-worker-zone"
         />
       </div>
       <div className="sm:col-span-2">

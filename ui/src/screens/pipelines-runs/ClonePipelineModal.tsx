@@ -16,6 +16,7 @@ import {
 import type { DriftPolicy, Pipeline, TargetMode } from '../../api/types';
 import {
   ActionButton,
+  Checkbox,
   FormErrorSummary,
   FormField,
   OutlinedButton,
@@ -114,6 +115,7 @@ export function ClonePipelineModal({
   const [includeMetadataColumns, setIncludeMetadataColumns] = useState(() =>
     Boolean(source?.include_destination_metadata_columns),
   );
+  const [linkToParent, setLinkToParent] = useState(false);
   const { tagIds, setTagIds, removedDeletedTagCount, dismissRemovedDeletedTagNotice } =
     useReconciledPipelineTagIds({
       initialTagIds: (source?.tags ?? []).map((t) => t.id),
@@ -233,6 +235,7 @@ export function ClonePipelineModal({
           destination_table_prefix: namingDraft.tablePrefix.trim() || null,
           include_destination_metadata_columns: includeMetadataColumns,
           tag_ids: tagIds,
+          link_to_parent: linkToParent,
         },
       },
       {
@@ -427,6 +430,24 @@ export function ClonePipelineModal({
             )}
           </Select>
         </label>
+
+        <div className="sm:col-span-2 flex items-start gap-2 rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs text-slate-700">
+          <Checkbox
+            id="clone-pipeline-link-parent"
+            checked={linkToParent}
+            onChange={(e) => setLinkToParent(e.target.checked)}
+            className="mt-0.5"
+          />
+          <label htmlFor="clone-pipeline-link-parent" className="cursor-pointer">
+            <span className="block font-medium text-slate-800">
+              Link to parent pipeline ({source.name})
+            </span>
+            <span className="block text-[11px] text-slate-600">
+              Track lineage to this parent pipeline and surface alerts when its parent policy has a
+              newer approved version.
+            </span>
+          </label>
+        </div>
 
         <ReadOnlyTargetModeField targetMode={effectiveTargetMode} />
 

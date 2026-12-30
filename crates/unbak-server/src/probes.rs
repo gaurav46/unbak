@@ -1973,6 +1973,7 @@ mod tests {
             }),
             secret_id: None,
             ssh_tunnel_secret_id: None,
+            worker_zone: None,
         };
         let pg_pre =
             preflight_connection_probe_for_user(&store, &pg_req, ProbePolicy::strict(), false)
@@ -1993,6 +1994,7 @@ mod tests {
             config: json!({ "uri": "s3://synthetic-backups/sample.bak" }),
             secret_id: None,
             ssh_tunnel_secret_id: None,
+            worker_zone: None,
         };
         let cloud_pre =
             preflight_connection_probe_for_user(&store, &cloud_req, ProbePolicy::strict(), false)
@@ -2013,6 +2015,7 @@ mod tests {
             config: json!({ "uri": "sample.bak" }),
             secret_id: None,
             ssh_tunnel_secret_id: None,
+            worker_zone: None,
         };
         let local_pre =
             preflight_connection_probe_for_user(&store, &local_req, ProbePolicy::strict(), false)
@@ -2071,6 +2074,7 @@ mod tests {
             created_at: Timestamp::now(),
             started_at: Some(Timestamp::now()),
             finished_at: None,
+            worker_zone: None,
         };
 
         let resp = partial_leased_timeout_response_for_target(
@@ -2457,6 +2461,7 @@ mod tests {
             }),
             secret_id: None,
             ssh_tunnel_secret_id: None,
+            worker_zone: None,
         };
 
         let outcome =
@@ -2492,6 +2497,7 @@ mod tests {
             }),
             secret_id: None,
             ssh_tunnel_secret_id: None,
+            worker_zone: None,
         };
         let sink_outcome =
             preflight_sink_probe_for_user(&store, &sink_req, ProbePolicy::strict(), false).await;
@@ -2516,6 +2522,7 @@ mod tests {
             }),
             secret_id: None,
             ssh_tunnel_secret_id: None,
+            worker_zone: None,
         };
         let conn_outcome =
             preflight_connection_probe_for_user(&store, &conn_req, ProbePolicy::strict(), false)
@@ -2547,6 +2554,7 @@ mod tests {
             }),
             secret_id: None,
             ssh_tunnel_secret_id: None,
+            worker_zone: None,
         };
         let res = preflight_connection_probe_for_user(
             &store,
@@ -2573,6 +2581,7 @@ mod tests {
             }),
             secret_id: None,
             ssh_tunnel_secret_id: None,
+            worker_zone: None,
         };
         let res = preflight_connection_probe_for_user(
             &store,
@@ -2593,6 +2602,7 @@ mod tests {
             }),
             secret_id: None,
             ssh_tunnel_secret_id: None,
+            worker_zone: None,
         };
         let res =
             preflight_connection_probe_for_user(&store, &conn_alias, ProbePolicy::strict(), false)
@@ -2616,6 +2626,7 @@ mod tests {
             }),
             secret_id: None,
             ssh_tunnel_secret_id: None,
+            worker_zone: None,
         };
         let res = preflight_sink_probe_for_user(
             &store,
@@ -2640,6 +2651,7 @@ mod tests {
             }),
             secret_id: None,
             ssh_tunnel_secret_id: None,
+            worker_zone: None,
         };
         let res = preflight_sink_probe_for_user(
             &store,
@@ -2671,6 +2683,7 @@ mod tests {
             }),
             secret_id: None,
             ssh_tunnel_secret_id: None,
+            worker_zone: None,
         };
         let mssql_res =
             preflight_connection_probe_for_user(&store, &mssql_req, ProbePolicy::strict(), false)
@@ -2700,6 +2713,7 @@ mod tests {
             }),
             secret_id: None,
             ssh_tunnel_secret_id: None,
+            worker_zone: None,
         };
         let iceberg_cat_res =
             preflight_sink_probe_for_user(&store, &iceberg_cat_req, ProbePolicy::strict(), false)
@@ -2729,6 +2743,7 @@ mod tests {
             }),
             secret_id: None,
             ssh_tunnel_secret_id: None,
+            worker_zone: None,
         };
         let iceberg_ep_res =
             preflight_sink_probe_for_user(&store, &iceberg_ep_req, ProbePolicy::strict(), false)
@@ -2816,6 +2831,7 @@ mod tests {
             }),
             secret_id: Some(wrong_purpose_secret.id),
             ssh_tunnel_secret_id: Some(ssh_secret.id),
+            worker_zone: None,
         };
         let ok_res =
             preflight_connection_probe_for_user(&store, &ok_req, ProbePolicy::strict(), true).await;
@@ -2841,6 +2857,7 @@ mod tests {
             }),
             secret_id: Some(wrong_purpose_secret.id),
             ssh_tunnel_secret_id: Some(ssh_secret.id),
+            worker_zone: None,
         };
         let blocked_bastion_res = preflight_connection_probe_for_user(
             &store,
@@ -2875,6 +2892,7 @@ mod tests {
             }),
             secret_id: None,
             ssh_tunnel_secret_id: Some(ssh_secret.id),
+            worker_zone: None,
         };
         let metadata_res =
             preflight_sink_probe_for_user(&store, &metadata_req, ProbePolicy::strict(), true).await;
@@ -2905,6 +2923,7 @@ mod tests {
             }),
             secret_id: None,
             ssh_tunnel_secret_id: Some(ssh_secret.id),
+            worker_zone: None,
         };
         let plaintext_res = preflight_connection_probe_for_user(
             &store,
@@ -3144,6 +3163,7 @@ mod tests {
                 }),
                 secret_id: None,
                 ssh_tunnel_secret_id: Some(ssh_secret.id),
+                worker_zone: None,
             };
             let pg_res =
                 preflight_connection_probe_for_user(&store, &pg_req, ProbePolicy::strict(), true)
@@ -3177,6 +3197,7 @@ mod tests {
                 }),
                 secret_id: None,
                 ssh_tunnel_secret_id: Some(ssh_secret.id),
+                worker_zone: None,
             };
             let ch_res =
                 preflight_sink_probe_for_user(&store, &ch_req, ProbePolicy::strict(), true).await;
@@ -3211,6 +3232,7 @@ mod tests {
             }),
             secret_id: None,
             ssh_tunnel_secret_id: Some(ssh_secret.id),
+            worker_zone: None,
         };
         let ch_ok_res =
             preflight_sink_probe_for_user(&store, &ch_ok_req, ProbePolicy::strict(), true).await;

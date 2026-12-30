@@ -1431,8 +1431,25 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Atomically clone a policy and optionally copy rules as draft v1 (policies:author) */
+        /** Atomically clone a policy and optionally copy rules as draft v1 or link as a child policy (policies:author) */
         post: operations["clonePolicy"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/policies/{id}/detach": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Detach a linked child policy into a standalone policy while retaining its resolved definition and version history (policies:author) */
+        post: operations["detachPolicy"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1448,6 +1465,23 @@ export interface paths {
         };
         /** Export policy and version metadata for backup or environment promotion */
         get: operations["exportPolicy"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/policies/{id}/inheritance": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get parent-child inheritance status, column origins, and pending parent updates for a policy */
+        get: operations["getPolicyInheritance"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1518,6 +1552,23 @@ export interface paths {
         put?: never;
         /** Compute stateless server-side subset row and byte volume estimates for a policy draft or version (catalog:read) */
         post: operations["estimatePolicySubset"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/policies/{id}/sync-parent": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Sync a linked child policy with a newer approved parent version by staging a new child draft version (policies:author) */
+        post: operations["syncPolicyWithParent"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2777,6 +2828,11 @@ export interface components {
             /** Format: uuid */
             policy_version_id: string;
         };
+        ArrayElementRuleParam: {
+            action: components["schemas"]["ColumnAction"];
+            key_name?: string | null;
+            transform_params?: components["schemas"]["TransformParams"] | null;
+        };
         AuditEntry: {
             action: string;
             /** Format: uuid */
@@ -2859,6 +2915,7 @@ export interface components {
             referenced_table: string;
         };
         CatalogResponse: {
+            json_schemas?: components["schemas"]["JsonColumnSchemaDto"][];
             snapshot: components["schemas"]["SourceSnapshot"];
             tables: components["schemas"]["CatalogTableDto"][];
         };
@@ -2977,11 +3034,13 @@ export interface components {
         ClonePipelineRequest: {
             /** Format: uuid */
             connection_id?: string;
+            dead_letter_policy?: components["schemas"]["DeadLetterPolicy"] | null;
             destination_namespace_format?: string | null;
             destination_namespace_mode?: components["schemas"]["DestinationNamespaceMode"];
             destination_table_prefix?: string | null;
             drift_policy?: components["schemas"]["DriftPolicy"];
             include_destination_metadata_columns?: boolean;
+            link_to_parent?: boolean;
             name: string;
             /** Format: uuid */
             policy_id?: string;
@@ -3001,6 +3060,7 @@ export interface components {
             copy_rules?: boolean;
             description?: string | null;
             environment?: components["schemas"]["PolicyEnvironment"] | null;
+            inheritance_mode?: components["schemas"]["PolicyInheritanceMode"];
             name: string;
             /** Format: uuid */
             sink_id?: string | null;
@@ -3008,7 +3068,7 @@ export interface components {
             target_mode?: components["schemas"]["TargetMode"] | null;
         };
         /** @enum {string} */
-        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask" | "html_mask" | "csv_mask" | "character_scramble" | "regex_mask" | "find_and_replace" | "noise" | "constant" | "categorical" | "custom_categorical" | "sequential_integer" | "random_number" | "random_boolean" | "random_timestamp" | "template" | "algebraic" | "cross_table_sum" | "continuous" | "event_timestamps" | "geo";
+        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask" | "html_mask" | "csv_mask" | "character_scramble" | "regex_mask" | "find_and_replace" | "noise" | "constant" | "categorical" | "custom_categorical" | "sequential_integer" | "random_number" | "random_boolean" | "random_timestamp" | "template" | "algebraic" | "cross_table_sum" | "continuous" | "event_timestamps" | "geo" | "array_map";
         ColumnFkInheritanceDto: {
             conflict_reason?: string | null;
             constraint_name: string;
@@ -3077,6 +3137,7 @@ export interface components {
         CompleteDiscoveryJobRequest: {
             backup_lsn?: string | null;
             database_name?: string | null;
+            json_schemas?: components["schemas"]["JsonColumnSchemaDto"][];
             snapshot_key: string;
             suggestions?: components["schemas"]["ReportedClassificationSuggestion"][];
             table_samples?: components["schemas"]["ReportedTableSampleRows"][];
@@ -3111,6 +3172,7 @@ export interface components {
             column_summary: components["schemas"]["ComplianceColumnSummary"][];
             /** Format: date-time */
             created_at: string;
+            dead_letter_artifacts?: components["schemas"]["DeadLetterArtifact"][];
             fuzzy_pages_measured: number;
             /** Format: uuid */
             id: string;
@@ -3120,12 +3182,16 @@ export interface components {
             leak_scan_passed: boolean;
             /** Format: uuid */
             policy_version_id: string;
+            rejection_reasons?: {
+                [key: string]: number;
+            };
             report_hash: string;
             row_rule_hits: {
                 [key: string]: number;
             };
             rows_in: number;
             rows_out: number;
+            rows_rejected?: number;
             /** Format: uuid */
             run_id: string;
             snapshot_hash: string;
@@ -3157,6 +3223,7 @@ export interface components {
             secret_id?: string | null;
             /** Format: uuid */
             ssh_tunnel_secret_id?: string | null;
+            worker_zone?: string | null;
         };
         ConnectionOverview: {
             connection: components["schemas"]["Connection"];
@@ -3216,6 +3283,7 @@ export interface components {
             secret_id?: string | null;
             /** Format: uuid */
             ssh_tunnel_secret_id?: string | null;
+            worker_zone?: string | null;
         };
         CreateNotificationChannelRequest: {
             custom_headers?: components["schemas"]["WebhookCustomHeader"][];
@@ -3242,6 +3310,7 @@ export interface components {
         CreatePipelineRequest: {
             /** Format: uuid */
             connection_id: string;
+            dead_letter_policy?: components["schemas"]["DeadLetterPolicy"] | null;
             destination_namespace_format?: string | null;
             destination_namespace_mode?: components["schemas"]["DestinationNamespaceMode"];
             destination_table_prefix?: string | null;
@@ -3269,6 +3338,8 @@ export interface components {
             sink_id: string;
             tag_ids?: string[];
             target_mode: components["schemas"]["TargetMode"];
+            /** @description Optional normalized worker zone tag restricting execution to workers serving this exact zone; null targets unzoned default workers. */
+            worker_zone?: string | null;
         };
         CreatePipelineTagRequest: {
             color: components["schemas"]["PipelineTagColor"];
@@ -3286,6 +3357,7 @@ export interface components {
         };
         CreatePolicyVersionRequest: {
             definition: components["schemas"]["PolicyDefinition"];
+            override_patch?: components["schemas"]["PolicyOverridePatch"] | null;
         };
         CreateRoleRequest: {
             description?: string;
@@ -3312,6 +3384,7 @@ export interface components {
             secret_id?: string | null;
             /** Format: uuid */
             ssh_tunnel_secret_id?: string | null;
+            worker_zone?: string | null;
         };
         CreateTransformPresetRequest: {
             action: components["schemas"]["ColumnAction"];
@@ -3360,6 +3433,23 @@ export interface components {
         CustomCategoryValue: {
             value: string;
             weight?: number | null;
+        };
+        DeadLetterArtifact: {
+            byte_size: number;
+            key_id?: string | null;
+            key_version?: number | null;
+            row_count: number;
+            uri: string;
+        };
+        /** @enum {string} */
+        DeadLetterMode: "fail_partition" | "quarantine_continue";
+        DeadLetterPolicy: {
+            allowed_columns?: string[];
+            encryption_key_id?: string | null;
+            encryption_key_version?: number | null;
+            max_rejected_rows_per_partition?: number | null;
+            mode: components["schemas"]["DeadLetterMode"];
+            uri_prefix?: string | null;
         };
         DeleteClassificationRulePackResponse: {
             deleted: boolean;
@@ -3445,6 +3535,7 @@ export interface components {
             suggestions_registered: number;
             tables_discovered: number;
             trigger_source: components["schemas"]["DiscoveryJobTrigger"];
+            worker_zone?: string | null;
         };
         /** @enum {string} */
         DiscoveryJobStatus: "pending" | "leased" | "completed" | "failed" | "cancelled";
@@ -3525,12 +3616,17 @@ export interface components {
             worker_id: string;
         };
         FailPartitionRequest: {
+            dead_letter_artifacts?: components["schemas"]["DeadLetterArtifact"][];
             error_category?: string | null;
             error_detail: string;
             error_kind: string;
             failure_origin?: string | null;
             log_entries?: components["schemas"]["PushPartitionLogItem"][];
+            rejection_reasons?: {
+                [key: string]: number;
+            };
             retryable: boolean;
+            rows_rejected?: number;
             worker_id: string;
         };
         FailProbeJobRequest: {
@@ -3632,6 +3728,29 @@ export interface components {
         InvitationDeliveryStatus: "email_sent" | "manual_link" | "email_failed";
         /** @enum {string} */
         InvitationStatus: "pending" | "redeemed" | "revoked" | "expired";
+        JsonColumnSchemaDto: {
+            column_name: string;
+            nodes: components["schemas"]["JsonSchemaNodeDto"][];
+            parse_error_rows: number;
+            sample_documents?: unknown[];
+            sampled_rows: number;
+            table_ref: string;
+            truncated: boolean;
+        };
+        JsonSchemaNodeDto: {
+            depth: number;
+            frequency: number;
+            is_leaf: boolean;
+            key: string;
+            masked_samples?: string[];
+            parent_path?: string | null;
+            path: string;
+            present_count: number;
+            sensitivity_hint?: string | null;
+            value_types: components["schemas"]["JsonValueKind"][];
+        };
+        /** @enum {string} */
+        JsonValueKind: "object" | "array" | "string" | "number" | "boolean" | "null";
         KeyMetadataResponse: {
             active_kek_id: string;
             external_backends: components["schemas"]["ExternalBackendHealth"][];
@@ -3639,6 +3758,7 @@ export interface components {
         LeaseDiscoveryJobRequest: {
             lease_ttl_secs?: number | null;
             worker_id: string;
+            zone?: string | null;
         };
         LeaseDiscoveryJobResponse: {
             lease: components["schemas"]["LeasedDiscoveryJob"] | null;
@@ -3650,6 +3770,7 @@ export interface components {
             /** Format: uuid */
             run_id?: string | null;
             worker_id: string;
+            zone?: string | null;
         };
         LeasePartitionResponse: {
             partition: components["schemas"]["RunPartition"] | null;
@@ -3657,6 +3778,7 @@ export interface components {
         LeaseProbeJobRequest: {
             lease_ttl_secs?: number | null;
             worker_id: string;
+            zone?: string | null;
         };
         LeaseProbeJobResponse: {
             lease?: components["schemas"]["LeasedProbeJob"] | null;
@@ -3668,6 +3790,7 @@ export interface components {
             /** Format: uuid */
             run_id?: string | null;
             worker_id: string;
+            zone?: string | null;
         };
         LeasedDiscoveryJob: {
             connection: components["schemas"]["Connection"];
@@ -3853,9 +3976,14 @@ export interface components {
         PartitionWriteManifest: {
             artifact_ids: string[];
             bytes_written: number;
+            dead_letter_artifacts?: components["schemas"]["DeadLetterArtifact"][];
             partition_id: string;
+            rejection_reasons?: {
+                [key: string]: number;
+            };
             rows_in: number;
             rows_out: number;
+            rows_rejected?: number;
         };
         PasswordResetStatusResponse: {
             smtp_configured: boolean;
@@ -3893,6 +4021,7 @@ export interface components {
             created_at: string;
             /** Format: uuid */
             created_by: string;
+            dead_letter_policy?: components["schemas"]["DeadLetterPolicy"] | null;
             destination_namespace_format?: string | null;
             destination_namespace_mode: components["schemas"]["DestinationNamespaceMode"];
             destination_table_prefix?: string | null;
@@ -3915,6 +4044,9 @@ export interface components {
             name: string;
             /** Format: date-time */
             next_run_at?: string | null;
+            /** Format: uuid */
+            parent_pipeline_id?: string | null;
+            parent_policy_update_available?: boolean | null;
             partition_timeout_secs?: number | null;
             /** Format: uuid */
             pending_freshness_discovery_job_id?: string | null;
@@ -3941,6 +4073,8 @@ export interface components {
             sink_id: string;
             tags: components["schemas"]["PipelineTag"][];
             target_mode: components["schemas"]["TargetMode"];
+            /** @description Optional normalized worker zone tag restricting execution to workers serving this exact zone; null targets unzoned default workers. */
+            worker_zone?: string | null;
         };
         PipelineExport: {
             /** @enum {string} */
@@ -3951,6 +4085,7 @@ export interface components {
         PipelineExportConfig: {
             /** Format: uuid */
             connection_id: string;
+            dead_letter_policy?: components["schemas"]["DeadLetterPolicy"] | null;
             destination_namespace_format?: string | null;
             destination_namespace_mode?: components["schemas"]["DestinationNamespaceMode"];
             destination_table_prefix?: string | null;
@@ -3983,6 +4118,8 @@ export interface components {
             sink_id: string;
             tag_ids?: string[];
             target_mode: components["schemas"]["TargetMode"];
+            /** @description Optional normalized worker zone tag restricting execution to workers serving this exact zone; null targets unzoned default workers. */
+            worker_zone?: string | null;
         };
         PipelineExportReferences: {
             connection_name?: string | null;
@@ -4162,13 +4299,35 @@ export interface components {
             environment: components["schemas"]["PolicyEnvironment"];
             /** Format: uuid */
             id: string;
+            inherited_parent_version?: number | null;
             latest_approved_version?: number | null;
             latest_version: number;
             latest_version_state?: components["schemas"]["PolicyVersionState"] | null;
             name: string;
+            parent_latest_approved_version?: number | null;
+            /** Format: uuid */
+            parent_policy_id?: string | null;
+            parent_policy_name?: string | null;
+            parent_update_available?: boolean | null;
             /** Format: uuid */
             sink_id: string;
             target_mode: components["schemas"]["TargetMode"];
+        };
+        PolicyColumnOrigin: {
+            column: string;
+            introduced_in_parent_version?: number | null;
+            origin: components["schemas"]["PolicyColumnOriginKind"];
+            parent_rule?: components["schemas"]["PolicyColumnRule"] | null;
+            schema_name: string;
+            table_name: string;
+        };
+        /** @enum {string} */
+        PolicyColumnOriginKind: "inherited" | "inherited_new" | "overridden" | "locked_by_parent" | "child_only";
+        PolicyColumnOverride: {
+            column: string;
+            rule?: components["schemas"]["PolicyColumnRule"] | null;
+            schema_name: string;
+            table_name: string;
         };
         PolicyColumnRule: {
             action: components["schemas"]["ColumnAction"];
@@ -4178,6 +4337,7 @@ export interface components {
             entity_type?: string | null;
             fk_override?: boolean;
             key_name?: string | null;
+            locked_for_children?: boolean;
             output_name?: string | null;
             /** Format: uuid */
             preset_id?: string | null;
@@ -4218,6 +4378,39 @@ export interface components {
             replication_method?: components["schemas"]["IncrementalReplicationMethod"];
             watermark_column?: string;
             write_strategy?: components["schemas"]["IncrementalWriteStrategy"];
+        };
+        PolicyInheritanceConflict: {
+            column?: string | null;
+            kind: components["schemas"]["PolicyInheritanceConflictKind"];
+            message: string;
+            schema_name?: string | null;
+            table_name?: string | null;
+        };
+        /** @enum {string} */
+        PolicyInheritanceConflictKind: "locked_by_parent" | "parent_removed_table" | "parent_removed_column" | "parent_modified_overridden_column" | "lower_env_guardrail_adjusted";
+        /** @enum {string} */
+        PolicyInheritanceMode: "detached" | "linked_child";
+        PolicyInheritanceStatusResponse: {
+            column_origins: components["schemas"]["PolicyColumnOrigin"][];
+            inherited_parent_version?: number | null;
+            local_override_count: number;
+            parent_definition?: components["schemas"]["PolicyDefinition"] | null;
+            parent_latest_approved_version?: number | null;
+            /** Format: uuid */
+            parent_policy_id?: string | null;
+            parent_policy_name?: string | null;
+            parent_update_available: boolean;
+            pending_new_parent_rules: number;
+            pending_updated_parent_rules: number;
+            /** Format: uuid */
+            policy_id: string;
+        };
+        PolicyOverridePatch: {
+            column_overrides?: components["schemas"]["PolicyColumnOverride"][];
+            row_overrides?: components["schemas"]["PolicyRowOverride"][];
+            subsetting_override?: components["schemas"]["PolicySubsettingOverride"] | null;
+            table_overrides?: components["schemas"]["PolicyTableOverride"][];
+            virtual_foreign_keys_override?: components["schemas"]["PolicyVirtualForeignKey"][] | null;
         };
         PolicyPreviewRequest: {
             column?: string | null;
@@ -4270,6 +4463,11 @@ export interface components {
             total_columns: number;
             total_recommendations: number;
         };
+        PolicyRowOverride: {
+            rows: components["schemas"]["PolicyRowRule"][];
+            schema_name: string;
+            table_name: string;
+        };
         PolicyRowRule: {
             column_overrides?: {
                 [key: string]: components["schemas"]["RowColumnOverride"];
@@ -4318,6 +4516,18 @@ export interface components {
             targets: components["schemas"]["PolicySubsetTarget"][];
             virtual_foreign_keys?: components["schemas"]["PolicyVirtualForeignKey"][];
         };
+        PolicySubsettingOverride: {
+            config?: components["schemas"]["PolicySubsettingConfig"] | null;
+        };
+        PolicyTableOverride: {
+            entity_key_column?: string | null;
+            entity_type?: string | null;
+            excluded?: boolean;
+            incremental?: components["schemas"]["PolicyIncrementalConfig"] | null;
+            mode?: components["schemas"]["TableMode"] | null;
+            schema_name: string;
+            table_name: string;
+        };
         PolicyTableRef: {
             schema_name: string;
             table_name: string;
@@ -4345,6 +4555,8 @@ export interface components {
             finalized_at?: string | null;
             /** Format: uuid */
             id: string;
+            inherited_parent_version?: number | null;
+            override_patch?: components["schemas"]["PolicyOverridePatch"] | null;
             /** Format: uuid */
             policy_id: string;
             state: components["schemas"]["PolicyVersionState"];
@@ -4367,6 +4579,8 @@ export interface components {
             finalized_at?: string | null;
             /** Format: uuid */
             id: string;
+            inherited_parent_version?: number | null;
+            override_patch?: components["schemas"]["PolicyOverridePatch"] | null;
             /** Format: uuid */
             policy_id: string;
             state: components["schemas"]["PolicyVersionState"];
@@ -4513,6 +4727,7 @@ export interface components {
             /** Format: uuid */
             target_id?: string | null;
             target_kind: components["schemas"]["ProbeJobTargetKind"];
+            worker_zone?: string | null;
         };
         /** @enum {string} */
         ProbeJobStatus: "pending" | "leased" | "completed" | "failed";
@@ -4531,6 +4746,7 @@ export interface components {
             /** Format: uuid */
             target_id?: string | null;
             target_kind: components["schemas"]["ProbeJobTargetKind"];
+            worker_zone?: string | null;
         };
         ProbeStepResult: {
             hint?: string | null;
@@ -4794,6 +5010,7 @@ export interface components {
             /** Format: uuid */
             connection_id?: string | null;
             data_committed: boolean;
+            dead_letter_policy?: components["schemas"]["DeadLetterPolicy"] | null;
             destination_namespace_format?: string | null;
             destination_namespace_mode?: components["schemas"]["DestinationNamespaceMode"] | null;
             destination_table_prefix?: string | null;
@@ -4826,8 +5043,12 @@ export interface components {
             /** Format: date-time */
             post_job_started_at?: string | null;
             read_mode: components["schemas"]["PlannedReadMode"];
+            rejection_reasons?: {
+                [key: string]: number;
+            };
             rows_in: number;
             rows_out: number;
+            rows_rejected?: number;
             selected_tables?: string[] | null;
             /** Format: uuid */
             sink_id?: string | null;
@@ -4840,6 +5061,7 @@ export interface components {
             /** Format: uuid */
             triggered_by: string;
             wave_order?: string[][];
+            worker_zone?: string | null;
         };
         RunDestinationTarget: {
             destination_namespace: string;
@@ -4898,6 +5120,8 @@ export interface components {
             attempt_history?: components["schemas"]["PartitionAttemptInterval"][];
             attempts: number;
             checkpoint?: unknown;
+            dead_letter_artifacts?: components["schemas"]["DeadLetterArtifact"][];
+            dead_letter_policy?: components["schemas"]["DeadLetterPolicy"] | null;
             error_category?: string | null;
             error_detail?: string | null;
             error_kind?: string | null;
@@ -4914,6 +5138,10 @@ export interface components {
             /** Format: date-time */
             next_attempt_at?: string | null;
             partition_id: string;
+            rejection_reasons?: {
+                [key: string]: number;
+            };
+            rows_rejected?: number;
             /** Format: uuid */
             run_id: string;
             spec: unknown;
@@ -5099,6 +5327,7 @@ export interface components {
             secret_id?: string | null;
             /** Format: uuid */
             ssh_tunnel_secret_id?: string | null;
+            worker_zone?: string | null;
         };
         /** @enum {string} */
         SmtpTestMode: "connection_check" | "test_email";
@@ -5135,6 +5364,19 @@ export interface components {
         SubsetEstimateRole: "root" | "downstream" | "upstream_lookup" | "full" | "truncate" | "preserve_destination" | "incremental";
         /** @enum {string} */
         SuggestionStatus: "pending" | "accepted" | "rejected" | "overridden";
+        SyncPolicyWithParentRequest: {
+            parent_version?: number | null;
+        };
+        SyncPolicyWithParentResponse: {
+            added_parent_rules: number;
+            conflicts: components["schemas"]["PolicyInheritanceConflict"][];
+            from_parent_version?: number | null;
+            kept_overrides: number;
+            policy: components["schemas"]["Policy"];
+            to_parent_version: number;
+            updated_parent_rules: number;
+            version: components["schemas"]["PolicyVersion"];
+        };
         SystemStatusResponse: {
             active_workers_count: number;
             ephemeral: boolean;
@@ -5226,6 +5468,7 @@ export interface components {
             secret_id?: string | null;
             /** Format: uuid */
             ssh_tunnel_secret_id?: string | null;
+            worker_zone?: string | null;
         };
         TestNotificationChannelDraftRequest: {
             /** Format: uuid */
@@ -5268,6 +5511,7 @@ export interface components {
             secret_id?: string | null;
             /** Format: uuid */
             ssh_tunnel_secret_id?: string | null;
+            worker_zone?: string | null;
         };
         TestWorkspaceSmtpSettingsRequest: {
             /** Format: email */
@@ -5305,6 +5549,7 @@ export interface components {
             differential_privacy?: boolean | null;
             dp_epsilon?: number | null;
             dp_min_category_count?: number | null;
+            element_rule?: components["schemas"]["ArrayElementRuleParam"] | null;
             email_domain?: string | null;
             end_timestamp?: string | null;
             epsilon?: number | null;
@@ -5330,6 +5575,7 @@ export interface components {
             mode?: components["schemas"]["GeneralizeMode"] | null;
             noise_mode?: components["schemas"]["NoiseMode"] | null;
             on_divide_by_zero?: components["schemas"]["DivisionByZeroBehavior"] | null;
+            on_element_error?: components["schemas"]["ParseErrorFallback"] | null;
             on_empty_group?: components["schemas"]["EmptyGroupFallback"] | null;
             on_no_match?: components["schemas"]["NoMatchFallback"] | null;
             on_null_reference?: components["schemas"]["NullReferenceBehavior"] | null;
@@ -5339,6 +5585,7 @@ export interface components {
             path_rules?: components["schemas"]["PathRuleParam"][] | null;
             percent_true?: number | null;
             preserve_case?: boolean | null;
+            preserve_null_elements?: boolean | null;
             preserve_nulls?: boolean | null;
             preserve_quotes?: boolean | null;
             quote_char?: string | null;
@@ -5435,6 +5682,7 @@ export interface components {
             secret_id?: string | null;
             /** Format: uuid */
             ssh_tunnel_secret_id?: string | null;
+            worker_zone?: string | null;
         };
         UpdateNotificationChannelRequest: {
             custom_headers?: components["schemas"]["WebhookCustomHeader"][] | null;
@@ -5454,6 +5702,7 @@ export interface components {
         UpdatePipelineRequest: {
             /** Format: uuid */
             connection_id?: string;
+            dead_letter_policy?: components["schemas"]["DeadLetterPolicy"] | null;
             destination_namespace_format?: string | null;
             destination_namespace_mode?: components["schemas"]["DestinationNamespaceMode"];
             destination_table_prefix?: string | null;
@@ -5481,6 +5730,8 @@ export interface components {
             sink_id?: string;
             tag_ids?: string[];
             target_mode?: components["schemas"]["TargetMode"];
+            /** @description Optional normalized worker zone tag restricting execution to workers serving this exact zone; null targets unzoned default workers. */
+            worker_zone?: string | null;
         };
         UpdatePipelineScheduleRequest: {
             failure_auto_disable_count?: number | null;
@@ -5499,6 +5750,8 @@ export interface components {
             schedule_enabled?: boolean;
             schedule_timezone?: string | null;
             schedules?: components["schemas"]["PipelineScheduleEntryInput"][];
+            /** @description Optional normalized worker zone tag restricting execution to workers serving this exact zone; null targets unzoned default workers. */
+            worker_zone?: string | null;
         };
         UpdatePipelineTagRequest: {
             color?: components["schemas"]["PipelineTagColor"];
@@ -5539,6 +5792,7 @@ export interface components {
             secret_id?: string | null;
             /** Format: uuid */
             ssh_tunnel_secret_id?: string | null;
+            worker_zone?: string | null;
         };
         UpdateTransformPresetRequest: {
             action?: components["schemas"]["ColumnAction"] | null;
@@ -5701,6 +5955,7 @@ export interface components {
             status: components["schemas"]["WorkerHealthStatus"];
             uptime_secs: number;
             worker_id: string;
+            zone?: string | null;
         };
         WorkspacePipelineHealthSummaryResponse: {
             counts: components["schemas"]["PipelineHealthCounts"];
@@ -13943,6 +14198,81 @@ export interface operations {
             };
         };
     };
+    detachPolicy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Policy"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     exportPolicy: {
         parameters: {
             query?: {
@@ -13965,6 +14295,81 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PolicyExport"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    getPolicyInheritance: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PolicyInheritanceStatusResponse"];
                 };
             };
             /** @description Unauthorized */
@@ -14342,6 +14747,85 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    syncPolicyWithParent: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SyncPolicyWithParentRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SyncPolicyWithParentResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
             };
             /** @description Validation error */
             422: {
