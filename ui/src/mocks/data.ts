@@ -18,6 +18,7 @@ import type {
   ComplianceReport,
   Connection,
   DiscoveryJob,
+  GroupMembershipSource,
   InvitationDeliveryStatus,
   InvitationStatus,
   JsonColumnSchema,
@@ -46,6 +47,7 @@ import type {
   TableWatermark,
   TransformParams,
   TransformPresetRecord,
+  UserGroupSummary,
   UserInvitation,
   UserProfile,
   WorkspaceSignupSettings,
@@ -112,6 +114,7 @@ const ID = {
   transformPreset: 26,
   session: 27,
   pipelineTag: 28,
+  group: 29,
 } as const;
 export { ID as MOCK_ID_KIND };
 
@@ -455,23 +458,119 @@ function mockUserByUsername(username: string): MockUser {
   return found;
 }
 
+export interface MockGroupMember {
+  user_id: string;
+  source: GroupMembershipSource;
+  added_at: string;
+}
+
+export interface MockGroup {
+  id: string;
+  slug: string;
+  display_name: string;
+  description: string;
+  external_claim: string | null;
+  roles: string[];
+  members: MockGroupMember[];
+  created_at: string;
+  updated_at: string;
+}
+
+function createInitialGroups(): MockGroup[] {
+  const created = '2026-11-18T10:00:00Z';
+  const pat = mockUserByUsername('pat.viewer');
+  const alex = mockUserByUsername('alex.steward');
+  const morgan = mockUserByUsername('morgan.approver');
+  const jordan = mockUserByUsername('jordan.approver');
+  const riley = mockUserByUsername('riley.operator');
+  return [
+    {
+      id: mockId(ID.group, 1),
+      slug: 'data_stewards_emea',
+      display_name: 'Data Stewards EMEA',
+      description:
+        'Regional stewards managing catalog metadata, classifications, and policy drafts.',
+      external_claim: 'okta-data-stewards-emea',
+      roles: ['data_steward', 'viewer'],
+      members: [{ user_id: alex.id, source: 'oidc', added_at: created }],
+      created_at: created,
+      updated_at: created,
+    },
+    {
+      id: mockId(ID.group, 2),
+      slug: 'platform_operators',
+      display_name: 'Platform Operators',
+      description: 'Operators executing de-identification pipelines and connector discovery.',
+      external_claim: null,
+      roles: ['operator'],
+      members: [{ user_id: riley.id, source: 'local', added_at: created }],
+      created_at: created,
+      updated_at: created,
+    },
+    {
+      id: mockId(ID.group, 3),
+      slug: 'compliance_auditors',
+      display_name: 'Compliance Auditors',
+      description: 'Four-eyes approvers reviewing sensitive policy versions and unmask requests.',
+      external_claim: 'idp-compliance-auditors',
+      roles: ['approver'],
+      members: [
+        { user_id: morgan.id, source: 'oidc', added_at: created },
+        { user_id: jordan.id, source: 'oidc', added_at: created },
+      ],
+      created_at: created,
+      updated_at: created,
+    },
+    {
+      id: mockId(ID.group, 4),
+      slug: 'analytics_viewers',
+      display_name: 'Analytics Viewers',
+      description: 'Read-only access to catalog lineage and de-identified pipeline runs.',
+      external_claim: null,
+      roles: ['viewer'],
+      members: [{ user_id: pat.id, source: 'local', added_at: created }],
+      created_at: created,
+      updated_at: created,
+    },
+  ];
+}
+
 const DEFAULT_ROLES = createInitialRoles();
 
 export function toProfile(u: MockUser, state?: MockState): UserProfile {
   const roles = state ? state.roles : DEFAULT_ROLES;
+  const groups = state ? state.groups : [];
   let activeSessions = 0;
   if (state) {
     for (const ownerId of state.tokens.values()) {
       if (ownerId === u.id) activeSessions += 1;
     }
   }
+  const userGroups: UserGroupSummary[] = [];
+  const combinedRoles = [...u.roles];
+  for (const g of groups) {
+    const member = g.members.find((m) => m.user_id === u.id);
+    if (member) {
+      userGroups.push({
+        id: g.id,
+        slug: g.slug,
+        display_name: g.display_name,
+        external_claim: g.external_claim,
+        roles: [...g.roles],
+        source: member.source,
+      });
+      combinedRoles.push(...g.roles);
+    }
+  }
+  userGroups.sort((a, b) => a.slug.localeCompare(b.slug));
   return {
     id: u.id,
     username: u.username,
     display_name: u.display_name,
     email: u.email,
     roles: [...u.roles],
-    permissions: resolveEffectivePermissions(u.roles, u.permission_overrides, roles),
+    groups: userGroups,
+    permissions: resolveEffectivePermissions(combinedRoles, u.permission_overrides, roles),
     permission_overrides: u.permission_overrides.map((ov) => ({ ...ov })),
     active: u.active,
     active_sessions: activeSessions,
@@ -1452,6 +1551,7 @@ export interface MockState {
   invitations: MockUserInvitation[];
   passwordResets: MockPasswordReset[];
   roles: RoleRecord[];
+  groups: MockGroup[];
   tokens: Map<string, string>;
   sessions: Map<string, MockInteractiveSession>;
   personalTokens: MockPersonalApiToken[];
@@ -3722,6 +3822,7 @@ export function createInitialMockState(): MockState {
     invitations: seededInvitations,
     passwordResets: seededPasswordResets,
     roles: createInitialRoles(),
+    groups: createInitialGroups(),
     tokens: initialTokens,
     sessions: new Map(),
     personalTokens: seededPersonalTokens,

@@ -187,6 +187,12 @@ pub enum RealtimeEventKind {
     RoleUpdated,
     /// An administrator deleted a custom RBAC role.
     RoleDeleted,
+    /// An administrator created a user group.
+    GroupCreated,
+    /// An administrator updated a user group's metadata, roles, or membership.
+    GroupUpdated,
+    /// An administrator deleted a user group.
+    GroupDeleted,
     /// A new envelope-encrypted secret/key was registered.
     KeyCreated,
     /// An envelope-encrypted secret/key was updated in place.
@@ -260,7 +266,10 @@ impl RealtimeEventKind {
             | Self::UserSessionsRevoked
             | Self::RoleCreated
             | Self::RoleUpdated
-            | Self::RoleDeleted => "users",
+            | Self::RoleDeleted
+            | Self::GroupCreated
+            | Self::GroupUpdated
+            | Self::GroupDeleted => "users",
             Self::PqcKeysRotated
             | Self::NotificationChannelCreated
             | Self::NotificationChannelUpdated
@@ -280,11 +289,13 @@ impl RealtimeEventKind {
                 | Self::UserSessionsRevoked
                 | Self::RoleUpdated
                 | Self::RoleDeleted
+                | Self::GroupUpdated
+                | Self::GroupDeleted
         )
     }
 
     /// Total number of [`RealtimeEventKind`] variants.
-    pub const COUNT: usize = 57;
+    pub const COUNT: usize = 60;
 
     /// Stable compact index in `0..Self::COUNT` for fixed-size bitmask and snapshot indexing.
     #[must_use]
@@ -347,6 +358,9 @@ impl RealtimeEventKind {
             Self::WorkerFleetUpdated => 54,
             Self::SchemaDriftBreaking => 55,
             Self::SchemaDriftNonBreaking => 56,
+            Self::GroupCreated => 57,
+            Self::GroupUpdated => 58,
+            Self::GroupDeleted => 59,
         }
     }
 }
@@ -1104,7 +1118,10 @@ pub fn can_receive_event(user: &AuthUser, event: &RealtimeEvent) -> bool {
         | RealtimeEventKind::UserSessionsRevoked
         | RealtimeEventKind::RoleCreated
         | RealtimeEventKind::RoleUpdated
-        | RealtimeEventKind::RoleDeleted => user.has_any_permission(&[
+        | RealtimeEventKind::RoleDeleted
+        | RealtimeEventKind::GroupCreated
+        | RealtimeEventKind::GroupUpdated
+        | RealtimeEventKind::GroupDeleted => user.has_any_permission(&[
             Permission::UsersManage,
             Permission::RolesManage,
             Permission::AuditRead,
@@ -1897,6 +1914,7 @@ mod tests {
             display_name: "Test User".to_owned(),
             email: None,
             roles: vec!["viewer".to_owned()],
+            groups: vec![],
             permissions: perms,
             permission_overrides: vec![],
             active: true,
@@ -2380,6 +2398,9 @@ mod tests {
             RealtimeEventKind::RoleCreated,
             RealtimeEventKind::RoleUpdated,
             RealtimeEventKind::RoleDeleted,
+            RealtimeEventKind::GroupCreated,
+            RealtimeEventKind::GroupUpdated,
+            RealtimeEventKind::GroupDeleted,
             RealtimeEventKind::KeyCreated,
             RealtimeEventKind::KeyUpdated,
             RealtimeEventKind::KeyDeleted,

@@ -48,23 +48,67 @@ use crate::models::{
     CompleteDiscoveryJobResponse, CompletePartitionRequest, CompleteProbeJobRequest,
     ComplianceReport, ConfirmPasswordResetRequest, ConfirmPasswordResetResponse, Connection,
     ConnectionOverview, ConnectionTestResponse, CreateApiTokenRequest, CreateApiTokenResponse,
-    CreateClassificationRulePackRequest, CreateConnectionRequest, CreateNotificationChannelRequest,
-    CreateOAuthApplicationRequest, CreateOAuthApplicationResponse, CreatePipelineRequest,
-    CreatePipelineTagRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
-    CreateSecretRequest, CreateSinkRequest, CreateTransformPresetRequest,
-    CreateUserInvitationRequest, CreateUserInvitationResponse, CreateUserRequest,
-    DEFAULT_INVITATION_EXPIRY_HOURS, DeleteClassificationRulePackResponse,
-    DeleteConnectionResponse, DeleteNotificationChannelResponse, DeletePipelineResponse,
-    DeletePipelineTagResponse, DeleteRoleResponse, DeleteSampleDatasetResponse,
-    DeleteSecretResponse, DeleteSinkResponse, DeleteTransformPresetResponse, DeleteUserResponse,
-    DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest,
-    FailProbeJobRequest, GovernanceReadiness, HealthResponse, HeartbeatDiscoveryJobRequest,
-    HeartbeatRequest, ImportPipelineRequest, ImportTransformPresetsRequest,
-    ImportTransformPresetsResponse, InvitationDeliveryStatus, KeyMetadataResponse,
-    LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse, LeasePartitionRequest,
-    LeasePartitionResponse, LeaseProbeJobRequest, LeaseProbeJobResponse, LeaseWorkRequest,
-    LeasedWork, LineageEdge, ListUserInvitationsResponse, LoginRequest, LoginResponse,
-    LogoutOtherSessionsResponse, LogoutResponse, NotificationChannel, NotificationDelivery,
+    CreateClassificationRulePackRequest,
+    CreateConnectionRequest,
+    CreateGroupRequest,
+    CreateNotificationChannelRequest,
+    CreateOAuthApplicationRequest,
+    CreateOAuthApplicationResponse,
+    CreatePipelineRequest,
+    CreatePipelineTagRequest,
+    CreatePolicyRequest,
+    CreatePolicyVersionRequest,
+    CreateRoleRequest,
+    CreateSecretRequest,
+    CreateSinkRequest,
+    CreateTransformPresetRequest,
+    CreateUserInvitationRequest,
+    CreateUserInvitationResponse,
+    CreateUserRequest,
+    DEFAULT_INVITATION_EXPIRY_HOURS,
+    DeleteClassificationRulePackResponse,
+    DeleteConnectionResponse,
+    DeleteGroupResponse,
+    DeleteNotificationChannelResponse,
+    DeletePipelineResponse,
+    DeletePipelineTagResponse,
+    DeleteRoleResponse,
+    DeleteSampleDatasetResponse,
+    DeleteSecretResponse,
+    DeleteSinkResponse,
+    DeleteTransformPresetResponse,
+    DeleteUserResponse,
+    DiscoveryJob,
+    DocEntry,
+    DryRunResponse,
+    FailDiscoveryJobRequest,
+    FailPartitionRequest,
+    FailProbeJobRequest,
+    GovernanceReadiness,
+    HealthResponse,
+    HeartbeatDiscoveryJobRequest,
+    HeartbeatRequest,
+    ImportPipelineRequest,
+    ImportTransformPresetsRequest,
+    ImportTransformPresetsResponse,
+    InvitationDeliveryStatus,
+    KeyMetadataResponse,
+    LeaseDiscoveryJobRequest,
+    LeaseDiscoveryJobResponse,
+    LeasePartitionRequest,
+    LeasePartitionResponse,
+    LeaseProbeJobRequest,
+    LeaseProbeJobResponse,
+    LeaseWorkRequest,
+    LeasedWork,
+    LineageEdge,
+    ListUserInvitationsResponse,
+    LoginRequest,
+    LoginResponse,
+    LogoutOtherSessionsResponse,
+    LogoutResponse,
+    NotificationChannel,
+    NotificationDelivery,
     OAuthApplicationSummary,
     OAuthTokenRequest,
     OidcAdminConfigResponse,
@@ -92,14 +136,32 @@ use crate::models::{
     PolicyVersion,
     PolicyVersionState,
     PolicyVersionSummary,
-    PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse,
-    PreviewSchemaChangesForDraftRequest, PreviewSchemaChangesForDraftResponse, ProbeJob,
-    ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus,
-    PropagatePolicyDraftOutcome, PropagateTransformPresetRequest, PropagateTransformPresetResponse,
-    PushPartitionLogsRequest, PushPartitionLogsResponse, RecordPostJobResultRequest,
-    ReportProbeProgressRequest, RequestPasswordResetRequest, RequestPasswordResetResponse,
-    ResetPasswordRequest, ResetTableWatermarkResponse, ResolveSchemaChangeRequest,
-    RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
+    PqcChallengeResponse,
+    PqcEncryptedEnvelope,
+    PqcPublicKeysResponse,
+    PreviewSchemaChangesForDraftRequest,
+    PreviewSchemaChangesForDraftResponse,
+    ProbeJob,
+    ProbeJobStatus,
+    ProbeJobTargetKind,
+    ProbeJobTargetSpec,
+    ProbeStepResult,
+    ProbeStepStatus,
+    PropagatePolicyDraftOutcome,
+    PropagateTransformPresetRequest,
+    PropagateTransformPresetResponse,
+    PushPartitionLogsRequest,
+    PushPartitionLogsResponse,
+    RecordPostJobResultRequest,
+    ReportProbeProgressRequest,
+    RequestPasswordResetRequest,
+    RequestPasswordResetResponse,
+    ResetPasswordRequest,
+    ResetTableWatermarkResponse,
+    ResolveSchemaChangeRequest,
+    RetryFailedPartitionsRequest,
+    ReviewClassificationRequest,
+    RevokeApiTokenResponse,
     RevokeOAuthApplicationResponse,
     RevokeSessionResponse,
     RevokeSessionsResponse,
@@ -131,6 +193,7 @@ use crate::models::{
     SchemaChangesSummary,
     SecretRef,
     SeedSampleDatasetResponse,
+    SetGroupRolesRequest,
     SetTableWatermarkRequest,
     SignupRequest,
     SignupStatusResponse,
@@ -158,16 +221,32 @@ use crate::models::{
     UnmaskSampleResponse,
     UpdateClassificationRulePackRequest,
     UpdateConnectionRequest,
+    UpdateGroupRequest,
     UpdateNotificationChannelRequest,
     UpdateOAuthApplicationRequest,
     UpdatePipelineRequest,
     UpdatePipelineScheduleRequest,
-    UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest,
-    UpdateRuntimeEnvironmentSettingRequest, UpdateSecretRequest, UpdateSinkRequest,
-    UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSignupSettingsRequest,
-    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UsageExportRow, UsageSummaryResponse,
-    UserProfile, ValidateInvitationResponse, ValidatePasswordResetResponse, WorkerActivityKind,
-    WorkerMemoryTelemetry, WorkerStatus, WorkspacePipelineHealthSummaryResponse,
+    UpdatePipelineTagRequest,
+    UpdatePolicyRequest,
+    UpdateRoleRequest,
+    UpdateRuntimeEnvironmentSettingRequest,
+    UpdateSecretRequest,
+    UpdateSinkRequest,
+    UpdateTransformPresetRequest,
+    UpdateUserRequest,
+    UpdateWorkspaceSignupSettingsRequest,
+    UpdateWorkspaceSmtpSettingsRequest,
+    UpsertDocRequest,
+    UsageExportRow,
+    UsageSummaryResponse,
+    UserGroupRecord,
+    UserProfile,
+    ValidateInvitationResponse,
+    ValidatePasswordResetResponse,
+    WorkerActivityKind,
+    WorkerMemoryTelemetry,
+    WorkerStatus,
+    WorkspacePipelineHealthSummaryResponse,
     WorkspaceSignupSettings,
     WorkspaceSmtpSettings,
     normalize_optional_worker_zone,
@@ -1221,6 +1300,17 @@ pub fn build_router(mut state: AppState) -> Router {
         )
         .route("/api/roles", get(list_roles).post(create_role))
         .route("/api/roles/{id}", patch(update_role).delete(delete_role))
+        .route("/api/groups", get(list_groups).post(create_group))
+        .route(
+            "/api/groups/{id}",
+            get(get_group).patch(update_group).delete(delete_group),
+        )
+        .route("/api/groups/{id}/members", post(add_group_member))
+        .route(
+            "/api/groups/{id}/members/{user_id}",
+            delete(remove_group_member),
+        )
+        .route("/api/groups/{id}/roles", put(set_group_roles))
         .route(
             "/api/connections",
             get(list_connections).post(create_connection),
@@ -4118,6 +4208,182 @@ async fn delete_role(
         EventSeverity::Warning,
     );
     Ok(Json(deleted))
+}
+
+async fn list_groups(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<UserGroupRecord>>> {
+    user.require_any_permission(&[Permission::UsersManage, Permission::RolesManage])?;
+    Ok(Json(state.store.list_groups().await?))
+}
+
+async fn get_group(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(group_id): ApiPath<Uuid>,
+) -> Result<Json<UserGroupRecord>> {
+    user.require_any_permission(&[Permission::UsersManage, Permission::RolesManage])?;
+    Ok(Json(state.store.get_group(group_id).await?))
+}
+
+async fn create_group(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<CreateGroupRequest>,
+) -> Result<(StatusCode, Json<UserGroupRecord>)> {
+    user.require_permission(Permission::UsersManage)?;
+    if !req.roles.is_empty() {
+        user.require_permission(Permission::RolesManage)?;
+    }
+    let created = state.store.create_group(&user, req).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::GroupCreated,
+        "group",
+        created.id.to_string(),
+        None,
+        format!(
+            "{} created user group \"{}\"",
+            user.profile.username, created.display_name
+        ),
+        None,
+        EventSeverity::Success,
+    );
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn update_group(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(group_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<UpdateGroupRequest>,
+) -> Result<Json<UserGroupRecord>> {
+    let updates_metadata =
+        req.display_name.is_some() || req.description.is_some() || req.external_claim.is_some();
+    let updates_roles = req.roles.is_some();
+    if updates_metadata || !updates_roles {
+        user.require_permission(Permission::UsersManage)?;
+    }
+    if updates_roles {
+        user.require_permission(Permission::RolesManage)?;
+    }
+    let (updated, affected_user_ids) = state.store.update_group(&user, group_id, req).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::GroupUpdated,
+        "group",
+        updated.id.to_string(),
+        None,
+        format!(
+            "{} updated user group \"{}\"",
+            user.profile.username, updated.display_name
+        ),
+        Some(affected_user_ids),
+        EventSeverity::Warning,
+    );
+    Ok(Json(updated))
+}
+
+async fn delete_group(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(group_id): ApiPath<Uuid>,
+) -> Result<Json<DeleteGroupResponse>> {
+    user.require_permission(Permission::UsersManage)?;
+    let (deleted, affected_user_ids) = state.store.delete_group(&user, group_id).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::GroupDeleted,
+        "group",
+        group_id.to_string(),
+        None,
+        format!("{} deleted a user group", user.profile.username),
+        Some(affected_user_ids),
+        EventSeverity::Warning,
+    );
+    Ok(Json(deleted))
+}
+
+async fn add_group_member(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(group_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<crate::models::AddGroupMemberRequest>,
+) -> Result<Json<UserGroupRecord>> {
+    user.require_permission(Permission::UsersManage)?;
+    let target_user_id = req.user_id;
+    let updated = state.store.add_group_member(&user, group_id, req).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::GroupUpdated,
+        "group",
+        updated.id.to_string(),
+        None,
+        format!(
+            "{} added a member to user group \"{}\"",
+            user.profile.username, updated.display_name
+        ),
+        Some(vec![target_user_id]),
+        EventSeverity::Info,
+    );
+    Ok(Json(updated))
+}
+
+async fn remove_group_member(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath((group_id, user_id)): ApiPath<(Uuid, Uuid)>,
+) -> Result<Json<UserGroupRecord>> {
+    user.require_permission(Permission::UsersManage)?;
+    let updated = state
+        .store
+        .remove_group_member(&user, group_id, user_id)
+        .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::GroupUpdated,
+        "group",
+        updated.id.to_string(),
+        None,
+        format!(
+            "{} removed a member from user group \"{}\"",
+            user.profile.username, updated.display_name
+        ),
+        Some(vec![user_id]),
+        EventSeverity::Warning,
+    );
+    Ok(Json(updated))
+}
+
+async fn set_group_roles(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(group_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<SetGroupRolesRequest>,
+) -> Result<Json<UserGroupRecord>> {
+    user.require_permission(Permission::RolesManage)?;
+    let (updated, affected_user_ids) = state.store.set_group_roles(&user, group_id, req).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::GroupUpdated,
+        "group",
+        updated.id.to_string(),
+        None,
+        format!(
+            "{} updated RBAC roles for user group \"{}\"",
+            user.profile.username, updated.display_name
+        ),
+        Some(affected_user_ids),
+        EventSeverity::Warning,
+    );
+    Ok(Json(updated))
 }
 
 async fn list_connections(

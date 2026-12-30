@@ -775,7 +775,11 @@ function AuthenticatedWorkspaceContent({
 
   const handleSelectAccessTab = useCallback(
     (tab: AccessTab) => {
-      updateScreenParams('users', { tab, userId: null, roleId: null }, { transition: 'tab' });
+      updateScreenParams(
+        'users',
+        { tab, userId: null, groupId: null, roleId: null },
+        { transition: 'tab' },
+      );
     },
     [updateScreenParams],
   );
@@ -785,11 +789,25 @@ function AuthenticatedWorkspaceContent({
       updateScreenParams(
         'users',
         {
-          ...(routeRef.current.params.tab === 'roles' ? { tab: 'users' } : {}),
+          ...(routeRef.current.params.tab === 'roles' || routeRef.current.params.tab === 'groups'
+            ? { tab: 'users' }
+            : {}),
           userId,
+          groupId: null,
           roleId: null,
         },
         { transition: userId ? 'filter' : 'clear', onlyIfActive: true },
+      );
+    },
+    [updateScreenParams],
+  );
+
+  const handleSelectGroup = useCallback(
+    (groupId: string | null) => {
+      updateScreenParams(
+        'users',
+        { tab: 'groups', groupId, userId: null, roleId: null },
+        { transition: groupId ? 'filter' : 'clear' },
       );
     },
     [updateScreenParams],
@@ -799,7 +817,7 @@ function AuthenticatedWorkspaceContent({
     (roleId: string | null) => {
       updateScreenParams(
         'users',
-        { tab: 'roles', roleId, userId: null },
+        { tab: 'roles', roleId, userId: null, groupId: null },
         { transition: roleId ? 'filter' : 'clear' },
       );
     },
@@ -1027,15 +1045,18 @@ function AuthenticatedWorkspaceContent({
             <UserManagementScreen
               selectedTab={
                 route.params.tab === 'users' ||
+                route.params.tab === 'groups' ||
                 route.params.tab === 'roles' ||
                 route.params.tab === 'applications'
                   ? route.params.tab
                   : null
               }
               selectedUserId={route.params.userId ?? null}
+              selectedGroupId={route.params.groupId ?? null}
               selectedRoleId={route.params.roleId ?? null}
               onSelectTab={handleSelectAccessTab}
               onSelectUser={handleSelectUser}
+              onSelectGroup={handleSelectGroup}
               onSelectRole={handleSelectRole}
               onRegisterDirtyGuard={registerDirtyGuard}
               onRequestNavigation={requestNavigation}

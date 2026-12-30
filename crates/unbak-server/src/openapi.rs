@@ -729,6 +729,45 @@ fn build_paths() -> Value {
             "delete": op("deleteRole", "roles", "Delete an unassigned custom role (roles:manage)", true, json!([id_param.clone()]), None, "200", ref_schema("DeleteRoleResponse"))
         }),
     );
+    let user_id_param = json!({
+        "name": "user_id",
+        "in": "path",
+        "required": true,
+        "schema": { "type": "string", "format": "uuid" }
+    });
+    add(
+        "/api/groups",
+        json!({
+            "get": op("listGroups", "groups", "List named user groups with assigned RBAC roles, members, and resolved effective permissions (users:manage or roles:manage)", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("UserGroupRecord") })),
+            "post": op("createGroup", "groups", "Create a named user group with optional OIDC claim binding and initial roles (users:manage; roles:manage when roles are provided)", true, json!([]), Some(req_body("CreateGroupRequest")), "201", ref_schema("UserGroupRecord"))
+        }),
+    );
+    add(
+        "/api/groups/{id}",
+        json!({
+            "get": op("getGroup", "groups", "Get a named user group with its members, roles, and resolved effective permissions (users:manage or roles:manage)", true, json!([id_param.clone()]), None, "200", ref_schema("UserGroupRecord")),
+            "patch": op("updateGroup", "groups", "Update a user group's display name, description, external OIDC claim, or role bindings (users:manage for metadata, roles:manage for roles)", true, json!([id_param.clone()]), Some(req_body("UpdateGroupRequest")), "200", ref_schema("UserGroupRecord")),
+            "delete": op("deleteGroup", "groups", "Delete a user group and immediately revoke active sessions for all affected members (users:manage)", true, json!([id_param.clone()]), None, "200", ref_schema("DeleteGroupResponse"))
+        }),
+    );
+    add(
+        "/api/groups/{id}/members",
+        json!({
+            "post": op("addGroupMember", "groups", "Add a user to a named user group with separation-of-duties enforcement (users:manage)", true, json!([id_param.clone()]), Some(req_body("AddGroupMemberRequest")), "200", ref_schema("UserGroupRecord"))
+        }),
+    );
+    add(
+        "/api/groups/{id}/members/{user_id}",
+        json!({
+            "delete": op("removeGroupMember", "groups", "Remove a user from a named user group and immediately revoke their active sessions (users:manage)", true, json!([id_param.clone(), user_id_param]), None, "200", ref_schema("UserGroupRecord"))
+        }),
+    );
+    add(
+        "/api/groups/{id}/roles",
+        json!({
+            "put": op("setGroupRoles", "groups", "Replace a user group's assigned RBAC roles with separation-of-duties enforcement and immediate session revocation when roles are removed (roles:manage)", true, json!([id_param.clone()]), Some(req_body("SetGroupRolesRequest")), "200", ref_schema("UserGroupRecord"))
+        }),
+    );
     add(
         "/api/connections",
         json!({
@@ -3248,6 +3287,7 @@ fn build_schemas() -> Value {
                 "built_in": { "type": "boolean" },
                 "permissions": { "type": "array", "items": ref_schema("Permission") },
                 "user_count": { "type": "integer", "minimum": 0 },
+                "group_count": { "type": "integer", "minimum": 0 },
                 "created_at": { "type": "string", "format": "date-time" },
                 "updated_at": { "type": "string", "format": "date-time" }
             }
@@ -3285,6 +3325,121 @@ fn build_schemas() -> Value {
             "properties": {
                 "role_id": { "type": "string", "format": "uuid" },
                 "deleted": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
+        "GroupMembershipSource",
+        json!({
+            "type": "string",
+            "enum": ["local", "oidc"]
+        }),
+    );
+    add(
+        "UserGroupSummary",
+        json!({
+            "type": "object",
+            "required": ["id", "slug", "display_name", "roles", "source"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "slug": { "type": "string" },
+                "display_name": { "type": "string" },
+                "external_claim": { "type": ["string", "null"] },
+                "roles": { "type": "array", "items": { "type": "string" } },
+                "source": ref_schema("GroupMembershipSource")
+            }
+        }),
+    );
+    add(
+        "GroupMemberSummary",
+        json!({
+            "type": "object",
+            "required": ["user_id", "username", "display_name", "active", "source", "added_at"],
+            "properties": {
+                "user_id": { "type": "string", "format": "uuid" },
+                "username": { "type": "string" },
+                "display_name": { "type": "string" },
+                "active": { "type": "boolean" },
+                "source": ref_schema("GroupMembershipSource"),
+                "added_at": { "type": "string", "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "UserGroupRecord",
+        json!({
+            "type": "object",
+            "required": ["id", "slug", "display_name", "description", "roles", "effective_permissions", "members", "member_count", "created_at", "updated_at"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "slug": { "type": "string" },
+                "display_name": { "type": "string" },
+                "description": { "type": "string" },
+                "external_claim": { "type": ["string", "null"] },
+                "roles": { "type": "array", "items": { "type": "string" } },
+                "effective_permissions": { "type": "array", "items": ref_schema("Permission") },
+                "members": { "type": "array", "items": ref_schema("GroupMemberSummary") },
+                "member_count": { "type": "integer", "minimum": 0 },
+                "created_at": { "type": "string", "format": "date-time" },
+                "updated_at": { "type": "string", "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "CreateGroupRequest",
+        json!({
+            "type": "object",
+            "required": ["slug", "display_name"],
+            "properties": {
+                "slug": { "type": "string" },
+                "display_name": { "type": "string" },
+                "description": { "type": "string" },
+                "external_claim": { "type": ["string", "null"] },
+                "roles": { "type": "array", "items": { "type": "string" } }
+            }
+        }),
+    );
+    add(
+        "UpdateGroupRequest",
+        json!({
+            "type": "object",
+            "properties": {
+                "display_name": { "type": ["string", "null"] },
+                "description": { "type": ["string", "null"] },
+                "external_claim": { "type": ["string", "null"] },
+                "roles": { "type": ["array", "null"], "items": { "type": "string" } }
+            }
+        }),
+    );
+    add(
+        "AddGroupMemberRequest",
+        json!({
+            "type": "object",
+            "required": ["user_id"],
+            "properties": {
+                "user_id": { "type": "string", "format": "uuid" }
+            }
+        }),
+    );
+    add(
+        "SetGroupRolesRequest",
+        json!({
+            "type": "object",
+            "required": ["roles"],
+            "properties": {
+                "roles": { "type": "array", "items": { "type": "string" } }
+            }
+        }),
+    );
+    add(
+        "DeleteGroupResponse",
+        json!({
+            "type": "object",
+            "required": ["group_id", "deleted", "revoked_sessions"],
+            "properties": {
+                "group_id": { "type": "string", "format": "uuid" },
+                "deleted": { "type": "boolean" },
+                "revoked_sessions": { "type": "integer", "minimum": 0 }
             }
         }),
     );
@@ -3395,6 +3550,7 @@ fn build_schemas() -> Value {
                 "display_name": { "type": "string" },
                 "email": { "type": ["string", "null"], "format": "email" },
                 "roles": { "type": "array", "items": { "type": "string" } },
+                "groups": { "type": "array", "items": ref_schema("UserGroupSummary") },
                 "permissions": { "type": "array", "items": ref_schema("Permission") },
                 "permission_overrides": { "type": "array", "items": ref_schema("PermissionOverride") },
                 "active": { "type": "boolean" },
@@ -8822,6 +8978,9 @@ fn build_schemas() -> Value {
                 "role_created",
                 "role_updated",
                 "role_deleted",
+                "group_created",
+                "group_updated",
+                "group_deleted",
                 "key_created",
                 "key_updated",
                 "key_deleted",

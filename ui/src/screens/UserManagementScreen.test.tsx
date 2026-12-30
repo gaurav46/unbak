@@ -472,11 +472,13 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     const tabs = await screen.findAllByRole('tab');
     expect(tabs).toHaveLength(3);
     const usersTab = screen.getByRole('tab', { name: /^users$/i });
+    const groupsTab = screen.getByRole('tab', { name: /^groups$/i });
     const rolesTab = screen.getByRole('tab', { name: /roles & permissions/i });
     const appsTab = screen.getByRole('tab', { name: /^applications$/i });
 
     expect(usersTab).toHaveAttribute('aria-selected', 'true');
     expect(usersTab).toHaveAttribute('tabindex', '0');
+    expect(groupsTab).toHaveAttribute('tabindex', '-1');
     expect(rolesTab).toHaveAttribute('tabindex', '-1');
 
     // UsersTab: sr-only h2 precedes card h3 and CreateUserForm h3, and User accounts is a region.
@@ -494,13 +496,19 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     const firstH3Index = usersHeadings.findIndex((h) => h.tagName === 'H3');
     expect(firstH3Index).toBeGreaterThan(0);
 
-    // ArrowRight switches to Roles & Permissions and moves focus.
+    // ArrowRight switches from Users to Groups, then to Roles & Permissions.
     usersTab.focus();
+    await user.keyboard('{ArrowRight}');
+    expect(groupsTab).toHaveFocus();
+    expect(groupsTab).toHaveAttribute('aria-selected', 'true');
+    expect(groupsTab).toHaveAttribute('tabindex', '0');
+    expect(usersTab).toHaveAttribute('tabindex', '-1');
+
     await user.keyboard('{ArrowRight}');
     expect(rolesTab).toHaveFocus();
     expect(rolesTab).toHaveAttribute('aria-selected', 'true');
     expect(rolesTab).toHaveAttribute('tabindex', '0');
-    expect(usersTab).toHaveAttribute('tabindex', '-1');
+    expect(groupsTab).toHaveAttribute('tabindex', '-1');
 
     const rolesPanel = await screen.findByRole('tabpanel', { name: /roles & permissions/i });
     expect(

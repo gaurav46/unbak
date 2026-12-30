@@ -8,6 +8,7 @@ import { useCurrentUser, useSession } from '../context/SessionContext';
 import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
 import type { AccessTab } from '../lib/router';
 import { ApplicationsTab } from './user-management/ApplicationsTab';
+import { GroupsTab } from './user-management/GroupsTab';
 import { OidcStatusCard } from './user-management/OidcStatusCard';
 import { RolesTab } from './user-management/RolesTab';
 import { UsersTab } from './user-management/UsersTab';
@@ -15,9 +16,11 @@ import { UsersTab } from './user-management/UsersTab';
 export interface UserManagementScreenProps {
   selectedTab?: AccessTab | null;
   selectedUserId?: string | null;
+  selectedGroupId?: string | null;
   selectedRoleId?: string | null;
   onSelectTab?: (tab: AccessTab) => void;
   onSelectUser?: (userId: string | null) => void;
+  onSelectGroup?: (groupId: string | null) => void;
   onSelectRole?: (roleId: string | null) => void;
   onRegisterDirtyGuard?: RegisterDirtyGuard;
   onRequestNavigation?: RequestNavigation;
@@ -26,9 +29,11 @@ export interface UserManagementScreenProps {
 export function UserManagementScreen({
   selectedTab: routeTab = null,
   selectedUserId = null,
+  selectedGroupId = null,
   selectedRoleId = null,
   onSelectTab,
   onSelectUser,
+  onSelectGroup,
   onSelectRole,
   onRegisterDirtyGuard,
   onRequestNavigation,
@@ -44,13 +49,20 @@ export function UserManagementScreen({
   const availableTabs = useMemo<TabItem<AccessTab>[]>(() => {
     const tabs: TabItem<AccessTab>[] = [];
     if (canManageUsers) tabs.push({ id: 'users', label: 'Users' });
+    if (canManageUsers || canManageRoles) tabs.push({ id: 'groups', label: 'Groups' });
     if (canManageRoles) tabs.push({ id: 'roles', label: 'Roles & Permissions' });
     if (canManageUsers) tabs.push({ id: 'applications', label: 'Applications' });
     return tabs;
   }, [canManageUsers, canManageRoles]);
 
   const [localTab, setLocalTab] = useState<AccessTab | null>(null);
-  const inferredTab: AccessTab | null = selectedRoleId ? 'roles' : selectedUserId ? 'users' : null;
+  const inferredTab: AccessTab | null = selectedRoleId
+    ? 'roles'
+    : selectedGroupId
+      ? 'groups'
+      : selectedUserId
+        ? 'users'
+        : null;
   const selectedTab = onSelectTab ? (routeTab ?? inferredTab) : (localTab ?? inferredTab);
   const activeTab: AccessTab | null =
     selectedTab && availableTabs.some((t) => t.id === selectedTab)
@@ -124,6 +136,19 @@ export function UserManagementScreen({
                       />
                       <OidcStatusCard />
                     </div>
+                  );
+                }
+                if (tabId === 'groups' && (canManageUsers || canManageRoles)) {
+                  return (
+                    <GroupsTab
+                      currentUserId={currentUser.id}
+                      canManageUsers={canManageUsers}
+                      canManageRoles={canManageRoles}
+                      selectedGroupId={selectedGroupId}
+                      onSelectGroup={onSelectGroup}
+                      onRegisterDirtyGuard={onRegisterDirtyGuard}
+                      onRequestNavigation={onRequestNavigation}
+                    />
                   );
                 }
                 if (tabId === 'roles' && canManageRoles) {
