@@ -1904,4 +1904,78 @@ describe('LeafTransformParamsEditor', () => {
     expect(addSelect).not.toHaveAttribute('aria-describedby');
     expect(within(list).getAllByRole('listitem')).toHaveLength(2);
   });
+
+  describe('random_boolean editor', () => {
+    it('renders data-free notice, synchronizes slider and numeric percent_true input, and toggles consistent and preserve_nulls', async () => {
+      const user = userEvent.setup();
+      const onChange = vi.fn();
+
+      function ControlledHarness() {
+        const [params, setParams] = useState<TransformParams | null>({
+          percent_true: 50,
+          preserve_nulls: true,
+        });
+        return (
+          <LeafTransformParamsEditor
+            action="random_boolean"
+            params={params}
+            editable
+            maxKeepLast={4}
+            draftSourceKey="rand-bool-test"
+            tableColumns={SAMPLE_COLUMNS}
+            currentColumnName="is_vip_patient"
+            onChange={(next) => {
+              onChange(next);
+              setParams(next);
+            }}
+          />
+        );
+      }
+
+      render(<ControlledHarness />);
+
+      expect(
+        screen.getByText(/data-free generator permitted on sensitive lower-env columns/i),
+      ).toBeInTheDocument();
+      expect(screen.getByText('50% true / 50% false')).toBeInTheDocument();
+
+      const slider = screen.getByLabelText('Percent true slider');
+      const input = screen.getByLabelText(/^percent true$/i);
+      expect(slider).toHaveValue('50');
+      expect(input).toHaveValue(50);
+
+      fireEvent.change(slider, { target: { value: '30' } });
+      expect(onChange).toHaveBeenLastCalledWith({ percent_true: 30, preserve_nulls: true });
+      expect(input).toHaveValue(30);
+      expect(screen.getByText('30% true / 70% false')).toBeInTheDocument();
+
+      await user.clear(input);
+      await user.type(input, '125');
+      expect(screen.getByText(/percent true must be between 0 and 100/i)).toBeInTheDocument();
+      expect(input).toHaveAttribute('aria-invalid', 'true');
+
+      await user.clear(input);
+      await user.type(input, '75.5');
+      expect(onChange).toHaveBeenLastCalledWith({ percent_true: 75.5, preserve_nulls: true });
+      expect(screen.getByText('75.5% true / 24.5% false')).toBeInTheDocument();
+      expect(input).not.toHaveAttribute('aria-invalid', 'true');
+
+      const consistentCheckbox = screen.getByLabelText('Consistent output (keyed)');
+      await user.click(consistentCheckbox);
+      expect(onChange).toHaveBeenLastCalledWith({
+        percent_true: 75.5,
+        preserve_nulls: true,
+        consistent: true,
+      });
+
+      const preserveNullsCheckbox = screen.getByLabelText(/preserve null values/i);
+      expect(preserveNullsCheckbox).toBeChecked();
+      await user.click(preserveNullsCheckbox);
+      expect(onChange).toHaveBeenLastCalledWith({
+        percent_true: 75.5,
+        preserve_nulls: false,
+        consistent: true,
+      });
+    });
+  });
 });

@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "apache-airflow-providers-unbak"
+version = "0.1.0"
+description = "Apache Airflow provider for triggering, monitoring, and aborting unbak de-identification runs."
+readme = "../README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+dependencies = [
+    "apache-airflow>=2.9.0",
+    "unbak-sdk>=0.1.0,<1.0.0",
+]
+
+[project.entry-points."apache_airflow_provider"]
+provider_info = "airflow.providers.unbak.get_provider_info:get_provider_info"
+
+[project.urls]
+Homepage = "https://github.com/gaurav46/unbak"
+Repository = "https://github.com/gaurav46/unbak"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["airflow.providers.unbak*"]
+namespaces = true

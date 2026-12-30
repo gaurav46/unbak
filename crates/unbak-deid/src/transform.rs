@@ -63,6 +63,7 @@ use crate::geo::{
     geo_pair_arrays_with_context,
 };
 use crate::noise::{CompiledNoisePrefixes, NoiseScratch, noise_array_with_ref};
+use crate::random_boolean::{CompiledRandomBooleanPrefixes, random_boolean_array_with_ref};
 use crate::random_number::{CompiledRandomNumberPrefixes, random_number_array_with_ref};
 use crate::random_timestamp::{CompiledRandomTimestampPrefixes, random_timestamp_array_with_ref};
 use crate::redact::{cast_array, generalize_array, null_array, redact_array};
@@ -111,6 +112,7 @@ enum CompiledColumnRuleHmac {
     CustomCategorical(CompiledCategoricalPrefixes),
     CharacterScramble(CompiledCharacterScramblePrefixes),
     RandomNumber(CompiledRandomNumberPrefixes),
+    RandomBoolean(CompiledRandomBooleanPrefixes),
     RandomTimestamp(CompiledRandomTimestampPrefixes),
     Continuous(CompiledContinuousPrefixes),
     EventTimestamps(CompiledEventTimestampsPrefixes),
@@ -2349,6 +2351,43 @@ impl DeidTransform {
                     &mut ctx.categorical_rng,
                 )
             }
+            ColumnRule::RandomBoolean {
+                percent_true,
+                consistent,
+                key_ref,
+                preserve_nulls,
+                ..
+            } => {
+                let key_ctx = self.resolve_optional_consistent_key_context(
+                    *consistent,
+                    key_ref.as_deref(),
+                    entity_type,
+                    None,
+                    consistency_key_column,
+                    ctx.batch,
+                    &mut ctx.entity_keys,
+                )?;
+                let precompiled = match compiled_column_hmac {
+                    Some(CompiledColumnRuleHmac::RandomBoolean(p)) => Some(p),
+                    _ => None,
+                };
+                #[cfg(test)]
+                if *consistent && precompiled.is_none() {
+                    ctx.stats.column_hmac_runtime_rebuilds += 1;
+                }
+                random_boolean_array_with_ref(
+                    &col_plan.name,
+                    src_arr.as_ref(),
+                    *percent_true,
+                    *preserve_nulls,
+                    key_ctx.entity_type,
+                    key_ctx.key,
+                    key_ctx.entity_keys,
+                    row_indices,
+                    precompiled,
+                    &mut ctx.categorical_rng,
+                )
+            }
             ColumnRule::RandomTimestamp {
                 start_timestamp,
                 end_timestamp,
@@ -3544,6 +3583,16 @@ fn compile_column_rule_hmac(
             let key = keys.get(key_ref.as_deref().unwrap_or(""))?;
             Some(CompiledColumnRuleHmac::RandomNumber(
                 CompiledRandomNumberPrefixes::compile(column, entity_type, key, cross_column),
+            ))
+        }
+        ColumnRule::RandomBoolean {
+            consistent: true,
+            key_ref,
+            ..
+        } => {
+            let key = keys.get(key_ref.as_deref().unwrap_or(""))?;
+            Some(CompiledColumnRuleHmac::RandomBoolean(
+                CompiledRandomBooleanPrefixes::compile(column, entity_type, key, cross_column),
             ))
         }
         ColumnRule::RandomTimestamp {
