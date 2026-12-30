@@ -76,6 +76,10 @@ name = "aggregate_transform_hot_path"
 harness = false
 
 [[bench]]
+name = "dead_letter_bisect"
+harness = false
+
+[[bench]]
 name = "deid_pipeline_overlap"
 harness = false
 
