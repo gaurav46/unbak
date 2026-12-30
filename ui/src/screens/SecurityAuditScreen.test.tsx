@@ -1418,11 +1418,15 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
       name: /post-quantum signed audit log/i,
     });
 
-    const knownActorSpan = await within(auditSection).findByTitle(adminUser.id);
-    expect(knownActorSpan).toHaveTextContent('casey.admin');
+    const knownActorId = await within(auditSection).findByText(`(Actor ID: ${adminUser.id})`);
+    expect(knownActorId).toHaveClass('sr-only');
+    expect(knownActorId.parentElement).toHaveTextContent('casey.admin');
+    expect(knownActorId.parentElement?.querySelector('[title]')).toBeNull();
 
-    const unknownActorSpan = within(auditSection).getByTitle(unknownActorUuid);
-    expect(unknownActorSpan).toHaveTextContent('00000000…9999');
+    const unknownActorId = within(auditSection).getByText(`(Actor ID: ${unknownActorUuid})`);
+    expect(unknownActorId).toHaveClass('sr-only');
+    expect(unknownActorId.parentElement).toHaveTextContent('00000000…9999');
+    expect(unknownActorId.parentElement?.querySelector('[title]')).toBeNull();
   });
 
   it('closes the detail drawer on filter changes, sort order changes, reset, and pagination, and surfaces clipboard errors', async () => {
@@ -3374,5 +3378,28 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
         'Showing 1 matching audit entry, sorted newest first.',
       );
     });
+  });
+
+  it('exposes aliased actor UUID via sr-only text without hover-only title attributes or nested buttons', async () => {
+    renderAppAs('casey.admin', 'security');
+
+    expect(await screen.findByText('system.pqc.bootstrap')).toBeInTheDocument();
+
+    const auditList = screen.getByRole('region', { name: /post-quantum signed audit log/i });
+    const rowButtons = within(auditList)
+      .getAllByRole('button')
+      .filter((btn) => btn.hasAttribute('aria-pressed'));
+    expect(rowButtons.length).toBeGreaterThan(0);
+
+    for (const rowBtn of rowButtons) {
+      expect(rowBtn.querySelectorAll('button')).toHaveLength(0);
+      expect(rowBtn.querySelectorAll('span[title]')).toHaveLength(0);
+    }
+
+    const aliasedActorNotes = within(auditList).getAllByText(/\(Actor ID: [^)]+\)/);
+    expect(aliasedActorNotes.length).toBeGreaterThan(0);
+    for (const note of aliasedActorNotes) {
+      expect(note).toHaveClass('sr-only');
+    }
   });
 });
