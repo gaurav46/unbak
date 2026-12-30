@@ -136,7 +136,7 @@ use crate::models::{
     ValidateInvitationResponse, ValidatePasswordResetResponse, WorkerActivityKind,
     WorkerFleetStatus, WorkerFleetSummary, WorkerFleetTransition, WorkerHealthStatus,
     WorkerMemoryTelemetry, WorkerStatus, WorkspacePipelineHealthSummaryResponse,
-    WorkspaceSignupSettings, WorkspaceSmtpSettings,
+    WorkspaceSignupSettings, WorkspaceSmtpSettings, normalize_optional_worker_zone,
 };
 use crate::notifications::ResolvedEventScope;
 use crate::privacy::{is_sensitive_label, resolve_recommended_action};
@@ -6923,6 +6923,7 @@ impl StoreInner {
             diagnostic_logging: false,
             diagnostic_expires_at: None,
             diagnostic_reason: None,
+            worker_zone: pipeline.worker_zone.clone(),
             partitions: Vec::new(),
         };
         self.insert_run(run.clone());
@@ -7197,6 +7198,7 @@ impl StoreInner {
             diagnostic_logging: false,
             diagnostic_expires_at: None,
             diagnostic_reason: None,
+            worker_zone: pipeline_snapshot.worker_zone.clone(),
             partitions: Vec::new(),
         };
         self.insert_run(run.clone());
@@ -7720,6 +7722,10 @@ impl StoreInner {
                         audit_permit,
                     )
                 } else {
+                    let connection_worker_zone = self
+                        .connections
+                        .get(&pipeline_snapshot.connection_id)
+                        .and_then(|c| c.worker_zone.clone());
                     let job = DiscoveryJob {
                         id: Uuid::new_v4(),
                         connection_id: pipeline_snapshot.connection_id,
@@ -7735,6 +7741,7 @@ impl StoreInner {
                         created_at: now,
                         started_at: None,
                         finished_at: None,
+                        worker_zone: connection_worker_zone,
                     };
                     self.insert_pending_discovery_job(job.clone());
                     self.defer_scheduled_pipeline_for_discovery(
@@ -8064,37 +8071,76 @@ impl StoreInner {
         deactivated
     }
 
-    fn has_leaseable_probe_job(&self, now: Timestamp) -> bool {
-        !self.pending_probe_jobs.is_empty()
-            || self
-                .probe_lease_expiries
-                .first()
-                .is_some_and(|&(exp, _)| exp <= now)
+    fn run_worker_zone(&self, run_id: Uuid) -> Option<&str> {
+        self.runs
+            .get(&run_id)
+            .and_then(|run| run.worker_zone.as_deref())
     }
 
-    fn has_leaseable_discovery_job(&self, now: Timestamp) -> bool {
-        !self.pending_discovery_jobs.is_empty()
-            || self
+    fn has_leaseable_probe_job(&self, worker_zone: Option<&str>, now: Timestamp) -> bool {
+        self.pending_probe_jobs.iter().any(|&(_, id)| {
+            self.probe_jobs
+                .get(&id)
+                .is_some_and(|entry| entry.job.worker_zone.as_deref() == worker_zone)
+        }) || (self
+            .probe_lease_expiries
+            .first()
+            .is_some_and(|&(exp, _)| exp <= now)
+            && self
+                .probe_lease_expiries
+                .range(..=(now, Uuid::max()))
+                .any(|&(_, id)| {
+                    self.probe_jobs.get(&id).is_some_and(|entry| {
+                        entry.job.status == ProbeJobStatus::Leased
+                            && entry.job.lease_expires_at.is_some_and(|exp| exp <= now)
+                            && entry.job.worker_zone.as_deref() == worker_zone
+                    })
+                }))
+    }
+
+    fn has_leaseable_discovery_job(&self, worker_zone: Option<&str>, now: Timestamp) -> bool {
+        self.pending_discovery_jobs.iter().any(|&(_, id)| {
+            self.discovery_jobs
+                .get(&id)
+                .is_some_and(|job| job.worker_zone.as_deref() == worker_zone)
+        }) || (self
+            .discovery_lease_expiries
+            .first()
+            .is_some_and(|&(exp, _)| exp <= now)
+            && self
                 .discovery_lease_expiries
-                .first()
-                .is_some_and(|&(exp, _)| exp <= now)
+                .range(..=(now, Uuid::max()))
+                .any(|&(_, id)| {
+                    self.discovery_jobs.get(&id).is_some_and(|job| {
+                        job.status == DiscoveryJobStatus::Leased
+                            && job.lease_expires_at.is_some_and(|exp| exp <= now)
+                            && job.worker_zone.as_deref() == worker_zone
+                    })
+                }))
     }
 
     fn lease_next_probe_job_locked(
         &mut self,
         worker_id: &str,
+        worker_zone: Option<&str>,
         lease_ttl_secs: Option<i64>,
         now: Timestamp,
     ) -> Result<Option<LeasedProbeJob>> {
         let ttl_secs = clamp_probe_lease_ttl(lease_ttl_secs);
         self.reap_expired_pending_probe_jobs(now);
-        let mut best: Option<(Timestamp, Uuid)> = self.pending_probe_jobs.first().copied();
+        let mut best: Option<(Timestamp, Uuid)> =
+            self.pending_probe_jobs.iter().copied().find(|&(_, id)| {
+                self.probe_jobs
+                    .get(&id)
+                    .is_some_and(|entry| entry.job.worker_zone.as_deref() == worker_zone)
+            });
         for &(_, candidate_id) in self.probe_lease_expiries.range(..=(now, Uuid::max())) {
             let Some(entry) = self.probe_jobs.get(&candidate_id) else {
                 continue;
             };
             if entry.job.status != ProbeJobStatus::Leased
                 || !entry.job.lease_expires_at.is_some_and(|exp| exp <= now)
+                || entry.job.worker_zone.as_deref() != worker_zone
             {
                 continue;
             }
@@ -8255,19 +8301,29 @@ impl StoreInner {
     fn lease_next_discovery_job_locked(
         &mut self,
         worker_id: &str,
+        worker_zone: Option<&str>,
         lease_ttl_secs: Option<i64>,
         now: Timestamp,
     ) -> Result<Option<LeasedDiscoveryJob>> {
         let ttl_secs = clamp_lease_ttl(lease_ttl_secs);
         let _ = self.reap_expired_pending_discovery_jobs(now);
 
-        let mut best: Option<(Timestamp, Uuid)> = self.pending_discovery_jobs.first().copied();
+        let mut best: Option<(Timestamp, Uuid)> =
+            self.pending_discovery_jobs
+                .iter()
+                .copied()
+                .find(|&(_, id)| {
+                    self.discovery_jobs
+                        .get(&id)
+                        .is_some_and(|job| job.worker_zone.as_deref() == worker_zone)
+                });
         for &(_, candidate_id) in self.discovery_lease_expiries.range(..=(now, Uuid::max())) {
             let Some(job) = self.discovery_jobs.get(&candidate_id) else {
                 continue;
             };
             if job.status != DiscoveryJobStatus::Leased
                 || !job.lease_expires_at.is_some_and(|exp| exp <= now)
+                || job.worker_zone.as_deref() != worker_zone
             {
                 continue;
             }
@@ -8405,16 +8461,19 @@ impl StoreInner {
         &mut self,
         worker_id: &str,
         run_id: Option<Uuid>,
+        worker_zone: Option<&str>,
         lease_ttl_secs: Option<i64>,
         now: Timestamp,
     ) -> Result<Option<RunPartition>> {
         let ttl_secs = clamp_lease_ttl(lease_ttl_secs);
 
         // Pick deterministic earliest leaseable partition (pending OR expired lease) for active run,
-        // skipping pipelines whose unexpired active lease count meets or exceeds max_concurrent_partitions.
+        // enforcing strict worker zone equality and skipping pipelines whose unexpired active lease
+        // count meets or exceeds max_concurrent_partitions.
         let mut cap_cache: HashMap<Uuid, bool> = HashMap::new();
         if let Some(rid) = run_id
             && (!self.is_run_active(rid)
+                || self.run_worker_zone(rid) != worker_zone
                 || !self.is_run_under_pipeline_concurrency_cap(rid, now, &mut cap_cache))
         {
             return Ok(None);
@@ -8432,6 +8491,7 @@ impl StoreInner {
                         continue;
                     };
                     if !self.is_run_active(rid)
+                        || self.run_worker_zone(rid) != worker_zone
                         || !self.is_run_under_pipeline_concurrency_cap(rid, now, &mut cap_cache)
                     {
                         continue;
@@ -8452,6 +8512,7 @@ impl StoreInner {
                 continue;
             }
             if !self.is_run_active(part.run_id)
+                || self.run_worker_zone(part.run_id) != worker_zone
                 || part.status != PartitionStatus::Pending
                 || !part.next_attempt_at.is_some_and(|next_at| next_at <= now)
                 || part.attempts >= part.max_attempts
@@ -8475,6 +8536,7 @@ impl StoreInner {
                 continue;
             }
             if !self.is_run_active(part.run_id)
+                || self.run_worker_zone(part.run_id) != worker_zone
                 || part.status != PartitionStatus::Leased
                 || !part.lease_expires_at.is_some_and(|exp| exp <= now)
                 || part.attempts >= part.max_attempts
@@ -8603,11 +8665,17 @@ impl StoreInner {
         Ok(Some(leased))
     }
 
-    fn has_leaseable_partition(&self, run_id: Option<Uuid>, now: Timestamp) -> bool {
+    fn has_leaseable_partition(
+        &self,
+        run_id: Option<Uuid>,
+        worker_zone: Option<&str>,
+        now: Timestamp,
+    ) -> bool {
         let mut cap_cache: HashMap<Uuid, bool> = HashMap::new();
         match run_id {
             Some(rid) => {
                 if !self.is_run_active(rid)
+                    || self.run_worker_zone(rid) != worker_zone
                     || !self.is_run_under_pipeline_concurrency_cap(rid, now, &mut cap_cache)
                 {
                     return false;
@@ -8661,6 +8729,7 @@ impl StoreInner {
                 if self.pending_by_run.iter().any(|(&rid, run_pending)| {
                     !run_pending.is_empty()
                         && self.is_run_active(rid)
+                        && self.run_worker_zone(rid) == worker_zone
                         && self.is_run_under_pipeline_concurrency_cap(rid, now, &mut cap_cache)
                 }) {
                     return true;
@@ -8675,6 +8744,7 @@ impl StoreInner {
                         .any(|&(_, part_row_id)| {
                             self.partitions.get(&part_row_id).is_some_and(|part| {
                                 self.is_run_active(part.run_id)
+                                    && self.run_worker_zone(part.run_id) == worker_zone
                                     && part.status == PartitionStatus::Pending
                                     && part.next_attempt_at.is_some_and(|t| t <= now)
                                     && part.attempts < part.max_attempts
@@ -8697,6 +8767,7 @@ impl StoreInner {
                         .any(|&(_, part_row_id)| {
                             self.partitions.get(&part_row_id).is_some_and(|part| {
                                 self.is_run_active(part.run_id)
+                                    && self.run_worker_zone(part.run_id) == worker_zone
                                     && part.status == PartitionStatus::Leased
                                     && part.lease_expires_at.is_some_and(|exp| exp <= now)
                                     && part.attempts < part.max_attempts
@@ -10203,6 +10274,7 @@ const MAX_TRACKED_WORKER_ID_CHARS: usize = 128;
 #[derive(Debug, Clone)]
 struct TrackedWorker {
     worker_id: String,
+    zone: Option<String>,
     first_seen_at: Timestamp,
     last_seen_at: Timestamp,
     activity_kind: WorkerActivityKind,
@@ -10249,6 +10321,7 @@ impl WorkerRegistry {
         activity_kind: WorkerActivityKind,
         active_job_id: Option<String>,
         memory_telemetry: WorkerMemoryTelemetry,
+        reported_zone: Option<Option<String>>,
         now: Timestamp,
     ) -> Option<WorkerFleetTransition> {
         let trimmed = raw_worker_id.trim();
@@ -10283,6 +10356,9 @@ impl WorkerRegistry {
                     existing.effective_memory_ceiling_bytes = Some(val);
                 }
             }
+            if let Some(zone) = reported_zone {
+                existing.zone = zone;
+            }
             existing.last_seen_at = now;
             existing.activity_kind = activity_kind;
             existing.active_job_id = active_job_id;
@@ -10308,6 +10384,7 @@ impl WorkerRegistry {
             worker_id.clone(),
             TrackedWorker {
                 worker_id: worker_id.clone(),
+                zone: reported_zone.flatten(),
                 first_seen_at: now,
                 last_seen_at: now,
                 activity_kind,
@@ -10409,6 +10486,7 @@ impl WorkerRegistry {
                     };
                 WorkerStatus {
                     worker_id: w.worker_id.clone(),
+                    zone: w.zone.clone(),
                     status,
                     first_seen_at: w.first_seen_at,
                     last_seen_at: w.last_seen_at,
@@ -11608,6 +11686,7 @@ impl InMemoryStore {
                     created_at: now,
                     latest_snapshot_id: None,
                     is_sample: false,
+                    worker_zone: None,
                 },
             );
         }
@@ -11624,6 +11703,7 @@ impl InMemoryStore {
                 created_by: Some(actor_id),
                 created_at: now,
                 is_sample: false,
+                worker_zone: None,
             },
         );
 
@@ -11753,6 +11833,7 @@ impl InMemoryStore {
                 run_timeout_secs: None,
                 partition_timeout_secs: None,
                 memory_limit_bytes: None,
+                worker_zone: None,
                 destination_namespace_mode: DestinationNamespaceMode::DestinationDefined,
                 destination_namespace_format: None,
                 destination_table_prefix: None,
@@ -11825,6 +11906,7 @@ impl InMemoryStore {
             diagnostic_logging: false,
             diagnostic_expires_at: None,
             diagnostic_reason: None,
+            worker_zone: None,
             partitions: Vec::new(),
         });
 
@@ -17261,6 +17343,8 @@ impl MetadataStore for InMemoryStore {
         }
         reject_credential_keys_in_config(&req.config)?;
         validate_connection_config(&req.kind, &req.config, self.allowed_backup_dir.as_deref())?;
+        let worker_zone = normalize_optional_worker_zone(req.worker_zone.as_deref())
+            .map_err(ServerError::Validation)?;
         self.audited_write(|guard| {
             if guard.connections.values().any(|c| c.name == req.name) {
                 return Err(ServerError::Conflict(format!(
@@ -17305,6 +17389,7 @@ impl MetadataStore for InMemoryStore {
                 config: req.config,
                 secret_id: req.secret_id,
                 ssh_tunnel_secret_id: req.ssh_tunnel_secret_id,
+                worker_zone,
                 created_by: Some(actor.id()),
                 created_at: Timestamp::now(),
                 latest_snapshot_id: None,
@@ -17348,6 +17433,12 @@ impl MetadataStore for InMemoryStore {
         if let Some(ref config) = req.config {
             reject_credential_keys_in_config(config)?;
         }
+        let next_worker_zone_patch = match req.worker_zone {
+            Some(opt) => Some(
+                normalize_optional_worker_zone(opt.as_deref()).map_err(ServerError::Validation)?,
+            ),
+            None => None,
+        };
         self.audited_write(|guard| {
             let existing = guard
                 .connections
@@ -17429,6 +17520,10 @@ impl MetadataStore for InMemoryStore {
                 config: next_config,
                 secret_id: next_secret_id,
                 ssh_tunnel_secret_id: next_ssh_tunnel_secret_id,
+                worker_zone: match next_worker_zone_patch {
+                    Some(zone) => zone,
+                    None => existing.worker_zone.clone(),
+                },
                 created_by: existing.created_by,
                 created_at: existing.created_at,
                 latest_snapshot_id: None,
@@ -17585,6 +17680,8 @@ impl MetadataStore for InMemoryStore {
         }
         reject_credential_keys_in_config(&req.config)?;
         validate_sink_object_store_url(&req.kind, req.object_store_url.as_deref())?;
+        let worker_zone = normalize_optional_worker_zone(req.worker_zone.as_deref())
+            .map_err(ServerError::Validation)?;
         self.audited_write(|guard| {
             if guard.sinks.values().any(|s| s.name == req.name) {
                 return Err(ServerError::Conflict(format!(
@@ -17619,6 +17716,7 @@ impl MetadataStore for InMemoryStore {
                 config: req.config,
                 secret_id: req.secret_id,
                 ssh_tunnel_secret_id: req.ssh_tunnel_secret_id,
+                worker_zone,
                 created_by: Some(actor.id()),
                 created_at: Timestamp::now(),
                 is_sample: false,
@@ -17664,6 +17762,12 @@ impl MetadataStore for InMemoryStore {
         if let Some(Some(ref url)) = req.object_store_url {
             validate_object_store_url(url)?;
         }
+        let next_worker_zone_patch = match req.worker_zone {
+            Some(opt) => Some(
+                normalize_optional_worker_zone(opt.as_deref()).map_err(ServerError::Validation)?,
+            ),
+            None => None,
+        };
         self.audited_write(|guard| {
             let existing =
                 guard
@@ -17736,6 +17840,10 @@ impl MetadataStore for InMemoryStore {
                 config: next_config,
                 secret_id: next_secret_id,
                 ssh_tunnel_secret_id: next_ssh_tunnel_secret_id,
+                worker_zone: match next_worker_zone_patch {
+                    Some(zone) => zone,
+                    None => existing.worker_zone.clone(),
+                },
                 created_by: existing.created_by,
                 created_at: existing.created_at,
                 is_sample: existing.is_sample,
@@ -19154,6 +19262,7 @@ impl MetadataStore for InMemoryStore {
                 ));
             }
             let connection_name = conn.name.clone();
+            let connection_worker_zone = conn.worker_zone.clone();
 
             let now = Timestamp::now();
             let _ = guard.reap_expired_pending_discovery_jobs(now);
@@ -19200,6 +19309,7 @@ impl MetadataStore for InMemoryStore {
                 created_at: Timestamp::now(),
                 started_at: None,
                 finished_at: None,
+                worker_zone: connection_worker_zone,
             };
             guard.insert_pending_discovery_job(job.clone());
             let audit_event = AuditEvent {
@@ -19781,6 +19891,26 @@ impl MetadataStore for InMemoryStore {
         memory_telemetry: WorkerMemoryTelemetry,
         now: Timestamp,
     ) -> Result<Option<WorkerFleetTransition>> {
+        self.record_worker_activity_with_telemetry_and_zone(
+            worker_id,
+            activity_kind,
+            active_job_id,
+            memory_telemetry,
+            None,
+            now,
+        )
+        .await
+    }
+
+    async fn record_worker_activity_with_telemetry_and_zone(
+        &self,
+        worker_id: &str,
+        activity_kind: WorkerActivityKind,
+        active_job_id: Option<String>,
+        memory_telemetry: WorkerMemoryTelemetry,
+        reported_zone: Option<Option<String>>,
+        now: Timestamp,
+    ) -> Result<Option<WorkerFleetTransition>> {
         let mut guard = self
             .worker_registry
             .write()
@@ -19790,6 +19920,7 @@ impl MetadataStore for InMemoryStore {
             activity_kind,
             active_job_id,
             memory_telemetry,
+            reported_zone,
             now,
         ))
     }
@@ -19828,18 +19959,25 @@ impl MetadataStore for InMemoryStore {
                 "worker_id must be non-empty".to_owned(),
             ));
         }
+        let worker_zone =
+            normalize_optional_worker_zone(req.zone.as_deref()).map_err(ServerError::Validation)?;
 
         // Shared read-lock fast path for idle worker polls: avoid write-lock acquisition
         // when no pending jobs exist and no active lease has expired.
         {
             let guard = self.read()?;
-            if !guard.has_leaseable_discovery_job(now) {
+            if !guard.has_leaseable_discovery_job(worker_zone.as_deref(), now) {
                 return Ok(None);
             }
         }
 
         let mut guard = self.write()?;
-        guard.lease_next_discovery_job_locked(&req.worker_id, req.lease_ttl_secs, now)
+        guard.lease_next_discovery_job_locked(
+            &req.worker_id,
+            worker_zone.as_deref(),
+            req.lease_ttl_secs,
+            now,
+        )
     }
 
     async fn heartbeat_discovery_job(
@@ -19986,6 +20124,7 @@ impl MetadataStore for InMemoryStore {
             created_at: now,
             started_at: None,
             finished_at: None,
+            worker_zone: target.worker_zone.clone(),
         };
         guard.probe_jobs.insert(
             job_id,
@@ -20016,16 +20155,23 @@ impl MetadataStore for InMemoryStore {
         now: Timestamp,
     ) -> Result<Option<LeasedProbeJob>> {
         let worker_id = validate_probe_worker_id(&req.worker_id)?;
+        let worker_zone =
+            normalize_optional_worker_zone(req.zone.as_deref()).map_err(ServerError::Validation)?;
 
         {
             let guard = self.read()?;
-            if !guard.has_leaseable_probe_job(now) {
+            if !guard.has_leaseable_probe_job(worker_zone.as_deref(), now) {
                 return Ok(None);
             }
         }
 
         let mut guard = self.write()?;
-        guard.lease_next_probe_job_locked(worker_id, req.lease_ttl_secs, now)
+        guard.lease_next_probe_job_locked(
+            worker_id,
+            worker_zone.as_deref(),
+            req.lease_ttl_secs,
+            now,
+        )
     }
 
     async fn report_probe_progress(
@@ -23215,6 +23361,9 @@ impl MetadataStore for InMemoryStore {
             Some(req.memory_limit_bytes),
             None,
         )?;
+        let pipeline_worker_zone = normalize_optional_worker_zone(req.worker_zone.as_deref())
+            .map_err(ServerError::Validation)?;
+        let pipeline_worker_zone_ref = &pipeline_worker_zone;
         let now = Timestamp::now();
         let incoming_schedules = req.schedules;
         let incoming_cron = req.schedule_cron;
@@ -23434,6 +23583,7 @@ impl MetadataStore for InMemoryStore {
                             run_timeout_secs: execution_limits.run_timeout_secs,
                             partition_timeout_secs: execution_limits.partition_timeout_secs,
                             memory_limit_bytes: execution_limits.memory_limit_bytes,
+                            worker_zone: pipeline_worker_zone_ref.clone(),
                             destination_namespace_mode: naming.namespace_mode,
                             destination_namespace_format: naming.namespace_format,
                             destination_table_prefix: naming.table_prefix,
@@ -23836,6 +23986,7 @@ impl MetadataStore for InMemoryStore {
                         run_timeout_secs: source.run_timeout_secs,
                         partition_timeout_secs: source.partition_timeout_secs,
                         memory_limit_bytes: source.memory_limit_bytes,
+                        worker_zone: source.worker_zone.clone(),
                         destination_namespace_mode: naming.namespace_mode,
                         destination_namespace_format: naming.namespace_format,
                         destination_table_prefix: naming.table_prefix,
@@ -23925,6 +24076,13 @@ impl MetadataStore for InMemoryStore {
         let req_run_timeout_secs = req.run_timeout_secs;
         let req_partition_timeout_secs = req.partition_timeout_secs;
         let req_memory_limit_bytes = req.memory_limit_bytes;
+        let next_worker_zone_patch = match req.worker_zone {
+            Some(opt) => Some(
+                normalize_optional_worker_zone(opt.as_deref()).map_err(ServerError::Validation)?,
+            ),
+            None => None,
+        };
+        let next_worker_zone_patch_ref = &next_worker_zone_patch;
         let req_destination_namespace_mode = req.destination_namespace_mode;
         let req_destination_namespace_format = req.destination_namespace_format;
         let req_destination_table_prefix = req.destination_table_prefix;
@@ -24387,6 +24545,10 @@ impl MetadataStore for InMemoryStore {
                             run_timeout_secs: execution_limits.run_timeout_secs,
                             partition_timeout_secs: execution_limits.partition_timeout_secs,
                             memory_limit_bytes: execution_limits.memory_limit_bytes,
+                            worker_zone: match next_worker_zone_patch_ref {
+                                Some(zone) => zone.clone(),
+                                None => existing.worker_zone.clone(),
+                            },
                             destination_namespace_mode: ready.naming.namespace_mode,
                             destination_namespace_format: ready.naming.namespace_format,
                             destination_table_prefix: ready.naming.table_prefix,
@@ -24535,6 +24697,7 @@ impl MetadataStore for InMemoryStore {
                 run_timeout_secs: pipeline.run_timeout_secs,
                 partition_timeout_secs: pipeline.partition_timeout_secs,
                 memory_limit_bytes: pipeline.memory_limit_bytes,
+                worker_zone: pipeline.worker_zone.clone(),
                 destination_namespace_mode: pipeline.destination_namespace_mode,
                 destination_namespace_format: pipeline.destination_namespace_format.clone(),
                 destination_table_prefix: pipeline.destination_table_prefix.clone(),
@@ -24645,6 +24808,8 @@ impl MetadataStore for InMemoryStore {
             Some(cfg.memory_limit_bytes),
             None,
         )?;
+        let next_worker_zone = normalize_optional_worker_zone(cfg.worker_zone.as_deref())
+            .map_err(ServerError::Validation)?;
         let now = Timestamp::now();
         let activate_schedule = req.activate_schedule;
         let cfg_schedules = cfg.schedules;
@@ -24737,6 +24902,7 @@ impl MetadataStore for InMemoryStore {
         let next_name_ref = &next_name;
         let next_tag_ids_ref = &next_tag_ids;
         let resolved_schedules_ref = &resolved_schedules;
+        let next_worker_zone_ref = &next_worker_zone;
 
         let max_audit_events = match import_mode {
             PipelineImportMode::Create => {
@@ -24992,6 +25158,7 @@ impl MetadataStore for InMemoryStore {
                                     run_timeout_secs: execution_limits.run_timeout_secs,
                                     partition_timeout_secs: execution_limits.partition_timeout_secs,
                                     memory_limit_bytes: execution_limits.memory_limit_bytes,
+                                    worker_zone: next_worker_zone_ref.clone(),
                                     destination_namespace_mode: naming.namespace_mode,
                                     destination_namespace_format: naming.namespace_format,
                                     destination_table_prefix: naming.table_prefix,
@@ -25054,6 +25221,7 @@ impl MetadataStore for InMemoryStore {
                                     run_timeout_secs: execution_limits.run_timeout_secs,
                                     partition_timeout_secs: execution_limits.partition_timeout_secs,
                                     memory_limit_bytes: execution_limits.memory_limit_bytes,
+                                    worker_zone: next_worker_zone_ref.clone(),
                                     destination_namespace_mode: naming.namespace_mode,
                                     destination_namespace_format: naming.namespace_format,
                                     destination_table_prefix: naming.table_prefix,
@@ -27453,6 +27621,7 @@ impl MetadataStore for InMemoryStore {
                                 ctx.pipeline.include_destination_metadata_columns,
                                 destination_targets,
                                 policy_tables_total,
+                                ctx.pipeline.worker_zone.clone(),
                             ))
                         }
                     };
@@ -27470,6 +27639,7 @@ impl MetadataStore for InMemoryStore {
                         include_destination_metadata_columns,
                         destination_targets,
                         policy_tables_total,
+                        worker_zone,
                     )) = commit_meta
                     else {
                         if attempt < MAX_RUN_PLANNING_RETRIES {
@@ -27554,6 +27724,7 @@ impl MetadataStore for InMemoryStore {
                         diagnostic_logging,
                         diagnostic_expires_at,
                         diagnostic_reason: diagnostic_reason.clone(),
+                        worker_zone,
                         partitions: Vec::new(),
                     };
                     guard.insert_run(run.clone());
@@ -28899,45 +29070,61 @@ impl MetadataStore for InMemoryStore {
                 "worker_id must be non-empty".to_owned(),
             ));
         }
+        let worker_zone =
+            normalize_optional_worker_zone(req.zone.as_deref()).map_err(ServerError::Validation)?;
 
         // Shared read-lock fast path for idle worker polls: avoid write-lock acquisition
         // when no pending partitions exist and no active lease has expired.
         {
             let guard = self.read()?;
-            if !guard.has_leaseable_partition(req.run_id, now) {
+            if !guard.has_leaseable_partition(req.run_id, worker_zone.as_deref(), now) {
                 return Ok(None);
             }
         }
 
         let mut guard = self.write()?;
-        guard.lease_next_partition_locked(&req.worker_id, req.run_id, req.lease_ttl_secs, now)
+        guard.lease_next_partition_locked(
+            &req.worker_id,
+            req.run_id,
+            worker_zone.as_deref(),
+            req.lease_ttl_secs,
+            now,
+        )
     }
 
     async fn lease_next_work(&self, req: LeaseWorkRequest, now: Timestamp) -> Result<LeasedWork> {
         let probe_worker_id = validate_probe_worker_id(&req.worker_id)?;
+        let worker_zone =
+            normalize_optional_worker_zone(req.zone.as_deref()).map_err(ServerError::Validation)?;
 
         // Shared read-lock fast path: idle unified claims return `none` without taking the write lock.
         {
             let guard = self.read()?;
-            if !guard.has_leaseable_probe_job(now)
-                && !guard.has_leaseable_discovery_job(now)
-                && !guard.has_leaseable_partition(req.run_id, now)
+            if !guard.has_leaseable_probe_job(worker_zone.as_deref(), now)
+                && !guard.has_leaseable_discovery_job(worker_zone.as_deref(), now)
+                && !guard.has_leaseable_partition(req.run_id, worker_zone.as_deref(), now)
             {
                 return Ok(LeasedWork::None);
             }
         }
 
         let mut guard = self.write()?;
-        if let Some(lease) =
-            guard.lease_next_probe_job_locked(probe_worker_id, req.lease_ttl_secs, now)?
-        {
+        if let Some(lease) = guard.lease_next_probe_job_locked(
+            probe_worker_id,
+            worker_zone.as_deref(),
+            req.lease_ttl_secs,
+            now,
+        )? {
             return Ok(LeasedWork::Probe {
                 lease: Box::new(lease),
             });
         }
-        if let Some(lease) =
-            guard.lease_next_discovery_job_locked(probe_worker_id, req.lease_ttl_secs, now)?
-        {
+        if let Some(lease) = guard.lease_next_discovery_job_locked(
+            probe_worker_id,
+            worker_zone.as_deref(),
+            req.lease_ttl_secs,
+            now,
+        )? {
             return Ok(LeasedWork::Discovery {
                 lease: Box::new(lease),
             });
@@ -28945,6 +29132,7 @@ impl MetadataStore for InMemoryStore {
         if let Some(partition) = guard.lease_next_partition_locked(
             probe_worker_id,
             req.run_id,
+            worker_zone.as_deref(),
             req.lease_ttl_secs,
             now,
         )? {
@@ -34286,6 +34474,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -34300,6 +34489,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -34415,6 +34605,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -34445,6 +34636,7 @@ mod tests {
                     lease_ttl_secs: Some(10),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -34463,6 +34655,7 @@ mod tests {
                     lease_ttl_secs: Some(10),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0 + SignedDuration::from_secs(5),
             )
@@ -34479,6 +34672,7 @@ mod tests {
                     lease_ttl_secs: Some(30),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0 + SignedDuration::from_secs(11),
             )
@@ -34541,6 +34735,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -34695,6 +34890,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             ));
             let waker = std::task::Waker::noop();
@@ -36710,6 +36906,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -36723,6 +36920,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -36737,6 +36935,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -36751,6 +36950,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -36850,6 +37050,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -36936,6 +37137,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -37031,6 +37233,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -37045,6 +37248,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -37981,6 +38185,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -37995,6 +38200,7 @@ mod tests {
                     secret_id: None,
                     object_store_url: Some("s3://bucket/lineage-test".to_owned()),
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -38072,6 +38278,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -38147,6 +38354,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -38204,6 +38412,7 @@ mod tests {
                         lease_ttl_secs: Some(60),
                         default_memory_limit_bytes: None,
                         effective_memory_ceiling_bytes: None,
+                        zone: None,
                     },
                     t0,
                 )
@@ -38376,6 +38585,7 @@ mod tests {
                         lease_ttl_secs: Some(60),
                         default_memory_limit_bytes: None,
                         effective_memory_ceiling_bytes: None,
+                        zone: None,
                     },
                     t0,
                 )
@@ -38605,6 +38815,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -38647,6 +38858,7 @@ mod tests {
                         lease_ttl_secs: Some(60),
                         default_memory_limit_bytes: None,
                         effective_memory_ceiling_bytes: None,
+                        zone: None,
                     },
                     t_due,
                 )
@@ -38665,6 +38877,7 @@ mod tests {
                         lease_ttl_secs: Some(60),
                         default_memory_limit_bytes: None,
                         effective_memory_ceiling_bytes: None,
+                        zone: None,
                     },
                     t_due,
                 )
@@ -38719,6 +38932,7 @@ mod tests {
                     lease_ttl_secs: Some(10),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -38733,6 +38947,7 @@ mod tests {
                     lease_ttl_secs: Some(10),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -38751,6 +38966,7 @@ mod tests {
                     lease_ttl_secs: Some(10),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t1,
             )
@@ -38787,6 +39003,7 @@ mod tests {
                     lease_ttl_secs: Some(10),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t1,
             )
@@ -38831,6 +39048,7 @@ mod tests {
                         lease_ttl_secs: Some(10),
                         default_memory_limit_bytes: None,
                         effective_memory_ceiling_bytes: None,
+                        zone: None,
                     },
                     t_reclaim,
                 )
@@ -38894,6 +39112,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t3,
             )
@@ -38933,6 +39152,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -38947,6 +39167,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -38987,6 +39208,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 next_attempt_at,
             )
@@ -39074,6 +39296,7 @@ mod tests {
                         lease_ttl_secs: Some(60),
                         default_memory_limit_bytes: None,
                         effective_memory_ceiling_bytes: None,
+                        zone: None,
                     },
                     t0 + SignedDuration::from_secs(120),
                 )
@@ -39106,6 +39329,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -39138,6 +39362,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -39186,6 +39411,7 @@ mod tests {
                         lease_ttl_secs: Some(60),
                         default_memory_limit_bytes: None,
                         effective_memory_ceiling_bytes: None,
+                        zone: None,
                     },
                     t0 + SignedDuration::from_secs(120),
                 )
@@ -39225,6 +39451,7 @@ mod tests {
                         lease_ttl_secs: Some(60),
                         default_memory_limit_bytes: None,
                         effective_memory_ceiling_bytes: None,
+                        zone: None,
                     },
                     t0,
                 )
@@ -39347,6 +39574,7 @@ mod tests {
                     diagnostic_logging: false,
                     diagnostic_expires_at: None,
                     diagnostic_reason: None,
+                    worker_zone: None,
                 });
             }
             assert!(guard.partitions.len() >= 10_244);
@@ -39373,6 +39601,7 @@ mod tests {
                         lease_ttl_secs: Some(60),
                         default_memory_limit_bytes: None,
                         effective_memory_ceiling_bytes: None,
+                        zone: None,
                     },
                     t0,
                 )
@@ -39456,6 +39685,7 @@ mod tests {
                     config: json!({"bucket": "synthetic-bucket"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -39691,6 +39921,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "worker-disc".to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -39789,6 +40020,7 @@ mod tests {
                     config: json!({"bucket": "synthetic-bucket"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -39803,6 +40035,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -40022,6 +40255,7 @@ mod tests {
                     config: json!({"bucket": "synthetic-bucket"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -40036,6 +40270,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -40222,6 +40457,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -40344,6 +40580,7 @@ mod tests {
             diagnostic_logging: false,
             diagnostic_expires_at: None,
             diagnostic_reason: None,
+            worker_zone: None,
         };
 
         store
@@ -40539,6 +40776,7 @@ mod tests {
                         lease_ttl_secs: Some(60),
                         default_memory_limit_bytes: None,
                         effective_memory_ceiling_bytes: None,
+                        zone: None,
                     },
                     t0,
                 )
@@ -40740,6 +40978,7 @@ mod tests {
                     diagnostic_logging: false,
                     diagnostic_expires_at: None,
                     diagnostic_reason: None,
+                    worker_zone: None,
                 });
             }
             assert!(
@@ -40955,6 +41194,7 @@ mod tests {
                     diagnostic_logging: false,
                     diagnostic_expires_at: None,
                     diagnostic_reason: None,
+                    worker_zone: None,
                 });
                 expected_newest_first.push(hist_run_id);
             }
@@ -41060,6 +41300,7 @@ mod tests {
                     diagnostic_logging: false,
                     diagnostic_expires_at: None,
                     diagnostic_reason: None,
+                    worker_zone: None,
                 });
                 expected_all_newest_first.push(run_id);
                 if pipe_id == pipeline.id {
@@ -41217,6 +41458,7 @@ mod tests {
                     diagnostic_logging: false,
                     diagnostic_expires_at: None,
                     diagnostic_reason: None,
+                    worker_zone: None,
                 });
             }
         }
@@ -41562,6 +41804,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -41645,6 +41888,7 @@ mod tests {
                     created_at,
                     started_at: None,
                     finished_at: None,
+                    worker_zone: None,
                 });
             }
             // Add an older terminal job on conn_a to verify list_discovery_jobs descending order.
@@ -41666,6 +41910,7 @@ mod tests {
                     created_at: old_ts,
                     started_at: Some(old_ts),
                     finished_at: Some(old_ts),
+                    worker_zone: None,
                 },
             );
             guard
@@ -41686,6 +41931,7 @@ mod tests {
                     LeaseDiscoveryJobRequest {
                         worker_id: format!("worker-{idx}"),
                         lease_ttl_secs: Some(60),
+                        zone: None,
                     },
                     t0 + SignedDuration::from_secs(2),
                 )
@@ -41730,6 +41976,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "worker-1".to_owned(),
                     lease_ttl_secs: Some(10),
+                    zone: None,
                 },
                 t0,
             )
@@ -41753,6 +42000,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "worker-2".to_owned(),
                     lease_ttl_secs: Some(10),
+                    zone: None,
                 },
                 t1,
             )
@@ -41802,6 +42050,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "worker-3".to_owned(),
                     lease_ttl_secs: Some(30),
+                    zone: None,
                 },
                 t1 + SignedDuration::from_secs(15),
             )
@@ -41880,6 +42129,7 @@ mod tests {
                     created_at: t0 + SignedDuration::from_secs(idx as i64),
                     started_at: None,
                     finished_at: None,
+                    worker_zone: None,
                 });
             }
         }
@@ -41933,6 +42183,7 @@ mod tests {
                         created_at,
                         started_at: Some(created_at),
                         finished_at: Some(created_at),
+                        worker_zone: None,
                     },
                 );
                 guard.terminal_discovery_jobs.insert((created_at, job_id));
@@ -41969,6 +42220,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "w-clean".to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 newly_enqueued.created_at + SignedDuration::from_secs(1),
             )
@@ -42050,6 +42302,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "w-stale".to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 second.created_at + SignedDuration::from_secs(1),
             )
@@ -42165,6 +42418,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "w-late".to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 fresh.created_at + SignedDuration::from_secs(DISCOVERY_JOB_PENDING_TTL_SECS),
             )
@@ -42229,6 +42483,7 @@ mod tests {
                     LeaseDiscoveryJobRequest {
                         worker_id: "idle-worker".to_owned(),
                         lease_ttl_secs: Some(60),
+                        zone: None,
                     },
                     now,
                 )
@@ -42253,6 +42508,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "worker-1".to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 t0,
             )
@@ -42273,6 +42529,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "worker-2".to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 t0 + SignedDuration::from_secs(60),
             )
@@ -42316,6 +42573,7 @@ mod tests {
                         lease_ttl_secs: Some(60),
                         default_memory_limit_bytes: None,
                         effective_memory_ceiling_bytes: None,
+                        zone: None,
                     },
                     now,
                 )
@@ -42354,6 +42612,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -42389,6 +42648,7 @@ mod tests {
                     lease_ttl_secs: Some(120),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -42410,6 +42670,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t1,
             )
@@ -42447,6 +42708,7 @@ mod tests {
                         lease_ttl_secs: Some(60),
                         default_memory_limit_bytes: None,
                         effective_memory_ceiling_bytes: None,
+                        zone: None,
                     },
                     t_cur,
                 )
@@ -42512,6 +42774,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -42525,6 +42788,7 @@ mod tests {
                     config: json!({"host": "localhost", "port": 5432, "database": "synth"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -42538,6 +42802,7 @@ mod tests {
                     config: json!({"host": "localhost", "port": 5432, "database": "synth"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -42713,6 +42978,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "idx-worker".to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -42841,6 +43107,7 @@ mod tests {
                     config: json!({"host": "localhost", "port": 5432, "database": "synth"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -42955,6 +43222,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -42970,6 +43238,7 @@ mod tests {
                     config: json!({"host": "localhost", "port": 5432, "database": "synth"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -43061,6 +43330,7 @@ mod tests {
                         config: json!({"host": "localhost", "port": 5432, "database": "synth"}),
                         secret_id: None,
                         ssh_tunnel_secret_id: None,
+                        worker_zone: None,
                     },
                 )
                 .await
@@ -43168,6 +43438,7 @@ mod tests {
                     LeaseDiscoveryJobRequest {
                         worker_id: "bench-worker".to_owned(),
                         lease_ttl_secs: Some(60),
+                        zone: None,
                     },
                     Timestamp::now(),
                 )
@@ -43243,6 +43514,7 @@ mod tests {
                     config: json!({"host": "localhost", "port": 5432, "database": "synth"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -43480,6 +43752,7 @@ mod tests {
                     config: json!({"host": "localhost", "port": 5432, "database": "synth"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -43639,6 +43912,7 @@ mod tests {
                     config: json!({"host": "localhost", "port": 5432, "database": "synth"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -43738,6 +44012,7 @@ mod tests {
                     config: json!({"host": "pg-synth.local", "database": "synth"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -43752,6 +44027,7 @@ mod tests {
                     config: json!({"host": "ch-synth.local", "database": "synth"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -43831,6 +44107,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -43873,6 +44150,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -43914,6 +44192,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -43962,6 +44241,7 @@ mod tests {
                         lease_ttl_secs: Some(60),
                         default_memory_limit_bytes: None,
                         effective_memory_ceiling_bytes: None,
+                        zone: None,
                     },
                     t0,
                 )
@@ -44021,6 +44301,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -44150,6 +44431,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -44235,6 +44517,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -44346,6 +44629,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -44360,6 +44644,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -44410,6 +44695,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -44478,6 +44764,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -44632,6 +44919,7 @@ mod tests {
                     lease_ttl_secs: Some(30),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -44648,6 +44936,7 @@ mod tests {
                     lease_ttl_secs: Some(300),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -44662,6 +44951,7 @@ mod tests {
                     lease_ttl_secs: Some(300),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -44694,6 +44984,7 @@ mod tests {
                     lease_ttl_secs: Some(300),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0 + SignedDuration::from_secs(60),
             )
@@ -44790,6 +45081,7 @@ mod tests {
                     lease_ttl_secs: Some(300),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0 + SignedDuration::from_secs(80),
             )
@@ -44834,6 +45126,7 @@ mod tests {
                     lease_ttl_secs: Some(300),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0 + SignedDuration::from_secs(85),
             )
@@ -44920,6 +45213,7 @@ mod tests {
                     lease_ttl_secs: Some(30),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -44936,7 +45230,7 @@ mod tests {
                 "final-attempt lease must remain excluded from lease_expiries"
             );
             assert_eq!(guard.count_active_leases_for_pipeline(pipe_id, t0), 1);
-            assert!(!guard.has_leaseable_partition(None, t0));
+            assert!(!guard.has_leaseable_partition(None, None, t0));
         }
 
         // Second poll must be blocked by max_concurrent_partitions = 1.
@@ -44948,6 +45242,7 @@ mod tests {
                     lease_ttl_secs: Some(30),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0 + SignedDuration::from_secs(10),
             )
@@ -44987,7 +45282,7 @@ mod tests {
                 guard.count_active_leases_for_pipeline(pipe_id, t_after_orig),
                 1
             );
-            assert!(!guard.has_leaseable_partition(Some(run.id), t_after_orig));
+            assert!(!guard.has_leaseable_partition(Some(run.id), None, t_after_orig));
         }
     }
 
@@ -45028,6 +45323,7 @@ mod tests {
                     lease_ttl_secs: Some(30),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -45041,7 +45337,7 @@ mod tests {
         {
             let guard = store.read().expect("read lock");
             assert_eq!(guard.count_active_leases_for_pipeline(pipe_id, t_before), 1);
-            assert!(!guard.has_leaseable_partition(None, t_before));
+            assert!(!guard.has_leaseable_partition(None, None, t_before));
         }
 
         // At exact expiry boundary (exp == now, so exp > now is false) with NO prior write:
@@ -45053,7 +45349,7 @@ mod tests {
                 guard.count_active_leases_for_pipeline(pipe_id, t_at_expiry),
                 0
             );
-            assert!(guard.has_leaseable_partition(None, t_at_expiry));
+            assert!(guard.has_leaseable_partition(None, None, t_at_expiry));
         }
 
         let p1 = store
@@ -45064,6 +45360,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t_at_expiry,
             )
@@ -45145,6 +45442,7 @@ mod tests {
                     lease_ttl_secs: Some(300),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -45172,6 +45470,7 @@ mod tests {
                         lease_ttl_secs: Some(300),
                         default_memory_limit_bytes: None,
                         effective_memory_ceiling_bytes: None,
+                        zone: None,
                     },
                     t0,
                 )
@@ -45193,6 +45492,7 @@ mod tests {
                     lease_ttl_secs: Some(300),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -45237,6 +45537,7 @@ mod tests {
                         lease_ttl_secs: Some(if idx == 3 { 15 } else { 300 }),
                         default_memory_limit_bytes: None,
                         effective_memory_ceiling_bytes: None,
+                        zone: None,
                     },
                     t0,
                 )
@@ -45302,6 +45603,7 @@ mod tests {
                     lease_ttl_secs: Some(300),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0 + SignedDuration::from_secs(20),
             )
@@ -45355,6 +45657,7 @@ mod tests {
                     lease_ttl_secs: Some(300),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0 + SignedDuration::from_secs(35),
             )
@@ -45403,6 +45706,7 @@ mod tests {
                     lease_ttl_secs: Some(300),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0 + SignedDuration::from_secs(40),
             )
@@ -45494,6 +45798,7 @@ mod tests {
                         lease_ttl_secs: Some(300),
                         default_memory_limit_bytes: None,
                         effective_memory_ceiling_bytes: None,
+                        zone: None,
                     },
                     t0,
                 )
@@ -45631,6 +45936,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -45645,6 +45951,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -45691,6 +45998,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -45752,6 +46060,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -45847,6 +46156,7 @@ mod tests {
                         lease_ttl_secs: Some(60),
                         default_memory_limit_bytes: None,
                         effective_memory_ceiling_bytes: None,
+                        zone: None,
                     },
                     t0,
                 )
@@ -45888,6 +46198,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -46089,6 +46400,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 now,
             )
@@ -46131,6 +46443,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 now,
             )
@@ -46263,6 +46576,7 @@ mod tests {
                     config: json!({"bucket": "synthetic-bucket"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -46277,6 +46591,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -46490,6 +46805,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: worker_id.to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -46536,6 +46852,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -46934,6 +47251,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -46996,6 +47314,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "w1".to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -47080,6 +47399,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "w1".to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -47154,6 +47474,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "w1".to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -47199,6 +47520,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "w2".to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -47265,6 +47587,7 @@ mod tests {
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
                     object_store_url: Some("s3://bucket/offload-test".to_owned()),
+                    worker_zone: None,
                 },
             )
             .await
@@ -47362,6 +47685,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -47388,6 +47712,7 @@ mod tests {
                     lease_ttl_secs: Some(3600),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -47420,6 +47745,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "disc-w1".to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -47546,6 +47872,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "w-init".to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -47649,6 +47976,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "w-v2".to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -48445,6 +48773,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -48603,6 +48932,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -49284,6 +49614,7 @@ mod tests {
                     object_store_url: None,
                     secret_id: Some(created.id),
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
                 vec![],
             )
@@ -49462,6 +49793,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -49645,6 +49977,7 @@ mod tests {
                     config: json!({"host": "pg.example.com", "port": 5432, "database": "claims"}),
                     secret_id: Some(conn_secret.id),
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -49661,6 +49994,7 @@ mod tests {
                     object_store_url: None,
                     secret_id: Some(sink_secret.id),
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -49699,6 +50033,7 @@ mod tests {
                     object_store_url: None,
                     secret_id: Some(conn_secret.id),
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
                 vec![],
             )
@@ -49716,6 +50051,7 @@ mod tests {
                     object_store_url: None,
                     secret_id: Some(conn_secret.id),
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
                 vec![],
             )
@@ -49733,6 +50069,7 @@ mod tests {
                     object_store_url: None,
                     secret_id: Some(conn_secret.id),
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
                 vec![],
             )
@@ -50059,6 +50396,7 @@ mod tests {
                         created_at: Timestamp::now(),
                         latest_snapshot_id: None,
                         is_sample: false,
+                        worker_zone: None,
                     },
                 );
             }
@@ -50480,6 +50818,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -50494,6 +50833,7 @@ mod tests {
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
                     object_store_url: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -50902,6 +51242,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -50916,6 +51257,7 @@ mod tests {
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
                     object_store_url: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -51652,6 +51994,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 now,
             )
@@ -51704,6 +52047,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 now,
             )
@@ -51904,6 +52248,7 @@ mod tests {
                     lease_ttl_secs: Some(3600),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -51918,6 +52263,7 @@ mod tests {
                     lease_ttl_secs: Some(3600),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -52412,6 +52758,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 now,
             )
@@ -52426,6 +52773,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 now,
             )
@@ -52635,6 +52983,7 @@ mod tests {
             object_store_url: None,
             secret_id: None,
             ssh_tunnel_secret_id: None,
+            worker_zone: None,
         }
     }
 
@@ -52653,6 +53002,7 @@ mod tests {
                 LeaseProbeJobRequest {
                     worker_id: "  worker-a  ".to_owned(),
                     lease_ttl_secs: Some(30),
+                    zone: None,
                 },
                 now,
             )
@@ -52797,6 +53147,7 @@ mod tests {
                 LeaseProbeJobRequest {
                     worker_id: "worker-a".to_owned(),
                     lease_ttl_secs: Some(30),
+                    zone: None,
                 },
                 now,
             )
@@ -52904,6 +53255,7 @@ mod tests {
                 LeaseProbeJobRequest {
                     worker_id: "worker-a".to_owned(),
                     lease_ttl_secs: Some(30),
+                    zone: None,
                 },
                 now + SignedDuration::from_secs(1),
             )
@@ -52949,6 +53301,7 @@ mod tests {
                     LeaseProbeJobRequest {
                         worker_id: "   ".to_owned(),
                         lease_ttl_secs: None,
+                        zone: None,
                     },
                     now,
                 )
@@ -53115,6 +53468,7 @@ mod tests {
                 LeaseProbeJobRequest {
                     worker_id: "worker-a".to_owned(),
                     lease_ttl_secs: Some(30),
+                    zone: None,
                 },
                 now,
             )
@@ -53200,6 +53554,7 @@ mod tests {
                             created_at,
                             started_at: Some(created_at),
                             finished_at: Some(created_at),
+                            worker_zone: None,
                         },
                         target: test_probe_target_spec(),
                     },
@@ -53220,6 +53575,7 @@ mod tests {
                 LeaseProbeJobRequest {
                     worker_id: "worker-evict".to_owned(),
                     lease_ttl_secs: Some(30),
+                    zone: None,
                 },
                 now,
             )
@@ -53256,6 +53612,7 @@ mod tests {
                 LeaseProbeJobRequest {
                     worker_id: "worker-evict".to_owned(),
                     lease_ttl_secs: Some(30),
+                    zone: None,
                 },
                 now + SignedDuration::from_secs(1),
             )
@@ -53306,6 +53663,7 @@ mod tests {
                         created_at: expired_created_at,
                         started_at: None,
                         finished_at: None,
+                        worker_zone: None,
                     },
                     target: test_probe_target_spec(),
                 },
@@ -53375,6 +53733,7 @@ mod tests {
                     config: json!({"url": "https://127.0.0.1:8443", "database": "default"}),
                     secret_id: Some(ch_secret.id),
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -53393,6 +53752,7 @@ mod tests {
                     }),
                     secret_id: Some(pg_secret.id),
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -53409,6 +53769,7 @@ mod tests {
                     config: json!({"url": "http://127.0.0.1:9999", "database": "default"}),
                     secret_id: Some(ch_secret.id),
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -53427,6 +53788,7 @@ mod tests {
                     config: Some(json!({"url": "http://127.0.0.1:8443", "database": "default"})),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -53450,6 +53812,7 @@ mod tests {
                         config: Some(bad_cfg.clone()),
                         secret_id: None,
                         ssh_tunnel_secret_id: None,
+                        worker_zone: None,
                     },
                 )
                 .await
@@ -53476,6 +53839,7 @@ mod tests {
                     })),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -53499,6 +53863,7 @@ mod tests {
                     })),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -53659,6 +54024,7 @@ mod tests {
                     config: pg_cfg_a.clone(),
                     secret_id: None,
                     ssh_tunnel_secret_id: Some(ssh_secret.id),
+                    worker_zone: None,
                 },
             )
             .await
@@ -53722,6 +54088,7 @@ mod tests {
                         config: Some(bad_cfg.clone()),
                         secret_id: None,
                         ssh_tunnel_secret_id: None,
+                        worker_zone: None,
                     },
                 )
                 .await
@@ -53756,6 +54123,7 @@ mod tests {
                     })),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -53784,6 +54152,7 @@ mod tests {
                     config: pg_cfg_b.clone(),
                     secret_id: None,
                     ssh_tunnel_secret_id: Some(ssh_secret.id),
+                    worker_zone: None,
                 },
             )
             .await
@@ -53812,6 +54181,7 @@ mod tests {
                     config: pg_cfg_b.clone(),
                     secret_id: None,
                     ssh_tunnel_secret_id: Some(ssh_secret.id),
+                    worker_zone: None,
                 },
             )
             .await
@@ -53843,6 +54213,7 @@ mod tests {
                     config: ch_cfg_a,
                     secret_id: None,
                     ssh_tunnel_secret_id: Some(ch_ssh_secret.id),
+                    worker_zone: None,
                 },
             )
             .await
@@ -53864,6 +54235,7 @@ mod tests {
                     config: pg_cfg_a,
                     secret_id: None,
                     ssh_tunnel_secret_id: Some(ch_ssh_secret.id),
+                    worker_zone: None,
                 },
             )
             .await
@@ -53887,6 +54259,7 @@ mod tests {
                     config: Some(pg_cfg_b.clone()),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -53922,6 +54295,7 @@ mod tests {
                     }),
                     secret_id: None,
                     ssh_tunnel_secret_id: Some(ssh_secret.id),
+                    worker_zone: None,
                 },
             )
             .await
@@ -53967,6 +54341,7 @@ mod tests {
                         latest_snapshot_id: None,
                         ssh_tunnel_secret_id: None,
                         is_sample: false,
+                        worker_zone: None,
                     },
                 );
             }
@@ -54004,6 +54379,7 @@ mod tests {
                         created_at,
                         started_at: Some(created_at),
                         finished_at: Some(created_at),
+                        worker_zone: None,
                     },
                 );
                 guard
@@ -54116,6 +54492,7 @@ mod tests {
             diagnostic_logging: false,
             diagnostic_expires_at: None,
             diagnostic_reason: None,
+            worker_zone: None,
         };
 
         // Insert active Planned run on (pipe_a, pv_a, t1).
@@ -54218,6 +54595,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -54333,6 +54711,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -54405,6 +54784,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -54471,6 +54851,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0 + SignedDuration::from_secs(10),
             )
@@ -54643,6 +55024,7 @@ mod tests {
             diagnostic_logging: false,
             diagnostic_expires_at: None,
             diagnostic_reason: None,
+            worker_zone: None,
         };
 
         // Seed terminal runs with even smaller UUIDs to confirm they are ignored.
@@ -54896,6 +55278,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t_lease_0,
             )
@@ -54941,6 +55324,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t_lease_1,
             )
@@ -54980,6 +55364,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t_re_lease_1,
             )
@@ -55041,6 +55426,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t_retry_lease_1,
             )
@@ -55107,6 +55493,7 @@ mod tests {
                     config: json!({ "host": "localhost", "port": 5432 }),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -55121,6 +55508,7 @@ mod tests {
                     config: json!({ "endpoint": "http://localhost:8123", "database": "analytics" }),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -55219,6 +55607,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -55265,6 +55654,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -55295,6 +55685,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -55365,6 +55756,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await;
@@ -55472,6 +55864,7 @@ mod tests {
                     config: json!({ "host": "localhost", "port": 5432 }),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -55486,6 +55879,7 @@ mod tests {
                     config: json!({ "endpoint": "http://localhost:8123", "database": "analytics" }),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -55585,6 +55979,7 @@ mod tests {
                         run_timeout_secs: None,
                         partition_timeout_secs: None,
                         memory_limit_bytes: None,
+                        worker_zone: None,
                     },
                 )
                 .await
@@ -55630,6 +56025,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -55730,6 +56126,7 @@ mod tests {
                         lease_ttl_secs: Some(60),
                         default_memory_limit_bytes: None,
                         effective_memory_ceiling_bytes: None,
+                        zone: None,
                     },
                     now,
                 )
@@ -55796,6 +56193,7 @@ mod tests {
                         lease_ttl_secs: Some(60),
                         default_memory_limit_bytes: None,
                         effective_memory_ceiling_bytes: None,
+                        zone: None,
                     },
                     now,
                 )
@@ -55864,6 +56262,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 now,
             )
@@ -55976,6 +56375,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -56025,6 +56425,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -56414,6 +56815,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -56428,6 +56830,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -56595,6 +56998,7 @@ mod tests {
                         run_timeout_secs: None,
                         partition_timeout_secs: None,
                         memory_limit_bytes: None,
+                        worker_zone: None,
                     },
                 )
                 .await
@@ -56638,6 +57042,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -56652,6 +57057,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -56725,6 +57131,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -56818,6 +57225,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -56832,6 +57240,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -56948,6 +57357,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -56982,6 +57392,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -57066,6 +57477,7 @@ mod tests {
             created_by: None,
             created_at: Timestamp::now(),
             is_sample: false,
+            worker_zone: None,
         };
         let disallowed = [
             ".shell touch /tmp/pwn\nSELECT 1;",
@@ -57233,6 +57645,7 @@ mod tests {
                     created_at: Timestamp::now(),
                     latest_snapshot_id: None,
                     is_sample: false,
+                    worker_zone: None,
                 },
             );
 
@@ -57487,6 +57900,7 @@ mod tests {
                     diagnostic_logging: false,
                     diagnostic_expires_at: None,
                     diagnostic_reason: None,
+                    worker_zone: None,
                 })
                 .expect("seed commit run");
             let committed = store
@@ -57575,6 +57989,7 @@ mod tests {
                     diagnostic_logging: false,
                     diagnostic_expires_at: None,
                     diagnostic_reason: None,
+                    worker_zone: None,
                 })
                 .expect("seed retry run");
             let retried = store
@@ -57753,6 +58168,7 @@ mod tests {
                     created_at: Timestamp::now(),
                     latest_snapshot_id: None,
                     is_sample: false,
+                    worker_zone: None,
                 },
             );
             for (pid, name, latest_ver, latest_state, latest_approved) in [
@@ -58280,6 +58696,7 @@ mod tests {
             diagnostic_logging: false,
             diagnostic_expires_at: None,
             diagnostic_reason: None,
+            worker_zone: None,
         };
 
         // 1. commit_run succeeds via indexed lookup without cloning PolicyVersion.
@@ -58547,6 +58964,7 @@ mod tests {
             diagnostic_logging: false,
             diagnostic_expires_at: None,
             diagnostic_reason: None,
+            worker_zone: None,
         };
 
         // Non-eligible run is not indexed.
@@ -58614,6 +59032,7 @@ mod tests {
                     config: json!({"path": "synthetic-calib-a.bak"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -58627,6 +59046,7 @@ mod tests {
                     config: json!({"path": "synthetic-calib-b.bak"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -58641,6 +59061,7 @@ mod tests {
                     config: json!({"endpoint": "http://localhost:8123", "database": "analytics"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -58844,6 +59265,7 @@ mod tests {
                 diagnostic_logging: false,
                 diagnostic_expires_at: None,
                 diagnostic_reason: None,
+                worker_zone: None,
             });
             guard.partitions.insert(
                 part_id,
@@ -58991,6 +59413,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -59026,6 +59449,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -59133,6 +59557,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -59223,6 +59648,7 @@ mod tests {
                     config: json!({"path": "synthetic-dry.bak"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -59237,6 +59663,7 @@ mod tests {
                     config: json!({"endpoint": "http://localhost:8123", "database": "analytics"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -59345,6 +59772,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -59381,6 +59809,7 @@ mod tests {
                     config: json!({"path": "synthetic-concurrent.bak"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -59417,6 +59846,7 @@ mod tests {
                     config: json!({"path": "synthetic-start-offlock.bak"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -59431,6 +59861,7 @@ mod tests {
                     config: json!({"endpoint": "http://localhost:8123", "database": "analytics"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -59525,6 +59956,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -59582,6 +60014,7 @@ mod tests {
                     config: json!({"path": "synthetic-concurrent.bak"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -59622,6 +60055,7 @@ mod tests {
                     config: json!({"path": "synthetic-sched-offlock.bak"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -59636,6 +60070,7 @@ mod tests {
                     config: json!({"endpoint": "http://localhost:8123", "database": "analytics"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -59730,6 +60165,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -59770,6 +60206,7 @@ mod tests {
                     config: json!({"path": "synthetic-concurrent.bak"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -59811,6 +60248,7 @@ mod tests {
                     config: json!({"path": "synthetic-def-offlock.bak"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -59825,6 +60263,7 @@ mod tests {
                     config: json!({"endpoint": "http://localhost:8123", "database": "analytics"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -59903,6 +60342,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -59923,6 +60363,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "def-offlock-worker".to_owned(),
                     lease_ttl_secs: Some(300),
+                    zone: None,
                 },
                 tick_now,
             )
@@ -59989,6 +60430,7 @@ mod tests {
                     config: json!({"path": "synthetic-concurrent.bak"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -60031,6 +60473,7 @@ mod tests {
                     config: json!({"path": "synthetic-replan.bak"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -60045,6 +60488,7 @@ mod tests {
                     config: json!({"endpoint": "http://localhost:8123", "database": "analytics"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -60140,6 +60584,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -60317,6 +60762,7 @@ mod tests {
                     config: json!({"path": "synthetic-sched-replan.bak"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -60331,6 +60777,7 @@ mod tests {
                     config: json!({"endpoint": "http://localhost:8123", "database": "analytics"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -60426,6 +60873,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -60506,6 +60954,7 @@ mod tests {
                     config: json!({"path": "synthetic-bench-cal.bak"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -60520,6 +60969,7 @@ mod tests {
                     config: json!({"endpoint": "http://localhost:8123", "database": "analytics"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -60640,6 +61090,7 @@ mod tests {
                 diagnostic_logging: false,
                 diagnostic_expires_at: None,
                 diagnostic_reason: None,
+                worker_zone: None,
             });
             guard.partitions.insert(
                 target_part_id,
@@ -60725,6 +61176,7 @@ mod tests {
                     diagnostic_logging: false,
                     diagnostic_expires_at: None,
                     diagnostic_reason: None,
+                    worker_zone: None,
                 });
             }
         }
@@ -61261,6 +61713,7 @@ mod tests {
             diagnostic_logging: false,
             diagnostic_expires_at: None,
             diagnostic_reason: None,
+            worker_zone: None,
         }
     }
 
@@ -61802,6 +62255,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -61869,6 +62323,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -62026,6 +62481,7 @@ mod tests {
                     run_id: Some(started_run_id),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 now,
             )
@@ -62127,6 +62583,7 @@ mod tests {
                     run_timeout_secs: Some(60),
                     partition_timeout_secs: Some(30),
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -62251,6 +62708,7 @@ mod tests {
                     created_at: t_earlier,
                     started_at: Some(t_earlier),
                     finished_at: Some(now),
+                    worker_zone: None,
                 },
             );
             guard.discovery_jobs.insert(
@@ -62270,6 +62728,7 @@ mod tests {
                     created_at: t_same,
                     started_at: None,
                     finished_at: None,
+                    worker_zone: None,
                 },
             );
 
@@ -62381,6 +62840,7 @@ mod tests {
             run_timeout_secs: None,
             partition_timeout_secs: None,
             memory_limit_bytes: None,
+            worker_zone: None,
         };
 
         let first = store
@@ -62569,6 +63029,7 @@ mod tests {
                 created_at: past,
                 started_at: Some(past),
                 finished_at: Some(now),
+                worker_zone: None,
             };
             guard.discovery_jobs.insert(completed_job.id, completed_job);
 
@@ -62722,6 +63183,7 @@ mod tests {
             diagnostic_logging: false,
             diagnostic_expires_at: None,
             diagnostic_reason: None,
+            worker_zone: None,
         };
 
         {
@@ -63159,6 +63621,7 @@ mod tests {
                     diagnostic_logging: false,
                     diagnostic_expires_at: None,
                     diagnostic_reason: None,
+                    worker_zone: None,
                 });
             }
         }
@@ -63317,6 +63780,7 @@ mod tests {
                     diagnostic_logging: false,
                     diagnostic_expires_at: None,
                     diagnostic_reason: None,
+                    worker_zone: None,
                 });
             }
 
@@ -63476,6 +63940,7 @@ mod tests {
                     config: json!({ "bucket": "synthetic-bucket" }),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -63571,6 +64036,7 @@ mod tests {
                     config: json!({"path": "bounds.bak"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -63585,6 +64051,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "worker-bounds".to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -63692,6 +64159,7 @@ mod tests {
                     config: json!({"path": "arc.bak"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -63706,6 +64174,7 @@ mod tests {
                     object_store_url: Some("file:///tmp/warehouse".to_owned()),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -64521,6 +64990,7 @@ mod tests {
                     config: json!({"host": "localhost", "port": 5432, "database": "app"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -64536,6 +65006,7 @@ mod tests {
                     config: json!({"url": "http://localhost:8123", "database": "analytics"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -64762,6 +65233,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -64809,6 +65281,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -64863,6 +65336,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t2,
             )
@@ -65432,6 +65906,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -65446,6 +65921,7 @@ mod tests {
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
                     object_store_url: Some("s3://bucket/reg-secret-index".to_owned()),
+                    worker_zone: None,
                 },
             )
             .await
@@ -65570,6 +66046,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -65992,6 +66469,7 @@ mod tests {
             diagnostic_logging: false,
             diagnostic_expires_at: None,
             diagnostic_reason: None,
+            worker_zone: None,
         };
 
         let make_part = |run_id: Uuid,
@@ -66547,6 +67025,7 @@ mod tests {
                     diagnostic_logging: false,
                     diagnostic_expires_at: None,
                     diagnostic_reason: None,
+                    worker_zone: None,
                 });
             }
         }
@@ -66709,6 +67188,7 @@ mod tests {
                 run_timeout_secs: None,
                 partition_timeout_secs: None,
                 memory_limit_bytes: None,
+                worker_zone: None,
             }
         };
 
@@ -66864,6 +67344,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -67885,6 +68366,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -68007,6 +68489,7 @@ mod tests {
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
                     object_store_url: Some("s3://bucket/prop-offload".to_owned()),
+                    worker_zone: None,
                 },
             )
             .await
@@ -68208,6 +68691,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -68234,6 +68718,7 @@ mod tests {
                     lease_ttl_secs: Some(3600),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -68473,6 +68958,7 @@ mod tests {
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
                     object_store_url: Some("s3://bucket/prop-mut".to_owned()),
+                    worker_zone: None,
                 },
             )
             .await
@@ -68489,6 +68975,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "w-prop-mut".to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -68906,6 +69393,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -69272,6 +69760,7 @@ mod tests {
                     latest_snapshot_id: None,
                     ssh_tunnel_secret_id: None,
                     is_sample: false,
+                    worker_zone: None,
                 },
             );
 
@@ -69309,6 +69798,7 @@ mod tests {
                         created_at,
                         started_at: Some(created_at),
                         finished_at: Some(created_at),
+                        worker_zone: None,
                     },
                 );
                 guard
@@ -69341,6 +69831,7 @@ mod tests {
                     created_at: expired_created_at,
                     started_at: None,
                     finished_at: None,
+                    worker_zone: None,
                 },
             );
             guard
@@ -69852,6 +70343,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -70011,6 +70503,7 @@ mod tests {
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
                     tag_ids: vec![tag.id],
+                    worker_zone: None,
                 },
             )
             .await
@@ -70039,6 +70532,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -70221,6 +70715,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -70235,6 +70730,7 @@ mod tests {
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
                     object_store_url: Some("s3://bucket/batch-sched".to_owned()),
+                    worker_zone: None,
                 },
             )
             .await
@@ -70379,6 +70875,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 }
             };
 
@@ -70615,6 +71112,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -70629,6 +71127,7 @@ mod tests {
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
                     object_store_url: Some("s3://bucket/batch-def".to_owned()),
+                    worker_zone: None,
                 },
             )
             .await
@@ -70730,6 +71229,7 @@ mod tests {
                         run_timeout_secs: None,
                         partition_timeout_secs: None,
                         memory_limit_bytes: None,
+                        worker_zone: None,
                     },
                 )
                 .await
@@ -70753,6 +71253,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "batch-def-worker".to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 tick_now,
             )
@@ -70878,6 +71379,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -70892,6 +71394,7 @@ mod tests {
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
                     object_store_url: Some("s3://bucket/burst".to_owned()),
+                    worker_zone: None,
                 },
             )
             .await
@@ -70994,6 +71497,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -71083,6 +71587,7 @@ mod tests {
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
                     object_store_url: Some(format!("s3://bucket/{prefix}")),
+                    worker_zone: None,
                 },
             )
             .await
@@ -71159,6 +71664,7 @@ mod tests {
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
+                    worker_zone: None,
                 },
             )
             .await
@@ -71185,6 +71691,7 @@ mod tests {
                     run_id: Some(run.id),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -71236,6 +71743,7 @@ mod tests {
                     lease_ttl_secs: Some(3600),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -71328,6 +71836,7 @@ mod tests {
                         LeaseDiscoveryJobRequest {
                             worker_id: "apply-offload-disc".to_owned(),
                             lease_ttl_secs: Some(60),
+                            zone: None,
                         },
                         Timestamp::now(),
                     )
@@ -71615,6 +72124,7 @@ mod tests {
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
                     object_store_url: Some("s3://bucket/pm-conc".to_owned()),
+                    worker_zone: None,
                 },
             )
             .await
@@ -71631,6 +72141,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "pm-conc-w".to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -71833,6 +72344,7 @@ mod tests {
                 LeaseDiscoveryJobRequest {
                     worker_id: "pm-conc-w".to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -71991,6 +72503,7 @@ mod tests {
                     config: json!({ "host": "localhost", "port": 5432 }),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -72005,6 +72518,7 @@ mod tests {
                     config: json!({ "endpoint": "http://localhost:8123", "database": "analytics" }),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -72114,6 +72628,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -72191,6 +72706,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -72247,6 +72763,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -72479,6 +72996,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -72513,6 +73031,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -72557,6 +73076,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             ),
             store.commit_run(
@@ -72670,6 +73190,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -72704,6 +73225,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -72771,6 +73293,7 @@ mod tests {
                         run_timeout_secs: None,
                         partition_timeout_secs: None,
                         memory_limit_bytes: None,
+                        worker_zone: None,
                     },
                 )
                 .await
@@ -72900,6 +73423,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -72934,6 +73458,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -73017,6 +73542,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -73092,6 +73618,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -73110,6 +73637,7 @@ mod tests {
                     } else {
                         None
                     },
+                    worker_zone: None,
                 },
             )
             .await
@@ -73184,6 +73712,7 @@ mod tests {
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
+                    worker_zone: None,
                 },
             )
             .await
@@ -73219,6 +73748,7 @@ mod tests {
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
                     tag_ids: Vec::new(),
+                    worker_zone: None,
                 },
             )
             .await
@@ -73246,6 +73776,7 @@ mod tests {
                     run_id: Some(run.id),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 Timestamp::now(),
             )
@@ -73337,6 +73868,7 @@ mod tests {
                         destination_table_prefix: Some("v1_".to_owned()),
                         include_destination_metadata_columns: false,
                         tag_ids: Vec::new(),
+                        worker_zone: None,
                     },
                 )
                 .await
@@ -73729,6 +74261,7 @@ mod tests {
                         destination_table_prefix: None,
                         include_destination_metadata_columns: false,
                         tag_ids: Vec::new(),
+                        worker_zone: None,
                     },
                 )
                 .await
@@ -74140,6 +74673,7 @@ mod tests {
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
                     object_store_url: Some("s3://bucket/claims".to_owned()),
+                    worker_zone: None,
                 },
             )
             .await
@@ -74239,6 +74773,7 @@ mod tests {
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
                     object_store_url: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -74341,6 +74876,7 @@ mod tests {
             lease_ttl_secs: Some(ttl),
             default_memory_limit_bytes: None,
             effective_memory_ceiling_bytes: None,
+            zone: None,
         }
     }
 
@@ -75540,6 +76076,7 @@ mod tests {
                     config: json!({"host": "pg-synth.local", "database": "synth"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -75554,6 +76091,7 @@ mod tests {
                     config: json!({"host": "ch-synth.local", "database": "synth"}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -75659,6 +76197,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -76133,6 +76672,7 @@ mod tests {
                 diagnostic_logging: false,
                 diagnostic_expires_at: None,
                 diagnostic_reason: None,
+                worker_zone: None,
             });
         }
     }
@@ -76293,6 +76833,7 @@ mod tests {
                     diagnostic_logging: false,
                     diagnostic_expires_at: None,
                     diagnostic_reason: None,
+                    worker_zone: None,
                 };
                 // Even runs have 3 distinct tables (3 export rows each); odd runs have 0 completed
                 // partitions (1 fallback export row each). Total = 4*3 + 4*1 = 16 rows.
@@ -76404,6 +76945,7 @@ mod tests {
                         object_store_url,
                         secret_id: None,
                         ssh_tunnel_secret_id: None,
+                        worker_zone: None,
                     },
                 )
                 .await
@@ -76425,6 +76967,7 @@ mod tests {
                     object_store_url: None,
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -76447,6 +76990,7 @@ mod tests {
                     object_store_url: None,
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -76463,6 +77007,7 @@ mod tests {
                     config: None,
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -76482,6 +77027,7 @@ mod tests {
                     object_store_url: Some("s3://synthetic-warehouse/iceberg/".to_owned()),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -76498,6 +77044,7 @@ mod tests {
                     config: None,
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -76518,6 +77065,7 @@ mod tests {
                     config: None,
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -76750,6 +77298,7 @@ mod tests {
                     }),
                     secret_id: Some(created.id),
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -76765,6 +77314,7 @@ mod tests {
                     object_store_url: None,
                     secret_id: conn.secret_id,
                     ssh_tunnel_secret_id: conn.ssh_tunnel_secret_id,
+                    worker_zone: None,
                 },
                 Vec::new(),
             )
@@ -76775,6 +77325,7 @@ mod tests {
                 LeaseProbeJobRequest {
                     worker_id: "worker-ext-1".to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 Timestamp::now(),
             )

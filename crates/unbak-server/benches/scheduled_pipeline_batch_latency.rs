@@ -65,6 +65,7 @@ async fn bench_evaluate_scheduled_pipelines(pipeline_count: usize, iterations: u
                         destination_table_prefix: None,
                         include_destination_metadata_columns: false,
                         tag_ids: Vec::new(),
+                        worker_zone: None,
                     },
                 )
                 .await
@@ -144,6 +145,7 @@ async fn bench_resolve_deferred_pipelines(pipeline_count: usize, iterations: usi
                         destination_table_prefix: None,
                         include_destination_metadata_columns: false,
                         tag_ids: Vec::new(),
+                        worker_zone: None,
                     },
                 )
                 .await
@@ -178,6 +180,7 @@ async fn bench_resolve_deferred_pipelines(pipeline_count: usize, iterations: usi
                 LeaseDiscoveryJobRequest {
                     worker_id: "bench-worker".to_owned(),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 tick_now,
             )

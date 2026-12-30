@@ -1974,6 +1974,7 @@ mod tests {
             created_at: jiff::Timestamp::now(),
             latest_snapshot_id: None,
             is_sample: false,
+            worker_zone: None,
         };
         let ctx = Ctx::new(
             RunId::new("wide-budget-test"),
@@ -2114,6 +2115,7 @@ mod tests {
                 created_at: now,
                 started_at: Some(now),
                 finished_at: None,
+                worker_zone: None,
             })
         }
 
@@ -2145,6 +2147,7 @@ mod tests {
                     created_at: now,
                     started_at: Some(now),
                     finished_at: Some(now),
+                    worker_zone: None,
                 },
                 snapshot: unbak_server::models::SourceSnapshot {
                     id: snap_id,
@@ -2185,6 +2188,7 @@ mod tests {
                 created_at: now,
                 started_at: Some(now),
                 finished_at: Some(now),
+                worker_zone: None,
             })
         }
     }
@@ -2208,6 +2212,7 @@ mod tests {
                 created_at: now,
                 started_at: Some(now),
                 finished_at: None,
+                worker_zone: None,
             },
             connection: Connection {
                 id: conn_id,
@@ -2220,6 +2225,7 @@ mod tests {
                 created_at: now,
                 latest_snapshot_id: None,
                 is_sample: false,
+                worker_zone: None,
             },
             custom_rule_packs: Vec::new(),
         }

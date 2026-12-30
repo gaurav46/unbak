@@ -155,6 +155,7 @@ fn build_active_run(
         diagnostic_logging: false,
         diagnostic_expires_at: None,
         diagnostic_reason: None,
+        worker_zone: None,
     }
 }
 

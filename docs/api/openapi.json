@@ -2081,6 +2081,13 @@
               "string",
               "null"
             ]
+          },
+          "worker_zone": {
+            "maxLength": 63,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -2351,6 +2358,13 @@
               "string",
               "null"
             ]
+          },
+          "worker_zone": {
+            "maxLength": 63,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -2573,6 +2587,14 @@
           },
           "target_mode": {
             "$ref": "#/components/schemas/TargetMode"
+          },
+          "worker_zone": {
+            "description": "Optional normalized worker zone tag restricting execution to workers serving this exact zone; null targets unzoned default workers.",
+            "maxLength": 63,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -2747,6 +2769,13 @@
           },
           "ssh_tunnel_secret_id": {
             "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "worker_zone": {
+            "maxLength": 63,
             "type": [
               "string",
               "null"
@@ -3276,6 +3305,13 @@
           },
           "trigger_source": {
             "$ref": "#/components/schemas/DiscoveryJobTrigger"
+          },
+          "worker_zone": {
+            "maxLength": 63,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -4284,6 +4320,13 @@
           },
           "worker_id": {
             "type": "string"
+          },
+          "zone": {
+            "maxLength": 63,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -4342,6 +4385,13 @@
           },
           "worker_id": {
             "type": "string"
+          },
+          "zone": {
+            "maxLength": 63,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -4379,6 +4429,13 @@
           },
           "worker_id": {
             "type": "string"
+          },
+          "zone": {
+            "maxLength": 63,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -4434,6 +4491,13 @@
           },
           "worker_id": {
             "type": "string"
+          },
+          "zone": {
+            "maxLength": 63,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -5590,6 +5654,14 @@
           },
           "target_mode": {
             "$ref": "#/components/schemas/TargetMode"
+          },
+          "worker_zone": {
+            "description": "Optional normalized worker zone tag restricting execution to workers serving this exact zone; null targets unzoned default workers.",
+            "maxLength": 63,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -5807,6 +5879,14 @@
           },
           "target_mode": {
             "$ref": "#/components/schemas/TargetMode"
+          },
+          "worker_zone": {
+            "description": "Optional normalized worker zone tag restricting execution to workers serving this exact zone; null targets unzoned default workers.",
+            "maxLength": 63,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -8023,6 +8103,13 @@
           },
           "target_kind": {
             "$ref": "#/components/schemas/ProbeJobTargetKind"
+          },
+          "worker_zone": {
+            "maxLength": 63,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -8089,6 +8176,13 @@
           },
           "target_kind": {
             "$ref": "#/components/schemas/ProbeJobTargetKind"
+          },
+          "worker_zone": {
+            "maxLength": 63,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -9448,6 +9542,13 @@
               "type": "array"
             },
             "type": "array"
+          },
+          "worker_zone": {
+            "maxLength": 63,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -10521,6 +10622,13 @@
               "string",
               "null"
             ]
+          },
+          "worker_zone": {
+            "maxLength": 63,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -11057,6 +11165,13 @@
               "string",
               "null"
             ]
+          },
+          "worker_zone": {
+            "maxLength": 63,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -11210,6 +11325,13 @@
           },
           "ssh_tunnel_secret_id": {
             "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "worker_zone": {
+            "maxLength": 63,
             "type": [
               "string",
               "null"
@@ -12194,6 +12316,13 @@
               "string",
               "null"
             ]
+          },
+          "worker_zone": {
+            "maxLength": 63,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -12435,6 +12564,14 @@
           },
           "target_mode": {
             "$ref": "#/components/schemas/TargetMode"
+          },
+          "worker_zone": {
+            "description": "Optional normalized worker zone tag restricting execution to workers serving this exact zone; null targets unzoned default workers.",
+            "maxLength": 63,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -12536,6 +12673,14 @@
             },
             "maxItems": 10,
             "type": "array"
+          },
+          "worker_zone": {
+            "description": "Optional normalized worker zone tag restricting execution to workers serving this exact zone; null targets unzoned default workers.",
+            "maxLength": 63,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -12719,6 +12864,13 @@
           },
           "ssh_tunnel_secret_id": {
             "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "worker_zone": {
+            "maxLength": 63,
             "type": [
               "string",
               "null"
@@ -13379,6 +13531,13 @@
           },
           "worker_id": {
             "type": "string"
+          },
+          "zone": {
+            "maxLength": 63,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [

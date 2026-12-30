@@ -127,6 +127,7 @@ async fn run_benchmark() {
                 diagnostic_logging: false,
                 diagnostic_expires_at: None,
                 diagnostic_reason: None,
+                worker_zone: None,
             })
             .expect("seed historical run");
     }
@@ -304,6 +305,7 @@ async fn run_high_history_benchmark() {
                 diagnostic_logging: false,
                 diagnostic_expires_at: None,
                 diagnostic_reason: None,
+                worker_zone: None,
             })
             .expect("seed high-history run");
     }

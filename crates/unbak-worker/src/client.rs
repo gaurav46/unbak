@@ -18,7 +18,7 @@ use unbak_server::models::{
     LeaseProbeJobResponse, LeaseWorkRequest, LeasedDiscoveryJob, LeasedProbeJob, LeasedWork,
     PartitionWriteManifest, ProbeJob, ProbeStepResult, PushPartitionLogItem,
     PushPartitionLogsRequest, PushPartitionLogsResponse, ReportProbeProgressRequest,
-    ReportedLineageEdge, RunPartition,
+    ReportedLineageEdge, RunPartition, normalize_optional_worker_zone,
 };
 use uuid::Uuid;
 
@@ -291,6 +291,7 @@ pub struct HttpLeaseClient {
     auth: AuthMode,
     http: reqwest::Client,
     unified_work_lease_supported: AtomicBool,
+    zone: Option<String>,
 }
 
 impl HttpLeaseClient {
@@ -315,7 +316,26 @@ impl HttpLeaseClient {
             auth: AuthMode::StaticToken(bearer_token),
             http,
             unified_work_lease_supported: AtomicBool::new(true),
+            zone: None,
         })
+    }
+
+    /// Configure an optional worker zone tag attached to all work/partition/discovery/probe lease
+    /// requests.
+    ///
+    /// # Errors
+    /// Returns [`WorkerError::InvalidConfig`] if `zone` is non-empty and violates the worker zone
+    /// naming rules (lowercase ASCII letters, digits, hyphens, max 63 chars).
+    pub fn with_zone(mut self, zone: Option<String>) -> Result<Self> {
+        self.zone =
+            normalize_optional_worker_zone(zone.as_deref()).map_err(WorkerError::InvalidConfig)?;
+        Ok(self)
+    }
+
+    /// Return the normalized worker zone tag configured on this client, if any.
+    #[must_use]
+    pub fn zone(&self) -> Option<&str> {
+        self.zone.as_deref()
     }
 
     /// Create a new credential-backed [`HttpLeaseClient`] with an explicit [`LoginRetryPolicy`]
@@ -371,6 +391,7 @@ impl HttpLeaseClient {
             })),
             http,
             unified_work_lease_supported: AtomicBool::new(true),
+            zone: None,
         })
     }
 
@@ -807,6 +828,7 @@ impl PartitionLeaseClient for HttpLeaseClient {
             lease_ttl_secs: Some(lease_ttl_secs),
             default_memory_limit_bytes,
             effective_memory_ceiling_bytes,
+            zone: self.zone.clone(),
         };
         let resp: LeasePartitionResponse = self
             .post_json("lease_next", "/api/worker/lease", &req)
@@ -951,6 +973,7 @@ impl PartitionLeaseClient for HttpLeaseClient {
             lease_ttl_secs: Some(lease_ttl_secs),
             default_memory_limit_bytes,
             effective_memory_ceiling_bytes,
+            zone: self.zone.clone(),
         };
         match self
             .post_json::<_, LeasedWork>("lease_work", "/api/worker/work/lease", &req)
@@ -983,6 +1006,7 @@ impl DiscoveryLeaseClient for HttpLeaseClient {
         let req = LeaseDiscoveryJobRequest {
             worker_id: worker_id.to_owned(),
             lease_ttl_secs: Some(lease_ttl_secs),
+            zone: self.zone.clone(),
         };
         let resp: LeaseDiscoveryJobResponse = self
             .post_json("lease_next_discovery", "/api/worker/discovery/lease", &req)
@@ -1049,6 +1073,7 @@ impl ProbeLeaseClient for HttpLeaseClient {
         let req = LeaseProbeJobRequest {
             worker_id: worker_id.to_owned(),
             lease_ttl_secs: Some(lease_ttl_secs),
+            zone: self.zone.clone(),
         };
         let resp: LeaseProbeJobResponse = self
             .post_json("lease_next_probe", "/api/worker/probes/lease", &req)

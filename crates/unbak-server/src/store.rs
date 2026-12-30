@@ -2874,6 +2874,32 @@ pub trait MetadataStore: Send + Sync {
         now: Timestamp,
     ) -> Result<Option<WorkerFleetTransition>>;
 
+    /// Passively record an authenticated worker poll or heartbeat along with optional worker
+    /// memory telemetry and optional reported zone at `now`.
+    ///
+    /// `reported_zone` uses `None` when the endpoint does not carry a zone field (preserving the
+    /// worker's previously reported zone), `Some(None)` when the worker explicitly polled as an
+    /// unzoned default worker, and `Some(Some(zone))` when the worker advertised a named zone.
+    async fn record_worker_activity_with_telemetry_and_zone(
+        &self,
+        worker_id: &str,
+        activity_kind: WorkerActivityKind,
+        active_job_id: Option<String>,
+        memory_telemetry: WorkerMemoryTelemetry,
+        reported_zone: Option<Option<String>>,
+        now: Timestamp,
+    ) -> Result<Option<WorkerFleetTransition>> {
+        let _ = reported_zone;
+        self.record_worker_activity_with_telemetry(
+            worker_id,
+            activity_kind,
+            active_job_id,
+            memory_telemetry,
+            now,
+        )
+        .await
+    }
+
     /// Compute the aggregate worker fleet health summary at `now`.
     async fn worker_fleet_summary(&self, now: Timestamp) -> Result<WorkerFleetSummary>;
 

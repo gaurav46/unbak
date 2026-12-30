@@ -2900,6 +2900,14 @@ fn insert_pipeline_execution_limit_properties(props: &mut serde_json::Map<String
                     "maximum": u32::MAX
                 }),
             ),
+            (
+                "worker_zone",
+                json!({
+                    "type": ["string", "null"],
+                    "maxLength": 63,
+                    "description": "Optional normalized worker zone tag restricting execution to workers serving this exact zone; null targets unzoned default workers."
+                }),
+            ),
         ],
     );
 }
@@ -2984,7 +2992,8 @@ fn build_schemas() -> Value {
                 "activity_kind": ref_schema("WorkerActivityKind"),
                 "active_job_id": { "type": ["string", "null"] },
                 "default_memory_limit_bytes": { "type": ["integer", "null"], "minimum": 1 },
-                "effective_memory_ceiling_bytes": { "type": ["integer", "null"], "minimum": 1 }
+                "effective_memory_ceiling_bytes": { "type": ["integer", "null"], "minimum": 1 },
+                "zone": { "type": ["string", "null"], "maxLength": 63 }
             }
         }),
     );
@@ -4005,7 +4014,8 @@ fn build_schemas() -> Value {
                 "created_by": { "type": ["string", "null"], "format": "uuid" },
                 "created_at": { "type": "string", "format": "date-time" },
                 "latest_snapshot_id": { "type": ["string", "null"], "format": "uuid" },
-                "is_sample": { "type": "boolean" }
+                "is_sample": { "type": "boolean" },
+                "worker_zone": { "type": ["string", "null"], "maxLength": 63 }
             }
         }),
     );
@@ -4090,7 +4100,8 @@ fn build_schemas() -> Value {
                 "kind": { "type": "string" },
                 "config": {},
                 "secret_id": { "type": ["string", "null"], "format": "uuid" },
-                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" }
+                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "worker_zone": { "type": ["string", "null"], "maxLength": 63 }
             }
         }),
     );
@@ -4103,7 +4114,8 @@ fn build_schemas() -> Value {
                 "kind": { "type": ["string", "null"] },
                 "config": {},
                 "secret_id": { "type": ["string", "null"], "format": "uuid" },
-                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" }
+                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "worker_zone": { "type": ["string", "null"], "maxLength": 63 }
             }
         }),
     );
@@ -4133,7 +4145,8 @@ fn build_schemas() -> Value {
                 "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" },
                 "created_by": { "type": ["string", "null"], "format": "uuid" },
                 "created_at": { "type": "string", "format": "date-time" },
-                "is_sample": { "type": "boolean" }
+                "is_sample": { "type": "boolean" },
+                "worker_zone": { "type": ["string", "null"], "maxLength": 63 }
             }
         }),
     );
@@ -4148,7 +4161,8 @@ fn build_schemas() -> Value {
                 "object_store_url": { "type": ["string", "null"] },
                 "config": {},
                 "secret_id": { "type": ["string", "null"], "format": "uuid" },
-                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" }
+                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "worker_zone": { "type": ["string", "null"], "maxLength": 63 }
             }
         }),
     );
@@ -4162,7 +4176,8 @@ fn build_schemas() -> Value {
                 "object_store_url": { "type": ["string", "null"] },
                 "config": {},
                 "secret_id": { "type": ["string", "null"], "format": "uuid" },
-                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" }
+                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "worker_zone": { "type": ["string", "null"], "maxLength": 63 }
             }
         }),
     );
@@ -4187,7 +4202,8 @@ fn build_schemas() -> Value {
                 "kind": { "type": "string" },
                 "config": {},
                 "secret_id": { "type": ["string", "null"], "format": "uuid" },
-                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" }
+                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "worker_zone": { "type": ["string", "null"], "maxLength": 63 }
             }
         }),
     );
@@ -4202,7 +4218,8 @@ fn build_schemas() -> Value {
                 "object_store_url": { "type": ["string", "null"] },
                 "config": {},
                 "secret_id": { "type": ["string", "null"], "format": "uuid" },
-                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" }
+                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "worker_zone": { "type": ["string", "null"], "maxLength": 63 }
             }
         }),
     );
@@ -4268,7 +4285,8 @@ fn build_schemas() -> Value {
                 "config": { "type": "object", "additionalProperties": true },
                 "object_store_url": { "type": ["string", "null"] },
                 "secret_id": { "type": ["string", "null"], "format": "uuid" },
-                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" }
+                "ssh_tunnel_secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "worker_zone": { "type": ["string", "null"], "maxLength": 63 }
             }
         }),
     );
@@ -4291,7 +4309,8 @@ fn build_schemas() -> Value {
                 "error_detail": { "type": ["string", "null"] },
                 "created_at": { "type": "string", "format": "date-time" },
                 "started_at": { "type": ["string", "null"], "format": "date-time" },
-                "finished_at": { "type": ["string", "null"], "format": "date-time" }
+                "finished_at": { "type": ["string", "null"], "format": "date-time" },
+                "worker_zone": { "type": ["string", "null"], "maxLength": 63 }
             }
         }),
     );
@@ -4302,7 +4321,8 @@ fn build_schemas() -> Value {
             "required": ["worker_id"],
             "properties": {
                 "worker_id": { "type": "string" },
-                "lease_ttl_secs": { "type": ["integer", "null"], "minimum": 5, "maximum": 120 }
+                "lease_ttl_secs": { "type": ["integer", "null"], "minimum": 5, "maximum": 120 },
+                "zone": { "type": ["string", "null"], "maxLength": 63 }
             }
         }),
     );
@@ -7655,6 +7675,10 @@ fn build_schemas() -> Value {
             "diagnostic_reason".to_owned(),
             json!({ "type": ["string", "null"] }),
         );
+        props.insert(
+            "worker_zone".to_owned(),
+            json!({ "type": ["string", "null"], "maxLength": 63 }),
+        );
     }
     add("Run", run_schema);
     add(
@@ -7760,7 +7784,8 @@ fn build_schemas() -> Value {
                 "run_id": { "type": ["string", "null"], "format": "uuid" },
                 "lease_ttl_secs": { "type": ["integer", "null"], "minimum": 5, "maximum": 3600 },
                 "default_memory_limit_bytes": { "type": ["integer", "null"], "minimum": 1 },
-                "effective_memory_ceiling_bytes": { "type": ["integer", "null"], "minimum": 1 }
+                "effective_memory_ceiling_bytes": { "type": ["integer", "null"], "minimum": 1 },
+                "zone": { "type": ["string", "null"], "maxLength": 63 }
             }
         }),
     );
@@ -7782,7 +7807,8 @@ fn build_schemas() -> Value {
                 "run_id": { "type": ["string", "null"], "format": "uuid" },
                 "lease_ttl_secs": { "type": ["integer", "null"], "minimum": 5, "maximum": 3600 },
                 "default_memory_limit_bytes": { "type": ["integer", "null"], "minimum": 1 },
-                "effective_memory_ceiling_bytes": { "type": ["integer", "null"], "minimum": 1 }
+                "effective_memory_ceiling_bytes": { "type": ["integer", "null"], "minimum": 1 },
+                "zone": { "type": ["string", "null"], "maxLength": 63 }
             }
         }),
     );
@@ -8683,7 +8709,8 @@ fn build_schemas() -> Value {
                 "error_detail": { "type": ["string", "null"] },
                 "created_at": { "type": "string", "format": "date-time" },
                 "started_at": { "type": ["string", "null"], "format": "date-time" },
-                "finished_at": { "type": ["string", "null"], "format": "date-time" }
+                "finished_at": { "type": ["string", "null"], "format": "date-time" },
+                "worker_zone": { "type": ["string", "null"], "maxLength": 63 }
             }
         }),
     );
@@ -8694,7 +8721,8 @@ fn build_schemas() -> Value {
             "required": ["worker_id"],
             "properties": {
                 "worker_id": { "type": "string" },
-                "lease_ttl_secs": { "type": ["integer", "null"], "minimum": 5, "maximum": 3600 }
+                "lease_ttl_secs": { "type": ["integer", "null"], "minimum": 5, "maximum": 3600 },
+                "zone": { "type": ["string", "null"], "maxLength": 63 }
             }
         }),
     );

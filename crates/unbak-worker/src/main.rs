@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 use unbak_core::{MAX_BUDGET_CAPACITY, Sensitive, Zeroizing};
 use unbak_keys::{ExternalSecretStoreRegistry, FileKekProvider, KekProvider};
-use unbak_server::models::PartitionWriteManifest;
+use unbak_server::models::{PartitionWriteManifest, normalize_optional_worker_zone};
 use unbak_server::probes::ProbePolicy;
 use unbak_worker::{
     HttpLeaseClient, LoginRetryPolicy, WorkerConfig, WorkerMetrics, WorkerRunner,
@@ -23,6 +23,9 @@ use unbak_worker::{
 
 /// Environment variable fallback for `--max-memory-limit-bytes`.
 const UNBAK_WORKER_MAX_MEMORY_LIMIT_BYTES_ENV: &str = "UNBAK_WORKER_MAX_MEMORY_LIMIT_BYTES";
+
+/// Environment variable fallback for `--zone`.
+const UNBAK_WORKER_ZONE_ENV: &str = "UNBAK_WORKER_ZONE";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -43,6 +46,13 @@ struct WorkerArgs {
     /// Unique worker instance identifier.
     #[arg(long, default_value = "worker-local-1")]
     worker_id: String,
+
+    /// Optional network/environment zone tag (e.g. `us-east-vpc`). Falls back to
+    /// `UNBAK_WORKER_ZONE` when omitted. Must be 1-63 lowercase ASCII letters, digits, or
+    /// hyphens starting and ending with an alphanumeric character. When omitted, this worker
+    /// serves unzoned default jobs only.
+    #[arg(long)]
+    zone: Option<String>,
 
     /// Path to a file containing an externally minted worker bearer token.
     #[arg(long, conflicts_with_all = ["username", "password_file"])]
@@ -163,6 +173,24 @@ fn resolve_and_validate_memory_limits(
     Ok(resolved_max)
 }
 
+fn resolve_and_validate_worker_zone(
+    cli_zone: Option<&str>,
+    env_zone: Option<&std::ffi::OsStr>,
+) -> anyhow::Result<Option<String>> {
+    if let Some(raw) = cli_zone {
+        return normalize_optional_worker_zone(Some(raw))
+            .map_err(|err| anyhow::anyhow!("invalid --zone: {err}"));
+    }
+    let Some(raw_os) = env_zone else {
+        return Ok(None);
+    };
+    let raw = raw_os.to_str().ok_or_else(|| {
+        anyhow::anyhow!("invalid {UNBAK_WORKER_ZONE_ENV}: value must be valid UTF-8")
+    })?;
+    normalize_optional_worker_zone(Some(raw))
+        .map_err(|err| anyhow::anyhow!("invalid {UNBAK_WORKER_ZONE_ENV}: {err}"))
+}
+
 fn resolve_worker_metrics_bind(
     cli_metrics_bind: Option<SocketAddr>,
     env_metrics_bind: Option<&std::ffi::OsStr>,
@@ -219,6 +247,7 @@ async fn run_worker(
     max_idle_polls: Option<usize>,
 ) -> anyhow::Result<usize> {
     let env_max_memory = std::env::var_os(UNBAK_WORKER_MAX_MEMORY_LIMIT_BYTES_ENV);
+    let env_zone = std::env::var_os(UNBAK_WORKER_ZONE_ENV);
     let metrics_bind = resolve_worker_metrics_bind(
         args.metrics_bind,
         std::env::var_os("UNBAK_METRICS_BIND").as_deref(),
@@ -226,6 +255,7 @@ async fn run_worker(
     run_worker_with_options(
         args,
         env_max_memory,
+        env_zone,
         metrics_bind,
         None,
         cancel,
@@ -246,6 +276,7 @@ async fn run_worker_with_env_max_memory(
         env_max_memory_limit_bytes,
         None,
         None,
+        None,
         cancel,
         max_idle_polls,
     )
@@ -255,6 +286,7 @@ async fn run_worker_with_env_max_memory(
 async fn run_worker_with_options(
     args: WorkerArgs,
     env_max_memory_limit_bytes: Option<OsString>,
+    env_zone: Option<OsString>,
     metrics_bind: Option<SocketAddr>,
     bound_metrics_tx: Option<tokio::sync::oneshot::Sender<SocketAddr>>,
     cancel: CancellationToken,
@@ -265,6 +297,7 @@ async fn run_worker_with_options(
         args.max_memory_limit_bytes,
         env_max_memory_limit_bytes,
     )?;
+    let worker_zone = resolve_and_validate_worker_zone(args.zone.as_deref(), env_zone.as_deref())?;
     let probe_policy = args.probe_policy();
     let client = match (args.token_file, args.username, args.password_file) {
         (Some(token_file), None, None) => {
@@ -295,8 +328,9 @@ async fn run_worker_with_options(
             .await?
         }
         _ => anyhow::bail!("specify either --token-file or both --username and --password-file"),
-    };
-    let mut cfg = WorkerConfig::new(args.worker_id.clone());
+    }
+    .with_zone(worker_zone.clone())?;
+    let mut cfg = WorkerConfig::new(args.worker_id.clone()).with_zone(worker_zone.clone());
     cfg.byte_budget_bytes = args.memory_limit_bytes;
     cfg.max_byte_budget_bytes = max_byte_budget_bytes;
     cfg.poll_interval = Duration::from_millis(args.poll_interval_ms);
@@ -331,6 +365,7 @@ async fn run_worker_with_options(
 
     tracing::info!(
         worker_id = %args.worker_id,
+        zone = worker_zone.as_deref().unwrap_or("default"),
         "unbak-worker starting discovery and partition lease loop"
     );
     let loop_result = runner
@@ -1275,6 +1310,7 @@ mod tests {
         let worker_fut = run_worker_with_options(
             args,
             None,
+            None,
             metrics_bind,
             Some(bound_tx),
             worker_cancel,
@@ -1346,5 +1382,47 @@ mod tests {
         server_task.await.expect("join mock control plane");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn resolve_worker_zone_prefers_cli_over_env_and_validates() {
+        assert_eq!(
+            resolve_and_validate_worker_zone(Some("  US-East-VPC "), Some("eu-central".as_ref()))
+                .expect("cli wins"),
+            Some("us-east-vpc".to_owned())
+        );
+        assert_eq!(
+            resolve_and_validate_worker_zone(None, Some("EU-Central-1".as_ref()))
+                .expect("env fallback"),
+            Some("eu-central-1".to_owned())
+        );
+        assert_eq!(
+            resolve_and_validate_worker_zone(None, Some("   ".as_ref())).expect("blank env"),
+            None
+        );
+        assert_eq!(
+            resolve_and_validate_worker_zone(None, None).expect("unset"),
+            None
+        );
+        assert!(resolve_and_validate_worker_zone(Some("bad_zone"), None).is_err());
+        assert!(resolve_and_validate_worker_zone(None, Some("-bad".as_ref())).is_err());
+    }
+
+    #[test]
+    fn worker_args_parses_optional_zone_flag() {
+        let args = WorkerArgs::try_parse_from([
+            "unbak-worker",
+            "--token-file",
+            "/tmp/token",
+            "--zone",
+            "us-east-vpc",
+        ])
+        .expect("parse --zone");
+        assert_eq!(args.zone.as_deref(), Some("us-east-vpc"));
+
+        let default_args =
+            WorkerArgs::try_parse_from(["unbak-worker", "--token-file", "/tmp/token"])
+                .expect("parse without --zone");
+        assert_eq!(default_args.zone, None);
     }
 }

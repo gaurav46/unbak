@@ -676,6 +676,7 @@ async fn unified_work_lease_enforces_priority_rbac_and_idle_none() {
                 secret_id: None,
                 ssh_tunnel_secret_id: None,
                 object_store_url: None,
+                worker_zone: None,
             },
             vec![],
         )

@@ -204,6 +204,7 @@ async fn bench_case(label: &str, iterations: usize, concurrent_policy_approvals:
                 lease_ttl_secs: Some(3600),
                 default_memory_limit_bytes: None,
                 effective_memory_ceiling_bytes: None,
+                zone: None,
             },
             Timestamp::now(),
         )
@@ -454,6 +455,7 @@ async fn bench_case(label: &str, iterations: usize, concurrent_policy_approvals:
                 LeaseDiscoveryJobRequest {
                     worker_id: format!("disc-worker-{iter}"),
                     lease_ttl_secs: Some(3600),
+                    zone: None,
                 },
                 Timestamp::now(),
             )

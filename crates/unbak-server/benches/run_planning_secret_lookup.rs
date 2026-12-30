@@ -77,6 +77,7 @@ async fn setup_large_masked_pipeline(
                 config: json!({}),
                 secret_id: None,
                 ssh_tunnel_secret_id: None,
+                worker_zone: None,
             },
         )
         .await
@@ -91,6 +92,7 @@ async fn setup_large_masked_pipeline(
                 secret_id: None,
                 ssh_tunnel_secret_id: None,
                 object_store_url: Some("s3://bucket/secret-lookup-bench".to_owned()),
+                worker_zone: None,
             },
         )
         .await
@@ -211,6 +213,7 @@ async fn setup_large_masked_pipeline(
                 destination_table_prefix: None,
                 include_destination_metadata_columns: false,
                 tag_ids: Vec::new(),
+                worker_zone: None,
             },
         )
         .await
@@ -294,6 +297,7 @@ async fn bench_start_run_and_heartbeat_contention() {
                 lease_ttl_secs: Some(3600),
                 default_memory_limit_bytes: None,
                 effective_memory_ceiling_bytes: None,
+                zone: None,
             },
             t0,
         )

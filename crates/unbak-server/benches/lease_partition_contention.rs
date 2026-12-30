@@ -60,6 +60,7 @@ async fn run_benchmark() {
                     lease_ttl_secs: Some(3600),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -91,6 +92,7 @@ async fn run_benchmark() {
                                 lease_ttl_secs: Some(60),
                                 default_memory_limit_bytes: None,
                                 effective_memory_ceiling_bytes: None,
+                                zone: None,
                             },
                             poll_ts,
                         )
@@ -186,6 +188,7 @@ fn create_pipeline_req(
         include_destination_metadata_columns: false,
         tag_ids: Vec::new(),
         memory_limit_bytes: None,
+        worker_zone: None,
     }
 }
 
@@ -225,6 +228,7 @@ async fn setup_capped_and_uncapped_pipelines(
                 config: json!({}),
                 secret_id: None,
                 ssh_tunnel_secret_id: None,
+                worker_zone: None,
             },
         )
         .await
@@ -239,6 +243,7 @@ async fn setup_capped_and_uncapped_pipelines(
                 secret_id: None,
                 ssh_tunnel_secret_id: None,
                 object_store_url: Some("s3://bucket/capped-contention-bench".to_owned()),
+                worker_zone: None,
             },
         )
         .await
@@ -389,6 +394,7 @@ async fn run_capped_pipeline_benchmark() {
                     lease_ttl_secs: Some(3600),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -411,6 +417,7 @@ async fn run_capped_pipeline_benchmark() {
                     lease_ttl_secs: Some(3600),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 poll_ts,
             )
@@ -451,6 +458,7 @@ async fn run_capped_pipeline_benchmark() {
                             lease_ttl_secs: Some(60),
                             default_memory_limit_bytes: None,
                             effective_memory_ceiling_bytes: None,
+                            zone: None,
                         },
                         poll_ts,
                     )

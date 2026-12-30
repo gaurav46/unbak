@@ -58,6 +58,9 @@ pub const DEFAULT_CANCEL_GRACE_PERIOD: Duration = Duration::from_secs(5);
 pub struct WorkerConfig {
     /// Unique worker identifier reported on control-plane leases.
     pub worker_id: String,
+    /// Optional normalized worker zone tag (e.g. `us-east-vpc`) restricting this worker to jobs
+    /// targeting the same zone. `None` indicates an unzoned default worker.
+    pub zone: Option<String>,
     /// Per-worker [`ByteBudget`] limit in bytes. Also acts as the default hard ceiling for
     /// per-pipeline `memory_limit_bytes` overrides unless [`Self::max_byte_budget_bytes`] is set.
     pub byte_budget_bytes: usize,
@@ -107,6 +110,7 @@ impl fmt::Debug for WorkerConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WorkerConfig")
             .field("worker_id", &self.worker_id)
+            .field("zone", &self.zone)
             .field("byte_budget_bytes", &self.byte_budget_bytes)
             .field("max_byte_budget_bytes", &self.max_byte_budget_bytes)
             .field("channel_capacity", &self.channel_capacity)
@@ -135,6 +139,7 @@ impl WorkerConfig {
     pub fn new(worker_id: impl Into<String>) -> Self {
         Self {
             worker_id: worker_id.into(),
+            zone: None,
             byte_budget_bytes: DEFAULT_BYTE_BUDGET,
             max_byte_budget_bytes: None,
             channel_capacity: DEFAULT_CHANNEL_CAPACITY,
@@ -149,6 +154,13 @@ impl WorkerConfig {
             max_concurrent_probes: DEFAULT_MAX_CONCURRENT_PROBES,
             discovery_table_concurrency: None,
         }
+    }
+
+    /// Attach an optional worker zone tag to this configuration.
+    #[must_use]
+    pub fn with_zone(mut self, zone: Option<String>) -> Self {
+        self.zone = zone;
+        self
     }
 }
 

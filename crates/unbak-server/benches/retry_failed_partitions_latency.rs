@@ -110,6 +110,7 @@ fn build_failed_run(
         diagnostic_expires_at: None,
         diagnostic_reason: None,
         partitions: stored_parts,
+        worker_zone: None,
     };
     (run, keys)
 }

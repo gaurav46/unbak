@@ -227,6 +227,7 @@ async fn bench_pipeline_sync_summary() {
                 diagnostic_logging: false,
                 diagnostic_expires_at: None,
                 diagnostic_reason: None,
+                worker_zone: None,
             })
             .expect("seed historical run");
     }

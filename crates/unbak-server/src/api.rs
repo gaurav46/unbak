@@ -98,6 +98,7 @@ use crate::models::{
     UsageExportRow, UsageSummaryResponse, UserProfile, ValidateInvitationResponse,
     ValidatePasswordResetResponse, WorkerActivityKind, WorkerMemoryTelemetry, WorkerStatus,
     WorkspacePipelineHealthSummaryResponse, WorkspaceSignupSettings, WorkspaceSmtpSettings,
+    normalize_optional_worker_zone,
 };
 use crate::notifications::{
     NotificationDispatcherConfig, TransactionalEmailOutcome, build_invitation_email_content,
@@ -1815,13 +1816,35 @@ async fn record_worker_heartbeat_with_telemetry_and_publish(
     memory_telemetry: WorkerMemoryTelemetry,
     now: Timestamp,
 ) -> Result<()> {
+    record_worker_heartbeat_with_telemetry_and_zone_and_publish(
+        state,
+        worker_id,
+        activity_kind,
+        active_job_id,
+        memory_telemetry,
+        None,
+        now,
+    )
+    .await
+}
+
+async fn record_worker_heartbeat_with_telemetry_and_zone_and_publish(
+    state: &AppState,
+    worker_id: &str,
+    activity_kind: WorkerActivityKind,
+    active_job_id: Option<String>,
+    memory_telemetry: WorkerMemoryTelemetry,
+    reported_zone: Option<Option<String>>,
+    now: Timestamp,
+) -> Result<()> {
     if let Some(transition) = state
         .store
-        .record_worker_activity_with_telemetry(
+        .record_worker_activity_with_telemetry_and_zone(
             worker_id,
             activity_kind,
             active_job_id,
             memory_telemetry,
+            reported_zone,
             now,
         )
         .await?
@@ -3731,6 +3754,7 @@ enum ProbeTargetInput {
         config: serde_json::Value,
         secret_id: Option<Uuid>,
         ssh_tunnel_secret_id: Option<Uuid>,
+        worker_zone: Option<String>,
     },
     Saved {
         target_kind: ProbeJobTargetKind,
@@ -3901,6 +3925,7 @@ async fn execute_probe(
         config,
         secret_id,
         ssh_tunnel_secret_id,
+        worker_zone,
     ) = match input {
         ProbeTargetInput::Draft {
             target_kind,
@@ -3910,6 +3935,7 @@ async fn execute_probe(
             config,
             secret_id,
             ssh_tunnel_secret_id,
+            worker_zone,
         } => (
             target_kind,
             None,
@@ -3919,6 +3945,8 @@ async fn execute_probe(
             config,
             secret_id,
             ssh_tunnel_secret_id,
+            normalize_optional_worker_zone(worker_zone.as_deref())
+                .map_err(ServerError::Validation)?,
         ),
         ProbeTargetInput::Saved {
             target_kind: ProbeJobTargetKind::Connection,
@@ -3951,6 +3979,7 @@ async fn execute_probe(
                 conn.config,
                 conn.secret_id,
                 conn.ssh_tunnel_secret_id,
+                conn.worker_zone,
             )
         }
         ProbeTargetInput::Saved {
@@ -3984,6 +4013,7 @@ async fn execute_probe(
                 sink.config,
                 sink.secret_id,
                 sink.ssh_tunnel_secret_id,
+                sink.worker_zone,
             )
         }
     };
@@ -3997,6 +4027,7 @@ async fn execute_probe(
                 config,
                 secret_id,
                 ssh_tunnel_secret_id,
+                worker_zone: worker_zone.clone(),
             };
             let preflight = preflight_connection_probe_for_user(
                 state.store.as_ref(),
@@ -4013,6 +4044,7 @@ async fn execute_probe(
                 object_store_url: None,
                 secret_id: req.secret_id,
                 ssh_tunnel_secret_id: req.ssh_tunnel_secret_id,
+                worker_zone,
             };
             (preflight, target)
         }
@@ -4024,6 +4056,7 @@ async fn execute_probe(
                 config,
                 secret_id,
                 ssh_tunnel_secret_id,
+                worker_zone: worker_zone.clone(),
             };
             let preflight = preflight_sink_probe_for_user(
                 state.store.as_ref(),
@@ -4040,6 +4073,7 @@ async fn execute_probe(
                 object_store_url: req.object_store_url,
                 secret_id: req.secret_id,
                 ssh_tunnel_secret_id: req.ssh_tunnel_secret_id,
+                worker_zone,
             };
             (preflight, target)
         }
@@ -4065,6 +4099,7 @@ async fn test_connection_draft(
                 config: req.config,
                 secret_id: req.secret_id,
                 ssh_tunnel_secret_id: req.ssh_tunnel_secret_id,
+                worker_zone: req.worker_zone,
             },
         )
         .await?,
@@ -4301,6 +4336,7 @@ async fn test_sink_draft(
                 config: req.config,
                 secret_id: req.secret_id,
                 ssh_tunnel_secret_id: req.ssh_tunnel_secret_id,
+                worker_zone: req.worker_zone,
             },
         )
         .await?,
@@ -6794,6 +6830,8 @@ async fn lease_work(
     user.require_permission(Permission::RunsExecute)?;
     let now = Timestamp::now();
     let worker_id = req.worker_id.clone();
+    let reported_zone =
+        normalize_optional_worker_zone(req.zone.as_deref()).map_err(ServerError::Validation)?;
     let memory_telemetry = WorkerMemoryTelemetry {
         default_memory_limit_bytes: req.default_memory_limit_bytes,
         effective_memory_ceiling_bytes: req.effective_memory_ceiling_bytes,
@@ -6811,12 +6849,13 @@ async fn lease_work(
         ),
         LeasedWork::None => (WorkerActivityKind::Idle, None),
     };
-    record_worker_heartbeat_with_telemetry_and_publish(
+    record_worker_heartbeat_with_telemetry_and_zone_and_publish(
         &state,
         &worker_id,
         activity_kind,
         active_job_id,
         memory_telemetry,
+        Some(reported_zone),
         now,
     )
     .await?;
@@ -6885,6 +6924,8 @@ async fn lease_partition(
     user.require_permission(Permission::RunsExecute)?;
     let now = Timestamp::now();
     let worker_id = req.worker_id.clone();
+    let reported_zone =
+        normalize_optional_worker_zone(req.zone.as_deref()).map_err(ServerError::Validation)?;
     let memory_telemetry = WorkerMemoryTelemetry {
         default_memory_limit_bytes: req.default_memory_limit_bytes,
         effective_memory_ceiling_bytes: req.effective_memory_ceiling_bytes,
@@ -6894,12 +6935,13 @@ async fn lease_partition(
         Some(leased) => (WorkerActivityKind::Partition, Some(leased.id.to_string())),
         None => (WorkerActivityKind::Idle, None),
     };
-    record_worker_heartbeat_with_telemetry_and_publish(
+    record_worker_heartbeat_with_telemetry_and_zone_and_publish(
         &state,
         &worker_id,
         activity_kind,
         active_job_id,
         memory_telemetry,
+        Some(reported_zone),
         now,
     )
     .await?;
@@ -7065,10 +7107,28 @@ async fn lease_discovery_job(
     ApiJson(req): ApiJson<LeaseDiscoveryJobRequest>,
 ) -> Result<Json<LeaseDiscoveryJobResponse>> {
     user.require_permission(Permission::RunsExecute)?;
-    let lease = state
-        .store
-        .lease_next_discovery_job(req, Timestamp::now())
-        .await?;
+    let now = Timestamp::now();
+    let worker_id = req.worker_id.clone();
+    let reported_zone =
+        normalize_optional_worker_zone(req.zone.as_deref()).map_err(ServerError::Validation)?;
+    let lease = state.store.lease_next_discovery_job(req, now).await?;
+    let (activity_kind, active_job_id) = match &lease {
+        Some(leased) => (
+            WorkerActivityKind::Discovery,
+            Some(leased.job.id.to_string()),
+        ),
+        None => (WorkerActivityKind::Idle, None),
+    };
+    record_worker_heartbeat_with_telemetry_and_zone_and_publish(
+        &state,
+        &worker_id,
+        activity_kind,
+        active_job_id,
+        WorkerMemoryTelemetry::default(),
+        Some(reported_zone),
+        now,
+    )
+    .await?;
     if let Some(ref leased) = lease {
         emit_event(
             &state,
@@ -7243,10 +7303,25 @@ async fn lease_probe_job(
     ApiJson(req): ApiJson<LeaseProbeJobRequest>,
 ) -> Result<Json<LeaseProbeJobResponse>> {
     user.require_permission(Permission::RunsExecute)?;
-    let lease = state
-        .store
-        .lease_next_probe_job(req, Timestamp::now())
-        .await?;
+    let now = Timestamp::now();
+    let worker_id = req.worker_id.clone();
+    let reported_zone =
+        normalize_optional_worker_zone(req.zone.as_deref()).map_err(ServerError::Validation)?;
+    let lease = state.store.lease_next_probe_job(req, now).await?;
+    let (activity_kind, active_job_id) = match &lease {
+        Some(leased) => (WorkerActivityKind::Probe, Some(leased.job.id.to_string())),
+        None => (WorkerActivityKind::Idle, None),
+    };
+    record_worker_heartbeat_with_telemetry_and_zone_and_publish(
+        &state,
+        &worker_id,
+        activity_kind,
+        active_job_id,
+        WorkerMemoryTelemetry::default(),
+        Some(reported_zone),
+        now,
+    )
+    .await?;
     if let Some(ref leased) = lease {
         emit_event(
             &state,

@@ -107,6 +107,7 @@ async fn run_discovery(
             LeaseDiscoveryJobRequest {
                 worker_id: "bench-worker".to_owned(),
                 lease_ttl_secs: Some(120),
+                zone: None,
             },
             Timestamp::now(),
         )
@@ -179,6 +180,7 @@ async fn run_benchmark() {
                 config: json!({ "path": "/backups/wide.bak" }),
                 secret_id: None,
                 ssh_tunnel_secret_id: None,
+                worker_zone: None,
             },
         )
         .await
@@ -193,6 +195,7 @@ async fn run_benchmark() {
                 secret_id: None,
                 ssh_tunnel_secret_id: None,
                 object_store_url: None,
+                worker_zone: None,
             },
         )
         .await

@@ -718,6 +718,7 @@ async fn failure_thresholds_warning_auto_pause_commit_reset_and_resume() {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 ts,
             )
@@ -892,6 +893,7 @@ async fn failure_thresholds_warning_auto_pause_commit_reset_and_resume() {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 jiff::Timestamp::now(),
             )
@@ -1065,6 +1067,7 @@ async fn failure_thresholds_validation_explicit_disable_and_http_events() {
                 lease_ttl_secs: Some(60),
                 default_memory_limit_bytes: None,
                 effective_memory_ceiling_bytes: None,
+                zone: None,
             },
             two_hours_ago,
         )
@@ -1110,6 +1113,7 @@ async fn failure_thresholds_validation_explicit_disable_and_http_events() {
                 lease_ttl_secs: Some(60),
                 default_memory_limit_bytes: None,
                 effective_memory_ceiling_bytes: None,
+                zone: None,
             },
             jiff::Timestamp::now(),
         )
@@ -1159,6 +1163,7 @@ async fn failure_thresholds_validation_explicit_disable_and_http_events() {
                 lease_ttl_secs: Some(60),
                 default_memory_limit_bytes: None,
                 effective_memory_ceiling_bytes: None,
+                zone: None,
             },
             jiff::Timestamp::now(),
         )
@@ -1638,6 +1643,7 @@ async fn pipeline_concurrency_cap_allows_other_pipelines_to_lease_idle_workers()
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -1666,6 +1672,7 @@ async fn pipeline_concurrency_cap_allows_other_pipelines_to_lease_idle_workers()
                 lease_ttl_secs: Some(60),
                 default_memory_limit_bytes: None,
                 effective_memory_ceiling_bytes: None,
+                zone: None,
             },
             t0,
         )
@@ -1689,6 +1696,7 @@ async fn pipeline_concurrency_cap_allows_other_pipelines_to_lease_idle_workers()
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t1,
             )
@@ -1708,6 +1716,7 @@ async fn pipeline_concurrency_cap_allows_other_pipelines_to_lease_idle_workers()
                 lease_ttl_secs: Some(60),
                 default_memory_limit_bytes: None,
                 effective_memory_ceiling_bytes: None,
+                zone: None,
             },
             t1,
         )
@@ -1765,6 +1774,7 @@ async fn scheduler_timeout_watchdog_reaps_partitions_and_runs_and_rejects_heartb
                 lease_ttl_secs: Some(300),
                 default_memory_limit_bytes: None,
                 effective_memory_ceiling_bytes: None,
+                zone: None,
             },
             t0,
         )
@@ -1858,6 +1868,7 @@ async fn scheduler_timeout_watchdog_reaps_partitions_and_runs_and_rejects_heartb
                 lease_ttl_secs: Some(300),
                 default_memory_limit_bytes: None,
                 effective_memory_ceiling_bytes: None,
+                zone: None,
             },
             next_at,
         )
@@ -1942,6 +1953,7 @@ async fn scheduler_timeout_watchdog_reaps_partitions_and_runs_and_rejects_heartb
                 lease_ttl_secs: Some(300),
                 default_memory_limit_bytes: None,
                 effective_memory_ceiling_bytes: None,
+                zone: None,
             },
             run_b.started_at,
         )
@@ -2264,6 +2276,7 @@ async fn scheduler_partition_timeout_exhaustion_auto_disables_schedule_and_recor
                 lease_ttl_secs: Some(300),
                 default_memory_limit_bytes: None,
                 effective_memory_ceiling_bytes: None,
+                zone: None,
             },
             t0,
         )
@@ -2311,6 +2324,7 @@ async fn scheduler_partition_timeout_exhaustion_auto_disables_schedule_and_recor
                 lease_ttl_secs: Some(300),
                 default_memory_limit_bytes: None,
                 effective_memory_ceiling_bytes: None,
+                zone: None,
             },
             t_lease2,
         )
