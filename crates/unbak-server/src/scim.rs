@@ -42,6 +42,10 @@ const SCHEMA_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:Schema";
 
 const DEFAULT_PAGE_COUNT: usize = 100;
 const MAX_PAGE_COUNT: usize = 500;
+const MAX_FILTER_LEN: usize = 2048;
+const MAX_FILTER_CLAUSES: usize = 16;
+const MAX_PATCH_OPERATIONS: usize = 200;
+const MAX_GROUP_MEMBERS: usize = 10_000;
 
 /// Authenticated SCIM 2.0 identity provider client extracted from `Authorization: Bearer <token>`.
 ///
@@ -69,13 +73,20 @@ impl FromRequestParts<AppState> for ScimCaller {
                 )
             })?;
 
-        let raw_token = header.strip_prefix("Bearer ").ok_or_else(|| {
+        let (scheme, raw_token) = header.split_once(' ').ok_or_else(|| {
             ScimError::new(
                 StatusCode::UNAUTHORIZED,
                 None,
                 "Authorization header must use Bearer scheme",
             )
         })?;
+        if !scheme.eq_ignore_ascii_case("bearer") {
+            return Err(ScimError::new(
+                StatusCode::UNAUTHORIZED,
+                None,
+                "Authorization header must use Bearer scheme",
+            ));
+        }
         if raw_token.trim().is_empty() {
             return Err(ScimError::new(
                 StatusCode::UNAUTHORIZED,
@@ -175,7 +186,14 @@ impl From<ServerError> for ScimError {
             ServerError::Validation(msg) | ServerError::BadRequest(msg) => {
                 Self::new(StatusCode::BAD_REQUEST, Some("invalidValue"), msg)
             }
-            other => Self::new(StatusCode::INTERNAL_SERVER_ERROR, None, other.to_string()),
+            other => {
+                tracing::error!(error = %other, "SCIM internal server error");
+                Self::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    None,
+                    "internal server error",
+                )
+            }
         }
     }
 }
@@ -488,7 +506,11 @@ async fn list_scim_users(
     Query(query): Query<ScimListQuery>,
 ) -> std::result::Result<Response, ScimError> {
     let filter = match query.filter.as_deref() {
-        Some(raw) if !raw.trim().is_empty() => Some(parse_scim_filter(raw)?),
+        Some(raw) if !raw.trim().is_empty() => {
+            let clauses = parse_scim_filter(raw)?;
+            validate_user_filter_clauses(&clauses)?;
+            Some(clauses)
+        }
         _ => None,
     };
     let all_users = state.store.scim_list_users().await?;
@@ -932,6 +954,13 @@ fn parse_scim_uuid(raw: &str, resource: &str) -> std::result::Result<Uuid, ScimE
 }
 
 fn parse_member_ids(members: &[ScimMemberPayload]) -> std::result::Result<Vec<Uuid>, ScimError> {
+    if members.len() > MAX_GROUP_MEMBERS {
+        return Err(ScimError::new(
+            StatusCode::BAD_REQUEST,
+            Some("tooMany"),
+            format!("SCIM group members payload exceeds maximum of {MAX_GROUP_MEMBERS} entries"),
+        ));
+    }
     let mut ids = Vec::with_capacity(members.len());
     for m in members {
         let uid = Uuid::parse_str(m.value.trim()).map_err(|_| {
@@ -1018,6 +1047,13 @@ fn validate_patch_schemas(schemas: &[String]) -> std::result::Result<(), ScimErr
 fn parse_user_patch_ops(
     ops: &[ScimPatchOperation],
 ) -> std::result::Result<ScimUserPatchInput, ScimError> {
+    if ops.len() > MAX_PATCH_OPERATIONS {
+        return Err(ScimError::new(
+            StatusCode::BAD_REQUEST,
+            Some("tooMany"),
+            format!("SCIM PATCH request exceeds maximum of {MAX_PATCH_OPERATIONS} operations"),
+        ));
+    }
     let mut patch = ScimUserPatchInput::default();
     let mut given_name: Option<String> = None;
     let mut family_name: Option<String> = None;
@@ -1190,6 +1226,13 @@ fn apply_user_patch_attr(
 fn parse_group_patch_ops(
     ops: &[ScimPatchOperation],
 ) -> std::result::Result<ScimGroupPatchInput, ScimError> {
+    if ops.len() > MAX_PATCH_OPERATIONS {
+        return Err(ScimError::new(
+            StatusCode::BAD_REQUEST,
+            Some("tooMany"),
+            format!("SCIM PATCH request exceeds maximum of {MAX_PATCH_OPERATIONS} operations"),
+        ));
+    }
     let mut patch = ScimGroupPatchInput::default();
 
     for op in ops {
@@ -1286,6 +1329,20 @@ fn parse_group_patch_ops(
         }
     }
 
+    let total_members = patch
+        .replace_members
+        .as_ref()
+        .map_or(0, Vec::len)
+        .saturating_add(patch.add_members.len())
+        .saturating_add(patch.remove_members.len());
+    if total_members > MAX_GROUP_MEMBERS {
+        return Err(ScimError::new(
+            StatusCode::BAD_REQUEST,
+            Some("tooMany"),
+            format!("SCIM group PATCH members exceed maximum of {MAX_GROUP_MEMBERS} entries"),
+        ));
+    }
+
     Ok(patch)
 }
 
@@ -1293,6 +1350,15 @@ fn extract_member_uuids_from_value(v: &Value) -> std::result::Result<Vec<Uuid>, 
     let mut ids = Vec::new();
     match v {
         Value::Array(items) => {
+            if items.len() > MAX_GROUP_MEMBERS {
+                return Err(ScimError::new(
+                    StatusCode::BAD_REQUEST,
+                    Some("tooMany"),
+                    format!(
+                        "SCIM group members payload exceeds maximum of {MAX_GROUP_MEMBERS} entries"
+                    ),
+                ));
+            }
             for item in items {
                 ids.push(extract_single_member_uuid(item)?);
             }
@@ -1353,6 +1419,13 @@ fn extract_member_uuid_from_path_filter(path: &str) -> std::result::Result<Uuid,
             "unclosed bracket in members filter path",
         )
     })?;
+    if end <= start {
+        return Err(ScimError::new(
+            StatusCode::BAD_REQUEST,
+            Some("invalidPath"),
+            "invalid members filter path",
+        ));
+    }
     let inner = path[start + 1..end].trim();
     let clauses = parse_scim_filter(inner)?;
     let clause = clauses.first().ok_or_else(|| {
@@ -1393,11 +1466,25 @@ struct FilterClause {
 }
 
 fn parse_scim_filter(raw: &str) -> std::result::Result<Vec<FilterClause>, ScimError> {
+    if raw.len() > MAX_FILTER_LEN {
+        return Err(ScimError::new(
+            StatusCode::BAD_REQUEST,
+            Some("invalidFilter"),
+            format!("SCIM filter exceeds maximum length of {MAX_FILTER_LEN} bytes"),
+        ));
+    }
     let mut clauses = Vec::new();
     for part in split_filter_and(raw) {
         let trimmed = part.trim();
         if trimmed.is_empty() {
             continue;
+        }
+        if clauses.len() >= MAX_FILTER_CLAUSES {
+            return Err(ScimError::new(
+                StatusCode::BAD_REQUEST,
+                Some("invalidFilter"),
+                format!("SCIM filter exceeds maximum of {MAX_FILTER_CLAUSES} clauses"),
+            ));
         }
         let mut iter = trimmed.splitn(3, char::is_whitespace);
         let attr = iter
@@ -1478,7 +1565,7 @@ fn split_filter_and(raw: &str) -> Vec<&str> {
             i += 1;
             continue;
         }
-        if !in_quotes && i + 5 <= bytes.len() && raw[i..i + 5].eq_ignore_ascii_case(" and ") {
+        if !in_quotes && i + 5 <= bytes.len() && bytes[i..i + 5].eq_ignore_ascii_case(b" and ") {
             parts.push(&raw[start..i]);
             i += 5;
             start = i;
@@ -1519,6 +1606,23 @@ fn match_str(candidate: Option<&str>, clause: &FilterClause) -> bool {
             .to_ascii_lowercase()
             .starts_with(&clause.value.to_ascii_lowercase()),
     }
+}
+
+fn validate_user_filter_clauses(clauses: &[FilterClause]) -> std::result::Result<(), ScimError> {
+    for clause in clauses {
+        if clause.attr == "active"
+            && (clause.op != FilterOp::Eq
+                || (!clause.value.eq_ignore_ascii_case("true")
+                    && !clause.value.eq_ignore_ascii_case("false")))
+        {
+            return Err(ScimError::new(
+                StatusCode::BAD_REQUEST,
+                Some("invalidFilter"),
+                "active filter must use 'eq' with boolean value 'true' or 'false'",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn match_user_filter(record: &ScimUserRecord, clause: &FilterClause) -> bool {

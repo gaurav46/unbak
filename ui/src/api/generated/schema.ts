@@ -3372,6 +3372,7 @@ export interface components {
             permissions: components["schemas"]["Permission"][];
         };
         CreateScimTokenRequest: {
+            expires_in_days?: number | null;
             name: string;
         };
         CreateScimTokenResponse: {
@@ -5116,6 +5117,8 @@ export interface components {
             active: boolean;
             /** Format: date-time */
             created_at: string;
+            /** Format: date-time */
+            expires_at?: string | null;
             /** Format: uuid */
             id: string;
             /** Format: date-time */

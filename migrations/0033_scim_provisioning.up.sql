@@ -17,6 +17,7 @@ CREATE TABLE scim_tokens (
     token_hash   BYTEA NOT NULL UNIQUE,
     created_by   UUID REFERENCES users (id) ON DELETE SET NULL,
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at   TIMESTAMPTZ,
     last_used_at TIMESTAMPTZ,
     revoked_at   TIMESTAMPTZ
 );

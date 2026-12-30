@@ -3367,7 +3367,8 @@ fn build_schemas() -> Value {
             "type": "object",
             "required": ["name"],
             "properties": {
-                "name": { "type": "string", "minLength": 1, "maxLength": 120 }
+                "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+                "expires_in_days": { "type": ["integer", "null"], "minimum": 1, "maximum": 3650 }
             }
         }),
     );
@@ -3381,6 +3382,7 @@ fn build_schemas() -> Value {
                 "name": { "type": "string" },
                 "token_prefix": { "type": "string" },
                 "created_at": { "type": "string", "format": "date-time" },
+                "expires_at": { "type": ["string", "null"], "format": "date-time" },
                 "last_used_at": { "type": ["string", "null"], "format": "date-time" },
                 "revoked_at": { "type": ["string", "null"], "format": "date-time" },
                 "active": { "type": "boolean" }

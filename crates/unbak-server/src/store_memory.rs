@@ -2489,6 +2489,7 @@ struct StoredUser {
     is_service_account: bool,
     provisioning_source: ProvisioningSource,
     scim_external_id: Option<String>,
+    scim_managed_roles: BTreeSet<String>,
 }
 
 const SCIM_TOKEN_PREFIX: &str = "scim_live_";
@@ -2499,20 +2500,23 @@ struct StoredScimToken {
     token_prefix: String,
     token_hash: [u8; 32],
     created_at: Timestamp,
+    expires_at: Option<Timestamp>,
     last_used_at: Option<Timestamp>,
     revoked_at: Option<Timestamp>,
 }
 
 impl StoredScimToken {
-    fn summary(&self) -> ScimTokenSummary {
+    fn summary(&self, now: Timestamp) -> ScimTokenSummary {
+        let is_expired = self.expires_at.is_some_and(|exp| exp <= now);
         ScimTokenSummary {
             id: self.id,
             name: self.name.clone(),
             token_prefix: self.token_prefix.clone(),
             created_at: self.created_at,
+            expires_at: self.expires_at,
             last_used_at: self.last_used_at,
             revoked_at: self.revoked_at,
-            active: self.revoked_at.is_none(),
+            active: self.revoked_at.is_none() && !is_expired,
         }
     }
 }
@@ -4252,7 +4256,7 @@ struct StoreInner {
     personal_tokens: HashMap<Uuid, StoredPersonalToken>,
     user_personal_tokens: HashMap<Uuid, Vec<Uuid>>,
     scim_tokens: BTreeMap<Uuid, StoredScimToken>,
-    scim_token_ids_by_hash: HashMap<[u8; 32], Uuid>,
+    scim_token_ids_by_hash: HashMap<TokenHashKey, Uuid>,
     scim_groups: BTreeMap<Uuid, StoredScimGroup>,
     secrets: BTreeMap<Uuid, StoredSecret>,
     secrets_by_name: HashMap<String, Uuid>,
@@ -5275,21 +5279,41 @@ impl StoreInner {
         }
     }
 
-    fn compute_scim_roles_for_user(&self, user_id: Uuid) -> Vec<String> {
-        let mut roles: BTreeSet<String> = BTreeSet::new();
+    fn compute_scim_roles_for_user(&self, user: &StoredUser) -> (Vec<String>, BTreeSet<String>) {
+        // Preserve every role that was NOT granted by SCIM group sync (e.g. local admin/operator
+        // assignments or manually assigned roles on SCIM users).
+        let non_scim_roles: BTreeSet<String> = user
+            .roles
+            .iter()
+            .filter(|r| !user.scim_managed_roles.contains(*r))
+            .cloned()
+            .collect();
+
+        let mut desired_scim_roles: BTreeSet<String> = BTreeSet::new();
         for group in self.scim_groups.values() {
-            if group.member_ids.contains(&user_id)
+            if group.member_ids.contains(&user.id)
                 && let Some(ref role_slug) = group.mapped_role
                 && self.role_ids_by_name.contains_key(role_slug)
             {
-                roles.insert(role_slug.clone());
+                desired_scim_roles.insert(role_slug.clone());
             }
         }
-        if roles.is_empty() {
-            vec![Role::Viewer.as_str().to_owned()]
-        } else {
-            roles.into_iter().collect()
+
+        let mut combined = non_scim_roles.clone();
+        combined.extend(desired_scim_roles.iter().cloned());
+
+        let mut next_scim_managed: BTreeSet<String> = desired_scim_roles
+            .into_iter()
+            .filter(|r| !non_scim_roles.contains(r))
+            .collect();
+
+        if combined.is_empty() {
+            let fallback = Role::Viewer.as_str().to_owned();
+            combined.insert(fallback.clone());
+            next_scim_managed.insert(fallback);
         }
+
+        (combined.into_iter().collect(), next_scim_managed)
     }
 
     fn sync_scim_roles_for_users(&mut self, user_ids: &[Uuid]) -> Result<Vec<Uuid>> {
@@ -5299,7 +5323,7 @@ impl StoreInner {
         }
 
         // First pass: validate service-account and last-admin invariants before mutating any user.
-        let mut planned: Vec<(Uuid, Vec<String>)> = Vec::new();
+        let mut planned: Vec<(Uuid, Vec<String>, BTreeSet<String>)> = Vec::new();
         for &uid in &unique_ids {
             let Some(user) = self.users.get(&uid) else {
                 continue;
@@ -5309,8 +5333,8 @@ impl StoreInner {
                     "SCIM provisioning cannot modify local service accounts".to_owned(),
                 ));
             }
-            let next_roles = self.compute_scim_roles_for_user(uid);
-            if next_roles != user.roles {
+            let (next_roles, next_scim_managed) = self.compute_scim_roles_for_user(user);
+            if next_roles != user.roles || next_scim_managed != user.scim_managed_roles {
                 let current_admins = self.count_active_full_admins(None, None, None);
                 if current_admins > 0 {
                     let overrides = user.permission_overrides.clone();
@@ -5326,22 +5350,26 @@ impl StoreInner {
                         ));
                     }
                 }
-                planned.push((uid, next_roles));
+                planned.push((uid, next_roles, next_scim_managed));
             }
         }
 
         let mut changed = Vec::new();
-        for (uid, next_roles) in planned {
-            let old_roles = {
+        for (uid, next_roles, next_scim_managed) in planned {
+            let (old_roles, roles_changed) = {
                 let user = self.users.get_mut(&uid).ok_or_else(|| {
                     ServerError::Internal("user vanished during SCIM role sync".to_owned())
                 })?;
                 let prev = user.roles.clone();
+                let did_change = prev != next_roles;
                 user.roles = next_roles;
-                prev
+                user.scim_managed_roles = next_scim_managed;
+                (prev, did_change)
             };
-            self.reindex_user_roles(uid, &old_roles);
-            changed.push(uid);
+            if roles_changed {
+                self.reindex_user_roles(uid, &old_roles);
+                changed.push(uid);
+            }
         }
         Ok(changed)
     }
@@ -17188,6 +17216,7 @@ impl MetadataStore for InMemoryStore {
             is_service_account: false,
             provisioning_source: ProvisioningSource::Local,
             scim_external_id: None,
+            scim_managed_roles: BTreeSet::new(),
         };
         let profile = guard.user_profile(&stored);
         guard.insert_user(stored);
@@ -17250,6 +17279,7 @@ impl MetadataStore for InMemoryStore {
             is_service_account: false,
             provisioning_source: ProvisioningSource::Oidc,
             scim_external_id: None,
+            scim_managed_roles: BTreeSet::new(),
         };
         let profile = guard.user_profile(&stored);
         guard.insert_user(stored);
@@ -30927,6 +30957,7 @@ impl MetadataStore for InMemoryStore {
                 is_service_account: false,
                 provisioning_source: ProvisioningSource::Local,
                 scim_external_id: None,
+                scim_managed_roles: BTreeSet::new(),
             };
             let profile = guard.user_profile(&stored);
             let high_risk = profile.permissions.iter().any(|p| p.is_high_risk());
@@ -31313,6 +31344,7 @@ impl MetadataStore for InMemoryStore {
                     is_service_account: false,
                     provisioning_source: ProvisioningSource::Local,
                     scim_external_id: None,
+                    scim_managed_roles: BTreeSet::new(),
                 };
                 let profile = guard.user_profile(&stored);
                 let high_risk = profile.permissions.iter().any(|p| p.is_high_risk());
@@ -31674,7 +31706,9 @@ impl MetadataStore for InMemoryStore {
                     }
                     u.active = next_active;
                     let replaced_roles = if req.roles.is_some() {
-                        Some(std::mem::replace(&mut u.roles, next_roles))
+                        let prev = std::mem::replace(&mut u.roles, next_roles);
+                        u.scim_managed_roles.retain(|r| u.roles.contains(r));
+                        Some(prev)
                     } else {
                         None
                     };
@@ -32020,11 +32054,21 @@ impl MetadataStore for InMemoryStore {
                 "SCIM token name must be between 1 and 120 characters".to_owned(),
             ));
         }
+        if let Some(days) = req.expires_in_days
+            && !(1..=3650).contains(&days)
+        {
+            return Err(ServerError::Validation(
+                "SCIM token expires_in_days must be between 1 and 3650".to_owned(),
+            ));
+        }
         let (raw_secret, token_prefix, token_hash) = generate_scim_bearer_token()?;
         let bearer_token = raw_secret.expose_secret().as_str().to_owned();
         self.audited_write(|guard| {
             let _ = guard.actor_effective_state(actor, Permission::UsersManage)?;
             let now = Timestamp::now();
+            let expires_at = req
+                .expires_in_days
+                .map(|days| now + jiff::SignedDuration::from_hours(i64::from(days) * 24));
             let id = Uuid::new_v4();
             let stored = StoredScimToken {
                 id,
@@ -32032,11 +32076,14 @@ impl MetadataStore for InMemoryStore {
                 token_prefix: token_prefix.clone(),
                 token_hash,
                 created_at: now,
+                expires_at,
                 last_used_at: None,
                 revoked_at: None,
             };
-            let summary = stored.summary();
-            guard.scim_token_ids_by_hash.insert(token_hash, id);
+            let summary = stored.summary(now);
+            guard
+                .scim_token_ids_by_hash
+                .insert(TokenHashKey(token_hash), id);
             guard.scim_tokens.insert(id, stored);
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
@@ -32048,6 +32095,7 @@ impl MetadataStore for InMemoryStore {
                     "token_id": id.to_string(),
                     "token_name": name,
                     "token_prefix": token_prefix,
+                    "expires_at": expires_at.map(|ts| ts.to_string()),
                     "actor_username": actor.profile.username,
                     "target": name,
                     "outcome": "Bearer token generated",
@@ -32068,10 +32116,11 @@ impl MetadataStore for InMemoryStore {
 
     async fn list_scim_tokens(&self) -> Result<Vec<ScimTokenSummary>> {
         let guard = self.read()?;
+        let now = Timestamp::now();
         let mut tokens: Vec<ScimTokenSummary> = guard
             .scim_tokens
             .values()
-            .map(StoredScimToken::summary)
+            .map(|tok| tok.summary(now))
             .collect();
         tokens.sort_by(|a, b| {
             b.active
@@ -32100,7 +32149,7 @@ impl MetadataStore for InMemoryStore {
                     if tok.revoked_at.is_none() {
                         tok.revoked_at = Some(now);
                     }
-                    (tok.summary(), tok.name.clone(), tok.token_prefix.clone())
+                    (tok.summary(now), tok.name.clone(), tok.token_prefix.clone())
                 };
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
@@ -32125,21 +32174,25 @@ impl MetadataStore for InMemoryStore {
 
     async fn authenticate_scim_token(&self, token_hash: &[u8; 32]) -> Result<ScimTokenAuth> {
         let mut guard = self.write()?;
+        let now = Timestamp::now();
         let token_id = *guard
             .scim_token_ids_by_hash
-            .get(token_hash)
+            .get(&TokenHashKey(*token_hash))
             .ok_or_else(|| {
                 ServerError::Unauthorized("invalid or revoked SCIM bearer token".to_owned())
             })?;
         let tok = guard.scim_tokens.get_mut(&token_id).ok_or_else(|| {
             ServerError::Unauthorized("invalid or revoked SCIM bearer token".to_owned())
         })?;
-        if tok.revoked_at.is_some() || !token_hashes_equal(&tok.token_hash, token_hash) {
+        if tok.revoked_at.is_some()
+            || tok.expires_at.is_some_and(|exp| exp <= now)
+            || !token_hashes_equal(&tok.token_hash, token_hash)
+        {
             return Err(ServerError::Unauthorized(
-                "invalid or revoked SCIM bearer token".to_owned(),
+                "invalid, expired, or revoked SCIM bearer token".to_owned(),
             ));
         }
-        tok.last_used_at = Some(Timestamp::now());
+        tok.last_used_at = Some(now);
         Ok(ScimTokenAuth {
             token_id: tok.id,
             token_name: tok.name.clone(),
@@ -32241,6 +32294,7 @@ impl MetadataStore for InMemoryStore {
                 is_service_account: false,
                 provisioning_source: ProvisioningSource::Scim,
                 scim_external_id: external_id,
+                scim_managed_roles: BTreeSet::from([Role::Viewer.as_str().to_owned()]),
             };
             let record = guard.scim_user_record(&stored);
             guard.insert_user(stored);
@@ -32277,7 +32331,7 @@ impl MetadataStore for InMemoryStore {
         caller: &ScimTokenAuth,
         user_id: Uuid,
         patch: ScimUserPatchInput,
-        is_replace: bool,
+        _is_replace: bool,
     ) -> Result<ScimUserMutationResult> {
         let next_username = match patch.username {
             Some(ref u) => Some(validate_scim_username(u)?),
@@ -32300,6 +32354,11 @@ impl MetadataStore for InMemoryStore {
             if existing.is_service_account {
                 return Err(ServerError::Forbidden(
                     "SCIM provisioning cannot modify local service accounts".to_owned(),
+                ));
+            }
+            if existing.provisioning_source != ProvisioningSource::Scim {
+                return Err(ServerError::Forbidden(
+                    "SCIM provisioning cannot modify non-SCIM accounts".to_owned(),
                 ));
             }
             if let Some(ref new_un) = next_username
@@ -32357,9 +32416,6 @@ impl MetadataStore for InMemoryStore {
                         .filter(|e| !e.is_empty());
                 }
                 user.active = next_active;
-                if is_replace && user.provisioning_source == ProvisioningSource::Local {
-                    user.provisioning_source = ProvisioningSource::Scim;
-                }
                 user.username.clone()
             };
 
@@ -32442,6 +32498,11 @@ impl MetadataStore for InMemoryStore {
             if existing.is_service_account {
                 return Err(ServerError::Forbidden(
                     "SCIM provisioning cannot deactivate local service accounts".to_owned(),
+                ));
+            }
+            if existing.provisioning_source != ProvisioningSource::Scim {
+                return Err(ServerError::Forbidden(
+                    "SCIM provisioning cannot deactivate non-SCIM accounts".to_owned(),
                 ));
             }
             if existing.active {
@@ -33037,14 +33098,25 @@ impl MetadataStore for InMemoryStore {
             .filter(|r| !r.is_empty());
 
         self.audited_write(|guard| {
-            let _ = guard.actor_effective_state(actor, Permission::UsersManage)?;
-            if let Some(ref role_slug) = normalized_role
-                && !guard.role_ids_by_name.contains_key(role_slug)
-            {
-                return Err(ServerError::Validation(format!(
-                    "unknown RBAC role '{role_slug}'"
-                )));
-            }
+            let (_actor_roles, actor_perms) =
+                guard.actor_effective_state(actor, Permission::UsersManage)?;
+            let delegable_perms = delegable_permissions_for(&actor_perms);
+            let target_role_perms = match normalized_role.as_deref() {
+                Some(role_slug) => {
+                    let role_id = guard
+                        .role_ids_by_name
+                        .get(role_slug)
+                        .copied()
+                        .ok_or_else(|| {
+                            ServerError::Validation(format!("unknown RBAC role '{role_slug}'"))
+                        })?;
+                    let role = guard.roles.get(&role_id).ok_or_else(|| {
+                        ServerError::Validation(format!("unknown RBAC role '{role_slug}'"))
+                    })?;
+                    Some(role.permissions.clone())
+                }
+                None => None,
+            };
             let (prev_role, prev_updated_at, member_ids, display_name) = {
                 let g = guard
                     .scim_groups
@@ -33060,6 +33132,33 @@ impl MetadataStore for InMemoryStore {
                     g.display_name.clone(),
                 )
             };
+
+            let actor_is_member = member_ids.contains(&actor.id());
+            if let Some(ref role_perms) = target_role_perms {
+                require_permission_subset(
+                    &delegable_perms,
+                    role_perms,
+                    "privilege escalation blocked: cannot map SCIM group to a role with permissions you do not hold",
+                )?;
+                if actor_is_member {
+                    require_permission_subset(
+                        &actor_perms,
+                        role_perms,
+                        "self-escalation blocked: cannot map a SCIM group you belong to to a role with permissions you do not hold",
+                    )?;
+                }
+            }
+            if prev_role != normalized_role
+                && let Some(ref prev_slug) = prev_role
+                && let Some(prev_role_id) = guard.role_ids_by_name.get(prev_slug).copied()
+                && let Some(prev_role_rec) = guard.roles.get(&prev_role_id)
+            {
+                require_permission_subset(
+                    &delegable_perms,
+                    &prev_role_rec.permissions,
+                    "target-dominance violation: cannot modify SCIM group mapped to a role with permissions you do not hold",
+                )?;
+            }
 
             {
                 let g = guard.scim_groups.get_mut(&group_id).ok_or_else(|| {
@@ -34078,6 +34177,7 @@ impl MetadataStore for InMemoryStore {
                     is_service_account: false,
                     provisioning_source: ProvisioningSource::Local,
                     scim_external_id: None,
+                    scim_managed_roles: BTreeSet::new(),
                 };
                 let profile = guard.user_profile(&stored);
                 guard.insert_user(stored);
@@ -67776,6 +67876,7 @@ mod tests {
                         is_service_account: false,
                         provisioning_source: ProvisioningSource::Local,
                         scim_external_id: None,
+                        scim_managed_roles: BTreeSet::new(),
                     },
                 );
             }

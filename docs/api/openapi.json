@@ -2624,6 +2624,14 @@
       },
       "CreateScimTokenRequest": {
         "properties": {
+          "expires_in_days": {
+            "maximum": 3650,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "name": {
             "maxLength": 120,
             "minLength": 1,
@@ -10084,6 +10092,13 @@
           "created_at": {
             "format": "date-time",
             "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "id": {
             "format": "uuid",
@@ -31970,4 +31985,3 @@
     }
   }
 }
-

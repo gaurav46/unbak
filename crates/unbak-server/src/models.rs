@@ -1555,6 +1555,10 @@ pub struct RevokeApiTokenResponse {
 pub struct CreateScimTokenRequest {
     /// Human-readable label for the token (e.g. `"IdP Production"` or `"Rotation Token"`).
     pub name: String,
+    /// Optional expiration window in days (`1..=3650`). When omitted, the token does not expire
+    /// until explicitly revoked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_in_days: Option<u16>,
 }
 
 /// Persisted metadata summary for a SCIM 2.0 bearer token (never contains plaintext or SHA-256 hash).
@@ -1568,11 +1572,14 @@ pub struct ScimTokenSummary {
     pub token_prefix: String,
     /// Creation timestamp in UTC.
     pub created_at: Timestamp,
+    /// Optional expiration timestamp in UTC (`None` = non-expiring until revoked).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Timestamp>,
     /// Last UTC timestamp when this token authenticated a `/scim/v2/*` request (`None` = never used).
     pub last_used_at: Option<Timestamp>,
     /// Revocation timestamp in UTC, if revoked.
     pub revoked_at: Option<Timestamp>,
-    /// Whether the token is currently active (`revoked_at.is_none()`).
+    /// Whether the token is currently active (not revoked and not expired).
     pub active: bool,
 }
 
