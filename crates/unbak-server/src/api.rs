@@ -2620,6 +2620,13 @@ async fn list_user_invitations(
     }))
 }
 
+fn is_sso_required(state: &AppState) -> bool {
+    state
+        .oidc
+        .as_ref()
+        .is_some_and(|oidc| oidc.config.require_sso_auth)
+}
+
 async fn create_user_invitation(
     user: AuthUser,
     State(state): State<AppState>,
@@ -2627,6 +2634,11 @@ async fn create_user_invitation(
     ApiJson(req): ApiJson<CreateUserInvitationRequest>,
 ) -> Result<(StatusCode, Json<CreateUserInvitationResponse>)> {
     user.require_permission(Permission::UsersManage)?;
+    if is_sso_required(&state) {
+        return Err(ServerError::Forbidden(
+            "local user invitations are disabled because SSO authentication is required".to_owned(),
+        ));
+    }
     let created = state.store.create_user_invitation(&user, req).await?;
     let origin = extract_console_origin(&headers, &state);
     let response = deliver_invitation_email(&state, created, origin.as_deref()).await?;
@@ -2654,6 +2666,11 @@ async fn resend_user_invitation(
     ApiPath(invitation_id): ApiPath<Uuid>,
 ) -> Result<Json<CreateUserInvitationResponse>> {
     user.require_permission(Permission::UsersManage)?;
+    if is_sso_required(&state) {
+        return Err(ServerError::Forbidden(
+            "local user invitations are disabled because SSO authentication is required".to_owned(),
+        ));
+    }
     let created = state
         .store
         .resend_user_invitation(&user, invitation_id)
@@ -2708,6 +2725,12 @@ async fn validate_user_invitation(
     State(state): State<AppState>,
     ApiPath(token): ApiPath<String>,
 ) -> Result<Json<ValidateInvitationResponse>> {
+    if is_sso_required(&state) {
+        return Err(ServerError::Forbidden(
+            "local invitation activation is disabled because SSO authentication is required"
+                .to_owned(),
+        ));
+    }
     let info = state.store.validate_user_invitation(&token).await?;
     Ok(Json(info))
 }
@@ -2718,11 +2741,7 @@ async fn accept_user_invitation(
     ApiPath(token): ApiPath<String>,
     ApiJson(req): ApiJson<AcceptInvitationRequest>,
 ) -> Result<Json<LoginResponse>> {
-    if state
-        .oidc
-        .as_ref()
-        .is_some_and(|oidc| oidc.config.require_sso_auth)
-    {
+    if is_sso_required(&state) {
         return Err(ServerError::Forbidden(
             "local invitation activation is disabled because SSO authentication is required"
                 .to_owned(),
@@ -2780,10 +2799,7 @@ async fn accept_user_invitation(
 
 async fn get_signup_status(State(state): State<AppState>) -> Result<Json<SignupStatusResponse>> {
     let settings = state.store.get_signup_settings().await?;
-    let require_sso = state
-        .oidc
-        .as_ref()
-        .is_some_and(|oidc| oidc.config.require_sso_auth);
+    let require_sso = is_sso_required(&state);
     Ok(Json(SignupStatusResponse {
         enabled: settings.enabled && !require_sso,
     }))
@@ -2794,11 +2810,7 @@ async fn signup(
     headers: HeaderMap,
     ApiJson(req): ApiJson<SignupRequest>,
 ) -> Result<(StatusCode, Json<LoginResponse>)> {
-    if state
-        .oidc
-        .as_ref()
-        .is_some_and(|oidc| oidc.config.require_sso_auth)
-    {
+    if is_sso_required(&state) {
         return Err(ServerError::Forbidden(
             "self-service signup is disabled because SSO authentication is required".to_owned(),
         ));
@@ -2896,9 +2908,10 @@ async fn signup(
 async fn get_password_reset_status(
     State(state): State<AppState>,
 ) -> Result<Json<PasswordResetStatusResponse>> {
+    let require_sso = is_sso_required(&state);
     let smtp = state.store.get_smtp_settings().await?;
     Ok(Json(PasswordResetStatusResponse {
-        smtp_configured: smtp.configured,
+        smtp_configured: smtp.configured && !require_sso,
     }))
 }
 
@@ -2907,6 +2920,11 @@ async fn request_password_reset(
     headers: HeaderMap,
     ApiJson(req): ApiJson<RequestPasswordResetRequest>,
 ) -> Result<Json<RequestPasswordResetResponse>> {
+    if is_sso_required(&state) {
+        return Err(ServerError::Forbidden(
+            "local password reset is disabled because SSO authentication is required".to_owned(),
+        ));
+    }
     let smtp = state.store.get_smtp_settings().await?;
     if !smtp.configured {
         return Ok(Json(RequestPasswordResetResponse {
@@ -2954,6 +2972,11 @@ async fn validate_password_reset(
     State(state): State<AppState>,
     ApiPath(token): ApiPath<String>,
 ) -> Result<Json<ValidatePasswordResetResponse>> {
+    if is_sso_required(&state) {
+        return Err(ServerError::Forbidden(
+            "local password reset is disabled because SSO authentication is required".to_owned(),
+        ));
+    }
     let info = state.store.validate_password_reset(&token).await?;
     Ok(Json(info))
 }
@@ -2963,11 +2986,7 @@ async fn confirm_password_reset(
     ApiPath(token): ApiPath<String>,
     ApiJson(req): ApiJson<ConfirmPasswordResetRequest>,
 ) -> Result<Json<ConfirmPasswordResetResponse>> {
-    if state
-        .oidc
-        .as_ref()
-        .is_some_and(|oidc| oidc.config.require_sso_auth)
-    {
+    if is_sso_required(&state) {
         return Err(ServerError::Forbidden(
             "local password reset is disabled because SSO authentication is required".to_owned(),
         ));

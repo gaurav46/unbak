@@ -22,6 +22,7 @@ import {
   Users,
 } from 'lucide-react';
 import { errorMessage } from '../../api/client';
+import { useOidcStatus } from '../../api/publicAuthHooks';
 import {
   useCreateUser,
   useCreateUserInvitation,
@@ -179,6 +180,10 @@ export function UsersTab({
   const usersQuery = useUsers(true);
   const rolesQuery = useRoles(true);
   const invitationsQuery = useUserInvitations(true);
+  const oidcStatusQuery = useOidcStatus();
+  const oidcStatus = oidcStatusQuery.data;
+  const requireSsoAuth = Boolean(oidcStatus?.enabled && oidcStatus.require_sso_auth);
+  const ssoProviderLabel = oidcStatus?.provider_label?.trim() || null;
   const createUser = useCreateUser();
   const createInvitation = useCreateUserInvitation();
   const resendInvitation = useResendUserInvitation();
@@ -448,6 +453,7 @@ export function UsersTab({
   const totalSessions = users.reduce((sum, u) => sum + u.active_sessions, 0);
 
   const handleResendInvitation = async (inv: UserInvitation) => {
+    if (requireSsoAuth) return;
     setFeedback(null);
     setResendingInviteIds((prev) => new Set(prev).add(inv.id));
     try {
@@ -644,7 +650,10 @@ export function UsersTab({
 
         <InlineDisclosure open={showCreateForm} onOpenChange={setShowCreateForm}>
           {({ open, triggerProps, panelProps, toggle }) => (
-            <InlineDisclosure open={showInviteForm} onOpenChange={setShowInviteForm}>
+            <InlineDisclosure
+              open={showInviteForm && !requireSsoAuth}
+              onOpenChange={(next) => setShowInviteForm(requireSsoAuth ? false : next)}
+            >
               {({
                 open: inviteOpen,
                 triggerProps: inviteTriggerProps,
@@ -765,8 +774,15 @@ export function UsersTab({
                           {...inviteTriggerProps}
                           type="button"
                           tone="primary"
+                          disabled={requireSsoAuth}
+                          title={
+                            requireSsoAuth
+                              ? 'Local user invitations are disabled because SSO authentication is required.'
+                              : undefined
+                          }
                           icon={<Mail className="h-4 w-4" aria-hidden="true" />}
                           onClick={() => {
+                            if (requireSsoAuth) return;
                             setShowCreateForm(false);
                             toggleInvite();
                             setFeedback(null);
@@ -777,6 +793,30 @@ export function UsersTab({
                         </ActionButton>
                       </div>
                     </div>
+
+                    {requireSsoAuth && (
+                      <div
+                        role="status"
+                        aria-label="Single Sign-On required"
+                        className="mt-3 flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-950"
+                      >
+                        <KeyRound
+                          className="mt-0.5 h-4 w-4 shrink-0 text-amber-700"
+                          aria-hidden="true"
+                        />
+                        <p className="leading-relaxed">
+                          <span className="font-semibold">Single Sign-On (SSO) is required.</span>{' '}
+                          Local user invitations and invitation resends are disabled — users sign in
+                          through{' '}
+                          {ssoProviderLabel ? (
+                            <span className="font-medium">{ssoProviderLabel}</span>
+                          ) : (
+                            'your identity provider'
+                          )}
+                          . You can still revoke legacy pending invitations below.
+                        </p>
+                      </div>
+                    )}
 
                     <LiveStatusRegion
                       message={feedback?.text ?? null}
@@ -789,7 +829,7 @@ export function UsersTab({
                     />
                   </div>
 
-                  {inviteOpen && (
+                  {inviteOpen && !requireSsoAuth && (
                     <div {...invitePanelProps}>
                       <InviteUserForm
                         roles={roles}
@@ -800,6 +840,7 @@ export function UsersTab({
                         permissions={permissions}
                         callerPermissions={callerPermissions}
                         smtpConfigured={smtpConfigured}
+                        requireSsoAuth={requireSsoAuth}
                         pending={createInvitation.isPending}
                         onSubmit={async (payload) => {
                           const res = await createInvitation.mutateAsync(payload);
@@ -867,6 +908,7 @@ export function UsersTab({
         <PendingInvitationsCard
           invitations={invitations}
           smtpConfigured={smtpConfigured}
+          requireSsoAuth={requireSsoAuth}
           freshLinksById={freshLinksById}
           latestFreshLink={latestFreshLink}
           onDismissFreshLink={() => setLatestFreshLink(null)}

@@ -21,7 +21,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tower::ServiceExt as _;
-use unbak_server::models::{LoginResponse, OidcAdminConfigResponse, OidcStatusResponse, Role};
+use unbak_server::models::{
+    CreateUserInvitationResponse, InvitationStatus, LoginResponse, OidcAdminConfigResponse,
+    OidcStatusResponse, PasswordResetStatusResponse, RevokeUserInvitationResponse, Role,
+};
 use unbak_server::{
     AppState, InMemoryStore, MetadataStore, NewUser, OIDC_TX_COOKIE_NAME, OidcConfig, OidcEnvInput,
     OidcRuntime, PQC_TOKEN_PREFIX, build_router, hash_password_async, secret_string,
@@ -885,4 +888,523 @@ async fn oidc_provisioned_user_cannot_bypass_sso_via_password_reset_or_local_log
         .await
         .expect("oidc local login");
     assert_eq!(oidc_local_login_resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn require_sso_auth_blocks_invite_create_resend_validate_accept_but_allows_revoke() {
+    let (issuer, _idp) = spawn_mock_idp().await;
+    let store = Arc::new(InMemoryStore::new());
+
+    // Seed a local admin to create a legacy pending invitation before SSO-only mode is enabled.
+    let admin_hash = hash_password_async(secret_string("AdminPass!20260101"))
+        .await
+        .expect("hash admin");
+    store
+        .create_user(NewUser {
+            username: "local.admin".to_owned(),
+            display_name: "Local Admin".to_owned(),
+            password_hash: admin_hash,
+            roles: vec![Role::Admin],
+        })
+        .await
+        .expect("create admin");
+
+    // 1. With require_sso_auth=false, invite create, resend, and validate all succeed.
+    let non_sso_app =
+        build_router(AppState::new(store.clone()).with_oidc(build_oidc_runtime(&issuer, false)));
+    let admin_login_resp = non_sso_app
+        .clone()
+        .oneshot(
+            Request::post("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({
+                        "username": "local.admin",
+                        "password": "AdminPass!20260101"
+                    }))
+                    .expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("admin login");
+    assert_eq!(admin_login_resp.status(), StatusCode::OK);
+    let admin_login: LoginResponse = serde_json::from_slice(
+        &axum::body::to_bytes(admin_login_resp.into_body(), usize::MAX)
+            .await
+            .expect("bytes"),
+    )
+    .expect("admin login json");
+
+    let create_resp = non_sso_app
+        .clone()
+        .oneshot(
+            Request::post("/api/users/invitations")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", admin_login.access_token),
+                )
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({
+                        "email": "legacy.invitee@acme.io",
+                        "display_name": "Legacy Invitee",
+                        "username": "legacy.invitee",
+                        "roles": ["viewer"]
+                    }))
+                    .expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("create invitation");
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let created: CreateUserInvitationResponse = serde_json::from_slice(
+        &axum::body::to_bytes(create_resp.into_body(), usize::MAX)
+            .await
+            .expect("bytes"),
+    )
+    .expect("create invitation json");
+    let legacy_id = created.invitation.id;
+
+    let resend_resp = non_sso_app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/users/invitations/{legacy_id}/resend"))
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", admin_login.access_token),
+                )
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resend invitation");
+    assert_eq!(resend_resp.status(), StatusCode::OK);
+    let resent: CreateUserInvitationResponse = serde_json::from_slice(
+        &axum::body::to_bytes(resend_resp.into_body(), usize::MAX)
+            .await
+            .expect("bytes"),
+    )
+    .expect("resent invitation json");
+    let raw_token = resent
+        .invite_path
+        .strip_prefix("/invite/")
+        .expect("invite path prefix")
+        .to_owned();
+
+    let validate_ok = non_sso_app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/invitations/{raw_token}"))
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("validate invitation");
+    assert_eq!(validate_ok.status(), StatusCode::OK);
+
+    // 2. Switch to require_sso_auth=true sharing the same store and authenticate an admin via OIDC.
+    let sso_app =
+        build_router(AppState::new(store.clone()).with_oidc(build_oidc_runtime(&issuer, true)));
+    let (code, state, cookie) = run_authorize_and_idp(&sso_app, None).await;
+    let cb_resp = sso_app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/auth/oidc/callback?code={code}&state={state}"))
+                .header(header::COOKIE, &cookie)
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("callback");
+    assert_eq!(cb_resp.status(), StatusCode::FOUND);
+    let cb_location = cb_resp
+        .headers()
+        .get(header::LOCATION)
+        .expect("location")
+        .to_str()
+        .expect("utf8");
+    let parsed_cb = reqwest::Url::parse(&format!("https://console.invalid{cb_location}"))
+        .expect("parse callback url");
+    let cb_params: HashMap<String, String> = parsed_cb.query_pairs().into_owned().collect();
+    let exchange_code = cb_params.get("code").expect("exchange code");
+    let ex_resp = sso_app
+        .clone()
+        .oneshot(
+            Request::post("/api/auth/oidc/exchange")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({ "code": exchange_code })).expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("exchange");
+    assert_eq!(ex_resp.status(), StatusCode::OK);
+    let sso_admin: LoginResponse = serde_json::from_slice(
+        &axum::body::to_bytes(ex_resp.into_body(), usize::MAX)
+            .await
+            .expect("bytes"),
+    )
+    .expect("sso admin json");
+
+    // 2a. POST /api/users/invitations returns 403 Forbidden.
+    let blocked_create = sso_app
+        .clone()
+        .oneshot(
+            Request::post("/api/users/invitations")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", sso_admin.access_token),
+                )
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({
+                        "email": "new.invitee@acme.io",
+                        "display_name": "New Invitee",
+                        "username": "new.invitee",
+                        "roles": ["viewer"]
+                    }))
+                    .expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("blocked create");
+    assert_eq!(blocked_create.status(), StatusCode::FORBIDDEN);
+    let blocked_create_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(blocked_create.into_body(), usize::MAX)
+            .await
+            .expect("bytes"),
+    )
+    .expect("error json");
+    assert!(
+        blocked_create_body["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("SSO authentication is required")
+    );
+
+    // 2b. POST /api/users/invitations/{id}/resend returns 403 Forbidden.
+    let blocked_resend = sso_app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/users/invitations/{legacy_id}/resend"))
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", sso_admin.access_token),
+                )
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("blocked resend");
+    assert_eq!(blocked_resend.status(), StatusCode::FORBIDDEN);
+    let blocked_resend_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(blocked_resend.into_body(), usize::MAX)
+            .await
+            .expect("bytes"),
+    )
+    .expect("error json");
+    assert!(
+        blocked_resend_body["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("SSO authentication is required")
+    );
+
+    // 2c. GET /api/invitations/{token} returns 403 Forbidden.
+    let blocked_validate = sso_app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/invitations/{raw_token}"))
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("blocked validate");
+    assert_eq!(blocked_validate.status(), StatusCode::FORBIDDEN);
+    let blocked_validate_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(blocked_validate.into_body(), usize::MAX)
+            .await
+            .expect("bytes"),
+    )
+    .expect("error json");
+    assert!(
+        blocked_validate_body["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("SSO authentication is required")
+    );
+
+    // 2d. POST /api/invitations/{token}/accept remains 403 Forbidden (defense in depth).
+    let blocked_accept = sso_app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/invitations/{raw_token}/accept"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({
+                        "password": "StrongInvitePass!2026"
+                    }))
+                    .expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("blocked accept");
+    assert_eq!(blocked_accept.status(), StatusCode::FORBIDDEN);
+
+    // 2e. POST /api/users/invitations/{id}/revoke still succeeds under require_sso_auth=true.
+    let revoke_resp = sso_app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/users/invitations/{legacy_id}/revoke"))
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", sso_admin.access_token),
+                )
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("revoke invitation");
+    assert_eq!(revoke_resp.status(), StatusCode::OK);
+    let revoked: RevokeUserInvitationResponse = serde_json::from_slice(
+        &axum::body::to_bytes(revoke_resp.into_body(), usize::MAX)
+            .await
+            .expect("bytes"),
+    )
+    .expect("revoke json");
+    assert_eq!(revoked.invitation.status, InvitationStatus::Revoked);
+}
+
+#[tokio::test]
+async fn require_sso_auth_blocks_password_reset_status_request_validate_and_confirm() {
+    let (issuer, _idp) = spawn_mock_idp().await;
+    let store = Arc::new(InMemoryStore::new());
+
+    let admin_hash = hash_password_async(secret_string("AdminPass!20260101"))
+        .await
+        .expect("hash admin");
+    store
+        .create_user(NewUser {
+            username: "local.admin".to_owned(),
+            display_name: "Local Admin".to_owned(),
+            password_hash: admin_hash,
+            roles: vec![Role::Admin],
+        })
+        .await
+        .expect("create admin");
+
+    let non_sso_app =
+        build_router(AppState::new(store.clone()).with_oidc(build_oidc_runtime(&issuer, false)));
+    let admin_login_resp = non_sso_app
+        .clone()
+        .oneshot(
+            Request::post("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({
+                        "username": "local.admin",
+                        "password": "AdminPass!20260101"
+                    }))
+                    .expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("admin login");
+    assert_eq!(admin_login_resp.status(), StatusCode::OK);
+    let admin_login: LoginResponse = serde_json::from_slice(
+        &axum::body::to_bytes(admin_login_resp.into_body(), usize::MAX)
+            .await
+            .expect("bytes"),
+    )
+    .expect("admin login json");
+
+    // Create a local user with email and configure SMTP while require_sso_auth=false.
+    let create_user_resp = non_sso_app
+        .clone()
+        .oneshot(
+            Request::post("/api/users")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", admin_login.access_token),
+                )
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({
+                        "username": "sam.operator",
+                        "display_name": "Sam Operator",
+                        "email": "sam.operator@acme.io",
+                        "password": "InitialPass!20260101",
+                        "roles": ["operator"]
+                    }))
+                    .expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("create user");
+    assert_eq!(create_user_resp.status(), StatusCode::CREATED);
+
+    let smtp_resp = non_sso_app
+        .clone()
+        .oneshot(
+            Request::put("/api/notifications/smtp")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", admin_login.access_token),
+                )
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({
+                        "host": "127.0.0.1",
+                        "port": 2525,
+                        "tls_mode": "starttls",
+                        "from_address": "noreply@unbak.local"
+                    }))
+                    .expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("configure smtp");
+    assert_eq!(smtp_resp.status(), StatusCode::OK);
+
+    // 1. With require_sso_auth=false, status reports smtp_configured=true and token validation succeeds.
+    let non_sso_status_resp = non_sso_app
+        .clone()
+        .oneshot(
+            Request::get("/api/auth/password-reset/status")
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("status");
+    assert_eq!(non_sso_status_resp.status(), StatusCode::OK);
+    let non_sso_status: PasswordResetStatusResponse = serde_json::from_slice(
+        &axum::body::to_bytes(non_sso_status_resp.into_body(), usize::MAX)
+            .await
+            .expect("bytes"),
+    )
+    .expect("status json");
+    assert!(non_sso_status.smtp_configured);
+
+    let created_reset = store
+        .create_password_reset_for_identifier("sam.operator@acme.io")
+        .await
+        .expect("create reset")
+        .expect("reset created");
+    let raw_reset_token = created_reset.raw_token.expose_secret().as_str().to_owned();
+
+    let non_sso_validate = non_sso_app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/auth/password-reset/{raw_reset_token}"))
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("validate reset");
+    assert_eq!(non_sso_validate.status(), StatusCode::OK);
+
+    // 2. With require_sso_auth=true, status reports smtp_configured=false and all reset endpoints return 403.
+    let sso_app =
+        build_router(AppState::new(store.clone()).with_oidc(build_oidc_runtime(&issuer, true)));
+
+    let sso_status_resp = sso_app
+        .clone()
+        .oneshot(
+            Request::get("/api/auth/password-reset/status")
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("sso status");
+    assert_eq!(sso_status_resp.status(), StatusCode::OK);
+    let sso_status: PasswordResetStatusResponse = serde_json::from_slice(
+        &axum::body::to_bytes(sso_status_resp.into_body(), usize::MAX)
+            .await
+            .expect("bytes"),
+    )
+    .expect("sso status json");
+    assert!(!sso_status.smtp_configured);
+
+    let audit_before = store.list_audit(Default::default()).await.expect("audit");
+    let reset_events_before = audit_before
+        .entries
+        .iter()
+        .filter(|e| e.action == "auth.password_reset.request")
+        .count();
+
+    let blocked_req = sso_app
+        .clone()
+        .oneshot(
+            Request::post("/api/auth/password-reset/request")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({ "identifier": "sam.operator@acme.io" }))
+                        .expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("blocked reset request");
+    assert_eq!(blocked_req.status(), StatusCode::FORBIDDEN);
+    let blocked_req_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(blocked_req.into_body(), usize::MAX)
+            .await
+            .expect("bytes"),
+    )
+    .expect("error json");
+    assert!(
+        blocked_req_body["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("SSO authentication is required")
+    );
+
+    let audit_after = store.list_audit(Default::default()).await.expect("audit");
+    let reset_events_after = audit_after
+        .entries
+        .iter()
+        .filter(|e| e.action == "auth.password_reset.request")
+        .count();
+    assert_eq!(
+        reset_events_before, reset_events_after,
+        "SSO-only password reset request must not issue reset tokens or audit entries"
+    );
+
+    let blocked_validate = sso_app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/auth/password-reset/{raw_reset_token}"))
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("blocked validate reset");
+    assert_eq!(blocked_validate.status(), StatusCode::FORBIDDEN);
+
+    let blocked_confirm = sso_app
+        .clone()
+        .oneshot(
+            Request::post(format!(
+                "/api/auth/password-reset/{raw_reset_token}/confirm"
+            ))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&json!({
+                    "password": "UpdatedPass!20260101"
+                }))
+                .expect("json"),
+            ))
+            .expect("req"),
+        )
+        .await
+        .expect("blocked confirm reset");
+    assert_eq!(blocked_confirm.status(), StatusCode::FORBIDDEN);
 }
