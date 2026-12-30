@@ -1010,60 +1010,10 @@ fn execute_row_aligned_preview(
         // Gather raw optional cell inputs for this column across all filtered rows.
         let col_idx_opt = source_col_index.get(col_rule.column.as_str()).copied();
 
-        if let Some(precomputed) = precomputed_geo_cols.remove(&col_rule.column) {
-            resolved.warnings.extend(precomputed.warnings);
-            let raw_opt_inputs = precomputed.raw_inputs;
-            let cell_outputs = precomputed.outputs;
-
-            evaluated_outputs.insert(col_rule.column.clone(), cell_outputs.clone());
-
-            let mut col_samples = Vec::with_capacity(matched_rows);
-            for (r, preview_row) in preview_rows.iter_mut().enumerate().take(matched_rows) {
-                let input_opt = raw_opt_inputs.get(r).cloned().flatten();
-                let output_opt = cell_outputs.get(r).cloned().flatten();
-                preview_row.cells.insert(
-                    col_rule.column.clone(),
-                    PreviewRowCell {
-                        input: input_opt.clone(),
-                        output: output_opt.clone(),
-                        overridden: false,
-                        dropped: false,
-                    },
-                );
-                col_samples.push(PreviewSamplePair {
-                    input: input_opt.unwrap_or_else(|| "NULL".to_owned()),
-                    output: output_opt,
-                });
-            }
-
-            if target_col_set.contains(col_rule.column.as_str()) {
-                let col_sample_source = if ctx.table_rows.is_some() && col_idx_opt.is_some() {
-                    sample_source
-                } else {
-                    PreviewSampleSource::Synthetic
-                };
-                results_by_col.insert(
-                    col_rule.column.clone(),
-                    ColumnPreviewResult {
-                        column: col_rule.column.clone(),
-                        action: resolved.action,
-                        classification: resolved.effective_classification,
-                        logical_type: resolved.raw_logical_type.to_owned(),
-                        key_name: resolved.key_name,
-                        sample_source: col_sample_source,
-                        samples: col_samples,
-                        dropped: false,
-                        warnings: resolved.warnings,
-                        partition_summary: None,
-                        dp_summary: None,
-                        continuous_summary: None,
-                    },
-                );
-            }
-            continue;
-        }
-
-        if let Some(precomputed) = precomputed_event_sequences.remove(&col_rule.column) {
+        if let Some(precomputed) = precomputed_geo_cols
+            .remove(&col_rule.column)
+            .or_else(|| precomputed_event_sequences.remove(&col_rule.column))
+        {
             resolved.warnings.extend(precomputed.warnings);
             let raw_opt_inputs = precomputed.raw_inputs;
             let cell_outputs = precomputed.outputs;
@@ -1573,9 +1523,10 @@ fn execute_row_aligned_preview(
     })
 }
 
-struct PrecomputedGeoCol {
+struct PrecomputedPreviewCol {
     raw_inputs: Vec<Option<String>>,
     outputs: Vec<Option<String>>,
+    partition_summary: Option<CategoricalPartitionPreviewSummary>,
     warnings: Vec<String>,
 }
 
@@ -1637,7 +1588,7 @@ fn precompute_geo_groups(
     source_col_index: &BTreeMap<&str, usize>,
     row_entity_keys: &[Option<Sensitive<String>>],
     row_rule_index: Option<usize>,
-) -> Result<(BTreeMap<String, PrecomputedGeoCol>, Vec<GeoPreviewRow>)> {
+) -> Result<(BTreeMap<String, PrecomputedPreviewCol>, Vec<GeoPreviewRow>)> {
     let mut result = BTreeMap::new();
     let mut geo_previews = Vec::new();
     if matched_rows == 0 {
@@ -1872,30 +1823,25 @@ fn precompute_geo_groups(
 
         result.insert(
             lat_col.column.clone(),
-            PrecomputedGeoCol {
+            PrecomputedPreviewCol {
                 raw_inputs: lat_raw_inputs,
                 outputs: lat_outputs,
+                partition_summary: None,
                 warnings: group_warnings.clone(),
             },
         );
         result.insert(
             lon_col.column.clone(),
-            PrecomputedGeoCol {
+            PrecomputedPreviewCol {
                 raw_inputs: lon_raw_inputs,
                 outputs: lon_outputs,
+                partition_summary: None,
                 warnings: group_warnings,
             },
         );
     }
 
     Ok((result, geo_previews))
-}
-
-struct PrecomputedEventTimestampCol {
-    raw_inputs: Vec<Option<String>>,
-    outputs: Vec<Option<String>>,
-    partition_summary: Option<CategoricalPartitionPreviewSummary>,
-    warnings: Vec<String>,
 }
 
 fn synthesize_event_sequence_stage_samples(
@@ -1980,7 +1926,7 @@ fn precompute_event_timestamp_sequences(
     source_col_index: &BTreeMap<&str, usize>,
     row_entity_keys: &[Option<Sensitive<String>>],
     row_rule_index: Option<usize>,
-) -> Result<BTreeMap<String, PrecomputedEventTimestampCol>> {
+) -> Result<BTreeMap<String, PrecomputedPreviewCol>> {
     let mut result = BTreeMap::new();
     if matched_rows == 0 {
         return Ok(result);
@@ -2083,7 +2029,7 @@ fn precompute_event_timestamp_sequences(
             for (idx, (_, stage_col)) in stages.iter().enumerate() {
                 result.insert(
                     stage_col.column.clone(),
-                    PrecomputedEventTimestampCol {
+                    PrecomputedPreviewCol {
                         raw_inputs: raw_stage_inputs[idx].clone(),
                         outputs: vec![None; matched_rows],
                         partition_summary: None,
@@ -2094,23 +2040,13 @@ fn precompute_event_timestamp_sequences(
             continue;
         }
 
-        let mut partition_arrays: Vec<ArrayRef> = Vec::with_capacity(partition_by.len());
-        for part_col in &partition_by {
-            let Some(&ci) = source_col_index.get(part_col.as_str()) else {
-                group_warnings.push(format!(
-                    "preview partition column `{part_col}` is not available in cached sample rows; using synthetic partition values"
-                ));
-                let synth: Vec<Option<String>> = (0..matched_rows)
-                    .map(|r| Some(format!("group_{}", r % 3)))
-                    .collect();
-                partition_arrays.push(Arc::new(StringArray::from(synth)));
-                continue;
-            };
-            let values: Vec<Option<String>> = (0..matched_rows)
-                .map(|r| filtered_rows[r].get(ci).cloned().flatten())
-                .collect();
-            partition_arrays.push(Arc::new(StringArray::from(values)));
-        }
+        let partition_arrays = build_preview_partition_arrays(
+            &partition_by,
+            0..matched_rows,
+            filtered_rows,
+            source_col_index,
+            &mut group_warnings,
+        );
 
         let stage_refs: Vec<&dyn Array> = stage_arrays.iter().map(Arc::as_ref).collect();
         let partition_refs: Vec<&dyn Array> = partition_arrays.iter().map(Arc::as_ref).collect();
@@ -2169,7 +2105,7 @@ fn precompute_event_timestamp_sequences(
                         .collect();
                     result.insert(
                         stage_col.column.clone(),
-                        PrecomputedEventTimestampCol {
+                        PrecomputedPreviewCol {
                             raw_inputs: raw_stage_inputs[idx].clone(),
                             outputs,
                             partition_summary,
@@ -2185,7 +2121,7 @@ fn precompute_event_timestamp_sequences(
                 for (idx, (_, stage_col)) in stages.iter().enumerate() {
                     result.insert(
                         stage_col.column.clone(),
-                        PrecomputedEventTimestampCol {
+                        PrecomputedPreviewCol {
                             raw_inputs: raw_stage_inputs[idx].clone(),
                             outputs: vec![None; matched_rows],
                             partition_summary: None,
@@ -2229,25 +2165,13 @@ fn apply_partitioned_event_timestamps_preview(
         return Ok((pair_inputs_with_null_outputs(inputs), None));
     };
 
-    let mut partition_arrays: Vec<ArrayRef> = Vec::with_capacity(partition_by.len());
-    for part_col in partition_by {
-        let Some(&ci) = source_col_index.get(part_col.as_str()) else {
-            warnings.push(format!(
-                "preview partition column `{part_col}` is not available in cached sample rows; using synthetic partition values"
-            ));
-            let synth: Vec<Option<String>> = row_positions
-                .iter()
-                .map(|&r| Some(format!("group_{}", r % 3)))
-                .collect();
-            partition_arrays.push(Arc::new(StringArray::from(synth)));
-            continue;
-        };
-        let values: Vec<Option<String>> = row_positions
-            .iter()
-            .map(|&r| filtered_rows[r].get(ci).cloned().flatten())
-            .collect();
-        partition_arrays.push(Arc::new(StringArray::from(values)));
-    }
+    let partition_arrays = build_preview_partition_arrays(
+        partition_by,
+        row_positions.iter().copied(),
+        filtered_rows,
+        source_col_index,
+        warnings,
+    );
 
     let partition_refs: Vec<&dyn Array> = partition_arrays.iter().map(Arc::as_ref).collect();
     let effective_max_partitions = max_partitions.unwrap_or(DEFAULT_MAX_CATEGORICAL_PARTITIONS);
@@ -2352,25 +2276,13 @@ fn apply_categorical_preview(
         None => None,
     };
 
-    let mut partition_arrays: Vec<ArrayRef> = Vec::with_capacity(partition_by.len());
-    for part_col in partition_by {
-        let Some(&ci) = source_col_index.get(part_col.as_str()) else {
-            warnings.push(format!(
-                "preview partition column `{part_col}` is not available in cached sample rows; using synthetic partition values"
-            ));
-            let synth: Vec<Option<String>> = row_positions
-                .iter()
-                .map(|&r| Some(format!("group_{}", r % 3)))
-                .collect();
-            partition_arrays.push(Arc::new(StringArray::from(synth)));
-            continue;
-        };
-        let values: Vec<Option<String>> = row_positions
-            .iter()
-            .map(|&r| filtered_rows[r].get(ci).cloned().flatten())
-            .collect();
-        partition_arrays.push(Arc::new(StringArray::from(values)));
-    }
+    let partition_arrays = build_preview_partition_arrays(
+        partition_by,
+        row_positions.iter().copied(),
+        filtered_rows,
+        source_col_index,
+        warnings,
+    );
 
     let partition_refs: Vec<&dyn Array> = partition_arrays.iter().map(Arc::as_ref).collect();
     let arr: ArrayRef = Arc::new(StringArray::from(inputs.to_vec()));
@@ -2559,33 +2471,33 @@ struct ContinuousGroupInputs {
     arrays: Vec<ArrayRef>,
 }
 
-fn build_continuous_partition_arrays(
+fn build_preview_partition_arrays(
     partition_by: &[String],
-    row_positions: &[usize],
+    row_positions: impl Iterator<Item = usize> + Clone,
     filtered_rows: &[&Vec<Option<String>>],
     source_col_index: &BTreeMap<&str, usize>,
-) -> (Vec<ArrayRef>, Vec<String>) {
+    warnings: &mut Vec<String>,
+) -> Vec<ArrayRef> {
     let mut partition_arrays: Vec<ArrayRef> = Vec::with_capacity(partition_by.len());
-    let mut warnings = Vec::new();
     for part_col in partition_by {
         let Some(&ci) = source_col_index.get(part_col.as_str()) else {
             warnings.push(format!(
                 "preview partition column `{part_col}` is not available in cached sample rows; using synthetic partition values"
             ));
             let synth: Vec<Option<String>> = row_positions
-                .iter()
-                .map(|&r| Some(format!("group_{}", r % 3)))
+                .clone()
+                .map(|r| Some(format!("group_{}", r % 3)))
                 .collect();
             partition_arrays.push(Arc::new(StringArray::from(synth)));
             continue;
         };
         let values: Vec<Option<String>> = row_positions
-            .iter()
-            .map(|&r| filtered_rows[r].get(ci).cloned().flatten())
+            .clone()
+            .map(|r| filtered_rows[r].get(ci).cloned().flatten())
             .collect();
         partition_arrays.push(Arc::new(StringArray::from(values)));
     }
-    (partition_arrays, warnings)
+    partition_arrays
 }
 
 fn parse_nullable_f64_array(
@@ -2829,11 +2741,13 @@ fn compute_continuous_group(
         None => None,
     };
 
-    let (partition_arrays, mut warnings) = build_continuous_partition_arrays(
+    let mut warnings = Vec::new();
+    let partition_arrays = build_preview_partition_arrays(
         params.partition_by,
-        params.row_positions,
+        params.row_positions.iter().copied(),
         params.filtered_rows,
         params.source_col_index,
+        &mut warnings,
     );
     let partition_refs: Vec<&dyn Array> = partition_arrays.iter().map(Arc::as_ref).collect();
     let group_inputs = collect_continuous_group_inputs(params, normalized_group);
