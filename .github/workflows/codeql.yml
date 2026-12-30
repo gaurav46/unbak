@@ -28,20 +28,26 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      actions: ${{ steps.d.outputs.actions }}
       rust: ${{ steps.d.outputs.rust }}
       ui: ${{ steps.d.outputs.ui }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
-      - id: d
-        run: |
-          echo "rust=$([ -f Cargo.toml ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
-          echo "ui=$([ -f ui/package.json ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+      - name: Detect changed scopes
+        id: d
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 .github/scripts/detect_changed_scopes.py
 
   actions:
     name: Analyze workflows
     needs: detect
+    if: needs.detect.outputs.actions == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
