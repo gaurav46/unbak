@@ -488,10 +488,7 @@ function createInitialGroups(): MockGroup[] {
         'Regional stewards managing catalog metadata, classifications, and policy drafts.',
       external_claim: 'okta-data-stewards-emea',
       roles: ['data_steward', 'viewer'],
-      members: [
-        { user_id: alex.id, source: 'oidc', added_at: created },
-        { user_id: pat.id, source: 'local', added_at: created },
-      ],
+      members: [{ user_id: alex.id, source: 'oidc', added_at: created }],
       created_at: created,
       updated_at: created,
     },

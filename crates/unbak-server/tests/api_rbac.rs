@@ -7196,3 +7196,217 @@ async fn user_groups_sod_guards_session_revocation_and_permission_boundaries() {
     assert!(actions.contains(&"group.member.remove"));
     assert!(actions.contains(&"group.delete"));
 }
+
+#[tokio::test]
+async fn user_groups_external_claim_target_dominance_and_high_risk_audit() {
+    let h = setup_harness().await;
+
+    // Create a users:manage-only role and user (no roles:manage, no approver/admin perms).
+    let (st, um_role) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/roles",
+        Some(&h.admin_tok),
+        Some(json!({
+            "name": "user_directory_mgr",
+            "display_name": "User Directory Manager",
+            "permissions": ["users:manage", "catalog:read"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create role: {um_role}");
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/users",
+        Some(&h.admin_tok),
+        Some(json!({
+            "username": "um_actor",
+            "display_name": "User Manager",
+            "password": "um-actor-password-123",
+            "roles": ["user_directory_mgr"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, um_login) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({
+            "username": "um_actor",
+            "password": "um-actor-password-123"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let um_tok = um_login["access_token"]
+        .as_str()
+        .expect("um token")
+        .to_owned();
+
+    // Admin creates a high-risk group (approver) and a low-risk group (viewer).
+    let (st, high_group) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/groups",
+        Some(&h.admin_tok),
+        Some(json!({
+            "slug": "sec-approvers",
+            "display_name": "Security Approvers",
+            "external_claim": "idp-sec-approvers",
+            "roles": ["approver"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let high_group_id = high_group["id"].as_str().expect("id").to_owned();
+
+    let (st, low_group) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/groups",
+        Some(&h.admin_tok),
+        Some(json!({
+            "slug": "readonly-viewers",
+            "display_name": "Readonly Viewers",
+            "roles": ["viewer"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let low_group_id = low_group["id"].as_str().expect("id").to_owned();
+
+    // 1. users:manage-only actor cannot rebind external_claim on a group with assigned roles.
+    let (st, err) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/groups/{high_group_id}"),
+        Some(&um_tok),
+        Some(json!({ "external_claim": "idp-attacker-group" })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "users:manage-only must not rebind external_claim on group with roles: {err}"
+    );
+
+    // 2. Target dominance: users:manage-only actor cannot delete a higher-privileged group.
+    let (st, err) = send_json(
+        &h.app,
+        Method::DELETE,
+        &format!("/api/groups/{high_group_id}"),
+        Some(&um_tok),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "target dominance must block deleting approver group: {err}"
+    );
+
+    // 3. Target dominance: users:manage-only actor cannot remove a member from an approver group.
+    let (st, users_json) =
+        send_json(&h.app, Method::GET, "/api/users", Some(&h.admin_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let viewer_id = users_json
+        .as_array()
+        .expect("users")
+        .iter()
+        .find(|u| u["username"] == "viewer")
+        .expect("viewer")["id"]
+        .as_str()
+        .expect("viewer id")
+        .to_owned();
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/groups/{high_group_id}/members"),
+        Some(&h.admin_tok),
+        Some(json!({ "user_id": viewer_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, err) = send_json(
+        &h.app,
+        Method::DELETE,
+        &format!("/api/groups/{high_group_id}/members/{viewer_id}"),
+        Some(&um_tok),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "target dominance must block removing member from approver group: {err}"
+    );
+
+    // 4. Full admin can update external_claim, remove member, and delete the high-risk group.
+    let (st, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/groups/{high_group_id}"),
+        Some(&h.admin_tok),
+        Some(json!({ "external_claim": "idp-sec-approvers-v2" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::DELETE,
+        &format!("/api/groups/{high_group_id}/members/{viewer_id}"),
+        Some(&h.admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::DELETE,
+        &format!("/api/groups/{high_group_id}"),
+        Some(&h.admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 5. Audit log marks high-risk group mutations with high_risk=true and viewer-only with false.
+    let audit = h.store.list_audit(Default::default()).await.expect("audit");
+    for action in [
+        "group.create",
+        "group.update",
+        "group.member.add",
+        "group.member.remove",
+        "group.delete",
+    ] {
+        let entry = audit
+            .entries
+            .iter()
+            .find(|e| e.action == action && e.resource_id == high_group_id)
+            .unwrap_or_else(|| panic!("expected audit entry for {action} on {high_group_id}"));
+        assert_eq!(
+            entry.metadata["high_risk"].as_bool(),
+            Some(true),
+            "expected high_risk=true on {action} for approver group"
+        );
+    }
+    let low_create = audit
+        .entries
+        .iter()
+        .find(|e| e.action == "group.create" && e.resource_id == low_group_id)
+        .expect("low_group create audit");
+    assert_eq!(
+        low_create.metadata["high_risk"].as_bool(),
+        Some(false),
+        "expected high_risk=false on viewer-only group.create"
+    );
+}

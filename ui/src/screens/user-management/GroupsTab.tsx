@@ -619,12 +619,14 @@ function GroupDetailEditor({
   }, [isDirty, onDirtyChange]);
 
   const handleSave = useCallback(async () => {
+    const normalizedClaim = externalClaim.trim() || null;
+    const claimChanged = normalizedClaim !== (group.external_claim ?? null);
     const metaPatch =
       canManageUsers && metaDirty
         ? {
             display_name: displayName.trim(),
             description: description.trim(),
-            external_claim: externalClaim.trim() ? externalClaim.trim() : null,
+            ...(claimChanged ? { external_claim: normalizedClaim ?? '' } : {}),
           }
         : null;
     const nextRoles = canManageRoles && rolesDirty ? draftRoles : null;
@@ -637,6 +639,7 @@ function GroupDetailEditor({
     displayName,
     draftRoles,
     externalClaim,
+    group.external_claim,
     metaDirty,
     onSave,
     rolesDirty,

@@ -1057,3 +1057,260 @@ async fn oidc_login_reconciles_local_group_external_claims_alongside_legacy_role
             .any(|p| p.as_str() == "runs:execute")
     );
 }
+
+#[tokio::test]
+async fn oidc_zero_match_login_and_external_claim_change_clear_memberships_and_revoke_sessions() {
+    let (issuer, idp) = spawn_mock_idp().await;
+    let store = Arc::new(InMemoryStore::new());
+    let oidc = build_oidc_runtime(&issuer, false);
+    let app = build_router(AppState::new(store.clone()).with_oidc(oidc));
+
+    let hash = hash_password_async(secret_string("admin-pass-123"))
+        .await
+        .expect("hash");
+    store
+        .create_user(NewUser {
+            username: "local-admin".to_owned(),
+            display_name: "Local Admin".to_owned(),
+            password_hash: hash,
+            roles: vec![Role::Admin],
+        })
+        .await
+        .expect("create admin");
+    let login_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({
+                        "username": "local-admin",
+                        "password": "admin-pass-123"
+                    }))
+                    .expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("admin login");
+    let admin_bytes = axum::body::to_bytes(login_resp.into_body(), 1024 * 1024)
+        .await
+        .expect("bytes");
+    let admin_login: LoginResponse = serde_json::from_slice(&admin_bytes).expect("parse login");
+
+    let create_group_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/groups")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", admin_login.access_token),
+                )
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({
+                        "slug": "clinical-ops",
+                        "display_name": "Clinical Operations",
+                        "external_claim": "idp-clinical-ops",
+                        "roles": ["operator"]
+                    }))
+                    .expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("create group");
+    assert_eq!(create_group_resp.status(), StatusCode::CREATED);
+    let created_group_bytes = axum::body::to_bytes(create_group_resp.into_body(), 1024 * 1024)
+        .await
+        .expect("bytes");
+    let created_group: serde_json::Value =
+        serde_json::from_slice(&created_group_bytes).expect("parse group");
+    let group_id = created_group["id"].as_str().expect("group id").to_owned();
+
+    // 1. OIDC login with matching group claim issues a valid bearer token.
+    *idp.next_groups.lock().expect("lock") = vec!["idp-clinical-ops".to_owned()];
+    let (code, state, cookie) = run_authorize_and_idp(&app, None).await;
+    let cb_resp = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/auth/oidc/callback?code={code}&state={state}"))
+                .header(header::COOKIE, cookie)
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("callback");
+    assert_eq!(cb_resp.status(), StatusCode::FOUND);
+    let loc = cb_resp
+        .headers()
+        .get(header::LOCATION)
+        .expect("loc")
+        .to_str()
+        .expect("str");
+    let parsed_cb = reqwest::Url::parse(&format!("https://console.invalid{loc}")).expect("url");
+    let cb_params: HashMap<String, String> = parsed_cb.query_pairs().into_owned().collect();
+    let handoff = cb_params.get("code").expect("handoff");
+    let ex_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/auth/oidc/exchange")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({ "code": handoff })).expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("exchange");
+    assert_eq!(ex_resp.status(), StatusCode::OK);
+    let ex_bytes = axum::body::to_bytes(ex_resp.into_body(), 1024 * 1024)
+        .await
+        .expect("bytes");
+    let oidc_login1: LoginResponse = serde_json::from_slice(&ex_bytes).expect("parse login1");
+
+    // Verify token works before revocation.
+    let me_ok = app
+        .clone()
+        .oneshot(
+            Request::get("/api/auth/me")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", oidc_login1.access_token),
+                )
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("me");
+    assert_eq!(me_ok.status(), StatusCode::OK);
+
+    // 2. IdP revokes all groups -> OIDC callback returns 401 AND clears OIDC membership + revokes token.
+    *idp.next_groups.lock().expect("lock") = vec![];
+    let (code0, state0, cookie0) = run_authorize_and_idp(&app, None).await;
+    let cb_zero = app
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/api/auth/oidc/callback?code={code0}&state={state0}"
+            ))
+            .header(header::COOKIE, cookie0)
+            .body(axum::body::Body::empty())
+            .expect("req"),
+        )
+        .await
+        .expect("callback0");
+    assert_eq!(cb_zero.status(), StatusCode::UNAUTHORIZED);
+
+    let me_revoked = app
+        .clone()
+        .oneshot(
+            Request::get("/api/auth/me")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", oidc_login1.access_token),
+                )
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("me revoked");
+    assert_eq!(
+        me_revoked.status(),
+        StatusCode::UNAUTHORIZED,
+        "existing OIDC session must be revoked on 0-match login"
+    );
+    let user_after_zero = store.get_user(oidc_login1.user.id).await.expect("get user");
+    assert!(
+        user_after_zero.groups.is_empty(),
+        "OIDC group memberships must be cleared on 0-match login"
+    );
+
+    // 3. Re-login with "idp-clinical-ops", then clear external_claim on the group -> clears OIDC member & revokes token.
+    *idp.next_groups.lock().expect("lock") = vec!["idp-clinical-ops".to_owned()];
+    let (code2, state2, cookie2) = run_authorize_and_idp(&app, None).await;
+    let cb_resp2 = app
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/api/auth/oidc/callback?code={code2}&state={state2}"
+            ))
+            .header(header::COOKIE, cookie2)
+            .body(axum::body::Body::empty())
+            .expect("req"),
+        )
+        .await
+        .expect("callback2");
+    assert_eq!(cb_resp2.status(), StatusCode::FOUND);
+    let loc2 = cb_resp2
+        .headers()
+        .get(header::LOCATION)
+        .expect("loc2")
+        .to_str()
+        .expect("str");
+    let parsed_cb2 = reqwest::Url::parse(&format!("https://console.invalid{loc2}")).expect("url2");
+    let cb_params2: HashMap<String, String> = parsed_cb2.query_pairs().into_owned().collect();
+    let handoff2 = cb_params2.get("code").expect("handoff2");
+    let ex_resp2 = app
+        .clone()
+        .oneshot(
+            Request::post("/api/auth/oidc/exchange")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({ "code": handoff2 })).expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("exchange2");
+    assert_eq!(ex_resp2.status(), StatusCode::OK);
+    let ex_bytes2 = axum::body::to_bytes(ex_resp2.into_body(), 1024 * 1024)
+        .await
+        .expect("bytes2");
+    let oidc_login2: LoginResponse = serde_json::from_slice(&ex_bytes2).expect("parse login2");
+
+    let patch_resp = app
+        .clone()
+        .oneshot(
+            Request::patch(format!("/api/groups/{group_id}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", admin_login.access_token),
+                )
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({ "external_claim": "" })).expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("patch group");
+    assert_eq!(patch_resp.status(), StatusCode::OK);
+
+    let me_revoked2 = app
+        .clone()
+        .oneshot(
+            Request::get("/api/auth/me")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", oidc_login2.access_token),
+                )
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("me revoked2");
+    assert_eq!(
+        me_revoked2.status(),
+        StatusCode::UNAUTHORIZED,
+        "clearing external_claim must revoke OIDC-synced member sessions"
+    );
+    let user_after_clear = store
+        .get_user(oidc_login2.user.id)
+        .await
+        .expect("get user2");
+    assert!(
+        user_after_clear.groups.is_empty(),
+        "clearing external_claim must remove source:Oidc group memberships"
+    );
+}

@@ -5393,6 +5393,85 @@ impl StoreInner {
         Ok(removed_any_role)
     }
 
+    fn validate_group_external_claim_change(
+        &self,
+        actor: &AuthUser,
+        actor_perms: &[Permission],
+        group: &StoredGroup,
+        effective_roles: &[String],
+    ) -> Result<()> {
+        if effective_roles.is_empty() {
+            return Ok(());
+        }
+        if !actor_perms.contains(&Permission::RolesManage) {
+            return Err(ServerError::Forbidden(
+                "missing required permission `roles:manage` to change external_claim on a group with assigned roles"
+                    .to_owned(),
+            ));
+        }
+        if group.members.contains_key(&actor.id())
+            && self.has_sod_restricted_group_role(effective_roles)
+        {
+            return Err(ServerError::Forbidden(
+                "separation-of-duties violation: cannot change external_claim on a group you belong to that grants approver, samples:unmask, or policies:approve"
+                    .to_owned(),
+            ));
+        }
+        let group_perms = self.permissions_for_roles(effective_roles);
+        let delegable = delegable_permissions_for(actor_perms);
+        require_permission_subset(
+            &delegable,
+            &group_perms,
+            "privilege escalation blocked: cannot change external_claim on a group with permissions you do not hold",
+        )
+    }
+
+    fn clear_group_oidc_memberships(&mut self, group_id: Uuid) -> Result<Vec<Uuid>> {
+        let oidc_members: Vec<(Uuid, StoredGroupMember)> = self
+            .groups
+            .get(&group_id)
+            .map(|group| {
+                group
+                    .members
+                    .iter()
+                    .filter(|(_, m)| m.source == GroupMembershipSource::Oidc)
+                    .map(|(&uid, m)| (uid, m.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if oidc_members.is_empty() {
+            return Ok(Vec::new());
+        }
+        let current_admins = self.count_active_full_admins(None, None, None);
+        for &(uid, _) in &oidc_members {
+            if let Some(group) = self.groups.get_mut(&group_id) {
+                group.members.remove(&uid);
+            }
+            if let Some(set) = self.group_ids_by_user.get_mut(&uid) {
+                set.remove(&group_id);
+                if set.is_empty() {
+                    self.group_ids_by_user.remove(&uid);
+                }
+            }
+        }
+        if current_admins > 0 && self.count_active_full_admins(None, None, None) == 0 {
+            for (uid, member) in oidc_members {
+                if let Some(group) = self.groups.get_mut(&group_id) {
+                    group.members.insert(uid, member);
+                }
+                self.group_ids_by_user
+                    .entry(uid)
+                    .or_default()
+                    .insert(group_id);
+            }
+            return Err(ServerError::Conflict(
+                "last-admin protection: changing external_claim would remove OIDC-synced administrators and leave zero active administrators"
+                    .to_owned(),
+            ));
+        }
+        Ok(oidc_members.into_iter().map(|(uid, _)| uid).collect())
+    }
+
     fn user_profile(&self, user: &StoredUser) -> UserProfile {
         self.user_profile_at(user, Timestamp::now())
     }
@@ -17323,13 +17402,24 @@ impl MetadataStore for InMemoryStore {
             .filter_map(|claim| guard.group_ids_by_external_claim.get(*claim).copied())
             .collect();
 
+        let key = (input.issuer.clone(), input.subject.clone());
         if validated_roles.is_empty() && matched_group_ids.is_empty() {
+            if let Some(&existing_id) = guard.users_by_oidc_subject.get(&key) {
+                if let Some(old_roles) = guard.users.get_mut(&existing_id).map(|existing| {
+                    let prev = existing.roles.clone();
+                    existing.roles.clear();
+                    prev
+                }) {
+                    guard.reindex_user_roles(existing_id, &old_roles);
+                }
+                guard.reconcile_oidc_group_memberships(existing_id, &[]);
+                guard.revoke_all_user_tokens_count_locked(existing_id);
+            }
             return Err(ServerError::Unauthorized(
                 "no IdP groups matched any configured unbak RBAC role or user group".to_owned(),
             ));
         }
 
-        let key = (input.issuer.clone(), input.subject.clone());
         let user_id = if let Some(&existing_id) = guard.users_by_oidc_subject.get(&key) {
             let prev_perms = guard.user_with_effective_permissions(existing_id)?.1;
             let old_roles = {
@@ -32486,6 +32576,7 @@ impl MetadataStore for InMemoryStore {
         self.audited_write(|guard| {
             let (_, actor_perms) = guard.actor_effective_state(actor, Permission::UsersManage)?;
             let roles = guard.validate_group_roles_exist(&req.roles)?;
+            let group_perms = guard.permissions_for_roles(&roles);
             if !roles.is_empty() {
                 if !actor_perms.contains(&Permission::RolesManage) {
                     return Err(ServerError::Forbidden(
@@ -32493,7 +32584,6 @@ impl MetadataStore for InMemoryStore {
                             .to_owned(),
                     ));
                 }
-                let group_perms = guard.permissions_for_roles(&roles);
                 let delegable = delegable_permissions_for(&actor_perms);
                 require_permission_subset(
                     &delegable,
@@ -32501,6 +32591,7 @@ impl MetadataStore for InMemoryStore {
                     "privilege escalation blocked: cannot create a group with permissions you do not hold",
                 )?;
             }
+            let high_risk = group_perms.iter().any(|p| p.is_high_risk());
             if guard.group_ids_by_slug.contains_key(slug) {
                 return Err(ServerError::Conflict(format!(
                     "group `{slug}` already exists"
@@ -32539,6 +32630,7 @@ impl MetadataStore for InMemoryStore {
                     "display_name": record.display_name,
                     "external_claim": record.external_claim,
                     "roles": record.roles,
+                    "high_risk": high_risk,
                 }),
                 ..Default::default()
             };
@@ -32586,7 +32678,7 @@ impl MetadataStore for InMemoryStore {
                 None => None,
             };
 
-            let (member_ids, removed_any_role, old_claim) = {
+            let (member_ids, removed_any_role, old_claim, claim_changed, high_risk) = {
                 let group = guard.groups.get(&group_id).ok_or(ServerError::NotFound {
                     resource: "group",
                     id: group_id.to_string(),
@@ -32601,13 +32693,44 @@ impl MetadataStore for InMemoryStore {
                         "external OIDC claim `{claim}` is already bound to another group"
                     )));
                 }
+                let claim_changed = next_claim_opt
+                    .as_ref()
+                    .is_some_and(|next| *next != group.external_claim);
+                let effective_roles = validated_roles.as_deref().unwrap_or(&group.roles);
+                if claim_changed {
+                    guard.validate_group_external_claim_change(
+                        actor,
+                        &actor_perms,
+                        group,
+                        effective_roles,
+                    )?;
+                }
                 let removed = if let Some(ref next_roles) = validated_roles {
                     guard.validate_group_role_update(actor, &actor_perms, group, next_roles)?
                 } else {
                     false
                 };
+                let prev_perms = guard.permissions_for_roles(&group.roles);
+                let next_perms = guard.permissions_for_roles(effective_roles);
+                let high_risk = (validated_roles.is_some() || claim_changed)
+                    && prev_perms
+                        .iter()
+                        .chain(next_perms.iter())
+                        .any(|p| p.is_high_risk());
                 let members: Vec<Uuid> = group.members.keys().copied().collect();
-                (members, removed, group.external_claim.clone())
+                (
+                    members,
+                    removed,
+                    group.external_claim.clone(),
+                    claim_changed,
+                    high_risk,
+                )
+            };
+
+            let cleared_oidc_members = if claim_changed {
+                guard.clear_group_oidc_memberships(group_id)?
+            } else {
+                Vec::new()
             };
 
             if let Some(next_claim) = next_claim_opt {
@@ -32636,12 +32759,15 @@ impl MetadataStore for InMemoryStore {
                 group.updated_at = Timestamp::now();
             }
 
-            let mut revoked_sessions: u32 = 0;
+            let mut users_to_revoke: BTreeSet<Uuid> =
+                cleared_oidc_members.iter().copied().collect();
             if removed_any_role {
-                for &uid in &member_ids {
-                    revoked_sessions = revoked_sessions
-                        .saturating_add(guard.revoke_all_user_tokens_count_locked(uid));
-                }
+                users_to_revoke.extend(member_ids.iter().copied());
+            }
+            let mut revoked_sessions: u32 = 0;
+            for uid in &users_to_revoke {
+                revoked_sessions = revoked_sessions
+                    .saturating_add(guard.revoke_all_user_tokens_count_locked(*uid));
             }
 
             let record = guard
@@ -32663,7 +32789,9 @@ impl MetadataStore for InMemoryStore {
                     "display_name": record.display_name,
                     "external_claim": record.external_claim,
                     "roles": record.roles,
+                    "cleared_oidc_members": cleared_oidc_members.len(),
                     "revoked_sessions": revoked_sessions,
+                    "high_risk": high_risk,
                 }),
                 ..Default::default()
             };
@@ -32678,12 +32806,19 @@ impl MetadataStore for InMemoryStore {
         group_id: Uuid,
     ) -> Result<(DeleteGroupResponse, Vec<Uuid>)> {
         self.audited_write(|guard| {
-            let _ = guard.actor_effective_state(actor, Permission::UsersManage)?;
-            let (slug, member_ids) = {
+            let (_, actor_perms) = guard.actor_effective_state(actor, Permission::UsersManage)?;
+            let (slug, member_ids, high_risk) = {
                 let group = guard.groups.get(&group_id).ok_or(ServerError::NotFound {
                     resource: "group",
                     id: group_id.to_string(),
                 })?;
+                let group_perms = guard.permissions_for_roles(&group.roles);
+                let delegable = delegable_permissions_for(&actor_perms);
+                require_permission_subset(
+                    &delegable,
+                    &group_perms,
+                    "target dominance violation: cannot delete a group with permissions you do not hold",
+                )?;
                 let current_admins = guard.count_active_full_admins(None, None, None);
                 if current_admins > 0
                     && guard.count_active_full_admins_with_group_override(
@@ -32698,7 +32833,12 @@ impl MetadataStore for InMemoryStore {
                             .to_owned(),
                     ));
                 }
-                (group.slug.clone(), group.members.keys().copied().collect::<Vec<_>>())
+                let high_risk = group_perms.iter().any(|p| p.is_high_risk());
+                (
+                    group.slug.clone(),
+                    group.members.keys().copied().collect::<Vec<_>>(),
+                    high_risk,
+                )
             };
 
             guard.remove_group(group_id);
@@ -32717,6 +32857,7 @@ impl MetadataStore for InMemoryStore {
                     "slug": slug,
                     "affected_members": member_ids.len(),
                     "revoked_sessions": revoked_sessions,
+                    "high_risk": high_risk,
                 }),
                 ..Default::default()
             };
@@ -32792,6 +32933,7 @@ impl MetadataStore for InMemoryStore {
                     "privilege escalation blocked: cannot add a user to a group with permissions you do not hold",
                 )?;
             }
+            let high_risk = group_perms.iter().any(|p| p.is_high_risk());
 
             if !already_member {
                 let now = Timestamp::now();
@@ -32831,6 +32973,7 @@ impl MetadataStore for InMemoryStore {
                     "user_id": req.user_id,
                     "username": target_username,
                     "source": "local",
+                    "high_risk": high_risk,
                 }),
                 ..Default::default()
             };
@@ -32846,8 +32989,8 @@ impl MetadataStore for InMemoryStore {
         user_id: Uuid,
     ) -> Result<UserGroupRecord> {
         self.audited_write(|guard| {
-            let _ = guard.actor_effective_state(actor, Permission::UsersManage)?;
-            let group_slug = {
+            let (_, actor_perms) = guard.actor_effective_state(actor, Permission::UsersManage)?;
+            let (group_slug, group_perms) = {
                 let group = guard.groups.get(&group_id).ok_or(ServerError::NotFound {
                     resource: "group",
                     id: group_id.to_string(),
@@ -32858,8 +33001,23 @@ impl MetadataStore for InMemoryStore {
                         id: user_id.to_string(),
                     });
                 }
-                group.slug.clone()
+                (group.slug.clone(), guard.permissions_for_roles(&group.roles))
             };
+
+            let target_perms = guard
+                .user_with_effective_permissions(user_id)
+                .map(|(_, p)| p)
+                .unwrap_or_default();
+            let mut required_perms = group_perms.clone();
+            required_perms.extend(target_perms);
+            StoreInner::authorize_user_target_dominance(
+                actor,
+                &actor_perms,
+                user_id,
+                &required_perms,
+                "target dominance violation: cannot remove a member from a group with permissions you do not hold",
+            )?;
+            let high_risk = group_perms.iter().any(|p| p.is_high_risk());
 
             let current_admins = guard.count_active_full_admins(None, None, None);
             let removed_member = guard
@@ -32915,6 +33073,7 @@ impl MetadataStore for InMemoryStore {
                     "slug": group_slug,
                     "user_id": user_id,
                     "revoked_sessions": revoked_sessions,
+                    "high_risk": high_risk,
                 }),
                 ..Default::default()
             };
@@ -32932,14 +33091,24 @@ impl MetadataStore for InMemoryStore {
         self.audited_write(|guard| {
             let (_, actor_perms) = guard.actor_effective_state(actor, Permission::RolesManage)?;
             let next_roles = guard.validate_group_roles_exist(&req.roles)?;
-            let (member_ids, removed_any_role) = {
+            let (member_ids, removed_any_role, high_risk) = {
                 let group = guard.groups.get(&group_id).ok_or(ServerError::NotFound {
                     resource: "group",
                     id: group_id.to_string(),
                 })?;
                 let removed =
                     guard.validate_group_role_update(actor, &actor_perms, group, &next_roles)?;
-                (group.members.keys().copied().collect::<Vec<_>>(), removed)
+                let prev_perms = guard.permissions_for_roles(&group.roles);
+                let next_perms = guard.permissions_for_roles(&next_roles);
+                let high_risk = prev_perms
+                    .iter()
+                    .chain(next_perms.iter())
+                    .any(|p| p.is_high_risk());
+                (
+                    group.members.keys().copied().collect::<Vec<_>>(),
+                    removed,
+                    high_risk,
+                )
             };
 
             if let Some(group) = guard.groups.get_mut(&group_id) {
@@ -32971,6 +33140,7 @@ impl MetadataStore for InMemoryStore {
                     "slug": record.slug,
                     "roles": record.roles,
                     "revoked_sessions": revoked_sessions,
+                    "high_risk": high_risk,
                 }),
                 ..Default::default()
             };
