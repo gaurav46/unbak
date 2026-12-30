@@ -479,7 +479,7 @@ export function PendingInvitationsCard({
                           type="button"
                           pending={isResending}
                           disabled={isRevoking || requireSsoAuth}
-                          title={
+                          disabledReason={
                             requireSsoAuth
                               ? 'Invitation resends are disabled because SSO authentication is required.'
                               : undefined

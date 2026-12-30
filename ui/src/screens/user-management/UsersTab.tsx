@@ -880,7 +880,7 @@ export function UsersTab({
                           type="button"
                           tone="primary"
                           disabled={requireSsoAuth}
-                          title={
+                          disabledReason={
                             requireSsoAuth
                               ? 'Local user invitations are disabled because SSO authentication is required.'
                               : undefined

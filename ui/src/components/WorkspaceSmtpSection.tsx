@@ -524,11 +524,16 @@ const SmtpSettingsModal = memo(function SmtpSettingsModal({
                 </label>
                 <OutlinedButton
                   disabled={!canManageKeys}
+                  disabledReason={
+                    !canManageKeys
+                      ? 'Creating secrets requires keys:manage (Admin role)'
+                      : undefined
+                  }
                   onClick={() => setCreateSecretOpen(true)}
                   title={
                     canManageKeys
                       ? 'Create a new envelope-encrypted SMTP relay credential secret'
-                      : 'Creating secrets requires keys:manage (Admin role)'
+                      : undefined
                   }
                   size="sm"
                   className="shrink-0 whitespace-nowrap"

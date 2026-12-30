@@ -1569,7 +1569,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
             icon={<Plus className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
             onClick={openCreateDialog}
             disabled={atLimit}
-            title={
+            disabledReason={
               atLimit
                 ? `Maximum of ${MAX_ACTIVE_TOKENS} active personal API tokens reached. Revoke an unused token first.`
                 : undefined

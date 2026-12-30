@@ -11827,7 +11827,9 @@ describe('PipelinesRunsScreen', () => {
     }
     expect(within(form).getByText('Schedule Configurations (10)')).toBeInTheDocument();
     expect(within(form).getByText(/max 10 reached/i)).toBeInTheDocument();
-    expect(addBtn).toBeDisabled();
+    expect(addBtn).not.toHaveAttribute('disabled');
+    expect(addBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(addBtn).toHaveAccessibleDescription('Maximum of 10 schedule configurations reached');
   });
 
   it('preserves keyboard focus across row additions, Edit/Collapse toggles, and removals in InlineScheduleEditor', async () => {
@@ -11876,11 +11878,13 @@ describe('PipelinesRunsScreen', () => {
     expect(addBtn).toHaveFocus();
     expect(within(form).getByText(/no recurring schedules configured/i)).toBeInTheDocument();
 
-    // Adding up to the 10th schedule disables Add Configuration and focuses the 10th row's label input.
+    // Adding up to the 10th schedule soft-disables Add Configuration and focuses the 10th row's label input.
     for (let i = 0; i < 10; i++) {
       await user.click(addBtn);
     }
-    expect(addBtn).toBeDisabled();
+    expect(addBtn).not.toHaveAttribute('disabled');
+    expect(addBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(addBtn).toHaveAccessibleDescription('Maximum of 10 schedule configurations reached');
     expect(within(form).getByLabelText(/configuration label for schedule 10/i)).toHaveFocus();
   });
 
