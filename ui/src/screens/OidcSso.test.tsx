@@ -50,6 +50,18 @@ describe('OIDC SSO frontend flows', () => {
       errorCode: null,
       error: 'access_denied',
     });
+    expect(
+      parsePublicAuthRoute(
+        '/auth/oidc/callback',
+        '?error_code=session_expired&return_to=%2Fauth%2Foidc%2Fcallback',
+      ),
+    ).toEqual({
+      kind: 'oidc-callback',
+      code: null,
+      returnTo: null,
+      errorCode: 'session_expired',
+      error: null,
+    });
   });
 
   it('shows primary SSO button and divider above local credentials when OIDC is enabled', async () => {

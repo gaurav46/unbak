@@ -2196,6 +2196,24 @@ async fn append_oidc_rejected_audit(
         .await;
 }
 
+fn should_use_secure_oidc_cookie(public_url: Option<&str>, headers: &HeaderMap) -> bool {
+    if let Some(url) = public_url {
+        return !url
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"));
+    }
+    if let Some(proto) = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| raw.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return !proto.eq_ignore_ascii_case("http");
+    }
+    true
+}
+
 async fn oidc_callback(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2203,7 +2221,10 @@ async fn oidc_callback(
     query: Result<ApiQuery<OidcCallbackQuery>>,
 ) -> Response {
     let Some(oidc) = state.oidc.as_ref() else {
-        let clear_cookie = clear_tx_cookie_header_for_secure(false);
+        let live_public_url = state.runtime_settings_snapshot().public_url;
+        let effective_public_url = live_public_url.as_deref().or(state.public_url.as_deref());
+        let secure = should_use_secure_oidc_cookie(effective_public_url, &headers);
+        let clear_cookie = clear_tx_cookie_header_for_secure(secure);
         return build_oidc_error_redirect(
             state.public_url.as_deref(),
             OidcErrorCode::SsoDisabled,
@@ -2317,10 +2338,16 @@ async fn oidc_callback(
             );
         }
     };
+    let token_hash = hash_bearer_token(&token);
+    let rollback_actor = AuthUser::interactive(user.clone());
 
     let refreshed_user = match state.store.get_user(user.id).await {
         Ok(u) => u,
         Err(err) => {
+            let _ = state
+                .store
+                .logout_session(&rollback_actor, &token_hash)
+                .await;
             append_oidc_rejected_audit(
                 &state,
                 &oidc.config.issuer_url,
@@ -2358,6 +2385,10 @@ async fn oidc_callback(
         })
         .await
     {
+        let _ = state
+            .store
+            .logout_session(&rollback_actor, &token_hash)
+            .await;
         append_oidc_rejected_audit(
             &state,
             &oidc.config.issuer_url,
@@ -2385,6 +2416,10 @@ async fn oidc_callback(
     let exchange_code = match oidc.store_exchange_code(login_response) {
         Ok(c) => c,
         Err(err) => {
+            let _ = state
+                .store
+                .logout_session(&rollback_actor, &token_hash)
+                .await;
             append_oidc_rejected_audit(
                 &state,
                 &oidc.config.issuer_url,
@@ -2426,6 +2461,11 @@ async fn oidc_callback(
         HeaderValue::from_str(&callback_url),
         HeaderValue::from_str(&clear_cookie),
     ) else {
+        let _ = oidc.consume_exchange_code(&exchange_code);
+        let _ = state
+            .store
+            .logout_session(&rollback_actor, &token_hash)
+            .await;
         append_oidc_rejected_audit(
             &state,
             &oidc.config.issuer_url,
