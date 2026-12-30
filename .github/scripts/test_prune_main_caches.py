@@ -306,9 +306,14 @@ class PruneMainCachesTest(unittest.TestCase):
                 "v0-rust-nightly-benchmarks-playwright-Linux-x64-1"
             )
         )
-        self.assertTrue(
+        self.assertFalse(
             prune_main_caches.is_protected_cache_key(
                 "v0-rust-nightly-benchmarks-node-cache-1"
+            )
+        )
+        self.assertFalse(
+            prune_main_caches.is_protected_cache_key(
+                "node-cache-Linux-x64-npm-abc123"
             )
         )
         self.assertTrue(
@@ -369,6 +374,254 @@ class PruneMainCachesTest(unittest.TestCase):
         self.assertIn("would delete: id=1 key=v0-rust-nightly-benchmarks-Linux-x64-1", output)
         self.assertIn("would delete: id=2 key=v0-rust-nightly-benchmarks-Linux-x64-2", output)
         self.assertNotIn("would delete: id=3", output)
+
+    def test_retains_newest_two_npm_caches_and_keeps_other_node_cache_keys(self) -> None:
+        raw = [
+            _make_cache(1, "node-cache-Linux-x64-npm-1111", "2026-12-22T10:00:00Z"),
+            _make_cache(2, "node-cache-Linux-x64-npm-2222", "2026-12-23T10:00:00Z"),
+            _make_cache(3, "node-cache-Linux-x64-npm-3333", "2026-12-24T10:00:00Z"),
+            _make_cache(4, "node-cache-Linux-x64-npm-4444", "2026-12-25T10:00:00Z"),
+            # Other unmanaged node-cache-* keys remain untouched.
+            _make_cache(5, "node-cache-Linux-npm-abc123", "2026-12-20T10:00:00Z"),
+            _make_cache(6, "node-cache-Linux-x64-yarn-9999", "2026-12-20T10:00:00Z"),
+            # Open PR npm cache stays untouched when PR is not in closed_pr_numbers.
+            _make_cache(
+                7,
+                "node-cache-Linux-x64-npm-pr-open",
+                "2026-12-20T10:00:00Z",
+                ref="refs/pull/42/merge",
+            ),
+        ]
+        entries = prune_main_caches.parse_cache_entries(raw)
+        plan = prune_main_caches.plan_prune(entries)
+
+        self.assertEqual({e.id for e in plan.keep}, {3, 4, 5, 6, 7})
+        self.assertEqual({e.id for e in plan.delete}, {1, 2})
+
+    def test_npm_keep_validation_and_cli_override(self) -> None:
+        raw = [
+            _make_cache(1, "node-cache-Linux-x64-npm-1", "2026-12-23T10:00:00Z"),
+            _make_cache(2, "node-cache-Linux-x64-npm-2", "2026-12-24T10:00:00Z"),
+            _make_cache(3, "node-cache-Linux-x64-npm-3", "2026-12-25T10:00:00Z"),
+        ]
+        entries = prune_main_caches.parse_cache_entries(raw)
+        with self.assertRaisesRegex(ValueError, "npm_keep must be >= 1"):
+            prune_main_caches.plan_prune(entries, npm_keep=0)
+
+        def fake_fetch(url: str, _token: str, _timeout: int) -> dict[str, Any]:
+            if "/actions/caches?" in url:
+                return {"total_count": len(raw), "actions_caches": raw}
+            raise AssertionError(f"unexpected GET {url}")
+
+        def fake_delete(_url: str, _token: str, _timeout: int) -> int:
+            return 204
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            rc_invalid = prune_main_caches.main(
+                ["--dry-run", "--npm-keep", "0"],
+                env={"GITHUB_REPOSITORY": "gaurav46/unbak", "GITHUB_TOKEN": "tok"},
+                fetcher=fake_fetch,
+                deleter=fake_delete,
+            )
+        self.assertEqual(rc_invalid, 1)
+        self.assertIn("npm_keep must be >= 1", stderr.getvalue())
+
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            rc_override = prune_main_caches.main(
+                ["--dry-run", "--npm-keep", "1"],
+                env={"GITHUB_REPOSITORY": "gaurav46/unbak", "GITHUB_TOKEN": "tok"},
+                fetcher=fake_fetch,
+                deleter=fake_delete,
+            )
+        output = stdout.getvalue()
+        self.assertEqual(rc_override, 0)
+        self.assertIn("would delete: id=1 key=node-cache-Linux-x64-npm-1", output)
+        self.assertIn("would delete: id=2 key=node-cache-Linux-x64-npm-2", output)
+        self.assertNotIn("would delete: id=3", output)
+
+    def test_prunes_closed_pr_caches_regardless_of_key_while_keeping_open_prs_and_other_refs(self) -> None:
+        raw = [
+            # Closed PR #1204: all entries deleted regardless of key or protected tokens
+            _make_cache(
+                101,
+                "node-cache-Linux-x64-npm-closed",
+                "2026-12-29T10:00:00Z",
+                ref="refs/pull/1204/merge",
+            ),
+            _make_cache(
+                102,
+                "Linux-playwright-chromium-1.52.0",
+                "2026-12-29T10:01:00Z",
+                ref="refs/pull/1204/merge",
+            ),
+            _make_cache(
+                103,
+                "unmanaged-custom-key",
+                "2026-12-29T10:02:00Z",
+                ref="refs/pull/1204/merge",
+            ),
+            # Open PR #1205: kept
+            _make_cache(
+                201,
+                "node-cache-Linux-x64-npm-open",
+                "2026-12-29T11:00:00Z",
+                ref="refs/pull/1205/merge",
+            ),
+            # Other non-target branch ref: kept
+            _make_cache(
+                301,
+                "node-cache-Linux-x64-npm-feature",
+                "2026-12-29T11:00:00Z",
+                ref="refs/heads/feature-branch",
+            ),
+            # Main ref: kept (only 1 npm entry)
+            _make_cache(
+                401,
+                "node-cache-Linux-x64-npm-main",
+                "2026-12-29T12:00:00Z",
+                ref="refs/heads/main",
+            ),
+        ]
+        entries = prune_main_caches.parse_cache_entries(raw)
+        plan = prune_main_caches.plan_prune(entries, closed_pr_numbers={1204})
+
+        self.assertEqual({e.id for e in plan.delete}, {101, 102, 103})
+        self.assertEqual({e.id for e in plan.keep}, {201, 301, 401})
+
+    def test_end_to_end_prunes_closed_pr_caches_and_supports_disable_flag(self) -> None:
+        requested_urls: list[str] = []
+        delete_calls: list[str] = []
+        raw = [
+            _make_cache(1, "node-cache-Linux-x64-npm-closed-1", "2026-12-29T10:00:00Z", ref="refs/pull/1204/merge"),
+            _make_cache(2, "Linux-playwright-chromium-1.52.0", "2026-12-29T10:01:00Z", ref="refs/pull/1204/merge"),
+            _make_cache(3, "node-cache-Linux-x64-npm-open", "2026-12-29T11:00:00Z", ref="refs/pull/1205/merge"),
+            _make_cache(4, "node-cache-Linux-x64-npm-main-1", "2026-12-27T10:00:00Z", ref="refs/heads/main"),
+            _make_cache(5, "node-cache-Linux-x64-npm-main-2", "2026-12-28T10:00:00Z", ref="refs/heads/main"),
+            _make_cache(6, "node-cache-Linux-x64-npm-main-3", "2026-12-29T10:00:00Z", ref="refs/heads/main"),
+        ]
+
+        def fake_fetch(url: str, _token: str, _timeout: int) -> dict[str, Any]:
+            requested_urls.append(url)
+            if "/actions/caches?" in url:
+                return {"total_count": len(raw), "actions_caches": raw}
+            if url.endswith("/pulls/1204"):
+                return {"number": 1204, "state": "closed"}
+            if url.endswith("/pulls/1205"):
+                return {"number": 1205, "state": "open"}
+            raise AssertionError(f"unexpected GET {url}")
+
+        def fake_delete(url: str, _token: str, _timeout: int) -> int:
+            delete_calls.append(url)
+            return 204
+
+        plan, deleted_ids, warnings, errors = prune_main_caches.prune_main_caches(
+            repo="gaurav46/unbak",
+            token="tok",
+            fetcher=fake_fetch,
+            deleter=fake_delete,
+        )
+        self.assertEqual({e.id for e in plan.delete}, {1, 2, 4})
+        self.assertEqual(set(deleted_ids), {1, 2, 4})
+        self.assertEqual(warnings, [])
+        self.assertEqual(errors, [])
+
+        # list_caches omits the `ref` query parameter when pruning closed PR caches.
+        cache_query = urllib.parse.parse_qs(urllib.parse.urlparse(requested_urls[0]).query)
+        self.assertNotIn("ref", cache_query)
+        # Each unique PR number is queried exactly once.
+        pr_urls = [u for u in requested_urls if "/pulls/" in u]
+        self.assertEqual(len(pr_urls), 2)
+
+        # Disabling closed PR pruning restores ref filtering and skips PR API lookups.
+        disabled_urls: list[str] = []
+        disabled_deletes: list[str] = []
+
+        def fake_fetch_disabled(url: str, _token: str, _timeout: int) -> dict[str, Any]:
+            disabled_urls.append(url)
+            if "/actions/caches?" in url:
+                return {"total_count": len(raw), "actions_caches": raw}
+            raise AssertionError(f"unexpected GET {url}")
+
+        def fake_delete_disabled(url: str, _token: str, _timeout: int) -> int:
+            disabled_deletes.append(url)
+            return 204
+
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            rc = prune_main_caches.main(
+                ["--no-prune-closed-pr-caches"],
+                env={"GITHUB_REPOSITORY": "gaurav46/unbak", "GITHUB_TOKEN": "tok"},
+                fetcher=fake_fetch_disabled,
+                deleter=fake_delete_disabled,
+            )
+        self.assertEqual(rc, 0)
+        disabled_query = urllib.parse.parse_qs(urllib.parse.urlparse(disabled_urls[0]).query)
+        self.assertEqual(disabled_query.get("ref"), ["refs/heads/main"])
+        self.assertEqual(len(disabled_urls), 1)
+        self.assertEqual(len(disabled_deletes), 1)
+        self.assertTrue(disabled_deletes[0].endswith("/4"))
+
+    def test_pr_lookup_failure_warns_and_keeps_caches(self) -> None:
+        cases: list[tuple[str, Exception, str]] = [
+            (
+                "HTTP 403",
+                urllib.error.HTTPError(
+                    "https://api.github.com/repos/gaurav46/unbak/pulls/1205",
+                    403,
+                    "Forbidden",
+                    email.message.Message(),
+                    None,
+                ),
+                "HTTP 403",
+            ),
+            ("URLError", urllib.error.URLError("dns failure"), "dns failure"),
+            ("TimeoutError", TimeoutError("timed out"), "timed out"),
+        ]
+        for label, exc, expected_snippet in cases:
+            with self.subTest(error=label):
+                delete_calls: list[str] = []
+                raw = [
+                    _make_cache(1, "node-cache-Linux-x64-npm-closed", "2026-12-29T10:00:00Z", ref="refs/pull/1204/merge"),
+                    _make_cache(2, "node-cache-Linux-x64-npm-lookup-fail", "2026-12-29T10:00:00Z", ref="refs/pull/1205/merge"),
+                ]
+
+                def fake_fetch(
+                    url: str,
+                    _token: str,
+                    _timeout: int,
+                    err: Exception = exc,
+                ) -> dict[str, Any]:
+                    if "/actions/caches?" in url:
+                        return {"total_count": len(raw), "actions_caches": raw}
+                    if url.endswith("/pulls/1204"):
+                        return {"number": 1204, "state": "closed"}
+                    if url.endswith("/pulls/1205"):
+                        raise err
+                    raise AssertionError(f"unexpected GET {url}")
+
+                def fake_delete(url: str, _token: str, _timeout: int) -> int:
+                    delete_calls.append(url)
+                    return 204
+
+                stdout = io.StringIO()
+                with contextlib.redirect_stdout(stdout):
+                    rc = prune_main_caches.main(
+                        [],
+                        env={"GITHUB_REPOSITORY": "gaurav46/unbak", "GITHUB_TOKEN": "tok"},
+                        fetcher=fake_fetch,
+                        deleter=fake_delete,
+                    )
+
+                output = stdout.getvalue()
+                self.assertEqual(rc, 0)
+                self.assertEqual(len(delete_calls), 1)
+                self.assertTrue(delete_calls[0].endswith("/1"))
+                self.assertIn("::warning::Failed to resolve state for PR #1205", output)
+                self.assertIn(expected_snippet, output)
+                self.assertIn("keeping its caches", output)
+                self.assertNotIn("::error::", output)
 
     def test_dry_run_issues_zero_delete_requests(self) -> None:
         delete_calls: list[str] = []
@@ -799,7 +1052,10 @@ class CachePruneWorkflowContractTest(unittest.TestCase):
             "(github.event.workflow_run.conclusion == 'success' || "
             "github.event.workflow_run.conclusion == 'failure'))",
         )
-        self.assertEqual(job["permissions"], {"contents": "read", "actions": "write"})
+        self.assertEqual(
+            job["permissions"],
+            {"contents": "read", "actions": "write", "pull-requests": "read"},
+        )
         self.assertIsInstance(job["timeout-minutes"], int)
         self.assertGreater(job["timeout-minutes"], 0)
         self.assertEqual(job["runs-on"], "ubuntu-latest")

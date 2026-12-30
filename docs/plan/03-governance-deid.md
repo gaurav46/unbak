@@ -29,7 +29,8 @@ includes it can be approved.
 A policy version is immutable once approved. It holds:
 
 - **Table and column selection.** An allow-list. Anything not listed is excluded.
-- **Column rules**: `keep | drop | null | redact(mask) | character_scramble | tokenize | fake | date_shift | generalize | cast | json_mask | xml_mask | html_mask | csv_mask | regex_mask | find_and_replace | noise | constant | categorical | custom_categorical | sequential_integer | random_number | random_boolean | random_timestamp | continuous | template | algebraic | cross_table_sum | event_timestamps`.
+- **Column rules**: `keep | drop | null | redact(mask) | character_scramble | tokenize | fake | date_shift | generalize | cast | json_mask | xml_mask | html_mask | csv_mask | regex_mask | find_and_replace | noise | constant | categorical | custom_categorical | sequential_integer | random_number | random_boolean | random_timestamp | continuous | template | algebraic | cross_table_sum | event_timestamps | geo`.
+- **Output column aliasing (`output_name`)**: each allow-listed column may optionally specify a destination `output_name` alias emitted in output schemas and column lineage. Aliases must be valid ASCII identifiers (`1..=128` bytes, starting with an ASCII letter or `_` and containing only ASCII alphanumerics or `_`), must not use the reserved `_unbak_` metadata prefix (checked ASCII case-insensitively), and must be ASCII case-insensitively unique within each table.
 - **Row rules**: an exclusion predicate, or a conditional column rule. Example for a feature-key table:
 
 ```yaml
@@ -52,12 +53,15 @@ columns:
   `lower-env`). Lower-env policies forbid `keep`, `cast`, `generalize`, `noise`, `find_and_replace`,
   `event_timestamps`, and `redact` with `keep_last > 4` on `phi.direct` / `free_text_possible_phi`
   columns; allow `categorical` on `phi.direct` / `free_text_possible_phi` only with differential
-  privacy enabled (`dp_min_category_count >= 15`, `dp_epsilon <= 2.0`) and `continuous` only with
-  differential privacy enabled (`min_partition_size >= 25`, `epsilon <= 2.0`); unconditionally
-  forbid `redact`, `categorical` (even with DP), and `continuous` (even with DP) on `secret`
-  columns alongside the other banned rules; and reject unsafe `on_parse_error` / `on_no_match`
-  fallbacks, `default_rule`s, or leaf rules inside `json_mask`, `xml_mask`, `html_mask`, `csv_mask`,
-  and `regex_mask`. Violations are compile-time validation errors, not warnings.
+  privacy enabled (`dp_min_category_count >= 15`, `dp_epsilon <= 2.0`), `continuous` only with
+  differential privacy enabled (`min_partition_size >= 25`, `epsilon <= 2.0`), and `geo` only with
+  `min_cell_count >= 15`; unconditionally forbid `redact`, `categorical` (even with DP),
+  `continuous` (even with DP), and `geo` on `secret` columns alongside the other banned rules;
+  permit data-free generators (`sequential_integer`, `random_number`, `random_boolean`, and
+  `random_timestamp`) on sensitive columns because source values are discarded; and reject unsafe `on_parse_error` /
+  `on_no_match` fallbacks, `default_rule`s, or leaf rules inside `json_mask`, `xml_mask`,
+  `html_mask`, `csv_mask`, and `regex_mask`. Violations are compile-time validation errors, not
+  warnings.
 
 ## 3.4 De-identification techniques
 
@@ -77,11 +81,13 @@ columns:
 | Sequential integer (`sequential_integer`) | Emits monotonically increasing integers (`start`, `step >= 1`, optional `preserve_nulls`) per partition (`DeidTransform` instance; restarts at `start` on each partition or retry, not globally unique across multi-partition runs; permitted on sensitive `lower-env` columns) | Schema integer type, source row order, and optional `NULL` pattern |
 | Bounded random number (`random_number`) | Data-free uniform numeric generation in `[min, max)` auto-adapting to integer, floating-point, and `Decimal128` Arrow types, using unkeyed CSPRNG or keyed deterministic HMAC-SHA256 (`consistent`, optional `consistent_with`, `preserve_nulls`; permitted on sensitive `lower-env` columns) | Numeric schema type, configured `[min, max)` range, and optional `NULL` pattern |
 | Random boolean (`random_boolean`) | Data-free boolean generation emitting `true` with configured `percent_true` (`0.0..=100.0`, exact boundary clamping at `0.0` and `100.0`) using unkeyed CSPRNG or keyed deterministic HMAC-SHA256 (`consistent`, optional `consistent_with`, `preserve_nulls`; permitted on sensitive `lower-env` columns) | Boolean schema type, configured `percent_true` probability, and optional `NULL` pattern |
+| Bounded random timestamp (`random_timestamp`) | Data-free uniform temporal generation in `[start_timestamp, end_timestamp)` auto-adapting to `Date32`, `Time64Nanosecond`, `TimestampMicrosecond`, and `TimestampNanosecond` Arrow types while preserving input timezone metadata, using unkeyed CSPRNG or keyed deterministic HMAC-SHA256 (`consistent`, optional `consistent_with`, `preserve_nulls`; permitted on sensitive `lower-env` columns) | Temporal schema type, Arrow timezone metadata, configured `[start_timestamp, end_timestamp)` range, and optional `NULL` pattern |
 | Multivariate continuous Gaussian synthesis (`continuous`) | Two-pass partitioned online Welford mean/variance/co-moment profiling and Cholesky-factored Gaussian sampling across linked numeric columns with optional approximate `(ε, δ)`-Differential Privacy clipping, Laplace noise, and small-partition suppression (DP mode with `min_partition_size >= 25` and `epsilon <= 2.0` is permitted on `lower-env` PHI; unconditionally forbidden on `secret`) | Marginal distributions, pairwise correlations within `link_group`, and optional `NULL` pattern |
 | Sibling column template (`template`) | Compiles a Liquid-subset template expression referencing transformed sibling columns in the same row (for example `{{ first_name \| downcase }}.{{ last_name \| downcase }}@staging.example`) with configurable `preserve_nulls` and `on_null_reference` (`empty` or `propagate_null`) | Derived string formatting and cross-column consistency within each row |
 | Sibling column algebraic formula (`algebraic`) | Compiles a bounded arithmetic AST (`+`, `-`, `*`, `/`, unary `+`/`-`, parentheses, literals, sibling columns) and evaluates over transformed sibling columns in exact checked scaled `i128` arithmetic for integers/`Decimal128` and finite `f64` for floats | Cross-column numeric invariants (e.g. `subtotal + tax - discount`) |
 | Cross-table sum rollup (`cross_table_sum`) | Multi-wave child-before-parent aggregation (`AggregateExport` / `AggregateImport` in `subset.rs`) recomputing a parent rollup column from masked child numeric values, injected via `AGGREGATE_INJECTED_METADATA_KEY` with configurable `EmptyGroupFallback` and `preserve_nulls` | Parent-child financial/numeric sum consistency after child masking |
 | Empirical event timestamp synthesis (`event_timestamps`) | Two-pass bounded histogram profiling and linked multi-column sequence synthesis (`stage[i] <= stage[i+1]`) across `Date32`, `TimestampMicrosecond`, and `TimestampNanosecond` columns, breaking exact source `b - a` intervals (forbidden on sensitive `lower-env` columns) | Temporal ordering, Arrow type/timezone, and empirical stage-duration distributions |
+| Density-aware geographic coordinates (`geo`) | Two-pass global grid profiling (`GeoProfiler`, bounded by `ByteBudget`) and paired `(lat, lon)` resampling (`geo_pair_arrays`) across `geo_group`-linked `latitude`/`longitude` columns, sampling uniformly inside cells with `count >= min_cell_count` or from the nearest qualifying cell by Haversine distance (`min_cell_count >= 15` required on `lower-env` PHI; unconditionally forbidden on `secret`) | Paired `(lat, lon)` validity, coarse spatial density, and optional `NULL` pattern |
 
 Key management ([ADR 0008](../adr/0008-keys-in-metadata-db.md)): tokenization, date-shift and fake-seed
 keys are generated by unbak and stored **encrypted in the metadata DB** (envelope encryption: a
@@ -118,7 +124,7 @@ as an opt-in.
 
 ## 3.6 UI surfaces (React)
 
-Before sign-in, `ui/src/App.tsx` renders 3 public auth screens outside `AppShell` and `RealtimeProvider`: **`LoginScreen`** (sign-in and self-service password reset requests), **`InviteActivationScreen`** (`/invite/:token`, self-service invitation link validation and PQC `ML-KEM-768` account activation), and **`PasswordResetScreen`** (`/reset-password/:token`, reset token validation and PQC `ML-KEM-768` confirmation). Once authenticated, `ui/src/AuthenticatedWorkspace.tsx` and `ui/src/components/AppShell.tsx` wire 14 authenticated screens grouped into **Workflow** and **Administration** sections:
+Before sign-in, `ui/src/App.tsx` renders 4 public auth screens outside `AppShell` and `RealtimeProvider`: **`LoginScreen`** (sign-in, OIDC SSO, self-service signup, and self-service password reset requests), **`InviteActivationScreen`** (`/invite/:token`, self-service invitation link validation and PQC `ML-KEM-768` account activation), **`PasswordResetScreen`** (`/reset-password/:token`, reset token validation and PQC `ML-KEM-768` confirmation), and **`OidcCallbackScreen`** (`/auth/oidc/callback`, single-use SSO authorization code exchange). Once authenticated, `ui/src/AuthenticatedWorkspace.tsx` and `ui/src/components/AppShell.tsx` wire 14 authenticated screens grouped into **Workflow** and **Administration** sections:
 
 1. **Connections & Snapshots** (`ConnectionsSnapshotsScreen`): create, edit, delete, and probe backup locations (blob or file share) and sinks, and list backup sets (full + diff chains).
 2. **Catalog Explorer** (`CatalogExplorerScreen`): a tree of schemas and tables, and a virtualized column grid (TanStack Table + TanStack Virtual) with types, size, classification, docs, and "unsupported" flags.

@@ -11,7 +11,8 @@ for unbak ([ADR 0006](../../docs/adr/0006-deny-by-default.md),
   `TableMode::PreserveDestination`), `IncrementalTableConfig`, `IncrementalReplicationMethod`
   (`watermark`, `wal_cdc`), `WalDeleteMode` (`tombstone`, `hard_delete`),
   `IncrementalWriteStrategy` (`upsert`, `append_only`), `ColumnPolicy` (including optional
-  `comment` for steward/reviewer masking rationale), `ColumnRule` including
+  `output_name` destination column aliasing and optional `comment` for steward/reviewer masking
+  rationale), `ColumnRule` including
   `ColumnRule::CharacterScramble`, `ColumnRule::Fake { link_group, .. }`, `ColumnRule::Generalize`
   (with `GeneralizeMode`: `Zip3SafeHarbor`, `YearOnly`, `MonthOnly`, `DayOnly`, `HourOnly`,
   `MinuteOnly`, `SecondOnly`, and `Bucket`), `ColumnRule::JsonMask`, `ColumnRule::XmlMask`,
@@ -19,11 +20,11 @@ for unbak ([ADR 0006](../../docs/adr/0006-deny-by-default.md),
   `ColumnRule::FindAndReplace`, `ColumnRule::Noise`, `ColumnRule::Constant`,
   `ColumnRule::Categorical { partition_by, max_partitions, differential_privacy, dp_epsilon, dp_min_category_count, .. }`,
   `ColumnRule::CustomCategorical`, `ColumnRule::SequentialInteger`, `ColumnRule::RandomNumber`,
-  `ColumnRule::RandomBoolean`,
+  `ColumnRule::RandomBoolean`, `ColumnRule::RandomTimestamp`,
   `ColumnRule::Continuous { partition_by, max_partitions, link_group, differential_privacy, epsilon, min_partition_size, .. }`,
   `ColumnRule::Template`, `ColumnRule::Algebraic` (`AlgebraicNullPolicy`,
-  `DivisionByZeroBehavior`), `ColumnRule::CrossTableSum` (`EmptyGroupFallback`), and
-  `ColumnRule::EventTimestamps`, `NullReferenceBehavior`, `PathMaskRule`, `ParseErrorFallback`,
+  `DivisionByZeroBehavior`), `ColumnRule::CrossTableSum` (`EmptyGroupFallback`),
+  `ColumnRule::EventTimestamps`, and `ColumnRule::Geo` (`GeoRole`), `NullReferenceBehavior`, `PathMaskRule`, `ParseErrorFallback`,
   `RegexMaskRule`, `NoMatchFallback`, `NoiseMode`, `FiniteF64`, `CustomCategoryValue`, `RowRule`,
   `EntityBinding`, `EnvironmentTag`, `EntityType`, `PolicyState`, `SubsettingConfig`,
   `LookupTableMode` (`full`, `referenced_only`), `OutOfSubsetTableMode` (`full`, `truncate`),
@@ -67,9 +68,13 @@ for unbak ([ADR 0006](../../docs/adr/0006-deny-by-default.md),
   `IN (...)`, `NOT IN (...)`, and ReDoS-safe `RLIKE 'regex'` (finite-automaton `regex` with strict
   compiled size limits).
 - Implements single-table compilation (`PolicyCompiler::compile` producing a `CompiledTablePlan`
-  with the minimal `unbak_core::Selection` required from the source, validating `consistent_with`
-  reference columns against the table catalog and compiling them into `consistency_key_column` on
-  `CompiledColumnPlan` / `CompiledConditionalRule`) and multi-table FK-graph
+  with the minimal `unbak_core::Selection` required from the source, validating optional
+  `output_name` destination aliases via `is_valid_output_column_name` /
+  `is_reserved_output_column_name` with ASCII case-insensitive uniqueness per table, validating
+  `consistent_with` reference columns against the table catalog and compiling them into
+  `consistency_key_column` on `CompiledColumnPlan` / `CompiledConditionalRule`, and validating
+  paired `geo_group` latitude/longitude columns and matching parameters via `validate_geo_groups`)
+  and multi-table FK-graph
   subsetting and cross-table sum wave compilation (`subset.rs`: `PolicyCompiler::compile_policy`
   for `PolicyState::Approved` policies and `PolicyCompiler::compile_policy_preview` for
   preview/validation regardless of state, validating finite decimal `sample_percent` targets in
@@ -98,12 +103,15 @@ for unbak ([ADR 0006](../../docs/adr/0006-deny-by-default.md),
   `PhiDirect` and `FreeTextPossiblePhi` only when `is_lower_env_continuous_dp_allowed` passes
   (`differential_privacy: true`, `min_partition_size >= 25` /
   `MIN_LOWER_ENV_CONTINUOUS_PARTITION_SIZE`, and `epsilon <= 2.0` /
-  `MAX_LOWER_ENV_CONTINUOUS_EPSILON`). On `ClassificationLabel::Secret` columns,
+  `MAX_LOWER_ENV_CONTINUOUS_EPSILON`), and `ColumnRule::Geo` is allowed on `PhiDirect` and
+  `FreeTextPossiblePhi` only when `is_lower_env_geo_allowed` passes (`min_cell_count >= 15` /
+  `MIN_LOWER_ENV_GEO_CELL_COUNT`). On `ClassificationLabel::Secret` columns,
   `enforce_lower_env_rule` unconditionally rejects `ColumnRule::Keep`, `ColumnRule::Cast(_)`,
   `ColumnRule::Redact { .. }`, `ColumnRule::Generalize { .. }`, `ColumnRule::Categorical { .. }`
   (even with differential privacy enabled), `ColumnRule::Continuous { .. }` (even with differential
-  privacy enabled), `ColumnRule::EventTimestamps { .. }`, `ColumnRule::Noise { .. }`, and
-  `ColumnRule::FindAndReplace { .. }` — both directly and inside `RowRule::ConditionalColumn`.
+  privacy enabled), `ColumnRule::EventTimestamps { .. }`, `ColumnRule::Geo { .. }`,
+  `ColumnRule::Noise { .. }`, and `ColumnRule::FindAndReplace { .. }` — both directly and inside
+  `RowRule::ConditionalColumn`.
   For `ColumnRule::JsonMask`, `ColumnRule::XmlMask`, and `ColumnRule::HtmlMask`,
   `is_lower_env_semi_structured_forbidden` enforces the same posture on `on_parse_error`
   (`ParseErrorFallback::Keep` forbidden on `PhiDirect`/`FreeTextPossiblePhi`/`Secret`, and
@@ -114,9 +122,10 @@ for unbak ([ADR 0006](../../docs/adr/0006-deny-by-default.md),
   `validate_lower_env_regex_mask_rule`) enforces the same posture on `on_no_match`
   (`NoMatchFallback::Keep` forbidden on `PhiDirect`/`FreeTextPossiblePhi`/`Secret`, and
   `NoMatchFallback::Redact` additionally forbidden on `Secret`) and on each capture-group leaf rule
-  inside `RegexMaskRule::group_rules`. Data-free generators (`ColumnRule::SequentialInteger`,
-  `ColumnRule::RandomNumber`, and `ColumnRule::RandomBoolean`) are permitted on sensitive
-  `lower-env` columns because source cell values are discarded; note that
+  inside `RegexMaskRule::group_rules`. Data-free numeric, boolean, and temporal generators
+  (`ColumnRule::SequentialInteger`, `ColumnRule::RandomNumber`, `ColumnRule::RandomBoolean`, and
+  `ColumnRule::RandomTimestamp`) are permitted on sensitive `lower-env` columns because source cell
+  values are discarded; note that
   `ColumnRule::SequentialInteger` preserves source row order (and `preserve_nulls: true` preserves
   the nullness pattern) and is scoped per partition (not globally unique across multi-partition
   runs or retries under ADR 0010 until coordinator range leasing is implemented).

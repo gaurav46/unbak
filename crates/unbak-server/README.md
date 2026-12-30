@@ -12,12 +12,12 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
 - **Never streams raw row data.** Sample values are stored masked; unmasking requires the
   `samples:unmask` permission, a non-empty business justification, and writes both `sample_access`
   and `audit_log`.
-- **Granular 19-permission RBAC, custom roles & overrides (ADR 0012):** every endpoint enforces a
+- **Granular 20-permission RBAC, custom roles & overrides (ADR 0012):** every endpoint enforces a
   specific colon-namespaced `Permission` (`catalog:read`, `connections:manage`, `docs:write`,
   `classifications:review`, `classifications:rules_manage`, `samples:view_masked`, `samples:unmask`,
   `policies:author`, `policies:approve`, `pipelines:manage`, `pipelines:dry_run`, `runs:execute`,
   `runs:diagnostic_logs`, `keys:read`, `keys:manage`, `audit:read`, `users:manage`, `roles:manage`,
-  `notifications:manage`).
+  `notifications:manage`, `system:settings_manage`).
   Five built-in roles
   (`viewer`, `data_steward`, `approver`, `operator`, `admin`) preserve separation-of-duties defaults,
   while `/api/users`, `/api/roles`, and `/api/permissions` support custom roles and per-user
@@ -249,6 +249,30 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
       `UNBAK_PUBLIC_URL` treated as unset). `unbak-server` validates `--public-url` /
       `UNBAK_PUBLIC_URL` fail-closed at startup, requiring an `http://` or `https://` origin
       without path, query, fragment, userinfo, whitespace, or control characters.
+  - **OpenID Connect (OIDC) SSO (`crates/unbak-server/src/oidc.rs`):**
+    - Registers `/api/auth/oidc/status` (`GET`, public), `/api/auth/oidc/authorize` (`GET`,
+      public), `/api/auth/oidc/callback` (`GET`, public), `/api/auth/oidc/exchange` (`POST`,
+      public), and `/api/auth/oidc/config` (`GET`, requires `users:manage`), all sharing the
+      `LOGIN_MAX_BODY_BYTES` (`16 KiB`) body cap and `DEFAULT_LOGIN_REQUEST_TIMEOUT` (`10 s`)
+      timeout.
+    - Implements PKCE (`S256`), `state`/`nonce`/`unbak_oidc_tx` cookie CSRF verification,
+      JWKS-backed ID token signature validation, single-use callback exchange codes, and automatic
+      IdP group-to-RBAC role synchronization.
+    - Configured via `UNBAK_OIDC_*` environment variables at startup (`UNBAK_OIDC_ENABLED`,
+      `UNBAK_OIDC_ISSUER_URL`, `UNBAK_OIDC_CLIENT_ID`, `UNBAK_OIDC_CLIENT_SECRET`,
+      `UNBAK_OIDC_REDIRECT_URL`, `UNBAK_OIDC_SCOPES`, `UNBAK_OIDC_GROUPS_CLAIM`,
+      `UNBAK_OIDC_ROLE_MAPPING_JSON`, `UNBAK_OIDC_COOKIE_SECURE`,
+      `UNBAK_OIDC_SESSION_TTL_HOURS`, and `UNBAK_OIDC_REQUIRE_SSO_AUTH`).
+  - **Opt-in self-service signup (`GET /api/auth/signup/status`, `POST /api/auth/signup`, `GET`/`PUT /api/settings/signup`):**
+    - Disabled by default; public `GET /api/auth/signup/status` reports whether self-service
+      registration is currently enabled (automatically returning `enabled: false` when
+      `UNBAK_OIDC_REQUIRE_SSO_AUTH` is active), while `POST /api/auth/signup` registers accounts
+      with a PQC-encrypted password bound to AAD `auth.signup:<username>:<challenge>`.
+    - Administrators with `users:manage` inspect and update workspace signup policy via
+      `GET /api/settings/signup` and `PUT /api/settings/signup`.
+    - Startup defaults can be configured with `--signup-enabled` (`UNBAK_SIGNUP_ENABLED`),
+      repeatable `--signup-allowed-domain` (`UNBAK_SIGNUP_ALLOWED_EMAIL_DOMAINS`, comma-separated),
+      and `--signup-default-role` (`UNBAK_SIGNUP_DEFAULT_ROLE`, defaulting to `viewer`).
 - **Bounded Argon2id concurrency, login load shedding & HTTP timeouts:**
   - Simultaneous Argon2id hashing and verification tasks are bounded per server instance via
     `Argon2Limiter` (default cap `min(available_parallelism, 4).max(1)`), keeping `OwnedSemaphorePermit`
@@ -418,6 +442,11 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   secrets arrive sealed to the server's `ML-KEM-768` public key (`pqc_encrypted_secret`), are
   unwrapped into zeroizing buffers, and are re-encrypted under a fresh 256-bit DEK wrapped by the
   KEK. Plaintext is never returned, logged, or persisted in the metadata store.
+  - `InMemoryStore::try_from_env()` also initializes `ExternalSecretStoreRegistry::from_env()` from
+    `unbak-keys` so secrets backed by external secret stores (AWS Secrets Manager, Google Cloud
+    Secret Manager, Azure Key Vault, and HashiCorp Vault) can be registered and validated via
+    `POST /api/keys/validate-external-ref` without persisting credential ciphertext in the metadata
+    store.
   - `GET /api/keys/metadata` (`keys:read` or `keys:manage`) returns `KeyMetadataResponse`
     (`{ active_kek_id }`) so clients can discover the server's active KEK identifier without ever
     exposing raw key bytes.
@@ -662,6 +691,8 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   - `GET /healthz` is unauthenticated and returns `HealthResponse` (`{ status, version, storage_mode }`, with `storage_mode: "in_memory"`), intentionally omitting environment configuration flags.
   - `GET /api/system/status` requires `AuthUser` (returning HTTP `401 Unauthorized` when unauthenticated and allowing any authenticated role, including `viewer`) and returns `SystemStatusResponse` (`{ storage_mode, ephemeral, ignored_database_url, active_workers_count, stale_workers_count, fleet_status, last_worker_seen_at }`).
   - `GET /api/system/workers` requires `AuthUser` (returning HTTP `401 Unauthorized` when unauthenticated and allowing any authenticated role, including `viewer`) and returns `Vec<WorkerStatus>` listing passively tracked `unbak-worker` instances with health status, activity, uptime, last-seen timestamps, and optional memory limit telemetry (`default_memory_limit_bytes`, `effective_memory_ceiling_bytes`).
+  - `GET /api/system/settings`, `PUT /api/system/settings/{key}`, and `DELETE /api/system/settings/{key}` require `system:settings_manage` to inspect, override, and reset live runtime environment settings without restarting `unbak-server`.
+  - **Dedicated Prometheus `/metrics` listener (`--metrics-bind`, `UNBAK_METRICS_BIND`):** when configured via `--metrics-bind` (falling back to `UNBAK_METRICS_BIND` when omitted), `unbak-server` binds a separate OpenMetrics text exposition router (`ServerMetrics` / `build_metrics_router` in `crates/unbak-server/src/metrics.rs`) serving `GET /metrics` with normalized HTTP request counters, latency histograms, and worker fleet gauges; when unset, no metrics port is opened.
   - `GET /api/governance/readiness` (`catalog:read`) returns lightweight O(1) `GovernanceReadiness` flags (`{ has_connections, has_snapshots, has_approver }`, where `has_approver` is `true` when at least one active user holds `policies:approve`) for the governance workflow bar without loading full connection or snapshot lists.
   - On startup, `log_in_memory_storage_warnings` (`crates/unbak-server/src/main.rs`) emits a `WARN` log noting that `unbak-server` runs with ephemeral `InMemoryStore` (state resets on restart) and emits a second `WARN` log listing `ignored_env_vars` whenever `DATABASE_URL` or `UNBAK_DB_MAX_CONNECTIONS` is set to a non-empty value.
 - **OpenAPI 3.1:** served at `GET /api/openapi.json` and exported to `docs/api/openapi.json` so
