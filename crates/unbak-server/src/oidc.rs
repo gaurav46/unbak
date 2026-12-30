@@ -983,6 +983,7 @@ pub fn sanitize_return_to(raw: Option<&str>) -> Option<String> {
         || value.len() > MAX_RETURN_TO_LEN
         || !value.starts_with('/')
         || value.starts_with("//")
+        || value.starts_with("/auth/")
         || value.contains('\\')
         || value.bytes().any(|b| b <= 0x1f || b == 0x7f)
     {
@@ -1579,6 +1580,8 @@ mod tests {
         );
         assert_eq!(sanitize_return_to(Some("//evil.example.com")), None);
         assert_eq!(sanitize_return_to(Some("https://evil.example.com")), None);
+        assert_eq!(sanitize_return_to(Some("/auth/oidc/callback")), None);
+        assert_eq!(sanitize_return_to(Some("/auth/login")), None);
         assert_eq!(sanitize_return_to(Some("/ok\r\nSet-Cookie: a=b")), None);
     }
 

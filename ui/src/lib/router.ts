@@ -78,6 +78,7 @@ function sanitizeRelativeReturnTo(raw: string | null): string | null {
     trimmed.length > 512 ||
     !trimmed.startsWith('/') ||
     trimmed.startsWith('//') ||
+    trimmed.startsWith('/auth/') ||
     trimmed.includes('\\') ||
     hasControlChars(trimmed)
   ) {

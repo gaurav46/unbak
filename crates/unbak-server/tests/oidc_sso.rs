@@ -689,7 +689,7 @@ async fn oidc_authorize_redirects_on_disabled_and_discovery_failure() {
         .expect("authorize disabled");
     assert_oidc_error_redirect(&auth_disabled, "sso_disabled", Some("/policies"), false);
 
-    // Open redirect return_to is dropped on error redirects.
+    // Open redirect and /auth/ return_to values are dropped on error redirects.
     let open_redirect = disabled_app
         .clone()
         .oneshot(
@@ -701,6 +701,17 @@ async fn oidc_authorize_redirects_on_disabled_and_discovery_failure() {
         .expect("open redirect");
     assert_oidc_error_redirect(&open_redirect, "sso_disabled", None, false);
 
+    let auth_prefix_redirect = disabled_app
+        .clone()
+        .oneshot(
+            Request::get("/api/auth/oidc/authorize?return_to=%2Fauth%2Foidc%2Fcallback")
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("auth prefix redirect");
+    assert_oidc_error_redirect(&auth_prefix_redirect, "sso_disabled", None, false);
+
     let cb_disabled = disabled_app
         .clone()
         .oneshot(
@@ -711,6 +722,52 @@ async fn oidc_authorize_redirects_on_disabled_and_discovery_failure() {
         .await
         .expect("callback disabled");
     assert_oidc_error_redirect(&cb_disabled, "sso_disabled", None, true);
+    let default_clear_cookie = cb_disabled
+        .headers()
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .expect("clear cookie");
+    assert!(
+        default_clear_cookie.contains("; Secure"),
+        "disabled OIDC callback should default to Secure cookie clearing: {default_clear_cookie}"
+    );
+
+    // Explicit HTTP proxy or HTTP public_url omits `; Secure`, while HTTPS public_url emits it.
+    let cb_disabled_http_proxy = disabled_app
+        .clone()
+        .oneshot(
+            Request::get("/api/auth/oidc/callback?code=x&state=y")
+                .header("x-forwarded-proto", "http")
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("callback disabled http proxy");
+    assert_oidc_error_redirect(&cb_disabled_http_proxy, "sso_disabled", None, true);
+    let http_proxy_clear_cookie = cb_disabled_http_proxy
+        .headers()
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .expect("clear cookie");
+    assert!(!http_proxy_clear_cookie.contains("; Secure"));
+
+    let https_disabled_app =
+        build_router(AppState::new(store.clone()).with_public_url("https://console.example.com"));
+    let cb_disabled_https = https_disabled_app
+        .oneshot(
+            Request::get("/api/auth/oidc/callback?code=x&state=y")
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("callback disabled https");
+    assert_eq!(cb_disabled_https.status(), StatusCode::FOUND);
+    let https_clear_cookie = cb_disabled_https
+        .headers()
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .expect("clear cookie");
+    assert!(https_clear_cookie.contains("; Secure"));
 
     // 2. Discovery failure on authorize redirects with provider_error and writes rejected audit.
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -872,6 +929,71 @@ async fn oidc_callback_maps_consent_cookie_role_and_deactivated_errors() {
         .filter(|e| e.action == "auth.oidc.login" && e.metadata["outcome"] == "rejected")
         .count();
     assert_eq!(rejected_count, 4);
+}
+
+#[tokio::test]
+async fn oidc_callback_revokes_minted_session_when_exchange_code_storage_fails() {
+    let (issuer, _idp) = spawn_mock_idp().await;
+    let store = Arc::new(InMemoryStore::new());
+    let oidc = Arc::new(build_oidc_runtime(&issuer, false));
+    let app = build_router(AppState::new(store.clone()).with_oidc(Arc::clone(&oidc)));
+
+    // Complete authorization before saturating the exchange-code table.
+    let (code, state, cookie) = run_authorize_and_idp(&app, Some("/pipelines")).await;
+
+    let filler_hash = hash_password_async(secret_string("filler-pass-12345"))
+        .await
+        .expect("hash");
+    let filler_user = store
+        .create_user(NewUser {
+            username: "exchange-filler".to_owned(),
+            display_name: "Exchange Filler".to_owned(),
+            password_hash: filler_hash,
+            roles: vec![Role::Viewer],
+        })
+        .await
+        .expect("create filler user");
+    loop {
+        let filler = LoginResponse {
+            access_token: "filler-placeholder".to_owned(),
+            token_type: "Bearer".to_owned(),
+            expires_at: Timestamp::now(),
+            pqc_transport: "oidc-pkce-s256".to_owned(),
+            token_signature_algorithm: "ML-DSA-65".to_owned(),
+            user: filler_user.clone(),
+        };
+        if oidc.store_exchange_code(filler).is_err() {
+            break;
+        }
+    }
+
+    let resp = app
+        .oneshot(
+            Request::get(format!("/api/auth/oidc/callback?code={code}&state={state}"))
+                .header(header::COOKIE, &cookie)
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("callback");
+    assert_oidc_error_redirect(&resp, "rate_limited", Some("/pipelines"), true);
+
+    let oidc_user = store
+        .list_users()
+        .await
+        .expect("list users")
+        .into_iter()
+        .find(|u| u.id != filler_user.id)
+        .expect("provisioned oidc user");
+    let probe_hash: [u8; 32] = Sha256::digest(b"oidc-rollback-session-probe").into();
+    let active_sessions = store
+        .list_user_sessions(oidc_user.id, &probe_hash)
+        .await
+        .expect("list user sessions");
+    assert!(
+        active_sessions.is_empty(),
+        "newly minted session must be revoked when store_exchange_code fails"
+    );
 }
 
 #[tokio::test]
