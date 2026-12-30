@@ -18,7 +18,8 @@ use jiff::{SignedDuration, Timestamp};
 use serde_json::json;
 use unbak_server::models::{
     CreateRoleRequest, PartitionStatus, PartitionWriteManifest, Permission, PlannedReadMode, Role,
-    Run, RunPartition, RunStatus,
+    Run, RunPartition, RunStatus, ScimFilterClause, ScimFilterOp, ScimGroupWriteInput,
+    ScimTokenAuth,
 };
 use unbak_server::{InMemoryStore, MetadataStore, NewUser};
 use uuid::Uuid;
@@ -263,6 +264,110 @@ async fn bench_pipeline_sync_summary() {
     );
 }
 
+async fn bench_scim_list_scaling() {
+    let store = InMemoryStore::new();
+    let caller = ScimTokenAuth {
+        token_id: Uuid::new_v4(),
+        token_name: "bench-scim".to_owned(),
+        token_prefix: "scim_live_bench".to_owned(),
+    };
+
+    let mut user_ids = Vec::with_capacity(2_000);
+    for i in 0..2_000usize {
+        let profile = store
+            .create_user(NewUser {
+                username: format!("scim.bench.{i:04}@example.com"),
+                display_name: format!("SCIM Bench User {i:04}"),
+                password_hash: "$argon2id$synthetic-placeholder".to_owned(),
+                roles: vec![Role::Viewer],
+            })
+            .await
+            .expect("create scim bench user");
+        user_ids.push(profile.id);
+    }
+    for g in 0..200usize {
+        let member_ids: Vec<Uuid> = (0..25).map(|m| user_ids[(g * 10 + m) % 2_000]).collect();
+        store
+            .scim_create_group(
+                &caller,
+                ScimGroupWriteInput {
+                    display_name: format!("scim-bench-group-{g:04}"),
+                    external_id: Some(format!("scim-bench-ext-{g:04}")),
+                    member_ids,
+                },
+            )
+            .await
+            .expect("create scim bench group");
+    }
+
+    const ITERS: usize = 30;
+    let user_eq_filter = [ScimFilterClause {
+        attr: "username".to_owned(),
+        op: ScimFilterOp::Eq,
+        value: "scim.bench.1234@example.com".to_owned(),
+    }];
+    let group_eq_filter = [ScimFilterClause {
+        attr: "displayname".to_owned(),
+        op: ScimFilterOp::Eq,
+        value: "scim-bench-group-0123".to_owned(),
+    }];
+
+    let mut user_eq_ns = Vec::with_capacity(ITERS);
+    let mut group_eq_ns = Vec::with_capacity(ITERS);
+    let mut user_page_ns = Vec::with_capacity(ITERS);
+    let mut group_page_ns = Vec::with_capacity(ITERS);
+
+    for _ in 0..ITERS {
+        let t0 = Instant::now();
+        let page = store
+            .scim_list_users(&user_eq_filter, 0, 100)
+            .await
+            .expect("scim_list_users eq");
+        user_eq_ns.push(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        assert_eq!(page.total, 1);
+        black_box(page);
+
+        let t1 = Instant::now();
+        let page = store
+            .scim_list_groups(&group_eq_filter, 0, 100)
+            .await
+            .expect("scim_list_groups eq");
+        group_eq_ns.push(u64::try_from(t1.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        assert_eq!(page.total, 1);
+        black_box(page);
+
+        let t2 = Instant::now();
+        let page = store
+            .scim_list_users(&[], 0, 25)
+            .await
+            .expect("scim_list_users page");
+        user_page_ns.push(u64::try_from(t2.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        assert_eq!(page.items.len(), 25);
+        black_box(page);
+
+        let t3 = Instant::now();
+        let page = store
+            .scim_list_groups(&[], 0, 25)
+            .await
+            .expect("scim_list_groups page");
+        group_page_ns.push(u64::try_from(t3.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        assert_eq!(page.items.len(), 25);
+        black_box(page);
+    }
+
+    let (u_eq_p50, u_eq_p95) = summarize_us(&mut user_eq_ns);
+    let (g_eq_p50, g_eq_p95) = summarize_us(&mut group_eq_ns);
+    let (u_pg_p50, u_pg_p95) = summarize_us(&mut user_page_ns);
+    let (g_pg_p50, g_pg_p95) = summarize_us(&mut group_page_ns);
+    println!(
+        "store_memory_scaling::scim (2000 users, 200 groups, {ITERS} iters): \
+         userName_eq p50={u_eq_p50:.1}us p95={u_eq_p95:.1}us | \
+         displayName_eq p50={g_eq_p50:.1}us p95={g_eq_p95:.1}us | \
+         users_page25 p50={u_pg_p50:.1}us p95={u_pg_p95:.1}us | \
+         groups_page25 p50={g_pg_p50:.1}us p95={g_pg_p95:.1}us"
+    );
+}
+
 fn main() {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
@@ -272,5 +377,6 @@ fn main() {
     rt.block_on(async {
         bench_rbac_scaling().await;
         bench_pipeline_sync_summary().await;
+        bench_scim_list_scaling().await;
     });
 }
