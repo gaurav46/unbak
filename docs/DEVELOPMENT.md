@@ -301,10 +301,11 @@ Pass the same `--allowed-backup-dir` path to `unbak-server` if you register abso
 
 It logs `starting lease loop` and polls until you press Ctrl-C (`SIGINT`) or send Unix `SIGTERM`.
 Worker flags: `--server-url`, `--worker-id`, `--zone` (optional network/environment zone tag, e.g.
-`us-east-vpc`; falls back to `UNBAK_WORKER_ZONE` when omitted; must be 1–63 lowercase ASCII
-letters, digits, or hyphens starting and ending with an alphanumeric character; blank or omitted
-values map to the unzoned default so the worker serves unzoned default jobs only, while invalid or
-non-UTF-8 values fail closed at startup), authentication via either `--token-file` or paired
+`us-east-vpc`; falls back to `UNBAK_WORKER_ZONE` when omitted; trimmed and ASCII-lowercased via
+`normalize_worker_zone`, then validated as 1–63 lowercase ASCII letters, digits, or hyphens
+starting and ending with an alphanumeric character; blank or omitted values map to the unzoned
+default so the worker serves unzoned default jobs only, while invalid or non-UTF-8 values fail
+closed at startup), authentication via either `--token-file` or paired
 `--username` + `--password-file` (exchanges credentials via `POST /api/auth/login` and
 re-authenticates automatically on HTTP 401; mutually exclusive with `--token-file`),
 `--memory-limit-bytes` (the worker's `ByteBudget`), `--max-memory-limit-bytes` (optional hard ceiling for per-pipeline memory overrides; falls back to `UNBAK_WORKER_MAX_MEMORY_LIMIT_BYTES` when unset, treating blank values as unset and failing closed on non-UTF-8, unparseable, or out-of-range values outside `--memory-limit-bytes` through `MAX_BUDGET_CAPACITY`), `--poll-interval-ms` (default 500; how often an
