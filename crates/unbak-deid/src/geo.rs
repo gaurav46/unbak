@@ -206,6 +206,9 @@ impl GeoKdTree {
         if self.nodes.is_empty() {
             return None;
         }
+        if !lat.is_finite() || !lon.is_finite() {
+            return Some(0);
+        }
         if self.nodes.len() == 1 {
             return Some(self.nodes[0].qualifying_idx);
         }
@@ -1192,12 +1195,50 @@ mod tests {
     fn kdtree_empty_and_single_cell_edge_cases() {
         let empty = GeoKdTree::build(&[]);
         assert_eq!(empty.nearest_idx(0.0, 0.0), None);
+        assert_eq!(empty.nearest_idx(f64::NAN, 0.0), None);
 
         let key = cell_key_for_point(37.7749, -122.4194, 10.0);
         let bounds = cell_bounds(key, 10.0);
         let single = GeoKdTree::build(&[(key, bounds, 5)]);
         assert_eq!(single.nearest_idx(-89.0, 179.0), Some(0));
         assert_eq!(single.nearest_idx(37.7749, -122.4194), Some(0));
+        assert_eq!(single.nearest_idx(f64::NAN, 0.0), Some(0));
+    }
+
+    #[test]
+    fn kdtree_non_finite_queries_return_first_qualifying_cell() {
+        let grid_size_km = 50.0;
+        let mut qualifying: Vec<(GeoCellKey, GeoCellBounds, u64)> = [
+            (37.7749, -122.4194),
+            (51.5074, -0.1278),
+            (-33.8688, 151.2093),
+        ]
+        .into_iter()
+        .map(|(lat, lon)| {
+            let key = cell_key_for_point(lat, lon, grid_size_km);
+            (key, cell_bounds(key, grid_size_km), 10)
+        })
+        .collect();
+        qualifying.sort_by_key(|(k, _, _)| *k);
+
+        let tree = GeoKdTree::build(&qualifying);
+        let non_finite_queries = [
+            (f64::NAN, 0.0),
+            (0.0, f64::NAN),
+            (f64::NAN, f64::NAN),
+            (f64::INFINITY, 0.0),
+            (f64::NEG_INFINITY, 0.0),
+            (0.0, f64::INFINITY),
+            (0.0, f64::NEG_INFINITY),
+            (f64::INFINITY, f64::NEG_INFINITY),
+        ];
+        for (lat, lon) in non_finite_queries {
+            assert_eq!(
+                tree.nearest_idx(lat, lon),
+                Some(0),
+                "non-finite query ({lat}, {lon}) should return Some(0)"
+            );
+        }
     }
 
     #[test]
