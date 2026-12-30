@@ -348,7 +348,7 @@ describe('Schema drift ledger UI', () => {
     await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
     await user.click(screen.getByRole('button', { name: /new pipeline/i }));
 
-    const form = screen.getByRole('form', { name: /create pipeline/i });
+    const form = await screen.findByRole('form', { name: /create pipeline/i });
     await within(form).findByRole('option', { name: 'Lower-Env Clinical De-ID' });
     await user.type(within(form).getByLabelText(/pipeline name/i), 'gated-clinical-pipeline');
     await user.selectOptions(within(form).getByLabelText(/^policy$/i), POLICY_CLINICAL);

@@ -56,7 +56,7 @@ describe('PipelinesRunsScreen', () => {
     await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
     await user.click(screen.getByRole('button', { name: /new pipeline/i }));
 
-    const form = screen.getByRole('form', { name: /create pipeline/i });
+    const form = await screen.findByRole('form', { name: /create pipeline/i });
     await within(form).findByRole('option', { name: 'Lower-Env Clinical De-ID' });
 
     await user.type(within(form).getByLabelText(/pipeline name/i), 'nightly-clinical-lake');
@@ -104,7 +104,7 @@ describe('PipelinesRunsScreen', () => {
     await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
     await user.click(screen.getByRole('button', { name: /new pipeline/i }));
 
-    const form = screen.getByRole('form', { name: /create pipeline/i });
+    const form = await screen.findByRole('form', { name: /create pipeline/i });
     await within(form).findByRole('option', { name: 'Lower-Env Clinical De-ID' });
     await user.type(within(form).getByLabelText(/pipeline name/i), 'duplicate-pipeline');
     await user.selectOptions(within(form).getByLabelText(/^policy$/i), POLICY_CLINICAL);
@@ -1872,7 +1872,7 @@ describe('PipelinesRunsScreen', () => {
     await user.click(
       screen.getByRole('button', { name: /edit schedule for claims-to-iceberg-lake/i }),
     );
-    const scheduleForm = screen.getByRole('form', {
+    const scheduleForm = await screen.findByRole('form', {
       name: /edit schedule for claims-to-iceberg-lake/i,
     });
     expect(within(scheduleForm).getByRole('tab', { name: /^scheduled$/i })).toHaveAttribute(
@@ -1988,7 +1988,8 @@ describe('PipelinesRunsScreen', () => {
 
     // ClonePipelineModal: empty cron in Cron mode blocks submission; switching to Manual re-enables it.
     await user.click(screen.getByRole('button', { name: /clone claims-to-iceberg-lake/i }));
-    const cloneDialog = await screen.findByRole('dialog');
+    await screen.findByRole('button', { name: /^clone pipeline$/i });
+    const cloneDialog = screen.getByRole('dialog');
     await user.click(within(cloneDialog).getByRole('tab', { name: /^cron$/i }));
     const cloneCronInput = within(cloneDialog).getByLabelText(/cron expression/i);
     await user.clear(cloneCronInput);
@@ -3541,8 +3542,8 @@ describe('PipelinesRunsScreen', () => {
     await user.click(
       screen.getByRole('button', { name: /run with options clinical-lowerenv-to-clickhouse/i }),
     );
-    const dialog = await screen.findByRole('dialog', { name: /run with options/i });
-    const snapshotSelect = within(dialog).getByLabelText(/source snapshot/i);
+    const snapshotSelect = await screen.findByLabelText(/source snapshot/i);
+    const dialog = screen.getByRole('dialog', { name: /run with options/i });
     const diffOption = await within(dialog).findByRole('option', {
       name: /ClinicalDW_diff_20261204\.bak/i,
     });
@@ -10445,8 +10446,8 @@ describe('PipelinesRunsScreen', () => {
     expect(clearCardBtn).toBeEnabled();
     await user.click(clearCardBtn);
 
-    const dialog = await screen.findByRole('dialog', { name: /clear destination/i });
-    const submitBtn = within(dialog).getByTestId('clear-destination-submit');
+    const submitBtn = await screen.findByTestId('clear-destination-submit');
+    const dialog = screen.getByRole('dialog', { name: /clear destination/i });
     const confirmCheckbox = within(dialog).getByTestId('clear-destination-confirm-checkbox');
     expect(submitBtn).toBeDisabled();
 
