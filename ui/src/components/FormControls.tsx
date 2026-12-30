@@ -12,8 +12,17 @@ import {
   type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowDown, ArrowUp, CircleExclamationPoint, LoaderCircle, X } from 'lucide-react';
+import {
+  ArrowDown,
+  ArrowUp,
+  Check,
+  CircleExclamationPoint,
+  Copy,
+  LoaderCircle,
+  X,
+} from 'lucide-react';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
+import { useCopyFeedback, type CopyFeedbackStatus } from '../lib/useCopyFeedback';
 import {
   useDismissFocusRestore,
   type ReorderDirection,
@@ -45,6 +54,12 @@ export function mergeDescribedBy(
 
 const VALID_BORDER_CLASS = 'border-outline';
 const INVALID_BORDER_CLASS = 'border-rose-600 ring-2 ring-rose-600/20 focus:border-rose-600';
+
+/**
+ * Minimum 24x24 CSS pixel pointer target floor (WCAG 2.2 SC 2.5.8 Target Size (Minimum),
+ * Technique C42) enforced on compact interactive controls.
+ */
+const MIN_TARGET_SIZE_CLASS = 'min-h-6 min-w-6';
 
 export interface TextInputProps extends ComponentPropsWithRef<'input'> {
   /** Marks the input invalid with `aria-invalid="true"` and a high-contrast rose error border. */
@@ -576,6 +591,14 @@ export function focusFirstCheckbox(target: ParentNode | string | null | undefine
 export interface CheckboxProps extends Omit<ComponentPropsWithRef<'input'>, 'type'> {
   /** Marks the checkbox invalid with `aria-invalid="true"` and a rose error border/ring. */
   invalid?: boolean;
+  /**
+   * Wraps the 16x16px native checkbox in a centered 24x24 CSS pixel clickable `<label>` hit
+   * target (WCAG 2.2 SC 2.5.8 / Technique C42). Use for standalone checkboxes that are not already
+   * enclosed in an outer `<label>`.
+   */
+  minTargetSize?: boolean;
+  /** Optional classes applied to the 24x24 `<label>` wrapper when `minTargetSize` is enabled. */
+  wrapperClassName?: string;
 }
 
 /**
@@ -583,11 +606,16 @@ export interface CheckboxProps extends Omit<ComponentPropsWithRef<'input'>, 'typ
  * `accent-color: var(--md-primary)` while applying the `--md-outline` border token.
  * When rendered inside a `CheckboxGroup` with an active error, enabled checkboxes automatically
  * receive `aria-invalid="true"` and merge the group's error ID into `aria-describedby`.
+ * Pass `minTargetSize` for standalone checkboxes (not already inside a `<label>`) to wrap the
+ * 16x16px input in a 24x24 CSS pixel clickable `<label>` target (WCAG 2.2 SC 2.5.8 / C42).
  */
 export function Checkbox({
   invalid = false,
+  minTargetSize = false,
+  wrapperClassName,
   className,
   disabled,
+  title,
   'aria-invalid': ariaInvalid,
   'aria-describedby': ariaDescribedBy,
   ...props
@@ -614,19 +642,38 @@ export function Checkbox({
     applyGroupError && group?.errorId,
   );
 
-  return (
+  const input = (
     <input
       {...props}
       type="checkbox"
       disabled={disabled}
+      title={title}
       aria-invalid={resolvedAriaInvalid}
       aria-describedby={resolvedAriaDescribedBy}
       className={cx(
-        'h-4 w-4 shrink-0 rounded border accent-primary',
+        'h-4 w-4 shrink-0 rounded border accent-primary focus-ring-visible disabled:cursor-not-allowed disabled:opacity-50',
         isInvalid ? INVALID_BORDER_CLASS : VALID_BORDER_CLASS,
         className,
       )}
     />
+  );
+
+  if (!minTargetSize) {
+    return input;
+  }
+
+  return (
+    <label
+      title={title}
+      className={cx(
+        'inline-flex shrink-0 items-center justify-center',
+        MIN_TARGET_SIZE_CLASS,
+        isDisabled ? 'cursor-not-allowed' : 'cursor-pointer',
+        wrapperClassName,
+      )}
+    >
+      {input}
+    </label>
   );
 }
 
@@ -1387,5 +1434,160 @@ export function ReorderButtons({
         <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
       </button>
     </>
+  );
+}
+
+type CompactPillButtonTone = 'ghost' | 'soft-primary' | 'soft-neutral';
+type CompactPillButtonShape = 'pill' | 'rounded';
+
+export interface CompactPillButtonProps extends ComponentPropsWithRef<'button'>, SoftDisableProps {
+  /** Visual surface preset for the compact interactive pill or badge. Defaults to `'ghost'`. */
+  tone?: CompactPillButtonTone;
+  /** Corner shape: `'pill'` (`rounded-full`) or `'rounded'` (`rounded-md`). Defaults to `'pill'`. */
+  shape?: CompactPillButtonShape;
+}
+
+const COMPACT_PILL_BUTTON_TONES: Record<CompactPillButtonTone, string> = {
+  ghost: 'hover:bg-slate-100 hover:text-slate-900',
+  'soft-primary': 'bg-indigo-50 text-indigo-700 hover:bg-indigo-100',
+  'soft-neutral': 'bg-slate-100 text-slate-700 hover:bg-slate-200',
+};
+
+const COMPACT_PILL_BUTTON_SHAPES: Record<CompactPillButtonShape, string> = {
+  pill: 'rounded-full',
+  rounded: 'rounded-md',
+};
+
+/**
+ * Shared compact interactive pill/badge `<button>` enforcing a 24x24 CSS pixel minimum pointer
+ * target (`min-h-6 min-w-6`, WCAG 2.2 SC 2.5.8 / Technique C42) with native button semantics and
+ * the global 2px `--md-primary` `:focus-visible` ring.
+ */
+export function CompactPillButton({
+  tone = 'ghost',
+  shape = 'pill',
+  className,
+  ...props
+}: CompactPillButtonProps) {
+  return (
+    <SoftDisabledButton
+      {...props}
+      className={cx(
+        'inline-flex items-center justify-center gap-1.5 px-2.5 py-1 font-medium transition-colors cursor-pointer focus-ring-visible',
+        MIN_TARGET_SIZE_CLASS,
+        COMPACT_PILL_BUTTON_SHAPES[shape],
+        COMPACT_PILL_BUTTON_TONES[tone],
+        className,
+      )}
+    />
+  );
+}
+
+type CopyButtonSurface = 'white' | 'subtle';
+
+export interface CopyButtonProps extends Omit<
+  ComponentPropsWithRef<'button'>,
+  'type' | 'children' | 'onClick'
+> {
+  /** Text written to the clipboard when activated. */
+  value: string;
+  /** Optional logical key forwarded to `useCopyFeedback`. */
+  copyKey?: string;
+  /** Human-readable item description used for live announcements and default status labels. */
+  itemLabel: string;
+  /** Accessible name when idle. Defaults to `Copy ${itemLabel}`. */
+  ariaLabel?: string;
+  /** Accessible name after a successful copy. Defaults to `Copied ${itemLabel}`. */
+  copiedAriaLabel?: string;
+  /** Accessible name after a failed copy. Defaults to `Failed to copy ${itemLabel}`. */
+  failedAriaLabel?: string;
+  /** Background surface preset (`'white'` or `'subtle'`). Defaults to `'white'`. */
+  surface?: CopyButtonSurface;
+  /** Enables legacy `document.execCommand('copy')` fallback when Clipboard API is unavailable. Defaults to `true`. */
+  allowExecCommandFallback?: boolean;
+  /** Resets `'failed'` status back to `'idle'` after the feedback timeout. Defaults to `true`. */
+  resetStatusOnTimeout?: boolean;
+  /** Optional callback invoked whenever the copy feedback status changes. */
+  onStatusChange?: (status: CopyFeedbackStatus) => void;
+}
+
+const COPY_BUTTON_SURFACES: Record<CopyButtonSurface, string> = {
+  white: 'border-outline bg-white text-slate-700 hover:bg-slate-50',
+  subtle: 'border-outline bg-slate-50 text-slate-700 hover:bg-slate-100',
+};
+
+/**
+ * Shared clipboard copy `<button>` enforcing a 24x24 CSS pixel minimum pointer target
+ * (`min-h-6 min-w-6`, WCAG 2.2 SC 2.5.8 / Technique C42). Encapsulates `useCopyFeedback`,
+ * polite live-region announcements, status icons, and synchronized `aria-label` updates.
+ */
+export function CopyButton({
+  value,
+  copyKey,
+  itemLabel,
+  ariaLabel,
+  copiedAriaLabel,
+  failedAriaLabel,
+  surface = 'white',
+  allowExecCommandFallback = true,
+  resetStatusOnTimeout = true,
+  onStatusChange,
+  className,
+  ...props
+}: CopyButtonProps) {
+  const announce = useLiveAnnounce();
+  const onStatusChangeRef = useRef(onStatusChange);
+  useEffect(() => {
+    onStatusChangeRef.current = onStatusChange;
+  }, [onStatusChange]);
+
+  const resolvedIdleAriaLabel = ariaLabel ?? `Copy ${itemLabel}`;
+  const resolvedCopiedAriaLabel = copiedAriaLabel ?? `Copied ${itemLabel}`;
+  const resolvedFailedAriaLabel = failedAriaLabel ?? `Failed to copy ${itemLabel}`;
+
+  const { status, copy } = useCopyFeedback({
+    allowExecCommandFallback,
+    resetStatusOnTimeout,
+    onSuccess: () => announce(resolvedCopiedAriaLabel),
+    onError: () => announce(resolvedFailedAriaLabel),
+  });
+
+  useEffect(() => {
+    onStatusChangeRef.current?.(status);
+  }, [status]);
+
+  const isCopied = status === 'copied';
+  const isFailed = status === 'failed';
+
+  return (
+    <button
+      {...props}
+      type="button"
+      onClick={() => void copy(value, copyKey)}
+      aria-label={
+        isCopied
+          ? resolvedCopiedAriaLabel
+          : isFailed
+            ? resolvedFailedAriaLabel
+            : resolvedIdleAriaLabel
+      }
+      className={cx(
+        'inline-flex items-center justify-center gap-1 rounded-md border px-2.5 py-1 text-[11px] leading-4 font-medium cursor-pointer focus-ring-visible transition-colors',
+        MIN_TARGET_SIZE_CLASS,
+        isFailed
+          ? 'border-rose-600 bg-rose-50 text-rose-700 hover:bg-rose-100'
+          : COPY_BUTTON_SURFACES[surface],
+        className,
+      )}
+    >
+      {isCopied ? (
+        <Check className="h-3 w-3 shrink-0 text-emerald-700" aria-hidden="true" />
+      ) : isFailed ? (
+        <CircleExclamationPoint className="h-3 w-3 shrink-0 text-rose-700" aria-hidden="true" />
+      ) : (
+        <Copy className="h-3 w-3 shrink-0 text-slate-500" aria-hidden="true" />
+      )}
+      <span>{isCopied ? 'Copied' : isFailed ? 'Copy failed' : 'Copy'}</span>
+    </button>
   );
 }

@@ -103,6 +103,7 @@ import { DialogErrorBoundary } from '../components/DialogErrorBoundary';
 import { EmptyState } from '../components/EmptyState';
 import {
   ActionButton,
+  Checkbox,
   ClearableTextInput,
   OutlinedButton,
   Select,
@@ -2474,8 +2475,8 @@ const PipelineCard = memo(function PipelineCard({
             >
               <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
                 <div className="flex items-start gap-2.5 min-w-0 flex-1">
-                  <input
-                    type="checkbox"
+                  <Checkbox
+                    minTargetSize
                     checked={isSelected}
                     disabled={!canCreate}
                     title={
@@ -2485,7 +2486,7 @@ const PipelineCard = memo(function PipelineCard({
                     }
                     aria-label={`Select pipeline ${pipe.name}`}
                     onChange={() => onToggleSelection(pipe.id)}
-                    className="mt-0.5 h-4 w-4 shrink-0 rounded border border-outline accent-indigo-600 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:cursor-not-allowed disabled:opacity-50"
+                    wrapperClassName="-mt-0.5"
                   />
                   <div className="min-w-0 space-y-1.5">
                     <div className="flex flex-wrap items-center gap-2">
