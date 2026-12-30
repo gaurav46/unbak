@@ -340,6 +340,7 @@ interface PolicyColumnGridProps {
   rowHeightDataKey?: unknown;
   getRowRule?: (index: number) => PolicyColumnRule | undefined;
   getRowFkInheritance?: (index: number) => ColumnFkInheritanceDto | undefined;
+  getRowOutputNameConflict?: (index: number) => string | undefined;
   allVisibleSelected: boolean;
   someVisibleSelected: boolean;
   onToggleSelectAllVisible: () => void;
@@ -751,6 +752,7 @@ export function PolicyColumnGrid({
   rowHeightDataKey,
   getRowRule,
   getRowFkInheritance,
+  getRowOutputNameConflict,
   allVisibleSelected,
   someVisibleSelected,
   onToggleSelectAllVisible,
@@ -812,8 +814,14 @@ export function PolicyColumnGrid({
 
   const rowHeightDependency =
     rowHeightDataKey !== undefined ? rowHeightDataKey : (getRowRule ?? getRow);
+  const rowHeightConflictDependency =
+    rowHeightDataKey !== undefined ? rowHeightDataKey : getRowOutputNameConflict;
+  const hasExternalConflictAccessor = Boolean(getRowOutputNameConflict);
 
   const visibleDuplicateOutputNames = useMemo(() => {
+    if (hasExternalConflictAccessor) {
+      return new Map<string, string>();
+    }
     const counts = new Map<string, number>();
     const rowResolved = new Map<string, string>();
     for (let i = 0; i < rowCount; i += 1) {
@@ -837,24 +845,33 @@ export function PolicyColumnGrid({
     }
     return conflicts;
     // eslint-disable-next-line react-hooks/exhaustive-deps -- intentionally keyed on rowHeightDependency so unrelated parent renders with fresh inline getRow closures do not rescan all rows.
-  }, [rowCount, rowHeightDependency]);
+  }, [hasExternalConflictAccessor, rowCount, rowHeightDependency]);
 
   const getRowHeight = useCallback(
     (index: number): number => {
       const row = getRowRule ? undefined : getRow(index);
       const col = getRowRule ? getRowRule(index) : row?.rule;
       const fkInheritance = getRowFkInheritance ? getRowFkInheritance(index) : row?.fkInheritance;
+      const trimmedOutputName = col?.output_name?.trim();
       const hasFormatError = Boolean(
         col &&
         col.action !== 'drop' &&
-        col.output_name &&
-        validateOutputColumnNameFormat(col.output_name.trim()),
+        trimmedOutputName &&
+        trimmedOutputName !== col.column &&
+        validateOutputColumnNameFormat(trimmedOutputName),
       );
-      const hasConflict = Boolean(
-        hasFormatError ||
-        row?.outputNameConflict ||
-        (row && visibleDuplicateOutputNames.has(row.rowKey)),
-      );
+      let hasConflict = hasFormatError;
+      if (!hasConflict) {
+        if (getRowOutputNameConflict) {
+          hasConflict = Boolean(getRowOutputNameConflict(index) || row?.outputNameConflict);
+        } else {
+          const fallbackRow = row ?? getRow(index);
+          hasConflict = Boolean(
+            fallbackRow?.outputNameConflict ||
+            (fallbackRow && visibleDuplicateOutputNames.has(fallbackRow.rowKey)),
+          );
+        }
+      }
       return computePolicyColumnRowHeight(
         estimateRowHeight,
         environment,
@@ -868,6 +885,7 @@ export function PolicyColumnGrid({
       estimateRowHeight,
       getRow,
       getRowFkInheritance,
+      getRowOutputNameConflict,
       getRowRule,
       visibleDuplicateOutputNames,
     ],
@@ -882,16 +900,25 @@ export function PolicyColumnGrid({
       if (!col) continue;
       const fkInheritance = getRowFkInheritance ? getRowFkInheritance(i) : row?.fkInheritance;
       const fkStatus = fkInheritance?.status;
+      const trimmedOutputName = col.output_name?.trim();
       const hasFormatError = Boolean(
         col.action !== 'drop' &&
-        col.output_name &&
-        validateOutputColumnNameFormat(col.output_name.trim()),
+        trimmedOutputName &&
+        trimmedOutputName !== col.column &&
+        validateOutputColumnNameFormat(trimmedOutputName),
       );
-      const hasConflict = Boolean(
-        hasFormatError ||
-        row?.outputNameConflict ||
-        (row && visibleDuplicateOutputNames.has(row.rowKey)),
-      );
+      let hasConflict = hasFormatError;
+      if (!hasConflict) {
+        if (getRowOutputNameConflict) {
+          hasConflict = Boolean(getRowOutputNameConflict(i) || row?.outputNameConflict);
+        } else {
+          const fallbackRow = row ?? getRow(i);
+          hasConflict = Boolean(
+            fallbackRow?.outputNameConflict ||
+            (fallbackRow && visibleDuplicateOutputNames.has(fallbackRow.rowKey)),
+          );
+        }
+      }
       const height = computePolicyColumnRowHeight(
         estimateRowHeight,
         environment,
@@ -904,8 +931,15 @@ export function PolicyColumnGrid({
       }
     }
     return `${baseSignature}:${parts.join(',')}`;
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- intentionally keyed on rowHeightDataKey when provided so unrelated parent renders with fresh inline getRow/getRowRule closures do not rescan all rows.
-  }, [environment, estimateRowHeight, rowCount, rowHeightDependency, visibleDuplicateOutputNames]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- intentionally keyed on rowHeightDataKey when provided so unrelated parent renders with fresh inline getRow/getRowRule/getRowOutputNameConflict closures do not rescan all rows.
+  }, [
+    environment,
+    estimateRowHeight,
+    rowCount,
+    rowHeightDependency,
+    rowHeightConflictDependency,
+    visibleDuplicateOutputNames,
+  ]);
 
   // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative accessors; React Compiler is not enabled.
   const rowVirtualizer = useVirtualizer({
@@ -1081,7 +1115,10 @@ export function PolicyColumnGrid({
                   outputNameConflict,
                 } = row;
                 const resolvedOutputNameConflict =
-                  outputNameConflict ?? visibleDuplicateOutputNames.get(rowKey);
+                  outputNameConflict ??
+                  (getRowOutputNameConflict
+                    ? getRowOutputNameConflict(virtualRow.index)
+                    : visibleDuplicateOutputNames.get(rowKey));
                 const isRowPreserved = Boolean(tablePreserved);
                 const isFkInherited = Boolean(col && fkInheritance?.status === 'inherited');
                 const isFkOverridden = Boolean(col && fkInheritance?.status === 'overridden');

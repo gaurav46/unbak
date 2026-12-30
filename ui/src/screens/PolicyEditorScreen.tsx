@@ -6274,25 +6274,17 @@ function TableRuleEditor({
     },
     [visible, fkInheritanceByColumn, currentTableRef],
   );
-  const outputNameConflictByColumn = useMemo(() => {
-    const counts = new Map<string, number>();
-    const resolvedByCol = new Map<string, string>();
-    for (const c of rule.columns) {
-      if (c.action === 'drop') continue;
-      const trimmed = c.output_name?.trim();
-      const resolved = trimmed && trimmed.length > 0 ? trimmed : c.column;
-      const lower = resolved.toLowerCase();
-      counts.set(lower, (counts.get(lower) ?? 0) + 1);
-      resolvedByCol.set(c.column, resolved);
-    }
-    const conflicts = new Map<string, string>();
-    for (const [colName, resolved] of resolvedByCol) {
-      if ((counts.get(resolved.toLowerCase()) ?? 0) > 1) {
-        conflicts.set(colName, `Duplicate output name "${resolved}"`);
-      }
-    }
-    return conflicts;
-  }, [rule.columns]);
+  const outputNameConflictByColumn = useMemo(
+    () => computeTableOutputNameConflicts(rule.columns),
+    [rule.columns],
+  );
+  const getTableRowOutputNameConflict = useCallback(
+    (index: number) => {
+      const item = visible[index];
+      return item ? outputNameConflictByColumn.get(item.name) : undefined;
+    },
+    [visible, outputNameConflictByColumn],
+  );
   const tableRowHeightDataKey = useMemo(
     () => ({ visible, fkInheritanceByColumn, outputNameConflictByColumn }),
     [visible, fkInheritanceByColumn, outputNameConflictByColumn],
@@ -6990,6 +6982,7 @@ function TableRuleEditor({
                 rowHeightDataKey={tableRowHeightDataKey}
                 getRowRule={getTableRowRule}
                 getRowFkInheritance={getTableRowFkInheritance}
+                getRowOutputNameConflict={getTableRowOutputNameConflict}
                 getRow={(index): PolicyColumnGridRow | undefined => {
                   const item = visible[index];
                   if (!item) return undefined;
@@ -7348,6 +7341,28 @@ function crossTableRowKey(tKey: string, columnName: string): string {
   return `${tKey}\0${columnName}`;
 }
 
+function computeTableOutputNameConflicts(
+  columns: readonly PolicyColumnRule[],
+): Map<string, string> {
+  const counts = new Map<string, number>();
+  const resolvedByCol = new Map<string, string>();
+  for (const c of columns) {
+    if (c.action === 'drop') continue;
+    const trimmed = c.output_name?.trim();
+    const resolved = trimmed && trimmed.length > 0 ? trimmed : c.column;
+    const lower = resolved.toLowerCase();
+    counts.set(lower, (counts.get(lower) ?? 0) + 1);
+    resolvedByCol.set(c.column, resolved);
+  }
+  const conflicts = new Map<string, string>();
+  for (const [colName, resolved] of resolvedByCol) {
+    if ((counts.get(resolved.toLowerCase()) ?? 0) > 1) {
+      conflicts.set(colName, `Duplicate output name "${resolved}"`);
+    }
+  }
+  return conflicts;
+}
+
 function buildCrossTableRows(
   allTableKeys: readonly string[],
   tables: readonly PolicyTableRule[],
@@ -7568,9 +7583,27 @@ function AllColumnsRuleEditor({
     },
     [visible, fkInheritanceByColumn],
   );
+  const outputNameConflictByRowKey = useMemo(() => {
+    const conflicts = new Map<string, string>();
+    for (const table of tables) {
+      const tKey = tableKey(table);
+      const tableConflicts = computeTableOutputNameConflicts(table.columns);
+      for (const [colName, message] of tableConflicts) {
+        conflicts.set(crossTableRowKey(tKey, colName), message);
+      }
+    }
+    return conflicts;
+  }, [tables]);
+  const getAllColumnsRowOutputNameConflict = useCallback(
+    (index: number) => {
+      const item = visible[index];
+      return item ? outputNameConflictByRowKey.get(item.rowKey) : undefined;
+    },
+    [visible, outputNameConflictByRowKey],
+  );
   const allColumnsRowHeightDataKey = useMemo(
-    () => ({ visible, fkInheritanceByColumn }),
-    [visible, fkInheritanceByColumn],
+    () => ({ visible, fkInheritanceByColumn, outputNameConflictByRowKey }),
+    [visible, fkInheritanceByColumn, outputNameConflictByRowKey],
   );
   const visibleSelectedRows = useMemo(
     () => visible.filter((r) => selectedRowKeys.has(r.rowKey)),
@@ -8335,6 +8368,7 @@ function AllColumnsRuleEditor({
         rowHeightDataKey={allColumnsRowHeightDataKey}
         getRowRule={getAllColumnsRowRule}
         getRowFkInheritance={getAllColumnsRowFkInheritance}
+        getRowOutputNameConflict={getAllColumnsRowOutputNameConflict}
         getRow={(index): PolicyColumnGridRow | undefined => {
           const item = visible[index];
           if (!item) return undefined;
@@ -8365,6 +8399,7 @@ function AllColumnsRuleEditor({
             similarity: similarityByColumnKey?.get(columnSimilarityKey(tKey, name)),
             fkInheritance: fkInheritanceByColumn?.get(fkKey),
             keyRole: keyRoleByColumn?.get(fkKey),
+            outputNameConflict: outputNameConflictByRowKey.get(rowKey),
             allowDisabledTitle: !tableIncluded
               ? `${tKey} is excluded from the policy allow-list. Include the table in the sidebar or use bulk auto-include.`
               : tablePreserved
