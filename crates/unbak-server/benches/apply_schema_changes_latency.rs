@@ -245,6 +245,7 @@ async fn run_benchmark() {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 })
                 .collect(),
             rows: Vec::new(),
@@ -260,6 +261,7 @@ async fn run_benchmark() {
                     subsetting: None,
                     virtual_foreign_keys: Vec::new(),
                 },
+                override_patch: None,
             },
         )
         .await

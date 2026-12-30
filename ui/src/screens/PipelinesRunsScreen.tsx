@@ -2545,6 +2545,22 @@ const PipelineCard = memo(function PipelineCard({
                       <h3 className="font-mono text-sm font-bold text-slate-900 break-all sm:break-normal">
                         {pipe.name}
                       </h3>
+                      {pipe.parent_policy_update_available && (
+                        <span
+                          data-testid={`pipeline-parent-policy-update-${pipe.id}`}
+                          className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800"
+                        >
+                          Parent policy update available
+                        </span>
+                      )}
+                      {pipe.parent_pipeline_id && !pipe.parent_policy_update_available && (
+                        <span
+                          data-testid={`pipeline-linked-badge-${pipe.id}`}
+                          className="inline-flex items-center rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700"
+                        >
+                          Linked to parent
+                        </span>
+                      )}
                       {pipe.pending_freshness_discovery_job_id && (
                         <span
                           data-testid={`pipeline-checking-schema-${pipe.id}`}
@@ -5706,6 +5722,7 @@ function ClonePipelineModal({
   const [includeMetadataColumns, setIncludeMetadataColumns] = useState(() =>
     Boolean(source?.include_destination_metadata_columns),
   );
+  const [linkToParent, setLinkToParent] = useState(false);
   const { tagIds, setTagIds, removedDeletedTagCount, dismissRemovedDeletedTagNotice } =
     useReconciledPipelineTagIds({
       initialTagIds: (source?.tags ?? []).map((t) => t.id),
@@ -5825,6 +5842,7 @@ function ClonePipelineModal({
           destination_table_prefix: namingDraft.tablePrefix.trim() || null,
           include_destination_metadata_columns: includeMetadataColumns,
           tag_ids: tagIds,
+          link_to_parent: linkToParent,
         },
       },
       {
@@ -6018,6 +6036,24 @@ function ClonePipelineModal({
             )}
           </Select>
         </label>
+
+        <div className="sm:col-span-2 flex items-start gap-2 rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs text-slate-700">
+          <Checkbox
+            id="clone-pipeline-link-parent"
+            checked={linkToParent}
+            onChange={(e) => setLinkToParent(e.target.checked)}
+            className="mt-0.5"
+          />
+          <label htmlFor="clone-pipeline-link-parent" className="cursor-pointer">
+            <span className="block font-medium text-slate-800">
+              Link to parent pipeline ({source.name})
+            </span>
+            <span className="block text-[11px] text-slate-600">
+              Track lineage to this parent pipeline and surface alerts when its parent policy has a
+              newer approved version.
+            </span>
+          </label>
+        </div>
 
         <ReadOnlyTargetModeField targetMode={effectiveTargetMode} />
 

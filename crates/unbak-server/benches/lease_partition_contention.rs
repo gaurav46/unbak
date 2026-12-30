@@ -282,6 +282,7 @@ async fn setup_capped_and_uncapped_pipelines(
                 preset_id: None,
                 comment: None,
                 fk_override: false,
+                locked_for_children: false,
             }],
             rows: vec![],
         })
@@ -296,6 +297,7 @@ async fn setup_capped_and_uncapped_pipelines(
                     subsetting: None,
                     virtual_foreign_keys: Vec::new(),
                 },
+                override_patch: None,
             },
         )
         .await

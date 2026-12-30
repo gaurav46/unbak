@@ -1536,6 +1536,13 @@ function validateColumnRule(
     };
   }
 
+  if (raw.locked_for_children !== undefined && typeof raw.locked_for_children !== 'boolean') {
+    return {
+      ok: false,
+      error: `Invalid locked_for_children for ${tableKey}.${column}: expected a boolean.`,
+    };
+  }
+
   const paramsRes = validateTransformParams(raw.transform_params, `${tableKey}.${column}`);
   if (!paramsRes.ok) {
     return paramsRes;
@@ -1552,6 +1559,9 @@ function validateColumnRule(
     ...(normalizedComment !== undefined ? { comment: normalizedComment } : {}),
     ...(normalizedOutputName !== undefined ? { output_name: normalizedOutputName } : {}),
     ...(raw.fk_override !== undefined ? { fk_override: raw.fk_override } : {}),
+    ...(raw.locked_for_children !== undefined
+      ? { locked_for_children: raw.locked_for_children }
+      : {}),
   };
 
   return { ok: true, rule };

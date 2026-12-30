@@ -37,6 +37,7 @@ import {
   SlidersHorizontal,
   Trash,
   TriangleExclamationPoint,
+  Unlink,
   Upload,
   Users,
   X,
@@ -58,8 +59,10 @@ import {
   useConnections,
   useCreatePolicy,
   useCreatePolicyVersion,
+  useDetachPolicy,
   useKeys,
   usePolicies,
+  usePolicyInheritance,
   usePolicyPrivacySummary,
   usePolicyVersion,
   usePolicyVersionSummaries,
@@ -68,6 +71,7 @@ import {
   useSinks,
   useSnapshots,
   useSubmitPolicyVersion,
+  useSyncPolicyWithParent,
   useTransformPresets,
   useUpdatePolicy,
 } from '../api/hooks';
@@ -78,9 +82,11 @@ import type {
   ColumnFkInheritanceDto,
   JsonColumnSchema,
   Policy,
+  PolicyColumnOrigin,
   PolicyColumnRule,
   PolicyDefinition,
   PolicyEnvironment,
+  PolicyInheritanceConflict,
   PolicyRowRule,
   PolicySubsettingConfig,
   PolicyTableRule,
@@ -565,6 +571,32 @@ export function PolicyEditorScreen({
   );
   const activeVersion = activeVersionQuery.data?.version;
 
+  const [collapsedParentIds, setCollapsedParentIds] = useState<ReadonlySet<string>>(new Set());
+  const policyTree = useMemo(() => {
+    const byId = new Set(policies.map((p) => p.id));
+    const childrenByParent = new Map<string, Policy[]>();
+    const roots: Policy[] = [];
+    for (const p of policies) {
+      if (p.parent_policy_id && byId.has(p.parent_policy_id)) {
+        const list = childrenByParent.get(p.parent_policy_id) ?? [];
+        list.push(p);
+        childrenByParent.set(p.parent_policy_id, list);
+      } else {
+        roots.push(p);
+      }
+    }
+    return { roots, childrenByParent };
+  }, [policies]);
+
+  const toggleParentExpanded = useCallback((parentId: string) => {
+    setCollapsedParentIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(parentId)) next.delete(parentId);
+      else next.add(parentId);
+      return next;
+    });
+  }, []);
+
   const handleSelectPolicy = (nextPolicyId: string, options?: { clearScreenMessage?: boolean }) => {
     if (nextPolicyId === policy?.id) return;
     const apply = () => {
@@ -737,37 +769,107 @@ export function PolicyEditorScreen({
               </div>
             }
           >
-            <ul className="p-2 space-y-1">
-              {policies.map((p) => {
+            <ul className="p-2 space-y-1" data-testid="policy-hierarchy-list">
+              {policyTree.roots.map((p) => {
                 const archived = Boolean(p.archived_at);
                 const selected = policy?.id === p.id;
+                const children = policyTree.childrenByParent.get(p.id) ?? [];
+                const isExpanded = !collapsedParentIds.has(p.id);
                 return (
                   <li key={p.id}>
-                    <button
-                      type="button"
-                      aria-pressed={selected}
-                      onClick={() => handleSelectPolicy(p.id, { clearScreenMessage: true })}
-                      className={`w-full rounded-lg px-2.5 py-2 text-left text-sm transition-colors ${
-                        selected
-                          ? 'bg-indigo-50 text-indigo-950 ring-1 ring-indigo-200'
-                          : archived
-                            ? 'bg-slate-50/60 text-slate-600 opacity-75 hover:opacity-100 hover:bg-slate-100/70'
-                            : 'hover:bg-slate-50 text-slate-800'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-1.5">
-                        <span className="truncate font-medium">{p.name}</span>
-                        {archived && (
-                          <span className="shrink-0 rounded-full bg-slate-200/80 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
-                            Archived
-                          </span>
-                        )}
-                      </div>
-                      <div className="text-[11px] text-slate-500">
-                        {formatPolicyEnvironment(p.environment)} · {formatTargetMode(p.target_mode)}{' '}
-                        · v{p.latest_version}
-                      </div>
-                    </button>
+                    <div className="flex items-start gap-1">
+                      {children.length > 0 && (
+                        <button
+                          type="button"
+                          aria-expanded={isExpanded}
+                          aria-label={`${isExpanded ? 'Collapse' : 'Expand'} child policies of ${p.name}`}
+                          onClick={() => toggleParentExpanded(p.id)}
+                          className="mt-2 shrink-0 rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                        >
+                          {isExpanded ? (
+                            <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                          ) : (
+                            <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                          )}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        aria-pressed={selected}
+                        onClick={() => handleSelectPolicy(p.id, { clearScreenMessage: true })}
+                        className={`min-w-0 flex-1 rounded-lg px-2.5 py-2 text-left text-sm transition-colors ${
+                          selected
+                            ? 'bg-indigo-50 text-indigo-950 ring-1 ring-indigo-200'
+                            : archived
+                              ? 'bg-slate-50/60 text-slate-600 opacity-75 hover:opacity-100 hover:bg-slate-100/70'
+                              : 'hover:bg-slate-50 text-slate-800'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1.5">
+                          <span className="truncate font-medium">{p.name}</span>
+                          {archived && (
+                            <span className="shrink-0 rounded-full bg-slate-200/80 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
+                              Archived
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-slate-500">
+                          {formatPolicyEnvironment(p.environment)} ·{' '}
+                          {formatTargetMode(p.target_mode)} · v{p.latest_version}
+                        </div>
+                      </button>
+                    </div>
+                    {children.length > 0 && isExpanded && (
+                      <ul
+                        className="mt-1 ml-3.5 space-y-1 border-l border-slate-200 pl-2.5"
+                        aria-label={`Child policies of ${p.name}`}
+                      >
+                        {children.map((child) => {
+                          const childArchived = Boolean(child.archived_at);
+                          const childSelected = policy?.id === child.id;
+                          const hasParentUpdate = Boolean(child.parent_update_available);
+                          return (
+                            <li key={child.id}>
+                              <button
+                                type="button"
+                                aria-pressed={childSelected}
+                                onClick={() =>
+                                  handleSelectPolicy(child.id, { clearScreenMessage: true })
+                                }
+                                className={`w-full rounded-lg px-2.5 py-2 text-left text-sm transition-colors ${
+                                  childSelected
+                                    ? 'bg-indigo-50 text-indigo-950 ring-1 ring-indigo-200'
+                                    : childArchived
+                                      ? 'bg-slate-50/60 text-slate-600 opacity-75 hover:opacity-100 hover:bg-slate-100/70'
+                                      : 'hover:bg-slate-50 text-slate-800'
+                                }`}
+                              >
+                                <div className="flex items-center justify-between gap-1.5">
+                                  <span className="truncate font-medium">{child.name}</span>
+                                  {childArchived ? (
+                                    <span className="shrink-0 rounded-full bg-slate-200/80 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
+                                      Archived
+                                    </span>
+                                  ) : hasParentUpdate ? (
+                                    <span className="shrink-0 rounded-full border border-amber-300 bg-amber-50 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
+                                      Parent v{child.parent_latest_approved_version} available
+                                    </span>
+                                  ) : (
+                                    <span className="shrink-0 rounded-full border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-800">
+                                      Synced
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-[11px] text-slate-500">
+                                  {formatPolicyEnvironment(child.environment)} ·{' '}
+                                  {formatTargetMode(child.target_mode)} · v{child.latest_version}
+                                </div>
+                              </button>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    )}
                   </li>
                 );
               })}
@@ -1822,6 +1924,12 @@ function PolicyVersionEditor({
   const clonePolicy = useClonePolicy();
   const archivePolicy = useArchivePolicy();
   const restorePolicy = useRestorePolicy();
+  const isLinkedChild = Boolean(policy.parent_policy_id);
+  const policyInheritanceQuery = usePolicyInheritance(policy.id, isLinkedChild);
+  const syncWithParent = useSyncPolicyWithParent();
+  const detachPolicy = useDetachPolicy();
+  const [syncConflicts, setSyncConflicts] = useState<PolicyInheritanceConflict[]>([]);
+  const [cloneLinkAsChild, setCloneLinkAsChild] = useState(false);
   const sinks = useSinks().data ?? [];
 
   const conflictDiffId = useId();
@@ -2848,6 +2956,156 @@ function PolicyVersionEditor({
     [updateDraftState, setMessage],
   );
 
+  const effectivePolicyOriginsByColumn = useMemo(() => {
+    const map = new Map<string, PolicyColumnOrigin>();
+    if (!isLinkedChild) return map;
+
+    const liveColByKey = new Map<string, PolicyColumnRule>();
+    for (const t of displayedDefinition.tables) {
+      const tKey = tableKey(t);
+      for (const c of t.columns) {
+        liveColByKey.set(fkColumnKey(tKey, c.column), c);
+      }
+    }
+
+    const columnMatchesParent = (
+      col: PolicyColumnRule | undefined,
+      parent: PolicyColumnRule | null | undefined,
+    ): boolean => {
+      if (!col && !parent) return true;
+      if (!col || !parent) return false;
+      return (
+        col.action === parent.action &&
+        (col.key_name ?? null) === (parent.key_name ?? null) &&
+        (col.preset_id ?? null) === (parent.preset_id ?? null) &&
+        (col.output_name ?? null) === (parent.output_name ?? null) &&
+        (col.comment ?? null) === (parent.comment ?? null) &&
+        (col.classification ?? null) === (parent.classification ?? null) &&
+        JSON.stringify(col.transform_params ?? null) ===
+          JSON.stringify(parent.transform_params ?? null)
+      );
+    };
+
+    for (const item of policyInheritanceQuery.data?.column_origins ?? []) {
+      const tKey = tableKey({ schema_name: item.schema_name, table_name: item.table_name });
+      const key = fkColumnKey(tKey, item.column);
+      if (!dirty || item.origin === 'locked_by_parent') {
+        map.set(key, item);
+        continue;
+      }
+      const liveCol = liveColByKey.get(key);
+      if (item.parent_rule) {
+        if (!columnMatchesParent(liveCol, item.parent_rule)) {
+          map.set(key, { ...item, origin: 'overridden' });
+        } else if (item.origin === 'overridden') {
+          map.set(key, {
+            ...item,
+            origin: item.introduced_in_parent_version ? 'inherited_new' : 'inherited',
+          });
+        } else {
+          map.set(key, item);
+        }
+      } else {
+        map.set(key, { ...item, origin: 'child_only' });
+      }
+    }
+
+    if (dirty) {
+      for (const t of displayedDefinition.tables) {
+        const tKey = tableKey(t);
+        for (const c of t.columns) {
+          const key = fkColumnKey(tKey, c.column);
+          if (!map.has(key)) {
+            map.set(key, {
+              schema_name: t.schema_name,
+              table_name: t.table_name,
+              column: c.column,
+              origin: 'child_only',
+              parent_rule: null,
+              introduced_in_parent_version: null,
+            });
+          }
+        }
+      }
+    }
+
+    return map;
+  }, [
+    isLinkedChild,
+    dirty,
+    policyInheritanceQuery.data?.column_origins,
+    displayedDefinition.tables,
+  ]);
+
+  const liveOverrideCount = useMemo(() => {
+    let count = 0;
+    for (const origin of effectivePolicyOriginsByColumn.values()) {
+      if (origin.origin === 'overridden' || origin.origin === 'child_only') {
+        count += 1;
+      }
+    }
+    return count;
+  }, [effectivePolicyOriginsByColumn]);
+
+  const handleRevertPolicyInheritance = useCallback(
+    (targetTableKey: string, columnName: string) => {
+      const origin = effectivePolicyOriginsByColumn.get(fkColumnKey(targetTableKey, columnName));
+      if (!origin?.parent_rule) return;
+      const parentRule = structuredClone(origin.parent_rule);
+      setPendingUndo(null);
+      updateDraftState((current) => ({
+        ...current,
+        tables: current.tables.map((t) => {
+          if (tableKey(t) !== targetTableKey) return t;
+          const exists = t.columns.some((c) => c.column === columnName);
+          return {
+            ...t,
+            columns: exists
+              ? t.columns.map((c) => (c.column === columnName ? { ...parentRule } : c))
+              : [...t.columns, { ...parentRule }],
+          };
+        }),
+      }));
+      setMessage({
+        tone: 'ok',
+        text: `Reverted ${targetTableKey}.${columnName} to inherited parent rule.`,
+      });
+    },
+    [effectivePolicyOriginsByColumn, updateDraftState, setMessage],
+  );
+
+  const handleSyncWithParent = useCallback(async () => {
+    if (syncWithParent.isPending || !isLinkedChild) return;
+    setMessage(null);
+    setSyncConflicts([]);
+    try {
+      const result = await syncWithParent.mutateAsync({ policyId: policy.id });
+      setSelectedVersionNumber(null);
+      setSyncConflicts(result.conflicts);
+      setMessage({
+        tone: 'ok',
+        text: `Synced with parent v${result.to_parent_version} as draft v${result.version.version} (${result.added_parent_rules} added, ${result.updated_parent_rules} updated, ${result.kept_overrides} local ${result.kept_overrides === 1 ? 'override' : 'overrides'} kept).`,
+      });
+    } catch (err) {
+      setMessage({ tone: 'error', text: errorMessage(err) });
+    }
+  }, [syncWithParent, isLinkedChild, policy.id, setMessage]);
+
+  const handleDetachPolicy = useCallback(async () => {
+    if (detachPolicy.isPending || !isLinkedChild) return;
+    setMessage(null);
+    setSyncConflicts([]);
+    try {
+      const detached = await detachPolicy.mutateAsync(policy.id);
+      setMessage({
+        tone: 'ok',
+        text: `Detached "${detached.name}" from its parent policy. All current rules are now standalone.`,
+      });
+    } catch (err) {
+      setMessage({ tone: 'error', text: errorMessage(err) });
+    }
+  }, [detachPolicy, isLinkedChild, policy.id, setMessage]);
+
   const updateBulkColumns = (
     mutator: (tables: PolicyTableRule[]) => PolicyTableRule[],
     undoMessage: string | null,
@@ -3789,7 +4047,9 @@ function PolicyVersionEditor({
         }
 
         const canCopyRules = cloneSavedSourceVersion !== null || policy.latest_version > 0;
-        const shouldCopyRules = canCopyRules && cloneCopyRules;
+        const linkAsChild =
+          cloneLinkAsChild && !policy.parent_policy_id && policy.latest_approved_version !== null;
+        const shouldCopyRules = linkAsChild || (canCopyRules && cloneCopyRules);
         const cloned = await clonePolicy.mutateAsync({
           sourcePolicyId: policy.id,
           body: {
@@ -3798,16 +4058,20 @@ function PolicyVersionEditor({
             environment: cloneEnvironment,
             sink_id: cloneSinkId || undefined,
             copy_rules: shouldCopyRules,
-            ...(shouldCopyRules && cloneSavedSourceVersion !== null
+            inheritance_mode: linkAsChild ? 'linked_child' : 'detached',
+            ...(shouldCopyRules && !linkAsChild && cloneSavedSourceVersion !== null
               ? { source_version: cloneSavedSourceVersion }
               : {}),
           },
         });
         setCloneSavedSourceVersion(null);
+        setCloneLinkAsChild(false);
         setActivePanel('none');
         onScreenMessage?.({
           tone: 'ok',
-          text: `Cloned policy "${cloned.name}"${cloned.latest_version > 0 ? ' with draft v1 rules' : ''}.`,
+          text: linkAsChild
+            ? `Created linked child policy "${cloned.name}" inheriting from "${policy.name}" v${cloned.inherited_parent_version ?? policy.latest_approved_version}.`
+            : `Cloned policy "${cloned.name}"${cloned.latest_version > 0 ? ' with draft v1 rules' : ''}.`,
         });
         armCloneFocusRestore();
         onSelectPolicy?.(cloned.id);
@@ -3986,6 +4250,18 @@ function PolicyVersionEditor({
                   <Copy className="h-3 w-3" aria-hidden="true" />
                   Clone
                 </button>
+                {isLinkedChild && (
+                  <ActionButton
+                    tone="outlined"
+                    size="sm"
+                    pending={detachPolicy.isPending}
+                    pendingLabel="Detaching…"
+                    onClick={() => void handleDetachPolicy()}
+                    icon={<Unlink className="h-3 w-3" aria-hidden="true" />}
+                  >
+                    Detach from parent
+                  </ActionButton>
+                )}
                 <button
                   type="button"
                   {...archiveDisclosure.triggerProps}
@@ -4047,6 +4323,120 @@ function PolicyVersionEditor({
           Table allow-list (deny-by-default): only the tables and columns listed in a version are
           read. The server validates every version when it is saved.
         </p>
+        {isLinkedChild && policyInheritanceQuery.data && (
+          <div
+            data-testid="policy-inheritance-banner"
+            className={`flex flex-wrap items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-xs ${
+              policyInheritanceQuery.data.parent_update_available
+                ? 'border-amber-300 bg-amber-50/90 text-amber-950'
+                : 'border-slate-200 bg-slate-50/80 text-slate-700'
+            }`}
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              {policyInheritanceQuery.data.parent_update_available ? (
+                <TriangleExclamationPoint
+                  className="h-4 w-4 shrink-0 text-amber-700"
+                  aria-hidden="true"
+                />
+              ) : (
+                <LinkHorizontal className="h-4 w-4 shrink-0 text-indigo-600" aria-hidden="true" />
+              )}
+              <span>
+                Inherits from{' '}
+                <strong className="font-semibold">
+                  {policyInheritanceQuery.data.parent_policy_name ?? 'parent policy'}
+                </strong>{' '}
+                {policyInheritanceQuery.data.parent_update_available &&
+                policyInheritanceQuery.data.parent_latest_approved_version !== null ? (
+                  <>
+                    (v{policyInheritanceQuery.data.inherited_parent_version ?? 0} &rarr; v
+                    {policyInheritanceQuery.data.parent_latest_approved_version} available)
+                    {policyInheritanceQuery.data.pending_new_parent_rules > 0 && (
+                      <>
+                        {' '}
+                        &middot; {policyInheritanceQuery.data.pending_new_parent_rules} new parent{' '}
+                        {policyInheritanceQuery.data.pending_new_parent_rules === 1
+                          ? 'rule'
+                          : 'rules'}
+                      </>
+                    )}
+                    {policyInheritanceQuery.data.pending_updated_parent_rules > 0 && (
+                      <>
+                        {' '}
+                        &middot; {policyInheritanceQuery.data.pending_updated_parent_rules} updated
+                        parent{' '}
+                        {policyInheritanceQuery.data.pending_updated_parent_rules === 1
+                          ? 'rule'
+                          : 'rules'}
+                      </>
+                    )}{' '}
+                    &middot; {liveOverrideCount} local{' '}
+                    {liveOverrideCount === 1 ? 'override' : 'overrides'} kept
+                  </>
+                ) : (
+                  <>
+                    v{policyInheritanceQuery.data.inherited_parent_version ?? 0} &middot; Synced
+                    &middot; {liveOverrideCount} local{' '}
+                    {liveOverrideCount === 1 ? 'override' : 'overrides'}
+                  </>
+                )}
+              </span>
+            </div>
+            {policyInheritanceQuery.data.parent_update_available &&
+              policyInheritanceQuery.data.parent_latest_approved_version !== null &&
+              canAuthor &&
+              !isArchived && (
+                <ActionButton
+                  size="sm"
+                  disabled={dirty || isViewingHistory}
+                  disabledReason={
+                    dirty
+                      ? 'Save or discard your local draft before syncing with the parent policy.'
+                      : isViewingHistory
+                        ? 'Return to the latest version before syncing with the parent policy.'
+                        : undefined
+                  }
+                  pending={syncWithParent.isPending}
+                  pendingLabel="Syncing…"
+                  onClick={() => void handleSyncWithParent()}
+                >
+                  Sync with parent v{policyInheritanceQuery.data.parent_latest_approved_version}
+                </ActionButton>
+              )}
+          </div>
+        )}
+        {syncConflicts.length > 0 && (
+          <div
+            role="alert"
+            data-testid="policy-inheritance-sync-conflicts"
+            className="rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950 space-y-1.5"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold">
+                Parent sync adjusted {syncConflicts.length}{' '}
+                {syncConflicts.length === 1 ? 'rule' : 'rules'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setSyncConflicts([])}
+                className="text-[11px] font-medium text-amber-900 underline hover:text-amber-950"
+              >
+                Dismiss
+              </button>
+            </div>
+            <ul className="list-disc pl-4 space-y-0.5 text-[11px]">
+              {syncConflicts.map((c, idx) => (
+                <li key={`${c.schema_name}.${c.table_name}.${c.column ?? ''}-${idx}`}>
+                  <span className="font-mono">
+                    {c.schema_name}.{c.table_name}
+                    {c.column ? `.${c.column}` : ''}
+                  </span>
+                  : {c.message}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
         {hasApprover === false && !isArchived && (
           <NoApproverCallout
             context="policy-editor"
@@ -4476,20 +4866,43 @@ function PolicyVersionEditor({
                       const cloneSourceVersion =
                         cloneSavedSourceVersion ??
                         (policy.latest_version > 0 ? policy.latest_version : null);
-                      return cloneSourceVersion !== null ? (
-                        <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-700">
-                          <Checkbox
-                            checked={cloneCopyRules}
-                            onChange={(e) => setCloneCopyRules(e.target.checked)}
-                          />
-                          <span>
-                            Copy v{cloneSourceVersion} allow-list and column rules as draft v1
-                          </span>
-                        </label>
-                      ) : (
-                        <span className="text-xs text-slate-500">
-                          Source policy has no versions yet; clone will start at v0.
-                        </span>
+                      const canLinkAsChild =
+                        !policy.parent_policy_id && policy.latest_approved_version !== null;
+                      return (
+                        <div className="flex flex-col gap-1.5">
+                          {canLinkAsChild && (
+                            <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-800">
+                              <Checkbox
+                                checked={cloneLinkAsChild}
+                                onChange={(e) => {
+                                  const checked = e.target.checked;
+                                  setCloneLinkAsChild(checked);
+                                  if (checked) setCloneCopyRules(true);
+                                }}
+                              />
+                              <span>
+                                Inherit rules from parent (linked child policy from approved v
+                                {policy.latest_approved_version})
+                              </span>
+                            </label>
+                          )}
+                          {cloneSourceVersion !== null ? (
+                            <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-700">
+                              <Checkbox
+                                checked={cloneLinkAsChild || cloneCopyRules}
+                                disabled={cloneLinkAsChild}
+                                onChange={(e) => setCloneCopyRules(e.target.checked)}
+                              />
+                              <span>
+                                Copy v{cloneSourceVersion} allow-list and column rules as draft v1
+                              </span>
+                            </label>
+                          ) : (
+                            <span className="text-xs text-slate-500">
+                              Source policy has no versions yet; clone will start at v0.
+                            </span>
+                          )}
+                        </div>
                       );
                     })()}
                   <div className="flex items-center gap-2">
@@ -5219,6 +5632,9 @@ function PolicyVersionEditor({
               onOpenVirtualFks={openVirtualFksModal}
               onOverrideFkInheritance={handleOverrideFkInheritance}
               onRevertFkInheritance={handleRevertFkInheritance}
+              isLinkedChild={isLinkedChild}
+              policyInheritanceByColumn={isLinkedChild ? effectivePolicyOriginsByColumn : undefined}
+              onRevertPolicyInheritance={isLinkedChild ? handleRevertPolicyInheritance : undefined}
               onPreviewColumn={handlePreviewColumnForTable}
               onConfigureColumn={handleConfigureColumnForTable}
               onSelectTable={handleSelectTable}
@@ -5256,6 +5672,9 @@ function PolicyVersionEditor({
               onOpenVirtualFks={openVirtualFksModal}
               onOverrideFkInheritance={handleOverrideFkInheritance}
               onRevertFkInheritance={handleRevertFkInheritance}
+              isLinkedChild={isLinkedChild}
+              policyInheritanceByColumn={isLinkedChild ? effectivePolicyOriginsByColumn : undefined}
+              onRevertPolicyInheritance={isLinkedChild ? handleRevertPolicyInheritance : undefined}
               activeParamColumn={activeParamColumn?.column ?? null}
               activeOverrideTarget={
                 overrideTarget && overrideTarget.tableKey === activeKey
@@ -5679,6 +6098,9 @@ interface TableRuleEditorProps {
     inheritance: ColumnFkInheritanceDto,
   ) => void;
   onRevertFkInheritance?: (tableKey: string, columnName: string) => void;
+  isLinkedChild?: boolean;
+  policyInheritanceByColumn?: ReadonlyMap<string, PolicyColumnOrigin>;
+  onRevertPolicyInheritance?: (tableKey: string, columnName: string) => void;
   activeParamColumn: string | null;
   activeOverrideTarget?: { rowRuleIndex: number; column: string } | null;
   transformPresets: readonly TransformPresetRecord[];
@@ -6178,6 +6600,9 @@ function TableRuleEditor({
   onOpenVirtualFks,
   onOverrideFkInheritance,
   onRevertFkInheritance,
+  isLinkedChild = false,
+  policyInheritanceByColumn,
+  onRevertPolicyInheritance,
   activeParamColumn,
   activeOverrideTarget = null,
   transformPresets,
@@ -6204,6 +6629,7 @@ function TableRuleEditor({
   const [allowStateFilter, setAllowStateFilter] = useState<AllowStateFilter>('all');
   const [actionFilter, setActionFilter] = useState<ActionFilterValue>('');
   const [hasCommentOnly, setHasCommentOnly] = useState(false);
+  const [overridesOnly, setOverridesOnly] = useState(false);
 
   const [selectedColumns, setSelectedColumns] = useState<Set<string>>(() => new Set());
 
@@ -6266,8 +6692,20 @@ function TableRuleEditor({
     return summarizeFkInheritance(scoped, virtualFkCount);
   }, [fkInheritanceByColumn, rows, currentTableRef, virtualFkCount]);
 
+  const tableOverrideCount = useMemo(() => {
+    if (!isLinkedChild || !policyInheritanceByColumn) return 0;
+    let count = 0;
+    for (const row of rows) {
+      const origin = policyInheritanceByColumn.get(fkColumnKey(currentTableRef, row.name))?.origin;
+      if (origin === 'overridden' || origin === 'child_only') {
+        count += 1;
+      }
+    }
+    return count;
+  }, [isLinkedChild, policyInheritanceByColumn, rows, currentTableRef]);
+
   const visible = useMemo(() => {
-    const base = filterColumnRows(
+    let base = filterColumnRows(
       rows,
       filter,
       classificationFilter,
@@ -6280,11 +6718,21 @@ function TableRuleEditor({
       false,
       hasCommentOnly,
     );
-    if (showInheritedFks || !fkInheritanceByColumn) return base;
-    return base.filter(
-      (row) =>
-        fkInheritanceByColumn.get(fkColumnKey(currentTableRef, row.name))?.status !== 'inherited',
-    );
+    if (!showInheritedFks && fkInheritanceByColumn) {
+      base = base.filter(
+        (row) =>
+          fkInheritanceByColumn.get(fkColumnKey(currentTableRef, row.name))?.status !== 'inherited',
+      );
+    }
+    if (isLinkedChild && overridesOnly && policyInheritanceByColumn) {
+      base = base.filter((row) => {
+        const origin = policyInheritanceByColumn.get(
+          fkColumnKey(currentTableRef, row.name),
+        )?.origin;
+        return origin === 'overridden' || origin === 'child_only';
+      });
+    }
+    return base;
   }, [
     rows,
     filter,
@@ -6297,6 +6745,9 @@ function TableRuleEditor({
     showInheritedFks,
     fkInheritanceByColumn,
     currentTableRef,
+    isLinkedChild,
+    overridesOnly,
+    policyInheritanceByColumn,
   ]);
 
   const visibleNameSet = useMemo(() => new Set(visible.map((r) => r.name)), [visible]);
@@ -6335,7 +6786,8 @@ function TableRuleEditor({
     classificationFilter !== '' ||
     allowStateFilter !== 'all' ||
     actionFilter !== '' ||
-    hasCommentOnly;
+    hasCommentOnly ||
+    overridesOnly;
 
   const pruneSelectionToVisible = (nextVisible: ReadonlySet<string>) => {
     setSelectedColumns((prev) => {
@@ -6403,6 +6855,7 @@ function TableRuleEditor({
     setAllowStateFilter('all');
     setActionFilter('');
     setHasCommentOnly(false);
+    setOverridesOnly(false);
   };
 
   const toggleSelectColumn = (name: string) => {
@@ -6967,6 +7420,23 @@ function TableRuleEditor({
                     setActionFilter(next);
                     pruneSelectionForFilters(filter, classificationFilter, allowStateFilter, next);
                   }}
+                  afterSelectsControls={
+                    isLinkedChild ? (
+                      <button
+                        type="button"
+                        aria-pressed={overridesOnly}
+                        data-testid="overrides-only-toggle"
+                        onClick={() => setOverridesOnly((v) => !v)}
+                        className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+                          overridesOnly
+                            ? 'border-indigo-600 bg-indigo-50 text-indigo-700 font-semibold'
+                            : 'border-outline bg-white text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        Overrides only ({tableOverrideCount})
+                      </button>
+                    ) : undefined
+                  }
                   hasCommentOnly={hasCommentOnly}
                   onChangeHasCommentOnly={(next) => {
                     setHasCommentOnly(next);
@@ -7057,6 +7527,7 @@ function TableRuleEditor({
                       columnSimilarityKey(currentTableKey, name),
                     ),
                     fkInheritance: fkInheritanceByColumn?.get(fkKey),
+                    policyInheritance: policyInheritanceByColumn?.get(fkKey),
                     keyRole: keyRoleByColumn?.get(fkKey),
                     outputNameConflict: outputNameConflictByColumn.get(name),
                   };
@@ -7069,6 +7540,8 @@ function TableRuleEditor({
                 environment={environment}
                 canPreview={canPreview}
                 presetsById={presetsById}
+                showRuleSourceColumn={isLinkedChild}
+                showLockForChildrenToggle={!isLinkedChild}
                 onToggleSelectRow={toggleSelectColumn}
                 onSetColumn={(_tableKey, name, next) => setColumn(name, next)}
                 onPatchColumn={(_tableKey, name, patch) => patchColumn(name, patch)}
@@ -7085,6 +7558,7 @@ function TableRuleEditor({
                 onFilterSimilarColumns={onFilterSimilarColumns}
                 onOverrideFkInheritance={onOverrideFkInheritance}
                 onRevertFkInheritance={onRevertFkInheritance}
+                onRevertPolicyInheritance={onRevertPolicyInheritance}
                 announceFkStatus={false}
               />
             </section>
@@ -7370,6 +7844,9 @@ interface AllColumnsRuleEditorProps {
     inheritance: ColumnFkInheritanceDto,
   ) => void;
   onRevertFkInheritance?: (tableKey: string, columnName: string) => void;
+  isLinkedChild?: boolean;
+  policyInheritanceByColumn?: ReadonlyMap<string, PolicyColumnOrigin>;
+  onRevertPolicyInheritance?: (tableKey: string, columnName: string) => void;
   onPreviewColumn?: (
     targetTableKey: string,
     column: string,
@@ -7496,6 +7973,9 @@ function AllColumnsRuleEditor({
   onOpenVirtualFks,
   onOverrideFkInheritance,
   onRevertFkInheritance,
+  isLinkedChild = false,
+  policyInheritanceByColumn,
+  onRevertPolicyInheritance,
   onPreviewColumn,
   onConfigureColumn,
   onSelectTable,
@@ -7528,6 +8008,7 @@ function AllColumnsRuleEditor({
   const [includedTablesOnly, setIncludedTablesOnly] = useState(false);
   const [hidePreservedTables, setHidePreservedTables] = useState(false);
   const [hasCommentOnly, setHasCommentOnly] = useState(false);
+  const [overridesOnly, setOverridesOnly] = useState(false);
   const [lastAppliedPivotVersion, setLastAppliedPivotVersion] = useState(similarityPivotVersion);
 
   const [selectedRowKeys, setSelectedRowKeys] = useState<Set<string>>(() => new Set());
@@ -7542,6 +8023,7 @@ function AllColumnsRuleEditor({
     setIncludedTablesOnly(false);
     setHidePreservedTables(false);
     setHasCommentOnly(false);
+    setOverridesOnly(false);
     setSelectedRowKeys(new Set());
   }
 
@@ -7588,8 +8070,20 @@ function AllColumnsRuleEditor({
     [fkInheritanceByColumn, virtualFkCount],
   );
 
+  const allOverrideCount = useMemo(() => {
+    if (!isLinkedChild || !policyInheritanceByColumn) return 0;
+    let count = 0;
+    for (const row of rows) {
+      const origin = policyInheritanceByColumn.get(fkColumnKey(row.tableKey, row.name))?.origin;
+      if (origin === 'overridden' || origin === 'child_only') {
+        count += 1;
+      }
+    }
+    return count;
+  }, [isLinkedChild, policyInheritanceByColumn, rows]);
+
   const visible = useMemo(() => {
-    const base = filterColumnRows(
+    let base = filterColumnRows(
       rows,
       filter,
       classificationFilter,
@@ -7603,11 +8097,19 @@ function AllColumnsRuleEditor({
       hasCommentOnly,
       similarityMemberKeys,
     );
-    if (showInheritedFks || !fkInheritanceByColumn) return base;
-    return base.filter(
-      (row) =>
-        fkInheritanceByColumn.get(fkColumnKey(row.tableKey, row.name))?.status !== 'inherited',
-    );
+    if (!showInheritedFks && fkInheritanceByColumn) {
+      base = base.filter(
+        (row) =>
+          fkInheritanceByColumn.get(fkColumnKey(row.tableKey, row.name))?.status !== 'inherited',
+      );
+    }
+    if (isLinkedChild && overridesOnly && policyInheritanceByColumn) {
+      base = base.filter((row) => {
+        const origin = policyInheritanceByColumn.get(fkColumnKey(row.tableKey, row.name))?.origin;
+        return origin === 'overridden' || origin === 'child_only';
+      });
+    }
+    return base;
   }, [
     rows,
     filter,
@@ -7623,6 +8125,9 @@ function AllColumnsRuleEditor({
     similarityMemberKeys,
     showInheritedFks,
     fkInheritanceByColumn,
+    isLinkedChild,
+    overridesOnly,
+    policyInheritanceByColumn,
   ]);
 
   const visibleRowKeySet = useMemo(() => new Set(visible.map((r) => r.rowKey)), [visible]);
@@ -7684,6 +8189,7 @@ function AllColumnsRuleEditor({
     includedTablesOnly ||
     hidePreservedTables ||
     hasCommentOnly ||
+    overridesOnly ||
     activeSimilarityFilter !== null;
 
   const pruneSelectionToVisible = (nextVisible: ReadonlySet<string>) => {
@@ -7765,6 +8271,7 @@ function AllColumnsRuleEditor({
     setIncludedTablesOnly(false);
     setHidePreservedTables(false);
     setHasCommentOnly(false);
+    setOverridesOnly(false);
     onClearSimilarityFilter?.();
   };
 
@@ -8263,6 +8770,21 @@ function AllColumnsRuleEditor({
                 />
                 Hide preserved tables
               </label>
+              {isLinkedChild && (
+                <button
+                  type="button"
+                  aria-pressed={overridesOnly}
+                  data-testid="overrides-only-toggle"
+                  onClick={() => setOverridesOnly((v) => !v)}
+                  className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+                    overridesOnly
+                      ? 'border-indigo-600 bg-indigo-50 text-indigo-700 font-semibold'
+                      : 'border-outline bg-white text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  Overrides only ({allOverrideCount})
+                </button>
+              )}
               {activeSimilarityFilter && (
                 <span className="relative inline-flex">
                   <span
@@ -8449,6 +8971,7 @@ function AllColumnsRuleEditor({
             isConfiguring: paramTarget?.tableKey === tKey && paramTarget?.column === name,
             similarity: similarityByColumnKey?.get(columnSimilarityKey(tKey, name)),
             fkInheritance: fkInheritanceByColumn?.get(fkKey),
+            policyInheritance: policyInheritanceByColumn?.get(fkKey),
             keyRole: keyRoleByColumn?.get(fkKey),
             outputNameConflict: outputNameConflictByRowKey.get(rowKey),
             allowDisabledTitle: !tableIncluded
@@ -8465,6 +8988,8 @@ function AllColumnsRuleEditor({
         environment={environment}
         canPreview={canPreview}
         presetsById={presetsById}
+        showRuleSourceColumn={isLinkedChild}
+        showLockForChildrenToggle={!isLinkedChild}
         tableColumn={{ onSelectTable }}
         keyNameColumn={{ canReadKeys, tokenizationKeys, keysQueryStatus }}
         onToggleSelectRow={toggleSelectRow}
@@ -8475,6 +9000,7 @@ function AllColumnsRuleEditor({
         onFilterSimilarColumns={onFilterSimilarColumns}
         onOverrideFkInheritance={onOverrideFkInheritance}
         onRevertFkInheritance={onRevertFkInheritance}
+        onRevertPolicyInheritance={onRevertPolicyInheritance}
         announceFkStatus={false}
       />
     </section>

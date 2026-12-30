@@ -102,7 +102,13 @@ import type {
   PipelineTimelineResponse,
   PipelineUsageRollup,
   PlannedReadMode,
+  Policy,
+  PolicyColumnOrigin,
   PolicyColumnRule,
+  PolicyInheritanceConflict,
+  PolicyInheritanceStatusResponse,
+  SyncPolicyWithParentRequest,
+  SyncPolicyWithParentResponse,
   TableMode,
   TableSyncStatus,
   PolicyDefinition,
@@ -2229,6 +2235,178 @@ function findVersion(policyId: string, v: number) {
   const pv = state.policyVersions.find((x) => x.policy_id === policyId && x.version === v);
   if (!pv) throw notFound('policy version', `${policyId}@v${v}`);
   return pv;
+}
+
+function latestApprovedVersionOf(policyId: string): number | null {
+  const approvedVersions = state.policyVersions
+    .filter((v) => v.policy_id === policyId && v.state === 'approved')
+    .map((v) => v.version);
+  return approvedVersions.length > 0 ? Math.max(...approvedVersions) : null;
+}
+
+function mockColumnRulesEqual(a: PolicyColumnRule, b: PolicyColumnRule): boolean {
+  return (
+    a.action === b.action &&
+    (a.key_name ?? null) === (b.key_name ?? null) &&
+    (a.preset_id ?? null) === (b.preset_id ?? null) &&
+    (a.output_name ?? null) === (b.output_name ?? null) &&
+    (a.comment ?? null) === (b.comment ?? null) &&
+    (a.classification ?? null) === (b.classification ?? null) &&
+    JSON.stringify(a.transform_params ?? null) === JSON.stringify(b.transform_params ?? null)
+  );
+}
+
+function computeMockPolicyInheritance(policy: Policy): PolicyInheritanceStatusResponse {
+  if (!policy.parent_policy_id) {
+    return {
+      policy_id: policy.id,
+      parent_policy_id: null,
+      parent_policy_name: null,
+      inherited_parent_version: null,
+      parent_latest_approved_version: null,
+      parent_update_available: false,
+      pending_new_parent_rules: 0,
+      pending_updated_parent_rules: 0,
+      local_override_count: 0,
+      parent_definition: null,
+      column_origins: [],
+    };
+  }
+  const parent = state.policies.find((p) => p.id === policy.parent_policy_id) ?? null;
+  const parentLatestApproved = parent ? latestApprovedVersionOf(parent.id) : null;
+  const inheritedVer = policy.inherited_parent_version ?? null;
+  const parentUpdateAvailable =
+    parentLatestApproved !== null && inheritedVer !== null && parentLatestApproved > inheritedVer;
+
+  const baseParentDef =
+    parent && inheritedVer !== null
+      ? (state.policyVersions.find((v) => v.policy_id === parent.id && v.version === inheritedVer)
+          ?.definition ?? null)
+      : null;
+  const latestParentDef =
+    parent && parentLatestApproved !== null
+      ? (state.policyVersions.find(
+          (v) => v.policy_id === parent.id && v.version === parentLatestApproved,
+        )?.definition ?? null)
+      : null;
+  const childDef =
+    policy.latest_version > 0
+      ? (state.policyVersions.find(
+          (v) => v.policy_id === policy.id && v.version === policy.latest_version,
+        )?.definition ?? null)
+      : null;
+
+  const colKey = (s: string, t: string, c: string) => `${s}.${t}.${c}`;
+  const baseParentCols = new Map<string, PolicyColumnRule>();
+  for (const t of baseParentDef?.tables ?? []) {
+    for (const c of t.columns) {
+      baseParentCols.set(colKey(t.schema_name, t.table_name, c.column), c);
+    }
+  }
+
+  let pendingNewParentRules = 0;
+  let pendingUpdatedParentRules = 0;
+  if (parentUpdateAvailable && latestParentDef) {
+    for (const t of latestParentDef.tables) {
+      for (const c of t.columns) {
+        const k = colKey(t.schema_name, t.table_name, c.column);
+        const baseCol = baseParentCols.get(k);
+        if (!baseCol) {
+          pendingNewParentRules += 1;
+        } else if (!mockColumnRulesEqual(baseCol, c)) {
+          pendingUpdatedParentRules += 1;
+        }
+      }
+    }
+  }
+
+  const columnOrigins: PolicyColumnOrigin[] = [];
+  let localOverrideCount = 0;
+  for (const t of childDef?.tables ?? []) {
+    for (const c of t.columns) {
+      const k = colKey(t.schema_name, t.table_name, c.column);
+      const baseCol = baseParentCols.get(k) ?? null;
+      let origin: PolicyColumnOrigin['origin'];
+      if (!baseCol) {
+        origin = 'child_only';
+        localOverrideCount += 1;
+      } else if (baseCol.locked_for_children) {
+        origin = 'locked_by_parent';
+      } else if (!mockColumnRulesEqual(baseCol, c)) {
+        origin = 'overridden';
+        localOverrideCount += 1;
+      } else {
+        origin = 'inherited';
+      }
+      columnOrigins.push({
+        schema_name: t.schema_name,
+        table_name: t.table_name,
+        column: c.column,
+        origin,
+        parent_rule: baseCol,
+        introduced_in_parent_version: null,
+      });
+    }
+  }
+
+  return {
+    policy_id: policy.id,
+    parent_policy_id: policy.parent_policy_id,
+    parent_policy_name: parent?.name ?? null,
+    inherited_parent_version: inheritedVer,
+    parent_latest_approved_version: parentLatestApproved,
+    parent_update_available: parentUpdateAvailable,
+    pending_new_parent_rules: pendingNewParentRules,
+    pending_updated_parent_rules: pendingUpdatedParentRules,
+    local_override_count: localOverrideCount,
+    parent_definition: baseParentDef,
+    column_origins: columnOrigins,
+  };
+}
+
+function decorateMockPolicy(policy: Policy): Policy {
+  const latestApproved = latestApprovedVersionOf(policy.id);
+  if (!policy.parent_policy_id) {
+    return {
+      ...policy,
+      latest_approved_version: latestApproved,
+      parent_policy_id: null,
+      parent_policy_name: null,
+      inherited_parent_version: null,
+      parent_latest_approved_version: null,
+      parent_update_available: false,
+    };
+  }
+  const status = computeMockPolicyInheritance(policy);
+  return {
+    ...policy,
+    latest_approved_version: latestApproved,
+    parent_policy_id: status.parent_policy_id,
+    parent_policy_name: status.parent_policy_name,
+    inherited_parent_version: status.inherited_parent_version,
+    parent_latest_approved_version: status.parent_latest_approved_version,
+    parent_update_available: status.parent_update_available,
+  };
+}
+
+function decorateMockPipeline(pipeline: Pipeline): Pipeline {
+  const policy = state.policies.find((p) => p.id === pipeline.policy_id);
+  const decoratedPolicy = policy ? decorateMockPolicy(policy) : null;
+  let parentPolicyUpdateAvailable = Boolean(decoratedPolicy?.parent_update_available);
+  if (!parentPolicyUpdateAvailable && pipeline.parent_pipeline_id) {
+    const parentPipe = state.pipelines.find((p) => p.id === pipeline.parent_pipeline_id);
+    if (parentPipe) {
+      const parentPolicyLatest = latestApprovedVersionOf(parentPipe.policy_id);
+      if (parentPolicyLatest !== null && parentPolicyLatest > parentPipe.policy_version) {
+        parentPolicyUpdateAvailable = true;
+      }
+    }
+  }
+  return {
+    ...pipeline,
+    parent_pipeline_id: pipeline.parent_pipeline_id ?? null,
+    parent_policy_update_available: parentPolicyUpdateAvailable,
+  };
 }
 
 function parseVersion(raw: string | undefined): number {
@@ -7677,16 +7855,7 @@ export const handlers: HttpHandler[] = [
     const matching = includeArchived
       ? state.policies
       : state.policies.filter((p) => !p.archived_at);
-    return matching.map((policy) => {
-      const approvedVersions = state.policyVersions
-        .filter((v) => v.policy_id === policy.id && v.state === 'approved')
-        .map((v) => v.version);
-      const latestApproved = approvedVersions.length > 0 ? Math.max(...approvedVersions) : null;
-      return {
-        ...policy,
-        latest_approved_version: latestApproved,
-      };
-    });
+    return matching.map((policy) => decorateMockPolicy(policy));
   }),
   route(
     'post',
@@ -7811,10 +7980,36 @@ export const handlers: HttpHandler[] = [
       const targetMode = body.target_mode ?? source.target_mode;
       const targetDesc = body.description ?? source.description;
       const copyRules = body.copy_rules ?? true;
+      const isLinkedChild = body.inheritance_mode === 'linked_child';
+
+      if (isLinkedChild) {
+        if (source.archived_at) {
+          throw conflict(`cannot create linked child from archived policy \`${source.name}\``);
+        }
+        if (source.parent_policy_id) {
+          throw validation('nested child policies (depth > 1) are not supported');
+        }
+      }
 
       let copiedDef = null;
       let copiedFromVersion: number | null = null;
-      if (copyRules) {
+      if (isLinkedChild) {
+        const approvedVersions = state.policyVersions
+          .filter((v) => v.policy_id === source.id && v.state === 'approved')
+          .map((v) => v.version);
+        const latestApproved = approvedVersions.length > 0 ? Math.max(...approvedVersions) : null;
+        const verNum = body.source_version ?? latestApproved;
+        if (verNum === null) {
+          throw conflict(
+            `parent policy \`${source.name}\` must have an approved version before creating a linked child`,
+          );
+        }
+        const pv = findVersion(source.id, verNum);
+        const problem = validatePolicyDefinition(targetEnv, pv.definition);
+        if (problem) throw validation(problem);
+        copiedDef = structuredClone(pv.definition);
+        copiedFromVersion = verNum;
+      } else if (copyRules) {
         const verNum =
           body.source_version ?? (source.latest_version > 0 ? source.latest_version : null);
         if (verNum !== null) {
@@ -7842,7 +8037,7 @@ export const handlers: HttpHandler[] = [
           finalized_at: null,
         });
       }
-      const cloned = {
+      const cloned: Policy = {
         id: newPolicyId,
         name: body.name,
         description: targetDesc,
@@ -7852,6 +8047,8 @@ export const handlers: HttpHandler[] = [
         sink_id: targetSinkId,
         latest_version: copiedDef ? 1 : 0,
         latest_version_state: copiedDef ? ('draft' as const) : null,
+        parent_policy_id: isLinkedChild ? source.id : null,
+        inherited_parent_version: isLinkedChild ? copiedFromVersion : null,
         created_by: caller.id,
         created_at: now,
         archived_at: null,
@@ -7869,6 +8066,7 @@ export const handlers: HttpHandler[] = [
           source_policy_id: source.id,
           source_version: copiedFromVersion,
           copy_rules: copyRules,
+          inheritance_mode: isLinkedChild ? 'linked_child' : 'detached',
         },
       });
       emitMockEvent(caller, {
@@ -7879,10 +8077,136 @@ export const handlers: HttpHandler[] = [
         summary: `${caller.username} cloned policy "${cloned.name}"`,
         severity: 'success',
       });
-      return cloned;
+      return decorateMockPolicy(cloned);
     },
     { status: 201 },
   ),
+  route('get', '/policies/{id}/inheritance', ({ params, caller }) => {
+    requirePermission(caller, 'catalog:read');
+    const policy = findPolicy(params.id ?? '');
+    return computeMockPolicyInheritance(policy);
+  }),
+  route(
+    'post',
+    '/policies/{id}/sync-parent',
+    async ({ request, params, caller }) => {
+      requirePermission(caller, 'policies:author');
+      const policy = findPolicy(params.id ?? '');
+      if (policy.archived_at) throw conflict('cannot sync an archived policy');
+      if (!policy.parent_policy_id) throw validation('policy is not linked to a parent policy');
+      const parent = findPolicy(policy.parent_policy_id);
+      const body = await jsonBody<SyncPolicyWithParentRequest>(request).catch(
+        (): SyncPolicyWithParentRequest => ({}),
+      );
+      const latestParentApproved = latestApprovedVersionOf(parent.id);
+      const targetParentVersion = body.parent_version ?? latestParentApproved;
+      if (targetParentVersion === null) {
+        throw conflict(`parent policy \`${parent.name}\` has no approved version`);
+      }
+      const fromParentVersion = policy.inherited_parent_version ?? targetParentVersion;
+      const baseParentDef =
+        policy.inherited_parent_version !== null && policy.inherited_parent_version !== undefined
+          ? findVersion(parent.id, policy.inherited_parent_version).definition
+          : { tables: [] };
+      const targetParentDef = findVersion(parent.id, targetParentVersion).definition;
+      const childDef =
+        policy.latest_version > 0
+          ? findVersion(policy.id, policy.latest_version).definition
+          : { tables: [] };
+
+      const mergedTables = structuredClone(targetParentDef.tables);
+      const conflicts: PolicyInheritanceConflict[] = [];
+      let addedParentRules = 0;
+      let updatedParentRules = 0;
+      let keptOverrides = 0;
+
+      const colKey = (s: string, t: string, c: string) => `${s}.${t}.${c}`;
+      const baseCols = new Map<string, PolicyColumnRule>();
+      for (const t of baseParentDef.tables) {
+        for (const c of t.columns) baseCols.set(colKey(t.schema_name, t.table_name, c.column), c);
+      }
+      const childCols = new Map<string, PolicyColumnRule>();
+      for (const t of childDef.tables) {
+        for (const c of t.columns) childCols.set(colKey(t.schema_name, t.table_name, c.column), c);
+      }
+
+      for (const t of mergedTables) {
+        for (let i = 0; i < t.columns.length; i += 1) {
+          const targetCol = t.columns[i];
+          if (!targetCol) continue;
+          const k = colKey(t.schema_name, t.table_name, targetCol.column);
+          const baseCol = baseCols.get(k);
+          const childCol = childCols.get(k);
+          const childOverrode =
+            childCol !== undefined && (!baseCol || !mockColumnRulesEqual(childCol, baseCol));
+          if (!baseCol) {
+            addedParentRules += 1;
+          } else if (!mockColumnRulesEqual(baseCol, targetCol)) {
+            updatedParentRules += 1;
+          }
+          if (childOverrode && childCol) {
+            if (targetCol.locked_for_children) {
+              conflicts.push({
+                kind: 'locked_by_parent',
+                schema_name: t.schema_name,
+                table_name: t.table_name,
+                column: targetCol.column,
+                message: `Parent locked ${t.schema_name}.${t.table_name}.${targetCol.column}; local override was replaced with the mandatory parent rule.`,
+              });
+            } else {
+              t.columns[i] = { ...structuredClone(childCol), locked_for_children: false };
+              keptOverrides += 1;
+            }
+          }
+        }
+      }
+
+      const mergedDef: PolicyDefinition = {
+        ...structuredClone(childDef),
+        tables: mergedTables,
+      };
+      const nextVersionNum = policy.latest_version + 1;
+      const now = new Date().toISOString();
+      const newVersion = {
+        id: nextMockId(MOCK_ID_KIND.policyVersion),
+        policy_id: policy.id,
+        version: nextVersionNum,
+        definition: mergedDef,
+        definition_hash: definitionHash(mergedDef),
+        state: 'draft' as const,
+        author_id: caller.id,
+        created_at: now,
+        submitted_at: null,
+        finalized_at: null,
+      };
+      state.policyVersions.push(newVersion);
+      policy.latest_version = nextVersionNum;
+      policy.latest_version_state = 'draft';
+      policy.inherited_parent_version = targetParentVersion;
+
+      const response: SyncPolicyWithParentResponse = {
+        policy: decorateMockPolicy(policy),
+        version: newVersion,
+        from_parent_version: fromParentVersion,
+        to_parent_version: targetParentVersion,
+        added_parent_rules: addedParentRules,
+        updated_parent_rules: updatedParentRules,
+        kept_overrides: keptOverrides,
+        conflicts,
+      };
+      return response;
+    },
+    { status: 201 },
+  ),
+  route('post', '/policies/{id}/detach', ({ params, caller }) => {
+    requirePermission(caller, 'policies:author');
+    const policy = findPolicy(params.id ?? '');
+    if (policy.archived_at) throw conflict('cannot detach an archived policy');
+    if (!policy.parent_policy_id) throw validation('policy is not linked to a parent policy');
+    policy.parent_policy_id = null;
+    policy.inherited_parent_version = null;
+    return decorateMockPolicy(policy);
+  }),
   route('post', '/policies/{id}/archive', async ({ params, caller }) => {
     requirePermission(caller, 'policies:author');
     const policy = findPolicy(params.id ?? '');
@@ -10932,7 +11256,7 @@ export const handlers: HttpHandler[] = [
   route('get', '/pipelines', ({ request, caller }) => {
     requirePermission(caller, 'catalog:read');
     const url = new URL(request.url);
-    return filterMockPipelines(url);
+    return filterMockPipelines(url).map((p) => decorateMockPipeline(p));
   }),
   route('get', '/pipelines/health-summary', ({ request, caller }) => {
     requirePermission(caller, 'catalog:read');
@@ -11716,6 +12040,7 @@ export const handlers: HttpHandler[] = [
           body.include_destination_metadata_columns ??
           Boolean(source.include_destination_metadata_columns),
         tags: resolveMockPipelineTags(state, body.tag_ids ?? source.tags.map((t) => t.id)),
+        parent_pipeline_id: body.link_to_parent ? sourceId : null,
         created_by: caller.id,
         created_at: new Date().toISOString(),
       };

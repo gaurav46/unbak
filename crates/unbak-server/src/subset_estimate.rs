@@ -911,6 +911,7 @@ mod tests {
                 preset_id: None,
                 comment: None,
                 fk_override: false,
+                locked_for_children: false,
             }],
             rows: Vec::new(),
         }

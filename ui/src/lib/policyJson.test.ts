@@ -1355,6 +1355,7 @@ describe('parsePolicyImportJson', () => {
       comment: true,
       output_name: true,
       fk_override: true,
+      locked_for_children: true,
     };
 
     const fullDefinition: PolicyDefinition = {
@@ -1373,6 +1374,7 @@ describe('parsePolicyImportJson', () => {
               comment: 'Redacted column with alias and fk_override',
               output_name: 'redacted_alias',
               fk_override: true,
+              locked_for_children: true,
               transform_params: {
                 mask_char: '#',
                 keep_last: 4,

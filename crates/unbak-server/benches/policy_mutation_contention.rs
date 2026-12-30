@@ -368,6 +368,7 @@ async fn run_benchmark() {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     })
                     .collect(),
                 rows: Vec::new(),
@@ -391,6 +392,7 @@ async fn run_benchmark() {
                         policy.id,
                         CreatePolicyVersionRequest {
                             definition: wide_definition.clone(),
+                            override_patch: None,
                         },
                     )
                     .await
@@ -447,6 +449,7 @@ async fn run_benchmark() {
                         target_mode: None,
                         copy_rules: true,
                         source_version: None,
+                        inheritance_mode: Default::default(),
                     },
                 )
                 .await

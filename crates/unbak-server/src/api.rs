@@ -66,39 +66,40 @@ use crate::models::{
     PartitionStatus, PasswordResetStatusResponse, Permission, PermissionInfo, Pipeline,
     PipelineExport, PipelineFailureAlert, PipelineHealthStatus, PipelineImportMode,
     PipelineScheduleStatus, PipelineSyncSummaryResponse, PipelineTag, PipelineTimelineCategory,
-    PipelineTimelineResponse, Policy, PolicyDecisionResponse, PolicyExport, PolicyVersion,
-    PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse, PqcEncryptedEnvelope,
-    PqcPublicKeysResponse, PreviewSchemaChangesForDraftRequest,
-    PreviewSchemaChangesForDraftResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind,
-    ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus, PropagatePolicyDraftOutcome,
-    PropagateTransformPresetRequest, PropagateTransformPresetResponse, PushPartitionLogsRequest,
-    PushPartitionLogsResponse, RecordPostJobResultRequest, ReportProbeProgressRequest,
-    RequestPasswordResetRequest, RequestPasswordResetResponse, ResetPasswordRequest,
-    ResetTableWatermarkResponse, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
-    ReviewClassificationRequest, RevokeApiTokenResponse, RevokeSessionResponse,
-    RevokeSessionsResponse, RevokeUserInvitationResponse, RoleRecord, RotatePqcKeysRequest,
-    RotateSecretRequest, Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogMode, RunPartition,
-    RunStatus, RuntimeEnvironmentSettingCategory, RuntimeEnvironmentSettingEntry,
-    RuntimeEnvironmentSettingOverride, RuntimeEnvironmentSettingReloadMode,
-    RuntimeEnvironmentSettingSource, RuntimeEnvironmentSettingValueType,
-    RuntimeEnvironmentSettings, RuntimeEnvironmentSettingsResponse,
-    RuntimeEnvironmentStartupConfig, SchemaChange, SchemaChangeSeverity, SchemaChangeStatus,
-    SchemaChangesSummary, SecretRef, SeedSampleDatasetResponse, SetTableWatermarkRequest,
-    SignupRequest, SignupStatusResponse, SinkPolicyTablesEntry, SinkRecord, SourceSnapshot,
-    StartPostJobRequest, StartRunRequest, SuggestionStatus, SystemStatusResponse, TableWatermark,
-    TableWatermarkListResponse, TestConnectionRequest, TestNotificationChannelDraftRequest,
-    TestNotificationChannelDraftResponse, TestSinkRequest, TestWorkspaceSmtpSettingsRequest,
-    TestWorkspaceSmtpSettingsResponse, TransformPresetExportBundle, TransformPresetRecord,
-    TransformPresetUsage, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
-    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePipelineTagRequest,
-    UpdatePolicyRequest, UpdateRoleRequest, UpdateRuntimeEnvironmentSettingRequest,
-    UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
-    UpdateWorkspaceSignupSettingsRequest, UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest,
-    UsageExportRow, UsageSummaryResponse, UserProfile, ValidateInvitationResponse,
-    ValidatePasswordResetResponse, WorkerActivityKind, WorkerMemoryTelemetry, WorkerStatus,
-    WorkspacePipelineHealthSummaryResponse, WorkspaceSignupSettings, WorkspaceSmtpSettings,
-    normalize_optional_worker_zone,
+    PipelineTimelineResponse, Policy, PolicyDecisionResponse, PolicyExport,
+    PolicyInheritanceStatusResponse, PolicyVersion, PolicyVersionState, PolicyVersionSummary,
+    PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse,
+    PreviewSchemaChangesForDraftRequest, PreviewSchemaChangesForDraftResponse, ProbeJob,
+    ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus,
+    PropagatePolicyDraftOutcome, PropagateTransformPresetRequest, PropagateTransformPresetResponse,
+    PushPartitionLogsRequest, PushPartitionLogsResponse, RecordPostJobResultRequest,
+    ReportProbeProgressRequest, RequestPasswordResetRequest, RequestPasswordResetResponse,
+    ResetPasswordRequest, ResetTableWatermarkResponse, ResolveSchemaChangeRequest,
+    RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
+    RevokeSessionResponse, RevokeSessionsResponse, RevokeUserInvitationResponse, RoleRecord,
+    RotatePqcKeysRequest, RotateSecretRequest, Run, RunListResponse, RunLogEntry, RunLogLevel,
+    RunLogMode, RunPartition, RunStatus, RuntimeEnvironmentSettingCategory,
+    RuntimeEnvironmentSettingEntry, RuntimeEnvironmentSettingOverride,
+    RuntimeEnvironmentSettingReloadMode, RuntimeEnvironmentSettingSource,
+    RuntimeEnvironmentSettingValueType, RuntimeEnvironmentSettings,
+    RuntimeEnvironmentSettingsResponse, RuntimeEnvironmentStartupConfig, SchemaChange,
+    SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary, SecretRef,
+    SeedSampleDatasetResponse, SetTableWatermarkRequest, SignupRequest, SignupStatusResponse,
+    SinkPolicyTablesEntry, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
+    SuggestionStatus, SyncPolicyWithParentRequest, SyncPolicyWithParentResponse,
+    SystemStatusResponse, TableWatermark, TableWatermarkListResponse, TestConnectionRequest,
+    TestNotificationChannelDraftRequest, TestNotificationChannelDraftResponse, TestSinkRequest,
+    TestWorkspaceSmtpSettingsRequest, TestWorkspaceSmtpSettingsResponse,
+    TransformPresetExportBundle, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
+    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
+    UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest,
+    UpdateRuntimeEnvironmentSettingRequest, UpdateSecretRequest, UpdateSinkRequest,
+    UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSignupSettingsRequest,
+    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UsageExportRow, UsageSummaryResponse,
+    UserProfile, ValidateInvitationResponse, ValidatePasswordResetResponse, WorkerActivityKind,
+    WorkerMemoryTelemetry, WorkerStatus, WorkspacePipelineHealthSummaryResponse,
+    WorkspaceSignupSettings, WorkspaceSmtpSettings, normalize_optional_worker_zone,
 };
 use crate::notifications::{
     NotificationDispatcherConfig, TransactionalEmailOutcome, build_invitation_email_content,
@@ -988,6 +989,15 @@ pub fn build_router(mut state: AppState) -> Router {
         .route("/api/policies", get(list_policies).post(create_policy))
         .route("/api/policies/{id}", patch(update_policy))
         .route("/api/policies/{id}/clone", post(clone_policy))
+        .route(
+            "/api/policies/{id}/inheritance",
+            get(get_policy_inheritance),
+        )
+        .route(
+            "/api/policies/{id}/sync-parent",
+            post(sync_policy_with_parent),
+        )
+        .route("/api/policies/{id}/detach", post(detach_policy))
         .route("/api/policies/{id}/archive", post(archive_policy))
         .route("/api/policies/{id}/restore", post(restore_policy))
         .route(
@@ -5166,6 +5176,70 @@ async fn clone_policy(
         EventSeverity::Success,
     );
     Ok((StatusCode::CREATED, Json(cloned)))
+}
+
+async fn get_policy_inheritance(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(policy_id): ApiPath<Uuid>,
+) -> Result<Json<PolicyInheritanceStatusResponse>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(state.store.get_policy_inheritance(policy_id).await?))
+}
+
+async fn sync_policy_with_parent(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(policy_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<SyncPolicyWithParentRequest>,
+) -> Result<(StatusCode, Json<SyncPolicyWithParentResponse>)> {
+    user.require_permission(Permission::PoliciesAuthor)?;
+    let synced = state
+        .store
+        .sync_policy_with_parent(&user, policy_id, req)
+        .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::PolicyVersionCreated,
+        "policy_version",
+        synced.version.id.to_string(),
+        Some(policy_id.to_string()),
+        format!(
+            "{} synced child policy \"{}\" with parent v{} (draft v{})",
+            user.profile.username,
+            synced.policy.name,
+            synced.to_parent_version,
+            synced.version.version
+        ),
+        None,
+        EventSeverity::Success,
+    );
+    Ok((StatusCode::CREATED, Json(synced)))
+}
+
+async fn detach_policy(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(policy_id): ApiPath<Uuid>,
+) -> Result<Json<Policy>> {
+    user.require_permission(Permission::PoliciesAuthor)?;
+    let detached = state.store.detach_policy(&user, policy_id).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::PolicyUpdated,
+        "policy",
+        detached.id.to_string(),
+        None,
+        format!(
+            "{} detached policy \"{}\" from its parent",
+            user.profile.username, detached.name
+        ),
+        None,
+        EventSeverity::Info,
+    );
+    Ok(Json(detached))
 }
 
 async fn archive_policy(

@@ -4155,11 +4155,13 @@ mod tests {
                                 preset_id: None,
                                 comment: None,
                                 fk_override: false,
+                                locked_for_children: false,
                             }],
                             rows: vec![],
                         }],
                         virtual_foreign_keys: Vec::new(),
                     },
+                    override_patch: None,
                 },
             )
             .await
@@ -4308,6 +4310,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 }],
                 rows: vec![],
             }],
@@ -4519,6 +4522,7 @@ mod tests {
                         policy.id,
                         CreatePolicyVersionRequest {
                             definition: minimal_policy_definition(),
+                            override_patch: None,
                         },
                     )
                     .await
@@ -4647,6 +4651,7 @@ mod tests {
                     destination_table_prefix: None,
                     include_destination_metadata_columns: None,
                     tag_ids: None,
+                    link_to_parent: false,
                 },
             )
             .await
