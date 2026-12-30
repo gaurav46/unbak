@@ -765,9 +765,9 @@ pub struct GeoProfile {
 
 impl GeoProfile {
     /// Number of grid cells that met `count >= min_cell_count`.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
-    pub(crate) fn qualifying_cell_count(&self) -> usize {
+    pub fn qualifying_cell_count(&self) -> usize {
         self.qualifying.len()
     }
 
