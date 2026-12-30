@@ -208,6 +208,14 @@ describe('SCIM 2.0 Provisioning UI', () => {
     expect(tokenStatus).toHaveAttribute('role', 'status');
     expect(tokenStatus).toHaveTextContent(/revoked scim token "idp production"/i);
     expect(tokenStatus).toHaveFocus();
+
+    // Creating a new token clears stale tokenFeedback from the previous revocation
+    await user.click(within(tokensSection).getByRole('button', { name: /generate token/i }));
+    await user.type(screen.getByLabelText(/token name/i), 'Fresh After Revoke');
+    await user.click(screen.getByRole('button', { name: /create scim token/i }));
+
+    await screen.findByTestId('scim-revealed-token-banner');
+    expect(within(tokensSection).getByTestId('scim-tokens-status')).toBeEmptyDOMElement();
   });
 
   it('keeps focus on group role Select and activity Refresh button with aria-disabled and aria-busy while pending', async () => {
@@ -248,7 +256,15 @@ describe('SCIM 2.0 Provisioning UI', () => {
     expect(viewersSelect).not.toBeDisabled();
     expect(viewersSelect).toHaveFocus();
 
-    // Additional changes while pending are ignored
+    // Additional changes and popup-opening interactions while pending are blocked without trapping Tab
+    const mouseDownNotCanceled = fireEvent.mouseDown(viewersSelect);
+    expect(mouseDownNotCanceled).toBe(false);
+    const spaceNotCanceled = fireEvent.keyDown(viewersSelect, { key: ' ' });
+    expect(spaceNotCanceled).toBe(false);
+    const arrowDownNotCanceled = fireEvent.keyDown(viewersSelect, { key: 'ArrowDown' });
+    expect(arrowDownNotCanceled).toBe(false);
+    const tabNotCanceled = fireEvent.keyDown(viewersSelect, { key: 'Tab' });
+    expect(tabNotCanceled).toBe(true);
     fireEvent.change(viewersSelect, { target: { value: 'admin' } });
     expect(mappingRequestCount).toBe(1);
 

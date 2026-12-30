@@ -9,6 +9,7 @@ import {
   ShieldCheck,
   Trash,
   Users,
+  X,
 } from 'lucide-react';
 import { errorMessage } from '../../api/client';
 import {
@@ -149,6 +150,7 @@ export function ScimProvisioningTab() {
       {
         onSuccess: (created) => {
           setRevealedToken(created);
+          setTokenFeedback(null);
           setTokenName('');
           setShowCreateForm(false);
         },
@@ -203,7 +205,7 @@ export function ScimProvisioningTab() {
           });
         },
         onSettled: () => {
-          setUpdatingGroupId(null);
+          setUpdatingGroupId((prev) => (prev === group.id ? null : prev));
         },
       },
     );
@@ -337,7 +339,13 @@ export function ScimProvisioningTab() {
                   type="button"
                   tone="primary"
                   size="sm"
-                  icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
+                  icon={
+                    open ? (
+                      <X className="h-3.5 w-3.5" aria-hidden="true" />
+                    ) : (
+                      <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                    )
+                  }
                   onClick={() => {
                     toggle();
                     setTokenNameError(null);
@@ -646,6 +654,27 @@ export function ScimProvisioningTab() {
                           value={grp.mapped_role ?? ''}
                           aria-disabled={isUpdatingGroup || undefined}
                           aria-busy={isUpdatingGroup || undefined}
+                          onMouseDown={(e) => {
+                            if (isUpdatingGroup) {
+                              e.preventDefault();
+                              e.currentTarget.focus();
+                            }
+                          }}
+                          onKeyDown={(e) => {
+                            if (
+                              isUpdatingGroup &&
+                              (e.key === ' ' ||
+                                e.key === 'Enter' ||
+                                e.key === 'ArrowDown' ||
+                                e.key === 'ArrowUp' ||
+                                e.key === 'ArrowLeft' ||
+                                e.key === 'ArrowRight' ||
+                                e.key === 'Home' ||
+                                e.key === 'End')
+                            ) {
+                              e.preventDefault();
+                            }
+                          }}
                           onChange={(e) => {
                             if (isUpdatingGroup) return;
                             handleGroupMappingChange(grp, e.target.value);
