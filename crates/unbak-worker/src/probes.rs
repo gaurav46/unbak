@@ -1139,7 +1139,18 @@ async fn unwrap_and_parse_probe_secret<T, H: Into<String>>(
                         ext.storage_backend.label(),
                         sanitize_error(&err.to_string())
                     );
-                    fail(msg, ext.storage_backend.configuration_hint())
+                    let hint = match &err {
+                        unbak_keys::KeyError::ExternalAccessDenied { hint, .. }
+                        | unbak_keys::KeyError::ExternalSecretNotFound { hint, .. }
+                        | unbak_keys::KeyError::ExternalBackendNotConfigured { hint, .. } => {
+                            hint.as_str()
+                        }
+                        unbak_keys::KeyError::InvalidExternalRef { .. } => {
+                            "Check the reference format required by the selected secret manager provider."
+                        }
+                        _ => ext.storage_backend.configuration_hint(),
+                    };
+                    fail(msg, hint)
                 })?
         }
         (None, None, Some(id)) => {
@@ -5963,5 +5974,155 @@ mod tests {
             .expect("unconfigured backend must fail");
         assert_eq!(uncfg_step.status, ProbeStepStatus::Fatal);
         assert!(uncfg_step.message.contains("HashiCorp Vault"));
+        assert_eq!(
+            uncfg_step.hint.as_deref(),
+            Some(unbak_keys::SecretStorageBackend::HashiCorpVault.configuration_hint())
+        );
+    }
+
+    struct FailingWorkerExternalStore {
+        backend: unbak_keys::SecretStorageBackend,
+        make_error: Box<dyn Fn() -> unbak_keys::KeyError + Send + Sync>,
+    }
+
+    #[async_trait::async_trait]
+    impl unbak_keys::ExternalSecretStore for FailingWorkerExternalStore {
+        fn backend(&self) -> unbak_keys::SecretStorageBackend {
+            self.backend
+        }
+
+        async fn resolve_secret(&self, _external_ref: &str) -> unbak_keys::Result<SecretBytes> {
+            Err((self.make_error)())
+        }
+
+        async fn health_check(&self) -> unbak_keys::ExternalBackendHealth {
+            unbak_keys::ExternalBackendHealth {
+                backend: self.backend,
+                label: self.backend.label().to_owned(),
+                configured: true,
+                healthy: true,
+                message: None,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_probe_preserves_specific_external_secret_error_hints() {
+        let backend = unbak_keys::SecretStorageBackend::AwsSecretsManager;
+        let valid_arn = "arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/pg-AbCdEf";
+
+        let make_lease = |external_ref: &str| {
+            let secret_id = Uuid::new_v4();
+            let mut lease = make_unsupported_lease_with_preflight();
+            lease.target.secret_id = Some(secret_id);
+            lease.wrapped_secret = None;
+            lease.external_secret = Some(ExternalSecretLeaseRef {
+                secret_id,
+                storage_backend: backend,
+                external_ref: external_ref.to_owned(),
+                purpose: "connection_credential".to_owned(),
+            });
+            lease
+        };
+
+        // 1. ExternalAccessDenied preserves its specific IAM remediation hint.
+        let access_hint = "Grant secretsmanager:GetSecretValue on this ARN to the worker IAM role.";
+        let mut deny_registry = ExternalSecretStoreRegistry::new();
+        deny_registry.register(Arc::new(FailingWorkerExternalStore {
+            backend,
+            make_error: Box::new(move || unbak_keys::KeyError::ExternalAccessDenied {
+                backend: backend.as_str(),
+                hint: access_hint.to_owned(),
+            }),
+        }));
+        let deny_runtime = WorkerProbeRuntime::new(None, ProbePolicy::strict(), None, 2)
+            .with_external_secret_stores(Arc::new(deny_registry));
+        let deny_step = unwrap_lease_credentials(&make_lease(valid_arn), &deny_runtime)
+            .await
+            .err()
+            .expect("access denied must fail");
+        assert_eq!(deny_step.status, ProbeStepStatus::Fatal);
+        assert_eq!(deny_step.hint.as_deref(), Some(access_hint));
+        assert_ne!(
+            deny_step.hint.as_deref(),
+            Some(backend.configuration_hint())
+        );
+
+        // 2. ExternalSecretNotFound preserves its specific missing-secret hint.
+        let not_found_hint =
+            "Verify the secret ARN exists in us-east-1 and is not scheduled for deletion.";
+        let mut missing_registry = ExternalSecretStoreRegistry::new();
+        missing_registry.register(Arc::new(FailingWorkerExternalStore {
+            backend,
+            make_error: Box::new(move || unbak_keys::KeyError::ExternalSecretNotFound {
+                backend: backend.as_str(),
+                hint: not_found_hint.to_owned(),
+            }),
+        }));
+        let missing_runtime = WorkerProbeRuntime::new(None, ProbePolicy::strict(), None, 2)
+            .with_external_secret_stores(Arc::new(missing_registry));
+        let missing_step = unwrap_lease_credentials(&make_lease(valid_arn), &missing_runtime)
+            .await
+            .err()
+            .expect("missing secret must fail");
+        assert_eq!(missing_step.status, ProbeStepStatus::Fatal);
+        assert_eq!(missing_step.hint.as_deref(), Some(not_found_hint));
+        assert_ne!(
+            missing_step.hint.as_deref(),
+            Some(backend.configuration_hint())
+        );
+
+        // 3. ExternalBackendNotConfigured preserves its specific hint.
+        let backend_hint = "Custom backend configuration remediation hint.";
+        let mut not_cfg_registry = ExternalSecretStoreRegistry::new();
+        not_cfg_registry.register(Arc::new(FailingWorkerExternalStore {
+            backend,
+            make_error: Box::new(move || unbak_keys::KeyError::ExternalBackendNotConfigured {
+                backend: backend.as_str(),
+                hint: backend_hint.to_owned(),
+            }),
+        }));
+        let not_cfg_runtime = WorkerProbeRuntime::new(None, ProbePolicy::strict(), None, 2)
+            .with_external_secret_stores(Arc::new(not_cfg_registry));
+        let not_cfg_step = unwrap_lease_credentials(&make_lease(valid_arn), &not_cfg_runtime)
+            .await
+            .err()
+            .expect("backend not configured must fail");
+        assert_eq!(not_cfg_step.hint.as_deref(), Some(backend_hint));
+
+        // 4. InvalidExternalRef preserves syntax guidance.
+        let invalid_ref_runtime = WorkerProbeRuntime::new(None, ProbePolicy::strict(), None, 2)
+            .with_external_secret_stores(Arc::new(ExternalSecretStoreRegistry::new()));
+        let invalid_ref_step = unwrap_lease_credentials(
+            &make_lease("arn:aws:s3:::not-a-secret"),
+            &invalid_ref_runtime,
+        )
+        .await
+        .err()
+        .expect("invalid external ref must fail");
+        assert_eq!(
+            invalid_ref_step.hint.as_deref(),
+            Some("Check the reference format required by the selected secret manager provider.")
+        );
+
+        // 5. Generic ExternalStoreError falls back to backend.configuration_hint().
+        let mut store_err_registry = ExternalSecretStoreRegistry::new();
+        store_err_registry.register(Arc::new(FailingWorkerExternalStore {
+            backend,
+            make_error: Box::new(move || unbak_keys::KeyError::ExternalStoreError {
+                backend: backend.as_str(),
+                reason: "upstream timeout".to_owned(),
+            }),
+        }));
+        let store_err_runtime = WorkerProbeRuntime::new(None, ProbePolicy::strict(), None, 2)
+            .with_external_secret_stores(Arc::new(store_err_registry));
+        let store_err_step = unwrap_lease_credentials(&make_lease(valid_arn), &store_err_runtime)
+            .await
+            .err()
+            .expect("external store error must fail");
+        assert_eq!(
+            store_err_step.hint.as_deref(),
+            Some(backend.configuration_hint())
+        );
     }
 }

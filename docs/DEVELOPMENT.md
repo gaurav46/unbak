@@ -219,6 +219,9 @@ Omitting all bootstrap flags starts `InMemoryStore` with zero users and logs a s
 `unbak-server` loads `UNBAK_KEK_FILE` via `InMemoryStore::try_from_env()` /
 `FileKekProvider::from_env()`, falling back to `EphemeralKekProvider` only when `UNBAK_KEK_FILE` is
 unset and failing closed at startup if configured and unreadable or invalid (permissions/format).
+External secret stores (`ExternalSecretStoreRegistry::from_env()`) are opt-in: ambient `VAULT_ADDR`
+and `AWS_REGION` are ignored unless explicitly enabled via `UNBAK_VAULT_ADDR` /
+`UNBAK_VAULT_ENABLED=true` or `UNBAK_AWS_SECRETS_REGION` / `UNBAK_AWS_SECRETS_ENABLED=true`.
 Logging defaults to `unbak_server=info,warn` and can be overridden via `RUST_LOG`.
 
 ### 5.3 A worker
