@@ -37,6 +37,7 @@ import type {
   ClonePipelineRequest,
   ImportPipelineRequest,
   ClonePolicyRequest,
+  SyncPolicyWithParentRequest,
   CreateApiTokenRequest,
   CreateClassificationRulePackRequest,
   CreateConnectionRequest,
@@ -1275,6 +1276,49 @@ export function useRestorePolicy() {
     mutationFn: (policyId: string) =>
       apiCall('post', '/policies/{id}/restore', { path: { id: policyId } }),
     onSuccess: () => invalidateResourceDependencies(queryClient, 'policy_mutated'),
+  });
+}
+
+export function usePolicyInheritance(policyId: string | null, enabled = true) {
+  return useQuery({
+    queryKey: ['policy-inheritance', policyId] as const,
+    enabled: Boolean(policyId) && enabled,
+    queryFn: ({ signal }) =>
+      apiCall('get', '/policies/{id}/inheritance', {
+        path: { id: policyId ?? '' },
+        signal,
+      }),
+  });
+}
+
+export function useSyncPolicyWithParent() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      policyId,
+      body = {},
+    }: {
+      policyId: string;
+      body?: SyncPolicyWithParentRequest;
+    }) => apiCall('post', '/policies/{id}/sync-parent', { path: { id: policyId }, body }),
+    onSuccess: (resp) => {
+      void queryClient.invalidateQueries({ queryKey: ['policies', resp.policy.id] });
+      void queryClient.invalidateQueries({ queryKey: ['policy-inheritance', resp.policy.id] });
+      return invalidateResourceDependencies(queryClient, 'policy_mutated');
+    },
+  });
+}
+
+export function useDetachPolicy() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (policyId: string) =>
+      apiCall('post', '/policies/{id}/detach', { path: { id: policyId } }),
+    onSuccess: (policy) => {
+      void queryClient.invalidateQueries({ queryKey: ['policies', policy.id] });
+      void queryClient.invalidateQueries({ queryKey: ['policy-inheritance', policy.id] });
+      return invalidateResourceDependencies(queryClient, 'policy_mutated');
+    },
   });
 }
 

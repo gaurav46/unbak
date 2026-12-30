@@ -564,6 +564,10 @@ fn mk_run_partition(pid: &str) -> RunPartition {
         wave_index: None,
         attempt_history: Vec::new(),
         memory_limit_bytes: None,
+        rows_rejected: 0,
+        rejection_reasons: std::collections::BTreeMap::new(),
+        dead_letter_artifacts: Vec::new(),
+        dead_letter_policy: None,
     }
 }
 
@@ -743,6 +747,9 @@ async fn run_lease_loop_with_discovery_executes_completes_fails_and_observes_idl
                             rows_out: 5,
                             bytes_written: 64,
                             artifact_ids: vec!["a1".to_owned()],
+                            rows_rejected: 0,
+                            rejection_reasons: Default::default(),
+                            dead_letter_artifacts: Vec::new(),
                         },
                         vec![],
                     ))
@@ -991,6 +998,9 @@ fn mk_manifest(partition_id: String) -> PartitionWriteManifest {
         rows_out: 5,
         bytes_written: 64,
         artifact_ids: vec!["a1".to_owned()],
+        rows_rejected: 0,
+        rejection_reasons: Default::default(),
+        dead_letter_artifacts: Vec::new(),
     }
 }
 

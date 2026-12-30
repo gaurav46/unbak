@@ -1102,6 +1102,15 @@ const ApprovalCard = memo(function ApprovalCard({
             tabIndex={-1}
             className="focus-ring-visible"
           >
+            <LoadingStatus
+              active={!isWaitingForViewport && isLoadingDiff}
+              as="p"
+              className="text-xs text-slate-600"
+            >
+              {isLoadingPreviousBaseline
+                ? `Loading v${immediatePriorVersion} for comparison…`
+                : `Loading policy diff for v${version.version}…`}
+            </LoadingStatus>
             {isWaitingForViewport ? (
               <div
                 ref={lazyLoadPlaceholderRef}
@@ -1119,13 +1128,7 @@ const ApprovalCard = memo(function ApprovalCard({
                   Load policy diff
                 </OutlinedButton>
               </div>
-            ) : isLoadingDiff ? (
-              <LoadingStatus as="p" className="text-xs text-slate-600">
-                {isLoadingPreviousBaseline
-                  ? `Loading v${immediatePriorVersion} for comparison…`
-                  : `Loading policy diff for v${version.version}…`}
-              </LoadingStatus>
-            ) : diffError ? (
+            ) : isLoadingDiff ? null : diffError ? (
               <QueryErrorBanner
                 error={diffError}
                 title={
@@ -1170,6 +1173,13 @@ const ApprovalCard = memo(function ApprovalCard({
             tabIndex={-1}
             className="space-y-3 focus-ring-visible"
           >
+            <LoadingStatus
+              active={!isWaitingForViewport && isLoadingCurrentExport}
+              as="p"
+              className="text-xs text-slate-600"
+            >
+              Loading full policy definition…
+            </LoadingStatus>
             {isWaitingForViewport ? (
               <div
                 ref={lazyLoadPlaceholderRef}
@@ -1187,11 +1197,7 @@ const ApprovalCard = memo(function ApprovalCard({
                   Load full policy
                 </OutlinedButton>
               </div>
-            ) : isLoadingCurrentExport ? (
-              <LoadingStatus as="p" className="text-xs text-slate-600">
-                Loading full policy definition…
-              </LoadingStatus>
-            ) : currentExportError ? (
+            ) : isLoadingCurrentExport ? null : currentExportError ? (
               <QueryErrorBanner
                 error={currentExportError}
                 title={`Unable to load full policy for v${version.version}.`}

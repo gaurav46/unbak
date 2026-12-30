@@ -28,6 +28,7 @@ getrandom.workspace = true
 hex.workspace = true
 hmac.workspace = true
 jiff.workspace = true
+parquet.workspace = true
 prometheus-client.workspace = true
 reqwest.workspace = true
 russh.workspace = true

@@ -1,5 +1,5 @@
 -- SCIM 2.0 Users and Groups provisioning schema (RFC 7643 / RFC 7644).
--- Reversible via 0033_scim_provisioning.down.sql.
+-- Reversible via 0036_scim_provisioning.down.sql.
 
 ALTER TABLE users
     ADD COLUMN provisioning_source TEXT NOT NULL DEFAULT 'local'

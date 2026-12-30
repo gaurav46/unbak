@@ -105,9 +105,47 @@ export function PickerQueryState({
   returnFocusRef,
   children,
 }: PickerQueryStateProps) {
-  if (isLoading) {
-    return (
+  let content: ReactNode = null;
+
+  if (!isLoading) {
+    if (error) {
+      const banner = (
+        <QueryErrorBanner
+          id={errorId}
+          compact
+          error={error}
+          title={errorTitle}
+          fallback={errorFallback}
+          onRetry={onRetry}
+          isRetrying={isFetching}
+          testId={errorTestId}
+          returnFocusRef={returnFocusRef}
+        />
+      );
+
+      if (fallbackContent !== undefined) {
+        content = (
+          <div className={`space-y-1.5 ${className ?? ''}`.trim()}>
+            {fallbackContent}
+            {banner}
+          </div>
+        );
+      } else if (className) {
+        content = <div className={className}>{banner}</div>;
+      } else {
+        content = banner;
+      }
+    } else if (isEmpty && emptyContent !== undefined) {
+      content = emptyContent;
+    } else {
+      content = children;
+    }
+  }
+
+  return (
+    <>
       <LoadingStatus
+        active={isLoading}
         testId={loadingTestId}
         className={`flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600 ${
           loadingClassName ?? ''
@@ -119,45 +157,9 @@ export function PickerQueryState({
         />
         <span>{loadingLabel}</span>
       </LoadingStatus>
-    );
-  }
-
-  if (error) {
-    const banner = (
-      <QueryErrorBanner
-        id={errorId}
-        compact
-        error={error}
-        title={errorTitle}
-        fallback={errorFallback}
-        onRetry={onRetry}
-        isRetrying={isFetching}
-        testId={errorTestId}
-        returnFocusRef={returnFocusRef}
-      />
-    );
-
-    if (fallbackContent !== undefined) {
-      return (
-        <div className={`space-y-1.5 ${className ?? ''}`.trim()}>
-          {fallbackContent}
-          {banner}
-        </div>
-      );
-    }
-
-    if (className) {
-      return <div className={className}>{banner}</div>;
-    }
-
-    return banner;
-  }
-
-  if (isEmpty && emptyContent !== undefined) {
-    return <>{emptyContent}</>;
-  }
-
-  return <>{children}</>;
+      {content}
+    </>
+  );
 }
 
 export interface QueryBackedSelectProps extends SelectProps, PickerQueryStatus {
@@ -285,7 +287,12 @@ export function QueryBackedSelect({
     className && /\bw-full\b/.test(className) ? className : `w-full ${className ?? ''}`.trim();
 
   return (
-    <div className={`space-y-1.5 ${stateClassName ?? ''}`.trim()}>
+    <div
+      className={
+        `${isLoading || isDisabledError ? 'space-y-1.5 ' : ''}${stateClassName ?? ''}`.trim() ||
+        undefined
+      }
+    >
       <Select
         {...placeholderSelectProps}
         ref={setSelectRef}
@@ -307,24 +314,22 @@ export function QueryBackedSelect({
           children
         )}
       </Select>
-      {(isLoading || isDisabledError) && (
-        <PickerQueryState
-          isLoading={isLoading}
-          error={error}
-          isFetching={isFetching}
-          onRetry={onRetry}
-          loadingLabel={resolvedLoadingLabel}
-          errorTitle={errorTitle}
-          errorFallback={errorFallback}
-          errorId={errorBannerId}
-          loadingClassName={loadingClassName}
-          errorTestId={errorTestId}
-          loadingTestId={loadingTestId}
-          returnFocusRef={internalSelectRef}
-        >
-          {null}
-        </PickerQueryState>
-      )}
+      <PickerQueryState
+        isLoading={isLoading}
+        error={error}
+        isFetching={isFetching}
+        onRetry={onRetry}
+        loadingLabel={resolvedLoadingLabel}
+        errorTitle={errorTitle}
+        errorFallback={errorFallback}
+        errorId={errorBannerId}
+        loadingClassName={loadingClassName}
+        errorTestId={errorTestId}
+        loadingTestId={loadingTestId}
+        returnFocusRef={internalSelectRef}
+      >
+        {null}
+      </PickerQueryState>
     </div>
   );
 }

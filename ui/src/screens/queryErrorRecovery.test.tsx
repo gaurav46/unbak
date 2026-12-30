@@ -667,7 +667,8 @@ describe('Secondary query error recovery and retry controls', () => {
     const cloneButtons = await screen.findAllByRole('button', { name: /^Clone /i });
     await user.click(cloneButtons[0]!);
 
-    const dialog = await screen.findByRole('dialog', { name: 'Clone Pipeline' });
+    await screen.findByLabelText<HTMLSelectElement>('Policy');
+    const dialog = screen.getByRole('dialog', { name: 'Clone Pipeline' });
     await waitFor(() => {
       expect(within(dialog).getAllByRole('alert')).toHaveLength(2);
     });

@@ -528,7 +528,7 @@ describe('GeoRuleDrawer', () => {
 
     // Wait for initial preview to load
     await waitFor(() => {
-      expect(screen.getByRole('status')).toHaveTextContent(
+      expect(screen.getAllByRole('status').map((el) => el.textContent ?? '')).toContain(
         'Preview loaded: 3 paired coordinate rows with 1 warning.',
       );
     });
@@ -559,14 +559,18 @@ describe('GeoRuleDrawer', () => {
     expect(refreshBtn).toHaveAttribute('aria-label', 'Refreshing preview');
     expect(refreshBtn).not.toBeDisabled();
     expect(refreshBtn).toHaveFocus();
-    expect(screen.getByRole('status')).toHaveTextContent('Refreshing paired coordinate preview…');
+    expect(screen.getAllByRole('status').map((el) => el.textContent ?? '')).toContain(
+      'Refreshing paired coordinate preview…',
+    );
 
     // Resolve refresh with 0 rows and verify persistent 0-row status message
     resolveRefresh(makeGeoPreviewResponse({ geo_previews: [], columns: [] }));
     await waitFor(() => {
       expect(refreshBtn).not.toHaveAttribute('aria-busy', 'true');
     });
-    expect(screen.getByRole('status')).toHaveTextContent('Preview loaded with 0 sample rows.');
+    expect(screen.getAllByRole('status').map((el) => el.textContent ?? '')).toContain(
+      'Preview loaded with 0 sample rows.',
+    );
   });
 
   it('re-pairing an existing geo column shows an inline unlink notice, updates live preview cleanly, and emits a third unlink patch', async () => {

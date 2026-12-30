@@ -67,40 +67,42 @@ use crate::models::{
     PartitionStatus, PasswordResetStatusResponse, Permission, PermissionInfo, Pipeline,
     PipelineExport, PipelineFailureAlert, PipelineHealthStatus, PipelineImportMode,
     PipelineScheduleStatus, PipelineSyncSummaryResponse, PipelineTag, PipelineTimelineCategory,
-    PipelineTimelineResponse, Policy, PolicyDecisionResponse, PolicyExport, PolicyVersion,
-    PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse, PqcEncryptedEnvelope,
-    PqcPublicKeysResponse, PreviewSchemaChangesForDraftRequest,
-    PreviewSchemaChangesForDraftResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind,
-    ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus, PropagatePolicyDraftOutcome,
-    PropagateTransformPresetRequest, PropagateTransformPresetResponse, PushPartitionLogsRequest,
-    PushPartitionLogsResponse, RecordPostJobResultRequest, ReportProbeProgressRequest,
-    RequestPasswordResetRequest, RequestPasswordResetResponse, ResetPasswordRequest,
-    ResetTableWatermarkResponse, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
-    ReviewClassificationRequest, RevokeApiTokenResponse, RevokeSessionResponse,
-    RevokeSessionsResponse, RevokeUserInvitationResponse, RoleRecord, RotatePqcKeysRequest,
-    RotateSecretRequest, Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogMode, RunPartition,
-    RunStatus, RuntimeEnvironmentSettingCategory, RuntimeEnvironmentSettingEntry,
-    RuntimeEnvironmentSettingOverride, RuntimeEnvironmentSettingReloadMode,
-    RuntimeEnvironmentSettingSource, RuntimeEnvironmentSettingValueType,
-    RuntimeEnvironmentSettings, RuntimeEnvironmentSettingsResponse,
-    RuntimeEnvironmentStartupConfig, SchemaChange, SchemaChangeSeverity, SchemaChangeStatus,
-    SchemaChangesSummary, ScimActivityEntry, ScimGroupSummary, ScimTokenSummary, SecretRef,
-    SeedSampleDatasetResponse, SetTableWatermarkRequest, SignupRequest, SignupStatusResponse,
-    SinkPolicyTablesEntry, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
-    SuggestionStatus, SystemStatusResponse, TableWatermark, TableWatermarkListResponse,
-    TestConnectionRequest, TestNotificationChannelDraftRequest,
-    TestNotificationChannelDraftResponse, TestSinkRequest, TestWorkspaceSmtpSettingsRequest,
-    TestWorkspaceSmtpSettingsResponse, TransformPresetExportBundle, TransformPresetRecord,
-    TransformPresetUsage, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
-    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePipelineTagRequest,
-    UpdatePolicyRequest, UpdateRoleRequest, UpdateRuntimeEnvironmentSettingRequest,
-    UpdateScimGroupMappingRequest, UpdateSecretRequest, UpdateSinkRequest,
-    UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSignupSettingsRequest,
-    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UsageExportRow, UsageSummaryResponse,
-    UserProfile, ValidateInvitationResponse, ValidatePasswordResetResponse, WorkerActivityKind,
-    WorkerMemoryTelemetry, WorkerStatus, WorkspacePipelineHealthSummaryResponse,
-    WorkspaceSignupSettings, WorkspaceSmtpSettings,
+    PipelineTimelineResponse, Policy, PolicyDecisionResponse, PolicyExport,
+    PolicyInheritanceStatusResponse, PolicyVersion, PolicyVersionState, PolicyVersionSummary,
+    PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse,
+    PreviewSchemaChangesForDraftRequest, PreviewSchemaChangesForDraftResponse, ProbeJob,
+    ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus,
+    PropagatePolicyDraftOutcome, PropagateTransformPresetRequest, PropagateTransformPresetResponse,
+    PushPartitionLogsRequest, PushPartitionLogsResponse, RecordPostJobResultRequest,
+    ReportProbeProgressRequest, RequestPasswordResetRequest, RequestPasswordResetResponse,
+    ResetPasswordRequest, ResetTableWatermarkResponse, ResolveSchemaChangeRequest,
+    RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
+    RevokeSessionResponse, RevokeSessionsResponse, RevokeUserInvitationResponse, RoleRecord,
+    RotatePqcKeysRequest, RotateSecretRequest, Run, RunListResponse, RunLogEntry, RunLogLevel,
+    RunLogMode, RunPartition, RunStatus, RuntimeEnvironmentSettingCategory,
+    RuntimeEnvironmentSettingEntry, RuntimeEnvironmentSettingOverride,
+    RuntimeEnvironmentSettingReloadMode, RuntimeEnvironmentSettingSource,
+    RuntimeEnvironmentSettingValueType, RuntimeEnvironmentSettings,
+    RuntimeEnvironmentSettingsResponse, RuntimeEnvironmentStartupConfig, SchemaChange,
+    SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary, ScimActivityEntry,
+    ScimGroupSummary, ScimTokenSummary, SecretRef, SeedSampleDatasetResponse,
+    SetTableWatermarkRequest, SignupRequest, SignupStatusResponse, SinkPolicyTablesEntry,
+    SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus,
+    SyncPolicyWithParentRequest, SyncPolicyWithParentResponse, SystemStatusResponse,
+    TableWatermark, TableWatermarkListResponse, TestConnectionRequest,
+    TestNotificationChannelDraftRequest, TestNotificationChannelDraftResponse, TestSinkRequest,
+    TestWorkspaceSmtpSettingsRequest, TestWorkspaceSmtpSettingsResponse,
+    TransformPresetExportBundle, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
+    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
+    UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest,
+    UpdateRuntimeEnvironmentSettingRequest, UpdateScimGroupMappingRequest, UpdateSecretRequest,
+    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
+    UpdateWorkspaceSignupSettingsRequest, UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest,
+    UsageExportRow, UsageSummaryResponse, UserProfile, ValidateInvitationResponse,
+    ValidatePasswordResetResponse, WorkerActivityKind, WorkerMemoryTelemetry, WorkerStatus,
+    WorkspacePipelineHealthSummaryResponse, WorkspaceSignupSettings, WorkspaceSmtpSettings,
+    normalize_optional_worker_zone,
 };
 use crate::notifications::{
     NotificationDispatcherConfig, TransactionalEmailOutcome, build_invitation_email_content,
@@ -918,12 +920,17 @@ pub fn build_router(mut state: AppState) -> Router {
         .route("/api/connections/test", post(test_connection_draft))
         .route(
             "/api/connections/{id}",
-            patch(update_connection).delete(delete_connection),
+            get(get_connection)
+                .patch(update_connection)
+                .delete(delete_connection),
         )
         .route("/api/connections/{id}/test", post(test_connection_by_id))
         .route("/api/sinks", get(list_sinks).post(create_sink))
         .route("/api/sinks/test", post(test_sink_draft))
-        .route("/api/sinks/{id}", patch(update_sink).delete(delete_sink))
+        .route(
+            "/api/sinks/{id}",
+            get(get_sink).patch(update_sink).delete(delete_sink),
+        )
         .route(
             "/api/sinks/{id}/policy-tables",
             get(list_sink_policy_tables),
@@ -1000,8 +1007,17 @@ pub fn build_router(mut state: AppState) -> Router {
         )
         .route("/api/samples/{id}/unmask", post(unmask_sample))
         .route("/api/policies", get(list_policies).post(create_policy))
-        .route("/api/policies/{id}", patch(update_policy))
+        .route("/api/policies/{id}", get(get_policy).patch(update_policy))
         .route("/api/policies/{id}/clone", post(clone_policy))
+        .route(
+            "/api/policies/{id}/inheritance",
+            get(get_policy_inheritance),
+        )
+        .route(
+            "/api/policies/{id}/sync-parent",
+            post(sync_policy_with_parent),
+        )
+        .route("/api/policies/{id}/detach", post(detach_policy))
         .route("/api/policies/{id}/archive", post(archive_policy))
         .route("/api/policies/{id}/restore", post(restore_policy))
         .route(
@@ -1041,7 +1057,9 @@ pub fn build_router(mut state: AppState) -> Router {
         )
         .route(
             "/api/pipelines/{id}",
-            patch(update_pipeline).delete(delete_pipeline),
+            get(get_pipeline)
+                .patch(update_pipeline)
+                .delete(delete_pipeline),
         )
         .route("/api/pipelines/{id}/export", get(export_pipeline))
         .route("/api/pipelines/{id}/clone", post(clone_pipeline))
@@ -1134,7 +1152,10 @@ pub fn build_router(mut state: AppState) -> Router {
             "/api/keys/validate-external-ref",
             post(validate_external_secret_ref),
         )
-        .route("/api/keys/{id}", patch(update_key).delete(delete_key))
+        .route(
+            "/api/keys/{id}",
+            get(get_key).patch(update_key).delete(delete_key),
+        )
         .route("/api/keys/{id}/rotate", post(rotate_key))
         .route("/api/lake/{sink}/duckdb.sql", get(get_lake_duckdb_views))
         .route("/api/audit", get(list_audit))
@@ -1164,7 +1185,9 @@ pub fn build_router(mut state: AppState) -> Router {
         )
         .route(
             "/api/notifications/channels/{id}",
-            patch(update_notification_channel).delete(delete_notification_channel),
+            get(get_notification_channel)
+                .patch(update_notification_channel)
+                .delete(delete_notification_channel),
         )
         .route(
             "/api/notifications/channels/{id}/test",
@@ -1830,13 +1853,35 @@ async fn record_worker_heartbeat_with_telemetry_and_publish(
     memory_telemetry: WorkerMemoryTelemetry,
     now: Timestamp,
 ) -> Result<()> {
+    record_worker_heartbeat_with_telemetry_and_zone_and_publish(
+        state,
+        worker_id,
+        activity_kind,
+        active_job_id,
+        memory_telemetry,
+        None,
+        now,
+    )
+    .await
+}
+
+async fn record_worker_heartbeat_with_telemetry_and_zone_and_publish(
+    state: &AppState,
+    worker_id: &str,
+    activity_kind: WorkerActivityKind,
+    active_job_id: Option<String>,
+    memory_telemetry: WorkerMemoryTelemetry,
+    reported_zone: Option<Option<String>>,
+    now: Timestamp,
+) -> Result<()> {
     if let Some(transition) = state
         .store
-        .record_worker_activity_with_telemetry(
+        .record_worker_activity_with_telemetry_and_zone(
             worker_id,
             activity_kind,
             active_job_id,
             memory_telemetry,
+            reported_zone,
             now,
         )
         .await?
@@ -3610,6 +3655,15 @@ async fn list_connections(
     Ok(Json(state.store.list_connections().await?))
 }
 
+async fn get_connection(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(connection_id): ApiPath<Uuid>,
+) -> Result<Json<Connection>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(state.store.get_connection(connection_id).await?))
+}
+
 #[derive(Debug, Deserialize)]
 struct ConnectionsOverviewQuery {
     snapshot_limit: Option<usize>,
@@ -3829,6 +3883,7 @@ enum ProbeTargetInput {
         config: serde_json::Value,
         secret_id: Option<Uuid>,
         ssh_tunnel_secret_id: Option<Uuid>,
+        worker_zone: Option<String>,
     },
     Saved {
         target_kind: ProbeJobTargetKind,
@@ -3999,6 +4054,7 @@ async fn execute_probe(
         config,
         secret_id,
         ssh_tunnel_secret_id,
+        worker_zone,
     ) = match input {
         ProbeTargetInput::Draft {
             target_kind,
@@ -4008,6 +4064,7 @@ async fn execute_probe(
             config,
             secret_id,
             ssh_tunnel_secret_id,
+            worker_zone,
         } => (
             target_kind,
             None,
@@ -4017,6 +4074,8 @@ async fn execute_probe(
             config,
             secret_id,
             ssh_tunnel_secret_id,
+            normalize_optional_worker_zone(worker_zone.as_deref())
+                .map_err(ServerError::Validation)?,
         ),
         ProbeTargetInput::Saved {
             target_kind: ProbeJobTargetKind::Connection,
@@ -4049,6 +4108,7 @@ async fn execute_probe(
                 conn.config,
                 conn.secret_id,
                 conn.ssh_tunnel_secret_id,
+                conn.worker_zone,
             )
         }
         ProbeTargetInput::Saved {
@@ -4082,6 +4142,7 @@ async fn execute_probe(
                 sink.config,
                 sink.secret_id,
                 sink.ssh_tunnel_secret_id,
+                sink.worker_zone,
             )
         }
     };
@@ -4095,6 +4156,7 @@ async fn execute_probe(
                 config,
                 secret_id,
                 ssh_tunnel_secret_id,
+                worker_zone: worker_zone.clone(),
             };
             let preflight = preflight_connection_probe_for_user(
                 state.store.as_ref(),
@@ -4111,6 +4173,7 @@ async fn execute_probe(
                 object_store_url: None,
                 secret_id: req.secret_id,
                 ssh_tunnel_secret_id: req.ssh_tunnel_secret_id,
+                worker_zone,
             };
             (preflight, target)
         }
@@ -4122,6 +4185,7 @@ async fn execute_probe(
                 config,
                 secret_id,
                 ssh_tunnel_secret_id,
+                worker_zone: worker_zone.clone(),
             };
             let preflight = preflight_sink_probe_for_user(
                 state.store.as_ref(),
@@ -4138,6 +4202,7 @@ async fn execute_probe(
                 object_store_url: req.object_store_url,
                 secret_id: req.secret_id,
                 ssh_tunnel_secret_id: req.ssh_tunnel_secret_id,
+                worker_zone,
             };
             (preflight, target)
         }
@@ -4163,6 +4228,7 @@ async fn test_connection_draft(
                 config: req.config,
                 secret_id: req.secret_id,
                 ssh_tunnel_secret_id: req.ssh_tunnel_secret_id,
+                worker_zone: req.worker_zone,
             },
         )
         .await?,
@@ -4193,6 +4259,15 @@ async fn list_sinks(
 ) -> Result<Json<Vec<SinkRecord>>> {
     user.require_permission(Permission::CatalogRead)?;
     Ok(Json(state.store.list_sinks().await?))
+}
+
+async fn get_sink(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(sink_id): ApiPath<Uuid>,
+) -> Result<Json<SinkRecord>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(state.store.get_sink(sink_id).await?))
 }
 
 async fn create_sink(
@@ -4399,6 +4474,7 @@ async fn test_sink_draft(
                 config: req.config,
                 secret_id: req.secret_id,
                 ssh_tunnel_secret_id: req.ssh_tunnel_secret_id,
+                worker_zone: req.worker_zone,
             },
         )
         .await?,
@@ -5153,6 +5229,15 @@ async fn list_policies(
     ))
 }
 
+async fn get_policy(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(policy_id): ApiPath<Uuid>,
+) -> Result<Json<Policy>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(state.store.get_policy(policy_id).await?))
+}
+
 async fn create_policy(
     user: AuthUser,
     State(state): State<AppState>,
@@ -5228,6 +5313,70 @@ async fn clone_policy(
         EventSeverity::Success,
     );
     Ok((StatusCode::CREATED, Json(cloned)))
+}
+
+async fn get_policy_inheritance(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(policy_id): ApiPath<Uuid>,
+) -> Result<Json<PolicyInheritanceStatusResponse>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(state.store.get_policy_inheritance(policy_id).await?))
+}
+
+async fn sync_policy_with_parent(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(policy_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<SyncPolicyWithParentRequest>,
+) -> Result<(StatusCode, Json<SyncPolicyWithParentResponse>)> {
+    user.require_permission(Permission::PoliciesAuthor)?;
+    let synced = state
+        .store
+        .sync_policy_with_parent(&user, policy_id, req)
+        .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::PolicyVersionCreated,
+        "policy_version",
+        synced.version.id.to_string(),
+        Some(policy_id.to_string()),
+        format!(
+            "{} synced child policy \"{}\" with parent v{} (draft v{})",
+            user.profile.username,
+            synced.policy.name,
+            synced.to_parent_version,
+            synced.version.version
+        ),
+        None,
+        EventSeverity::Success,
+    );
+    Ok((StatusCode::CREATED, Json(synced)))
+}
+
+async fn detach_policy(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(policy_id): ApiPath<Uuid>,
+) -> Result<Json<Policy>> {
+    user.require_permission(Permission::PoliciesAuthor)?;
+    let detached = state.store.detach_policy(&user, policy_id).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::PolicyUpdated,
+        "policy",
+        detached.id.to_string(),
+        None,
+        format!(
+            "{} detached policy \"{}\" from its parent",
+            user.profile.username, detached.name
+        ),
+        None,
+        EventSeverity::Info,
+    );
+    Ok(Json(detached))
 }
 
 async fn archive_policy(
@@ -5803,6 +5952,15 @@ async fn list_pipelines(
     user.require_permission(Permission::CatalogRead)?;
     let params = parse_pipeline_list_params(query)?;
     Ok(Json(state.store.list_pipelines_filtered(params).await?))
+}
+
+async fn get_pipeline(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(pipeline_id): ApiPath<Uuid>,
+) -> Result<Json<Pipeline>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(state.store.get_pipeline(pipeline_id).await?))
 }
 
 async fn get_workspace_pipeline_health_summary(
@@ -6892,6 +7050,8 @@ async fn lease_work(
     user.require_permission(Permission::RunsExecute)?;
     let now = Timestamp::now();
     let worker_id = req.worker_id.clone();
+    let reported_zone =
+        normalize_optional_worker_zone(req.zone.as_deref()).map_err(ServerError::Validation)?;
     let memory_telemetry = WorkerMemoryTelemetry {
         default_memory_limit_bytes: req.default_memory_limit_bytes,
         effective_memory_ceiling_bytes: req.effective_memory_ceiling_bytes,
@@ -6909,12 +7069,13 @@ async fn lease_work(
         ),
         LeasedWork::None => (WorkerActivityKind::Idle, None),
     };
-    record_worker_heartbeat_with_telemetry_and_publish(
+    record_worker_heartbeat_with_telemetry_and_zone_and_publish(
         &state,
         &worker_id,
         activity_kind,
         active_job_id,
         memory_telemetry,
+        Some(reported_zone),
         now,
     )
     .await?;
@@ -6983,6 +7144,8 @@ async fn lease_partition(
     user.require_permission(Permission::RunsExecute)?;
     let now = Timestamp::now();
     let worker_id = req.worker_id.clone();
+    let reported_zone =
+        normalize_optional_worker_zone(req.zone.as_deref()).map_err(ServerError::Validation)?;
     let memory_telemetry = WorkerMemoryTelemetry {
         default_memory_limit_bytes: req.default_memory_limit_bytes,
         effective_memory_ceiling_bytes: req.effective_memory_ceiling_bytes,
@@ -6992,12 +7155,13 @@ async fn lease_partition(
         Some(leased) => (WorkerActivityKind::Partition, Some(leased.id.to_string())),
         None => (WorkerActivityKind::Idle, None),
     };
-    record_worker_heartbeat_with_telemetry_and_publish(
+    record_worker_heartbeat_with_telemetry_and_zone_and_publish(
         &state,
         &worker_id,
         activity_kind,
         active_job_id,
         memory_telemetry,
+        Some(reported_zone),
         now,
     )
     .await?;
@@ -7163,10 +7327,28 @@ async fn lease_discovery_job(
     ApiJson(req): ApiJson<LeaseDiscoveryJobRequest>,
 ) -> Result<Json<LeaseDiscoveryJobResponse>> {
     user.require_permission(Permission::RunsExecute)?;
-    let lease = state
-        .store
-        .lease_next_discovery_job(req, Timestamp::now())
-        .await?;
+    let now = Timestamp::now();
+    let worker_id = req.worker_id.clone();
+    let reported_zone =
+        normalize_optional_worker_zone(req.zone.as_deref()).map_err(ServerError::Validation)?;
+    let lease = state.store.lease_next_discovery_job(req, now).await?;
+    let (activity_kind, active_job_id) = match &lease {
+        Some(leased) => (
+            WorkerActivityKind::Discovery,
+            Some(leased.job.id.to_string()),
+        ),
+        None => (WorkerActivityKind::Idle, None),
+    };
+    record_worker_heartbeat_with_telemetry_and_zone_and_publish(
+        &state,
+        &worker_id,
+        activity_kind,
+        active_job_id,
+        WorkerMemoryTelemetry::default(),
+        Some(reported_zone),
+        now,
+    )
+    .await?;
     if let Some(ref leased) = lease {
         emit_event(
             &state,
@@ -7341,10 +7523,25 @@ async fn lease_probe_job(
     ApiJson(req): ApiJson<LeaseProbeJobRequest>,
 ) -> Result<Json<LeaseProbeJobResponse>> {
     user.require_permission(Permission::RunsExecute)?;
-    let lease = state
-        .store
-        .lease_next_probe_job(req, Timestamp::now())
-        .await?;
+    let now = Timestamp::now();
+    let worker_id = req.worker_id.clone();
+    let reported_zone =
+        normalize_optional_worker_zone(req.zone.as_deref()).map_err(ServerError::Validation)?;
+    let lease = state.store.lease_next_probe_job(req, now).await?;
+    let (activity_kind, active_job_id) = match &lease {
+        Some(leased) => (WorkerActivityKind::Probe, Some(leased.job.id.to_string())),
+        None => (WorkerActivityKind::Idle, None),
+    };
+    record_worker_heartbeat_with_telemetry_and_zone_and_publish(
+        &state,
+        &worker_id,
+        activity_kind,
+        active_job_id,
+        WorkerMemoryTelemetry::default(),
+        Some(reported_zone),
+        now,
+    )
+    .await?;
     if let Some(ref leased) = lease {
         emit_event(
             &state,
@@ -7466,6 +7663,15 @@ async fn fail_probe_job(
 async fn list_keys(user: AuthUser, State(state): State<AppState>) -> Result<Json<Vec<SecretRef>>> {
     user.require_permission(Permission::KeysRead)?;
     Ok(Json(state.store.list_secrets().await?))
+}
+
+async fn get_key(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(secret_id): ApiPath<Uuid>,
+) -> Result<Json<SecretRef>> {
+    user.require_permission(Permission::KeysRead)?;
+    Ok(Json(state.store.get_secret(secret_id).await?))
 }
 
 async fn list_connection_credential_keys(
@@ -8301,6 +8507,17 @@ async fn list_notification_channels(
 ) -> Result<Json<Vec<NotificationChannel>>> {
     user.require_permission(Permission::NotificationsManage)?;
     Ok(Json(state.store.list_notification_channels().await?))
+}
+
+async fn get_notification_channel(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(channel_id): ApiPath<Uuid>,
+) -> Result<Json<NotificationChannel>> {
+    user.require_permission(Permission::NotificationsManage)?;
+    Ok(Json(
+        state.store.get_notification_channel(channel_id).await?,
+    ))
 }
 
 async fn create_notification_channel(

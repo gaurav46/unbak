@@ -8,6 +8,7 @@ use std::fmt;
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use uuid::Uuid;
 
 pub use unbak_classify::{ColumnRule, ColumnTypeClass, RulePack};
@@ -573,15 +574,69 @@ pub struct WorkerMemoryTelemetry {
     pub effective_memory_ceiling_bytes: Option<u64>,
 }
 
+/// Maximum allowed length (in ASCII bytes) for a worker zone label.
+pub const MAX_WORKER_ZONE_LEN: usize = 63;
+
+/// Normalize and validate a worker zone label.
+///
+/// Trims leading/trailing whitespace and lowercases ASCII characters. Empty or whitespace-only
+/// strings normalize to `Ok(None)`. Non-empty values must be 1..=63 characters containing only
+/// lowercase ASCII letters (`a-z`), digits (`0-9`), and hyphens (`-`), and must start and end
+/// with an alphanumeric character.
+///
+/// # Errors
+/// Returns a descriptive validation message if the zone label exceeds 63 characters or contains
+/// disallowed characters.
+pub fn normalize_worker_zone(raw: &str) -> std::result::Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let normalized = trimmed.to_ascii_lowercase();
+    if normalized.len() > MAX_WORKER_ZONE_LEN {
+        return Err(format!(
+            "worker zone must be at most {MAX_WORKER_ZONE_LEN} characters"
+        ));
+    }
+    if normalized.starts_with('-')
+        || normalized.ends_with('-')
+        || !normalized
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(
+            "worker zone must contain only lowercase ASCII letters, digits, and hyphens, and start and end with a letter or digit".to_owned(),
+        );
+    }
+    Ok(Some(normalized))
+}
+
+/// Normalize and validate an optional worker zone label.
+///
+/// # Errors
+/// Returns a descriptive validation message if `raw` is `Some` and fails [`normalize_worker_zone`].
+pub fn normalize_optional_worker_zone(
+    raw: Option<&str>,
+) -> std::result::Result<Option<String>, String> {
+    match raw {
+        None => Ok(None),
+        Some(value) => normalize_worker_zone(value),
+    }
+}
+
 /// Public status record for a passively tracked `unbak-worker` instance returned by
 /// `GET /api/system/workers`.
 ///
-/// Security invariant: exposes worker identifier, timestamps, health state, opaque job IDs, and
-/// numeric byte memory limits only — never secrets, bearer tokens, or host file paths.
+/// Security invariant: exposes worker identifier, timestamps, health state, opaque job IDs,
+/// optional zone tag, and numeric byte memory limits only — never secrets, bearer tokens, or host
+/// file paths.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkerStatus {
     /// Worker instance identifier reported on lease/heartbeat payloads.
     pub worker_id: String,
+    /// Optional worker zone label reported on lease payloads (`None` for unzoned default workers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
     /// Derived worker health state (`online`, `stale`, or `offline`).
     pub status: WorkerHealthStatus,
     /// UTC timestamp when the worker started its current online session.
@@ -2156,6 +2211,9 @@ pub struct Connection {
     /// Optional reference to an envelope-encrypted SSH tunnel secret (`ssh_tunnel_credential`).
     #[serde(default)]
     pub ssh_tunnel_secret_id: Option<Uuid>,
+    /// Optional worker zone label restricting probes and discovery scans for this connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_zone: Option<String>,
     /// Creator user ID.
     pub created_by: Option<Uuid>,
     /// Creation timestamp.
@@ -2223,6 +2281,9 @@ pub struct CreateConnectionRequest {
     /// Optional encrypted SSH tunnel secret reference ID (`ssh_tunnel_credential`).
     #[serde(default)]
     pub ssh_tunnel_secret_id: Option<Uuid>,
+    /// Optional worker zone label restricting probes and discovery scans for this connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_zone: Option<String>,
 }
 
 /// Request body for `PATCH /api/connections/{id}`.
@@ -2251,6 +2312,13 @@ pub struct UpdateConnectionRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub ssh_tunnel_secret_id: Option<Option<Uuid>>,
+    /// Optional updated worker zone label (`null` clears to default unzoned; omitted leaves unchanged).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub worker_zone: Option<Option<String>>,
 }
 
 /// Response returned by `DELETE /api/connections/{id}`.
@@ -2280,6 +2348,9 @@ pub struct SinkRecord {
     /// Optional encrypted SSH tunnel secret reference ID (`ssh_tunnel_credential`).
     #[serde(default)]
     pub ssh_tunnel_secret_id: Option<Uuid>,
+    /// Optional worker zone label restricting probes for this sink.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_zone: Option<String>,
     /// Creator user ID.
     pub created_by: Option<Uuid>,
     /// Creation timestamp.
@@ -2306,6 +2377,9 @@ pub struct CreateSinkRequest {
     /// Optional encrypted SSH tunnel secret reference ID (`ssh_tunnel_credential`).
     #[serde(default)]
     pub ssh_tunnel_secret_id: Option<Uuid>,
+    /// Optional worker zone label restricting probes for this sink.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_zone: Option<String>,
 }
 
 /// Request body for `PATCH /api/sinks/{id}`.
@@ -2341,6 +2415,13 @@ pub struct UpdateSinkRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub ssh_tunnel_secret_id: Option<Option<Uuid>>,
+    /// Optional updated worker zone label (`null` clears to default unzoned; omitted leaves unchanged).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub worker_zone: Option<Option<String>>,
 }
 
 /// Response returned by `DELETE /api/sinks/{id}`.
@@ -2391,6 +2472,9 @@ pub struct TestConnectionRequest {
     /// Optional encrypted SSH tunnel secret reference ID (`ssh_tunnel_credential`).
     #[serde(default)]
     pub ssh_tunnel_secret_id: Option<Uuid>,
+    /// Optional worker zone label restricting which workers may execute this draft probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_zone: Option<String>,
 }
 
 /// Request body for `POST /api/sinks/test`.
@@ -2411,6 +2495,9 @@ pub struct TestSinkRequest {
     /// Optional encrypted SSH tunnel secret reference ID (`ssh_tunnel_credential`).
     #[serde(default)]
     pub ssh_tunnel_secret_id: Option<Uuid>,
+    /// Optional worker zone label restricting which workers may execute this draft probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_zone: Option<String>,
 }
 
 /// Outcome severity for a single connection/sink probe step.
@@ -2585,12 +2672,15 @@ pub struct CatalogTableDto {
 }
 
 /// Response returned by `GET /api/snapshots/{id}/catalog`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CatalogResponse {
     /// Snapshot metadata.
     pub snapshot: SourceSnapshot,
     /// Tables discovered in this snapshot.
     pub tables: Vec<CatalogTableDto>,
+    /// Bounded JSON column schemas discovered for semi-structured columns in this snapshot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub json_schemas: Vec<JsonColumnSchemaDto>,
 }
 
 /// Kind of structural schema change detected between consecutive snapshots of a connection.
@@ -3236,11 +3326,13 @@ pub enum ColumnAction {
     EventTimestamps,
     /// Two-pass density-aware geographic coordinate generator over paired `(lat, lon)` columns.
     Geo,
+    /// Element-wise transformation over a 1D array/list column (`LogicalType::List`).
+    ArrayMap,
 }
 
 impl ColumnAction {
     /// Exhaustive, canonical ordering of all [`ColumnAction`] variants.
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 31] = [
         Self::Keep,
         Self::Drop,
         Self::Null,
@@ -3271,6 +3363,7 @@ impl ColumnAction {
         Self::Continuous,
         Self::EventTimestamps,
         Self::Geo,
+        Self::ArrayMap,
     ];
 
     /// Canonical snake_case wire representation.
@@ -3306,6 +3399,7 @@ impl ColumnAction {
             Self::Continuous => "continuous",
             Self::EventTimestamps => "event_timestamps",
             Self::Geo => "geo",
+            Self::ArrayMap => "array_map",
         }
     }
 }
@@ -3456,6 +3550,20 @@ pub struct CsvDefaultRuleParam {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_name: Option<String>,
     /// Optional typed transform parameters for the leaf `action`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform_params: Option<Box<TransformParams>>,
+}
+
+/// Inner element transformation rule for [`ColumnAction::ArrayMap`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ArrayElementRuleParam {
+    /// Element-wise transformation action (nested `array_map` and cross-element/two-pass actions are forbidden).
+    pub action: ColumnAction,
+    /// Optional logical key reference name for keyed element actions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_name: Option<String>,
+    /// Optional typed transform parameters for the element `action`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transform_params: Option<Box<TransformParams>>,
 }
@@ -3683,6 +3791,15 @@ pub struct TransformParams {
     /// Exclusive upper bound ISO 8601 date, time, or timestamp literal for `random_timestamp`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_timestamp: Option<String>,
+    /// Inner element transformation rule for `array_map`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub element_rule: Option<Box<ArrayElementRuleParam>>,
+    /// Preserve `NULL` elements inside arrays as `NULL` for `array_map` (default: `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserve_null_elements: Option<bool>,
+    /// Fallback behavior when an element fails parsing or transformation in `array_map` (default: `null`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_element_error: Option<ParseErrorFallback>,
 }
 
 impl TransformParams {
@@ -3752,6 +3869,9 @@ impl TransformParams {
             && self.min_cell_count.is_none()
             && self.start_timestamp.is_none()
             && self.end_timestamp.is_none()
+            && self.element_rule.is_none()
+            && self.preserve_null_elements.is_none()
+            && self.on_element_error.is_none()
     }
 }
 
@@ -4082,6 +4202,9 @@ pub struct PolicyColumnRule {
     /// referencing foreign keys.
     #[serde(default, skip_serializing_if = "is_false")]
     pub fk_override: bool,
+    /// When `true` on a parent policy, linked child policies cannot override or remove this column's rule.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub locked_for_children: bool,
 }
 
 /// Parameterized conditional column override specification within a [`PolicyRowRule`].
@@ -4482,6 +4605,21 @@ pub struct Policy {
     /// User ID that archived the policy (`None` if active).
     #[serde(default)]
     pub archived_by: Option<Uuid>,
+    /// Optional parent policy ID when this policy is a linked child inheriting rules from a parent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_policy_id: Option<Uuid>,
+    /// Approved parent policy version number currently inherited by this child policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_parent_version: Option<u32>,
+    /// Server-enriched parent policy name for linked child policies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_policy_name: Option<String>,
+    /// Server-enriched highest approved version number on the parent policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_latest_approved_version: Option<u32>,
+    /// Server-enriched flag indicating whether a newer approved parent policy version is available to sync.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_update_available: Option<bool>,
 }
 
 /// Request body for `POST /api/policies`.
@@ -4529,6 +4667,17 @@ const fn default_copy_rules() -> bool {
     true
 }
 
+/// Inheritance link mode when cloning an existing policy via `POST /api/policies/{id}/clone`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyInheritanceMode {
+    /// Standalone copy with no ongoing link to the source policy (default).
+    #[default]
+    Detached,
+    /// Linked child policy that inherits approved parent rules and stores targeted override patches.
+    LinkedChild,
+}
+
 /// Request body for `POST /api/policies/{id}/clone`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClonePolicyRequest {
@@ -4552,6 +4701,232 @@ pub struct ClonePolicyRequest {
     /// Optional explicit source version to copy when `copy_rules` is `true` (defaults to latest version).
     #[serde(default)]
     pub source_version: Option<u32>,
+    /// Inheritance link mode (`detached` by default, or `linked_child` to derive a linked child policy).
+    #[serde(default)]
+    pub inheritance_mode: PolicyInheritanceMode,
+}
+
+/// Child table-level override entry stored inside a [`PolicyOverridePatch`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicyTableOverride {
+    /// Source schema name.
+    pub schema_name: String,
+    /// Source table name.
+    pub table_name: String,
+    /// When `true`, removes a non-locked parent table from the child policy.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub excluded: bool,
+    /// Optional overridden table execution mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<TableMode>,
+    /// Optional overridden incremental watermark configuration (`Some(None)` clears, `Some(Some(cfg))` sets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incremental: Option<Option<PolicyIncrementalConfig>>,
+    /// Optional overridden primary entity type (`Some(None)` clears, `Some(Some(val))` sets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_type: Option<Option<String>>,
+    /// Optional overridden entity key column (`Some(None)` clears, `Some(Some(val))` sets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_key_column: Option<Option<String>>,
+}
+
+/// Child column-level override entry stored inside a [`PolicyOverridePatch`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicyColumnOverride {
+    /// Source schema name.
+    pub schema_name: String,
+    /// Source table name.
+    pub table_name: String,
+    /// Source column name.
+    pub column: String,
+    /// Replacement column rule (`None` removes a non-locked inherited column from the child allow-list).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<PolicyColumnRule>,
+}
+
+/// Child row-rule override entry stored inside a [`PolicyOverridePatch`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicyRowOverride {
+    /// Source schema name.
+    pub schema_name: String,
+    /// Source table name.
+    pub table_name: String,
+    /// Replacement row rules for this table in the child policy.
+    #[serde(default)]
+    pub rows: Vec<PolicyRowRule>,
+}
+
+/// Child subsetting configuration override stored inside a [`PolicyOverridePatch`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PolicySubsettingOverride {
+    /// Replacement subsetting config (`None` disables inherited subsetting in the child).
+    #[serde(default)]
+    pub config: Option<PolicySubsettingConfig>,
+}
+
+/// Structured child override patch layered deterministically onto an approved parent [`PolicyDefinition`].
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PolicyOverridePatch {
+    /// Table-level additions, exclusions, or mode/entity overrides.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub table_overrides: Vec<PolicyTableOverride>,
+    /// Column-level rule overrides, additions, or exclusions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub column_overrides: Vec<PolicyColumnOverride>,
+    /// Per-table row-rule overrides.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub row_overrides: Vec<PolicyRowOverride>,
+    /// Optional policy-level subsetting override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subsetting_override: Option<PolicySubsettingOverride>,
+    /// Optional replacement virtual foreign keys list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtual_foreign_keys_override: Option<Vec<PolicyVirtualForeignKey>>,
+}
+
+impl PolicyOverridePatch {
+    /// Returns `true` when this patch contains no table, column, row, subsetting, or VFK overrides.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.table_overrides.is_empty()
+            && self.column_overrides.is_empty()
+            && self.row_overrides.is_empty()
+            && self.subsetting_override.is_none()
+            && self.virtual_foreign_keys_override.is_none()
+    }
+}
+
+/// Category of inheritance conflict reported when resolving or syncing a child policy with its parent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyInheritanceConflictKind {
+    /// Child override attempted to modify or remove a parent-locked sensitivity rule.
+    LockedByParent,
+    /// Parent policy removed a table that the child policy had overridden.
+    ParentRemovedTable,
+    /// Parent policy removed a column that the child policy had overridden.
+    ParentRemovedColumn,
+    /// Parent policy updated a column rule that the child policy also overrides (child override kept for review).
+    ParentModifiedOverriddenColumn,
+    /// Newly inherited parent column was auto-hardened to satisfy child `lower-env` guardrails.
+    LowerEnvGuardrailAdjusted,
+}
+
+/// Structured conflict entry returned during parent-child sync or validation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicyInheritanceConflict {
+    /// Conflict category.
+    pub kind: PolicyInheritanceConflictKind,
+    /// Affected source schema name, if applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_name: Option<String>,
+    /// Affected source table name, if applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_name: Option<String>,
+    /// Affected source column name, if applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<String>,
+    /// Human-readable explanation of the conflict and resolution taken.
+    pub message: String,
+}
+
+/// Per-column rule origin label for linked child policies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyColumnOriginKind {
+    /// Rule is inherited unchanged from the referenced parent policy version.
+    Inherited,
+    /// Rule is newly added in the parent policy version relative to the previous inherited version.
+    InheritedNew,
+    /// Rule is locally overridden in the child policy.
+    Overridden,
+    /// Rule is locked by the parent policy and cannot be overridden or removed in the child.
+    LockedByParent,
+    /// Column exists only in the child policy (not present in the parent policy).
+    ChildOnly,
+}
+
+/// Per-column origin metadata returned by `GET /api/policies/{id}/inheritance`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicyColumnOrigin {
+    /// Source schema name.
+    pub schema_name: String,
+    /// Source table name.
+    pub table_name: String,
+    /// Source column name.
+    pub column: String,
+    /// Origin classification of this column rule.
+    pub origin: PolicyColumnOriginKind,
+    /// Parent policy's column rule when present in the referenced parent version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_rule: Option<PolicyColumnRule>,
+    /// Parent version number where this column first appeared (populated for `inherited_new`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub introduced_in_parent_version: Option<u32>,
+}
+
+/// Request body for `POST /api/policies/{id}/sync-parent`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SyncPolicyWithParentRequest {
+    /// Optional explicit approved parent version to sync to (defaults to parent's `latest_approved_version`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_version: Option<u32>,
+}
+
+/// Response returned by `POST /api/policies/{id}/sync-parent`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SyncPolicyWithParentResponse {
+    /// Updated child policy header (with updated `inherited_parent_version` and `latest_version`).
+    pub policy: Policy,
+    /// Newly staged child draft [`PolicyVersion`] containing the merged definition and updated override patch.
+    pub version: PolicyVersion,
+    /// Previously inherited parent version number (`None` if initial sync).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_parent_version: Option<u32>,
+    /// Target approved parent version number synced into the new child draft.
+    pub to_parent_version: u32,
+    /// Count of newly added parent column rules included in this sync.
+    pub added_parent_rules: usize,
+    /// Count of updated parent column rules propagated in this sync.
+    pub updated_parent_rules: usize,
+    /// Count of local child overrides preserved across the sync.
+    pub kept_overrides: usize,
+    /// Conflicts or adjustments flagged for author review before four-eyes submission.
+    #[serde(default)]
+    pub conflicts: Vec<PolicyInheritanceConflict>,
+}
+
+/// Response returned by `GET /api/policies/{id}/inheritance`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PolicyInheritanceStatusResponse {
+    /// Child policy ID.
+    pub policy_id: Uuid,
+    /// Linked parent policy ID (`None` if standalone/detached).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_policy_id: Option<Uuid>,
+    /// Linked parent policy name (`None` if standalone/detached).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_policy_name: Option<String>,
+    /// Approved parent version currently inherited by the child policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_parent_version: Option<u32>,
+    /// Highest approved version currently available on the parent policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_latest_approved_version: Option<u32>,
+    /// Whether a newer approved parent version exists beyond `inherited_parent_version`.
+    pub parent_update_available: bool,
+    /// Count of new parent column rules in `parent_latest_approved_version` relative to `inherited_parent_version`.
+    pub pending_new_parent_rules: usize,
+    /// Count of modified parent column rules in `parent_latest_approved_version` relative to `inherited_parent_version`.
+    pub pending_updated_parent_rules: usize,
+    /// Count of active local overrides on the child policy's latest version.
+    pub local_override_count: usize,
+    /// Approved parent definition at `inherited_parent_version` (used by the UI for `Revert to parent`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_definition: Option<PolicyDefinition>,
+    /// Per-column rule origins for the child policy's latest version.
+    #[serde(default)]
+    pub column_origins: Vec<PolicyColumnOrigin>,
 }
 
 /// Immutable policy version row.
@@ -4577,6 +4952,12 @@ pub struct PolicyVersion {
     pub definition: PolicyDefinition,
     /// SHA-256 hex digest of canonical serialized `definition`.
     pub definition_hash: String,
+    /// Approved parent policy version number this child version inherited from (`None` for standalone policies).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_parent_version: Option<u32>,
+    /// Structured child override patch layered onto the referenced parent version (`None` for standalone policies).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_patch: Option<PolicyOverridePatch>,
     /// Creation timestamp.
     pub created_at: Timestamp,
     /// Timestamp when submitted for review.
@@ -4613,6 +4994,12 @@ pub struct PolicyVersionSummary {
     pub definition: Option<PolicyDefinition>,
     /// SHA-256 hex digest of canonical serialized `definition`.
     pub definition_hash: String,
+    /// Approved parent policy version number this child version inherited from (`None` for standalone policies).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_parent_version: Option<u32>,
+    /// Structured child override patch layered onto the referenced parent version (`None` for standalone policies).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_patch: Option<PolicyOverridePatch>,
     /// Creation timestamp.
     pub created_at: Timestamp,
     /// Timestamp when submitted for review.
@@ -4626,6 +5013,9 @@ pub struct PolicyVersionSummary {
 pub struct CreatePolicyVersionRequest {
     /// Declarative table/column/row rules.
     pub definition: PolicyDefinition,
+    /// Optional explicit structured child override patch (computed automatically from `definition` when omitted on a linked child policy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_patch: Option<PolicyOverridePatch>,
 }
 
 /// Approval decision recorded in `approvals`.
@@ -4743,6 +5133,28 @@ pub const MAX_TABLE_SAMPLE_BYTES: usize = 64 * 1024;
 /// [`CompleteDiscoveryJobRequest`], leaving ample headroom for catalog metadata and suggestions
 /// under the server's 2 MiB default HTTP body limit.
 pub const MAX_DISCOVERY_TABLE_SAMPLES_BYTES: usize = 1024 * 1024;
+
+/// Maximum JSON nesting depth traversed during worker discovery schema extraction.
+pub const MAX_JSON_SCHEMA_DEPTH: usize = 16;
+
+/// Maximum unique normalized JSONPath nodes retained per discovered JSON column.
+pub const MAX_JSON_SCHEMA_PATHS_PER_COLUMN: usize = 256;
+
+/// Maximum leaf-masked JSON sample documents captured per JSON column for Single view and preview.
+pub const MAX_JSON_SCHEMA_SAMPLE_ROWS: usize = 100;
+
+/// Maximum masked leaf sample previews retained per discovered JSON schema node.
+pub const MAX_JSON_SCHEMA_LEAF_SAMPLES: usize = 3;
+
+/// Maximum UTF-8 byte length for a single masked leaf sample value in JSON schema metadata.
+pub const MAX_JSON_SCHEMA_LEAF_BYTES: usize = 128;
+
+/// Maximum serialized JSON byte budget for a single column's [`JsonColumnSchemaDto`].
+pub const MAX_JSON_SCHEMA_COLUMN_BYTES: usize = 64 * 1024;
+
+/// Maximum total serialized JSON byte budget across all `json_schemas` in a
+/// [`CompleteDiscoveryJobRequest`].
+pub const MAX_DISCOVERY_JSON_SCHEMAS_BYTES: usize = 256 * 1024;
 
 /// Maximum number of columns allowed in a single `POST /api/policies/{id}/preview` request.
 pub const MAX_PREVIEW_COLUMNS: usize = 64;
@@ -5926,6 +6338,78 @@ pub struct PipelineScheduleEntryInput {
     pub enabled: bool,
 }
 
+/// Default per-partition rejected-row threshold when `quarantine_continue` mode is active.
+pub const DEFAULT_MAX_REJECTED_ROWS_PER_PARTITION: u64 = 500;
+
+/// Maximum configurable per-partition rejected-row limit.
+pub const MAX_REJECTED_ROWS_PER_PARTITION_LIMIT: u64 = 1_000_000;
+
+/// Dead-letter handling mode for non-retryable row-level data errors during partition execution.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeadLetterMode {
+    /// Fail the entire partition on the first non-retryable data error (strict default).
+    #[default]
+    FailPartition,
+    /// Isolate malformed rows into an object-store dead-letter artifact and continue writing valid rows
+    /// up to `max_rejected_rows_per_partition`.
+    QuarantineContinue,
+}
+
+impl DeadLetterMode {
+    /// Canonical lowercase wire representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FailPartition => "fail_partition",
+            Self::QuarantineContinue => "quarantine_continue",
+        }
+    }
+}
+
+/// Opt-in pipeline dead-letter capture policy for isolating malformed rows to object storage.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeadLetterPolicy {
+    /// Failure handling mode (`fail_partition` by default or `quarantine_continue`).
+    #[serde(default)]
+    pub mode: DeadLetterMode,
+    /// Maximum rejected rows permitted per partition before failing the partition (`1..=1_000_000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rejected_rows_per_partition: Option<u64>,
+    /// Object-store URI prefix where dead-letter artifacts are written (for example `s3://bucket/prefix/`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri_prefix: Option<String>,
+    /// Optional workspace KEK / envelope-encryption key identifier used to encrypt dead-letter payloads.
+    /// Required when `mode` is `quarantine_continue` (ADR 0008).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encryption_key_id: Option<String>,
+    /// Optional encryption key version recorded for governance and compliance reporting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encryption_key_version: Option<u32>,
+    /// Explicit policy-governed allowlist of source columns permitted in dead-letter artifacts
+    /// (ADR 0006 deny-by-default). When empty, dead-letter artifacts contain only value-free
+    /// error metadata columns and zero source columns.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_columns: Vec<String>,
+}
+
+/// Value-free metadata for an object-store dead-letter artifact written for a partition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeadLetterArtifact {
+    /// Object-store URI of the dead-letter artifact.
+    pub uri: String,
+    /// Number of rejected rows contained in this artifact.
+    pub row_count: u64,
+    /// Encoded payload size in bytes.
+    pub byte_size: u64,
+    /// Optional KEK or envelope-encryption key identifier used to encrypt this artifact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
+    /// Optional encryption key version used to encrypt this artifact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_version: Option<u32>,
+}
+
 /// Pipeline binding a connection, sink, and approved policy version.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Pipeline {
@@ -6033,6 +6517,9 @@ pub struct Pipeline {
     /// Optional per-pipeline worker memory budget override in bytes (`1_048_576..=u32::MAX`, `None` = worker default).
     #[serde(default)]
     pub memory_limit_bytes: Option<u64>,
+    /// Optional worker zone label restricting which workers may lease partitions for runs of this pipeline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_zone: Option<String>,
     /// Destination namespace resolution strategy (`destination_defined`, `source_defined`, or `custom`).
     #[serde(default)]
     pub destination_namespace_mode: DestinationNamespaceMode,
@@ -6046,9 +6533,18 @@ pub struct Pipeline {
     /// Whether to append `_unbak_run_id` and `_unbak_extracted_at` metadata columns to destination tables.
     #[serde(default)]
     pub include_destination_metadata_columns: bool,
+    /// Optional governed dead-letter capture policy (defaults to `fail_partition` when `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dead_letter_policy: Option<DeadLetterPolicy>,
     /// Workspace-managed tags assigned to this pipeline.
     #[serde(default)]
     pub tags: Vec<PipelineTag>,
+    /// Optional parent pipeline ID when cloned as a linked child pipeline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_pipeline_id: Option<Uuid>,
+    /// Server-enriched indicator that this pipeline's bound linked child policy has a newer approved parent policy version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_policy_update_available: Option<bool>,
     /// Creator user ID.
     pub created_by: Uuid,
     /// Creation timestamp.
@@ -6121,6 +6617,9 @@ pub struct CreatePipelineRequest {
     /// Optional per-pipeline worker memory budget override in bytes (`1_048_576..=u32::MAX`, `None` = worker default).
     #[serde(default)]
     pub memory_limit_bytes: Option<u64>,
+    /// Optional worker zone label restricting which workers may lease partitions for runs of this pipeline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_zone: Option<String>,
     /// Optional destination namespace mode (`destination_defined`, `source_defined`, or `custom`).
     /// Defaults to `destination_defined` for ClickHouse sinks and `source_defined` for Iceberg sinks.
     #[serde(default)]
@@ -6134,6 +6633,9 @@ pub struct CreatePipelineRequest {
     /// Whether to append `_unbak_run_id` and `_unbak_extracted_at` metadata columns to destination tables.
     #[serde(default)]
     pub include_destination_metadata_columns: bool,
+    /// Optional governed dead-letter capture policy (defaults to `fail_partition` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dead_letter_policy: Option<DeadLetterPolicy>,
     /// Optional workspace tag IDs to assign to this pipeline (max 10).
     #[serde(default)]
     pub tag_ids: Vec<Uuid>,
@@ -6234,6 +6736,13 @@ pub struct UpdatePipelineRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub memory_limit_bytes: Option<Option<u64>>,
+    /// Optional updated worker zone label (`null` clears to default unzoned; omitted leaves unchanged).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub worker_zone: Option<Option<String>>,
     /// Optional updated destination namespace mode (omitted leaves unchanged).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination_namespace_mode: Option<DestinationNamespaceMode>,
@@ -6254,6 +6763,13 @@ pub struct UpdatePipelineRequest {
     /// Optional updated flag controlling whether `_unbak_run_id` and `_unbak_extracted_at` are appended (omitted leaves unchanged).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_destination_metadata_columns: Option<bool>,
+    /// Optional updated dead-letter capture policy (`null` clears to default `fail_partition`; omitted leaves unchanged).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub dead_letter_policy: Option<Option<DeadLetterPolicy>>,
     /// Optional updated list of workspace tag IDs assigned to this pipeline (omitted leaves unchanged; max 10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag_ids: Option<Vec<Uuid>>,
@@ -6380,6 +6896,9 @@ pub struct PipelineExportConfig {
     /// Optional per-pipeline worker memory budget override in bytes (`1_048_576..=u32::MAX`, `None` = worker default).
     #[serde(default)]
     pub memory_limit_bytes: Option<u64>,
+    /// Optional worker zone label restricting execution to workers serving this exact zone (`None` = unzoned default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_zone: Option<String>,
     /// Destination namespace resolution strategy.
     #[serde(default)]
     pub destination_namespace_mode: DestinationNamespaceMode,
@@ -6792,6 +7311,9 @@ pub struct ClonePipelineRequest {
     /// Optional workspace tag IDs override (omitted inherits source pipeline tags; max 10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag_ids: Option<Vec<Uuid>>,
+    /// When `true`, links the cloned pipeline to the source pipeline via `parent_pipeline_id`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub link_to_parent: bool,
 }
 
 /// Request body for `POST /api/pipelines/bulk-schedule`.
@@ -6836,6 +7358,10 @@ pub struct BulkPipelineScheduleResponse {
 
 /// Outcome recorded by the in-process cron scheduler for a single due pipeline.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Deferred carries unboxed Pipeline + DiscoveryJob to preserve existing enum API"
+)]
 pub enum ScheduledTickOutcome {
     /// The scheduler started a new run in `Planned` status and advanced `next_run_at`.
     Started {
@@ -6979,6 +7505,15 @@ pub struct PartitionWriteManifest {
     pub bytes_written: u64,
     /// Sink artifact identifiers (block dedup tokens or Iceberg data-file paths).
     pub artifact_ids: Vec<String>,
+    /// Malformed rows quarantined to dead-letter storage for this partition.
+    #[serde(default)]
+    pub rows_rejected: u64,
+    /// Value-free per-reason rejection counts (`reason_category -> rejected_row_count`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rejection_reasons: BTreeMap<String, u64>,
+    /// Value-free dead-letter artifact references written for this partition.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dead_letter_artifacts: Vec<DeadLetterArtifact>,
 }
 
 /// Maximum number of per-attempt execution intervals retained on a [`RunPartition`].
@@ -7074,6 +7609,18 @@ pub struct RunPartition {
     /// Optional per-pipeline worker memory budget override in bytes propagated on partition lease.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_limit_bytes: Option<u64>,
+    /// Optional dead-letter capture policy snapshotted from the run and propagated on partition lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dead_letter_policy: Option<DeadLetterPolicy>,
+    /// Malformed rows quarantined for this partition (populated on completion or threshold-exceeded failure).
+    #[serde(default)]
+    pub rows_rejected: u64,
+    /// Value-free per-reason rejection counts recorded for this partition.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rejection_reasons: BTreeMap<String, u64>,
+    /// Value-free dead-letter artifact references recorded for this partition (including partial artifacts on threshold failure).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dead_letter_artifacts: Vec<DeadLetterArtifact>,
 }
 
 /// Resolved destination namespace and table name snapshotted at run start.
@@ -7126,6 +7673,12 @@ pub struct Run {
     pub rows_in: u64,
     /// Total rows written across completed partitions.
     pub rows_out: u64,
+    /// Total malformed rows quarantined to dead-letter storage across partitions.
+    #[serde(default)]
+    pub rows_rejected: u64,
+    /// Aggregated value-free rejection reason counts across partitions.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rejection_reasons: BTreeMap<String, u64>,
     /// Total bytes written across completed partitions.
     pub bytes_written: u64,
     /// Triggering operator/admin user ID.
@@ -7170,6 +7723,9 @@ pub struct Run {
     /// Whether destination metadata columns (`_unbak_run_id`, `_unbak_extracted_at`) were enabled at run start.
     #[serde(default)]
     pub include_destination_metadata_columns: bool,
+    /// Dead-letter capture policy snapshotted from the pipeline at run start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dead_letter_policy: Option<DeadLetterPolicy>,
     /// Resolved per-table destination namespaces and table names snapshotted at run start
     /// so historical audit trails remain accurate even if the pipeline is edited later.
     #[serde(default)]
@@ -7196,6 +7752,9 @@ pub struct Run {
     /// Optional operator-supplied troubleshooting reason recorded when diagnostic logging was enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostic_reason: Option<String>,
+    /// Optional worker zone label snapshotted from the pipeline at run start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_zone: Option<String>,
     /// Partition rows belonging to this run.
     pub partitions: Vec<RunPartition>,
 }
@@ -7502,6 +8061,9 @@ pub struct LeasePartitionRequest {
     /// Optional worker effective memory ceiling in bytes for per-pipeline overrides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_memory_ceiling_bytes: Option<u64>,
+    /// Optional worker zone label for strict zone-isolated partition leasing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
 }
 
 /// Response returned by `POST /api/worker/lease`.
@@ -7527,6 +8089,9 @@ pub struct LeaseWorkRequest {
     /// Optional worker effective memory ceiling in bytes for per-pipeline overrides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_memory_ceiling_bytes: Option<u64>,
+    /// Optional worker zone label for strict zone-isolated leasing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
 }
 
 /// Tagged work item returned by `POST /api/worker/work/lease` in strict priority order
@@ -7614,6 +8179,15 @@ pub struct FailPartitionRequest {
     /// Optional bounded batch of structured, redacted execution logs to ingest before failing.
     #[serde(default)]
     pub log_entries: Vec<PushPartitionLogItem>,
+    /// Optional count of rejected rows quarantined prior to failure (for example on threshold exceeded).
+    #[serde(default)]
+    pub rows_rejected: u64,
+    /// Optional value-free per-reason rejection counts recorded prior to failure.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rejection_reasons: BTreeMap<String, u64>,
+    /// Optional partial dead-letter artifact references written prior to failure for operator triage.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dead_letter_artifacts: Vec<DeadLetterArtifact>,
 }
 
 /// Severity level for structured partition execution logs.
@@ -7856,6 +8430,9 @@ pub struct DiscoveryJob {
     pub started_at: Option<Timestamp>,
     /// Completion or failure timestamp.
     pub finished_at: Option<Timestamp>,
+    /// Optional worker zone label snapshotted from the source connection at enqueue time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_zone: Option<String>,
 }
 
 /// Request body for `POST /api/worker/discovery/lease`.
@@ -7865,6 +8442,9 @@ pub struct LeaseDiscoveryJobRequest {
     pub worker_id: String,
     /// Lease duration in seconds (clamped to `[5, 3600]`, default `60`).
     pub lease_ttl_secs: Option<i64>,
+    /// Optional worker zone label for strict zone-isolated discovery leasing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
 }
 
 /// Request body for `POST /api/worker/discovery/{job_id}/heartbeat`.
@@ -8146,6 +8726,307 @@ pub fn bound_discovery_table_samples(
         .collect()
 }
 
+/// Inferred JSON value kind observed at a discovered JSONPath node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JsonValueKind {
+    /// JSON object (`{ ... }`).
+    Object,
+    /// JSON array (`[ ... ]`).
+    Array,
+    /// JSON string.
+    String,
+    /// JSON number.
+    Number,
+    /// JSON boolean.
+    Boolean,
+    /// JSON `null`.
+    Null,
+}
+
+/// A single discovered path node in a semi-structured JSON column schema.
+///
+/// Never carries raw unmasked leaf values. Custom [`fmt::Debug`] redacts `masked_samples`.
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub struct JsonSchemaNodeDto {
+    /// Normalized JSONPath expression (for example `$.patient.ssn` or `$.items[*].code`).
+    pub path: String,
+    /// Display segment name (for example `$`, `patient`, `ssn`, or `[*]`).
+    pub key: String,
+    /// Parent normalized JSONPath, or `None` for the root `$` node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_path: Option<String>,
+    /// Zero-based nesting depth (`0` for `$`).
+    pub depth: u32,
+    /// Distinct value kinds observed at this path across sampled rows.
+    #[serde(default)]
+    pub value_types: Vec<JsonValueKind>,
+    /// Number of parsed JSON rows containing this path.
+    pub present_count: u32,
+    /// Presence frequency in `[0.0, 1.0]` (`present_count / sampled_rows`).
+    pub frequency: f64,
+    /// Whether this path carries leaf values (primitives or `null`) rather than only containers.
+    pub is_leaf: bool,
+    /// Up to [`MAX_JSON_SCHEMA_LEAF_SAMPLES`] steward-safe masked leaf previews.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub masked_samples: Vec<String>,
+    /// Optional heuristic sensitivity label hint (e.g. `"phi.direct"`, `"phi.quasi"`, `"secret"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensitivity_hint: Option<String>,
+}
+
+impl fmt::Debug for JsonSchemaNodeDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JsonSchemaNodeDto")
+            .field("path", &self.path)
+            .field("key", &self.key)
+            .field("depth", &self.depth)
+            .field("value_types", &self.value_types)
+            .field("present_count", &self.present_count)
+            .field("frequency", &self.frequency)
+            .field("is_leaf", &self.is_leaf)
+            .field("masked_sample_count", &self.masked_samples.len())
+            .field("sensitivity_hint", &self.sensitivity_hint)
+            .finish()
+    }
+}
+
+/// Bounded JSON schema tree and leaf-masked per-row document snapshots discovered for a single
+/// semi-structured JSON column.
+///
+/// Never carries raw unmasked leaf values. Custom [`fmt::Debug`] redacts `sample_documents`.
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub struct JsonColumnSchemaDto {
+    /// Schema-qualified table name (`schema.table`).
+    pub table_ref: String,
+    /// Column name within `table_ref`.
+    pub column_name: String,
+    /// Number of non-null sampled rows that parsed as JSON objects or arrays.
+    pub sampled_rows: u32,
+    /// Number of non-null sampled rows that failed to parse as JSON objects or arrays.
+    #[serde(default)]
+    pub parse_error_rows: u32,
+    /// Whether extraction truncated paths or sample documents due to depth, path, or byte limits.
+    #[serde(default)]
+    pub truncated: bool,
+    /// Discovered schema nodes in deterministic path order.
+    #[serde(default)]
+    pub nodes: Vec<JsonSchemaNodeDto>,
+    /// Bounded, leaf-masked per-row JSON documents (up to [`MAX_JSON_SCHEMA_SAMPLE_ROWS`]) for
+    /// Single view inspection and live masked preview.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sample_documents: Vec<Value>,
+}
+
+impl fmt::Debug for JsonColumnSchemaDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JsonColumnSchemaDto")
+            .field("table_ref", &self.table_ref)
+            .field("column_name", &self.column_name)
+            .field("sampled_rows", &self.sampled_rows)
+            .field("parse_error_rows", &self.parse_error_rows)
+            .field("truncated", &self.truncated)
+            .field("node_count", &self.nodes.len())
+            .field("sample_document_count", &self.sample_documents.len())
+            .finish()
+    }
+}
+
+fn bound_masked_json_value(
+    value: Value,
+    depth: usize,
+    max_depth: usize,
+    max_leaf_bytes: usize,
+) -> Value {
+    match value {
+        Value::Null => Value::Null,
+        Value::String(s) => {
+            if s.len() <= max_leaf_bytes {
+                Value::String(s)
+            } else {
+                Value::String(truncate_utf8_bytes(&s, max_leaf_bytes).to_owned())
+            }
+        }
+        Value::Bool(_) | Value::Number(_) => {
+            // Worker always masks non-null leaves to strings; enforce defensive redaction if a
+            // raw primitive ever reaches the server boundary.
+            Value::String("<redacted>".to_owned())
+        }
+        Value::Object(map) => {
+            if depth >= max_depth {
+                return Value::Object(serde_json::Map::new());
+            }
+            let mut out = serde_json::Map::new();
+            for (k, v) in map.into_iter().take(MAX_JSON_SCHEMA_PATHS_PER_COLUMN) {
+                let bounded_key = if k.len() <= max_leaf_bytes {
+                    k
+                } else {
+                    truncate_utf8_bytes(&k, max_leaf_bytes).to_owned()
+                };
+                out.insert(
+                    bounded_key,
+                    bound_masked_json_value(v, depth.saturating_add(1), max_depth, max_leaf_bytes),
+                );
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => {
+            if depth >= max_depth {
+                return Value::Array(Vec::new());
+            }
+            let bounded = items
+                .into_iter()
+                .take(16)
+                .map(|v| {
+                    bound_masked_json_value(v, depth.saturating_add(1), max_depth, max_leaf_bytes)
+                })
+                .collect();
+            Value::Array(bounded)
+        }
+    }
+}
+
+/// Enforce depth, unique-path, sample-row, leaf-byte, and serialized byte-budget bounds on a
+/// single [`JsonColumnSchemaDto`].
+#[must_use]
+pub fn bound_json_column_schema(
+    mut schema: JsonColumnSchemaDto,
+    max_column_bytes: usize,
+) -> Option<JsonColumnSchemaDto> {
+    if schema.table_ref.trim().is_empty()
+        || schema.column_name.trim().is_empty()
+        || schema.nodes.is_empty()
+        || max_column_bytes < 64
+    {
+        return None;
+    }
+
+    let max_depth_u32 = u32::try_from(MAX_JSON_SCHEMA_DEPTH).unwrap_or(u32::MAX);
+    let mut truncated = schema.truncated;
+
+    // 1. Bound nodes by depth, path count, and masked leaf sample count/length.
+    let mut bounded_nodes =
+        Vec::with_capacity(schema.nodes.len().min(MAX_JSON_SCHEMA_PATHS_PER_COLUMN));
+    for mut node in schema.nodes {
+        if node.depth > max_depth_u32 {
+            truncated = true;
+            continue;
+        }
+        if bounded_nodes.len() >= MAX_JSON_SCHEMA_PATHS_PER_COLUMN {
+            truncated = true;
+            break;
+        }
+        if node.key.len() > MAX_JSON_SCHEMA_LEAF_BYTES {
+            node.key = truncate_utf8_bytes(&node.key, MAX_JSON_SCHEMA_LEAF_BYTES).to_owned();
+            truncated = true;
+        }
+        if node.path.len() > unbak_policy::MAX_PATH_EXPRESSION_BYTES {
+            node.path =
+                truncate_utf8_bytes(&node.path, unbak_policy::MAX_PATH_EXPRESSION_BYTES).to_owned();
+            truncated = true;
+        }
+        if let Some(parent) = node.parent_path.as_mut()
+            && parent.len() > unbak_policy::MAX_PATH_EXPRESSION_BYTES
+        {
+            *parent =
+                truncate_utf8_bytes(parent, unbak_policy::MAX_PATH_EXPRESSION_BYTES).to_owned();
+            truncated = true;
+        }
+        node.frequency = if node.frequency.is_finite() {
+            node.frequency.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if node.masked_samples.len() > MAX_JSON_SCHEMA_LEAF_SAMPLES {
+            node.masked_samples.truncate(MAX_JSON_SCHEMA_LEAF_SAMPLES);
+        }
+        for sample in &mut node.masked_samples {
+            if sample.len() > MAX_JSON_SCHEMA_LEAF_BYTES {
+                *sample = truncate_utf8_bytes(sample, MAX_JSON_SCHEMA_LEAF_BYTES).to_owned();
+            }
+        }
+        bounded_nodes.push(node);
+    }
+    if bounded_nodes.is_empty() {
+        return None;
+    }
+    schema.nodes = bounded_nodes;
+
+    // 2. Bound per-row sample documents by row count, depth, and leaf byte length.
+    if schema.sample_documents.len() > MAX_JSON_SCHEMA_SAMPLE_ROWS {
+        schema
+            .sample_documents
+            .truncate(MAX_JSON_SCHEMA_SAMPLE_ROWS);
+        truncated = true;
+    }
+    schema.sample_documents = schema
+        .sample_documents
+        .into_iter()
+        .map(|doc| {
+            bound_masked_json_value(doc, 0, MAX_JSON_SCHEMA_DEPTH, MAX_JSON_SCHEMA_LEAF_BYTES)
+        })
+        .collect();
+    schema.truncated = truncated;
+
+    // 3. Enforce per-column serialized byte budget: trim sample documents first, then nodes.
+    let serialized_len =
+        |s: &JsonColumnSchemaDto| serde_json::to_vec(s).map_or(usize::MAX, |v| v.len());
+    if serialized_len(&schema) > max_column_bytes {
+        schema.truncated = true;
+        while !schema.sample_documents.is_empty() && serialized_len(&schema) > max_column_bytes {
+            let new_len = schema.sample_documents.len() / 2;
+            schema.sample_documents.truncate(new_len);
+        }
+        while schema.nodes.len() > 1 && serialized_len(&schema) > max_column_bytes {
+            let new_len = (schema.nodes.len() / 2).max(1);
+            schema.nodes.truncate(new_len);
+        }
+        if serialized_len(&schema) > max_column_bytes {
+            return None;
+        }
+    }
+
+    Some(schema)
+}
+
+/// Enforce per-column and total serialized JSON byte budgets across all discovered
+/// [`JsonColumnSchemaDto`] entries in a [`CompleteDiscoveryJobRequest`].
+#[must_use]
+pub fn bound_discovery_json_schemas(
+    schemas: Vec<JsonColumnSchemaDto>,
+    max_total_bytes: usize,
+) -> Vec<JsonColumnSchemaDto> {
+    if schemas.is_empty() || max_total_bytes < 2 {
+        return Vec::new();
+    }
+    let mut kept = Vec::new();
+    let mut used_bytes = 2usize; // outer `[]`
+    for schema in schemas {
+        let Some(bounded) = bound_json_column_schema(schema, MAX_JSON_SCHEMA_COLUMN_BYTES) else {
+            continue;
+        };
+        let entry_bytes = serde_json::to_vec(&bounded).map_or(usize::MAX, |v| v.len());
+        let additional = entry_bytes.saturating_add(usize::from(!kept.is_empty()));
+        if used_bytes.saturating_add(additional) <= max_total_bytes {
+            used_bytes = used_bytes.saturating_add(additional);
+            kept.push(bounded);
+        } else {
+            let remaining = max_total_bytes
+                .saturating_sub(used_bytes)
+                .saturating_sub(usize::from(!kept.is_empty()));
+            if let Some(shrunk) = bound_json_column_schema(bounded, remaining) {
+                let shrunk_bytes = serde_json::to_vec(&shrunk).map_or(usize::MAX, |v| v.len());
+                let shrunk_add = shrunk_bytes.saturating_add(usize::from(!kept.is_empty()));
+                if used_bytes.saturating_add(shrunk_add) <= max_total_bytes {
+                    used_bytes = used_bytes.saturating_add(shrunk_add);
+                    kept.push(shrunk);
+                }
+            }
+        }
+    }
+    kept
+}
+
 /// Request body for `POST /api/worker/discovery/{job_id}/complete`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompleteDiscoveryJobRequest {
@@ -8165,6 +9046,9 @@ pub struct CompleteDiscoveryJobRequest {
     /// Row-aligned masked sample tuples captured per discovered table (capped at [`MAX_PREVIEW_ROWS`]).
     #[serde(default)]
     pub table_samples: Vec<ReportedTableSampleRows>,
+    /// Optional bounded JSON column schemas and leaf-masked sample documents for semi-structured columns.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub json_schemas: Vec<JsonColumnSchemaDto>,
 }
 
 /// Response returned by `POST /api/worker/discovery/{job_id}/complete`.
@@ -8239,6 +9123,9 @@ pub struct ProbeJobTargetSpec {
     /// Optional envelope-encrypted SSH tunnel secret reference ID (ADR 0008).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_tunnel_secret_id: Option<Uuid>,
+    /// Optional worker zone label restricting which workers may execute this probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_zone: Option<String>,
 }
 
 /// Worker-dispatched connection or sink probe job record returned by `GET /api/probe-jobs/{job_id}`.
@@ -8280,6 +9167,9 @@ pub struct ProbeJob {
     /// Completion or failure timestamp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<Timestamp>,
+    /// Optional worker zone label restricting which workers may execute this probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_zone: Option<String>,
 }
 
 /// Request body for `POST /api/worker/probes/lease`.
@@ -8289,6 +9179,9 @@ pub struct LeaseProbeJobRequest {
     pub worker_id: String,
     /// Lease duration in seconds (clamped to `[5, 120]`, default `30`).
     pub lease_ttl_secs: Option<i64>,
+    /// Optional worker zone label for strict zone-isolated probe leasing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
 }
 
 /// Non-sensitive external secret pointer delivered to `unbak-worker` inside a [`LeasedProbeJob`]
@@ -8420,6 +9313,15 @@ pub struct ComplianceReport {
     pub rows_in: u64,
     /// Total rows written.
     pub rows_out: u64,
+    /// Total malformed rows quarantined to dead-letter storage.
+    #[serde(default)]
+    pub rows_rejected: u64,
+    /// Aggregated value-free rejection reason counts (`reason_category -> rejected_row_count`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rejection_reasons: BTreeMap<String, u64>,
+    /// Value-free dead-letter artifact references produced across all partitions in this run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dead_letter_artifacts: Vec<DeadLetterArtifact>,
     /// SHA-256 integrity digest of this compliance report.
     pub report_hash: String,
     /// Creation timestamp.
@@ -9686,6 +10588,7 @@ mod tests {
                 ColumnAction::Continuous => 27,
                 ColumnAction::EventTimestamps => 28,
                 ColumnAction::Geo => 29,
+                ColumnAction::ArrayMap => 30,
             }
         }
 

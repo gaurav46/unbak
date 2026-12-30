@@ -60,11 +60,10 @@ export function OidcStatusCard() {
         )}
       </div>
 
-      {configQuery.isLoading ? (
-        <LoadingStatus as="p" className="text-xs text-slate-600">
-          Loading Single Sign-On configuration…
-        </LoadingStatus>
-      ) : configQuery.isError ? (
+      <LoadingStatus active={configQuery.isLoading} as="p" className="text-xs text-slate-600">
+        Loading Single Sign-On configuration…
+      </LoadingStatus>
+      {configQuery.isLoading ? null : configQuery.isError ? (
         <QueryErrorBanner
           error={configQuery.error}
           title="Unable to load Single Sign-On configuration."

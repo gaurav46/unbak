@@ -635,7 +635,7 @@ fn build_column_array(
     rows: &[Map<String, Value>],
 ) -> Result<ArrayRef> {
     let len = rows.len();
-    match *logical {
+    match logical {
         LogicalType::Boolean => {
             let mut builder = BooleanBuilder::with_capacity(len);
             for (row_idx, row) in rows.iter().enumerate() {
@@ -777,7 +777,7 @@ fn build_column_array(
                 match get_cell(row_idx, row, col)? {
                     None => builder.append_null(),
                     Some(Value::String(s)) => {
-                        let unscaled = parse_decimal_i128(s, precision, scale)
+                        let unscaled = parse_decimal_i128(s, *precision, *scale)
                             .map_err(|reason| cell_error(row_idx, col, reason))?;
                         builder.append_value(unscaled);
                     }
@@ -786,7 +786,7 @@ fn build_column_array(
             }
             let array = builder
                 .finish()
-                .with_precision_and_scale(precision, scale)
+                .with_precision_and_scale(*precision, *scale)
                 .map_err(|source| TestkitError::Arrow {
                     context: format!("applying decimal({precision},{scale}) to `{}`", col.name),
                     source,
@@ -846,9 +846,9 @@ fn build_column_array(
             Ok(Arc::new(builder.finish()))
         }
         LogicalType::FixedSizeBinary(byte_width) => {
-            let expected_len = usize::try_from(byte_width)
+            let expected_len = usize::try_from(*byte_width)
                 .map_err(|_| cell_error(0, col, "invalid fixed-size binary width"))?;
-            let mut builder = FixedSizeBinaryBuilder::with_capacity(len, byte_width);
+            let mut builder = FixedSizeBinaryBuilder::with_capacity(len, *byte_width);
             for (row_idx, row) in rows.iter().enumerate() {
                 match get_cell(row_idx, row, col)? {
                     None => builder.append_null(),
@@ -954,6 +954,15 @@ fn build_column_array(
             }
             Ok(Arc::new(builder.finish()))
         }
+        LogicalType::List(_) => Err(TestkitError::TypeMapping {
+            column: col.name.clone(),
+            sql_type: col.sql_type.clone(),
+            source: unbak_types::TypeError::Unsupported {
+                source_kind: "oracle",
+                native_type: col.sql_type.clone(),
+                reason: "list types are not supported in oracle fixtures",
+            },
+        }),
     }
 }
 

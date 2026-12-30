@@ -499,6 +499,10 @@ export function TemplateEditorSection({
               aria-expanded={hasColListbox}
               aria-controls={hasColListbox ? colListboxId : undefined}
               onClick={() => {
+                if (focusRafRef.current !== null) {
+                  window.cancelAnimationFrame(focusRafRef.current);
+                  focusRafRef.current = null;
+                }
                 const nextOpen = !colMenuOpen;
                 setColFilter('');
                 setAutocompleteReplaceStart(null);

@@ -266,6 +266,7 @@ async fn discovery_queue_enforces_rbac_registers_snapshot_and_masked_suggestions
         tables: Vec::new(),
         suggestions: Vec::new(),
         table_samples: Vec::new(),
+        json_schemas: Vec::new(),
     };
     let (status, _) = send_json(
         &app,
@@ -352,6 +353,7 @@ async fn discovery_queue_enforces_rbac_registers_snapshot_and_masked_suggestions
             masked_samples: vec!["***-**-4321".to_owned()],
         }],
         table_samples: Vec::new(),
+        json_schemas: Vec::new(),
     };
 
     let (status, complete_val) = send_json(
@@ -730,6 +732,7 @@ async fn connections_overview_requires_catalog_read_and_returns_grouped_snapshot
         }],
         suggestions: vec![],
         table_samples: Vec::new(),
+        json_schemas: Vec::new(),
     };
     let (status, _) = send_json(
         &app,
@@ -864,6 +867,7 @@ async fn connections_overview_endpoint_respects_default_and_explicit_limits() {
             tables: Vec::new(),
             suggestions: Vec::new(),
             table_samples: Vec::new(),
+            json_schemas: Vec::new(),
         };
         let (status, _) = send_json(
             &app,
@@ -990,6 +994,7 @@ async fn discovery_job_transitions_emit_realtime_events() {
     );
 
     // 2. Lease emits DiscoveryJobUpdated with resource_id = job.id and parent_id = Some(conn_id).
+    // (First-seen worker heartbeats also emit WorkerFleetUpdated.)
     let (status, _) = send_json(
         &app,
         Method::POST,
@@ -1000,7 +1005,12 @@ async fn discovery_job_transitions_emit_realtime_events() {
     .await;
     assert_eq!(status, StatusCode::OK);
 
-    let lease_ev = rx.recv().await.expect("lease event");
+    let lease_ev = loop {
+        let ev = rx.recv().await.expect("lease event");
+        if ev.event.kind != RealtimeEventKind::WorkerFleetUpdated {
+            break ev;
+        }
+    };
     assert_eq!(lease_ev.event.kind, RealtimeEventKind::DiscoveryJobUpdated);
     assert_eq!(lease_ev.event.resource_id, job.id.to_string());
     assert_eq!(
@@ -1019,7 +1029,12 @@ async fn discovery_job_transitions_emit_realtime_events() {
     .await;
     assert_eq!(status, StatusCode::OK);
 
-    let fail_ev = rx.recv().await.expect("fail event");
+    let fail_ev = loop {
+        let ev = rx.recv().await.expect("fail event");
+        if ev.event.kind != RealtimeEventKind::WorkerFleetUpdated {
+            break ev;
+        }
+    };
     assert_eq!(fail_ev.event.kind, RealtimeEventKind::DiscoveryJobUpdated);
     assert_eq!(fail_ev.event.resource_id, job.id.to_string());
     assert_eq!(
@@ -1449,6 +1464,7 @@ async fn governance_readiness_enforces_auth_and_tracks_connection_and_snapshot_l
         }],
         suggestions: Vec::new(),
         table_samples: Vec::new(),
+        json_schemas: Vec::new(),
     };
     let (status, _) = send_json(
         &app,
@@ -1615,6 +1631,7 @@ async fn list_connections_and_get_connection_populate_latest_snapshot_id() {
             tables: Vec::new(),
             suggestions: Vec::new(),
             table_samples: Vec::new(),
+            json_schemas: Vec::new(),
         };
         let (status, complete_val) = send_json(
             &app,
@@ -1655,4 +1672,211 @@ async fn list_connections_and_get_connection_populate_latest_snapshot_id() {
     }
 
     assert_ne!(snap_ids[0], snap_ids[1]);
+}
+
+#[tokio::test]
+async fn complete_discovery_stores_and_serves_bounded_json_schemas_in_catalog() {
+    use unbak_server::models::{JsonColumnSchemaDto, JsonSchemaNodeDto, JsonValueKind};
+
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(AppState::new(store.clone()));
+    let operator_pw = format!("Syn-{}!", Uuid::new_v4());
+    let steward_pw = format!("Syn-{}!", Uuid::new_v4());
+    let operator_tok = create_and_login(
+        &app,
+        &store,
+        "operator.json",
+        &operator_pw,
+        vec![Role::Operator],
+    )
+    .await;
+    let steward_tok = create_and_login(
+        &app,
+        &store,
+        "steward.json",
+        &steward_pw,
+        vec![Role::DataSteward],
+    )
+    .await;
+
+    let (status, conn_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&operator_tok),
+        Some(json!({
+            "name": "synthetic-json-conn",
+            "kind": "postgres",
+            "config": { "host": "db.example.invalid" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let created_id = conn_val["id"].as_str().expect("connection id");
+
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/connections/{created_id}/discover"),
+        Some(&operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+
+    let (status, lease_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/worker/discovery/lease",
+        Some(&operator_tok),
+        Some(json!({ "worker_id": "worker-json-1", "lease_ttl_secs": 60 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let leased = serde_json::from_value::<LeaseDiscoveryJobResponse>(lease_val)
+        .expect("lease resp")
+        .lease
+        .expect("leased job");
+
+    let complete_req = CompleteDiscoveryJobRequest {
+        worker_id: "worker-json-1".to_owned(),
+        snapshot_key: "snap-json-1".to_owned(),
+        database_name: Some("SyntheticClinical".to_owned()),
+        backup_lsn: None,
+        tables: vec![CatalogTableDto {
+            id: Uuid::new_v4(),
+            schema_name: "clinical".to_owned(),
+            table_name: "encounters".to_owned(),
+            primary_key: vec!["encounter_id".to_owned()],
+            estimated_rows: Some(100),
+            estimated_bytes: Some(4096),
+            description: None,
+            columns: vec![CatalogColumnDto {
+                id: Uuid::new_v4(),
+                ordinal: 0,
+                name: "payload_json".to_owned(),
+                native_type: "jsonb".to_owned(),
+                logical_type: "Utf8".to_owned(),
+                nullable: true,
+                is_primary_key: false,
+                unsupported_reason: None,
+                classification_label: None,
+                description: None,
+            }],
+            foreign_keys: Vec::new(),
+        }],
+        suggestions: Vec::new(),
+        table_samples: Vec::new(),
+        json_schemas: vec![
+            JsonColumnSchemaDto {
+                table_ref: "clinical.encounters".to_owned(),
+                column_name: "payload_json".to_owned(),
+                sampled_rows: 100,
+                parse_error_rows: 0,
+                truncated: false,
+                nodes: vec![
+                    JsonSchemaNodeDto {
+                        path: "$".to_owned(),
+                        key: "$".to_owned(),
+                        parent_path: None,
+                        depth: 0,
+                        value_types: vec![JsonValueKind::Object],
+                        present_count: 100,
+                        frequency: 1.0,
+                        is_leaf: false,
+                        masked_samples: Vec::new(),
+                        sensitivity_hint: None,
+                    },
+                    JsonSchemaNodeDto {
+                        path: "$.patient.ssn".to_owned(),
+                        key: "ssn".to_owned(),
+                        parent_path: Some("$.patient".to_owned()),
+                        depth: 2,
+                        value_types: vec![JsonValueKind::String],
+                        present_count: 98,
+                        frequency: 0.98,
+                        is_leaf: true,
+                        masked_samples: vec!["***-**-6789".to_owned()],
+                        sensitivity_hint: Some("phi.direct".to_owned()),
+                    },
+                ],
+                sample_documents: vec![json!({
+                    "patient": { "ssn": "***-**-6789" }
+                })],
+            },
+            // Orphan table_ref/column_name not present in `tables` must be dropped server-side.
+            JsonColumnSchemaDto {
+                table_ref: "clinical.unknown_table".to_owned(),
+                column_name: "payload_json".to_owned(),
+                sampled_rows: 10,
+                parse_error_rows: 0,
+                truncated: false,
+                nodes: vec![JsonSchemaNodeDto {
+                    path: "$".to_owned(),
+                    key: "$".to_owned(),
+                    parent_path: None,
+                    depth: 0,
+                    value_types: vec![JsonValueKind::Object],
+                    present_count: 10,
+                    frequency: 1.0,
+                    is_leaf: false,
+                    masked_samples: Vec::new(),
+                    sensitivity_hint: None,
+                }],
+                sample_documents: Vec::new(),
+            },
+            JsonColumnSchemaDto {
+                table_ref: "clinical.encounters".to_owned(),
+                column_name: "nonexistent_col".to_owned(),
+                sampled_rows: 10,
+                parse_error_rows: 0,
+                truncated: false,
+                nodes: vec![JsonSchemaNodeDto {
+                    path: "$".to_owned(),
+                    key: "$".to_owned(),
+                    parent_path: None,
+                    depth: 0,
+                    value_types: vec![JsonValueKind::Object],
+                    present_count: 10,
+                    frequency: 1.0,
+                    is_leaf: false,
+                    masked_samples: Vec::new(),
+                    sensitivity_hint: None,
+                }],
+                sample_documents: Vec::new(),
+            },
+        ],
+    };
+
+    let (status, complete_val) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/worker/discovery/{}/complete", leased.job.id),
+        Some(&operator_tok),
+        Some(serde_json::to_value(&complete_req).expect("serialize complete")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let completed: CompleteDiscoveryJobResponse =
+        serde_json::from_value(complete_val).expect("complete resp");
+
+    let (status, catalog_val) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/snapshots/{}/catalog", completed.snapshot.id),
+        Some(&steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let catalog: CatalogResponse = serde_json::from_value(catalog_val).expect("catalog resp");
+    assert_eq!(catalog.json_schemas.len(), 1);
+    let schema = &catalog.json_schemas[0];
+    assert_eq!(schema.table_ref, "clinical.encounters");
+    assert_eq!(schema.column_name, "payload_json");
+    assert_eq!(schema.sampled_rows, 100);
+    assert_eq!(schema.nodes.len(), 2);
+    assert_eq!(schema.nodes[1].path, "$.patient.ssn");
+    assert_eq!(schema.sample_documents.len(), 1);
+    drop(store);
 }

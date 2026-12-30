@@ -112,6 +112,10 @@ fn build_active_run(
             wave_index: Some(0),
             attempt_history,
             memory_limit_bytes: None,
+            rows_rejected: 0,
+            rejection_reasons: std::collections::BTreeMap::new(),
+            dead_letter_artifacts: Vec::new(),
+            dead_letter_policy: None,
         });
     }
     Run {
@@ -130,6 +134,8 @@ fn build_active_run(
         key_versions: BTreeMap::new(),
         rows_in: (completed_count as u64) * 1_000,
         rows_out: (completed_count as u64) * 1_000,
+        rows_rejected: 0,
+        rejection_reasons: BTreeMap::new(),
         bytes_written: (completed_count as u64) * 65_536,
         triggered_by,
         started_at,
@@ -147,6 +153,7 @@ fn build_active_run(
         destination_namespace_format: None,
         destination_table_prefix: None,
         include_destination_metadata_columns: false,
+        dead_letter_policy: None,
         destination_targets: Vec::new(),
         selected_tables: None,
         policy_tables_total: None,
@@ -155,6 +162,7 @@ fn build_active_run(
         diagnostic_logging: false,
         diagnostic_expires_at: None,
         diagnostic_reason: None,
+        worker_zone: None,
     }
 }
 

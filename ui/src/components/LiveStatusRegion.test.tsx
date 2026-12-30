@@ -529,6 +529,143 @@ describe('LiveStatusRegion', () => {
     expect(status).toBeEmptyDOMElement();
     expect(screen.queryByTestId('neutral-banner')).not.toBeInTheDocument();
   });
+
+  it('renders actionSlot controls outside role="status" when active and hides them when idle', async () => {
+    const user = userEvent.setup();
+    const onRetry = vi.fn();
+
+    const { rerender } = render(
+      <LiveStatusRegion
+        message={null}
+        tone="warning"
+        testId="slot-status"
+        actionSlot={
+          <button type="button" onClick={onRetry}>
+            Retry telemetry
+          </button>
+        }
+      />,
+    );
+
+    const status = screen.getByTestId('slot-status');
+    expect(status).toHaveAttribute('role', 'status');
+    expect(status).toBeEmptyDOMElement();
+    expect(screen.queryByRole('button', { name: /retry telemetry/i })).not.toBeInTheDocument();
+
+    rerender(
+      <LiveStatusRegion
+        message="Unable to load worker memory limits."
+        tone="warning"
+        testId="slot-status"
+        actionSlot={
+          <button type="button" onClick={onRetry}>
+            Retry telemetry
+          </button>
+        }
+      />,
+    );
+
+    expect(screen.getByTestId('slot-status')).toBe(status);
+    expect(status).toHaveTextContent('Unable to load worker memory limits.');
+    expect(
+      within(status).queryByRole('button', { name: /retry telemetry/i }),
+    ).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /retry telemetry/i }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+  });
+  it('strips conflicting Tailwind v4 default utilities when caller passes className overrides', () => {
+    const { rerender } = render(
+      <LiveStatusRegion
+        tone="neutral"
+        message="pipeline.json · Valid v1 config · 4 fields"
+        bannerTestId="override-banner"
+        className="rounded-lg border-outline bg-slate-50/80 p-3.5 text-xs font-normal text-slate-700"
+      />,
+    );
+
+    const neutralBanner = screen.getByTestId('override-banner');
+    expect(neutralBanner).toHaveClass(
+      'rounded-lg',
+      'border-outline',
+      'bg-slate-50/80',
+      'p-3.5',
+      'text-xs',
+      'font-normal',
+      'text-slate-700',
+    );
+    expect(neutralBanner).not.toHaveClass(
+      'rounded-xl',
+      'border-slate-200',
+      'bg-slate-50',
+      'px-4',
+      'py-2.5',
+      'text-sm',
+      'font-medium',
+    );
+
+    rerender(
+      <LiveStatusRegion
+        tone="warning"
+        message="Worker memory telemetry unavailable."
+        bannerTestId="override-banner"
+        className="rounded-md border-amber-300 px-2.5 py-2 text-[11px] font-normal text-amber-900 leading-snug"
+      />,
+    );
+
+    const warningBanner = screen.getByTestId('override-banner');
+    expect(warningBanner).toHaveClass(
+      'rounded-md',
+      'border-amber-300',
+      'bg-amber-50',
+      'px-2.5',
+      'py-2',
+      'text-[11px]',
+      'font-normal',
+      'text-amber-900',
+      'leading-snug',
+    );
+    expect(warningBanner).not.toHaveClass(
+      'rounded-xl',
+      'border-amber-200',
+      'px-4',
+      'py-2.5',
+      'text-sm',
+      'font-medium',
+      'text-amber-950',
+    );
+
+    rerender(
+      <LiveStatusRegion
+        tone="neutral"
+        message="Historical run notice."
+        bannerTestId="override-banner"
+        className="rounded-lg border-outline-variant bg-surface-container-low px-3 py-2 text-xs font-normal text-on-surface-variant"
+      />,
+    );
+
+    const timelineBanner = screen.getByTestId('override-banner');
+    expect(timelineBanner).toHaveClass(
+      'rounded-lg',
+      'border-outline-variant',
+      'bg-surface-container-low',
+      'px-3',
+      'py-2',
+      'text-xs',
+      'font-normal',
+      'text-on-surface-variant',
+    );
+    expect(timelineBanner).not.toHaveClass(
+      'rounded-xl',
+      'border-slate-200',
+      'bg-slate-50',
+      'px-4',
+      'py-2.5',
+      'text-sm',
+      'font-medium',
+      'text-slate-700',
+    );
+  });
 });
 
 describe('LoadingStatus', () => {

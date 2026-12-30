@@ -96,6 +96,7 @@ async fn run_benchmark() {
                     lease_ttl_secs: Some(3600),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -182,6 +183,7 @@ async fn run_benchmark() {
                     lease_ttl_secs: Some(60),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 lease_ts,
             )

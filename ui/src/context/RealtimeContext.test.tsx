@@ -72,8 +72,8 @@ function remoteEvent(overrides: Partial<RealtimeEvent>): RealtimeEvent {
 
 describe('RealtimeContext & RealtimeNotifications integration', () => {
   afterEach(() => {
-    vi.useRealTimers();
     vi.restoreAllMocks();
+    vi.useRealTimers();
     window.localStorage.clear();
     clearClassificationReviewEchoRegistry();
   });
@@ -1582,11 +1582,9 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
 
     // Wait for PipelinesRunsScreen and its nested RunDetail queries to settle while connected.
     expect(screen.getByTestId('conn-isolation-probe')).toHaveTextContent('connected');
-    await act(async () => {
-      await vi.waitFor(() => {
-        expect(screen.getByRole('article', { name: /^run /i })).toBeInTheDocument();
-        expect(queryClient.isFetching()).toBe(0);
-      });
+    await screen.findByRole('article', { name: /^run /i }, { timeout: 5_000 });
+    await vi.waitFor(() => {
+      expect(queryClient.isFetching()).toBe(0);
     });
     expect(screen.getByRole('heading', { name: /^pipelines$/i })).toBeInTheDocument();
     expect(screen.getByTestId('run-detail-probe')).toHaveTextContent('running');

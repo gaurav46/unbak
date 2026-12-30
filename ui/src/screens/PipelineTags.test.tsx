@@ -704,8 +704,8 @@ describe('Pipeline tags and multi-tag filtering', () => {
     await user.click(
       screen.getByRole('button', { name: /clone clinical-lowerenv-to-clickhouse/i }),
     );
-    const cloneDialog = await screen.findByRole('dialog', { name: /clone pipeline/i });
-    const selector = within(cloneDialog).getByTestId('clone-pipeline-tag-selector');
+    const selector = await screen.findByTestId('clone-pipeline-tag-selector');
+    const cloneDialog = screen.getByRole('dialog', { name: /clone pipeline/i });
     expect(within(selector).getByText('Tags (2/10)')).toBeInTheDocument();
 
     // Delete `lower-env` via Manage tags while ClonePipelineModal is open

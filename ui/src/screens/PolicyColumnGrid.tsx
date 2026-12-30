@@ -27,6 +27,7 @@ import type {
   ClassificationLabel,
   ColumnAction,
   ColumnFkInheritanceDto,
+  PolicyColumnOrigin,
   PolicyColumnRule,
   PolicyEnvironment,
   SchemaChange,
@@ -324,6 +325,7 @@ export interface PolicyColumnGridRow {
   allowDisabledTitle?: string;
   similarity?: RowSimilarityInfo;
   fkInheritance?: ColumnFkInheritanceDto;
+  policyInheritance?: PolicyColumnOrigin;
   keyRole?: ColumnKeyRole;
   outputNameConflict?: string;
 }
@@ -368,6 +370,13 @@ interface PolicyColumnGridProps {
     inheritance: ColumnFkInheritanceDto,
   ) => void;
   onRevertFkInheritance?: (tableKey: string, columnName: string) => void;
+  showRuleSourceColumn?: boolean;
+  showLockForChildrenToggle?: boolean;
+  onRevertPolicyInheritance?: (
+    tableKey: string,
+    columnName: string,
+    parentRule: PolicyColumnRule | null,
+  ) => void;
   /**
    * Whether `PolicyColumnGrid` should announce FK Override/Revert transitions in its own
    * visually hidden `LiveStatusRegion`. Set to `false` when the parent screen already announces
@@ -387,6 +396,17 @@ const GRID_LAYOUTS = {
       gridColsClass: 'grid-cols-[36px_48px_minmax(180px,1fr)_168px_48px_136px_220px_148px]',
     },
   },
+  singleWithSource: {
+    preview: {
+      minWidthClass: 'min-w-[1186px]',
+      gridColsClass:
+        'grid-cols-[36px_48px_minmax(130px,1fr)_168px_48px_136px_164px_220px_148px_64px]',
+    },
+    plain: {
+      minWidthClass: 'min-w-[1122px]',
+      gridColsClass: 'grid-cols-[36px_48px_minmax(130px,1fr)_168px_48px_136px_164px_220px_148px]',
+    },
+  },
   crossTable: {
     preview: {
       minWidthClass: 'min-w-[1284px]',
@@ -397,6 +417,18 @@ const GRID_LAYOUTS = {
       minWidthClass: 'min-w-[1220px]',
       gridColsClass:
         'grid-cols-[36px_48px_148px_minmax(180px,1fr)_156px_48px_128px_204px_128px_120px]',
+    },
+  },
+  crossTableWithSource: {
+    preview: {
+      minWidthClass: 'min-w-[1384px]',
+      gridColsClass:
+        'grid-cols-[36px_48px_148px_minmax(116px,1fr)_156px_48px_128px_164px_204px_128px_120px_64px]',
+    },
+    plain: {
+      minWidthClass: 'min-w-[1320px]',
+      gridColsClass:
+        'grid-cols-[36px_48px_148px_minmax(116px,1fr)_156px_48px_128px_164px_204px_128px_120px]',
     },
   },
 } as const;
@@ -775,6 +807,9 @@ export function PolicyColumnGrid({
   onFilterSimilarColumns,
   onOverrideFkInheritance,
   onRevertFkInheritance,
+  showRuleSourceColumn = false,
+  showLockForChildrenToggle = false,
+  onRevertPolicyInheritance,
   announceFkStatus = true,
 }: PolicyColumnGridProps) {
   const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -948,7 +983,13 @@ export function PolicyColumnGrid({
   const hasTableColumn = Boolean(tableColumn);
   const hasKeyNameColumn = Boolean(keyNameColumn);
   const layoutGroup =
-    hasTableColumn || hasKeyNameColumn ? GRID_LAYOUTS.crossTable : GRID_LAYOUTS.single;
+    hasTableColumn || hasKeyNameColumn
+      ? showRuleSourceColumn
+        ? GRID_LAYOUTS.crossTableWithSource
+        : GRID_LAYOUTS.crossTable
+      : showRuleSourceColumn
+        ? GRID_LAYOUTS.singleWithSource
+        : GRID_LAYOUTS.single;
   const { minWidthClass, gridColsClass } = canPreview ? layoutGroup.preview : layoutGroup.plain;
 
   const tableColIndex = 3;
@@ -956,7 +997,8 @@ export function PolicyColumnGrid({
   const outputNameColIndex = columnColIndex + 1;
   const notesColIndex = outputNameColIndex + 1;
   const classificationColIndex = notesColIndex + 1;
-  const actionColIndex = classificationColIndex + 1;
+  const ruleSourceColIndex = classificationColIndex + 1;
+  const actionColIndex = showRuleSourceColumn ? ruleSourceColIndex + 1 : classificationColIndex + 1;
   const keyNameColIndex = actionColIndex + 1;
   const parametersColIndex = hasKeyNameColumn ? keyNameColIndex + 1 : actionColIndex + 1;
   const previewColIndex = parametersColIndex + 1;
@@ -968,18 +1010,17 @@ export function PolicyColumnGrid({
 
   return (
     <>
-      {keysLoading && (
-        <LoadingStatus
-          testId="policy-column-grid-keys-loading"
-          className="border-b border-slate-200 bg-slate-50 px-4 py-2 text-xs text-slate-700 flex items-center gap-2"
-        >
-          <LoaderCircle
-            className="h-3.5 w-3.5 animate-spin shrink-0 text-slate-600"
-            aria-hidden="true"
-          />
-          <span>Loading tokenization keys…</span>
-        </LoadingStatus>
-      )}
+      <LoadingStatus
+        active={Boolean(keysLoading)}
+        testId={keysLoading ? 'policy-column-grid-keys-loading' : undefined}
+        className="border-b border-slate-200 bg-slate-50 px-4 py-2 text-xs text-slate-700 flex items-center gap-2"
+      >
+        <LoaderCircle
+          className="h-3.5 w-3.5 animate-spin shrink-0 text-slate-600"
+          aria-hidden="true"
+        />
+        <span>Loading tokenization keys…</span>
+      </LoadingStatus>
       {!keysLoading && Boolean(keysError) && (
         <QueryErrorBanner
           tone="warning"
@@ -1045,6 +1086,11 @@ export function PolicyColumnGrid({
               <div role="columnheader" aria-colindex={classificationColIndex}>
                 Classification
               </div>
+              {showRuleSourceColumn && (
+                <div role="columnheader" aria-colindex={ruleSourceColIndex}>
+                  Rule source
+                </div>
+              )}
               <div role="columnheader" aria-colindex={actionColIndex}>
                 Action
               </div>
@@ -1098,6 +1144,7 @@ export function PolicyColumnGrid({
                   allowDisabledTitle,
                   similarity,
                   fkInheritance,
+                  policyInheritance,
                   keyRole,
                   outputNameConflict,
                 } = row;
@@ -1107,14 +1154,18 @@ export function PolicyColumnGrid({
                     ? getRowOutputNameConflict(virtualRow.index)
                     : visibleDuplicateOutputNames.get(rowKey));
                 const isRowPreserved = Boolean(tablePreserved);
+                const isParentLocked = policyInheritance?.origin === 'locked_by_parent';
                 const isFkInherited = Boolean(col && fkInheritance?.status === 'inherited');
                 const isFkOverridden = Boolean(col && fkInheritance?.status === 'overridden');
                 const isFkConflict = Boolean(col && fkInheritance?.status === 'conflict');
-                const rowEditable = editable && !isRowPreserved;
-                const rowParametersDisabled = parametersDisabled || isRowPreserved || isFkInherited;
+                const rowEditable = editable && !isRowPreserved && !isParentLocked;
+                const rowParametersDisabled =
+                  parametersDisabled || isRowPreserved || isFkInherited || isParentLocked;
                 const preservedControlTitle = isRowPreserved
                   ? `${tKey} is in Preserve destination mode. Saved column rules are read-only until you switch table mode.`
-                  : undefined;
+                  : isParentLocked
+                    ? 'Locked by parent policy — mandatory parent rule cannot be overridden or removed.'
+                    : undefined;
                 const badgePopoverResetKey = `${rowKey}:${rowCount}:${isRowPreserved ? 'p' : 'e'}:${fkInheritance?.status ?? 'none'}:${col?.action ?? 'denied'}`;
                 const forbiddenActions = col
                   ? getLowerEnvForbiddenActions(environment, col.classification)
@@ -1492,6 +1543,87 @@ export function PolicyColumnGrid({
                         <ClassificationBadge label={catalogLabel} />
                       )}
                     </div>
+                    {showRuleSourceColumn && (
+                      <div
+                        role="cell"
+                        aria-colindex={ruleSourceColIndex}
+                        className="pr-2 min-w-0 flex flex-col justify-center gap-0.5"
+                      >
+                        {policyInheritance?.origin === 'locked_by_parent' ? (
+                          <>
+                            <span
+                              data-testid={`rule-source-badge-${tKey}-${name}`}
+                              className="inline-flex w-fit items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-900"
+                            >
+                              <Lock className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                              Locked by parent
+                            </span>
+                            <span className="truncate text-[10px] text-slate-500">
+                              Mandatory parent rule
+                            </span>
+                          </>
+                        ) : policyInheritance?.origin === 'overridden' ? (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span
+                              data-testid={`rule-source-badge-${tKey}-${name}`}
+                              className="inline-flex w-fit items-center rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-800"
+                            >
+                              Overridden
+                            </span>
+                            {editable && !isRowPreserved && onRevertPolicyInheritance && (
+                              <button
+                                type="button"
+                                aria-label={`Revert ${ariaLabelName} to parent rule`}
+                                onClick={() =>
+                                  onRevertPolicyInheritance(
+                                    tKey,
+                                    name,
+                                    policyInheritance.parent_rule ?? null,
+                                  )
+                                }
+                                className="inline-flex items-center gap-0.5 text-[11px] font-medium text-indigo-700 hover:text-indigo-900 hover:underline"
+                              >
+                                <RotateCcw className="h-2.5 w-2.5" aria-hidden="true" />
+                                Revert
+                              </button>
+                            )}
+                          </div>
+                        ) : policyInheritance?.origin === 'inherited_new' ? (
+                          <>
+                            <span
+                              data-testid={`rule-source-badge-${tKey}-${name}`}
+                              className="inline-flex w-fit items-center rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-800"
+                            >
+                              Inherited
+                              {policyInheritance.introduced_in_parent_version
+                                ? ` (new in v${policyInheritance.introduced_in_parent_version})`
+                                : ' (new)'}
+                            </span>
+                            {policyInheritance.introduced_in_parent_version && (
+                              <span className="truncate text-[10px] text-emerald-700">
+                                From parent v{policyInheritance.introduced_in_parent_version}
+                              </span>
+                            )}
+                          </>
+                        ) : policyInheritance?.origin === 'child_only' ? (
+                          <span
+                            data-testid={`rule-source-badge-${tKey}-${name}`}
+                            className="inline-flex w-fit items-center rounded-full border border-violet-200 bg-violet-50 px-2 py-0.5 text-[10px] font-semibold text-violet-800"
+                          >
+                            Child only
+                          </span>
+                        ) : col ? (
+                          <span
+                            data-testid={`rule-source-badge-${tKey}-${name}`}
+                            className="inline-flex w-fit items-center rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-700"
+                          >
+                            Inherited
+                          </span>
+                        ) : (
+                          <span className="text-[10px] text-slate-400">—</span>
+                        )}
+                      </div>
+                    )}
                     <div role="cell" aria-colindex={actionColIndex} className="pr-2 min-w-0">
                       {col ? (
                         isFkInherited && fkInheritance ? (
@@ -1596,6 +1728,34 @@ export function PolicyColumnGrid({
                                   DP <span className="sr-only">details for {ariaLabelName}</span>
                                 </DetailPopover>
                               )}
+                            {showLockForChildrenToggle && rowEditable && (
+                              <button
+                                type="button"
+                                aria-pressed={Boolean(col.locked_for_children)}
+                                aria-label={
+                                  col.locked_for_children
+                                    ? `Unlock ${ariaLabelName} for child policies`
+                                    : `Lock ${ariaLabelName} for child policies`
+                                }
+                                title={
+                                  col.locked_for_children
+                                    ? 'Locked for child policies (click to unlock)'
+                                    : 'Lock this rule so linked child policies cannot override or remove it'
+                                }
+                                onClick={() =>
+                                  onPatchColumn(tKey, name, {
+                                    locked_for_children: !col.locked_for_children,
+                                  })
+                                }
+                                className={`inline-flex shrink-0 items-center justify-center rounded-md border p-1 transition-colors ${
+                                  col.locked_for_children
+                                    ? 'border-amber-600 bg-amber-50 text-amber-800 hover:bg-amber-100'
+                                    : 'border-outline bg-white text-slate-600 hover:border-slate-600 hover:text-slate-800'
+                                }`}
+                              >
+                                <Lock className="h-3 w-3" aria-hidden="true" />
+                              </button>
+                            )}
                             {rowEditable && isFkOverridden && onRevertFkInheritance && (
                               <button
                                 ref={fkFocusHandoff.register(fkRevertTargetKey(rowKey))}

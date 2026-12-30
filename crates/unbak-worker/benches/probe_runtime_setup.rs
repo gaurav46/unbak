@@ -154,6 +154,7 @@ fn make_postgres_tls_lease(port: u16) -> LeasedProbeJob {
             created_at: now,
             started_at: Some(now),
             finished_at: None,
+            worker_zone: None,
         },
         target: ProbeJobTargetSpec {
             target_kind: ProbeJobTargetKind::Connection,
@@ -168,6 +169,7 @@ fn make_postgres_tls_lease(port: u16) -> LeasedProbeJob {
             object_store_url: None,
             secret_id: None,
             ssh_tunnel_secret_id: None,
+            worker_zone: None,
         },
         wrapped_secret: None,
         wrapped_ssh_tunnel_secret: None,
@@ -196,6 +198,7 @@ fn make_clickhouse_lease(url: &str) -> LeasedProbeJob {
             created_at: now,
             started_at: Some(now),
             finished_at: None,
+            worker_zone: None,
         },
         target: ProbeJobTargetSpec {
             target_kind: ProbeJobTargetKind::Sink,
@@ -208,6 +211,7 @@ fn make_clickhouse_lease(url: &str) -> LeasedProbeJob {
             object_store_url: None,
             secret_id: None,
             ssh_tunnel_secret_id: None,
+            worker_zone: None,
         },
         wrapped_secret: None,
         wrapped_ssh_tunnel_secret: None,

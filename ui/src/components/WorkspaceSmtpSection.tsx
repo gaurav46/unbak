@@ -791,11 +791,13 @@ export const WorkspaceSmtpSection = memo(function WorkspaceSmtpSection({
               <Server className="h-4 w-4" aria-hidden="true" />
             </span>
             <span className="text-sm font-semibold text-slate-900">Workspace SMTP Relay</span>
-            {showSmtpLoading ? (
-              <LoadingStatus className="inline-flex rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-[11px] font-medium text-slate-600">
-                Checking…
-              </LoadingStatus>
-            ) : showSmtpError ? (
+            <LoadingStatus
+              active={showSmtpLoading}
+              className="inline-flex rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-[11px] font-medium text-slate-600"
+            >
+              Checking…
+            </LoadingStatus>
+            {showSmtpLoading ? null : showSmtpError ? (
               <div role="alert" className="flex flex-wrap items-center gap-2">
                 <span className="inline-flex items-center gap-1.5 rounded-full border border-rose-200 bg-rose-50 px-2.5 py-0.5 text-[11px] font-semibold text-rose-800">
                   <TriangleExclamationPoint className="h-3 w-3" aria-hidden="true" />

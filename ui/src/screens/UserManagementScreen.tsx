@@ -87,11 +87,13 @@ export function UserManagementScreen({
         />
       ) : (
         <>
-          {permissionsQuery.isLoading && (
-            <LoadingStatus as="p" className="text-xs text-slate-600">
-              Loading permission catalog…
-            </LoadingStatus>
-          )}
+          <LoadingStatus
+            active={permissionsQuery.isLoading}
+            as="p"
+            className="text-xs text-slate-600"
+          >
+            Loading permission catalog…
+          </LoadingStatus>
           {permissionsQuery.error && (
             <QueryErrorBanner
               error={permissionsQuery.error}

@@ -56,7 +56,7 @@ describe('PipelinesRunsScreen', () => {
     await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
     await user.click(screen.getByRole('button', { name: /new pipeline/i }));
 
-    const form = screen.getByRole('form', { name: /create pipeline/i });
+    const form = await screen.findByRole('form', { name: /create pipeline/i });
     await within(form).findByRole('option', { name: 'Lower-Env Clinical De-ID' });
 
     await user.type(within(form).getByLabelText(/pipeline name/i), 'nightly-clinical-lake');
@@ -104,7 +104,7 @@ describe('PipelinesRunsScreen', () => {
     await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
     await user.click(screen.getByRole('button', { name: /new pipeline/i }));
 
-    const form = screen.getByRole('form', { name: /create pipeline/i });
+    const form = await screen.findByRole('form', { name: /create pipeline/i });
     await within(form).findByRole('option', { name: 'Lower-Env Clinical De-ID' });
     await user.type(within(form).getByLabelText(/pipeline name/i), 'duplicate-pipeline');
     await user.selectOptions(within(form).getByLabelText(/^policy$/i), POLICY_CLINICAL);
@@ -1872,7 +1872,7 @@ describe('PipelinesRunsScreen', () => {
     await user.click(
       screen.getByRole('button', { name: /edit schedule for claims-to-iceberg-lake/i }),
     );
-    const scheduleForm = screen.getByRole('form', {
+    const scheduleForm = await screen.findByRole('form', {
       name: /edit schedule for claims-to-iceberg-lake/i,
     });
     expect(within(scheduleForm).getByRole('tab', { name: /^scheduled$/i })).toHaveAttribute(
@@ -1988,7 +1988,8 @@ describe('PipelinesRunsScreen', () => {
 
     // ClonePipelineModal: empty cron in Cron mode blocks submission; switching to Manual re-enables it.
     await user.click(screen.getByRole('button', { name: /clone claims-to-iceberg-lake/i }));
-    const cloneDialog = await screen.findByRole('dialog');
+    await screen.findByRole('button', { name: /^clone pipeline$/i });
+    const cloneDialog = screen.getByRole('dialog');
     await user.click(within(cloneDialog).getByRole('tab', { name: /^cron$/i }));
     const cloneCronInput = within(cloneDialog).getByLabelText(/cron expression/i);
     await user.clear(cloneCronInput);
@@ -3541,8 +3542,8 @@ describe('PipelinesRunsScreen', () => {
     await user.click(
       screen.getByRole('button', { name: /run with options clinical-lowerenv-to-clickhouse/i }),
     );
-    const dialog = await screen.findByRole('dialog', { name: /run with options/i });
-    const snapshotSelect = within(dialog).getByLabelText(/source snapshot/i);
+    const snapshotSelect = await screen.findByLabelText(/source snapshot/i);
+    const dialog = screen.getByRole('dialog', { name: /run with options/i });
     const diffOption = await within(dialog).findByRole('option', {
       name: /ClinicalDW_diff_20261204\.bak/i,
     });
@@ -10052,7 +10053,7 @@ describe('PipelinesRunsScreen', () => {
     expect(within(checklist).getByRole('checkbox', { name: /dbo\.Patients/i })).not.toBeChecked();
     expect(within(dialog).queryByTestId('run-options-missing-tables-warning')).toBeNull();
     const emptyStatusRegions = within(dialog).getAllByRole('status');
-    expect(emptyStatusRegions).toHaveLength(3);
+    expect(emptyStatusRegions).toHaveLength(5);
     for (const emptyStatusRegion of emptyStatusRegions) {
       expect(emptyStatusRegion).toHaveAttribute('aria-live', 'polite');
       expect(emptyStatusRegion).toHaveAttribute('aria-atomic', 'true');
@@ -10445,8 +10446,8 @@ describe('PipelinesRunsScreen', () => {
     expect(clearCardBtn).toBeEnabled();
     await user.click(clearCardBtn);
 
-    const dialog = await screen.findByRole('dialog', { name: /clear destination/i });
-    const submitBtn = within(dialog).getByTestId('clear-destination-submit');
+    const submitBtn = await screen.findByTestId('clear-destination-submit');
+    const dialog = screen.getByRole('dialog', { name: /clear destination/i });
     const confirmCheckbox = within(dialog).getByTestId('clear-destination-confirm-checkbox');
     expect(submitBtn).toBeDisabled();
 
@@ -15965,11 +15966,14 @@ describe('PipelinesRunsScreen', () => {
     expect(await within(runArticle).findByText('Active tail line seq 1')).toBeInTheDocument();
 
     const logPanel = within(runArticle).getByRole('tabpanel');
-    const statusRegionsBefore = within(logPanel).getAllByRole('status');
-    const tailLiveRegion = statusRegionsBefore.find((el) => (el.textContent ?? '').trim() === '');
-    expect(tailLiveRegion).toBeDefined();
-    expect(tailLiveRegion).toHaveAttribute('aria-live', 'polite');
-    expect(tailLiveRegion).toHaveAttribute('aria-atomic', 'true');
+    const emptyStatusRegionsBefore = within(logPanel)
+      .getAllByRole('status')
+      .filter((el) => (el.textContent ?? '').trim() === '');
+    expect(emptyStatusRegionsBefore.length).toBeGreaterThan(0);
+    for (const statusRegion of emptyStatusRegionsBefore) {
+      expect(statusRegion).toHaveAttribute('aria-live', 'polite');
+      expect(statusRegion).toHaveAttribute('aria-atomic', 'true');
+    }
 
     const checkTailBtn = within(logPanel).getByRole('button', { name: /^check for newer logs$/i });
     checkTailBtn.focus();
@@ -15984,7 +15988,10 @@ describe('PipelinesRunsScreen', () => {
 
     tailCheckDeferred.resolve?.();
     await waitFor(() => {
-      expect(tailLiveRegion).toHaveTextContent('No newer log lines yet.');
+      const populatedRegion = emptyStatusRegionsBefore.find((el) =>
+        (el.textContent ?? '').includes('No newer log lines yet.'),
+      );
+      expect(populatedRegion).toBeDefined();
     });
     expect(checkTailBtn).toHaveFocus();
     expect(checkTailBtn).not.toHaveAttribute('aria-busy', 'true');

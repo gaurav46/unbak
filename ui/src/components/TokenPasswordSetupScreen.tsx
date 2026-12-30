@@ -224,25 +224,44 @@ export function TokenPasswordSetupScreen({
           />
         )}
 
+        <section
+          aria-label={!completionCard && isLoading ? loadingAriaLabel : undefined}
+          className={
+            !completionCard && isLoading
+              ? 'rounded-xl border border-outline bg-white p-6'
+              : 'sr-only'
+          }
+        >
+          <LoadingStatus
+            active={!completionCard && isLoading}
+            className="flex items-center gap-3 text-sm text-slate-700"
+          >
+            <LoaderCircle
+              className="h-4 w-4 animate-spin text-indigo-600 shrink-0"
+              aria-hidden="true"
+            />
+            <span>{loadingMessage}</span>
+          </LoadingStatus>
+        </section>
+
+        <section
+          role="status"
+          aria-live="polite"
+          aria-atomic="true"
+          aria-label={!completionCard && !isLoading ? ssoRequiredNotice?.ariaLabel : undefined}
+          className="sr-only"
+        >
+          {!completionCard && !isLoading && ssoRequiredNotice ? (
+            <>
+              {ssoRequiredNotice.heading}. {ssoRequiredNotice.message}
+            </>
+          ) : null}
+        </section>
+
         {completionCard ? (
           completionCard
-        ) : isLoading ? (
+        ) : isLoading ? null : ssoRequiredNotice ? (
           <section
-            aria-label={loadingAriaLabel}
-            className="rounded-xl border border-outline bg-white p-6"
-          >
-            <LoadingStatus className="flex items-center gap-3 text-sm text-slate-700">
-              <LoaderCircle
-                className="h-4 w-4 animate-spin text-indigo-600 shrink-0"
-                aria-hidden="true"
-              />
-              <span>{loadingMessage}</span>
-            </LoadingStatus>
-          </section>
-        ) : ssoRequiredNotice ? (
-          <section
-            role="status"
-            aria-live="polite"
             aria-label={ssoRequiredNotice.ariaLabel}
             className="rounded-xl border border-amber-200 bg-white p-6 space-y-5"
           >

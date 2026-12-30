@@ -107,6 +107,7 @@ async fn run_discovery(
             LeaseDiscoveryJobRequest {
                 worker_id: "bench-worker".to_owned(),
                 lease_ttl_secs: Some(120),
+                zone: None,
             },
             Timestamp::now(),
         )
@@ -126,6 +127,7 @@ async fn run_discovery(
                 tables,
                 suggestions: Vec::new(),
                 table_samples: Vec::new(),
+                json_schemas: Vec::new(),
             },
         )
         .await
@@ -178,6 +180,7 @@ async fn run_benchmark() {
                 config: json!({ "path": "/backups/wide.bak" }),
                 secret_id: None,
                 ssh_tunnel_secret_id: None,
+                worker_zone: None,
             },
         )
         .await
@@ -192,6 +195,7 @@ async fn run_benchmark() {
                 secret_id: None,
                 ssh_tunnel_secret_id: None,
                 object_store_url: None,
+                worker_zone: None,
             },
         )
         .await
@@ -241,6 +245,7 @@ async fn run_benchmark() {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 })
                 .collect(),
             rows: Vec::new(),
@@ -256,6 +261,7 @@ async fn run_benchmark() {
                     subsetting: None,
                     virtual_foreign_keys: Vec::new(),
                 },
+                override_patch: None,
             },
         )
         .await

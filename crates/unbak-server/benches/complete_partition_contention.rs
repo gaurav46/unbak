@@ -58,6 +58,7 @@ async fn setup_multi_table_pipeline(
                 config: json!({}),
                 secret_id: None,
                 ssh_tunnel_secret_id: None,
+                worker_zone: None,
             },
         )
         .await
@@ -72,6 +73,7 @@ async fn setup_multi_table_pipeline(
                 secret_id: None,
                 ssh_tunnel_secret_id: None,
                 object_store_url: Some("s3://bucket/complete-partition-multi".to_owned()),
+                worker_zone: None,
             },
         )
         .await
@@ -110,6 +112,7 @@ async fn setup_multi_table_pipeline(
                 preset_id: None,
                 comment: None,
                 fk_override: false,
+                locked_for_children: false,
             }],
             rows: vec![],
         })
@@ -125,6 +128,7 @@ async fn setup_multi_table_pipeline(
                     subsetting: None,
                     virtual_foreign_keys: Vec::new(),
                 },
+                override_patch: None,
             },
         )
         .await
@@ -173,7 +177,9 @@ async fn setup_multi_table_pipeline(
                 destination_namespace_format: None,
                 destination_table_prefix: None,
                 include_destination_metadata_columns: false,
+                dead_letter_policy: None,
                 tag_ids: Vec::new(),
+                worker_zone: None,
             },
         )
         .await
@@ -250,6 +256,7 @@ async fn bench_case(table_count: usize, partitions_per_table: u32) {
                     lease_ttl_secs: Some(3600),
                     default_memory_limit_bytes: None,
                     effective_memory_ceiling_bytes: None,
+                    zone: None,
                 },
                 t0,
             )
@@ -294,6 +301,9 @@ async fn bench_case(table_count: usize, partitions_per_table: u32) {
                 rows_out: 1_000,
                 bytes_written: 65_536,
                 artifact_ids: vec!["part-0001.parquet".to_owned()],
+                rows_rejected: 0,
+                rejection_reasons: Default::default(),
+                dead_letter_artifacts: Vec::new(),
             },
             lineage_edges: vec![],
             log_entries: Vec::new(),
