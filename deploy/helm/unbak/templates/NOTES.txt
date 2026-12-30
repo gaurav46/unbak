@@ -87,8 +87,12 @@ unbak {{ .Chart.AppVersion }} has been deployed to namespace "{{ .Release.Namesp
      only when unset, and fails closed at startup if configured and unreadable or invalid),
      UNBAK_PUBLIC_URL (fallback public console origin for transactional email links when
      --public-url is omitted; blank values are treated as unset and malformed values fail closed),
-     and UNBAK_METRICS_BIND (fallback socket address for the dedicated Prometheus /metrics listener
-     when --metrics-bind is omitted). On startup, unbak-server logs WARN messages for ephemeral
+     UNBAK_METRICS_BIND (fallback socket address for the dedicated Prometheus /metrics listener
+     when --metrics-bind is omitted), UNBAK_OIDC_* (along with legacy aliases UNBAK_COOKIE_SECURE
+     and UNBAK_SESSION_TTL_HOURS; parsed and validated at startup when UNBAK_OIDC_ENABLED=true,
+     failing closed on missing or invalid settings), and UNBAK_SIGNUP_* (UNBAK_SIGNUP_ENABLED,
+     UNBAK_SIGNUP_ALLOWED_EMAIL_DOMAINS, and UNBAK_SIGNUP_DEFAULT_ROLE fallbacks when --signup-*
+     flags are omitted). On startup, unbak-server logs WARN messages for ephemeral
      InMemoryStore and whenever DATABASE_URL or UNBAK_DB_MAX_CONNECTIONS is set and ignored.
      unbak-worker reads RUST_LOG (defaults to unbak_worker=info,warn when unset), UNBAK_KEK_FILE
      (fallback when --kek-file is omitted, used to unwrap KEK-protected credentials during worker-side
@@ -133,6 +137,11 @@ unbak {{ .Chart.AppVersion }} has been deployed to namespace "{{ .Release.Namesp
 {{- if not .Values.oidc.enabled }}
 
 6. Authentication: OIDC is disabled (`oidc.enabled=false`). Configure `oidc.*` with your identity provider
-   and group-to-role mappings before exposing unbak to production users (note: UNBAK_OIDC_* is ignored
-   until the OIDC milestone ships).
+   and group-to-role mappings before exposing unbak to production users.
+{{- else }}
+
+6. Authentication: OIDC SSO is ENABLED (`oidc.enabled=true`, issuer "{{ .Values.oidc.issuerUrl }}").
+   unbak-server validates all injected UNBAK_OIDC_* settings (including UNBAK_COOKIE_SECURE and
+   UNBAK_SESSION_TTL_HOURS) and fails closed at startup if any required or configured value is missing
+   or invalid.
 {{- end }}

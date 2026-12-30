@@ -8,6 +8,7 @@ import posixpath
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -89,6 +90,51 @@ def render_chart(
             f"helm template unexpectedly failed (exit {proc.returncode}):\n{proc.stderr}"
         )
     return [doc for doc in yaml.safe_load_all(proc.stdout) if isinstance(doc, dict)]
+
+
+def render_notes(
+    extra_sets: list[str] | None = None,
+    *,
+    base_sets: list[str] | None = None,
+) -> str:
+    """Render templates/NOTES.txt through Helm and return the exact rendered text."""
+    effective_base = BASE_VALID_SETS if base_sets is None else base_sets
+    with tempfile.TemporaryDirectory(prefix="unbak-notes-") as tmp_dir:
+        tmp_chart = Path(tmp_dir) / "unbak"
+        shutil.copytree(CHART_DIR, tmp_chart)
+        notes_src = (tmp_chart / "templates" / "NOTES.txt").read_text(encoding="utf-8")
+        (tmp_chart / "templates" / "_verify_notes.tpl").write_text(
+            '{{- define "unbak._verifyNotes" -}}\n' + notes_src + "\n{{- end -}}\n",
+            encoding="utf-8",
+        )
+        (tmp_chart / "templates" / "zz-verify-notes.yaml").write_text(
+            "apiVersion: v1\n"
+            "kind: ConfigMap\n"
+            "metadata:\n"
+            "  name: verify-notes\n"
+            "data:\n"
+            '  notes: {{ include "unbak._verifyNotes" . | toJson }}\n',
+            encoding="utf-8",
+        )
+        cmd = [
+            "template",
+            "unbak",
+            str(tmp_chart),
+            "--show-only",
+            "templates/zz-verify-notes.yaml",
+        ]
+        for item in effective_base + (extra_sets or []):
+            cmd.extend(["--set", item])
+        proc = run_helm(cmd)
+        if proc.returncode != 0:
+            raise AssertionError(
+                f"helm template failed while rendering NOTES.txt (exit {proc.returncode}):\n"
+                f"{proc.stderr}"
+            )
+        doc = yaml.safe_load(proc.stdout)
+        if not isinstance(doc, dict) or not isinstance(doc.get("data", {}).get("notes"), str):
+            raise AssertionError(f"unexpected NOTES.txt wrapper output:\n{proc.stdout}")
+        return doc["data"]["notes"]
 
 
 def render_chart_expect_failure(
@@ -814,6 +860,30 @@ def verify_oidc_and_vault_render() -> None:
             "externalSecretStores.hashicorpVault.tokenMountPath=/run/secrets/unbak/kek/token",
         ]
     )
+
+    # Render NOTES.txt for both oidc.enabled=false and oidc.enabled=true and verify
+    # active OIDC/signup env documentation and absence of stale ignored-OIDC claims.
+    notes_disabled = render_notes(["oidc.enabled=false"])
+    notes_enabled = render_notes(OIDC_VALID_SETS)
+    for label, notes_text in (
+        ("oidc.enabled=false", notes_disabled),
+        ("oidc.enabled=true", notes_enabled),
+    ):
+        for stale in ("until the OIDC milestone ships", "UNBAK_OIDC_* is ignored"):
+            assert stale not in notes_text, f"stale OIDC claim {stale!r} found in NOTES.txt ({label})"
+        for expected_var in (
+            "UNBAK_OIDC_*",
+            "UNBAK_COOKIE_SECURE",
+            "UNBAK_SESSION_TTL_HOURS",
+            "UNBAK_SIGNUP_*",
+        ):
+            assert expected_var in notes_text, (
+                f"expected active env var {expected_var!r} missing from NOTES.txt ({label})"
+            )
+    assert "OIDC is disabled (`oidc.enabled=false`)" in notes_disabled
+    assert "OIDC SSO is ENABLED (`oidc.enabled=true`" in notes_enabled
+    assert 'issuer "https://idp.example.com"' in notes_enabled
+    assert "fails closed at startup" in notes_enabled
 
     # Vault Kubernetes Auth (empty existingTokenSecretName) must skip tokenMountPath validation.
     k8s_auth_docs = render_chart(
