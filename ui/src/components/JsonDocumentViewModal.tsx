@@ -1,4 +1,5 @@
 import {
+  useEffect,
   useId,
   useMemo,
   useRef,
@@ -44,8 +45,9 @@ import {
   type PolicyColumnContext,
 } from '../lib/transformParams';
 import { patchLeafSubRule } from './CompositeSubRuleControls';
-import { ActionButton, FormField, OutlinedButton, Select, TextInput } from './FormControls';
+import { ActionButton, FormField, OutlinedButton, Select, Switch, TextInput } from './FormControls';
 import { KeyReferenceField, LeafTransformParamsEditor } from './LeafTransformParamsEditor';
+import { LiveStatusRegion } from './LiveStatusRegion';
 import { ModalDialog } from './ModalDialog';
 import type { PickerQueryStatus } from './PickerQueryState';
 import { ScrollableRegion } from './ScrollableRegion';
@@ -86,10 +88,42 @@ function primaryValueTypeLabel(node: JsonSchemaNode): string {
   return nonNull.length > 0 ? nonNull.join(' | ') : 'null';
 }
 
+const SEARCH_ANNOUNCE_DEBOUNCE_MS = 250;
+
+function encodeTreeNodeIdSegment(path: string): string {
+  return encodeURIComponent(path).replace(
+    /[^A-Za-z0-9_-]/g,
+    (ch) => `_${ch.charCodeAt(0).toString(16)}_`,
+  );
+}
+
+function formatFilterResultStatus(count: number): string {
+  return `${count} ${count === 1 ? 'matching field' : 'matching fields'}.`;
+}
+
 function formatChildPathForPreview(parent: string, key: string): string {
   return /^[A-Za-z0-9_-]+$/.test(key)
     ? `${parent}.${key}`
     : `${parent}['${key.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}']`;
+}
+
+function renderHighlightedJsonLiteral(content: string, mediumWeight = false): ReactNode {
+  return (
+    <mark
+      className={`inline-flex items-center gap-1.5 rounded border border-emerald-600 bg-emerald-100 px-1.5 py-0.5 text-emerald-950 ${
+        mediumWeight ? 'font-medium' : ''
+      }`}
+    >
+      <span className="sr-only">Masked value: </span>
+      <span>{content}</span>
+      <span
+        aria-hidden="true"
+        className="rounded border border-emerald-700/60 bg-emerald-700 px-1 py-0 font-sans text-[10px] font-semibold leading-tight text-white"
+      >
+        Masked
+      </span>
+    </mark>
+  );
 }
 
 function renderFormattedJsonValue(
@@ -104,7 +138,7 @@ function renderFormattedJsonValue(
   if (value === null || value === undefined) {
     const isHighlighted = highlightedPaths.has(currentPath);
     return isHighlighted ? (
-      <span className="rounded-full bg-emerald-100 px-1.5 py-0.5 text-emerald-950">null</span>
+      renderHighlightedJsonLiteral('null')
     ) : (
       <span className="text-slate-500">null</span>
     );
@@ -114,9 +148,7 @@ function renderFormattedJsonValue(
     const literal = JSON.stringify(value);
     const isHighlighted = highlightedPaths.has(currentPath);
     return isHighlighted ? (
-      <span className="rounded-full bg-emerald-100 px-1.5 py-0.5 font-medium text-emerald-950">
-        {literal}
-      </span>
+      renderHighlightedJsonLiteral(literal, true)
     ) : (
       <span className="text-slate-600">{literal}</span>
     );
@@ -188,12 +220,14 @@ export function JsonDocumentViewModal({
   const hybridTabId = useId();
   const singleTabId = useId();
   const treeTabPanelId = useId();
+  const treeNodeIdPrefix = useId();
   const searchInputId = useId();
   const transformSelectId = useId();
   const manualPathInputId = useId();
   const blockedWarningId = useId();
   const hybridTabRef = useRef<HTMLButtonElement | null>(null);
   const singleTabRef = useRef<HTMLButtonElement | null>(null);
+  const searchAnnounceTimerRef = useRef<number | null>(null);
 
   const columnContext = useMemo<PolicyColumnContext>(
     () => ({
@@ -219,6 +253,27 @@ export function JsonDocumentViewModal({
   const [fieldFilter, setFieldFilter] = useState<FieldFilter>('all');
   const [collapsedPaths, setCollapsedPaths] = useState<ReadonlySet<string>>(() => new Set());
   const [rowIndex, setRowIndex] = useState<number>(0);
+  const [statusAnnouncement, setStatusAnnouncement] = useState<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (searchAnnounceTimerRef.current !== null) {
+        window.clearTimeout(searchAnnounceTimerRef.current);
+        searchAnnounceTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const clearPendingSearchAnnouncement = () => {
+    if (searchAnnounceTimerRef.current !== null) {
+      window.clearTimeout(searchAnnounceTimerRef.current);
+      searchAnnounceTimerRef.current = null;
+    }
+  };
+
+  const announceStatus = (nextMessage: string) => {
+    setStatusAnnouncement((prev) => (prev === nextMessage ? `${nextMessage}\u200B` : nextMessage));
+  };
 
   const nodesByPath = useMemo(() => {
     const map = new Map<string, JsonSchemaNode>();
@@ -297,20 +352,25 @@ export function JsonDocumentViewModal({
   );
 
   const normalizedQuery = searchQuery.trim().toLowerCase();
+  const hasActiveFilter = normalizedQuery.length > 0 || fieldFilter !== 'all';
 
-  const matchesHybridFilter = (node: JsonSchemaNode): boolean => {
+  const matchesHybridFilter = (
+    node: JsonSchemaNode,
+    query = normalizedQuery,
+    filter: FieldFilter = fieldFilter,
+  ): boolean => {
     if (!node.is_leaf) return false;
     if (
-      normalizedQuery &&
-      !node.path.toLowerCase().includes(normalizedQuery) &&
-      !node.key.toLowerCase().includes(normalizedQuery)
+      query &&
+      !node.path.toLowerCase().includes(query) &&
+      !node.key.toLowerCase().includes(query)
     ) {
       return false;
     }
-    if (fieldFilter === 'masked') {
+    if (filter === 'masked') {
       return Boolean(findMatchingRuleForPath(node.path));
     }
-    if (fieldFilter === 'sensitive') {
+    if (filter === 'sensitive') {
       return Boolean(node.sensitivity_hint);
     }
     return true;
@@ -321,19 +381,35 @@ export function JsonDocumentViewModal({
     return treeNode.children.some(hybridSubtreeHasMatch);
   };
 
-  const matchesSingleFilter = (treeNode: SingleDocumentTreeNode): boolean => {
+  const countHybridMatches = (
+    treeNode: HybridSchemaTreeNode,
+    query: string,
+    filter: FieldFilter,
+  ): number => {
+    let total = matchesHybridFilter(treeNode.node, query, filter) ? 1 : 0;
+    for (const child of treeNode.children) {
+      total += countHybridMatches(child, query, filter);
+    }
+    return total;
+  };
+
+  const matchesSingleFilter = (
+    treeNode: SingleDocumentTreeNode,
+    query = normalizedQuery,
+    filter: FieldFilter = fieldFilter,
+  ): boolean => {
     if (!treeNode.isLeaf) return false;
     if (
-      normalizedQuery &&
-      !treeNode.normalizedPath.toLowerCase().includes(normalizedQuery) &&
-      !treeNode.key.toLowerCase().includes(normalizedQuery)
+      query &&
+      !treeNode.normalizedPath.toLowerCase().includes(query) &&
+      !treeNode.key.toLowerCase().includes(query)
     ) {
       return false;
     }
-    if (fieldFilter === 'masked') {
+    if (filter === 'masked') {
       return Boolean(findMatchingRuleForPath(treeNode.normalizedPath));
     }
-    if (fieldFilter === 'sensitive') {
+    if (filter === 'sensitive') {
       return Boolean(nodesByPath.get(treeNode.normalizedPath)?.sensitivity_hint);
     }
     return true;
@@ -342,6 +418,52 @@ export function JsonDocumentViewModal({
   const singleSubtreeHasMatch = (treeNode: SingleDocumentTreeNode): boolean => {
     if (matchesSingleFilter(treeNode)) return true;
     return treeNode.children.some(singleSubtreeHasMatch);
+  };
+
+  const countSingleMatches = (
+    treeNode: SingleDocumentTreeNode,
+    query: string,
+    filter: FieldFilter,
+  ): number => {
+    let total = matchesSingleFilter(treeNode, query, filter) ? 1 : 0;
+    for (const child of treeNode.children) {
+      total += countSingleMatches(child, query, filter);
+    }
+    return total;
+  };
+
+  const countMatchingLeaves = (query: string, filter: FieldFilter, mode: ViewMode): number => {
+    if (mode === 'hybrid') {
+      if (!hasDiscoveredSchema) return 0;
+      return hybridRoots.reduce((sum, root) => sum + countHybridMatches(root, query, filter), 0);
+    }
+    if (!singleDocRoot) return 0;
+    return countSingleMatches(singleDocRoot, query, filter);
+  };
+
+  const matchingLeafCount = countMatchingLeaves(normalizedQuery, fieldFilter, viewMode);
+
+  const handleViewModeChange = (nextMode: ViewMode) => {
+    clearPendingSearchAnnouncement();
+    setViewMode(nextMode);
+  };
+
+  const handleSearchQueryChange = (nextQuery: string) => {
+    setSearchQuery(nextQuery);
+    clearPendingSearchAnnouncement();
+    const nextNormalizedQuery = nextQuery.trim().toLowerCase();
+    searchAnnounceTimerRef.current = window.setTimeout(() => {
+      searchAnnounceTimerRef.current = null;
+      const nextCount = countMatchingLeaves(nextNormalizedQuery, fieldFilter, viewMode);
+      announceStatus(formatFilterResultStatus(nextCount));
+    }, SEARCH_ANNOUNCE_DEBOUNCE_MS);
+  };
+
+  const handleFieldFilterChange = (nextFilter: FieldFilter) => {
+    clearPendingSearchAnnouncement();
+    setFieldFilter(nextFilter);
+    const nextCount = countMatchingLeaves(normalizedQuery, nextFilter, viewMode);
+    announceStatus(formatFilterResultStatus(nextCount));
   };
 
   const toggleCollapse = (path: string) => {
@@ -424,7 +546,7 @@ export function JsonDocumentViewModal({
           : viewMode === 'hybrid'
             ? 'single'
             : 'hybrid';
-    setViewMode(nextMode);
+    handleViewModeChange(nextMode);
     if (nextMode === 'hybrid') {
       hybridTabRef.current?.focus();
     } else {
@@ -500,7 +622,10 @@ export function JsonDocumentViewModal({
 
   const stepRow = (delta: -1 | 1) => {
     if (sampleDocuments.length === 0) return;
-    setRowIndex((prev) => (prev + delta + sampleDocuments.length) % sampleDocuments.length);
+    clearPendingSearchAnnouncement();
+    const nextIndex = (safeRowIndex + delta + sampleDocuments.length) % sampleDocuments.length;
+    setRowIndex(nextIndex);
+    announceStatus(`Showing row ${nextIndex + 1} of ${sampleDocuments.length}.`);
   };
 
   const renderHybridNode = (treeNode: HybridSchemaTreeNode): ReactNode => {
@@ -510,6 +635,7 @@ export function JsonDocumentViewModal({
     const isCollapsed = collapsedPaths.has(node.path);
     const matchingRule = findMatchingRuleForPath(node.path);
     const isSelected = selectedManualRuleIndex === null && selectedPath === node.path;
+    const childrenId = `${treeNodeIdPrefix}-hybrid-${encodeTreeNodeIdSegment(node.path)}`;
 
     return (
       <div key={node.path} className={node.depth > 0 ? 'pl-4' : ''}>
@@ -517,6 +643,8 @@ export function JsonDocumentViewModal({
           <>
             <button
               type="button"
+              aria-expanded={!isCollapsed}
+              aria-controls={!isCollapsed ? childrenId : undefined}
               onClick={() => toggleCollapse(node.path)}
               className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-xs text-slate-800 hover:bg-slate-100"
             >
@@ -539,12 +667,15 @@ export function JsonDocumentViewModal({
               </span>
             </button>
             {!isCollapsed && (
-              <div className="space-y-0.5">{children.map((child) => renderHybridNode(child))}</div>
+              <div id={childrenId} className="space-y-0.5">
+                {children.map((child) => renderHybridNode(child))}
+              </div>
             )}
           </>
         ) : (
           <button
             type="button"
+            aria-current={isSelected ? 'true' : undefined}
             data-testid={`doc-tree-node-${node.path}`}
             onClick={() => {
               setSelectedPath(node.path);
@@ -586,6 +717,7 @@ export function JsonDocumentViewModal({
     const isCollapsed = collapsedPaths.has(treeNode.instancePath);
     const matchingRule = findMatchingRuleForPath(treeNode.normalizedPath);
     const isSelected = selectedManualRuleIndex === null && selectedPath === treeNode.normalizedPath;
+    const childrenId = `${treeNodeIdPrefix}-single-${encodeTreeNodeIdSegment(treeNode.instancePath)}`;
 
     return (
       <div key={treeNode.instancePath} className={treeNode.depth > 0 ? 'pl-4' : ''}>
@@ -593,6 +725,8 @@ export function JsonDocumentViewModal({
           <>
             <button
               type="button"
+              aria-expanded={!isCollapsed}
+              aria-controls={!isCollapsed ? childrenId : undefined}
               onClick={() => toggleCollapse(treeNode.instancePath)}
               className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-xs text-slate-800 hover:bg-slate-100"
             >
@@ -612,7 +746,7 @@ export function JsonDocumentViewModal({
               </span>
             </button>
             {!isCollapsed && (
-              <div className="space-y-0.5">
+              <div id={childrenId} className="space-y-0.5">
                 {treeNode.children.map((child) => renderSingleNode(child))}
               </div>
             )}
@@ -620,6 +754,7 @@ export function JsonDocumentViewModal({
         ) : (
           <button
             type="button"
+            aria-current={isSelected ? 'true' : undefined}
             data-testid={`single-tree-node-${treeNode.instancePath}`}
             onClick={() => {
               setSelectedPath(treeNode.normalizedPath);
@@ -664,7 +799,7 @@ export function JsonDocumentViewModal({
       {/* Top Header Bar */}
       <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-5 py-3">
         {/* Left: Breadcrumb & Compact Badge */}
-        <div className="flex min-w-0 items-center gap-2.5">
+        <div className="flex min-w-0 flex-wrap items-center gap-2.5">
           <h2
             id={titleId}
             className="flex min-w-0 items-center gap-1.5 truncate font-mono text-sm text-slate-600"
@@ -700,7 +835,7 @@ export function JsonDocumentViewModal({
             aria-controls={viewMode === 'hybrid' ? treeTabPanelId : undefined}
             tabIndex={viewMode === 'hybrid' ? 0 : -1}
             data-testid="doc-view-tab-hybrid"
-            onClick={() => setViewMode('hybrid')}
+            onClick={() => handleViewModeChange('hybrid')}
             onKeyDown={handleViewTabKeyDown}
             className={`rounded-md px-3 py-1 text-xs font-medium transition-colors ${
               viewMode === 'hybrid'
@@ -719,7 +854,7 @@ export function JsonDocumentViewModal({
             aria-controls={viewMode === 'single' ? treeTabPanelId : undefined}
             tabIndex={viewMode === 'single' ? 0 : -1}
             data-testid="doc-view-tab-single"
-            onClick={() => setViewMode('single')}
+            onClick={() => handleViewModeChange('single')}
             onKeyDown={handleViewTabKeyDown}
             className={`rounded-md px-3 py-1 text-xs font-medium transition-colors ${
               viewMode === 'single'
@@ -732,28 +867,18 @@ export function JsonDocumentViewModal({
         </div>
 
         {/* Right: Live preview toggle, Cancel, Apply */}
-        <div className="flex shrink-0 items-center gap-3">
+        <div className="flex min-w-0 flex-wrap items-center gap-3">
           <div className="inline-flex items-center gap-2">
             <span className="text-xs font-medium text-slate-800">Live preview</span>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={livePreview}
+            <Switch
+              size="sm"
+              checked={livePreview}
               aria-label="Live preview"
               data-testid="doc-view-live-preview-toggle"
               onClick={() => setLivePreview((prev) => !prev)}
-              className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors ${
-                livePreview ? 'bg-emerald-700' : 'bg-slate-300'
-              }`}
-            >
-              <span
-                className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
-                  livePreview ? 'translate-x-4' : 'translate-x-1'
-                }`}
-              />
-            </button>
+            />
           </div>
-          <div className="h-5 w-px bg-slate-200" aria-hidden="true" />
+          <div className="hidden h-5 w-px bg-slate-200 sm:block" aria-hidden="true" />
           <OutlinedButton type="button" size="sm" onClick={onClose}>
             Cancel
           </OutlinedButton>
@@ -774,9 +899,17 @@ export function JsonDocumentViewModal({
       </header>
 
       {/* Main 3-Pane Body */}
-      <div className="flex min-h-0 flex-1 divide-x divide-slate-200">
+      <div
+        data-testid="doc-view-body"
+        className="flex min-h-0 flex-1 flex-col divide-y divide-slate-200 overflow-y-auto lg:flex-row lg:divide-x lg:divide-y-0 lg:overflow-hidden"
+      >
         {/* 1. Left Pane: Search, Filter Chips, Schema Tree / Single View */}
-        <div className={`flex min-h-0 flex-col bg-white ${livePreview ? 'w-[36%]' : 'w-[54%]'}`}>
+        <div
+          data-testid="doc-view-schema-pane"
+          className={`flex min-h-0 w-full shrink-0 flex-col bg-white ${
+            livePreview ? 'lg:w-[36%]' : 'lg:w-[54%]'
+          }`}
+        >
           {/* Search & Filter Controls */}
           <div className="shrink-0 space-y-2.5 border-b border-slate-200 p-3.5">
             <div className="relative">
@@ -784,24 +917,29 @@ export function JsonDocumentViewModal({
                 className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400"
                 aria-hidden="true"
               />
-              <input
+              <TextInput
                 id={searchInputId}
                 type="text"
                 value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
+                onChange={(e) => handleSearchQueryChange(e.target.value)}
                 aria-label="Filter JSON fields"
                 data-testid="doc-view-field-search"
                 placeholder="Filter JSON fields..."
-                className="h-9 w-full rounded-lg border border-slate-300 bg-white pl-8 pr-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:outline-hidden focus:ring-2 focus:ring-emerald-600/20"
+                className="h-9 w-full rounded-lg pl-8 pr-3 text-xs focus:border-emerald-600 focus:outline-hidden focus:ring-2 focus:ring-emerald-600/20"
               />
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5" role="group" aria-label="Field filters">
+              <div
+                className="flex flex-wrap items-center gap-1.5"
+                role="group"
+                aria-label="Field filters"
+              >
                 <button
                   type="button"
+                  aria-pressed={fieldFilter === 'all'}
                   data-testid="doc-view-filter-all"
-                  onClick={() => setFieldFilter('all')}
+                  onClick={() => handleFieldFilterChange('all')}
                   className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
                     fieldFilter === 'all'
                       ? 'bg-emerald-700 text-white'
@@ -812,8 +950,9 @@ export function JsonDocumentViewModal({
                 </button>
                 <button
                   type="button"
+                  aria-pressed={fieldFilter === 'masked'}
                   data-testid="doc-view-filter-masked"
-                  onClick={() => setFieldFilter('masked')}
+                  onClick={() => handleFieldFilterChange('masked')}
                   className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
                     fieldFilter === 'masked'
                       ? 'bg-emerald-700 text-white'
@@ -824,8 +963,9 @@ export function JsonDocumentViewModal({
                 </button>
                 <button
                   type="button"
+                  aria-pressed={fieldFilter === 'sensitive'}
                   data-testid="doc-view-filter-sensitive"
-                  onClick={() => setFieldFilter('sensitive')}
+                  onClick={() => handleFieldFilterChange('sensitive')}
                   className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
                     fieldFilter === 'sensitive'
                       ? 'bg-emerald-700 text-white'
@@ -895,7 +1035,7 @@ export function JsonDocumentViewModal({
             id={treeTabPanelId}
             role="tabpanel"
             aria-labelledby={viewMode === 'hybrid' ? hybridTabId : singleTabId}
-            className="min-h-0 flex-1 overflow-y-auto px-2 py-2"
+            className="min-h-0 flex-1 px-2 py-2 lg:overflow-y-auto"
             data-testid="doc-view-tree"
           >
             {jsonSchema?.truncated && (
@@ -910,9 +1050,18 @@ export function JsonDocumentViewModal({
 
             {viewMode === 'hybrid' ? (
               hasDiscoveredSchema ? (
-                <div className="space-y-0.5">
-                  {hybridRoots.map((root) => renderHybridNode(root))}
-                </div>
+                hasActiveFilter && matchingLeafCount === 0 ? (
+                  <div
+                    data-testid="doc-view-empty-filter"
+                    className="m-2 rounded-lg border border-slate-200 bg-slate-50 p-3.5 text-xs text-slate-600"
+                  >
+                    No JSON fields match the current filter.
+                  </div>
+                ) : (
+                  <div className="space-y-0.5">
+                    {hybridRoots.map((root) => renderHybridNode(root))}
+                  </div>
+                )
               ) : (
                 <div
                   data-testid="document-view-empty-discovery"
@@ -934,7 +1083,16 @@ export function JsonDocumentViewModal({
                 </div>
               )
             ) : singleDocRoot ? (
-              <div className="space-y-0.5">{renderSingleNode(singleDocRoot)}</div>
+              hasActiveFilter && matchingLeafCount === 0 ? (
+                <div
+                  data-testid="doc-view-empty-filter"
+                  className="m-2 rounded-lg border border-slate-200 bg-slate-50 p-3.5 text-xs text-slate-600"
+                >
+                  No JSON fields match the current filter.
+                </div>
+              ) : (
+                <div className="space-y-0.5">{renderSingleNode(singleDocRoot)}</div>
+              )
             ) : (
               <div
                 data-testid="document-view-empty-single"
@@ -958,6 +1116,7 @@ export function JsonDocumentViewModal({
                       <button
                         key={`manual-${index}`}
                         type="button"
+                        aria-current={isSelected ? 'true' : undefined}
                         data-testid={`doc-manual-rule-${index}`}
                         onClick={() => {
                           setSelectedManualRuleIndex(index);
@@ -987,8 +1146,8 @@ export function JsonDocumentViewModal({
         {/* 2. Middle Pane: Field Inspector */}
         <div
           data-testid="doc-view-inspector"
-          className={`flex min-h-0 flex-col overflow-y-auto bg-white p-4 ${
-            livePreview ? 'w-[28%]' : 'w-[46%]'
+          className={`flex min-h-0 w-full shrink-0 flex-col bg-white p-4 lg:overflow-y-auto ${
+            livePreview ? 'lg:w-[28%]' : 'lg:w-[46%]'
           }`}
         >
           <div className="mb-4 flex items-center justify-between border-b border-slate-200 pb-3">
@@ -1208,7 +1367,7 @@ export function JsonDocumentViewModal({
         {livePreview && (
           <div
             data-testid="doc-view-live-preview"
-            className="flex min-h-0 w-[36%] flex-col bg-white"
+            className="flex min-h-0 w-full shrink-0 flex-col bg-white lg:w-[36%]"
           >
             <div className="flex h-11 shrink-0 items-center justify-between border-b border-slate-200 bg-slate-50 px-4">
               <span className="text-xs font-semibold text-slate-900">Live masked preview</span>
@@ -1243,7 +1402,7 @@ export function JsonDocumentViewModal({
             </div>
 
             {previewResult ? (
-              <div className="grid min-h-0 flex-1 grid-cols-1 divide-y divide-slate-200 overflow-y-auto">
+              <div className="grid min-h-0 flex-1 grid-cols-1 divide-y divide-slate-200 lg:overflow-y-auto">
                 {/* Original masked sample */}
                 <div className="flex min-h-0 flex-col p-3.5">
                   <p className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
@@ -1288,6 +1447,13 @@ export function JsonDocumentViewModal({
           </div>
         )}
       </div>
+      <LiveStatusRegion
+        message={statusAnnouncement}
+        tone="neutral"
+        variant="inline"
+        testId="doc-view-live-status"
+        className="sr-only"
+      />
     </ModalDialog>
   );
 }

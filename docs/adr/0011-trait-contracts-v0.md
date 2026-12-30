@@ -109,10 +109,12 @@ Pinned v0 reference vector (`source_kind = "mssql-bak"`, `dbo.orders`, projectio
 
 ### 6. Canonical LogicalType and P0 MSSQL type mapping
 
-`LogicalType` maps losslessly 1:1 to `arrow_schema::Field`, using field metadata
-`unbak.logical_type = "uuid"` to disambiguate `LogicalType::Uuid` from
+`LogicalType` (20 canonical variants) maps losslessly 1:1 to `arrow_schema::Field`, using field
+metadata `unbak.logical_type = "uuid"` to disambiguate `LogicalType::Uuid` from
 `LogicalType::FixedSizeBinary(16)`. `Decimal { precision, scale }` enforces `1 <= precision <= 38`
-and `0 <= scale <= precision`.
+and `0 <= scale <= precision`. `LogicalType::List(Box<LogicalType>)` maps to Arrow `DataType::List`
+with a nullable `"item"` child field preserving element metadata and enforces `MAX_LIST_DEPTH = 1`
+(1D lists only across sources, transforms, and sinks).
 
 Canonical P0 `MssqlTypeMapper` rules (case-insensitive, trimmed):
 

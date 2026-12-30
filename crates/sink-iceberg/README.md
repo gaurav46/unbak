@@ -5,14 +5,15 @@ Apache Iceberg v2 lake destination connector for unbak implementing `unbak_core:
 
 ## Purpose
 
-- **`IcebergTypeMapper` (`type_mapper.rs`):** `IcebergTypeMapper::to_iceberg_primitive` maps
-  all 19 canonical `LogicalType` variants into 13 Apache Iceberg v2 primitive types (`boolean`,
-  `int`, `long`, `float`, `double`, `decimal(P,S)`, `string`, `binary`, `fixed[N]`, `date`,
-  `time`, `timestamp`, `uuid`) with deterministic Iceberg field IDs (`1..=N`) and strict
-  identifier validation. Both `LogicalType::TimestampMicrosecond` and
-  `LogicalType::TimestampNanosecond` map to `IcebergPrimitiveType::Timestamp`; the
-  `IcebergPrimitiveType::Timestamptz` enum variant is defined for Iceberg v2 completeness but is
-  not emitted by `to_iceberg_primitive`.
+- **`IcebergTypeMapper` (`type_mapper.rs`):** covers all 20 canonical `LogicalType` variants with
+  deterministic Iceberg field IDs (`1..=N`) and strict identifier validation.
+  `IcebergTypeMapper::to_iceberg_primitive` maps the 19 non-list scalar `LogicalType` variants into
+  13 Apache Iceberg v2 primitive types (`boolean`, `int`, `long`, `float`, `double`,
+  `decimal(P,S)`, `string`, `binary`, `fixed[N]`, `date`, `time`, `timestamp`, `uuid`), while
+  `to_sink_ddl` adds 1D `list<<elem_type>>` mapping for `LogicalType::List` (rejecting nested
+  lists). Both `LogicalType::TimestampMicrosecond` and `LogicalType::TimestampNanosecond` map to
+  `IcebergPrimitiveType::Timestamp`; the `IcebergPrimitiveType::Timestamptz` enum variant is
+  defined for Iceberg v2 completeness but is not emitted by `to_iceberg_primitive`.
 - **SQL Catalog (`catalog.rs`):** `LakeCatalog` async trait (`load_table`, `create_table`,
   `commit_metadata_cas`, `list_tables`) and canonical Postgres SQL queries targeting
   `iceberg.iceberg_tables` with compare-and-swap (CAS) metadata updates, plus

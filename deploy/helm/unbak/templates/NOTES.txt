@@ -57,7 +57,7 @@ unbak {{ .Chart.AppVersion }} has been deployed to namespace "{{ .Release.Namesp
      ships) and serves /healthz (reporting storage_mode="in_memory" unauthenticated without environment
      flags), authenticated GET /api/system/status (reporting storage_mode, ephemeral,
      ignored_database_url, active_workers_count, stale_workers_count, fleet_status, and
-     last_worker_seen_at), /api/events/ws, and /api/* only.
+     last_worker_seen_at), /api/events/ws, /api/*, and /scim/v2/*.
      Supported CLI flags (23): --bind (set to 0.0.0.0:{{ printf "%d" (int64 .Values.server.listenPort) }}),
      optional repeatable --cors-origin (passed from `server.corsOrigins`), optional --public-url
      (passed from `server.publicUrl`, falls back to UNBAK_PUBLIC_URL), --bootstrap-admin-user,
@@ -97,11 +97,13 @@ unbak {{ .Chart.AppVersion }} has been deployed to namespace "{{ .Release.Namesp
      ephemeral InMemoryStore and whenever DATABASE_URL or UNBAK_DB_MAX_CONNECTIONS is set and
      ignored. unbak-worker reads RUST_LOG (defaults to unbak_worker=info,warn when unset),
      UNBAK_KEK_FILE (fallback when --kek-file is omitted, used to unwrap KEK-protected credentials
-     during worker-side probes), UNBAK_WORKER_MAX_MEMORY_LIMIT_BYTES (fallback when
-     --max-memory-limit-bytes is omitted; blank values are treated as unset, while non-UTF-8,
-     unparseable, or out-of-range values fail closed at startup), and UNBAK_METRICS_BIND (fallback
-     socket address for the dedicated worker Prometheus /metrics listener when --metrics-bind is
-     omitted). Both unbak-server and unbak-worker also load optional external secret store backends
+     during worker-side probes), UNBAK_WORKER_ZONE (fallback when --zone is omitted; blank values
+     map to the unzoned default, while invalid or non-UTF-8 values fail closed at startup),
+     UNBAK_WORKER_MAX_MEMORY_LIMIT_BYTES (fallback when --max-memory-limit-bytes is omitted; blank
+     values are treated as unset, while non-UTF-8, unparseable, or out-of-range values fail closed
+     at startup), and UNBAK_METRICS_BIND (fallback socket address for the dedicated worker
+     Prometheus /metrics listener when --metrics-bind is omitted). Both unbak-server and
+     unbak-worker also load optional external secret store backends
      via ExternalSecretStoreRegistry::from_env() using UNBAK_AWS_SECRETS_*, UNBAK_GCP_SECRETS_*,
      UNBAK_AZURE_KEYVAULT_*, and UNBAK_VAULT_*. The remaining injected variables (DATABASE_URL,
      UNBAK_LISTEN_ADDR, UNBAK_SERVER_URL, UNBAK_WORKER_PASSWORD_FILE, UNBAK_WORKER_TOKEN_FILE,
