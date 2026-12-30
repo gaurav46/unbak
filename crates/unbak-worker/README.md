@@ -85,7 +85,9 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
   largest sealed in-memory bucket to disk via `try_detach_sealed_in_memory_victim` and
   `complete_sealed_spill`, coordinating concurrent spills with `spill_done` (`Condvar`) and
   `active_spills`. The `test-support` Cargo feature (`crates/unbak-worker/Cargo.toml`) gates public
-  visibility of `AggregateStore::insert_sorted_entries`.
+  visibility of `AggregateStore::insert_sorted_entries`, `AggregateStore::spill_count`,
+  `AggregateStore::spilled_page_reads`, `KeptKeyStore::spill_count`, and
+  `MultiTableExecutionReport::kept_key_spills`.
 - **Post-commit SQL script execution (`post_job.rs`):** `execute_post_job_scripts`
   (`post_job.rs`) runs enabled `PostJobScriptSpec` scripts sequentially immediately after
   `Sink::commit` succeeds, observing `ctx.cancel()` and each script's `timeout`, and sanitizing SQL

@@ -234,6 +234,7 @@ struct IndexedSpillView<'a> {
     file: &'a PositionalFile,
     count: u64,
     fence_index: Option<&'a [KeyDigest]>,
+    #[cfg(test)]
     page_reads: &'a AtomicU64,
 }
 
@@ -286,6 +287,7 @@ fn read_and_search_page(
         )
     })?;
     view.file.read_exact_at(byte_offset, page_slice)?;
+    #[cfg(test)]
     view.page_reads.fetch_add(1, Ordering::Relaxed);
 
     let mut newly_matched = 0usize;
@@ -391,6 +393,7 @@ struct SpillChunk {
     max_digest: Option<KeyDigest>,
     fence_index: Option<FenceIndex>,
     fence_permit: Option<BudgetPermit>,
+    #[cfg(test)]
     page_reads: Arc<AtomicU64>,
 }
 
@@ -401,6 +404,7 @@ struct SpillChunkSnapshot {
     min_digest: Option<KeyDigest>,
     max_digest: Option<KeyDigest>,
     fence_index: Option<FenceIndex>,
+    #[cfg(test)]
     page_reads: Arc<AtomicU64>,
 }
 
@@ -449,6 +453,7 @@ impl SpillChunk {
                 max_digest,
                 fence_index: None,
                 fence_permit: None,
+                #[cfg(test)]
                 page_reads: Arc::new(AtomicU64::new(0)),
             },
             fence_keys,
@@ -462,6 +467,7 @@ impl SpillChunk {
             min_digest: self.min_digest,
             max_digest: self.max_digest,
             fence_index: self.fence_index.clone(),
+            #[cfg(test)]
             page_reads: Arc::clone(&self.page_reads),
         }
     }
@@ -473,6 +479,7 @@ struct SealedSpilledFile {
     file: Arc<PositionalFile>,
     count: u64,
     fence_index: Option<FenceIndex>,
+    #[cfg(test)]
     page_reads: AtomicU64,
 }
 
@@ -499,6 +506,7 @@ impl SealedSpilledFile {
             file: &self.file,
             count: self.count,
             fence_index: self.fence_index.as_deref().map(Vec::as_slice),
+            #[cfg(test)]
             page_reads: &self.page_reads,
         };
         let _ = lookup_sorted_unique_digests(&view, &unique_digests, &mut unique_matched)?;
@@ -788,6 +796,7 @@ fn build_fence_index(
 }
 
 struct KeptKeyStoreInner {
+    #[cfg(any(test, feature = "test-support"))]
     spill_count: u64,
     active_spills: usize,
     buckets: BTreeMap<KeySetId, BucketState>,
@@ -832,12 +841,14 @@ pub struct KeptKeyStore {
 
 impl fmt::Debug for KeptKeyStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("KeptKeyStore")
+        let mut debug = f.debug_struct("KeptKeyStore");
+        debug
             .field("base_mac", &"<redacted>")
             .field("spill_dir", &self.spill_dir)
-            .field("budget", &self.budget)
-            .field("spill_count", &self.spill_count())
-            .finish()
+            .field("budget", &self.budget);
+        #[cfg(any(test, feature = "test-support"))]
+        debug.field("spill_count", &self.spill_count());
+        debug.finish()
     }
 }
 
@@ -897,6 +908,7 @@ impl KeptKeyStore {
             budget,
             spill_seq: AtomicU64::new(0),
             inner: Mutex::new(KeptKeyStoreInner {
+                #[cfg(any(test, feature = "test-support"))]
                 spill_count: 0,
                 active_spills: 0,
                 buckets: BTreeMap::new(),
@@ -1169,7 +1181,10 @@ impl KeptKeyStore {
                     chunk.fence_permit = fence_permit;
                     bucket.spilled.push(chunk);
                 }
-                guard.spill_count = guard.spill_count.saturating_add(1);
+                #[cfg(any(test, feature = "test-support"))]
+                {
+                    guard.spill_count = guard.spill_count.saturating_add(1);
+                }
                 drop(removed_arc);
                 drop(detached);
                 drop(remaining_permit);
@@ -1268,13 +1283,17 @@ impl KeptKeyStore {
                         file: chunk.file,
                         count: chunk.count,
                         fence_index,
+                        #[cfg(test)]
                         page_reads: AtomicU64::new(0),
                     }));
                     old_sealed = Some(std::mem::replace(sealed, replacement));
                     *permit = fence_permit;
                     *spilling = false;
                 }
-                guard.spill_count = guard.spill_count.saturating_add(1);
+                #[cfg(any(test, feature = "test-support"))]
+                {
+                    guard.spill_count = guard.spill_count.saturating_add(1);
+                }
                 drop(old_sealed);
                 drop(sealed_ref);
                 drop(old_permit);
@@ -1440,6 +1459,7 @@ impl KeptKeyStore {
                         file,
                         count,
                         fence_index,
+                        #[cfg(test)]
                         page_reads: AtomicU64::new(0),
                     })),
                     permit: index_permit,
@@ -1566,6 +1586,7 @@ impl KeptKeyStore {
                     file: read_file,
                     count: total_count,
                     fence_index,
+                    #[cfg(test)]
                     page_reads: AtomicU64::new(0),
                 })),
                 permit: index_permit,
@@ -1695,6 +1716,7 @@ impl KeptKeyStore {
                         file: &chunk.file,
                         count: chunk.count,
                         fence_index: chunk.fence_index.as_deref().map(Vec::as_slice),
+                        #[cfg(test)]
                         page_reads: &chunk.page_reads,
                     };
                     let newly_matched = lookup_sorted_unique_digests(
@@ -1724,6 +1746,7 @@ impl KeptKeyStore {
     }
 
     /// Number of disk spill chunks written so far (useful for observability and testing).
+    #[cfg(any(test, feature = "test-support"))]
     pub fn spill_count(&self) -> u64 {
         self.inner.lock().map(|g| g.spill_count).unwrap_or(0)
     }
@@ -1884,6 +1907,7 @@ fn detach_spill_victim(
                     file: Arc::clone(&spilled.file),
                     count: spilled.count,
                     fence_index: None,
+                    #[cfg(test)]
                     page_reads: AtomicU64::new(spilled.page_reads.load(Ordering::Relaxed)),
                 }));
                 let _ = permit.take();
@@ -2982,6 +3006,7 @@ pub struct MultiTableExecutionReport {
     /// Ordered topological waves as executed.
     pub wave_order: Vec<Vec<TableId>>,
     /// Number of kept-key disk spills performed during the run.
+    #[cfg(any(test, feature = "test-support"))]
     pub kept_key_spills: u64,
     /// Post-commit SQL script execution summary (empty when no scripts were configured).
     pub post_job: PostJobExecutionSummary,
@@ -4326,6 +4351,7 @@ impl WorkerRunner {
             wave_order.push(wave_tables);
         }
 
+        #[cfg(any(test, feature = "test-support"))]
         let kept_key_spills = key_store.spill_count();
         let commit_id = table_reports
             .values()
@@ -4345,6 +4371,7 @@ impl WorkerRunner {
         Ok(MultiTableExecutionReport {
             table_reports,
             wave_order,
+            #[cfg(any(test, feature = "test-support"))]
             kept_key_spills,
             post_job,
         })
