@@ -797,6 +797,7 @@ fn build_paths() -> Value {
     add(
         "/api/connections/{id}",
         json!({
+            "get": op("getConnection", "connections", "Get a single source connection by ID (catalog:read)", true, json!([id_param.clone()]), None, "200", ref_schema("Connection")),
             "patch": op("updateConnection", "connections", "Update a source connection (connections:manage)", true, json!([id_param.clone()]), Some(req_body("UpdateConnectionRequest")), "200", ref_schema("Connection")),
             "delete": op("deleteConnection", "connections", "Delete an unused source connection (connections:manage; 409 Conflict if referenced)", true, json!([id_param.clone()]), None, "200", ref_schema("DeleteConnectionResponse"))
         }),
@@ -829,6 +830,7 @@ fn build_paths() -> Value {
     add(
         "/api/sinks/{id}",
         json!({
+            "get": op("getSink", "sinks", "Get a single target sink by ID (catalog:read)", true, json!([id_param.clone()]), None, "200", ref_schema("SinkRecord")),
             "patch": op("updateSink", "sinks", "Update a target sink (connections:manage)", true, json!([id_param.clone()]), Some(req_body("UpdateSinkRequest")), "200", ref_schema("SinkRecord")),
             "delete": op("deleteSink", "sinks", "Delete an unused target sink (connections:manage; 409 Conflict if referenced)", true, json!([id_param.clone()]), None, "200", ref_schema("DeleteSinkResponse"))
         }),
@@ -1311,6 +1313,7 @@ fn build_paths() -> Value {
     add(
         "/api/policies/{id}",
         json!({
+            "get": op("getPolicy", "policies", "Get a single governance policy by ID (catalog:read)", true, json!([id_param.clone()]), None, "200", ref_schema("Policy")),
             "patch": op("updatePolicy", "policies", "Update policy metadata or bindings on an active policy (policies:author)", true, json!([id_param.clone()]), Some(req_body("UpdatePolicyRequest")), "200", ref_schema("Policy"))
         }),
     );
@@ -1751,6 +1754,7 @@ fn build_paths() -> Value {
     add(
         "/api/pipelines/{id}",
         json!({
+            "get": op("getPipeline", "pipelines", "Get a single pipeline by ID (catalog:read)", true, json!([id_param.clone()]), None, "200", ref_schema("Pipeline")),
             "patch": op("updatePipeline", "pipelines", "Update an idle pipeline (pipelines:manage; 409 Conflict if an active run exists)", true, json!([id_param.clone()]), Some(req_body("UpdatePipelineRequest")), "200", ref_schema("Pipeline")),
             "delete": op("deletePipeline", "pipelines", "Delete an idle pipeline while preserving historical runs, compliance reports, and lineage (pipelines:manage; 409 Conflict if an active run exists)", true, json!([id_param.clone()]), None, "200", ref_schema("DeletePipelineResponse"))
         }),
@@ -2270,6 +2274,7 @@ fn build_paths() -> Value {
     add(
         "/api/keys/{id}",
         json!({
+            "get": op("getKey", "keys", "Get a single envelope-encrypted secret reference by ID (keys:read; never returns plaintext)", true, json!([id_param.clone()]), None, "200", ref_schema("SecretRef")),
             "patch": op("updateKey", "keys", "Update an envelope-encrypted secret's name, KEK, or credential material in place (keys:manage)", true, json!([id_param.clone()]), Some(req_body("UpdateSecretRequest")), "200", ref_schema("SecretRef")),
             "delete": op("deleteKey", "keys", "Delete an unreferenced secret (keys:manage; returns 409 Conflict if referenced)", true, json!([id_param.clone()]), None, "200", ref_schema("DeleteSecretResponse"))
         }),
@@ -2692,6 +2697,16 @@ fn build_paths() -> Value {
     add(
         "/api/notifications/channels/{id}",
         json!({
+            "get": op(
+                "getNotificationChannel",
+                "notifications",
+                "Get a single outbound alert channel by ID (notifications:manage)",
+                true,
+                json!([{ "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }]),
+                None,
+                "200",
+                ref_schema("NotificationChannel")
+            ),
             "patch": op(
                 "updateNotificationChannel",
                 "notifications",
@@ -8771,9 +8786,20 @@ mod tests {
         assert!(paths.contains_key("/api/users/{id}/revoke-sessions"));
         assert!(paths.contains_key("/api/roles"));
         assert!(paths.contains_key("/api/roles/{id}"));
+        assert!(paths.contains_key("/api/connections/{id}"));
+        assert!(paths["/api/connections/{id}"]["get"].is_object());
+        assert!(paths.contains_key("/api/sinks/{id}"));
+        assert!(paths["/api/sinks/{id}"]["get"].is_object());
+        assert!(paths.contains_key("/api/policies/{id}"));
+        assert!(paths["/api/policies/{id}"]["get"].is_object());
         assert!(paths.contains_key("/api/pipelines/{id}"));
+        assert!(paths["/api/pipelines/{id}"]["get"].is_object());
         assert!(paths["/api/pipelines/{id}"]["patch"].is_object());
         assert!(paths["/api/pipelines/{id}"]["delete"].is_object());
+        assert!(paths.contains_key("/api/keys/{id}"));
+        assert!(paths["/api/keys/{id}"]["get"].is_object());
+        assert!(paths.contains_key("/api/notifications/channels/{id}"));
+        assert!(paths["/api/notifications/channels/{id}"]["get"].is_object());
         assert!(paths.contains_key("/api/policies/{id}/versions/{v}/approve"));
         assert!(paths.contains_key("/api/samples/{id}/unmask"));
         assert!(paths.contains_key("/api/connections/credential-keys"));

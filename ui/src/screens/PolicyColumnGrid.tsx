@@ -968,18 +968,17 @@ export function PolicyColumnGrid({
 
   return (
     <>
-      {keysLoading && (
-        <LoadingStatus
-          testId="policy-column-grid-keys-loading"
-          className="border-b border-slate-200 bg-slate-50 px-4 py-2 text-xs text-slate-700 flex items-center gap-2"
-        >
-          <LoaderCircle
-            className="h-3.5 w-3.5 animate-spin shrink-0 text-slate-600"
-            aria-hidden="true"
-          />
-          <span>Loading tokenization keys…</span>
-        </LoadingStatus>
-      )}
+      <LoadingStatus
+        active={Boolean(keysLoading)}
+        testId={keysLoading ? 'policy-column-grid-keys-loading' : undefined}
+        className="border-b border-slate-200 bg-slate-50 px-4 py-2 text-xs text-slate-700 flex items-center gap-2"
+      >
+        <LoaderCircle
+          className="h-3.5 w-3.5 animate-spin shrink-0 text-slate-600"
+          aria-hidden="true"
+        />
+        <span>Loading tokenization keys…</span>
+      </LoadingStatus>
       {!keysLoading && Boolean(keysError) && (
         <QueryErrorBanner
           tone="warning"

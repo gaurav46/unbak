@@ -291,11 +291,15 @@ export function WorkerFleetHeaderControl({ onNavigate }: WorkerFleetHeaderContro
             />
           )}
 
-          {!hasError && workersQuery.isLoading ? (
-            <LoadingStatus as="p" className="py-4 text-center text-xs text-on-surface-variant">
-              Loading worker fleet status…
-            </LoadingStatus>
-          ) : workers.length === 0 ? (
+          <LoadingStatus
+            active={!hasError && workersQuery.isLoading}
+            as="p"
+            className="py-4 text-center text-xs text-on-surface-variant"
+          >
+            Loading worker fleet status…
+          </LoadingStatus>
+
+          {!hasError && workersQuery.isLoading ? null : workers.length === 0 ? (
             !hasError && (
               <div className="rounded-lg border border-amber-200 bg-amber-50/70 p-3 text-xs text-amber-950">
                 <div className="flex items-start gap-2">

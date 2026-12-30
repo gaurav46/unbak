@@ -2771,6 +2771,10 @@ pub trait MetadataStore: Send + Sync {
     /// `used_by` references (never returns plaintext).
     async fn get_secret_metadata(&self, secret_id: Uuid) -> Result<Option<SecretRef>>;
 
+    /// Fetch a single envelope-encrypted secret reference by ID including `used_by` references
+    /// (never returns plaintext).
+    async fn get_secret(&self, secret_id: Uuid) -> Result<SecretRef>;
+
     /// Register or generate an envelope-encrypted secret (ADR 0008) and append an audit entry.
     async fn create_secret(&self, actor: &AuthUser, req: CreateSecretRequest) -> Result<SecretRef>;
 
@@ -3121,6 +3125,9 @@ pub trait MetadataStore: Send + Sync {
     /// List governance policies (active only by default; include archived when `include_archived` is `true`).
     async fn list_policies(&self, include_archived: bool) -> Result<Vec<Policy>>;
 
+    /// Fetch a single governance policy by ID.
+    async fn get_policy(&self, policy_id: Uuid) -> Result<Policy>;
+
     /// Create a policy header and append an audit entry.
     async fn create_policy(&self, actor: &AuthUser, req: CreatePolicyRequest) -> Result<Policy>;
 
@@ -3278,6 +3285,9 @@ pub trait MetadataStore: Send + Sync {
 
     /// List all pipelines.
     async fn list_pipelines(&self) -> Result<Vec<Pipeline>>;
+
+    /// Fetch a single pipeline by ID.
+    async fn get_pipeline(&self, pipeline_id: Uuid) -> Result<Pipeline>;
 
     /// List pipelines filtered by optional name substring, schedule status, tags, health status,
     /// source connection, and destination sink.

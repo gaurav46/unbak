@@ -22,6 +22,14 @@ const DEFERRED_CHUNK_IDS = new Set([
   'destination-naming-section',
   'post-job-scripts-editor',
   'guided-pipeline-setup-wizard',
+  'create-pipeline-form',
+  'edit-pipeline-form',
+  'inline-schedule-editor',
+  'clone-pipeline-modal',
+  'run-options-modal',
+  'clear-destination-modal',
+  'run-detail',
+  'job-log-panel',
 ]);
 
 describe('PipelinesRunsScreen lazy-loaded panels, modals, and editors', () => {
@@ -36,9 +44,13 @@ describe('PipelinesRunsScreen lazy-loaded panels, modals, and editors', () => {
     vi.restoreAllMocks();
   });
 
-  it('keeps all six deferred components out of runtime static imports and keeps postJobSql out of postJobScriptsForm', () => {
+  it('keeps all deferred components, PipelineExecutionLimitsSection, and form helpers out of PipelinesRunsScreen runtime static imports', () => {
     const screenSource = readFileSync(
       resolve(process.cwd(), 'src/screens/PipelinesRunsScreen.tsx'),
+      'utf8',
+    );
+    const createFormSource = readFileSync(
+      resolve(process.cwd(), 'src/screens/pipelines-runs/CreatePipelineForm.tsx'),
       'utf8',
     );
     const formHelpersSource = readFileSync(
@@ -51,6 +63,10 @@ describe('PipelinesRunsScreen lazy-loaded panels, modals, and editors', () => {
       screenSource.matchAll(staticValueImportRe),
       (m) => m[1],
     );
+    const createFormSpecifiers = Array.from(
+      createFormSource.matchAll(staticValueImportRe),
+      (m) => m[1],
+    );
 
     expect(staticValueSpecifiers).not.toContain('../components/PipelineSyncStatusPanel');
     expect(staticValueSpecifiers).not.toContain('../components/ImportPipelineModal');
@@ -58,14 +74,27 @@ describe('PipelinesRunsScreen lazy-loaded panels, modals, and editors', () => {
     expect(staticValueSpecifiers).not.toContain('../components/DestinationNamingSection');
     expect(staticValueSpecifiers).not.toContain('../components/PostJobScriptsEditor');
     expect(staticValueSpecifiers).not.toContain('../components/GuidedPipelineSetupWizard');
+    expect(staticValueSpecifiers).not.toContain('../components/PipelineExecutionLimitsSection');
     expect(staticValueSpecifiers).not.toContain('../lib/pipelineSetupWizard');
-    expect(staticValueSpecifiers).toContain('../lib/postJobScriptsForm');
+    expect(staticValueSpecifiers).not.toContain('../lib/postJobScriptsForm');
+    expect(staticValueSpecifiers).not.toContain('../lib/destinationNaming');
+    expect(staticValueSpecifiers).not.toContain('./pipelines-runs/pipelineFormShared');
+    expect(staticValueSpecifiers).not.toContain('./pipelines-runs/CreatePipelineForm');
+    expect(staticValueSpecifiers).not.toContain('./pipelines-runs/EditPipelineForm');
+    expect(staticValueSpecifiers).not.toContain('./pipelines-runs/InlineScheduleEditor');
+    expect(staticValueSpecifiers).not.toContain('./pipelines-runs/ClonePipelineModal');
+    expect(staticValueSpecifiers).not.toContain('./pipelines-runs/RunOptionsModal');
+    expect(staticValueSpecifiers).not.toContain('./pipelines-runs/ClearDestinationModal');
+    expect(staticValueSpecifiers).not.toContain('./pipelines-runs/RunDetail');
+    expect(staticValueSpecifiers).not.toContain('./pipelines-runs/JobLogPanel');
+
+    expect(createFormSpecifiers).toContain('../../lib/postJobScriptsForm');
 
     expect(formHelpersSource).not.toMatch(/postJobSql/);
     expect(formHelpersSource).not.toMatch(/PostJobScriptsEditor/);
   });
 
-  it('does not invoke any of the six deferred lazy loaders during initial Pipelines & Runs render', async () => {
+  it('does not invoke any deferred lazy loaders during initial Pipelines & Runs render', async () => {
     const invokedDeferredIds: string[] = [];
     setLazyImportInterceptor((id, importer) => {
       if (id && DEFERRED_CHUNK_IDS.has(id)) {
@@ -316,7 +345,7 @@ describe('PipelinesRunsScreen lazy-loaded panels, modals, and editors', () => {
     await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
 
     await user.click(screen.getByRole('button', { name: /new pipeline/i }));
-    const form = screen.getByRole('form', { name: /create pipeline/i });
+    const form = await screen.findByRole('form', { name: /create pipeline/i });
 
     const nameInput = within(form).getByLabelText(/pipeline name/i);
     await user.click(nameInput);
@@ -457,5 +486,157 @@ describe('PipelinesRunsScreen lazy-loaded panels, modals, and editors', () => {
 
     expect(await screen.findByTestId('guided-pipeline-setup-wizard')).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: 'Guided Pipeline Setup' })).toBeInTheDocument();
+  });
+
+  it('shows Escape-dismissible LazyModalLoadingFallback for RunOptionsModal, restores focus, and recovers from chunk failure', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const user = userEvent.setup();
+
+    let mode: 'pending' | 'fail' | 'pass' = 'pending';
+    let resolveImport: (() => void) | null = null;
+    const invokedIds: string[] = [];
+    setLazyImportInterceptor((id, importer) => {
+      if (id && DEFERRED_CHUNK_IDS.has(id)) {
+        invokedIds.push(id);
+      }
+      if (id === 'run-options-modal') {
+        if (mode === 'pending') {
+          return new Promise((resolve, reject) => {
+            resolveImport = () => {
+              void importer().then(resolve, reject);
+            };
+          });
+        }
+        if (mode === 'fail') {
+          return Promise.reject(
+            new TypeError('Failed to fetch dynamically imported module: RunOptionsModal.js'),
+          );
+        }
+      }
+      return importer();
+    });
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+    expect(invokedIds).toEqual([]);
+
+    const runOptionsBtn = screen.getByRole('button', {
+      name: /run with options clinical-lowerenv-to-clickhouse/i,
+    });
+    await user.click(runOptionsBtn);
+
+    const loadingDialog = await screen.findByRole('dialog', { name: 'Run with Options' });
+    expect(within(loadingDialog).getByRole('status')).toHaveTextContent(
+      'Loading Run with Options…',
+    );
+    expect(within(loadingDialog).getByRole('button', { name: 'Cancel' })).toHaveFocus();
+
+    // Only run-options-modal was requested; unrelated deferred workflows remain untouched.
+    expect(invokedIds).toEqual(['run-options-modal']);
+
+    // Pressing Escape dismisses the loading fallback and restores focus to the trigger button.
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(runOptionsBtn).toHaveFocus();
+
+    // Clean up pending promise and test failure + Try again recovery.
+    resolveImport!();
+    resetAllLazyLoaders();
+    mode = 'fail';
+
+    await user.click(runOptionsBtn);
+    const errorDialog = await screen.findByRole('dialog', {
+      name: 'Unable to open Run with Options',
+    });
+    expect(within(errorDialog).getByRole('alert')).toHaveTextContent(
+      'This dialog could not be loaded after a brief network interruption.',
+    );
+
+    mode = 'pass';
+    await user.click(within(errorDialog).getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByLabelText(/source snapshot/i)).toBeInTheDocument();
+  });
+
+  it('shows LazyInlineSection loading status and recovers from chunk failure for CreatePipelineForm', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const user = userEvent.setup();
+
+    let shouldFail = true;
+    let attempts = 0;
+    setLazyImportInterceptor((id, importer) => {
+      if (id === 'create-pipeline-form') {
+        attempts += 1;
+        if (shouldFail) {
+          return Promise.reject(
+            new TypeError('Failed to fetch dynamically imported module: CreatePipelineForm.js'),
+          );
+        }
+      }
+      return importer();
+    });
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    await user.click(screen.getByRole('button', { name: /new pipeline/i }));
+
+    const alert = await screen.findByRole('alert');
+    expect(attempts).toBe(MAX_LAZY_RETRIES + 1);
+    expect(alert).toHaveTextContent('Unable to load Create Pipeline form.');
+
+    shouldFail = false;
+    await user.click(within(alert).getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByRole('form', { name: /create pipeline/i })).toBeInTheDocument();
+  });
+
+  it('lazy-loads RunDetail on run selection and JobLogPanel on Logs tab with chunk-failure recovery', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const user = userEvent.setup();
+
+    let failRunDetail = true;
+    let failJobLogs = true;
+    const invokedIds: string[] = [];
+    setLazyImportInterceptor((id, importer) => {
+      if (id && DEFERRED_CHUNK_IDS.has(id)) {
+        invokedIds.push(id);
+      }
+      if (id === 'run-detail' && failRunDetail) {
+        return Promise.reject(
+          new TypeError('Failed to fetch dynamically imported module: RunDetail.js'),
+        );
+      }
+      if (id === 'job-log-panel' && failJobLogs) {
+        return Promise.reject(
+          new TypeError('Failed to fetch dynamically imported module: JobLogPanel.js'),
+        );
+      }
+      return importer();
+    });
+
+    renderAppAs('riley.operator', 'pipelines');
+    const startRunBtn = await screen.findByRole('button', {
+      name: /start run clinical-lowerenv-to-clickhouse/i,
+    });
+    expect(invokedIds).toEqual([]);
+
+    await user.click(startRunBtn);
+
+    const runDetailAlert = await screen.findByRole('alert');
+    expect(runDetailAlert).toHaveTextContent('Unable to load Run Details.');
+    expect(invokedIds).not.toContain('job-log-panel');
+
+    failRunDetail = false;
+    await user.click(within(runDetailAlert).getByRole('button', { name: 'Try again' }));
+
+    const logsTab = await screen.findByRole('tab', { name: /^job log$/i });
+    expect(invokedIds).not.toContain('job-log-panel');
+
+    await user.click(logsTab);
+    const logsAlert = await screen.findByRole('alert');
+    expect(logsAlert).toHaveTextContent('Unable to load Job Logs.');
+
+    failJobLogs = false;
+    await user.click(within(logsAlert).getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByLabelText(/search job logs/i)).toBeInTheDocument();
   });
 });

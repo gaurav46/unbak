@@ -1210,16 +1210,25 @@ function CascadePreviewBody({
             />
           )}
 
-          {isEstimateLoading && !estimate && !hasEstimateError && (
-            <div
-              data-testid="subset-volume-loading"
-              className="flex min-h-9 flex-wrap items-center rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs"
+          <div
+            data-testid={
+              isEstimateLoading && !estimate && !hasEstimateError
+                ? 'subset-volume-loading'
+                : undefined
+            }
+            className={
+              isEstimateLoading && !estimate && !hasEstimateError
+                ? 'flex min-h-9 flex-wrap items-center rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs'
+                : 'sr-only'
+            }
+          >
+            <LoadingStatus
+              active={Boolean(isEstimateLoading && !estimate && !hasEstimateError)}
+              className="text-xs text-slate-600"
             >
-              <LoadingStatus className="text-xs text-slate-600">
-                Estimating subset volume…
-              </LoadingStatus>
-            </div>
-          )}
+              Estimating subset volume…
+            </LoadingStatus>
+          </div>
 
           {estimate && (
             <div
